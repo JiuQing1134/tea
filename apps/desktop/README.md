@@ -141,7 +141,7 @@ TESSERA_BIN="C:/tessera-target/debug/tessera.exe" "C:/tessera-target/debug/tesse
 说明：
 - `dist/` 在 host 编译时由 tauri-codegen **嵌入**（`frontendDist: "../dist"`，非 devUrl），改前端后需重新
   `cargo build`。
-- **NSIS 安装包（已产出，2026-12-26 01:45 用第九轮代码重建：Debug 面板 + tree-sitter + taint + 插件 MCP env/cwd + 可折叠 UI + Tea 图标）**：`release/Tessera_0.1.0_x64-setup.exe`（12,071,827 字节 / 11.51 MiB，SHA256 `80130ff0…` 见 `release/SHA256SUMS.txt`，
+- **NSIS 安装包（已产出，2026-12-26 13:33 用第十轮代码重建：sidecar 含确定性自动验证、taint 加深 + `tessera taint status|clear`、MCP 环境白名单（`pass_env`/`inherit_env`）、Windows lowbox 写沙箱（`__sandbox-exec`）、14 任务 A/B + 配对统计；Debug 面板 + tree-sitter + 可折叠 UI + Tea 图标不变）**：`release/Tessera_0.1.0_x64-setup.exe`（12,137,588 字节 / 11.58 MiB，SHA256 `6ccf05ba…` 见 `release/SHA256SUMS.txt`，
   正式产物未签名；`scripts/sign-installer.ps1` 支持 `-PfxPath/-Thumbprint/-SelfSigned` 签名+校验，自签管道已实测）。安装包通过 `bundle.externalBin = ["binaries/tessera"]` 内置 CLI sidecar（安装为 `%LOCALAPPDATA%\Tessera\tessera.exe`，
   host 在 exe 同目录自动发现）。一键重建（需网络拉取 `@tauri-apps/cli` 与 NSIS）：
   `bash scripts/package-installer.sh`（源码见脚本：release CLI → 复制 `src-tauri/binaries/tessera-x86_64-pc-windows-gnu.exe`
@@ -301,3 +301,10 @@ bash scripts/test-host.sh                                       # 14 个 host �
 - 静默安装后 CDP：页面标题 `Tessera`、窗口 `1322×744`（86% 显示器居中）、237 DOM 节点；点 rail `Debug` 后面板 353 节点、10 个 `aria-expanded`，文本含 Program/Arguments/Adapter/Stop on entry/Launch/Stop/Breakpoints/Add at cursor/Continue/Next/Step In/Step Out/Pause/Call Stack/Variables/Evaluate·Watch/Output（状态 pill `Exited (0) · debugpy`）。
 - `window.__TAURI__.core.invoke` 实测：`ws_set_root` → `search_symbols("Greeter")` 返回 `Greeter` class（col 7, line 1）且 docstring/字符串中的 `def fake_*` 未索引，`search_symbols("add")` 返回 2 个 function；`debug_launch` + `debug_action` 真实 debugpy 链路（见上）；`uninstall.exe /S` 清除安装目录与注册表项。
 - 截图：`d:\My agent\.playwright-mcp\debug-ui\installed-debug-panel.png`（浅色 Debug 面板 + 空态 "Program exited (code 0)" + Tea 图标 + My items 右栏）。
+
+### 安装版冒烟（第十轮安装包 `Tessera_0.1.0_x64-setup.exe`，2026-12-26 13:33）
+
+- 安装包 12,137,588 字节 / 11.58 MiB，SHA256 `6ccf05ba5680d56110ba03df39dbf1cd17781c869df78739bc3c947061aad546`（`release/SHA256SUMS.txt`）；静默安装 → `%LOCALAPPDATA%\Tessera`：`tessera-desktop.exe` 37,707,539 B、`tessera.exe`（sidecar）34,490,454 B、`WebView2Loader.dll` 160,880 B、`uninstall.exe` 94,310 B。
+- CDP 启动：标题 `Tessera`、窗口 `1322×744`、237 DOM 节点、10 个 rail 按钮、0 console error（本轮 UI 无改动；Debug 面板/tree-sitter/debugpy 链路见第九轮冒烟）。
+- 安装版 sidecar 新能力：`tessera.exe taint --help`（`status`/`clear`）；`ab --provider mock --json` → 28 arms / `paired.pairs=14` / `both_fail=14`；`tessera.exe __sandbox-exec --workspace <ws> --tmp <dir> --cmdline-hex <hex>` 低完整性写沙箱实测（工作区内写成功、写工作区外被拒并 stderr `拒绝访问`，纯越界写 exit 1）。
+- 卸载：需先关闭桌面进程并确保没有其它同名 `tessera.exe` 进程在运行（例如正在跑的 A/B；否则卸载器报 `Insufficient permissions to close Tessera`，实测结束后重试成功）→ 安装目录与 `HKCU\...\Uninstall\Tessera` 清除，`uninstall.exe` 自身偶发残留需手动删。

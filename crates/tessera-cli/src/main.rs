@@ -32,6 +32,8 @@ enum Cmd {
     Balance(BalanceCli),
     /// Inspect or revoke persisted "always allow" approval grants.
     Approvals(ApprovalsCli),
+    /// Inspect or clear the taint flag of a session (untrusted-content gate).
+    Taint(TaintCli),
     /// Inspect configured MCP servers and the tools they expose.
     Mcp(McpCli),
     /// Run the real-model A/B benchmark (bare loop vs full harness).
@@ -331,6 +333,39 @@ enum ApprovalsCmd {
 }
 
 #[derive(clap::Args)]
+struct TaintCli {
+    #[command(subcommand)]
+    cmd: TaintCmd,
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum TaintCmd {
+    /// Show whether a session is currently tainted (last taint/raised vs taint/cleared event).
+    Status {
+        /// Session id or path to events.jsonl (default: most recently updated session in this workspace)
+        #[arg(long)]
+        session: Option<String>,
+        /// Print a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the session's taint (appends a `taint/cleared` event; takes effect on the next run/resume of that session).
+    Clear {
+        /// Session id or path to events.jsonl (default: most recently updated session in this workspace)
+        #[arg(long)]
+        session: Option<String>,
+        /// Reason recorded in the taint/cleared event
+        #[arg(long)]
+        reason: Option<String>,
+        /// Print a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
 struct TrustCli {
     #[command(subcommand)]
     cmd: TrustCmd,
@@ -498,6 +533,12 @@ struct RunCli {
 
 #[tokio::main]
 async fn main() {
+    // Hidden mode used by the Windows lowbox sandbox (`TESSERA_SANDBOX=lowbox`):
+    // `tessera __sandbox-exec --workspace <dir> --cmdline-hex <hex>` launches
+    // the decoded command line under a Low-integrity restricted token.
+    if let Some(code) = tessera_tools::sandbox::run_lowbox_helper_from_args(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     let code = match cli.cmd {
         Cmd::Run(a) => {
@@ -592,6 +633,13 @@ async fn main() {
                 ApprovalsCmd::Clear => run::ApprovalsAction::Clear,
             };
             run::approvals(run::ApprovalsArgs { cmd, cwd: a.cwd })
+        }
+        Cmd::Taint(a) => {
+            let cmd = match a.cmd {
+                TaintCmd::Status { session, json } => run::TaintAction::Status { session, json },
+                TaintCmd::Clear { session, reason, json } => run::TaintAction::Clear { session, reason, json },
+            };
+            run::taint(run::TaintArgs { cmd, cwd: a.cwd })
         }
         Cmd::Mcp(a) => {
             let cmd = match a.cmd {

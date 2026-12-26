@@ -108,11 +108,22 @@ pub struct McpServerEntry {
     #[serde(default)]
     pub allow_tools: Option<Vec<String>>,
     /// Extra environment variables for a stdio MCP server, merged over the
-    /// inherited environment (an entry overrides an inherited variable of the
+    /// baseline environment (an entry overrides a baseline variable of the
     /// same name). Treat values like secrets: `tessera doctor` and
     /// `tessera mcp list` print key names only, never values.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Inherit the full parent environment for a stdio MCP server (default
+    /// `false`: only a minimal baseline allowlist, `pass_env`, and `env` are
+    /// passed, so API keys/tokens in the parent environment are not exposed
+    /// to third-party MCP servers). Ignored for HTTP servers.
+    #[serde(default)]
+    pub inherit_env: bool,
+    /// Names of parent environment variables to forward to a stdio MCP server
+    /// when `inherit_env = false` (missing variables are skipped). Ignored for
+    /// HTTP servers.
+    #[serde(default)]
+    pub pass_env: Vec<String>,
     /// Working directory for a stdio MCP server. Relative paths resolve
     /// against the directory `tessera` is started in.
     #[serde(default)]
@@ -359,14 +370,21 @@ fn mcp_entry_valid(s: &McpServerEntry) -> bool {
     (has_cmd ^ has_url)
         && (!has_url || url.starts_with("http://") || url.starts_with("https://"))
         && s.env.iter().all(|(k, v)| mcp_env_entry_valid(k, v))
+        && s.pass_env.iter().all(|n| mcp_env_key_valid(n))
         && !s.cwd.as_deref().map(|c| c.contains('\0')).unwrap_or(false)
 }
 
-/// An extra MCP environment variable is valid when the key is non-empty and
-/// neither key nor value contains a NUL byte; `=` is forbidden in keys (the
-/// OS convention `KEY=VALUE` cannot represent it unambiguously).
+/// An environment variable *name* is valid when it is non-empty and contains
+/// neither `=` (the OS convention `KEY=VALUE` cannot represent it
+/// unambiguously) nor a NUL byte.
+fn mcp_env_key_valid(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0')
+}
+
+/// An extra MCP environment variable is valid when the key is valid and the
+/// value contains no NUL byte.
 fn mcp_env_entry_valid(key: &str, value: &str) -> bool {
-    !key.is_empty() && !key.contains('=') && !key.contains('\0') && !value.contains('\0')
+    mcp_env_key_valid(key) && !value.contains('\0')
 }
 
 /// Resolve the user config directory:
@@ -568,6 +586,11 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
             } else if let Some((k, _)) = srv.env.iter().find(|(k, v)| !mcp_env_entry_valid(k, v)) {
                 warnings.push(format!(
                     "mcp.servers[{i}] (`{}`): invalid env entry `{k}` (key must be non-empty without `=`; no NUL bytes) — server ignored",
+                    srv.name
+                ));
+            } else if let Some(k) = srv.pass_env.iter().find(|k| !mcp_env_key_valid(k)) {
+                warnings.push(format!(
+                    "mcp.servers[{i}] (`{}`): invalid pass_env name `{k}` (must be non-empty without `=`; no NUL bytes) — server ignored",
                     srv.name
                 ));
             } else if srv.cwd.as_deref().map(|c| c.contains('\0')).unwrap_or(false) {
@@ -1051,6 +1074,51 @@ mod tests {
             "{:?}",
             eff.warnings
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_inherit_env_and_pass_env_parse_with_safe_defaults_and_validation() {
+        let root = tmp("mcp_env_policy");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            user_config_path(&cfg_dir),
+            "[[mcp.servers]]\nname = \"trusted\"\ncommand = \"mcp-a\"\ninherit_env = true\npass_env = [\"GITHUB_TOKEN\", \"HTTPS_PROXY\"]\n[[mcp.servers]]\nname = \"default\"\ncommand = \"mcp-b\"\n",
+        )
+        .unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        let servers = eff.mcp_servers();
+        assert_eq!(servers.len(), 2, "{servers:?}");
+        assert_eq!(servers[0].name, "trusted");
+        assert!(servers[0].inherit_env, "inherit_env = true must parse");
+        assert_eq!(
+            servers[0].pass_env,
+            vec!["GITHUB_TOKEN".to_string(), "HTTPS_PROXY".to_string()],
+            "pass_env list must parse"
+        );
+        assert!(!servers[1].inherit_env, "inherit_env defaults to false (no full env inheritance)");
+        assert!(servers[1].pass_env.is_empty(), "pass_env defaults to empty");
+
+        // Invalid pass_env names (empty, contains `=`, contains NUL) reject the server.
+        std::fs::write(
+            user_config_path(&cfg_dir),
+            "[[mcp.servers]]\nname = \"eq\"\ncommand = \"x\"\npass_env = [\"A=B\"]\n[[mcp.servers]]\nname = \"empty\"\ncommand = \"x\"\npass_env = [\"\"]\n[[mcp.servers]]\nname = \"nul\"\ncommand = \"x\"\npass_env = [\"A\\u0000B\"]\n",
+        )
+        .unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.mcp_servers().is_empty(), "{:?}", eff.mcp_servers());
+        for srv in ["eq", "empty", "nul"] {
+            assert!(
+                eff.warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("`{srv}`")) && w.contains("invalid pass_env name")),
+                "missing warning for `{srv}`: {:?}",
+                eff.warnings
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

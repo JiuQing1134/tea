@@ -54,6 +54,8 @@ impl FakeHttp {
             timeout_ms: Some(timeout_ms),
             allow_tools: None,
             env: Default::default(),
+            inherit_env: false,
+            pass_env: vec![],
             cwd: None,
         }
     }
@@ -249,6 +251,8 @@ async fn stdio_tools_list_changed_hot_updates_shared_registry() {
         timeout_ms: Some(5000),
         allow_tools: None,
         env: Default::default(),
+        inherit_env: false,
+        pass_env: vec![],
         cwd: None,
     };
     let session = Arc::new(McpSession::connect(&cfg).await.expect("stdio connect"));

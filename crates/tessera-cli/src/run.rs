@@ -136,7 +136,12 @@ pub(crate) struct PluginWiring {
 /// Same rule as `tessera_config`'s MCP env validation: non-empty key, no `=`
 /// in the key, no NUL bytes in key or value.
 fn plugin_mcp_env_entry_valid(key: &str, value: &str) -> bool {
-    !key.is_empty() && !key.contains('=') && !key.contains('\0') && !value.contains('\0')
+    plugin_mcp_env_key_valid(key) && !value.contains('\0')
+}
+
+/// Valid environment variable *name* (for `env` keys and `pass_env` entries).
+fn plugin_mcp_env_key_valid(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
 #[derive(serde::Deserialize)]
@@ -158,6 +163,13 @@ struct PluginMcpEntry {
     /// Extra environment variables for the spawned stdio server.
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
+    /// Inherit the full parent environment (default `false`: only a baseline
+    /// allowlist + `pass_env` + `env` reach the server).
+    #[serde(default)]
+    inherit_env: bool,
+    /// Parent environment variable names to forward when `inherit_env` is false.
+    #[serde(default)]
+    pass_env: Vec<String>,
     /// Working directory for the spawned stdio server; a relative path is
     /// resolved against the plugin's own directory (`<config_dir>/plugins/<plugin>/`).
     #[serde(default)]
@@ -235,6 +247,12 @@ pub(crate) fn plugin_wiring(config_dir: &std::path::Path) -> PluginWiring {
             ));
             continue;
         }
+        if let Some(key) = entry.pass_env.iter().find(|k| !plugin_mcp_env_key_valid(k)) {
+            out.mcp_warnings.push(format!(
+                "plugin `{plugin}` MCP server `{name}` skipped: invalid pass_env name `{key}` (must be non-empty without `=`; no NUL bytes)"
+            ));
+            continue;
+        }
         let cwd = match entry.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             None => None,
             Some(c) if c.contains('\0') => {
@@ -267,6 +285,8 @@ pub(crate) fn plugin_wiring(config_dir: &std::path::Path) -> PluginWiring {
             timeout_ms: entry.timeout_ms,
             allow_tools: entry.allow_tools,
             env: entry.env,
+            inherit_env: entry.inherit_env,
+            pass_env: entry.pass_env,
             cwd,
         });
     }
@@ -319,6 +339,8 @@ fn mcp_server_configs_in(
             timeout_ms: s.timeout_ms,
             allow_tools: s.allow_tools,
             env: s.env,
+            inherit_env: s.inherit_env,
+            pass_env: s.pass_env,
             cwd: s
                 .cwd
                 .as_deref()
@@ -819,6 +841,153 @@ pub(crate) fn resolve_session_path(cwd: &std::path::Path, session: &str) -> anyh
             "session `{session}` not found under {}",
             cwd.join(".tessera/sessions").display()
         )
+    }
+}
+
+pub enum TaintAction {
+    Status { session: Option<String>, json: bool },
+    Clear { session: Option<String>, reason: Option<String>, json: bool },
+}
+
+pub struct TaintArgs {
+    pub cmd: TaintAction,
+    pub cwd: Option<PathBuf>,
+}
+
+/// Most recently modified `events.jsonl` under `<cwd>/.tessera/sessions`.
+fn latest_session_events(cwd: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let root = cwd.join(".tessera/sessions");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            let path = entry.path().join("events.jsonl");
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let t = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
+                    best = Some((t, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+        .ok_or_else(|| anyhow::anyhow!("no sessions found under {}", root.display()))
+}
+
+/// Taint state derived from the event log: the LAST `taint/raised` or
+/// `taint/cleared` event decides. `None` = not tainted.
+fn taint_from_log(log: &EventLog) -> Option<serde_json::Value> {
+    let ev = log
+        .events()
+        .iter()
+        .rev()
+        .find(|e| e.kind == "taint/raised" || e.kind == "taint/cleared")?;
+    if ev.kind == "taint/cleared" {
+        None
+    } else {
+        Some(ev.data.clone())
+    }
+}
+
+/// `tessera taint status|clear`: inspect or append `taint/cleared` to a
+/// session's event log. Clearing takes effect the next time the session is
+/// resumed (a running process keeps its in-memory taint until then).
+pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
+    let cwd = match args.cwd {
+        Some(c) => c,
+        None => std::env::current_dir()?,
+    };
+    match args.cmd {
+        TaintAction::Status { session, json } => {
+            let path = match session {
+                Some(s) => resolve_session_path(&cwd, &s)?,
+                None => latest_session_events(&cwd)?,
+            };
+            let log = EventLog::replay(&path)?;
+            let state = taint_from_log(&log);
+            let tainted = state.is_some();
+            let source = state
+                .as_ref()
+                .and_then(|d| d.get("source"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let detail = state
+                .as_ref()
+                .and_then(|d| d.get("detail"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "session": log.session_id,
+                        "path": path.display().to_string(),
+                        "tainted": tainted,
+                        "source": source,
+                        "detail": detail,
+                        "events": log.events().len(),
+                    })
+                );
+            } else if tainted {
+                println!(
+                    "tainted: {} (source: {}{})",
+                    log.session_id,
+                    source.as_deref().unwrap_or("unknown"),
+                    detail
+                        .as_deref()
+                        .map(|d| format!(", detail: {d}"))
+                        .unwrap_or_default()
+                );
+                println!("path: {}", path.display());
+                println!("clear with: tessera taint clear --session {}", log.session_id);
+            } else {
+                println!("not tainted: {} ({} events)", log.session_id, log.events().len());
+                println!("path: {}", path.display());
+            }
+            Ok(0)
+        }
+        TaintAction::Clear { session, reason, json } => {
+            let path = match session {
+                Some(s) => resolve_session_path(&cwd, &s)?,
+                None => latest_session_events(&cwd)?,
+            };
+            let mut log = EventLog::replay(&path)?;
+            let was_tainted = taint_from_log(&log).is_some();
+            let reason = reason
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| "user cleared via CLI".to_string());
+            let ev = log.emit(
+                "taint/cleared",
+                serde_json::json!({
+                    "reason": reason,
+                    "by": "cli",
+                    "was_tainted": was_tainted,
+                }),
+            );
+            let seq = ev.seq;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "session": log.session_id,
+                        "path": path.display().to_string(),
+                        "cleared": true,
+                        "was_tainted": was_tainted,
+                        "reason": reason,
+                        "seq": seq,
+                    })
+                );
+            } else {
+                println!(
+                    "taint cleared for {} ({}): {}",
+                    log.session_id,
+                    if was_tainted { "was tainted" } else { "was not tainted" },
+                    reason
+                );
+                println!("path: {} (event seq {seq})", path.display());
+                println!("takes effect the next time this session is resumed");
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -1507,6 +1676,9 @@ pub async fn mcp(args: McpArgs) -> anyhow::Result<i32> {
                     "server": session.name,
                     "connected": true,
                     "server_info": session.server_info,
+                    "inherit_env": cfg.inherit_env,
+                    "pass_env": cfg.pass_env,
+                    "env_keys": cfg.env.keys().cloned().collect::<Vec<_>>(),
                     "tools": tools,
                 }));
                 session.shutdown().await;
@@ -1517,6 +1689,9 @@ pub async fn mcp(args: McpArgs) -> anyhow::Result<i32> {
                     "server": cfg.name,
                     "connected": false,
                     "error": e,
+                    "inherit_env": cfg.inherit_env,
+                    "pass_env": cfg.pass_env,
+                    "env_keys": cfg.env.keys().cloned().collect::<Vec<_>>(),
                     "tools": [],
                 }));
             }
@@ -1664,9 +1839,20 @@ pub async fn balance(args: BalanceArgs) -> anyhow::Result<i32> {
 /// values — they may hold secrets) and the configured working directory.
 fn mcp_env_cwd_summary(
     env: &std::collections::BTreeMap<String, String>,
+    inherit_env: bool,
+    pass_env: &[String],
     cwd: Option<&std::path::Path>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if inherit_env {
+        parts.push("inherits full parent env".to_string());
+    } else {
+        parts.push("env: baseline only".to_string());
+    }
+    if !pass_env.is_empty() {
+        let names: Vec<&str> = pass_env.iter().map(String::as_str).collect();
+        parts.push(format!("pass_env: {}", names.join(", ")));
+    }
     if !env.is_empty() {
         let keys: Vec<&str> = env.keys().map(String::as_str).collect();
         parts.push(format!("env keys: {}", keys.join(", ")));
@@ -1674,11 +1860,7 @@ fn mcp_env_cwd_summary(
     if let Some(dir) = cwd {
         parts.push(format!("cwd: {}", dir.display()));
     }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", parts.join("; "))
-    }
+    format!(" [{}]", parts.join("; "))
 }
 
 pub fn doctor() -> anyhow::Result<i32> {
@@ -1826,7 +2008,7 @@ pub fn doctor() -> anyhow::Result<i32> {
                     s.name,
                     s.command,
                     s.args.join(" "),
-                    mcp_env_cwd_summary(&s.env, cwd)
+                    mcp_env_cwd_summary(&s.env, s.inherit_env, &s.pass_env, cwd)
                 );
             }
         }
@@ -1885,7 +2067,7 @@ pub fn doctor() -> anyhow::Result<i32> {
                 cfg.name,
                 cfg.command,
                 cfg.args.join(" "),
-                mcp_env_cwd_summary(&cfg.env, cfg.cwd.as_deref())
+                mcp_env_cwd_summary(&cfg.env, cfg.inherit_env, &cfg.pass_env, cfg.cwd.as_deref())
             ));
         }
     }
@@ -2174,8 +2356,14 @@ mod tests {
             "second",
             r#"{
               "name": "second", "version": "1.0.0", "description": "second plugin",
-              "mcp": [{"name": "pfake2", "command": "plugin2-pfake", "args": ["--stdio"]}]
+              "mcp": [{"name": "pfake2", "command": "plugin2-pfake", "args": ["--stdio"], "inherit_env": true, "pass_env": ["GITHUB_TOKEN", "HTTPS_PROXY"]}]
             }"#,
+        );
+        // An invalid pass_env name skips that plugin MCP entry with a warning.
+        write_plugin(
+            &cfg,
+            "badpass",
+            r#"{"name":"badpass","mcp":[{"name":"badenvpass","command":"x","pass_env":["A=B"]}]}"#,
         );
         // A plugin whose manifest fails validation is skipped as a whole
         // (empty hook command) and contributes nothing.
@@ -2196,10 +2384,18 @@ mod tests {
         assert_eq!(mcp_names, vec!["pfake", "httpfake", "pfake2"], "{mcp_names:?}");
         assert!(wiring.mcp[1].url.as_deref() == Some("http://127.0.0.1:1/mcp") && wiring.mcp[1].command.is_empty());
         assert_eq!(wiring.mcp[2].args, vec!["--stdio".to_string()]);
-        assert_eq!(wiring.mcp_warnings.len(), 3, "{:?}", wiring.mcp_warnings);
+        assert!(!wiring.mcp[0].inherit_env && wiring.mcp[0].pass_env.is_empty(), "inherit_env defaults to false");
+        assert!(wiring.mcp[2].inherit_env, "plugin inherit_env must pass through");
+        assert_eq!(wiring.mcp[2].pass_env, vec!["GITHUB_TOKEN".to_string(), "HTTPS_PROXY".to_string()]);
+        assert_eq!(wiring.mcp_warnings.len(), 4, "{:?}", wiring.mcp_warnings);
         assert!(wiring.mcp_warnings.iter().any(|w| w.contains("`badboth`") && w.contains("exactly one")));
         assert!(wiring.mcp_warnings.iter().any(|w| w.contains("empty name")));
         assert!(wiring.mcp_warnings.iter().any(|w| w.contains("invalid entry")));
+        assert!(
+            wiring.mcp_warnings.iter().any(|w| w.contains("invalid pass_env name `A=B`")),
+            "{:?}",
+            wiring.mcp_warnings
+        );
         assert!(wiring.mcp_labels.iter().all(|l| l.starts_with("plugin:")));
 
         // Config hooks come first, then the plugin hook.
@@ -2213,6 +2409,8 @@ mod tests {
         let names: Vec<&str> = mcps.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["pfake", "httpfake", "pfake2"], "{names:?}");
         assert_eq!(mcps[0].command, "user-pfake");
+        assert!(!mcps[0].inherit_env && mcps[0].pass_env.is_empty());
+        assert!(mcps[2].inherit_env && mcps[2].pass_env.len() == 2, "plugin env policy must reach McpServerConfig");
 
         // The plugin's pre_tool hook (matcher `shell`, command `exit 2`) really
         // blocks shell calls through the shared hook runner and ignores others.
@@ -2244,7 +2442,7 @@ mod tests {
         let (root, ws, cfg) = plugin_wiring_root("envcwd");
         std::fs::write(
             cfg.join("config.toml"),
-            "[[mcp.servers]]\nname = \"cfgmcp\"\ncommand = \"cfg-cmd\"\ncwd = \"tools/server\"\n[mcp.servers.env]\nCFG_KEY = \"cfg-secret\"\n",
+            "[[mcp.servers]]\nname = \"cfgmcp\"\ncommand = \"cfg-cmd\"\ncwd = \"tools/server\"\ninherit_env = true\npass_env = [\"CFG_PASS\"]\n[mcp.servers.env]\nCFG_KEY = \"cfg-secret\"\n",
         )
         .unwrap();
         let abs_dir = std::env::temp_dir().join("tessera_abs_mcp_dir");
@@ -2294,16 +2492,26 @@ mod tests {
         let cfgmcp = mcps.iter().find(|m| m.name == "cfgmcp").expect("cfgmcp");
         assert_eq!(cfgmcp.env.get("CFG_KEY").map(String::as_str), Some("cfg-secret"));
         assert_eq!(cfgmcp.cwd.as_deref(), Some(std::path::Path::new("tools/server")));
+        assert!(cfgmcp.inherit_env, "config inherit_env must pass through");
+        assert_eq!(cfgmcp.pass_env, vec!["CFG_PASS".to_string()]);
         let psrv2 = mcps.iter().find(|m| m.name == "psrv").expect("psrv in merged configs");
         assert_eq!(psrv2.cwd.as_deref(), Some(want_cwd.as_path()));
         assert_eq!(psrv2.env.get("PLUGIN_TOKEN").map(String::as_str), Some("s3cret-value"));
+        assert!(!psrv2.inherit_env && psrv2.pass_env.is_empty(), "plugin defaults: no inheritance, no pass_env");
 
-        // Doctor/`mcp list` summary shows env key names only (never values) + cwd.
-        let summary = mcp_env_cwd_summary(&psrv.env, psrv.cwd.as_deref());
+        // Doctor/`mcp list` summary shows the env policy, env key names only
+        // (never values) and cwd.
+        let summary = mcp_env_cwd_summary(&psrv.env, psrv.inherit_env, &psrv.pass_env, psrv.cwd.as_deref());
+        assert!(summary.contains("env: baseline only"), "{summary}");
         assert!(summary.contains("env keys: PLUGIN_MODE, PLUGIN_TOKEN"), "{summary}");
         assert!(summary.contains("cwd:"), "{summary}");
         assert!(!summary.contains("s3cret-value"), "diagnostics must never print env values: {summary}");
-        assert_eq!(mcp_env_cwd_summary(&Default::default(), None), "");
+        let cfg_summary = mcp_env_cwd_summary(&cfgmcp.env, cfgmcp.inherit_env, &cfgmcp.pass_env, cfgmcp.cwd.as_deref());
+        assert!(cfg_summary.contains("inherits full parent env"), "{cfg_summary}");
+        assert!(cfg_summary.contains("pass_env: CFG_PASS"), "{cfg_summary}");
+        assert!(cfg_summary.contains("env keys: CFG_KEY"), "{cfg_summary}");
+        assert!(!cfg_summary.contains("cfg-secret"), "diagnostics must never print env values: {cfg_summary}");
+        assert_eq!(mcp_env_cwd_summary(&Default::default(), false, &[], None), " [env: baseline only]");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

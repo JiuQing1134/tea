@@ -31,28 +31,113 @@ fn display(spec: &CmdSpec) -> String {
     }
 }
 
-async fn run_one(spec: &CmdSpec, cwd: &std::path::Path, timeout_ms: u64) -> (Option<i32>, String, u64, bool) {
-    let started = Instant::now();
-    let mut cmd = if spec.shell {
-        if cfg!(windows) {
-            let mut c = tokio::process::Command::new("cmd");
-            c.arg("/C").arg(spec.args.join(" "));
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.arg("-c").arg(spec.args.join(" "));
-            c
+#[cfg(windows)]
+fn windows_quote(s: &str) -> String {
+    if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c == '"') {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in s.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(c);
+                backslashes = 0;
+            }
         }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn build_verify_command(
+    spec: &CmdSpec,
+    workspace: &std::path::Path,
+    mode: crate::sandbox::SandboxMode,
+) -> tokio::process::Command {
+    use crate::sandbox::{lowbox_helper_args, lowbox_helper_exe, SandboxMode};
+    if matches!(mode, SandboxMode::Lowbox) {
+        let raw = if spec.shell {
+            format!("cmd.exe /C {}", spec.args.join(" "))
+        } else {
+            let mut raw = windows_quote(&spec.program);
+            for a in &spec.args {
+                raw.push(' ');
+                raw.push_str(&windows_quote(a));
+            }
+            raw
+        };
+        let mut c = tokio::process::Command::new(lowbox_helper_exe());
+        c.args(lowbox_helper_args(workspace, &raw));
+        return c;
+    }
+    if spec.shell {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(spec.args.join(" "));
+        c
     } else {
         let mut c = tokio::process::Command::new(&spec.program);
         c.args(&spec.args);
         c
-    };
+    }
+}
+
+#[cfg(not(windows))]
+fn build_verify_command(
+    spec: &CmdSpec,
+    _workspace: &std::path::Path,
+    _mode: crate::sandbox::SandboxMode,
+) -> tokio::process::Command {
+    if spec.shell {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg(spec.args.join(" "));
+        c
+    } else {
+        let mut c = tokio::process::Command::new(&spec.program);
+        c.args(&spec.args);
+        c
+    }
+}
+
+async fn run_one(
+    spec: &CmdSpec,
+    cwd: &std::path::Path,
+    workspace: &std::path::Path,
+    timeout_ms: u64,
+) -> (Option<i32>, String, u64, bool) {
+    let started = Instant::now();
+    let mode = crate::sandbox::sandbox_mode_from_env();
+    let mut cmd = build_verify_command(spec, workspace, mode);
     cmd.current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // Same secret-scrubbing environment allowlist as the shell tool: verify
+    // commands (and build scripts/tests they launch) must not see provider keys.
+    crate::shell::apply_restricted_env(&mut cmd);
+    #[cfg(windows)]
+    if mode == crate::sandbox::SandboxMode::Lowbox {
+        let tmp = crate::sandbox::lowbox_tmp_dir(workspace);
+        cmd.env("TEMP", &tmp).env("TMP", &tmp);
+    }
+    #[cfg(not(windows))]
+    let _ = (mode, workspace);
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -218,7 +303,7 @@ impl Tool for VerifyTool {
         let mut any_timeout = false;
 
         for (i, spec) in specs.iter().enumerate() {
-            let (code, output, ms, timed_out) = run_one(spec, &ctx.cwd, timeout_ms).await;
+            let (code, output, ms, timed_out) = run_one(spec, &ctx.cwd, &ctx.cwd, timeout_ms).await;
             let ok = code == Some(0) && !timed_out;
             if ok {
                 passed += 1;

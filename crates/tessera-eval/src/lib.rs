@@ -1352,6 +1352,110 @@ async fn background_job_streams_and_waits() -> Result<String, String> {
     }
 }
 
+struct AutoVerifyStub {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl tessera_tools::tool::Tool for AutoVerifyStub {
+    fn spec(&self) -> tessera_protocol::ToolSpec {
+        tessera_protocol::ToolSpec {
+            name: "verify".into(),
+            description: "deterministic verify stub for auto-verify eval".into(),
+            schema: serde_json::json!({"type": "object", "properties": {}}),
+            read_only: true,
+            parallel_safe: false,
+            irreversible: false,
+        }
+    }
+    async fn execute(
+        &self,
+        call: &tessera_protocol::ToolCall,
+        _ctx: &ToolCtx,
+    ) -> tessera_protocol::ToolResult {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            let mut r = tessera_protocol::ToolResult::error(
+                &call.id,
+                "FAILED tests/test_app.py::test_auto_verify - assertion failed",
+            );
+            r.exit_code = Some(1);
+            r
+        } else {
+            let mut r = tessera_protocol::ToolResult::ok(&call.id, "1 passed in 0.01s");
+            r.exit_code = Some(0);
+            r
+        }
+    }
+}
+
+async fn auto_verify_runs_by_default_and_fails_back_until_pass() -> Result<String, String> {
+    let dir = temp_dir("auto_verify");
+    let requests: Arc<Mutex<Vec<ModelRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn Provider> = Arc::new(RecordingProvider {
+        inner: MockProvider::new(vec![
+            MockProvider::tool_call(
+                "w1",
+                "write",
+                serde_json::json!({"path": "a.txt", "content": "hello\n"}),
+            ),
+            MockProvider::text("done"),
+            MockProvider::text("fixed"),
+        ]),
+        requests: requests.clone(),
+    });
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+    registry.register_shared(Arc::new(AutoVerifyStub { calls: calls.clone() }));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_eval_auto_verify")));
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+    let r = Runner::new(provider, registry, log.clone(), ctx);
+    // Default RunConfig: verify_gate is on and the model never calls `verify`.
+    let cfg = RunConfig::new("mock");
+    let out = r.run_turn("create a.txt", &cfg, CancellationToken::new()).await;
+    let mut problems = Vec::new();
+    if !matches!(out, RunOutcome::Finished { ref text } if text == "fixed") {
+        problems.push(format!("unexpected outcome {out:?}"));
+    }
+    let n_calls = calls.load(std::sync::atomic::Ordering::SeqCst);
+    if n_calls != 2 {
+        problems.push(format!("expected 2 harness auto-verify runs, got {n_calls}"));
+    }
+    {
+        let log = log.lock().unwrap();
+        let autos: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/auto").collect();
+        if autos.len() != 2 || autos[0].data["passed"] != false || autos[1].data["passed"] != true {
+            problems.push(format!("verify/auto events unexpected: {autos:?}"));
+        }
+        if log.events().iter().any(|e| e.kind == "verify/required") {
+            problems.push("generic verify-gate intercept should not fire when auto-verify handles it".into());
+        }
+        match log.events().iter().rev().find(|e| e.kind == "turn/ended") {
+            Some(ended) if ended.data["verified"] == "passed" => {}
+            Some(ended) => problems.push(format!("expected verified=passed, got {}", ended.data["verified"])),
+            None => problems.push("turn/ended missing".into()),
+        }
+    }
+    {
+        let reqs = requests.lock().unwrap();
+        let fed_back = reqs.iter().any(|r| {
+            r.messages.iter().any(|m| {
+                let t = m.text();
+                t.contains("[auto-verify]") && t.contains("test_auto_verify")
+            })
+        });
+        if !fed_back {
+            problems.push("failure output was not fed back to the model as [auto-verify]".into());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if problems.is_empty() {
+        Ok("harness auto-ran verify by default: failure fed back as [auto-verify], second run passed -> verified=passed".into())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
 pub async fn run_all() -> EvalReport {
     let outcomes: Vec<(&str, Result<String, String>)> = vec![
         ("edit_without_read_rejected", edit_without_read_rejected().await),
@@ -1374,6 +1478,7 @@ pub async fn run_all() -> EvalReport {
         ("apply_patch_atomic_multi_file_patch", apply_patch_atomic_multi_file_patch().await),
         ("memory_curated_into_prompt_and_taint_protected", memory_curated_into_prompt_and_taint_protected().await),
         ("background_job_streams_and_waits", background_job_streams_and_waits().await),
+        ("auto_verify_runs_by_default_and_fails_back_until_pass", auto_verify_runs_by_default_and_fails_back_until_pass().await),
     ];
     let mut results = Vec::new();
     for (name, res) in outcomes {
@@ -1394,6 +1499,6 @@ mod tests {
     async fn all_mock_scenarios_pass() {
         let report = run_all().await;
         assert!(report.all_passed(), "{}", report.to_markdown());
-        assert_eq!(report.results.len(), 20);
+        assert_eq!(report.results.len(), 21);
     }
 }

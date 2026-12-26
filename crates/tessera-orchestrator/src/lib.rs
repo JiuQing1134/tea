@@ -1392,6 +1392,17 @@ mod tests {
         max_concurrent: usize,
         approver: Arc<dyn TaskApprovalHandler>,
     ) -> Orchestrator {
+        build_with_verify(dir, provider, policy_mode, max_concurrent, approver, verify_cmd())
+    }
+
+    fn build_with_verify(
+        dir: &Path,
+        provider: Arc<dyn Provider>,
+        policy_mode: PolicyMode,
+        max_concurrent: usize,
+        approver: Arc<dyn TaskApprovalHandler>,
+        verify_commands: Vec<String>,
+    ) -> Orchestrator {
         let registry = Arc::new(tessera_tools::default_registry(dir.join(".tessera/artifacts")));
         let policy = Arc::new(PolicyEngine::new(dir, policy_mode, vec![]));
         let mut run_cfg = RunConfig::new("mock");
@@ -1407,7 +1418,7 @@ mod tests {
             grant_sink: None,
             hooks: None,
             verifier_model: None,
-            verify_commands: verify_cmd(),
+            verify_commands,
             run_cfg,
             max_concurrent,
             approver,
@@ -1540,22 +1551,37 @@ mod tests {
     async fn unverified_change_is_reported_as_risk() {
         let dir = temp_dir("unverified");
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
-        // Edits the file, then tries to finish without verify: the verify gate
-        // intercepts once; the model still refuses to verify and finishes.
+        // Round 10: the harness itself runs `verify` after edits (up to twice)
+        // and feeds failures back; here the configured verify command fails,
+        // the model keeps claiming done, the generic gate intercepts once more,
+        // the model still refuses to verify, and the task finishes with FAIL
+        // evidence + explicit unverified/failed risks in the report.
         let script = vec![
             MockProvider::tool_call("c1", "read", json!({"path": "a.txt"})),
             MockProvider::tool_call("c2", "write", json!({"path": "a.txt", "content": "two\n"})),
             MockProvider::text("done without verify"),
             MockProvider::text("still done"),
+            MockProvider::text("final without verify"),
+            MockProvider::text("refusing to verify"),
         ];
-        let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let failing_verify = vec![if cfg!(windows) { "cmd /C exit 3".to_string() } else { "exit 3".to_string() }];
+        let orch = build_with_verify(
+            &dir,
+            Arc::new(MockProvider::new(script)),
+            PolicyMode::FullAccess,
+            2,
+            Arc::new(DenyAllApprover),
+            failing_verify,
+        );
         let task = orch.dispatch(None, Some("Notes"), "Rewrite a.txt", None).unwrap();
         assert_eq!(orch.get_item(&task.item_id).unwrap().title, "Notes");
         let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
         let report = done.report.unwrap();
         assert!(report.files.iter().any(|f| f.ends_with("a.txt")));
-        assert!(report.verification.is_empty());
+        assert_eq!(report.verification.len(), 2, "two auto-verify failures expected: {:?}", report.verification);
+        assert!(report.verification.iter().all(|v| v.starts_with("FAIL verify:")), "{:?}", report.verification);
         assert!(report.risks.iter().any(|r| r.contains("unverified")), "{:?}", report.risks);
+        assert!(report.risks.iter().any(|r| r.contains("last verification failed")), "{:?}", report.risks);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

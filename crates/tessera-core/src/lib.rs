@@ -3,6 +3,7 @@ pub mod attempt;
 pub mod budget;
 pub mod dispatch;
 pub mod hooks;
+pub mod injection;
 pub mod kernel;
 pub mod planner;
 pub mod subagent;

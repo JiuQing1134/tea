@@ -25,10 +25,14 @@
 //! - Server→client requests (`ping`, `roots/list`) get a minimal response,
 //!   everything else gets JSON-RPC `-32601`.
 //! - Large outputs are truncated inline and spilled to an artifact handle.
-//! - Inherited environment (stdio): MCP servers are configured by the user (or
-//!   by a *trusted* project config), the same trust level as the shell tool.
-//!   `env` adds/overrides environment variables and `cwd` sets the working
-//!   directory of the spawned stdio process.
+//! - Child environment (stdio): by default a spawned MCP server does **not**
+//!   inherit the full parent environment. It gets a minimal baseline allowlist
+//!   ([`BASELINE_ENV_VARS`]: `PATH`, `TEMP`/`TMP`, `HOME`/`USERPROFILE`,
+//!   `SYSTEMROOT`, … — never API keys or tokens), plus names listed in
+//!   `pass_env`, plus explicit `env` values (which always win). Set
+//!   `inherit_env = true` to restore full inheritance. `cwd` sets the working
+//!   directory of the spawned stdio process. These fields are ignored for
+//!   HTTP servers.
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -59,6 +63,60 @@ pub const BREAKER_THRESHOLD: u32 = 3;
 pub const BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Environment variables from the parent process that a stdio MCP server
+/// receives when `inherit_env` is `false` (the default). Everything else —
+/// API keys, tokens, proxy credentials, arbitrary secrets — is dropped.
+/// Missing variables are skipped; Windows-only names are listed on Windows.
+pub fn baseline_env_vars() -> &'static [&'static str] {
+    if cfg!(windows) {
+        BASELINE_WINDOWS
+    } else {
+        BASELINE_COMMON
+    }
+}
+
+const BASELINE_COMMON: &[&str] = &[
+    "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME",
+    "SHELL",
+];
+const BASELINE_WINDOWS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERNAME",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+
+/// Copy the parent's values for [`baseline_env_vars`] into `cmd`.
+fn forward_baseline_env(cmd: &mut tokio::process::Command) {
+    for name in baseline_env_vars() {
+        if let Some(val) = std::env::var_os(name) {
+            cmd.env(name, val);
+        }
+    }
+}
+
 /// OAuth 2.1 client settings for an HTTP MCP server (see [`oauth`]).
 #[derive(Debug, Clone, Default)]
 pub struct McpOAuthConfig {
@@ -84,10 +142,18 @@ pub struct McpServerConfig {
     pub timeout_ms: Option<u64>,
     pub allow_tools: Option<Vec<String>>,
     /// Extra environment variables for a stdio server process (merged over
-    /// the inherited environment; an entry overrides an inherited variable of
-    /// the same name). Ignored for HTTP servers. Values may hold secrets, so
+    /// the baseline allowlist; an entry overrides a baseline variable of the
+    /// same name). Ignored for HTTP servers. Values may hold secrets, so
     /// diagnostics should print key names only.
     pub env: BTreeMap<String, String>,
+    /// Inherit the full parent process environment (default `false`). When
+    /// `false`, the child only receives [`baseline_env_vars`], names listed
+    /// in `pass_env`, and `env` — so API keys such as `DEEPSEEK_API_KEY` are
+    /// not exposed to third-party MCP servers. Ignored for HTTP servers.
+    pub inherit_env: bool,
+    /// Names of parent environment variables to forward when `inherit_env`
+    /// is `false` (missing names are skipped). Ignored for HTTP servers.
+    pub pass_env: Vec<String>,
     /// Working directory for a stdio server process (`None` inherits the
     /// client's working directory). Ignored for HTTP servers.
     pub cwd: Option<PathBuf>,
@@ -758,6 +824,18 @@ fn spawn_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    // Default: do not leak the parent environment (API keys, tokens) to a
+    // stdio MCP server. Only the baseline allowlist, explicitly forwarded
+    // names, and configured `env` values reach the child.
+    if !cfg.inherit_env {
+        cmd.env_clear();
+        forward_baseline_env(&mut cmd);
+        for name in &cfg.pass_env {
+            if let Some(val) = std::env::var_os(name) {
+                cmd.env(name, val);
+            }
+        }
+    }
     for (key, value) in &cfg.env {
         cmd.env(key, value);
     }
@@ -1185,6 +1263,13 @@ impl McpSession {
             }
             if value.contains('\0') {
                 return Err(format!("MCP server `{name}` env `{key}` value contains a NUL byte"));
+            }
+        }
+        for var in &cfg.pass_env {
+            if var.is_empty() || var.contains('=') || var.contains('\0') {
+                return Err(format!(
+                    "MCP server `{name}` has an invalid pass_env name {var:?} (must be non-empty and contain no `=` or NUL)"
+                ));
             }
         }
         if let Some(dir) = &cfg.cwd {

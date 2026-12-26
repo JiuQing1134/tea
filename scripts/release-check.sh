@@ -47,7 +47,7 @@ export TESSERA_CONFIG_DIR="$TMPD/cfg"
 ( cd "$TMPD/ws" && "$BIN" run --provider mock --task "hello" --no-plan --no-verify | grep -q "mock done" )
 ( cd "$TMPD/ws" && "$BIN" doctor | grep -q "sandbox:" )
 ( cd "$TMPD/ws" && printf 'hello\n/status\n/quit\n' | "$BIN" tui --provider mock --no-plan --no-verify | grep -q "\[finished" )
-( cd "$TMPD/ws" && "$BIN" ab --provider mock --json | python -c "import json,sys; d=json.load(sys.stdin); assert len(d['arms'])==20 and d['repeat']==1, d" )
+( cd "$TMPD/ws" && "$BIN" ab --provider mock --json | python -c "import json,sys; d=json.load(sys.stdin); assert len(d['arms'])==28 and d['repeat']==1 and d['paired']['pairs']==14 and d['paired']['both_fail']==14, d" )
 set +e
 ( cd "$TMPD/ws" && env -u DEEPSEEK_API_KEY -u TESSERA_API_KEY -u OPENAI_API_KEY "$BIN" ab --provider deepseek >/dev/null 2>&1 )
 AB_CODE=$?

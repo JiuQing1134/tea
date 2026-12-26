@@ -47,7 +47,7 @@ const ENV_ALLOWLIST: &[&str] = &[
     "CARGO_TARGET_DIR",
 ];
 
-fn apply_restricted_env(cmd: &mut tokio::process::Command) {
+pub(crate) fn apply_restricted_env(cmd: &mut tokio::process::Command) {
     cmd.env_clear();
     for (k, v) in std::env::vars() {
         let keep = ENV_ALLOWLIST.iter().any(|a| {
@@ -65,24 +65,31 @@ fn apply_restricted_env(cmd: &mut tokio::process::Command) {
 
 /// Build the platform shell invocation. On Windows the command is appended
 /// with `raw_arg` so cmd.exe receives it verbatim (no MSVC-style escaping of
-/// quotes or operators). On Unix the sandbox is chosen by `TESSERA_SANDBOX`
-/// (see [`crate::sandbox::sandbox_mode_from_env`]):
+/// quotes or operators); with `TESSERA_SANDBOX=lowbox` it is instead routed
+/// through the hidden `__sandbox-exec` helper that launches cmd.exe under a
+/// Low-integrity restricted token (write jail bounded to `workspace`). On Unix
+/// the sandbox is chosen by `TESSERA_SANDBOX` (see
+/// [`crate::sandbox::sandbox_mode_from_env`]):
 /// - Linux: `bwrap` when installed (read-only root + rw workspace bind), else
 ///   Landlock filesystem confinement via `pre_exec` (read+execute everywhere,
 ///   write only workspace + temp dirs + `/dev` char devices).
 /// - macOS: `/usr/bin/sandbox-exec` with a Seatbelt profile when available.
-fn build_shell_command(command: &str, cwd: &std::path::Path) -> tokio::process::Command {
-    build_shell_command_with(command, cwd, crate::sandbox::sandbox_mode_from_env())
-}
-
 fn build_shell_command_with(
     command: &str,
     cwd: &std::path::Path,
+    workspace: &std::path::Path,
     mode: crate::sandbox::SandboxMode,
 ) -> tokio::process::Command {
     #[cfg(windows)]
     {
-        let _ = (cwd, mode);
+        use crate::sandbox::{lowbox_helper_args, lowbox_helper_exe, SandboxMode};
+        let _ = cwd;
+        if matches!(mode, SandboxMode::Lowbox) {
+            let raw = format!("cmd.exe /C {command}");
+            let mut c = tokio::process::Command::new(lowbox_helper_exe());
+            c.args(lowbox_helper_args(workspace, &raw));
+            return c;
+        }
         let mut c = tokio::process::Command::new("cmd");
         c.raw_arg("/C");
         c.raw_arg(command);
@@ -206,14 +213,24 @@ impl Tool for ShellTool {
             None => ctx.cwd.as_ref().clone(),
         };
         let started = Instant::now();
+        let mode = crate::sandbox::sandbox_mode_from_env();
 
-        let mut cmd = build_shell_command(&command, &cwd);
+        let mut cmd = build_shell_command_with(&command, &cwd, &ctx.cwd, mode);
         cmd.current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         apply_restricted_env(&mut cmd);
+        #[cfg(windows)]
+        if mode == crate::sandbox::SandboxMode::Lowbox {
+            // Low-integrity children cannot write to the user's %TEMP%: hand
+            // them a Low-labeled per-workspace temp dir instead.
+            let tmp = crate::sandbox::lowbox_tmp_dir(&ctx.cwd);
+            cmd.env("TEMP", &tmp).env("TMP", &tmp);
+        }
+        #[cfg(not(windows))]
+        let _ = mode;
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -589,6 +606,7 @@ mod tests {
         // work), then try to write $HOME (must fail under Landlock).
         let mut cmd = build_shell_command_with(
             "cat /etc/hostname > host.txt && echo ok > inside.txt && echo devnull > /dev/null && echo escaped > \"$HOME/tessera_landlock_escape_probe.txt\"",
+            ctx.cwd.as_path(),
             ctx.cwd.as_path(),
             crate::sandbox::SandboxMode::Landlock,
         );

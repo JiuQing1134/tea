@@ -20,6 +20,8 @@ fn fake_cfg(name: &str, timeout_ms: u64) -> McpServerConfig {
         timeout_ms: Some(timeout_ms),
         allow_tools: None,
         env: Default::default(),
+        inherit_env: false,
+        pass_env: vec![],
         cwd: None,
     }
 }
@@ -154,6 +156,8 @@ async fn timeouts_exit_errors_allow_filter_and_no_overwrite() {
         timeout_ms: Some(500),
         allow_tools: None,
         env: Default::default(),
+        inherit_env: false,
+        pass_env: vec![],
         cwd: None,
     };
     let err = McpSession::connect(&bad).await.err().expect("spawn must fail");
@@ -346,4 +350,75 @@ async fn configured_env_and_cwd_reach_the_stdio_server_process() {
     assert!(err.contains("NUL"), "{err}");
 
     let _ = std::fs::remove_dir_all(&workdir);
+}
+
+/// A stdio MCP server must not inherit parent secrets (API keys, tokens) by
+/// default; only a baseline allowlist is forwarded. `pass_env` forwards named
+/// variables and `env` always wins; `inherit_env = true` restores the old
+/// full-inheritance behavior.
+#[tokio::test]
+async fn stdio_env_is_scrubbed_by_default_and_controllable() {
+    let secret_var = "TESSERA_TEST_MCP_SECRET";
+    let sentinel = format!("sentinel-{}", std::process::id());
+    std::env::set_var(secret_var, &sentinel);
+
+    let base_cfg = |name: &str| {
+        let mut cfg = fake_cfg(name, 5000);
+        cfg.args = vec!["--env-tool".into()];
+        cfg
+    };
+    let get_env = |session: &McpSession, name: &'static str| {
+        let client = session.client.clone();
+        async move { client.call_tool("get_env", json!({"name": name})).await.unwrap() }
+    };
+
+    // (a) Default (`inherit_env: false`, no `pass_env`): the parent secret is
+    // not visible, while the baseline `PATH` is forwarded.
+    let session = McpSession::connect(&base_cfg("envdefault")).await.expect("connect default env");
+    assert_eq!(
+        get_env(&session, secret_var).await,
+        "(unset)",
+        "parent environment secret must not leak to a stdio MCP server by default"
+    );
+    let path = get_env(&session, "PATH").await;
+    assert!(path.trim() != "(unset)" && !path.trim().is_empty(), "baseline PATH must be forwarded, got {path:?}");
+    session.shutdown().await;
+
+    // (b) `inherit_env = true` restores full inheritance.
+    let mut cfg = base_cfg("envinherit");
+    cfg.inherit_env = true;
+    let session = McpSession::connect(&cfg).await.expect("connect inherit_env");
+    assert_eq!(get_env(&session, secret_var).await, sentinel, "inherit_env=true must restore full inheritance");
+    session.shutdown().await;
+
+    // (c) `pass_env` forwards named parent variables; explicit `env` is added
+    // and baseline `PATH` is still present.
+    let mut cfg = base_cfg("envpass");
+    cfg.pass_env = vec![secret_var.to_string()];
+    cfg.env.insert("FOO".to_string(), "bar".to_string());
+    let session = McpSession::connect(&cfg).await.expect("connect pass_env");
+    assert_eq!(get_env(&session, secret_var).await, sentinel, "pass_env variable must be forwarded");
+    assert_eq!(get_env(&session, "FOO").await, "bar", "explicit env value must reach the server");
+    assert!(get_env(&session, "PATH").await.trim() != "(unset)", "baseline PATH must survive pass_env");
+    session.shutdown().await;
+
+    // (d) Explicit `env` overrides a baseline variable; missing `pass_env`
+    // names are skipped without failing the spawn.
+    let mut cfg = base_cfg("envoverride");
+    cfg.pass_env = vec!["TESSERA_TEST_MCP_MISSING_XYZ".to_string()];
+    cfg.env.insert("PATH".to_string(), "CUSTOM_BASELINE_OVERRIDE".to_string());
+    cfg.env.insert("TESSERA_EXTRA".to_string(), "1".to_string());
+    let session = McpSession::connect(&cfg).await.expect("connect override");
+    assert_eq!(get_env(&session, "PATH").await, "CUSTOM_BASELINE_OVERRIDE", "env must override baseline vars");
+    assert_eq!(get_env(&session, "TESSERA_EXTRA").await, "1");
+    assert_eq!(get_env(&session, "TESSERA_TEST_MCP_MISSING_XYZ").await, "(unset)");
+    session.shutdown().await;
+
+    // Invalid pass_env names are rejected before spawning.
+    for bad_name in ["", "A=B", "A\u{0}B"] {
+        let mut cfg = base_cfg("badpass");
+        cfg.pass_env = vec![bad_name.to_string()];
+        let err = McpSession::connect(&cfg).await.err().expect("invalid pass_env name must fail");
+        assert!(err.contains("invalid pass_env name"), "{bad_name:?}: {err}");
+    }
 }

@@ -23,6 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum SandboxBackend {
     /// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
     WindowsJobObject,
+    /// Windows opt-in write jail (`TESSERA_SANDBOX=lowbox`): the command runs
+    /// under a restricted Low-integrity token, so it can only write to the
+    /// Low-labeled workspace (and a sandbox temp dir); reads and network are
+    /// not restricted. The process tree is still bounded by a Job Object.
+    WindowsLowbox,
     /// Linux: command is wrapped in `bwrap` (read-only `/`, rw bind of the
     /// workspace, private pid namespace, die-with-parent).
     LinuxBwrap,
@@ -42,6 +47,7 @@ impl SandboxBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             SandboxBackend::WindowsJobObject => "windows-job-object",
+            SandboxBackend::WindowsLowbox => "windows-lowbox",
             SandboxBackend::LinuxBwrap => "linux-bwrap",
             SandboxBackend::LinuxLandlock => "linux-landlock",
             SandboxBackend::MacOsSeatbelt => "macos-seatbelt",
@@ -52,7 +58,10 @@ impl SandboxBackend {
     pub fn note(self) -> &'static str {
         match self {
             SandboxBackend::WindowsJobObject => {
-                "kill-on-close Job Object bounds the whole process tree; env allowlist; not a filesystem/network sandbox"
+                "kill-on-close Job Object bounds the whole process tree; env allowlist; not a filesystem/network sandbox (set TESSERA_SANDBOX=lowbox for the opt-in write jail)"
+            }
+            SandboxBackend::WindowsLowbox => {
+                "low-integrity restricted token: writes only inside the Low-labeled workspace + sandbox temp dir (harness .tessera kept Medium), reads and network unrestricted, Job Object process-tree kill; env allowlist; opt-in via TESSERA_SANDBOX=lowbox"
             }
             SandboxBackend::LinuxBwrap => {
                 "bubblewrap: read-only rootfs, read-write workspace bind, private pid namespace, die-with-parent; network shared; env allowlist"
@@ -71,14 +80,16 @@ impl SandboxBackend {
 }
 
 /// Preferred sandbox mode for shell commands. `TESSERA_SANDBOX` overrides the
-/// automatic choice: `bwrap`, `landlock`, `seatbelt`, `none`/`off`, or unset
-/// = `auto` (bwrap on Linux when installed, else Landlock; Seatbelt on macOS).
+/// automatic choice: `bwrap`, `landlock`, `seatbelt`, `lowbox` (Windows write
+/// jail), `none`/`off`, or unset = `auto` (bwrap on Linux when installed, else
+/// Landlock; Seatbelt on macOS; Job Object only on Windows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxMode {
     Auto,
     Bwrap,
     Landlock,
     Seatbelt,
+    Lowbox,
     None,
 }
 
@@ -87,6 +98,7 @@ pub fn sandbox_mode_from_env() -> SandboxMode {
         Some("bwrap") => SandboxMode::Bwrap,
         Some("landlock") => SandboxMode::Landlock,
         Some("seatbelt") => SandboxMode::Seatbelt,
+        Some("lowbox") | Some("low") | Some("low-integrity") => SandboxMode::Lowbox,
         Some("none") | Some("off") => SandboxMode::None,
         _ => SandboxMode::Auto,
     }
@@ -95,7 +107,11 @@ pub fn sandbox_mode_from_env() -> SandboxMode {
 /// Sandbox backend compiled into this build.
 pub fn backend() -> SandboxBackend {
     if cfg!(windows) {
-        SandboxBackend::WindowsJobObject
+        if sandbox_mode_from_env() == SandboxMode::Lowbox {
+            SandboxBackend::WindowsLowbox
+        } else {
+            SandboxBackend::WindowsJobObject
+        }
     } else if cfg!(target_os = "linux") {
         if find_bwrap().is_some() {
             SandboxBackend::LinuxBwrap
@@ -267,6 +283,441 @@ pub fn seatbelt_launch(program: &str, args: &[String], workspace: &std::path::Pa
     let mut full = vec!["-p".to_string(), profile, program.to_string()];
     full.extend(args.iter().cloned());
     LaunchPlan::Wrapped { program: "/usr/bin/sandbox-exec".to_string(), args: full }
+}
+
+// ---------------------------------------------------------------------------
+// Windows low-integrity write jail (opt-in: `TESSERA_SANDBOX=lowbox`)
+// ---------------------------------------------------------------------------
+//
+// How it works (all unprivileged — no admin rights needed):
+// 1. The workspace directory gets an explicit `(WD,WO)` ACE for the current
+//    user (the owner has implicit WRITE_DAC) and a Low mandatory label
+//    `(OI)(CI)Low` applied recursively, so Low-integrity processes may write
+//    there; the harness `.tessera` directory is then re-labeled Medium so the
+//    sandboxed shell cannot tamper with session logs/artifacts.
+// 2. A per-workspace temp dir under `%TEMP%` is created and Low-labeled; it is
+//    handed to the child as `TEMP`/`TMP` (toolchains need a writable temp).
+// 3. A child is launched with `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)`
+//    + Low integrity level via `CreateProcessAsUserW`, inheriting the helper's
+//    std handles (pipes) and environment.
+// The lowbox is a *write jail*: writes outside the workspace are denied by the
+// Windows mandatory-integrity policy; reads and network are NOT restricted.
+
+/// Hex-encode bytes (lowercase) for the lowbox helper's `--cmdline-hex` arg.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decode hex produced by [`hex_encode`] (either case).
+pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let nib = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nib(pair[0])? << 4) | nib(pair[1])?);
+    }
+    Some(out)
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Per-workspace writable temp directory handed to lowbox children as
+/// `TEMP`/`TMP` (the helper creates and Low-labels it before spawning).
+pub fn lowbox_tmp_dir(workspace: &std::path::Path) -> std::path::PathBuf {
+    let hash = fnv1a64(workspace.to_string_lossy().as_bytes());
+    std::env::temp_dir().join(format!("tessera-sandbox-{hash:016x}"))
+}
+
+/// Arguments passed to the helper executable (the `tessera` binary itself or
+/// `TESSERA_SANDBOX_HELPER`) to run `raw_cmdline` inside the lowbox.
+pub fn lowbox_helper_args(workspace: &std::path::Path, raw_cmdline: &str) -> Vec<String> {
+    vec![
+        "__sandbox-exec".to_string(),
+        "--workspace".to_string(),
+        workspace.to_string_lossy().to_string(),
+        // Passed explicitly: the helper's own TEMP/TMP already point at this
+        // sandbox dir (set by the parent), so it must not recompute the path
+        // from its environment.
+        "--tmp".to_string(),
+        lowbox_tmp_dir(workspace).to_string_lossy().to_string(),
+        "--cmdline-hex".to_string(),
+        hex_encode(raw_cmdline.as_bytes()),
+    ]
+}
+
+/// Executable that implements the hidden `__sandbox-exec` helper mode.
+/// `TESSERA_SANDBOX_HELPER` overrides it (tests use the standalone helper
+/// binary); production uses the current executable (`tessera.exe`).
+pub fn lowbox_helper_exe() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("TESSERA_SANDBOX_HELPER") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("tessera"))
+}
+
+/// Entry point for the hidden `__sandbox-exec` helper mode. Returns `Some(exit
+/// code)` when the arguments start with `__sandbox-exec`, `None` otherwise
+/// (callers continue with their normal CLI handling).
+pub fn run_lowbox_helper_from_args<I>(args: I) -> Option<i32>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    if args.first().map(|a| a == "__sandbox-exec").unwrap_or(false) == false {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        Some(win_lowbox::run_helper(&args[1..]))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        eprintln!("__sandbox-exec (lowbox) is only supported on Windows");
+        Some(2)
+    }
+}
+
+#[cfg(windows)]
+mod win_lowbox {
+    use super::{hex_decode, lowbox_tmp_dir};
+    use std::ffi::{c_void, OsString};
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        AllocateAndInitializeSid, CreateRestrictedToken, DuplicateTokenEx, FreeSid, GetLengthSid,
+        GetTokenInformation, SetTokenInformation, SecurityImpersonation, TokenIntegrityLevel,
+        TokenPrimary, TokenUser, DISABLE_MAX_PRIVILEGE, SECURITY_MANDATORY_LABEL_AUTHORITY,
+        SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::SystemServices::{SECURITY_MANDATORY_LOW_RID, SE_GROUP_INTEGRITY};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess,
+        OpenProcessToken, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn last_err(what: &str) -> String {
+        unsafe { format!("{what} failed (Win32 error {})", GetLastError()) }
+    }
+
+    fn os(s: impl AsRef<std::ffi::OsStr>) -> OsString {
+        s.as_ref().to_os_string()
+    }
+
+    fn current_user_sid() -> Result<String, String> {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token) == 0 {
+                return Err(last_err("OpenProcessToken"));
+            }
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            let mut buf = vec![0u8; needed.max(1) as usize];
+            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut c_void, needed, &mut needed) == 0 {
+                CloseHandle(token);
+                return Err(last_err("GetTokenInformation(TokenUser)"));
+            }
+            let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_str: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(tu.User.Sid, &mut sid_str) == 0 {
+                CloseHandle(token);
+                return Err(last_err("ConvertSidToStringSidW"));
+            }
+            let len = (0..).take_while(|&i| *sid_str.add(i) != 0).count();
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str, len));
+            LocalFree(sid_str as _);
+            CloseHandle(token);
+            Ok(s)
+        }
+    }
+
+    fn icacls(args: &[OsString]) -> Result<(), String> {
+        let exe = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("icacls.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("icacls.exe"));
+        let out = std::process::Command::new(&exe)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run icacls: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "icacls {:?} failed ({}): {}",
+                args,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_workspace_labeled(ws: &Path, sid: &str) -> Result<(), String> {
+        let tessera_dir = ws.join(".tessera");
+        let sandbox_dir = tessera_dir.join("sandbox");
+        let marker = sandbox_dir.join("lowbox.ok");
+        if marker.is_file() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&sandbox_dir)
+            .map_err(|e| format!("create {}: {e}", sandbox_dir.display()))?;
+        // The owner has implicit WRITE_DAC, so granting WRITE_OWNER to self is
+        // allowed and is required before changing the mandatory label.
+        icacls(&[
+            os(ws),
+            os("/grant"),
+            os(format!("*{sid}:(OI)(CI)(WD,WO)")),
+        ])?;
+        icacls(&[
+            os(ws),
+            os("/setintegritylevel"),
+            os("(OI)(CI)Low"),
+            os("/T"),
+        ])?;
+        // Keep harness state (.tessera: session logs, artifacts) out of reach of
+        // the Low-integrity child.
+        icacls(&[
+            os(&tessera_dir),
+            os("/setintegritylevel"),
+            os("(OI)(CI)Medium"),
+            os("/T"),
+        ])?;
+        std::fs::write(&marker, "lowbox workspace labeled\r\n")
+            .map_err(|e| format!("write marker {}: {e}", marker.display()))?;
+        Ok(())
+    }
+
+    fn ensure_sandbox_tmp(tmp: &Path, sid: &str) -> Result<(), String> {
+        std::fs::create_dir_all(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        icacls(&[
+            os(tmp),
+            os("/grant"),
+            os(format!("*{sid}:(OI)(CI)(WD,WO)")),
+        ])?;
+        icacls(&[
+            os(tmp),
+            os("/setintegritylevel"),
+            os("(OI)(CI)Low"),
+            os("/T"),
+        ])?;
+        Ok(())
+    }
+
+    /// Create a restricted token and lower its integrity level to Low.
+    fn low_token() -> Result<HANDLE, String> {
+        unsafe {
+            let mut base: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut base) == 0 {
+                return Err(last_err("OpenProcessToken"));
+            }
+            let mut restricted: HANDLE = std::ptr::null_mut();
+            if CreateRestrictedToken(
+                base,
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut restricted,
+            ) == 0
+            {
+                CloseHandle(base);
+                return Err(last_err("CreateRestrictedToken"));
+            }
+            let mut low: HANDLE = std::ptr::null_mut();
+            if DuplicateTokenEx(
+                restricted,
+                TOKEN_ALL_ACCESS,
+                std::ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut low,
+            ) == 0
+            {
+                CloseHandle(restricted);
+                CloseHandle(base);
+                return Err(last_err("DuplicateTokenEx"));
+            }
+            CloseHandle(restricted);
+            CloseHandle(base);
+            let mut sid: *mut c_void = std::ptr::null_mut();
+            if AllocateAndInitializeSid(
+                &SECURITY_MANDATORY_LABEL_AUTHORITY,
+                1,
+                SECURITY_MANDATORY_LOW_RID as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut sid,
+            ) == 0
+            {
+                CloseHandle(low);
+                return Err(last_err("AllocateAndInitializeSid"));
+            }
+            let mut tml = TOKEN_MANDATORY_LABEL {
+                Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY as u32 },
+            };
+            let size = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(sid);
+            let ok = SetTokenInformation(
+                low,
+                TokenIntegrityLevel,
+                &tml as *const _ as *const c_void,
+                size,
+            );
+            let _ = &mut tml;
+            FreeSid(sid);
+            if ok == 0 {
+                CloseHandle(low);
+                return Err(last_err("SetTokenInformation(TokenIntegrityLevel)"));
+            }
+            Ok(low)
+        }
+    }
+
+    fn spawn_in_lowbox(token: HANDLE, cmdline: &str) -> Result<i32, String> {
+        unsafe {
+            let mut wide_cmd = wide(cmdline);
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            let hin = GetStdHandle(STD_INPUT_HANDLE);
+            let hout = GetStdHandle(STD_OUTPUT_HANDLE);
+            let herr = GetStdHandle(STD_ERROR_HANDLE);
+            let valid = |h: HANDLE| !h.is_null() && h != INVALID_HANDLE_VALUE;
+            for h in [hin, hout, herr] {
+                if valid(h) {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+            }
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = if valid(hin) { hin } else { std::ptr::null_mut() };
+            si.hStdOutput = if valid(hout) { hout } else { std::ptr::null_mut() };
+            si.hStdError = if valid(herr) { herr } else { std::ptr::null_mut() };
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let mut ok = CreateProcessAsUserW(
+                token,
+                std::ptr::null(),
+                wide_cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            );
+            if ok == 0 {
+                ok = CreateProcessWithTokenW(
+                    token,
+                    0,
+                    std::ptr::null(),
+                    wide_cmd.as_mut_ptr(),
+                    CREATE_NO_WINDOW,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si,
+                    &mut pi,
+                );
+            }
+            if ok == 0 {
+                return Err(last_err("CreateProcessAsUserW"));
+            }
+            let wait = WaitForSingleObject(pi.hProcess, INFINITE);
+            let mut code: u32 = 1;
+            if wait == u32::MAX || GetExitCodeProcess(pi.hProcess, &mut code) == 0 {
+                let e = last_err("WaitForSingleObject/GetExitCodeProcess");
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return Err(e);
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            Ok(code as i32)
+        }
+    }
+
+    /// Helper entry: `__sandbox-exec --workspace <dir> --cmdline-hex <hex>`.
+    /// Labels the workspace (once), creates the sandbox temp dir, spawns the
+    /// decoded command line in a Low-integrity restricted token, and returns
+    /// the child's exit code (125 on setup/launch failure — fail closed).
+    pub fn run_helper(args: &[OsString]) -> i32 {
+        match run_helper_inner(args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("[lowbox] {e}");
+                125
+            }
+        }
+    }
+
+    fn run_helper_inner(args: &[OsString]) -> Result<i32, String> {
+        let mut workspace: Option<PathBuf> = None;
+        let mut tmp_arg: Option<PathBuf> = None;
+        let mut cmdline_hex: Option<String> = None;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.to_string_lossy().as_ref() {
+                "--workspace" => workspace = it.next().map(PathBuf::from),
+                "--tmp" => tmp_arg = it.next().map(PathBuf::from),
+                "--cmdline-hex" => cmdline_hex = it.next().map(|s| s.to_string_lossy().to_string()),
+                other => return Err(format!("unexpected argument `{other}`")),
+            }
+        }
+        let ws = workspace.ok_or("missing --workspace")?;
+        let tmp = tmp_arg.unwrap_or_else(|| lowbox_tmp_dir(&ws));
+        let hex = cmdline_hex.ok_or("missing --cmdline-hex")?;
+        let bytes = hex_decode(&hex).ok_or("invalid --cmdline-hex")?;
+        let cmdline = String::from_utf8(bytes).map_err(|_| "command line is not UTF-8".to_string())?;
+        let sid = current_user_sid()?;
+        ensure_workspace_labeled(&ws, &sid)?;
+        ensure_sandbox_tmp(&tmp, &sid)?;
+        let token = low_token()?;
+        let result = spawn_in_lowbox(token, &cmdline);
+        unsafe { CloseHandle(token) };
+        result
+    }
 }
 
 #[cfg(test)]
@@ -454,4 +905,51 @@ mod win {
         }
     }
 
+}
+
+#[cfg(test)]
+mod lowbox_tests {
+    use super::*;
+
+    #[test]
+    fn hex_roundtrip_and_rejects_garbage() {
+        for s in ["", "cmd.exe /C echo hi & dir", "line1\r\nline2"] {
+            let enc = hex_encode(s.as_bytes());
+            assert!(enc.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert_eq!(hex_decode(&enc).unwrap(), s.as_bytes());
+        }
+        assert_eq!(hex_decode("0G"), None);
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode(&hex_encode(b"ok").to_uppercase()).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn helper_args_and_tmp_dir_are_deterministic() {
+        let ws = std::path::Path::new(r"C:\work\proj");
+        let args = lowbox_helper_args(ws, "cmd.exe /C echo hi");
+        assert_eq!(args[0], "__sandbox-exec");
+        assert_eq!(args[1], "--workspace");
+        assert_eq!(args[2], r"C:\work\proj");
+        assert_eq!(args[3], "--tmp");
+        assert_eq!(args[4], lowbox_tmp_dir(ws).to_string_lossy());
+        assert_eq!(args[5], "--cmdline-hex");
+        assert_eq!(
+            String::from_utf8(hex_decode(&args[6]).unwrap()).unwrap(),
+            "cmd.exe /C echo hi"
+        );
+        let a = lowbox_tmp_dir(ws);
+        let b = lowbox_tmp_dir(ws);
+        assert_eq!(a, b);
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("tessera-sandbox-"));
+        assert_ne!(lowbox_tmp_dir(ws), lowbox_tmp_dir(std::path::Path::new(r"C:\work\other")));
+        let none: Vec<std::ffi::OsString> = vec!["run".into(), "task".into()];
+        assert!(run_lowbox_helper_from_args(none).is_none());
+    }
+
+    #[test]
+    fn lowbox_backend_notes_and_strings() {
+        assert_eq!(SandboxBackend::WindowsLowbox.as_str(), "windows-lowbox");
+        assert!(SandboxBackend::WindowsLowbox.note().contains("low-integrity"));
+        assert_eq!(SandboxBackend::WindowsJobObject.as_str(), "windows-job-object");
+    }
 }

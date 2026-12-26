@@ -58,7 +58,7 @@ fn plugin_hooks_and_mcp_are_visible_in_doctor_and_mcp_list() {
     let cfg = root.join("cfg");
     let fake = fake_mcp_bin();
     let mcp_entry = match &fake {
-        Some(p) => serde_json::json!({"name": "pfake", "command": p.display().to_string(), "args": [], "timeout_ms": 5000}),
+        Some(p) => serde_json::json!({"name": "pfake", "command": p.display().to_string(), "args": [], "timeout_ms": 5000, "pass_env": ["TESSERA_PLUGIN_PASS_ENV_TEST"]}),
         // Still a structurally valid MCP entry when the fake server binary is
         // not built; `mcp list` would only report it unavailable.
         None => serde_json::json!({"name": "pfake", "command": "tessera-fake-mcp-not-built", "args": []}),
@@ -94,6 +94,12 @@ fn plugin_hooks_and_mcp_are_visible_in_doctor_and_mcp_list() {
         stdout.contains("plugin mcp server `pfake` (plugin:wired):"),
         "doctor stdout missing plugin mcp line:\n{stdout}"
     );
+    if fake.is_some() {
+        assert!(
+            stdout.contains("env: baseline only") && stdout.contains("pass_env: TESSERA_PLUGIN_PASS_ENV_TEST"),
+            "doctor plugin mcp line must report the child env policy (never values):\n{stdout}"
+        );
+    }
 
     // (2) mcp list connects to the plugin MCP server and lists its tools.
     if fake.is_some() {
@@ -106,6 +112,13 @@ fn plugin_hooks_and_mcp_are_visible_in_doctor_and_mcp_list() {
             .find(|r| r.get("server").and_then(|s| s.as_str()) == Some("pfake"))
             .unwrap_or_else(|| panic!("plugin MCP server `pfake` missing from mcp list: {stdout}"));
         assert_eq!(row.get("connected").and_then(|c| c.as_bool()), Some(true), "row: {row}");
+        assert_eq!(row.get("inherit_env").and_then(|v| v.as_bool()), Some(false), "row: {row}");
+        assert_eq!(
+            row.get("pass_env").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1),
+            "mcp list --json must expose pass_env names: {row}"
+        );
+        assert!(row.get("env_keys").map(|v| v.is_array()).unwrap_or(false), "row: {row}");
         let tools = row.get("tools").and_then(|t| t.as_array()).expect("tools array");
         assert!(tools.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some("echo")), "tools: {tools:?}");
     } else {
