@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { controller } from './controller';
 import { getLang, subscribeLang, t } from './i18n';
-import { initTheme } from './theme';
+import { getTheme, initTheme } from './theme';
 
 window.addEventListener('unhandledrejection', (e) => {
   const reason: any = e.reason;
@@ -30,7 +30,15 @@ if (rootEl) {
   void controller.init();
   try {
     const tauri = (window as any).__TAURI__;
-    if (tauri && tauri.core && typeof tauri.core.invoke === 'function') void tauri.core.invoke('ui_ready');
+    if (tauri && tauri.core && typeof tauri.core.invoke === 'function') {
+      // Tint the native title bar for the active theme first, then reveal the window
+      // (so the caption is already themed when it appears). Both calls are no-ops in
+      // browser mock mode and rejected promises are swallowed on older hosts.
+      const show = () => {
+        void Promise.resolve(tauri.core.invoke('ui_ready')).catch(() => {});
+      };
+      Promise.resolve(tauri.core.invoke('set_window_theme', { theme: getTheme() })).then(show, show);
+    }
   } catch {
     /* ignore */
   }

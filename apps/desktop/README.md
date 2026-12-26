@@ -501,4 +501,24 @@ bash scripts/test-host.sh                                       # 14 个 host �
 - Playwright mock 截图：`.playwright-mcp/round17/`（豆沙绿/纯黑设置页、纯黑审批/聊天/编辑器）、`round18/`（纯黑 hub、纯黑服务商表单、模型按钮档案、豆沙绿 hub、豆沙绿服务商列表）、`round19/`（豆沙绿 v2 欢迎页/聊天页、安装版 hub、安装版档案会话）。
 - 安装版 CDP 实测：见 `RELEASE.md` 第十七~十九轮行（豆沙绿计算色、真实 `tessera.exe models` 401 回显、档案会话 Key 经环境变量送达、删除档案清理 `providers.json`）。
 - 安装包 12,369,070 B SHA256 `d53d484a…7f26`；独立 CLI 35,043,188 B SHA256 `3bfddd4d…c8b7`；安装版 `tessera-desktop.exe` 37,983,367 B。
-- **局限**：原生窗口标题栏不随主题变暗；`providers.json` 明文（未用系统凭据加密）；API Key 不回显；「获取模型列表」依赖端点 `/models`；档案只在模型按钮选中后用于新会话；`tessera models` Key 只取环境变量。
+- **局限**：原生窗口标题栏不随主题变暗（第二十轮已修复，见下）；`providers.json` 明文（未用系统凭据加密）；API Key 不回显；「获取模型列表」依赖端点 `/models`；档案只在模型按钮选中后用于新会话；`tessera models` Key 只取环境变量。
+
+## 第二十轮（2026-12-26）：原生窗口标题栏跟随主题（Windows DWM caption 着色）
+
+用户反馈：「已知限制：原生窗口标题栏是系统绘制的…需要你更改，为什么 vscode 可以显示对应颜色？你尝试适应一下」。VS Code 的标题栏颜色来自其窗口框架（Electron 自绘 title bar / 主题 `titleBar.activeBackground`）；Tauri（wry）走系统原生标题栏，但 Windows 11 的 DWM 允许按窗口设置标题栏颜色——本轮用它实现同效果。
+
+- **宿主 `src-tauri/src/window_theme.rs`**（无新增 crate 依赖）：
+  - `colorref("#rrggbb") -> Option<u32>`：`COLORREF = 0x00BBGGRR`（R 低字节）。
+  - `caption_theme(theme) -> CaptionTheme { caption, text, border, dark }`：light `#eff3f8 / #1f2a37 / #d9e2ec`；cream `#eee3cc / #3b3324 / #d3c3a3`；green（豆沙绿）`#b6e0bb / #142e1d / #a1cfa7`（取侧栏色 `#b6e0bb` 作标题栏，与左右栏同色）；black `#000000 / #ededed / #242424` 且 `dark = true`（沉浸式深色模式 → 白色 min/max/close 按钮与浅色标题文字）；未知/旧（oat/beans 等）id 回退 light；大小写/空白宽容。
+  - `apply(hwnd, theme) -> u32`：`#[link(name = "dwmapi", kind = "raw-dylib")]` 直接声明并调用 `DwmSetWindowAttribute`（GNU 工具链 sysroot 无 `libdwmapi.a`，raw-dylib 直接生成导入项即可）：`DWMWA_USE_IMMERSIVE_DARK_MODE`=20（返回非 0 时回退 Windows 10 旧值 19）、`DWMWA_CAPTION_COLOR`=35、`DWMWA_TEXT_COLOR`=36、`DWMWA_BORDER_COLOR`=34；空句柄返回 0，任何失败忽略不 panic；非 Windows 为 no-op。Windows 11 全部属性生效；Windows 10 忽略颜色属性，仅深色模式标志对纯黑生效（浅色标题栏）。
+  - 单测 3 个：`colorref_is_bgr_order`、`caption_palettes_per_theme`（四套 + 旧 id 回退 + trim/大小写）、`apply_with_null_handle_is_a_noop`。
+- **宿主命令** `set_window_theme(app, theme)`（`main.rs`）：`app.get_webview_window("main")` → `win.hwnd()` → `window_theme::apply(h.0 as isize, &theme)`，总是 `Ok(())`；已加入 `generate_handler!`（在 `ui_ready` 附近注册）。
+- **前端**：
+  - `main.tsx`：首帧 `flushSync` 渲染后先 `invoke('set_window_theme', { theme: getTheme() })`，成功或失败（旧宿主/浏览器 mock）都接着 `invoke('ui_ready')` 显示窗口——窗口出现时标题栏已是主题色，无闪色。
+  - `Settings.tsx`：主题按钮 `onClick` 里 `setTheme(th.id); void controller.setWindowTheme(th.id);`（切换即时重着色）。
+  - `controller.ts`：`setWindowTheme(theme)`（`host.setWindowTheme` 的容错封装，已加入 `controller` 对象）；`types.ts` `HostBridge.setWindowTheme`；`host-tauri.js` `setWindowTheme: (theme) => invoke('set_window_theme', { theme })`；`host-browser.js` no-op mock。
+- **验证**：host 测试 `bash apps/desktop/scripts/test-host.sh` → **23/23**（+3）；`release-check.sh` PASSED（workspace 395、eval 21/21、node 65/65、CLI 冒烟、host 23）。
+  - 调试宿主（CDP + PowerShell `GetWindowRect`/`CopyFromScreen` 屏幕捕获采样标题栏像素）：纯黑 `#000000`（截图中可见白色窗口按钮与浅色 "Tessera" 标题）、豆沙绿 `#B6E0BB`、米黄 `#EEE3CC`、默认 `#EFF3F8`。
+  - 安装版（`D:\Applications\Tessera`，1322×744）：启动后标题栏 `#EFF3F8`（已存主题 light）；设置 → 外观与语言 → 豆沙绿 → 标题栏 `#B6E0BB`（整窗呈现与 VS Code 类似的绿色标题栏 + 绿阶内容区）；切纯黑 → `#000000`；最后切回豆沙绿并关闭（持久化 `green`）。截图 `.playwright-mcp/round20/r20-01..05*.png`、`r20-tb-cream.png`、`r20-tb-light.png`。
+  - 安装包 **12,377,385 B / 11.80 MiB** SHA256 `240a1dd8ca7e6914922374cdd25e7773995fe1c665a3b3817778ed694886ecf7`；独立 CLI 不变 35,043,188 B `3bfddd4d…`；安装版 `tessera-desktop.exe` 38,093,464 B SHA256 `a7adec1c…`。
+- **局限**：Windows 10 无 DWM 标题栏颜色（仅纯黑切换深色标题栏）；colorref 为纯色，不支持渐变/亚克力；Word 式滚动条仍由系统绘制。

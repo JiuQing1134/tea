@@ -51,7 +51,7 @@ Tauri 2 host（Rust）+ React 19 / TypeScript（strict）+ esbuild + CodeMirror 
 - **搜索与审查**：Quick Open（`Ctrl+P`，含 `@` 符号模式）、Find in Files（`Ctrl+Shift+F`）、Search 的 Files / Symbols / Sessions 三标签、Changes / Diff 审查（Working / Staged / Branch，行级 review note 注入 composer；窄栏内横向滚动）。
 - **扩展管理**：Skills / Plugins 管理器（搜索、安装、启用 / 停用、删除、详情）；Prompts 面板（本地常用提示词，一键插入）。
 - **多语言**：简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch 自由切换（Settings），技术名词保留英文。
-- **主题（护眼 + 纯黑）**：Settings → 外观与语言 →「主题」可切换 **默认 / 米黄 / 豆沙绿 / 纯黑** 4 套配色——画布、卡片、边框、文字、强调色、聊天气泡、按钮、品牌瓦片与 CodeMirror 编辑器（背景 / 行号 / 当前行 / 选区 / 补全弹窗 / 语法高亮）全部跟随；切换立即生效并记住在本机（`tessera.ui.theme.v1`），首帧前即应用避免闪色。**豆沙绿**以经典护眼绿 `#C7EDCC` 为画布，并按 VS Code 主题的 chrome/editor 分层思路给出同色系深浅阶梯（活动栏 `#a9d7b0` → 侧栏/右栏 `#b6e0bb` → 画布 `#c7edcc` → 卡片/输入框/弹窗 `#d6f0d9`），不再有近白色面板；**纯黑**为 OLED 纯黑深色主题（画布 `#000`、中性深灰表面、浅色文字与暗色语法高亮、`color-scheme: dark`）。
+- **主题（护眼 + 纯黑）**：Settings → 外观与语言 →「主题」可切换 **默认 / 米黄 / 豆沙绿 / 纯黑** 4 套配色——画布、卡片、边框、文字、强调色、聊天气泡、按钮、品牌瓦片与 CodeMirror 编辑器（背景 / 行号 / 当前行 / 选区 / 补全弹窗 / 语法高亮）全部跟随；切换立即生效并记住在本机（`tessera.ui.theme.v1`），首帧前即应用避免闪色。**豆沙绿**以经典护眼绿 `#C7EDCC` 为画布，并按 VS Code 主题的 chrome/editor 分层思路给出同色系深浅阶梯（活动栏 `#a9d7b0` → 侧栏/右栏 `#b6e0bb` → 画布 `#c7edcc` → 卡片/输入框/弹窗 `#d6f0d9`），不再有近白色面板；**纯黑**为 OLED 纯黑深色主题（画布 `#000`、中性深灰表面、浅色文字与暗色语法高亮、`color-scheme: dark`）。原生窗口标题栏也随主题着色（Windows 11 DWM：默认 `#eff3f8` / 米黄 `#eee3cc` / 豆沙绿 `#b6e0bb` / 纯黑 `#000` + 深色模式白色窗口按钮；Windows 10 仅纯黑切换深色标题栏）。
 - **设置中心**：Settings 弹窗改为「分类入口 + 子页面」——入口页列出 5 个分类按钮（外观与语言 / 模型与 API / 新会话设置 / 工作区信任与配置 / Host、余额与当前会话），点击进入对应子页（带返回按钮），不再把所有卡片堆在一屏。**模型与 API** 页可添加/编辑/删除服务商档案：名称、备注、官网链接、API Key（密码框 + 显示/隐藏切换 + 复制已输入内容）、请求地址、高级选项（接口格式 Anthropic Messages / OpenAI 兼容、Anthropic 认证方式 `x-api-key` 或 `Authorization: Bearer`、默认模型、获取模型列表、快速填入 Anthropic / OpenAI / DeepSeek 预设），参考常见 API 中转配置界面。**API Key 保存在本机**（`<配置目录>/providers.json`，如 `%APPDATA%\tessera\providers.json`），界面只显示 `sk-…末4位` 掩码，原始 Key 不经 IPC 回传前端；会话启动时宿主侧解析档案并通过子进程环境变量 `TESSERA_API_KEY` 传给 sidecar（不进命令行参数）。模型按钮的服务商下拉会列出已保存服务商（`profile:<id>`），选中后显示请求地址与 Key 状态并提供「管理服务商…」入口；`tessera models --kind openai|anthropic --base-url URL [--bearer]` 用环境变量里的 Key 调端点 `/models` 列出模型（`/v1/models` for Anthropic）。
 - **浏览器 Mock 模式**：不启动 sidecar 也能在浏览器里体验完整流程（虚拟工作区、模拟 turn、审批、子代理事件、页内 DAP、office 预览）；**界面随浏览器窗口大小自动重排**（面板宽度随断点收窄，< 860px 时左右抽屉自动收起并以浮层打开、主区与输入框始终全宽、Settings 单列）。
 
@@ -231,7 +231,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第十七~十九轮）：Rust workspace **395** 用例（core 90 / tools 64 / cli 36 / llm 21）、`tessera-eval` **21/21**、前端 `node --test` **65/65**、host **20/20**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`，CLI 冒烟含 `sessions export`）。
+- 最近一次全量验证（第十七~二十轮）：Rust workspace **395** 用例（core 90 / tools 64 / cli 36 / llm 21）、`tessera-eval` **21/21**、前端 `node --test` **65/65**、host **23/23**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`，CLI 冒烟含 `sessions export`）。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
 
@@ -245,7 +245,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 - 沙箱：Windows lowbox 只限制写入且默认关闭（opt-in）；macOS Seatbelt 仅单测、未真机验证；Linux bwrap / Landlock 在 WSL 验证；hooks 与桌面终端不走沙箱。
 - MCP OAuth 的机密客户端 / 公网 HTTPS IdP / 真实浏览器拉起未实测；stdio 子进程仅做环境变量白名单，不是文件系统隔离。
 - 调试面板变量只展开一层；未做列断点 / hitCondition / logpoint / 监视表达式持久化；多会话为 host 内存态。
-- 主题：4 套内置配色（默认 / 米黄 / 豆沙绿 / 纯黑）；豆沙绿为绿阶调色（画布 `#C7EDCC`），纯黑为深色主题（窗口原生标题栏仍为系统浅色/深色外观，不随应用主题变色）；主题仅保存在本机 localStorage。
+- 主题：4 套内置配色（默认 / 米黄 / 豆沙绿 / 纯黑）；豆沙绿为绿阶调色（画布 `#C7EDCC`），纯黑为深色主题；原生窗口标题栏在 Windows 11 上随主题着色（DWM caption/text/border 颜色），Windows 10 上 DWM 颜色属性不生效、仅纯黑切换深色标题栏（浅色底）；主题仅保存在本机 localStorage。
 - 模型与 API：服务商档案保存在本机 `providers.json`（明文 JSON，仅当前 Windows 用户可读，未做系统凭据加密）；API Key 不经 IPC 回传前端，也无法在编辑时回显（编辑留空即保留原 Key，复制按钮只复制本次输入内容）；「获取模型列表」依赖端点提供 `/models` 或 `/v1/models` 且接受该 Key；服务商档案只在输入框模型按钮中选中后生效；Anthropic 的 `Authorization: Bearer` 认证通过环境变量 `TESSERA_ANTHROPIC_AUTH=bearer` 传给 sidecar。
 - 模型自管上下文 `context` 工具只编辑模型可见的消息范围（系统提示不可改；当前回合受保护；每步最多一次编辑；节省 tokens 为估算；被删消息仍留在事件日志中，仅通过 `context/snapshot` 改变后续投影）；桌面模型选择器的参考价为手工维护的 CNY 参考值（未知模型不显示价格）；「应用到此会话」以同一会话 id 重启 sidecar 恢复（历史保留，旧进程内后台 job / 调试会话不保留，运行中的回合会拒绝切换）；`sessions export` 为静态页面（不含子代理子日志）。
 - 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [apps/desktop/README.md](apps/desktop/README.md)。

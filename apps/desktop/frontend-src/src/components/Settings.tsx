@@ -764,7 +764,10 @@ export const SettingsOverlay = memo(function SettingsOverlay() {
                   className={`btn small theme-btn${theme === th.id ? ' primary' : ''}`}
                   data-action={`set-theme-${th.id}`}
                   aria-pressed={theme === th.id}
-                  onClick={() => setTheme(th.id)}
+                  onClick={() => {
+                    setTheme(th.id);
+                    void controller.setWindowTheme(th.id);
+                  }}
                 >
                   <span className="theme-dot" style={{ background: th.swatch, borderColor: th.accent }} aria-hidden="true" />
                   {t(th.label)}

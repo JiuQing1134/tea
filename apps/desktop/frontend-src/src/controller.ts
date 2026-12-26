@@ -423,6 +423,15 @@ export function setSettingsPage(page: SettingsPage): void {
   store.patchUi({ settingsPage: page });
 }
 
+/** Ask the Tauri host to tint the native title bar to match the active theme (round 20). */
+export async function setWindowTheme(theme: string): Promise<void> {
+  try {
+    await host.setWindowTheme(theme);
+  } catch {
+    /* older host or browser mock: ignore */
+  }
+}
+
 /** Reload saved provider profiles (public views: has_key / key_hint only) from the host. */
 export async function refreshProfiles(): Promise<void> {
   try {
@@ -2100,6 +2109,7 @@ export const controller = {
   openSettings,
   closeSettings,
   setSettingsPage,
+  setWindowTheme,
   refreshProfiles,
   saveProvider,
   deleteProvider,

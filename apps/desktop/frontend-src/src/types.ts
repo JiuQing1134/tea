@@ -607,6 +607,8 @@ export interface HostBridge {
   providersSave(profile: ProviderDraft): Promise<{ profiles: ProviderProfile[]; saved_id: string }>;
   providersDelete(id: string): Promise<{ profiles: ProviderProfile[] }>;
   providersFetchModels(args: { id?: string; kind: string; base_url: string; auth?: string; api_key?: string }): Promise<{ models: Array<{ id: string; display_name?: string }> }>;
+  /** Tint the native window title bar for the active UI theme (no-op in the browser mock). */
+  setWindowTheme(theme: string): Promise<any>;
   // Fast search + Skills/Plugins catalogs (workspace-scoped host APIs).
   search_files(args: { query: string; limit?: number }): Promise<any>;
   search_content(args: { query: string; case_sensitive?: boolean; regex?: boolean; max_results?: number }): Promise<any>;

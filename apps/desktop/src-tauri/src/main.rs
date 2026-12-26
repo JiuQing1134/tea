@@ -14,6 +14,7 @@ mod fsops;
 mod office_view;
 mod providers;
 mod sidecar;
+mod window_theme;
 
 use fsops::{DirEntryInfo, ReadOut, WriteOut};
 use serde_json::{json, Value};
@@ -2180,6 +2181,28 @@ fn ui_ready(app: tauri::AppHandle) {
     }
 }
 
+/// Tint the native Windows title bar to match the active UI theme (round 20): uses DWM
+/// caption/text/border colors on Windows 11 and the immersive dark-mode flag for `black`.
+/// Called by the frontend before `ui_ready` (so the caption is already themed when the
+/// window appears) and whenever the theme changes in Settings. Unknown theme ids fall
+/// back to the default (light) palette; failures are silently ignored (older Windows).
+#[tauri::command]
+fn set_window_theme(app: tauri::AppHandle, theme: String) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        {
+            if let Ok(h) = win.hwnd() {
+                let _ = window_theme::apply(h.0 as isize, &theme);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&win, &theme);
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -2229,6 +2252,7 @@ fn main() {
             fs_read,
             fs_write,
             office_preview,
+            set_window_theme,
             rpc_start,
             rpc_send,
             rpc_stop,

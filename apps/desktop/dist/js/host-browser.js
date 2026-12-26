@@ -776,6 +776,10 @@ export function createBrowserHost() {
             ];
       return { kind, base_url: String(a.base_url || '').trim().replace(/\/+$/, ''), models };
     },
+    // Native title bar tint is a no-op in the browser mock.
+    async setWindowTheme(theme) {
+      return { ok: true, theme: String(theme || '') };
+    },
     // --- fast search -----------------------------------------------------------
     async search_files({ query = '', limit = 50 } = {}) {
       const q = String(query || '').trim();

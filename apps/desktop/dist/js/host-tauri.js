@@ -31,6 +31,8 @@ export function createTauriHost(tauri) {
     providersSave: (profile) => invoke('providers_save', { profile }),
     providersDelete: (id) => invoke('providers_delete', { id }),
     providersFetchModels: (args) => invoke('providers_fetch_models', { args }),
+    // Native window title bar tint (Windows DWM) for the active theme.
+    setWindowTheme: (theme) => invoke('set_window_theme', { theme }),
     // Fast search + Skills/Plugins catalog (Rust host commands; see host-browser.js for mock equivalents).
     search_files: (args) => call('search_files', args),
     search_content: (args) => call('search_content', args),
