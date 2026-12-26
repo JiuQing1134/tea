@@ -224,6 +224,8 @@ impl Tool for SubagentTool {
                     "max_steps": max_steps,
                     "read_only": self.config.read_only,
                     "timeout_ms": timeout_ms,
+                    "model": self.model.clone(),
+                    "depth": child_depth,
                 }),
             );
         }
@@ -242,10 +244,21 @@ impl Tool for SubagentTool {
                 ("timeout", format!("subagent timed out after {timeout_ms} ms"), true)
             }
         };
-        let steps = {
+        let (steps, usage_totals) = {
             let l = log.lock().unwrap();
-            l.events().iter().filter(|e| e.kind == "step/started").count()
+            let steps = l.events().iter().filter(|e| e.kind == "step/started").count();
+            // Sum the child's provider-reported usage events (exact child token totals).
+            let (mut input, mut output, mut cache_read, mut cache_creation, mut requests) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for e in l.events().iter().filter(|e| e.kind == "usage/reported") {
+                input += e.data.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                output += e.data.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                cache_read += e.data.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                cache_creation += e.data.get("cache_creation_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                requests += 1;
+            }
+            (steps, (input, output, cache_read, cache_creation, requests))
         };
+        let (input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, requests) = usage_totals;
         if let Some(emit) = &ctx.events {
             emit(
                 "subagent/ended",
@@ -255,6 +268,11 @@ impl Tool for SubagentTool {
                     "steps": steps,
                     "duration_ms": started.elapsed().as_millis() as u64,
                     "events_file": events_file.display().to_string(),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "cache_read_tokens": cache_read_tokens,
+                    "cache_creation_tokens": cache_creation_tokens,
+                    "requests": requests,
                 }),
             );
         }
@@ -315,23 +333,96 @@ mod tests {
         );
         assert_eq!(tool.spec().name, "subagent");
         assert!(tool.spec().description.contains("read-only"), "{}", tool.spec().description);
-        let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let emitted2 = emitted.clone();
         let mut ctx = ToolCtx::new(&dir, dir.join("artifacts"));
-        ctx.events = Some(Arc::new(move |kind, _data| emitted2.lock().unwrap().push(kind.to_string())));
+        ctx.events = Some(Arc::new(move |kind, data| emitted2.lock().unwrap().push((kind.to_string(), data))));
         let r = tool.execute(&call("s1", "find matches"), &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.starts_with("[subagent finished:"), "{}", r.preview);
         assert!(r.preview.contains("SUMMARY: found 2 matches in the workspace"), "{}", r.preview);
         assert!(r.preview.contains("[child events: "), "{}", r.preview);
         assert!(!dir.join("pwned.txt").exists(), "read-only child must not write files");
-        let kinds = emitted.lock().unwrap().clone();
+        let captured = emitted.lock().unwrap().clone();
+        let kinds: Vec<&str> = captured.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(kinds, vec!["subagent/started", "subagent/ended"], "{kinds:?}");
+        let started_data = &captured[0].1;
+        assert_eq!(started_data["call_id"], "s1");
+        assert_eq!(started_data["model"], "mock");
+        assert_eq!(started_data["depth"], 1);
+        let ended_data = &captured[1].1;
+        for key in ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "requests"] {
+            assert!(ended_data[key].is_u64(), "ended event missing numeric {key}: {ended_data}");
+        }
         // The child event log is on disk and shows the denied write.
         let events_file = dir.join("artifacts").join("subagent_s1.jsonl");
         let text = std::fs::read_to_string(&events_file).expect("child event log saved");
         assert!(text.contains("\"denied\"") || text.contains("read-only mode denies writes"), "child log: {text}");
         assert!(text.contains("message/assistant"), "child assistant turn logged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Child provider that reports usage on every call (MockProvider reports none).
+    struct ChildUsageProvider {
+        inner: MockProvider,
+        usage: tessera_protocol::Usage,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ChildUsageProvider {
+        async fn stream(
+            &self,
+            req: tessera_llm::provider::ModelRequest,
+            cancel: CancellationToken,
+        ) -> Result<tessera_llm::provider::EventStream, tessera_llm::provider::LlmError> {
+            use futures_util::StreamExt as _;
+            let s = self.inner.stream(req, cancel).await?;
+            let mut events: Vec<Result<tessera_llm::provider::StreamEvent, tessera_llm::provider::LlmError>> = s.collect().await;
+            events.push(Ok(tessera_llm::provider::StreamEvent::Usage { usage: self.usage.clone() }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_events_carry_model_and_child_usage_totals() {
+        let dir = temp_dir("usage");
+        let usage = tessera_protocol::Usage {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_tokens: 50,
+            cache_creation_tokens: 10,
+        };
+        // Two model calls → usage must be summed across both child steps.
+        let child_provider: Arc<dyn Provider> = Arc::new(ChildUsageProvider {
+            inner: MockProvider::new(vec![
+                MockProvider::tool_call("r1", "glob", json!({"pattern": "*.txt"})),
+                MockProvider::text("SUMMARY: done"),
+            ]),
+            usage,
+        });
+        let parent_policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let tool = SubagentTool::new(child_provider, reg.tools(), parent_policy, "child-model", SubagentConfig::default());
+        let emitted: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted2 = emitted.clone();
+        let mut ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        ctx.events = Some(Arc::new(move |kind, data| emitted2.lock().unwrap().push((kind.to_string(), data))));
+        let r = tool.execute(&call("s-u", "glob things"), &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        let captured = emitted.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2, "{captured:?}");
+        let started = &captured[0].1;
+        assert_eq!(captured[0].0, "subagent/started");
+        assert_eq!(started["model"], "child-model");
+        assert_eq!(started["depth"], 1);
+        let ended = &captured[1].1;
+        assert_eq!(captured[1].0, "subagent/ended");
+        assert_eq!(ended["outcome"], "finished");
+        assert_eq!(ended["input_tokens"], 240);
+        assert_eq!(ended["output_tokens"], 60);
+        assert_eq!(ended["cache_read_tokens"], 100);
+        assert_eq!(ended["cache_creation_tokens"], 20);
+        assert_eq!(ended["requests"], 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -483,9 +574,15 @@ mod tests {
         let kinds: Vec<&str> = log.events().iter().map(|e| e.kind.as_str()).collect();
         assert!(kinds.contains(&"subagent/started"), "{kinds:?}");
         assert!(kinds.contains(&"subagent/ended"), "{kinds:?}");
+        let started = log.events().iter().find(|e| e.kind == "subagent/started").unwrap();
+        assert_eq!(started.data["model"], "mock");
+        assert_eq!(started.data["depth"], 1);
         let ended = log.events().iter().find(|e| e.kind == "subagent/ended").unwrap();
         assert_eq!(ended.data["outcome"], "finished");
         assert!(ended.data["steps"].as_u64().unwrap_or(0) >= 1, "{:?}", ended.data);
+        for key in ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "requests"] {
+            assert!(ended.data[key].is_u64(), "ended event missing numeric {key}: {:?}", ended.data);
+        }
         let res = log.events().iter().find(|e| e.kind == "tool/result").unwrap();
         let preview = res.data["preview"].as_str().unwrap_or("");
         assert!(preview.contains("SUMMARY: notes.txt says hidden child detail"), "{preview}");

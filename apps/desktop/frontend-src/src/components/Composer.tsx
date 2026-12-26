@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExt
 import type { KeyboardEvent } from 'react';
 import { useStore, store } from '../store';
 import { controller } from '../controller';
-import { isBusy } from '../logic';
+import { isBusy, basename } from '../logic';
 import {
   SendIcon,
   StopIcon,
@@ -20,6 +20,8 @@ import {
 import { defaultModelForProvider, isActiveTaskStatus, policyLabel, providerDisplay, taskStatusMeta } from '../util';
 import type { ComposerMode, StartOptions, Task } from '../types';
 import { t } from '../i18n';
+import { ContextChip } from './Usage';
+import { SubagentsChip } from './Subagents';
 
 const PROVIDERS: Array<[string, string]> = [
   ['mock', 'Mock (no key)'],
@@ -278,6 +280,105 @@ const ItemSelector = memo(function ItemSelector() {
   );
 });
 
+const WorkspaceChip = memo(function WorkspaceChip() {
+  const workspace = useStore((s) => s.app.workspace);
+  const recent = useStore((s) => s.ui.recentWorkspaces);
+  const [open, setOpen] = useState(false);
+  const [path, setPath] = useState('');
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const el = ref.current;
+      if (el && e.target instanceof Node && !el.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  const name = workspace ? basename(workspace) || workspace : '';
+  return (
+    <span className="composer-toolbar-item ws-chip-wrap" ref={ref}>
+      <button
+        type="button"
+        className={`tb-chip ws-chip${open ? ' active' : ''}`}
+        data-action="workspace-chip"
+        title={workspace || t('Workspace')}
+        onClick={() => {
+          setOpen((v) => !v);
+          setPath(workspace || '');
+        }}
+      >
+        <FolderIcon size={13} />
+        <span className="ws-chip-name">{name || t('Open workspace…')}</span>
+        <ChevronDownIcon size={11} />
+      </button>
+      {open ? (
+        <div className="ws-pop" data-popover="workspace">
+          <div className="ws-pop-head">{t('Workspace')}</div>
+          {workspace ? (
+            <div className="ws-pop-current" title={workspace}>
+              {workspace}
+            </div>
+          ) : null}
+          <form
+            className="ws-pop-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const p = path.trim();
+              if (p) {
+                void controller.openWorkspace(p);
+                setOpen(false);
+              }
+            }}
+          >
+            <input
+              className="ws-pop-input"
+              data-workspace-input
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder={t('Workspace folder path')}
+              spellCheck={false}
+              autoComplete="off"
+            />
+            <button type="submit" className="btn small primary" data-action="workspace-open">
+              {t('Open')}
+            </button>
+          </form>
+          {recent && recent.length ? (
+            <div className="ws-pop-recent">
+              <div className="ws-pop-sub">{t('Recent workspaces')}</div>
+              {recent.map((r) => (
+                <button
+                  type="button"
+                  key={r}
+                  className={`ws-pop-item${r === workspace ? ' active' : ''}`}
+                  data-workspace-recent={r}
+                  title={r}
+                  onClick={() => {
+                    if (r !== workspace) void controller.openWorkspace(r);
+                    setOpen(false);
+                  }}
+                >
+                  <FolderIcon size={12} />
+                  <span className="ws-pop-name">{basename(r) || r}</span>
+                  <span className="ws-pop-path">{r}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </span>
+  );
+});
+
 export function Composer() {
   const connection = useStore((s) => s.app.connection);
   const busy = useStore((s) => isBusy(s.app));
@@ -455,6 +556,28 @@ export function Composer() {
   return (
     <div className="composer" id="composer">
       <div id="composer-input-wrap" className="composer-card">
+        <div className="composer-toolbar" id="composer-toolbar">
+          <WorkspaceChip />
+          <TaskBar />
+          <SubagentsChip />
+          <ContextChip />
+          <span className="composer-toolbar-spacer" />
+          {!connected ? (
+            <button
+              type="button"
+              className={`tb-chip model-chip${settingsOpen ? ' active' : ''}`}
+              data-action="toolbar-model"
+              title={t('Session settings (provider, model, policy)')}
+              onClick={() => controller.toggleSessionSettings()}
+            >
+              <span>{model}</span>
+            </button>
+          ) : (
+            <span className="tb-chip model-chip static" title={`${providerDisplay(provider)} / ${model}`}>
+              {model}
+            </span>
+          )}
+        </div>
         {mention ? (
           <div className="mention-pop" id="mention-pop" data-mention-pop role="listbox" aria-label={t("File mentions")}>
             {mention.items.map((it, i) => (
@@ -539,9 +662,6 @@ export function Composer() {
             )}
           </div>
           <div className="composer-right">
-            <span className="model-pill" title={`${providerDisplay(provider)} / ${model}`}>
-              {model}
-            </span>
             {mode === 'chat' && chatBusy ? (
               <button id="btn-cancel" className="send-btn stop" data-action="cancel-turn" title={t("Stop (cancel the current turn)")} onClick={() => void controller.cancelTurn()}>
                 <StopIcon size={14} />

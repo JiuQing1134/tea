@@ -363,3 +363,23 @@ export const StepOutIcon = strokeIcon(
   </>,
   15,
 );
+
+/** Saved prompt templates (Sparkle + text lines). */
+export const PromptIcon = strokeIcon(
+  <>
+    <path d="M4.5 7h15" />
+    <path d="M4.5 12h9.5" />
+    <path d="M4.5 17h6.5" />
+    <path d="M17.4 12.2l1.05 2.25 2.45.3-1.8 1.7.5 2.45-2.2-1.2-2.2 1.2.5-2.45-1.8-1.7 2.45-.3z" />
+  </>,
+  18,
+);
+
+/** Two stacked windows: dock / resize terminal placement. */
+export const DockIcon = strokeIcon(
+  <>
+    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+    <path d="M3.5 14.5h17" />
+  </>,
+  16,
+);

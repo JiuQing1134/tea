@@ -4,7 +4,8 @@ import { controller } from './controller';
 import { ActivityBar, TopBar } from './components/Shell';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/Chat';
-import { Composer, TaskBar } from './components/Composer';
+import { Composer } from './components/Composer';
+import { TerminalPanel } from './components/TerminalPanel';
 import { FileTab } from './components/FileTab';
 import { RightPanel } from './components/RightPanel';
 import { StatusBar } from './components/StatusBar';
@@ -91,15 +92,16 @@ export function App() {
   const tabs = useStore((s) => s.ui.tabs);
   const activeTab = useStore((s) => s.ui.activeTab);
   const rightOpen = useStore((s) => s.ui.rightOpen);
-  const rightTab = useStore((s) => s.ui.rightTab);
   const sidebarOpen = useStore((s) => s.ui.sidebarOpen);
   const panel = useStore((s) => s.ui.panel);
   const active = tabs.find((t) => t.id === activeTab);
   const isFileView = !!(active && active.kind === 'file');
+  const isTerminalView = !!(active && active.kind === 'terminal');
+  const isAgentView = !isFileView && !isTerminalView;
   useGlobalShortcuts();
 
   return (
-    <div className={`shell panel-${panel}${rightOpen ? '' : ' right-closed'}${sidebarOpen ? '' : ' sidebar-closed'}${rightOpen && rightTab === 'terminal' ? ' right-terminal' : ''}`} id="shell">
+    <div className={`shell panel-${panel}${rightOpen ? '' : ' right-closed'}${sidebarOpen ? '' : ' sidebar-closed'}`} id="shell">
       <ActivityBar />
       <aside className="sidebar" id="sidebar" hidden={!sidebarOpen}>
         <Sidebar />
@@ -107,15 +109,17 @@ export function App() {
       <main className="main" id="main">
         <TopBar />
         <section className="content">
-          <div id="view-agent" className="view agent-view" hidden={isFileView}>
+          <div id="view-agent" className="view agent-view" hidden={!isAgentView}>
             <ChatView />
             <div className="composer-dock">
-              <TaskBar />
               <Composer />
             </div>
           </div>
           <div id="view-file" className="view file-view" hidden={!isFileView}>
             {isFileView ? <FileTab /> : null}
+          </div>
+          <div id="view-terminal" className="view terminal-view" hidden={!isTerminalView}>
+            {isTerminalView ? <TerminalPanel variant="editor" /> : null}
           </div>
         </section>
         <footer className="statusbar" id="statusbar">

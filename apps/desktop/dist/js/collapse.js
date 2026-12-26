@@ -62,13 +62,14 @@ export function nextCollapsed(map, id, collapsed) {
 /**
  * Initial sidebar / right-panel visibility on first open.
  * - persisted choice always wins;
- * - otherwise the right panel starts collapsed on windows narrower than 1180px
- *   and the sidebar on windows narrower than 980px (the rail stays visible).
+ * - the right panel starts collapsed by default (it is an on-demand drawer:
+ *   open it from the top bar / status bar / task detail / terminal dock);
+ * - the sidebar starts open on windows >= 980px (the rail stays visible).
  */
 export function initialChromeState(collapsed, viewportWidth) {
   const map = collapsed && typeof collapsed === 'object' ? collapsed : {};
   const width = Number.isFinite(Number(viewportWidth)) ? Number(viewportWidth) : 1440;
   const sidebarOpen = map.sidebar !== undefined ? !map.sidebar : width >= 980;
-  const rightOpen = map.right !== undefined ? !map.right : width >= 1180;
+  const rightOpen = map.right !== undefined ? !map.right : false;
   return { sidebarOpen, rightOpen };
 }

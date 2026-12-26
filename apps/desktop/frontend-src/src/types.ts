@@ -174,6 +174,8 @@ export interface AppState {
   plan: Plan | null;
   verify: VerifyState | null;
   usage: Usage;
+  context: ContextUsage | null;
+  subagents: SubagentInfo[];
   outcome: Outcome | null;
   toolNames: Record<string, string>;
   problems: Problem[];
@@ -187,9 +189,58 @@ export interface AppState {
 
 export interface Tab {
   id: string;
-  kind: 'agent' | 'file';
+  kind: 'agent' | 'file' | 'terminal';
   title: string;
   path?: string;
+}
+
+/** One `subagent` tool invocation (from subagent/started + subagent/ended events). */
+export interface SubagentInfo {
+  call_id: string;
+  task: string;
+  model?: string;
+  max_steps?: number | null;
+  read_only?: boolean;
+  timeout_ms?: number | null;
+  depth?: number;
+  /** running | finished | max_steps | cancelled | error | timeout */
+  status: string;
+  steps?: number;
+  duration_ms?: number;
+  events_file?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
+  requests?: number;
+  started_seq?: number;
+  ended_seq?: number;
+  started_at?: string | null;
+  ended_at?: string | null;
+}
+
+/** Latest `context/usage` event: exact provider-reported prompt total + raw category estimates. */
+export interface ContextUsage {
+  context_window?: number | null;
+  reported_input_tokens: number;
+  reported_output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
+  estimated?: {
+    system?: number;
+    rules?: number;
+    memory?: number;
+    skills?: number;
+    volatile?: number;
+    tools_builtin?: number;
+    tools_mcp?: number;
+    messages?: number;
+    total?: number;
+  };
+  reserve_tokens?: number | null;
+  safety_tokens?: number | null;
+  seq?: number;
+  ts?: string | null;
 }
 
 export interface FileState {
@@ -235,7 +286,7 @@ export interface PendingJump {
   id: number;
 }
 
-export type SidebarPanel = 'chats' | 'search' | 'files' | 'changes' | 'debug' | 'skills' | 'plugins';
+export type SidebarPanel = 'chats' | 'search' | 'files' | 'changes' | 'debug' | 'skills' | 'plugins' | 'prompts';
 
 // --- Debug panel (DAP) ---------------------------------------------------------
 
@@ -434,7 +485,7 @@ export interface UIState {
   /** Left contextual sidebar visible (persisted in the collapse map as `sidebar`). */
   sidebarOpen: boolean;
   rightOpen: boolean;
-  rightTab: 'items' | 'activity' | 'terminal';
+  rightTab: 'items' | 'activity';
   activityTab: ActivityTab;
   settingsOpen: boolean;
   sessionSettingsOpen: boolean;
@@ -483,8 +534,10 @@ export interface UIState {
   pendingJump: PendingJump | null;
   /** Debug panel state (DAP session, breakpoints, call stack, variables, eval). */
   debug: DebugState;
-  /** Docked terminal panel state. */
+  /** Terminal panel state (dock in the right panel or an editor tab). */
   terminal: TerminalState;
+  /** Recently opened workspace paths (most recent first, persisted). */
+  recentWorkspaces: string[];
   /** Bumped when the user sends a prompt or starts a session → chat scrolls to bottom. */
   scrollNonce: number;
 }

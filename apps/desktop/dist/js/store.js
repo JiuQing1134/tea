@@ -29,6 +29,10 @@ export function initialState(overrides = {}) {
     plan: null,
     verify: null,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0 },
+    // Latest `context/usage` event: exact provider-reported prompt total + raw category estimates.
+    context: null,
+    // `subagent` tool invocations (from subagent/started + subagent/ended events).
+    subagents: [],
     outcome: null,
     toolNames: {},
     problems: [], // latest diagnostics list (from diagnostics/published)
@@ -419,6 +423,59 @@ export function applyEvent(state, ev) {
           cacheWrite: u.cacheWrite + (Number(d.cache_creation_tokens) || 0),
           requests: u.requests + 1,
         },
+      };
+      break;
+    }
+    case 'context/usage': {
+      next = { ...next, context: { ...d, seq: ev.seq, ts: ev.ts || null } };
+      break;
+    }
+    case 'subagent/started': {
+      const id = String(d.call_id ?? '');
+      if (!id) break;
+      const prev = next.subagents.find((x) => x.call_id === id);
+      const entry = {
+        ...(prev || {}),
+        call_id: id,
+        task: String(d.task ?? ''),
+        model: String(d.model ?? ''),
+        max_steps: d.max_steps ?? null,
+        read_only: !!d.read_only,
+        timeout_ms: d.timeout_ms ?? null,
+        depth: Number(d.depth) || 1,
+        status: 'running',
+        started_seq: ev.seq,
+        started_at: ev.ts || null,
+      };
+      next = {
+        ...next,
+        subagents: prev ? next.subagents.map((x) => (x.call_id === id ? entry : x)) : [...next.subagents, entry],
+      };
+      break;
+    }
+    case 'subagent/ended': {
+      const id = String(d.call_id ?? '');
+      if (!id) break;
+      const prev = next.subagents.find((x) => x.call_id === id);
+      const entry = {
+        ...(prev || { call_id: id, task: '', status: 'running' }),
+        call_id: id,
+        status: String(d.outcome ?? 'finished'),
+        outcome: String(d.outcome ?? ''),
+        steps: Number(d.steps) || 0,
+        duration_ms: Number(d.duration_ms) || 0,
+        events_file: String(d.events_file ?? ''),
+        input_tokens: Number(d.input_tokens) || 0,
+        output_tokens: Number(d.output_tokens) || 0,
+        cache_read_tokens: Number(d.cache_read_tokens) || 0,
+        cache_creation_tokens: Number(d.cache_creation_tokens) || 0,
+        requests: Number(d.requests) || 0,
+        ended_seq: ev.seq,
+        ended_at: ev.ts || null,
+      };
+      next = {
+        ...next,
+        subagents: prev ? next.subagents.map((x) => (x.call_id === id ? entry : x)) : [...next.subagents, entry],
       };
       break;
     }

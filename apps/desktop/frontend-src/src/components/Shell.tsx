@@ -12,6 +12,7 @@ import {
   DebugIcon,
   SkillsIcon,
   PlugIcon,
+  PromptIcon,
   SettingsIcon,
   PanelRightIcon,
   BellIcon,
@@ -29,7 +30,7 @@ export const ActivityBar = memo(function ActivityBar() {
   const mock = useStore((s) => s.ui.mock);
   const host = useStore((s) => s.ui.hostInfo?.host || '');
 
-  const item = (id: 'chats' | 'search' | 'changes' | 'files' | 'debug' | 'skills' | 'plugins', label: string, title: string, icon: ReactNode) => {
+  const item = (id: 'chats' | 'search' | 'changes' | 'files' | 'debug' | 'skills' | 'prompts' | 'plugins', label: string, title: string, icon: ReactNode) => {
     const active = panel === id && !settingsOpen;
     const tip = active ? t('{title} — click again to {action} the sidebar', { title, action: sidebarOpen ? t('collapse') : t('expand') }) : title;
     return (
@@ -59,6 +60,7 @@ export const ActivityBar = memo(function ActivityBar() {
       {item('files', t('Files'), t('Files / Explorer'), <FilesIcon size={19} />)}
       {item('debug', t('Debug'), t('Debug · DAP session, breakpoints, call stack & variables'), <DebugIcon size={19} />)}
       {item('skills', t('Skills'), t('Skills · reusable instructions & prompts'), <SkillsIcon size={19} />)}
+      {item('prompts', t('Prompts'), t('Prompts · saved prompt templates'), <PromptIcon size={19} />)}
       {item('plugins', t('Plugins'), t('Plugins'), <PlugIcon size={19} />)}
       <button
         className={`rail-btn${settingsOpen ? ' active' : ''}`}
@@ -206,7 +208,7 @@ export const TopBar = memo(function TopBar() {
 
   const active = tabs.find((t) => t.id === activeTab);
   const isFile = !!(active && active.kind === 'file');
-  const title = isFile && active ? active.title : connection === 'connected' ? t('Chat') : t('New chat');
+  const title = active && active.kind !== 'agent' ? active.title : connection === 'connected' ? t('Chat') : t('New chat');
   const modelLabel = modelName || optModel || defaultModelForProvider(providerName || optProvider);
   const policy = policyMode || optPolicy || 'workspace-write';
   const shortSid = sessionId ? sessionId.slice(0, 16) : '';

@@ -15,17 +15,35 @@ import { localizeStatus } from '../util';
 import { BrandMark, SparkleIcon, CodeIcon, DocIcon, CheckCircleIcon, ShieldIcon, InfoIcon } from '../icons';
 import type { Outcome, Plan, StreamPart, TimelineItem, VerifyState } from '../types';
 import { t } from '../i18n';
+import { estimateCostCny, fmtCny, tokensPerSecond } from '../pricing';
 
-function usageLine(usage: any): string {
-  if (!usage) return '';
-  const parts: string[] = [];
-  if (usage.input_tokens || usage.cache_read_tokens || usage.cache_creation_tokens) {
-    parts.push(t('in {n}', { n: fmtTokens((usage.input_tokens || 0) + (usage.cache_read_tokens || 0) + (usage.cache_creation_tokens || 0)) }));
-  }
-  if (usage.output_tokens) parts.push(t('out {n}', { n: fmtTokens(usage.output_tokens) }));
-  if (usage.cache_read_tokens) parts.push(t('cache {n}', { n: fmtTokens(usage.cache_read_tokens) }));
-  return parts.join(' · ');
-}
+/** Per-answer stats line shown under an assistant bubble: tokens, cache hit, speed, cost estimate. */
+const AnswerStats = memo(function AnswerStats({ usage, model, elapsedMs }: { usage: any; model: string; elapsedMs: number }) {
+  if (!usage) return null;
+  const inp = Number(usage.input_tokens) || 0;
+  const cr = Number(usage.cache_read_tokens) || 0;
+  const cw = Number(usage.cache_creation_tokens) || 0;
+  const out = Number(usage.output_tokens) || 0;
+  const promptTokens = inp + cr + cw;
+  if (promptTokens + out <= 0) return null;
+  const cachePct = promptTokens > 0 ? Math.round((cr / promptTokens) * 100) : 0;
+  const speed = tokensPerSecond(out, elapsedMs);
+  const cost = estimateCostCny(usage, model);
+  const bits: string[] = [];
+  bits.push(t('in {n}', { n: fmtTokens(promptTokens) }));
+  bits.push(t('out {n}', { n: fmtTokens(out) }));
+  bits.push(t('cache {n}%', { n: cachePct }));
+  if (speed > 0) bits.push(t('{n} tok/s', { n: speed >= 10 ? Math.round(speed) : speed.toFixed(1) }));
+  if (elapsedMs > 0) bits.push(fmtDuration(elapsedMs));
+  if (cost !== null) bits.push('≈' + fmtCny(cost));
+  return (
+    <div className="msg-stats" data-answer-stats data-prompt-tokens={promptTokens} data-output-tokens={out} data-cache-pct={cachePct}>
+      {bits.map((b, i) => (
+        <span key={i} className="msg-stat">{b}</span>
+      ))}
+    </div>
+  );
+});
 
 const Markdown = memo(function Markdown({ text }: { text: string }) {
   const html = useMemo(() => renderMarkdown(text || ''), [text]);
@@ -60,7 +78,7 @@ const ToolCard = memo(function ToolCard({ it }: { it: TimelineItem }) {
   );
 });
 
-const TimelineRow = memo(function TimelineRow({ it }: { it: TimelineItem }) {
+const TimelineRow = memo(function TimelineRow({ it, model, elapsedMs }: { it: TimelineItem; model?: string; elapsedMs?: number }) {
   switch (it.kind) {
     case 'user':
       return (
@@ -69,14 +87,12 @@ const TimelineRow = memo(function TimelineRow({ it }: { it: TimelineItem }) {
         </div>
       );
     case 'assistant': {
-      const u = usageLine(it.usage);
       return (
         <div className="msg-row assistant">
           <div className="msg-avatar">
             <BrandMark size={26} />
           </div>
           <div className="bubble assistant-bubble">
-            {u ? <div className="msg-meta">{u}</div> : null}
             {it.reasoning ? (
               <details className="reasoning-card">
                 <summary>
@@ -85,6 +101,7 @@ const TimelineRow = memo(function TimelineRow({ it }: { it: TimelineItem }) {
               </details>
             ) : null}
             <Markdown text={it.text || ''} />
+            <AnswerStats usage={it.usage} model={model || ''} elapsedMs={elapsedMs || 0} />
           </div>
         </div>
       );
@@ -295,6 +312,21 @@ export function ChatView() {
   const workspace = useStore((s) => s.app.workspace);
   const mock = useStore((s) => s.ui.mock);
   const scrollNonce = useStore((s) => s.ui.scrollNonce);
+  const modelName = useStore((s) => s.app.modelName || s.ui.options.model);
+  const opModel = useStore((s) => s.ui.options.model);
+  const model = modelName || opModel || '';
+
+  // Per-answer elapsed: ts of the previous timeline item → ts of this assistant message.
+  const elapsedById = useMemo(() => {
+    const m: Record<string, number> = {};
+    let prev = 0;
+    for (const it of items) {
+      const ts = it.ts ? Date.parse(String(it.ts)) : 0;
+      if (it.kind === 'assistant') m[it.id] = ts && prev ? Math.max(0, ts - prev) : 0;
+      if (ts) prev = ts;
+    }
+    return m;
+  }, [items]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastNonce = useRef(scrollNonce);
@@ -319,7 +351,7 @@ export function ChatView() {
         {!hasContent ? <Welcome connected={connection === 'connected'} workspace={workspace} mock={mock} /> : null}
         {plan ? <PlanCard plan={plan} /> : null}
         {items.map((it) => (
-          <TimelineRow key={it.id} it={it} />
+          <TimelineRow key={it.id} it={it} model={model} elapsedMs={elapsedById[it.id] || 0} />
         ))}
         <StreamBubble stream={stream} />
         <VerifyCard verify={verify} />

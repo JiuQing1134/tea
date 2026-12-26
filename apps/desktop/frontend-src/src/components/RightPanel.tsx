@@ -28,7 +28,7 @@ import {
 } from '../icons';
 import { fmtClock, fmtRelative, isActiveTaskStatus, taskStatusMeta } from '../util';
 import { ActivityPanel } from './BottomPanel';
-import { TerminalPanel } from './TerminalPanel';
+import { TerminalDock } from './TerminalPanel';
 import type { Item, Task } from '../types';
 import { t, tp } from '../i18n';
 
@@ -650,65 +650,56 @@ export const RightPanel = memo(function RightPanel() {
   const itemsCount = useStore((s) => s.app.orch.items.length);
   const activeCount = useStore((s) => s.app.orch.tasks.filter((t) => isActiveTaskStatus(t.status)).length);
   const problemCount = useStore((s) => s.app.problems.length);
-  const terminalRunning = useStore((s) => s.ui.terminal.running);
+  const hasTermTab = useStore((s) => s.ui.tabs.some((x) => x.kind === 'terminal'));
 
   return (
     <div className="right-panel-inner" id="right-panel-inner">
-      {detailId ? (
-        <TaskDetail taskId={detailId} />
-      ) : (
-        <>
-          <div className="rp-head">
-            <button
-              type="button"
-              className="rp-title rp-title-toggle"
-              data-action="collapse-right-title"
-              title={t("Click to collapse the panel")}
-              aria-label={t("Collapse My items panel")}
-              aria-expanded={true}
-              onClick={() => controller.toggleRight()}
-            >
-              <BrandMark size={22} />
-              <span>{tab === 'terminal' ? t('Terminal') : t('My items')}</span>
-              <span className="rp-title-chev" aria-hidden="true">
-                <ChevronRightIcon size={13} />
-              </span>
-            </button>
-            <div className="rp-head-actions">
-              {tab !== 'terminal' ? (
-                <>
-                  <button className="icon-btn" data-action="refresh-orch" title={t("Refresh items and tasks")} onClick={() => void controller.refreshOrch()}>
-                    <RefreshIcon size={15} />
-                  </button>
-                  <button className="icon-btn" data-action="new-item" title={t("New item")} onClick={() => controller.openItemModal(null)}>
-                    <PlusIcon size={16} />
-                  </button>
-                </>
-              ) : null}
-              <button className="icon-btn" data-action="collapse-right" title={t("Collapse panel")} onClick={() => controller.toggleRight()}>
-                <PanelRightIcon size={16} />
+      <div className="rp-main">
+        {detailId ? (
+          <TaskDetail taskId={detailId} />
+        ) : (
+          <>
+            <div className="rp-head">
+              <button
+                type="button"
+                className="rp-title rp-title-toggle"
+                data-action="collapse-right-title"
+                title={t("Click to collapse the panel")}
+                aria-label={t("Collapse My items panel")}
+                aria-expanded={true}
+                onClick={() => controller.toggleRight()}
+              >
+                <BrandMark size={22} />
+                <span>{t('My items')}</span>
+                <span className="rp-title-chev" aria-hidden="true">
+                  <ChevronRightIcon size={13} />
+                </span>
+              </button>
+              <div className="rp-head-actions">
+                <button className="icon-btn" data-action="refresh-orch" title={t("Refresh items and tasks")} onClick={() => void controller.refreshOrch()}>
+                  <RefreshIcon size={15} />
+                </button>
+                <button className="icon-btn" data-action="new-item" title={t("New item")} onClick={() => controller.openItemModal(null)}>
+                  <PlusIcon size={16} />
+                </button>
+                <button className="icon-btn" data-action="collapse-right" title={t("Collapse panel")} onClick={() => controller.toggleRight()}>
+                  <PanelRightIcon size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="rp-tabs">
+              <button className={`rp-tab${tab === 'items' ? ' active' : ''}`} data-rp-tab="items" onClick={() => controller.setRightTab('items')}>
+                {t("Items")}{itemsCount > 0 ? <span className={`rp-count${activeCount ? ' active' : ''}`}>{itemsCount}</span> : null}
+              </button>
+              <button className={`rp-tab${tab === 'activity' ? ' active' : ''}`} data-rp-tab="activity" onClick={() => controller.setRightTab('activity')}>
+                {t("Activity")}{problemCount > 0 ? <span className="rp-count">{problemCount}</span> : null}
               </button>
             </div>
-          </div>
-          <div className="rp-tabs">
-            <button className={`rp-tab${tab === 'items' ? ' active' : ''}`} data-rp-tab="items" onClick={() => controller.setRightTab('items')}>
-              {t("Items")}{itemsCount > 0 ? <span className={`rp-count${activeCount ? ' active' : ''}`}>{itemsCount}</span> : null}
-            </button>
-            <button className={`rp-tab${tab === 'activity' ? ' active' : ''}`} data-rp-tab="activity" onClick={() => controller.setRightTab('activity')}>
-              {t("Activity")}{problemCount > 0 ? <span className="rp-count">{problemCount}</span> : null}
-            </button>
-            <button
-              className={`rp-tab${tab === 'terminal' ? ' active' : ''}`}
-              data-rp-tab="terminal"
-              title={t("Terminal (Ctrl+`)")}
-              onClick={() => controller.setRightTab('terminal')}
-            >
-              {terminalRunning ? <span className="rp-term-dot" aria-hidden="true" /> : null}
-              {t("Terminal")}</button>
-          </div>
-          {tab === 'items' ? <ItemsTab /> : tab === 'terminal' ? <TerminalPanel /> : <ActivityPanel />}
-        </>
-      )}
+            {tab === 'items' ? <ItemsTab /> : <ActivityPanel />}
+          </>
+        )}
+      </div>
+      {hasTermTab ? null : <TerminalDock />}
     </div>
   );
 });

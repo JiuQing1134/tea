@@ -545,6 +545,20 @@ export class MockTransport {
   _usage(input, output, cacheRead) {
     const u = { input_tokens: input, output_tokens: output, cache_read_tokens: cacheRead, cache_creation_tokens: 0 };
     this._event('usage/reported', u);
+    // Mirrors the kernel's `context/usage` event (exact provider prompt total + raw category split).
+    const total = input + cacheRead;
+    const fixed = { system: 1400, rules: 120, memory: 0, skills: 180, volatile: 24, tools_builtin: 2600, tools_mcp: 0 };
+    const fixedSum = Object.values(fixed).reduce((a, b) => a + b, 0);
+    this._event('context/usage', {
+      context_window: 32000,
+      reported_input_tokens: total,
+      reported_output_tokens: output,
+      cache_read_tokens: cacheRead,
+      cache_creation_tokens: 0,
+      estimated: { ...fixed, messages: Math.max(80, total - fixedSum), total },
+      reserve_tokens: 1024,
+      safety_tokens: 2048,
+    });
     return u;
   }
 
@@ -787,6 +801,26 @@ export class MockTransport {
 
     this._event('turn/started', { input });
     this._event('message/user', { content: input });
+    if (/subagent|子代理/i.test(input)) {
+      // Demo data for the composer's subagents chip + live-events panel.
+      const sid = `call_sub_${++this._callCounter}`;
+      this._event('subagent/started', { call_id: sid, task: input.slice(0, 160), model: this.model, max_steps: 6, read_only: true, timeout_ms: 60000, depth: 1 });
+      setTimeout(() => {
+        if (this._closed) return;
+        this._event('subagent/ended', {
+          call_id: sid,
+          outcome: 'finished',
+          steps: 2,
+          duration_ms: 1900,
+          events_file: '',
+          input_tokens: 520,
+          output_tokens: 96,
+          cache_read_tokens: 300,
+          cache_creation_tokens: 0,
+          requests: 2,
+        });
+      }, Math.max(800, this.delayMs * 30));
+    }
     await this._pause(1.5);
     if (this._interrupted()) return this._endCancelled();
 

@@ -12,8 +12,10 @@ import {
   RewindIcon,
   OpenIcon,
   BackIcon,
+  CloseIcon,
 } from '../icons';
 import { CollapsibleSection } from './Collapsible';
+import { PromptsPanel } from './Prompts';
 import { SearchView } from './SearchView';
 import { ChangesView } from './ChangesView';
 import { DebugView } from './DebugView';
@@ -106,15 +108,69 @@ export const ExplorerPanel = memo(function ExplorerPanel() {
 });
 
 // --- sessions -----------------------------------------------------------------
+// Goose-style left column: the whole column is a compact single-line chat list.
+// Click a row to resume/focus that session; Fork / Rewind / Copy id live in a
+// right-click context menu (or the hover `⋯` button) so the list stays calm.
+
+type SessionMenuState = { id: string; x: number; y: number } | null;
+type SessionDialogState = { id: string; mode: 'fork' | 'rewind'; seq: number } | null;
 
 export const SessionsPanel = memo(function SessionsPanel() {
   const connection = useStore((s) => s.app.connection);
+  const sessionId = useStore((s) => s.app.sessionId);
   const sessions = useStore((s) => s.ui.sessions);
   const sessionsError = useStore((s) => s.ui.sessionsError);
   const connecting = useStore((s) => s.ui.connecting);
-  const branchDraft = useStore((s) => s.ui.branchDraft);
-  const busy = connection === 'connected' || connection === 'starting' || connecting;
-  const canResume = !connecting;
+  const [menu, setMenu] = useState<SessionMenuState>(null);
+  const [dialog, setDialog] = useState<SessionDialogState>(null);
+  const [dialogSeq, setDialogSeq] = useState('');
+
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest && t.closest('.session-menu')) return;
+      setMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenu(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menu]);
+
+  const canAct = !connecting;
+
+  const resume = (id: string) => {
+    setMenu(null);
+    if (!canAct) return;
+    if (sessionId === id && connection === 'connected') return;
+    void controller.startSession({ resume: id });
+  };
+
+  const openMenuAt = (id: string, x: number, y: number) => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    setMenu({ id, x: Math.max(8, Math.min(x, vw - 190)), y: Math.max(8, Math.min(y, vh - 150)) });
+  };
+
+  const openDialog = (id: string, mode: 'fork' | 'rewind', lastSeq: number) => {
+    setMenu(null);
+    setDialog({ id, mode, seq: lastSeq });
+    setDialogSeq(String(lastSeq || 1));
+  };
+
+  const confirmDialog = () => {
+    if (!dialog) return;
+    const seq = Math.max(1, Number(dialogSeq) || 1);
+    const { id, mode } = dialog;
+    setDialog(null);
+    void controller.branchSession(id, seq, mode);
+  };
 
   let list: ReactNode;
   if (sessionsError) {
@@ -124,88 +180,120 @@ export const SessionsPanel = memo(function SessionsPanel() {
   } else {
     list = sessions.map((s) => {
       const id = s.session || '';
-      const draft = branchDraft[id] || { seq: s.last_seq ?? 0 };
       const outcome = s.last_outcome || '-';
       const ok = outcome === 'finished';
+      const active = sessionId === id && connection === 'connected';
+      const more = (x: number, y: number) => openMenuAt(id, x, y);
       return (
-        <div className="session-card" key={id}>
-          <div className="session-top">
-            <span className="session-id" title={id}>
-              {id}
+        <div
+          className={`session-row${active ? ' active' : ''}`}
+          key={id}
+          data-session={id}
+          data-session-outcome={outcome}
+          title={s.first_prompt || id}
+          onClick={() => resume(id)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            more(e.clientX, e.clientY);
+          }}
+        >
+          <span className={`session-dot ${ok ? 'ok' : active ? 'live' : ''}`} aria-hidden="true" />
+          <span className="session-row-main">
+            <span className="session-row-title">{s.first_prompt || t('(no prompt recorded)')}</span>
+            <span className="session-row-meta">
+              {t(outcome)} · {s.events ?? 0} {t('events ·')} {s.created_at ? fmtTime(s.created_at) : ''}
             </span>
-            <span className={`tag ${ok ? 'tone-green' : 'tone-gray'}`}>{t(outcome)}</span>
-          </div>
-          <div className="session-prompt">{s.first_prompt || t('(no prompt recorded)')}</div>
-          <div className="session-meta">
-            {s.events ?? 0}  {t("events ·")} {s.provider || ''}/{s.model || ''}
-            {s.created_at ? ` · ${fmtTime(s.created_at)}` : ''}
-          </div>
-          <div className="session-actions">
-            <button
-              className="btn small primary"
-              data-session-action="resume"
-              data-session={id}
-              disabled={!canResume}
-              title={t("Start a new RPC process on this session (events append to the same file)")}
-              onClick={() => void controller.startSession({ resume: id })}
-            >
-              <PlayIcon size={12} /> {t("Resume")}</button>
-            <span className="branch-box">
-              <input
-                type="number"
-                min={1}
-                max={s.last_seq ?? 1}
-                value={draft.seq}
-                data-branch-seq={id}
-                title={t("Sequence number to fork/rewind at")}
-                onChange={(e) => controller.setBranchSeq(id, Number(e.target.value) || 1)}
-              />
-              <button
-                className="btn small"
-                data-session-action="fork"
-                data-session={id}
-                disabled={connecting}
-                title={t("Create a new branch keeping events up to the given seq")}
-                onClick={() => void controller.branchSession(id, draft.seq, 'fork')}
-              >
-                <ForkIcon size={12} /> {t("Fork")}</button>
-              <button
-                className="btn small"
-                data-session-action="rewind"
-                data-session={id}
-                disabled={connecting}
-                title={t("Create a new branch rewinding to the given seq")}
-                onClick={() => void controller.branchSession(id, draft.seq, 'rewind')}
-              >
-                <RewindIcon size={12} /> {t("Rewind")}</button>
-            </span>
-          </div>
+          </span>
+          <button
+            type="button"
+            className="icon-btn session-more"
+            data-session-more={id}
+            title={t('Session actions')}
+            aria-label={t('Session actions')}
+            onClick={(e) => {
+              e.stopPropagation();
+              const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              more(r.left - 140, r.bottom + 4);
+            }}
+          >
+            ⋯
+          </button>
         </div>
       );
     });
   }
 
+  const menuSession = menu ? (sessions || []).find((x) => x.session === menu.id) : null;
+  const menuLastSeq = Number((menuSession && menuSession.last_seq) || 1);
+
   return (
     <div className="sessions-view" id="sessions-view">
-      <CollapsibleSection
-        id="sidebar-chats"
-        title={t("Chats")}
-        badge={sessions ? sessions.length : 0}
-        className="sidebar-collapsible"
-        headClassName="section-head"
-        actions={
-          <button className="icon-btn" data-action="refresh-sessions" title={t("Refresh sessions")} onClick={() => void controller.refreshSessions()}>
-            <RefreshIcon size={14} />
+      <div className="panel-scroll sessions-list" id="sessions-list">
+        {connection === 'starting' || connecting ? (
+          <div className="panel-note subtle">{t("Starting/stopping a session replaces the current RPC process.")}</div>
+        ) : null}
+        {list}
+      </div>
+      {menu ? (
+        <div className="session-menu" id="session-menu" role="menu" data-session-menu={menu.id} style={{ left: menu.x, top: menu.y }}>
+          <button type="button" role="menuitem" className="session-menu-item" data-session-action="resume" data-session={menu.id} disabled={!canAct} onClick={() => resume(menu.id)}>
+            <PlayIcon size={12} /> {t('Resume')}
           </button>
-        }
-      >
-        <div className="panel-scroll">
-          {busy && (connection === 'starting' || connecting) ? (
-            <div className="panel-note subtle">{t("Starting/stopping a session replaces the current RPC process.")}</div>
-          ) : null}
-          {list}
+          <button type="button" role="menuitem" className="session-menu-item" data-session-action="fork" data-session={menu.id} disabled={connecting} onClick={() => openDialog(menu.id, 'fork', menuLastSeq)}>
+            <ForkIcon size={12} /> {t('Fork…')}
+          </button>
+          <button type="button" role="menuitem" className="session-menu-item" data-session-action="rewind" data-session={menu.id} disabled={connecting} onClick={() => openDialog(menu.id, 'rewind', menuLastSeq)}>
+            <RewindIcon size={12} /> {t('Rewind…')}
+          </button>
+          <button type="button" role="menuitem" className="session-menu-item" data-session-action="copy-id" data-session={menu.id} onClick={() => { controller.copyText(menu.id); setMenu(null); }}>
+            {t('Copy session id')}
+          </button>
         </div>
-      </CollapsibleSection>
+      ) : null}
+      {dialog ? (
+        <div className="branch-backdrop" id="branch-dialog" role="dialog" aria-modal="true" onClick={() => setDialog(null)}>
+          <form
+            className="branch-dialog"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              confirmDialog();
+            }}
+          >
+            <div className="branch-dialog-head">
+              <span>{dialog.mode === 'fork' ? t('Fork session') : t('Rewind session')}</span>
+              <button type="button" className="icon-btn" data-action="branch-cancel-x" onClick={() => setDialog(null)} aria-label={t('Close')}>
+                <CloseIcon size={12} />
+              </button>
+            </div>
+            <div className="branch-dialog-sub" title={dialog.id}>
+              {dialog.id}
+            </div>
+            <label className="branch-dialog-label">
+              {t('Sequence number to fork/rewind at')}
+              <input
+                type="number"
+                min={1}
+                data-branch-seq={dialog.id}
+                value={dialogSeq}
+                autoFocus
+                onChange={(e) => setDialogSeq(e.target.value)}
+              />
+            </label>
+            <div className="branch-dialog-hint">
+              {dialog.mode === 'fork' ? t('Create a new branch keeping events up to the given seq') : t('Create a new branch rewinding to the given seq')}
+            </div>
+            <div className="branch-dialog-actions">
+              <button type="button" className="btn small" data-action="branch-cancel" onClick={() => setDialog(null)}>
+                {t('Cancel')}
+              </button>
+              <button type="submit" className="btn small primary" data-action="branch-confirm">
+                {dialog.mode === 'fork' ? t('Fork') : t('Rewind')}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </div>
   );
 });
@@ -219,6 +307,7 @@ const VIEW_TITLES: Record<string, string> = {
   files: 'Files',
   debug: 'Debug',
   skills: 'Skills',
+  prompts: 'Prompts',
   plugins: 'Plugins',
 };
 
@@ -240,6 +329,7 @@ export const Sidebar = memo(function Sidebar() {
   else if (panel === 'debug') content = <DebugView />;
   else if (panel === 'skills') content = <SkillsView />;
   else if (panel === 'plugins') content = <PluginsView />;
+  else if (panel === 'prompts') content = <PromptsPanel />;
   else content = <SessionsPanel />;
 
   return (
@@ -247,6 +337,11 @@ export const Sidebar = memo(function Sidebar() {
       <div className="side-head">
         <span className="side-title">{t(VIEW_TITLES[panel] || 'Chats')}</span>
         <span className="side-head-right">
+          {panel === 'chats' ? (
+            <button className="icon-btn" data-action="refresh-sessions" title={t("Refresh sessions")} onClick={() => void controller.refreshSessions()}>
+              <RefreshIcon size={14} />
+            </button>
+          ) : null}
           <span className="side-brand" title={t("Tessera")}>
             {t("Tessera")}</span>
           <button
@@ -261,7 +356,7 @@ export const Sidebar = memo(function Sidebar() {
           </button>
         </span>
       </div>
-      <CollapsibleSection id="sidebar-workspace" title={t("Workspace")} className="sidebar-ws-collapsible" headClassName="ws-collapse-head">
+      <CollapsibleSection id="sidebar-workspace" title={t("Workspace")} className="sidebar-ws-collapsible" headClassName="ws-collapse-head" defaultOpen={false}>
         <form className="ws-form" data-form="open-workspace" onSubmit={onSubmit}>
           <div className="ws-line">
             <FolderIcon size={15} />

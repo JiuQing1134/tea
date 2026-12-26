@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tessera_context::{
-    assemble_system, compact, estimate_tool_specs_tokens, input_budget, PromptInputs, TokenMeter,
+    assemble_system, compact, estimate_messages_tokens, estimate_text_tokens,
+    estimate_tool_specs_tokens, input_budget, PromptInputs, TokenMeter,
 };
 use tessera_llm::provider::{LlmError, ModelRequest, Provider, StreamEvent};
 use tessera_policy::{Decision, Effect, PolicyEngine};
@@ -548,6 +549,17 @@ pub struct Runner {
     hooks: Option<Arc<dyn HookRunner>>,
 }
 
+/// Raw token estimates for each segment of the assembled system prompt
+/// (`context/usage` event). The UI scales these to the provider-reported prompt total.
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemPromptBreakdown {
+    system: u64,
+    rules: u64,
+    memory: u64,
+    skills: u64,
+    volatile: u64,
+}
+
 impl Runner {
     pub fn new(
         provider: Arc<dyn Provider>,
@@ -685,6 +697,38 @@ impl Runner {
             date: None,
         };
         assemble_system(&inputs)
+    }
+
+    /// Raw token estimates of the system-prompt segments (L0 base, L1 project
+    /// rules, L1.5 memory, L2 skills index, L3 volatile footer). Mirrors
+    /// `build_system_prompt`'s inputs and is computed ONCE per turn (before the
+    /// loop) so the `context/usage` event does not re-walk the filesystem per step.
+    fn system_prompt_breakdown(&self) -> SystemPromptBreakdown {
+        let cwd = self.ctx.cwd.as_path();
+        let inputs = PromptInputs {
+            base: SYSTEM_PROMPT.to_string(),
+            project_rules: tessera_context::discover_rules(cwd),
+            memory: tessera_context::discover_memory(cwd),
+            skills: tessera_context::discover_skills(cwd),
+            cwd: None,
+            date: None,
+        };
+        let seg = tessera_context::prompt::build_segments(&inputs);
+        let l1 = estimate_text_tokens(&seg.l1_project);
+        // L1 renders rules and memory together; split its estimate proportionally
+        // to the raw input sizes so the UI can show them as separate categories.
+        let raw_rules: usize = inputs.project_rules.iter().map(|(s, c)| s.len() + c.len()).sum();
+        let raw_memory: usize = inputs.memory.iter().map(|(s, c)| s.len() + c.len()).sum();
+        let raw_total = raw_rules + raw_memory;
+        let rules = if raw_total == 0 { 0 } else { l1.saturating_mul(raw_rules as u64) / raw_total as u64 };
+        let memory = if raw_total == 0 { 0 } else { l1.saturating_sub(rules) };
+        SystemPromptBreakdown {
+            system: estimate_text_tokens(&seg.l0_system),
+            rules,
+            memory,
+            skills: estimate_text_tokens(&seg.l2_skills),
+            volatile: estimate_text_tokens(&seg.l3_volatile),
+        }
     }
 
     pub async fn run_turn(&self, input: &str, cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
@@ -947,6 +991,15 @@ impl Runner {
         let mut budget = BudgetState::default();
         let mut ledger = AttemptLedger::default();
         let mut meter = TokenMeter::new();
+        let system_breakdown = self.system_prompt_breakdown();
+        // Same reserve/safety formula as the compaction check below; surfaced in `context/usage`.
+        let (reserve_tokens, safety_tokens) = match cfg.context_window {
+            Some(window) => (
+                Some(cfg.max_output_tokens.map(|v| v as u64).unwrap_or(1024).min(window / 2)),
+                Some((window / 10).min(2048)),
+            ),
+            None => (None, None),
+        };
         let mut repeat_counts: HashMap<String, u32> = HashMap::new();
         let mut last_text = String::new();
         // Verify gate / progress / escalation state
@@ -1015,6 +1068,13 @@ impl Runner {
 
             let tool_specs = self.registry.specs();
             let tools_tokens = estimate_tool_specs_tokens(&tool_specs);
+            // Split the tool-schema estimate into built-in vs MCP (`mcp__*`) tools for `context/usage`.
+            let tools_mcp_tokens: u64 = tool_specs
+                .iter()
+                .filter(|s| s.name.starts_with("mcp__"))
+                .map(|s| estimate_tool_specs_tokens(std::slice::from_ref(s)))
+                .sum();
+            let tools_builtin_tokens = tools_tokens.saturating_sub(tools_mcp_tokens);
             if let Some(window) = cfg.context_window {
                 let reserve = cfg.max_output_tokens.map(|v| v as u64).unwrap_or(1024).min(window / 2);
                 let safety = (window / 10).min(2048);
@@ -1179,6 +1239,38 @@ impl Runner {
             if let Some(u) = &usage {
                 meter.observe(estimated_prompt_tokens, u.total_input());
                 self.emit("usage/reported", serde_json::json!(u));
+                // Context-usage breakdown for the UI. `reported_*` come from the
+                // provider's usage block (exact billing tokens); `estimated.*` are
+                // raw estimator values per prompt part (`messages` = conversation
+                // messages as sent, excluding the leading system message).
+                let messages_estimate = if messages.len() > 1 {
+                    estimate_messages_tokens(&messages[1..])
+                } else {
+                    0
+                };
+                self.emit(
+                    "context/usage",
+                    serde_json::json!({
+                        "context_window": cfg.context_window,
+                        "reported_input_tokens": u.total_input(),
+                        "reported_output_tokens": u.output_tokens,
+                        "cache_read_tokens": u.cache_read_tokens,
+                        "cache_creation_tokens": u.cache_creation_tokens,
+                        "estimated": {
+                            "system": system_breakdown.system,
+                            "rules": system_breakdown.rules,
+                            "memory": system_breakdown.memory,
+                            "skills": system_breakdown.skills,
+                            "volatile": system_breakdown.volatile,
+                            "tools_builtin": tools_builtin_tokens,
+                            "tools_mcp": tools_mcp_tokens,
+                            "messages": messages_estimate,
+                            "total": estimated_prompt_tokens,
+                        },
+                        "reserve_tokens": reserve_tokens,
+                        "safety_tokens": safety_tokens,
+                    }),
+                );
             }
             messages.push(Message { role: Role::Assistant, content: blocks, usage });
 
@@ -2145,6 +2237,85 @@ mod tests {
         let p3 = r1.build_system_prompt();
         assert_ne!(p3, p2);
         assert!(p3.contains("use tabs"));
+    }
+
+    /// Wraps MockProvider and appends a provider-reported `Usage` event
+    /// (MockProvider itself reports no usage).
+    struct UsageProvider {
+        inner: MockProvider,
+        usage: Usage,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for UsageProvider {
+        async fn stream(
+            &self,
+            req: ModelRequest,
+            cancel: CancellationToken,
+        ) -> Result<tessera_llm::provider::EventStream, LlmError> {
+            let s = self.inner.stream(req, cancel).await?;
+            let mut events: Vec<Result<StreamEvent, LlmError>> = s.collect().await;
+            events.push(Ok(StreamEvent::Usage { usage: self.usage.clone() }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn context_usage_event_reports_provider_total_and_estimates() {
+        let dir = temp_dir("ctxusage");
+        std::fs::write(dir.join("AGENTS.md"), "Project rule: always run tests.\n").unwrap();
+        std::fs::create_dir_all(dir.join(".tessera")).unwrap();
+        std::fs::write(dir.join(".tessera").join("MEMORY.md"), "- remember the ledger\n").unwrap();
+        let usage = Usage { input_tokens: 900, output_tokens: 42, cache_read_tokens: 300, cache_creation_tokens: 100 };
+        let provider: Arc<dyn Provider> = Arc::new(UsageProvider {
+            inner: MockProvider::new(vec![MockProvider::text("ok")]),
+            usage,
+        });
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_ctx_usage")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        cfg.context_window = Some(200_000);
+        let out = r.run_turn("hello", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        let events = log.lock().unwrap().events().to_vec();
+        let ev = events.iter().find(|e| e.kind == "context/usage").expect("context/usage event emitted");
+        let d = &ev.data;
+        assert_eq!(d["context_window"], 200_000);
+        assert_eq!(d["reported_input_tokens"], 1300, "input + cache_read + cache_creation");
+        assert_eq!(d["reported_output_tokens"], 42);
+        assert_eq!(d["cache_read_tokens"], 300);
+        assert_eq!(d["cache_creation_tokens"], 100);
+        // reserve = max_output_tokens.unwrap_or(1024).min(window/2); safety = min(window/10, 2048)
+        assert_eq!(d["reserve_tokens"], 1024);
+        assert_eq!(d["safety_tokens"], 2048);
+        let est = &d["estimated"];
+        assert!(est["system"].as_u64().unwrap() > 0, "{est}");
+        assert!(est["rules"].as_u64().unwrap() > 0, "AGENTS.md rules expected: {est}");
+        assert!(est["memory"].as_u64().unwrap() > 0, "MEMORY.md expected: {est}");
+        assert!(est["volatile"].as_u64().unwrap() > 0, "platform footer expected: {est}");
+        assert!(est["skills"].is_u64(), "{est}");
+        let builtin = est["tools_builtin"].as_u64().unwrap();
+        let mcp = est["tools_mcp"].as_u64().unwrap();
+        assert!(builtin > 0, "built-in tool schemas expected: {est}");
+        assert_eq!(mcp, 0, "no MCP tools registered in this test");
+        assert!(est["messages"].as_u64().unwrap() > 0, "user message tokens expected: {est}");
+        let total = est["total"].as_u64().unwrap();
+        assert!(total >= builtin + est["messages"].as_u64().unwrap(), "{est}");
+
+        // Without a context window the event still fires, with null window/reserve/safety.
+        let mut cfg2 = RunConfig::new("mock");
+        cfg2.verify_gate = false;
+        let out2 = r.run_turn("again", &cfg2, CancellationToken::new()).await;
+        assert!(matches!(out2, RunOutcome::Finished { .. }), "{out2:?}");
+        let events2 = log.lock().unwrap().events().to_vec();
+        let ev2 = events2.iter().filter(|e| e.kind == "context/usage").last().expect("second context/usage");
+        assert!(ev2.data["context_window"].is_null(), "{:?}", ev2.data);
+        assert!(ev2.data["reserve_tokens"].is_null(), "{:?}", ev2.data);
+        assert!(ev2.data["safety_tokens"].is_null(), "{:?}", ev2.data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

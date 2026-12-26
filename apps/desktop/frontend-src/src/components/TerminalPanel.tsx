@@ -1,19 +1,22 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
 import { sanitizeTerminalText, tailTerminalOutput, shortCwd } from '../logic';
 import { localizeTerminalStatus } from '../util';
-import { CloseIcon, TrashIcon, StopIcon, PlayIcon } from '../icons';
+import { CloseIcon, TrashIcon, StopIcon, PlayIcon, ArrowUpRightIcon, DockIcon, PlusIcon } from '../icons';
 import { t } from '../i18n';
+import type { MouseEvent as ReactMouseEvent } from 'react';
 
 /**
- * Docked terminal panel (VS Code-style bottom dock under the editor / chat).
+ * Terminal panel with two placements that share the same host shell process:
+ * - `dock`: a small collapsible dock at the bottom of the right panel (default);
+ * - `editor`: a full-width editor tab in the main area.
  * The Tauri host owns a persistent shell process (PowerShell by default, or
  * Command Prompt) with piped stdin/stdout/stderr; the panel polls
  * `terminal_state` every 250 ms while open and renders the host's bounded
  * output buffer. Toggle with the status-bar button or Ctrl+`.
  */
-export const TerminalPanel = memo(function TerminalPanel() {
+export const TerminalPanel = memo(function TerminalPanel({ variant = 'dock' }: { variant?: 'dock' | 'editor' } = {}) {
   const term = useStore((s) => s.ui.terminal);
   const bodyRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -65,6 +68,27 @@ export const TerminalPanel = memo(function TerminalPanel() {
           {status}
         </span>
         <span className="spacer" />
+        {variant === 'dock' ? (
+          <button
+            type="button"
+            className="icon-btn"
+            data-action="terminal-to-editor"
+            title={t('Open in editor tab')}
+            onClick={() => void controller.terminalOpenInEditor()}
+          >
+            <ArrowUpRightIcon size={13} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="icon-btn"
+            data-action="terminal-to-dock"
+            title={t('Dock to sidebar')}
+            onClick={() => controller.terminalDockToSidebar()}
+          >
+            <DockIcon size={13} />
+          </button>
+        )}
         <button
           type="button"
           className="icon-btn"
@@ -172,5 +196,57 @@ export const TerminalPanel = memo(function TerminalPanel() {
         />
       </form>
     </section>
+  );
+});
+
+const DOCK_HEIGHT_KEY = 'tessera.ui.termDockHeight.v1';
+
+/**
+ * Bottom-right mini terminal: docked at the bottom of the right panel, default
+ * 200px tall (drag the top edge to resize 120–480px; persisted).
+ */
+export const TerminalDock = memo(function TerminalDock() {
+  const open = useStore((s) => s.ui.terminal.open);
+  const [height, setHeight] = useState<number>(() => {
+    try {
+      const v = Number(typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(DOCK_HEIGHT_KEY) : 0);
+      if (v >= 120 && v <= 480) return v;
+    } catch {
+      /* ignore */
+    }
+    return 200;
+  });
+  const heightRef = useRef(height);
+  heightRef.current = height;
+
+  if (!open) return null;
+
+  const startDrag = (e: ReactMouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = heightRef.current;
+    const onMove = (ev: MouseEvent) => {
+      setHeight(Math.max(120, Math.min(480, startH + (startY - ev.clientY))));
+    };
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(DOCK_HEIGHT_KEY, String(heightRef.current));
+      } catch {
+        /* ignore */
+      }
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  };
+
+  return (
+    <div className="term-dock" id="terminal-dock" data-terminal-dock data-terminal-dock-height={height} style={{ height }}>
+      <div className="term-resize" data-terminal-resize title={t('Drag to resize')} onMouseDown={startDrag}>
+        <span className="term-resize-grip" aria-hidden="true" />
+      </div>
+      <TerminalPanel variant="dock" />
+    </div>
   );
 });

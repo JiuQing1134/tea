@@ -37,22 +37,21 @@ test('nextCollapsed is immutable and returns the same map when unchanged', () =>
   assert.deepEqual(a, { sidebar: false }, 'input map must not be mutated');
 });
 
-test('initialChromeState: responsive defaults and persisted preferences win', () => {
-  // Wide window: both panels open.
-  assert.deepEqual(initialChromeState({}, 1440), { sidebarOpen: true, rightOpen: true });
-  // Below 1180: right panel starts collapsed, sidebar stays open.
+test('initialChromeState: right panel defaults collapsed, persisted preferences win', () => {
+  // The right panel is an on-demand drawer: closed by default at every width.
+  assert.deepEqual(initialChromeState({}, 1440), { sidebarOpen: true, rightOpen: false });
   assert.deepEqual(initialChromeState({}, 1100), { sidebarOpen: true, rightOpen: false });
-  assert.deepEqual(initialChromeState({}, 1180), { sidebarOpen: true, rightOpen: true });
+  assert.deepEqual(initialChromeState({}, 1180), { sidebarOpen: true, rightOpen: false });
   // Below 980: sidebar starts collapsed too (rail stays visible).
   assert.deepEqual(initialChromeState({}, 900), { sidebarOpen: false, rightOpen: false });
-  // Persisted choices override the viewport defaults.
+  // Persisted choices override the defaults.
   assert.deepEqual(initialChromeState({ right: false }, 1000), { sidebarOpen: true, rightOpen: true });
   assert.deepEqual(initialChromeState({ sidebar: true, right: true }, 1600), {
     sidebarOpen: false,
     rightOpen: false,
   });
-  // Missing/invalid width falls back to the wide default.
-  assert.deepEqual(initialChromeState({}, NaN), { sidebarOpen: true, rightOpen: true });
+  // Missing/invalid width falls back to the wide sidebar default.
+  assert.deepEqual(initialChromeState({}, NaN), { sidebarOpen: true, rightOpen: false });
 });
 
 test('loadCollapsed / saveCollapsed work with a Storage-like object and never throw', () => {

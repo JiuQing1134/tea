@@ -73,6 +73,33 @@ export function addToast(level: string, text: string): void {
   store.dispatch({ type: 'toast', level, text });
 }
 
+// --- recent workspaces (persisted; shown in the composer workspace chip) -------
+
+const RECENT_WS_KEY = 'tessera.ui.recentWorkspaces.v1';
+
+function loadRecentWorkspaces(): string[] {
+  try {
+    const raw = typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(RECENT_WS_KEY) : null;
+    const v = raw ? JSON.parse(raw) : [];
+    return Array.isArray(v) ? v.filter((x: any) => typeof x === 'string' && x).slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberWorkspace(path: string): void {
+  const p = String(path || '').trim();
+  if (!p) return;
+  const prev = store.getState().ui.recentWorkspaces || [];
+  const next = [p, ...prev.filter((x) => x !== p)].slice(0, 6);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(RECENT_WS_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  store.patchUi({ recentWorkspaces: next });
+}
+
 export function getDraft(path: string): string | undefined {
   return drafts.get(path);
 }
@@ -341,29 +368,15 @@ export async function setPluginEnabled(name: string, enabled: boolean): Promise<
 
 export function setRightOpen(open: boolean): void {
   persistCollapsed('right', !open);
-  const ui = store.getState().ui;
-  if (ui.rightOpen !== !!open) store.patchUi({ rightOpen: !!open });
-  if (!open) {
-    // Hiding the panel also hides the terminal tab; the shell process keeps running.
-    if (ui.terminal.open) terminalPatch({ open: false });
-  } else if (ui.rightTab === 'terminal') {
-    void terminalOpen();
-  }
+  if (store.getState().ui.rightOpen !== !!open) store.patchUi({ rightOpen: !!open });
 }
 
 export function openItemsPanel(): void {
   setRightTab('items');
 }
 
-export function setRightTab(tab: 'items' | 'activity' | 'terminal'): void {
+export function setRightTab(tab: 'items' | 'activity'): void {
   persistCollapsed('right', false);
-  const ui = store.getState().ui;
-  if (tab === 'terminal') {
-    if (!ui.rightOpen || ui.rightTab !== 'terminal') store.patchUi({ rightOpen: true, rightTab: 'terminal' });
-    void terminalOpen();
-    return;
-  }
-  if (ui.terminal.open) terminalPatch({ open: false });
   store.patchUi({ rightOpen: true, rightTab: tab });
 }
 
@@ -372,7 +385,6 @@ export function toggleRight(): void {
 }
 
 export function setActivityTab(tab: ActivityTab): void {
-  if (store.getState().ui.terminal.open) terminalPatch({ open: false });
   setRightOpen(true);
   store.patchUi({ rightTab: 'activity', activityTab: tab });
 }
@@ -433,8 +445,57 @@ export function fillComposer(text: string): void {
   setComposerDraft(text);
 }
 
+/** Insert a saved prompt into the composer and focus it. */
+export function usePrompt(text: string): void {
+  fillComposer(text);
+  try {
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('tessera-focus-composer'));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Read a subagent's child event log (`.tessera/.../artifacts/subagent_<id>.jsonl`). */
+export async function readSubagentLog(eventsFile: string): Promise<any[]> {
+  if (!eventsFile) return [];
+  const root = store.getState().app.workspace || '';
+  const norm = (x: string) => x.replace(/\\/g, '/').replace(/\/+$/, '');
+  let rel = '';
+  const nf = norm(eventsFile);
+  const nr = norm(root);
+  if (nr && nf.toLowerCase().startsWith(nr.toLowerCase() + '/')) rel = nf.slice(nr.length + 1);
+  else {
+    const i = nf.toLowerCase().indexOf('.tessera/');
+    if (i >= 0) rel = nf.slice(i);
+  }
+  if (!rel) return [];
+  try {
+    const res: any = await host.read(rel);
+    const content = typeof res === 'string' ? res : res && typeof res.content === 'string' ? res.content : '';
+    const out: any[] = [];
+    for (const line of content.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        out.push(JSON.parse(t));
+      } catch {
+        /* skip malformed line */
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function setActiveTab(id: string): void {
   store.patchUi({ activeTab: id });
+  const tab = store.getState().ui.tabs.find((t) => t.id === id);
+  if (tab && tab.kind === 'terminal') {
+    const ui = store.getState().ui;
+    if (!ui.terminal.open) terminalPatch({ open: true });
+    void terminalEnsureRunning();
+  }
 }
 
 export function setOption<K extends keyof StartOptions>(key: K, value: StartOptions[K]): void {
@@ -455,7 +516,6 @@ export function toggleProblems(): void {
   if (showing) {
     setRightOpen(false);
   } else {
-    if (store.getState().ui.terminal.open) terminalPatch({ open: false });
     setRightOpen(true);
     store.patchUi({ rightTab: 'activity', activityTab: 'problems' });
   }
@@ -619,6 +679,7 @@ export async function openWorkspace(path: string): Promise<void> {
     const res = await host.setRoot(p);
     const root = (res && res.root) || p;
     store.dispatch({ type: 'workspace/set', root });
+    rememberWorkspace(root);
     store.patchUi({
       treeChildren: {},
       treeExpanded: [],
@@ -764,8 +825,16 @@ export function editorChange(path: string, text: string): void {
 export function closeTab(id: string): void {
   const ui = store.getState().ui;
   const idx = ui.tabs.findIndex((t) => t.id === id);
-  if (idx < 0 || ui.tabs[idx].kind !== 'file') return;
+  if (idx < 0) return;
   const gone = ui.tabs[idx];
+  if (gone.kind === 'terminal') {
+    const tabs = ui.tabs.filter((_, i) => i !== idx);
+    const activeTab = ui.activeTab === id ? tabs[Math.max(0, idx - 1)]?.id || 'agent' : ui.activeTab;
+    store.patchUi({ tabs, activeTab });
+    terminalPatch({ open: false });
+    return;
+  }
+  if (gone.kind !== 'file') return;
   const tabs = ui.tabs.filter((_, i) => i !== idx);
   const files = { ...ui.files };
   if (gone.path) {
@@ -1433,12 +1502,13 @@ export async function terminalStart(shellOverride?: string): Promise<void> {
   }
 }
 
-export async function terminalOpen(): Promise<void> {
-  const ui = store.getState().ui;
-  const term = ui.terminal;
-  persistCollapsed('right', false);
-  if (!ui.rightOpen || ui.rightTab !== 'terminal') store.patchUi({ rightOpen: true, rightTab: 'terminal' });
-  if (!term.open) terminalPatch({ open: true });
+/** True when the terminal is open as an editor tab (kind: 'terminal'). */
+export function hasEditorTerminalTab(): boolean {
+  return store.getState().ui.tabs.some((t) => t.kind === 'terminal');
+}
+
+/** Sync with the host and start the shell if needed (shared by dock + editor tab). */
+async function terminalEnsureRunning(): Promise<void> {
   const cur = store.getState().ui.terminal;
   if (cur.running) {
     void terminalPoll();
@@ -1456,19 +1526,70 @@ export async function terminalOpen(): Promise<void> {
   }
 }
 
+/** Open the terminal dock at the bottom of the right panel (opens the panel if collapsed). */
+export async function terminalOpen(): Promise<void> {
+  const ui = store.getState().ui;
+  if (ui.tabs.some((t) => t.kind === 'terminal')) {
+    // Already open as an editor tab: just focus it.
+    store.patchUi({ activeTab: 'terminal', terminal: { ...ui.terminal, open: true } });
+    await terminalEnsureRunning();
+    return;
+  }
+  persistCollapsed('right', false);
+  if (!ui.rightOpen) store.patchUi({ rightOpen: true });
+  if (!ui.terminal.open) terminalPatch({ open: true });
+  await terminalEnsureRunning();
+}
+
+/** Open the terminal as an editor tab (full editor area); same host shell, no restart. */
+export async function terminalOpenInEditor(): Promise<void> {
+  const ui = store.getState().ui;
+  const exists = ui.tabs.some((t) => t.kind === 'terminal');
+  const tabs = exists ? ui.tabs : [...ui.tabs, { id: 'terminal', kind: 'terminal' as const, title: 'Terminal' }];
+  store.patchUi({ tabs, activeTab: 'terminal', terminal: { ...ui.terminal, open: true } });
+  await terminalEnsureRunning();
+}
+
+/** Move the terminal from the editor tab back to the right-panel dock. */
+export function terminalDockToSidebar(): void {
+  const ui = store.getState().ui;
+  const tabs = ui.tabs.filter((t) => t.kind !== 'terminal');
+  persistCollapsed('right', false);
+  store.patchUi({
+    tabs,
+    activeTab: ui.activeTab === 'terminal' ? 'agent' : ui.activeTab,
+    rightOpen: true,
+    terminal: { ...ui.terminal, open: true },
+  });
+  void terminalEnsureRunning();
+}
+
+/** Ctrl+` / status-bar toggle: editor tab = flip focus; dock = open/close. */
 export function terminalToggle(): void {
   const ui = store.getState().ui;
-  if (ui.rightOpen && ui.rightTab === 'terminal' && ui.terminal.open) {
+  const hasTab = ui.tabs.some((t) => t.kind === 'terminal');
+  if (hasTab) {
+    if (ui.activeTab === 'terminal') {
+      store.patchUi({ activeTab: 'agent' });
+    } else {
+      store.patchUi({ activeTab: 'terminal', terminal: { ...ui.terminal, open: true } });
+      void terminalEnsureRunning();
+    }
+    return;
+  }
+  if (ui.terminal.open && ui.rightOpen) {
     terminalPatch({ open: false });
-    store.patchUi({ rightTab: 'items' });
     return;
   }
   void terminalOpen();
 }
 
 export function terminalClose(): void {
+  const ui = store.getState().ui;
+  const tabs = ui.tabs.filter((t) => t.kind !== 'terminal');
+  const activeTab = ui.activeTab === 'terminal' ? 'agent' : ui.activeTab;
+  store.patchUi({ tabs, activeTab });
   terminalPatch({ open: false });
-  if (store.getState().ui.rightTab === 'terminal') store.patchUi({ rightTab: 'items' });
 }
 
 export async function terminalWriteLine(data: string): Promise<void> {
@@ -1719,7 +1840,6 @@ export function selectTaskItem(id: string | null): void {
 
 export function openTask(id: string): void {
   setRightOpen(true);
-  if (store.getState().ui.terminal.open) terminalPatch({ open: false });
   store.patchUi({ taskDetailId: id, rightTab: 'items' });
 }
 
@@ -1809,9 +1929,11 @@ let booted = false;
 export async function init(): Promise<void> {
   if (booted) return;
   booted = true;
+  store.patchUi({ recentWorkspaces: loadRecentWorkspaces() });
   try {
     const hostInfo = await host.appInfo();
     store.patchUi({ hostInfo });
+    void refreshBalance();
   } catch (e) {
     store.patchUi({ hostInfo: { name: 'Tessera', version: '?', host: 'unknown', platform: '?', tessera_bin_error: errMsg(e) } });
   }
@@ -1823,6 +1945,7 @@ export async function init(): Promise<void> {
     }
     if (root) {
       store.dispatch({ type: 'workspace/set', root });
+      rememberWorkspace(root);
       await loadTree('');
       void refreshTrust();
       void refreshSessions();
@@ -1922,7 +2045,12 @@ export const controller = {
   terminalToggle,
   terminalClose,
   terminalStart,
+  terminalOpen,
+  terminalOpenInEditor,
+  terminalDockToSidebar,
   terminalPoll,
+  usePrompt,
+  readSubagentLog,
   terminalWriteLine,
   terminalSubmit,
   terminalStop,

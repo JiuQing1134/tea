@@ -113,6 +113,7 @@ function makeInitialUi(mock: boolean): UIState {
     pendingJump: null,
     debug: makeInitialDebug(),
     terminal: makeInitialTerminal(),
+    recentWorkspaces: [],
     scrollNonce: 0,
   };
 }
