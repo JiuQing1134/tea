@@ -2065,6 +2065,16 @@ fn terminal_clear(state: State<'_, AppState>) -> Value {
     terminal_clear_impl(&state.terminal)
 }
 
+/// Called by the frontend after the first React render has been committed: reveal the
+/// main window (which starts hidden to avoid a blank / black frame during WebView2 startup).
+#[tauri::command]
+fn ui_ready(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -2072,8 +2082,17 @@ fn main() {
             // Size the first window to ~86% of the current monitor (capped 980..1560 x 640..980,
             // never above 92%/90% of the screen) and center it, so the first open is a balanced
             // wide window on any DPI/scale rather than a narrow full-height strip.
+            // The window starts hidden (`visible: false` in tauri.conf.json) so the user never
+            // sees an empty WebView2 surface (the black startup frame). It is revealed by the
+            // frontend command `ui_ready` once the first React render is committed; this thread
+            // is a safety net in case the frontend fails before calling it.
             if let Some(win) = app.get_webview_window("main") {
-                if let Ok(Some(mon)) = win.current_monitor() {
+                let mon = win
+                    .current_monitor()
+                    .ok()
+                    .flatten()
+                    .or_else(|| win.primary_monitor().ok().flatten());
+                if let Some(mon) = mon {
                     let scale = mon.scale_factor();
                     let size = mon.size();
                     let lw = size.width as f64 / scale;
@@ -2083,10 +2102,21 @@ fn main() {
                     let _ = win.set_size(tauri::LogicalSize::new(w.round(), h.round()));
                     let _ = win.center();
                 }
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    if let Some(win) = handle.get_webview_window("main") {
+                        if !win.is_visible().unwrap_or(true) {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ui_ready,
             app_info,
             ws_set_root,
             ws_get_root,
