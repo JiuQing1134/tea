@@ -1,8 +1,8 @@
 # Rust build outputs
 /target/
 **/*.rs.bk
-**/__pycache__/
-*.pyc
+
+/release/
 
 # Local runtime state
 .tessera/

@@ -4,7 +4,7 @@ use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontI
 use serde_json::Value;
 
 use crate::app::{ActivityTab, ItemDraft, NativeApp, RightTab};
-use crate::i18n::{t, tv};
+use crate::i18n::t;
 use crate::state::NoticeLevel;
 use crate::theme::Palette;
 
@@ -338,6 +338,10 @@ fn draw_terminal(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         resp.on_hover_text(tip).clicked()
     };
     if dock {
+        let open_tip = t("Open in editor tab");
+        if btn(ui, &mut bx, crate::icons::Icon::PanelRight, &open_tip) {
+            app.open_terminal_tab();
+        }
         if btn(ui, &mut bx, crate::icons::Icon::Close, "Close") {
             app.terminal_open = false;
         }
@@ -409,5 +413,4 @@ fn draw_terminal(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     if running {
         ctx.request_repaint_after(std::time::Duration::from_millis(160));
     }
-    let _ = tv("{n}", &[("n", "")]);
 }

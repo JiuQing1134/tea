@@ -16,8 +16,29 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tessera_dap::{
-    adapter_command, describe_stop, fake_adapter_exe, finish_launch, split_command_line, DapClient,
+    adapter_command, describe_stop, fake_adapter_exe, finish_launch, split_command_line,
+    BreakpointSpec, DapClient,
 };
+
+/// A breakpoint bound to a file: `(path, spec)` where the spec can carry a
+/// condition, hit condition, or logpoint message on top of the 1-based line.
+type Bp = (PathBuf, BreakpointSpec);
+
+/// Human-readable breakpoint label: `path:line` plus any features.
+fn format_bp(path: &Path, spec: &BreakpointSpec) -> String {
+    let mut out = format!("{}:{}", path.display(), spec.line);
+    if let Some(c) = &spec.condition {
+        out.push_str(&format!(" if {c}"));
+    }
+    if let Some(h) = &spec.hit_condition {
+        out.push_str(&format!(" hit {h}"));
+    }
+    if let Some(m) = &spec.log_message {
+        let short: String = m.chars().take(40).collect();
+        out.push_str(&format!(" log `{short}`"));
+    }
+    out
+}
 use tessera_protocol::{ToolCall, ToolResult, ToolSpec};
 
 /// Live debug sessions keyed by session name (default `"default"`).
@@ -75,11 +96,11 @@ pub struct DebugSession {
     thread_id: AtomicI64,
     frame_id: AtomicI64,
     last_stop: Mutex<Option<Value>>,
-    breakpoints: Mutex<Vec<(PathBuf, u32)>>,
+    breakpoints: Mutex<Vec<Bp>>,
 }
 
 impl DebugSession {
-    fn new(client: Arc<DapClient>, program: String, adapter: String, workdir: PathBuf, breakpoints: Vec<(PathBuf, u32)>) -> Self {
+    fn new(client: Arc<DapClient>, program: String, adapter: String, workdir: PathBuf, breakpoints: Vec<Bp>) -> Self {
         Self {
             client,
             program,
@@ -101,7 +122,7 @@ impl DebugSession {
     pub fn last_stop(&self) -> Option<Value> {
         self.last_stop.lock().unwrap().clone()
     }
-    pub fn breakpoints(&self) -> Vec<(PathBuf, u32)> {
+    pub fn breakpoints(&self) -> Vec<Bp> {
         self.breakpoints.lock().unwrap().clone()
     }
     fn record_stop(&self, info: &Value) {
@@ -114,11 +135,11 @@ impl DebugSession {
         }
         *self.last_stop.lock().unwrap() = Some(info.clone());
     }
-    fn set_breakpoints_local(&self, path: &Path, lines: &[u32]) {
+    fn set_breakpoints_local(&self, path: &Path, specs: &[BreakpointSpec]) {
         let mut bps = self.breakpoints.lock().unwrap();
         bps.retain(|(p, _)| p != path);
-        for l in lines {
-            bps.push((path.to_path_buf(), *l));
+        for spec in specs {
+            bps.push((path.to_path_buf(), spec.clone()));
         }
     }
 }
@@ -188,8 +209,20 @@ fn stop_text(adapter: &str, info: &Value, verified: Option<(u64, u64)>) -> Strin
     out.trim_end().to_string()
 }
 
-fn parse_breakpoints(args: &Value, ctx: &ToolCtx, default_path: Option<&Path>) -> Result<Vec<(PathBuf, u32)>, String> {
-    let mut out: Vec<(PathBuf, u32)> = Vec::new();
+/// Optional breakpoint features from a JSON object (`condition`,
+/// `hitCondition`/`hit_condition`, `logMessage`/`log_message`).
+fn bp_extras(obj: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    (pick(&["condition"]), pick(&["hitCondition", "hit_condition"]), pick(&["logMessage", "log_message"]))
+}
+
+fn parse_breakpoints(args: &Value, ctx: &ToolCtx, default_path: Option<&Path>) -> Result<Vec<Bp>, String> {
+    let mut out: Vec<Bp> = Vec::new();
     if let Some(arr) = args.get("breakpoints").and_then(|b| b.as_array()) {
         for b in arr {
             let line = b
@@ -202,7 +235,8 @@ fn parse_breakpoints(args: &Value, ctx: &ToolCtx, default_path: Option<&Path>) -
                     .map(|p| p.to_path_buf())
                     .ok_or_else(|| "breakpoint entry needs `path`".to_string())?,
             };
-            out.push((path, line as u32));
+            let (condition, hit_condition, log_message) = bp_extras(b);
+            out.push((path, BreakpointSpec { line: line as u32, condition, hit_condition, log_message }));
         }
     } else if let Some(line) = args.get("line").and_then(|l| l.as_u64()) {
         let path = match args.get("path").and_then(|p| p.as_str()) {
@@ -211,21 +245,22 @@ fn parse_breakpoints(args: &Value, ctx: &ToolCtx, default_path: Option<&Path>) -
                 .map(|p| p.to_path_buf())
                 .ok_or_else(|| "breakpoint needs `path`".to_string())?,
         };
-        out.push((path, line as u32));
+        let (condition, hit_condition, log_message) = bp_extras(args);
+        out.push((path, BreakpointSpec { line: line as u32, condition, hit_condition, log_message }));
     }
     Ok(out)
 }
 
-fn group_by_file(bps: &[(PathBuf, u32)]) -> Vec<(PathBuf, Vec<u32>)> {
-    let mut grouped: Vec<(PathBuf, Vec<u32>)> = Vec::new();
-    for (path, line) in bps {
+fn group_by_file(bps: &[Bp]) -> Vec<(PathBuf, Vec<BreakpointSpec>)> {
+    let mut grouped: Vec<(PathBuf, Vec<BreakpointSpec>)> = Vec::new();
+    for (path, spec) in bps {
         match grouped.iter_mut().find(|(p, _)| p == path) {
-            Some((_, lines)) => {
-                if !lines.contains(line) {
-                    lines.push(*line);
+            Some((_, specs)) => {
+                if !specs.contains(spec) {
+                    specs.push(spec.clone());
                 }
             }
-            None => grouped.push((path.clone(), vec![*line])),
+            None => grouped.push((path.clone(), vec![spec.clone()])),
         }
     }
     grouped
@@ -255,13 +290,22 @@ impl Tool for DebugTool {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": { "path": { "type": "string" }, "line": { "type": "integer" } },
+                            "properties": {
+                                "path": { "type": "string" },
+                                "line": { "type": "integer", "description": "1-based line number." },
+                                "condition": { "type": "string", "description": "Optional conditional-breakpoint expression (stop only when truthy, e.g. `a > 2`)." },
+                                "hitCondition": { "type": "string", "description": "Optional hit-count condition (e.g. `5`, `>= 10`, `% 2`)." },
+                                "logMessage": { "type": "string", "description": "Optional logpoint message; adapters that support it log `{expr}` interpolations and keep running instead of stopping." }
+                            },
                             "required": ["line"]
                         },
-                        "description": "launch/break: breakpoints (`line` 1-based; `path` defaults to the launch program for launch)."
+                        "description": "launch/break: breakpoints (`line` 1-based; `path` defaults to the launch program for launch; optional `condition`/`hitCondition`/`logMessage`)."
                     },
                     "path": { "type": "string", "description": "break: single breakpoint file (alternative to breakpoints; requires line)." },
                     "line": { "type": "integer", "description": "break: single breakpoint line." },
+                    "condition": { "type": "string", "description": "break (single-breakpoint form): conditional expression." },
+                    "hitCondition": { "type": "string", "description": "break (single-breakpoint form): hit-count condition." },
+                    "logMessage": { "type": "string", "description": "break (single-breakpoint form): logpoint message." },
                     "stop_on_entry": { "type": "boolean", "description": "launch: stop at program entry before running." },
                     "adapter": { "type": "string", "description": "Optional debug adapter command line (e.g. `python -m debugpy.adapter`); `fake` selects the built-in test adapter. Default: TESSERA_DAP_ADAPTER env or inferred from the program extension." },
                     "expression": { "type": "string", "description": "eval: expression to evaluate." },
@@ -358,9 +402,9 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                     .await?;
                 let mut verified = 0u64;
                 let mut total = 0u64;
-                for (path, lines) in group_by_file(&bps) {
-                    let res = client.set_breakpoints(&path, &lines).await?;
-                    total += lines.len() as u64;
+                for (path, specs) in group_by_file(&bps) {
+                    let res = client.set_breakpoints_specs(&path, &specs).await?;
+                    total += specs.len() as u64;
                     for bp in &res {
                         if bp.get("verified").and_then(|v| v.as_bool()).unwrap_or(false) {
                             verified += 1;
@@ -398,7 +442,7 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                 let bps = s
                     .breakpoints()
                     .iter()
-                    .map(|(p, l)| format!("{}:{}", p.display(), l))
+                    .map(|(p, spec)| format_bp(p, spec))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let last = s.last_stop().map(|i| format!("{}:{} ({})", i["frame"]["path"].as_str().unwrap_or("?"), i["frame"]["line"].as_i64().unwrap_or(0), i["reason"].as_str().unwrap_or("?"))).unwrap_or_else(|| "none".into());
@@ -438,17 +482,29 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                     let mut verified = 0u64;
                     let mut total = 0u64;
                     let mut lines_out: Vec<String> = Vec::new();
-                    for (path, lines) in group_by_file(&bps) {
-                        let res = client.set_breakpoints(&path, &lines).await?;
-                        session.set_breakpoints_local(&path, &lines);
-                        total += lines.len() as u64;
+                    for (path, specs) in group_by_file(&bps) {
+                        let res = client.set_breakpoints_specs(&path, &specs).await?;
+                        session.set_breakpoints_local(&path, &specs);
+                        total += specs.len() as u64;
                         for (i, bp) in res.iter().enumerate() {
                             let ok = bp.get("verified").and_then(|v| v.as_bool()).unwrap_or(false);
                             if ok {
                                 verified += 1;
                             }
-                            let line = bp.get("line").and_then(|l| l.as_i64()).or_else(|| lines.get(i).map(|l| *l as i64)).unwrap_or(0);
-                            lines_out.push(format!("{}:{} {}", path.display(), line, if ok { "verified" } else { "unverified" }));
+                            let line = bp.get("line").and_then(|l| l.as_i64()).or_else(|| specs.get(i).map(|s| s.line as i64)).unwrap_or(0);
+                            let mut label = format!("{}:{} {}", path.display(), line, if ok { "verified" } else { "unverified" });
+                            if let Some(spec) = specs.get(i) {
+                                if let Some(c) = &spec.condition {
+                                    label.push_str(&format!(" if {c}"));
+                                }
+                                if let Some(h) = &spec.hit_condition {
+                                    label.push_str(&format!(" hit {h}"));
+                                }
+                                if spec.log_message.is_some() {
+                                    label.push_str(" log");
+                                }
+                            }
+                            lines_out.push(label);
                         }
                     }
                     Ok(format!("breakpoints set (verified {verified}/{total}): {}", lines_out.join(", ")))
@@ -601,6 +657,37 @@ mod tests {
         for a in ["launch", "break", "continue", "next", "step_in", "step_out", "pause", "stack", "locals", "eval", "threads", "status", "terminate"] {
             assert!(actions.iter().any(|v| v == a), "missing action {a}");
         }
+    }
+
+    #[test]
+    fn parses_conditional_hit_and_log_breakpoints() {
+        let dir = std::env::temp_dir().join(format!("tessera_debug_bp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx(&dir);
+        let bps = parse_breakpoints(
+            &json!({"breakpoints": [
+                {"path": "a.py", "line": 3, "condition": "x > 1"},
+                {"path": "a.py", "line": 5, "hitCondition": ">= 3"},
+                {"path": "a.py", "line": 7, "logMessage": "x={x}"}
+            ]}),
+            &ctx,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bps.len(), 3);
+        assert_eq!(bps[0].1.line, 3);
+        assert_eq!(bps[0].1.condition.as_deref(), Some("x > 1"));
+        assert_eq!(bps[1].1.hit_condition.as_deref(), Some(">= 3"));
+        assert_eq!(bps[2].1.log_message.as_deref(), Some("x={x}"));
+        let grouped = group_by_file(&bps);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].1.len(), 3);
+        // Single-breakpoint form accepts top-level condition as well.
+        let single = parse_breakpoints(&json!({"path": "a.py", "line": 9, "condition": "ok"}), &ctx, None).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].1.condition.as_deref(), Some("ok"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

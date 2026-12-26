@@ -14,7 +14,7 @@ const RAIL_ITEMS: [(SidePanel, Icon, &str, &str); 7] = [
     (SidePanel::Changes, Icon::Changes, "Changes", "Changes · diff review & notes"),
     (SidePanel::Files, Icon::Files, "Files", "Files / Explorer"),
     (SidePanel::Debug, Icon::Debug, "Debug", "Debug · DAP session, breakpoints, call stack & variables"),
-    (SidePanel::Skills, Icon::Skills, "Skills", "Skills · reusable instructions & prompts"),
+    (SidePanel::Skills, Icon::Cap, "Skills", "Skills · reusable instructions & prompts"),
     (SidePanel::Prompts, Icon::Prompts, "Prompts", "Prompts · saved prompt templates"),
     (SidePanel::Plugins, Icon::Plugins, "Plugins", "Plugins"),
 ];
@@ -132,7 +132,12 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         return;
     }
     let h = card.height();
-    let tool_h = ((h * 0.55).max(140.0)).min(h - 122.0);
+    // A collapsed sessions list frees its space for the tool panel above.
+    let tool_h = if app.settings.sessions_collapsed {
+        (h - 44.0).max(140.0)
+    } else {
+        ((h * 0.55).max(140.0)).min(h - 122.0)
+    };
     let tool_rect = Rect::from_min_max(card.min, pos2(card.right(), card.top() + tool_h));
     let sess_rect = Rect::from_min_max(pos2(card.left(), tool_rect.bottom() + 1.0), card.max);
     ui.painter().rect_filled(Rect::from_min_max(pos2(card.left() + 12.0, tool_rect.bottom()), pos2(card.right() - 12.0, tool_rect.bottom() + 1.0)), 0.0, pal.border);
@@ -167,10 +172,7 @@ fn draw_tool(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
                 SidePanel::Search => draw_search(app, ui, ctx),
                 SidePanel::Changes => draw_changes(app, ui, ctx),
                 SidePanel::Files => draw_files(app, ui),
-                SidePanel::Debug => {
-                    ui.add_space(6.0);
-                    crate::ui::grow_text(ui, &t("Debug (DAP) is not ported to the native Rust UI yet. Use `tessera debug` from the CLI for now."), 12.0, pal.muted);
-                }
+                SidePanel::Debug => crate::ui::debug::draw(app, ui, ctx),
                 SidePanel::Skills => draw_skills(app, ui, ctx),
                 SidePanel::Plugins => draw_plugins(app, ui, ctx),
                 SidePanel::Prompts => draw_prompts(app, ui),
@@ -635,7 +637,12 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         ui.set_width(inner.width());
         ui.set_max_height(inner.height());
         ui.horizontal(|ui| {
-            let title = if chats_only { t("Chats") } else { t("Chats") };
+            let chev = if app.settings.sessions_collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
+            if crate::ui::icon_button(ui, pal, chev, 20.0, false, t("Collapse or expand sessions")).clicked() {
+                app.settings.sessions_collapsed = !app.settings.sessions_collapsed;
+                app.save_settings();
+            }
+            let title = t("Chats");
             ui.label(RichText::new(title).size(11.0).color(pal.muted).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::ui::icon_button(ui, pal, Icon::Refresh, 22.0, false, t("Refresh sessions")).clicked() {
@@ -647,6 +654,9 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             });
         });
         ui.add_space(2.0);
+        if app.settings.sessions_collapsed {
+            return;
+        }
         if let Some(e) = &app.sessions_error {
             ui.label(RichText::new(e).size(11.5).color(pal.danger));
         }
@@ -675,18 +685,23 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 ui.painter().circle_filled(pos2(rect.left() + 8.0, rect.center().y), 3.0, dot_col);
                 let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
                 ui.painter().text(pos2(rect.left() + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::ui::truncate(&title, 24), FontId::proportional(12.0), if active { pal.text } else { pal.text_2 });
-                ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, time, FontId::proportional(10.0), pal.muted);
+                let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
+                // Reserve the right edge for the "..." actions button; the
+                // timestamp sits just to its left.
+                let more_rect = Rect::from_min_size(pos2(rect.right() - 26.0, rect.center().y - 10.0), vec2(20.0, 20.0));
+                ui.painter().text(pos2(more_rect.left() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, time, FontId::proportional(10.0), pal.muted);
+                let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
+                crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false);
+                let more = more.on_hover_text(t("Session actions"));
                 let resp = resp.on_hover_text(format!("{title}\n{}", id));
-                if resp.clicked() {
+                if more.clicked() {
+                    menu = Some(SessionMenu { id: id.clone(), last_seq, x: more_rect.left(), y: rect.bottom() });
+                } else if resp.clicked() {
                     resume = Some(id.clone());
-                }
-                if resp.secondary_clicked() {
+                } else if resp.secondary_clicked() {
                     if let Some(p) = resp.interact_pointer_pos() {
-                        menu = Some(SessionMenu { id: id.clone(), last_seq: s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1), x: p.x, y: p.y });
+                        menu = Some(SessionMenu { id: id.clone(), last_seq, x: p.x, y: p.y });
                     }
-                }
-                if crate::ui::icon_button(ui, pal, Icon::More, 18.0, false, t("Session actions")).clicked() {
-                    // (not used: handled via secondary click)
                 }
             }
         });

@@ -70,6 +70,34 @@ const HANGUL_CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf", 0),
 ];
 
+
+/// Script / calligraphic fonts for the "Tea" wordmark (artistic English lettering).
+#[cfg(target_os = "windows")]
+const BRAND_CANDIDATES: &[(&str, u32)] = &[
+    ("C:/Windows/Fonts/segoescb.ttf", 0),
+    ("C:/Windows/Fonts/segoesc.ttf", 0),
+    ("C:/Windows/Fonts/Inkfree.ttf", 0),
+    ("C:/Windows/Fonts/georgiai.ttf", 0),
+];
+#[cfg(target_os = "macos")]
+const BRAND_CANDIDATES: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/Supplemental/Brush Script.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/Savoye LET.ttc", 0),
+    ("/System/Library/Fonts/Supplemental/Apple Chancery.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/Georgia Italic.ttf", 0),
+];
+#[cfg(all(unix, not(target_os = "macos")))]
+const BRAND_CANDIDATES: &[(&str, u32)] = &[
+    ("/usr/share/fonts/opentype/urw-base35/Z003-MediumItalic.otf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf", 0),
+    ("/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf", 0),
+];
+
+/// Font family name of the "Tea" wordmark (falls back to the proportional font).
+pub fn brand_family() -> FontFamily {
+    FontFamily::Name("brand".into())
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     if load_font(&mut fonts, "tessera-ui", CJK_CANDIDATES) {
@@ -85,6 +113,17 @@ pub fn install(ctx: &egui::Context) {
     }
     if load_font(&mut fonts, "tessera-mono", MONO_CANDIDATES) {
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "tessera-mono".into());
+    }
+    // Script-style wordmark family ("Tea"); falls back to the UI font when missing.
+    let mut brand_chain: Vec<String> = Vec::new();
+    if load_font(&mut fonts, "tessera-brand", BRAND_CANDIDATES) {
+        brand_chain.push("tessera-brand".into());
+    }
+    if fonts.font_data.contains_key("tessera-ui") {
+        brand_chain.push("tessera-ui".into());
+    }
+    if !brand_chain.is_empty() {
+        fonts.families.insert(brand_family(), brand_chain);
     }
     ctx.set_fonts(fonts);
 }

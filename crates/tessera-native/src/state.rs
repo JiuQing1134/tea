@@ -45,7 +45,7 @@ pub enum NoticeLevel {
 #[derive(Clone, Debug)]
 pub enum Item {
     User { seq: u64, text: String, ts: Option<String> },
-    Assistant { seq: u64, text: String, reasoning: String, usage: Option<Value>, stop_reason: Option<String> },
+    Assistant { seq: u64, text: String, reasoning: String, usage: Option<Value>, stop_reason: Option<String>, elapsed_ms: u64 },
     Tool { call_id: String, name: String, args: Value, status: String, preview: String, exit_code: Option<i64>, duration_ms: u64, seq: u64, result_seq: u64 },
     Notice { seq: u64, level: NoticeLevel, title: String, detail: String },
 }
@@ -86,6 +86,14 @@ pub struct Subagent {
     pub outcome: String,
     pub steps: u64,
     pub duration_ms: u64,
+    /// Subagent ran with a read-only tool registry (`subagent/started.read_only`).
+    pub read_only: bool,
+    /// Token totals from `subagent/ended` (for cost / speed footnotes).
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub requests: u64,
     pub events: Vec<SubEvent>,
 }
 
@@ -187,6 +195,8 @@ pub struct ChatState {
     pub orch: OrchState,
     pub toasts: Vec<Toast>,
     toast_seq: u64,
+    /// Wall-clock instant of the last timeline item (for per-answer elapsed time).
+    last_item_at: Option<std::time::Instant>,
 }
 
 impl Default for ChatState {
@@ -228,6 +238,7 @@ impl ChatState {
             orch: OrchState::default(),
             toasts: Vec::new(),
             toast_seq: 0,
+            last_item_at: None,
         }
     }
 
@@ -440,6 +451,7 @@ impl ChatState {
                 self.outcome = None;
                 self.verify = None;
                 self.stream.clear();
+                self.last_item_at = Some(std::time::Instant::now());
                 self.push_item(Item::User { seq, text: get("input"), ts });
             }
             "plan/updated" => {
@@ -475,12 +487,16 @@ impl ChatState {
                     }
                 }
                 if !text.trim().is_empty() || !reasoning.trim().is_empty() {
+                    let now = std::time::Instant::now();
+                    let elapsed_ms = self.last_item_at.map(|t| now.duration_since(t).as_millis() as u64).unwrap_or(0);
+                    self.last_item_at = Some(now);
                     self.push_item(Item::Assistant {
                         seq,
                         text,
                         reasoning,
                         usage: d.get("usage").cloned().filter(|v| !v.is_null()),
                         stop_reason: d.get("stop_reason").and_then(|v| v.as_str()).map(str::to_string),
+                        elapsed_ms,
                     });
                 }
                 self.stream.clear();
@@ -607,6 +623,7 @@ impl ChatState {
                 };
                 s.task = get("task");
                 s.model = get("model");
+                s.read_only = d.get("read_only").and_then(|v| v.as_bool()).unwrap_or(false);
                 s.status = "running".into();
             }
             "subagent/event" => {
@@ -637,11 +654,21 @@ impl ChatState {
                 let outcome = get("outcome");
                 let steps = d.get("steps").map(jnum).unwrap_or(0);
                 let duration_ms = d.get("duration_ms").map(jnum).unwrap_or(0);
+                let input_tokens = d.get("input_tokens").map(jnum).unwrap_or(0);
+                let output_tokens = d.get("output_tokens").map(jnum).unwrap_or(0);
+                let cache_read_tokens = d.get("cache_read_tokens").map(jnum).unwrap_or(0);
+                let cache_creation_tokens = d.get("cache_creation_tokens").map(jnum).unwrap_or(0);
+                let requests = d.get("requests").map(jnum).unwrap_or(0);
                 if let Some(s) = self.subagents.iter_mut().find(|x| x.call_id == id) {
                     s.status = if outcome.is_empty() { "finished".into() } else { outcome.clone() };
                     s.outcome = outcome;
                     s.steps = steps;
                     s.duration_ms = duration_ms;
+                    s.input_tokens = input_tokens;
+                    s.output_tokens = output_tokens;
+                    s.cache_read_tokens = cache_read_tokens;
+                    s.cache_creation_tokens = cache_creation_tokens;
+                    s.requests = requests;
                 } else {
                     self.subagents.push(Subagent {
                         call_id: id,
@@ -649,6 +676,11 @@ impl ChatState {
                         outcome,
                         steps,
                         duration_ms,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_creation_tokens,
+                        requests,
                         ..Default::default()
                     });
                 }

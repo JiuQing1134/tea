@@ -1,6 +1,0 @@
-cmake_minimum_required(VERSION 3.10)
-project(fixture_cpp CXX)
-set(CMAKE_CXX_STANDARD 17)
-add_executable(fixture main.cpp)
-enable_testing()
-add_test(NAME fixture_runs COMMAND fixture)

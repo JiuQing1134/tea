@@ -1,0 +1,546 @@
+//! Rust developer/CI tasks for Tessera. Everything the repository needs to build, test,
+//! package and run auxiliary tooling lives in Rust — no shell, PowerShell or Python scripts.
+//!
+//! Usage (cargo alias in `.cargo/config.toml`):
+//!   cargo xtask release-check        offline release gate (tests, eval, CLI smoke, native UI tests)
+//!   cargo xtask package-installer    build release binaries + Windows NSIS installer in `release/`
+//!   cargo xtask weak-proxy [port]    OpenAI-compatible tool-call repair proxy for weak-model A/B
+//!   cargo xtask make-icon            regenerate the green script-"Tea" app icon (PNG + ICO)
+//!
+//! Run `cargo xtask help` for this list.
+
+mod make_icon;
+mod weak_proxy;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/tessera-xtask must live inside the repository")
+        .to_path_buf()
+}
+
+fn cargo() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
+}
+
+fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Target directory as cargo resolves it (honours `.cargo/config.toml` build.target-dir
+/// and the CARGO_TARGET_DIR environment variable).
+fn target_dir() -> Result<PathBuf, String> {
+    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    let out = Command::new(cargo())
+        .args(["metadata", "--format-version", "1", "--no-deps", "--offline"])
+        .current_dir(repo_root())
+        .output()
+        .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata JSON: {e}"))?;
+    v.get("target_directory")
+        .and_then(|x| x.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| "cargo metadata: missing target_directory".to_string())
+}
+
+fn step(title: &str) {
+    println!();
+    println!("=== {title} ===");
+}
+
+fn tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
+}
+
+/// On this Windows GNU setup rustc shells out to `dlltool` (inside the toolchain's
+/// self-contained dir) to generate import libraries; prepend those tool dirs to PATH for
+/// child cargo processes so plain `cargo xtask ...` works without any shell env script.
+fn with_toolchain_path(cmd: &mut Command) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        for d in [
+            "C:/rust-gnu/bin",
+            "C:/rust-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin",
+            "C:/rust-dlltool",
+            "C:/msys2-binutils/extract/mingw64/bin",
+        ] {
+            let p = PathBuf::from(d);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return;
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut new_path = String::new();
+    for d in &dirs {
+        new_path.push_str(&d.display().to_string());
+        new_path.push_str(sep);
+    }
+    if let Some(old) = std::env::var_os("PATH") {
+        new_path.push_str(&old.to_string_lossy());
+    }
+    cmd.env("PATH", new_path);
+}
+
+fn run_cargo(args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new(cargo());
+    cmd.args(args).current_dir(repo_root());
+    with_toolchain_path(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run cargo {}: {e}", args.join(" ")))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return Err(format!("cargo {} failed:\n{}", args.join(" "), tail(&text, 6000)));
+    }
+    Ok(text)
+}
+
+fn count_passed(text: &str) -> usize {
+    let mut total = 0usize;
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("test result: ok. ") {
+            if let Some(n) = rest.split_whitespace().next().and_then(|x| x.parse::<usize>().ok()) {
+                total += n;
+            }
+        }
+    }
+    total
+}
+
+fn print_test_results(text: &str) {
+    for line in text.lines() {
+        if line.trim_start().starts_with("test result:") {
+            println!("{}", line.trim());
+        }
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("tessera_xtask_{tag}_{}_{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// release-check
+// ---------------------------------------------------------------------------
+
+fn release_check() -> Result<(), String> {
+    step("cargo test --offline --workspace");
+    let text = run_cargo(&["test", "--offline", "--workspace"])?;
+    print_test_results(&text);
+    let passed = count_passed(&text);
+    if text.lines().any(|l| l.contains("FAILED") || l.starts_with("error")) {
+        return Err(format!("workspace tests failed:\n{}", tail(&text, 6000)));
+    }
+    println!("workspace tests: {passed} passed, 0 failed");
+
+    step("tessera-eval (mock scenarios)");
+    let text = run_cargo(&["run", "--offline", "-q", "-p", "tessera-eval"])?;
+    for line in text.lines().take(5) {
+        println!("{line}");
+    }
+    if !text.contains("failed: 0") {
+        return Err(format!("eval: failures present\n{}", tail(&text, 3000)));
+    }
+    println!("eval: all scenarios passed");
+
+    step("build tessera CLI");
+    run_cargo(&["build", "--offline", "-q", "-p", "tessera-cli"])?;
+    let bin = target_dir()?.join("debug").join(exe_name("tessera"));
+    if !bin.is_file() {
+        return Err(format!("CLI binary not found at {}", bin.display()));
+    }
+    let ver = Command::new(&bin).arg("--version").output().map_err(|e| e.to_string())?;
+    println!("{}", String::from_utf8_lossy(&ver.stdout).trim());
+
+    step("CLI smoke (mock provider, temp workspace/config)");
+    cli_smoke(&bin)?;
+    println!("cli smoke: ok");
+
+    step("native desktop UI (tessera-native incl. headless egui UI flow)");
+    let text = run_cargo(&["test", "--offline", "-p", "tessera-native"])?;
+    print_test_results(&text);
+    let native_passed = count_passed(&text);
+    if text.lines().any(|l| l.contains("FAILED")) {
+        return Err(format!("tessera-native tests failed:\n{}", tail(&text, 6000)));
+    }
+    println!("native desktop tests: {native_passed} passed, 0 failed");
+
+    println!();
+    println!("RELEASE CHECK PASSED");
+    Ok(())
+}
+
+fn run_cli(bin: &Path, cwd: &Path, cfg: &Path, args: &[&str], stdin_data: Option<&str>, env_remove: &[&str]) -> Result<(Option<i32>, String, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("TESSERA_CONFIG_DIR", cfg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in env_remove {
+        cmd.env_remove(k);
+    }
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data.as_bytes());
+            let _ = stdin.flush();
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    ))
+}
+
+fn cli_smoke(bin: &Path) -> Result<(), String> {
+    let tmp = temp_dir("smoke");
+    let cfg = tmp.join("cfg");
+    let ws = tmp.join("ws");
+    std::fs::create_dir_all(&cfg).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        // 1) mock run
+        let (code, out, err) = run_cli(bin, &ws, &cfg, &["run", "--provider", "mock", "--task", "hello", "--no-plan", "--no-verify"], None, &[])?;
+        if code != Some(0) || !out.contains("mock done") {
+            return Err(format!("run mock failed (code {code:?}): {out}\n{err}"));
+        }
+        println!("{}", out.trim());
+
+        // 2) doctor
+        let (code, out, err) = run_cli(bin, &ws, &cfg, &["doctor"], None, &[])?;
+        if code != Some(0) || !out.contains("sandbox:") {
+            return Err(format!("doctor failed (code {code:?}): {out}\n{err}"));
+        }
+
+        // 3) TUI (piped stdin)
+        let (code, out, err) = run_cli(bin, &ws, &cfg, &["tui", "--provider", "mock", "--no-plan", "--no-verify"], Some("hello\n/status\n/quit\n"), &[])?;
+        if code != Some(0) || !out.contains("[finished") {
+            return Err(format!("tui smoke failed (code {code:?}): {}\n{err}", tail(&out, 1500)));
+        }
+
+        // 4) sessions list + export
+        let (code, out, err) = run_cli(bin, &ws, &cfg, &["sessions", "list", "--json"], None, &[])?;
+        if code != Some(0) {
+            return Err(format!("sessions list failed: {err}"));
+        }
+        let rows: Value = serde_json::from_str(out.trim()).map_err(|e| format!("sessions list JSON: {e}: {}", tail(&out, 400)))?;
+        let sid = rows
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|r| r.get("first_prompt").and_then(|p| p.as_str()).map(|s| !s.is_empty()).unwrap_or(false))
+                    .and_then(|r| r.get("session").and_then(|s| s.as_str()))
+            })
+            .map(str::to_string)
+            .ok_or_else(|| format!("sessions list: no session with a prompt found: {}", tail(&out, 600)))?;
+        let (code, out, err) = run_cli(bin, &ws, &cfg, &["sessions", "export", &sid, "--json"], None, &[])?;
+        if code != Some(0) || !out.contains("\"out\"") {
+            return Err(format!("sessions export failed: {out}\n{err}"));
+        }
+        let html_path = ws.join(".tessera").join("exports").join(format!("{sid}.html"));
+        let html = std::fs::read_to_string(&html_path).map_err(|e| format!("export file {}: {e}", html_path.display()))?;
+        if !html.contains("<!doctype html>") || !html.contains("Tessera session export") {
+            return Err("export HTML missing expected markers".into());
+        }
+        if html.contains("<script") {
+            return Err("export must not contain scripts".into());
+        }
+        println!("sessions export: ok ({sid})");
+
+        // 5) ab mock JSON shape
+        let (code, out, err) = run_cli(bin, &ws, &cfg, &["ab", "--provider", "mock", "--json"], None, &[])?;
+        if code != Some(0) {
+            return Err(format!("ab mock failed: {err}"));
+        }
+        let d: Value = serde_json::from_str(out.trim()).map_err(|e| format!("ab JSON: {e}: {}", tail(&out, 400)))?;
+        let arms = d.get("arms").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+        let repeat = d.get("repeat").and_then(|v| v.as_u64()).unwrap_or(0);
+        let pairs = d.pointer("/paired/pairs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let both_fail = d.pointer("/paired/both_fail").and_then(|v| v.as_u64()).unwrap_or(0);
+        if arms != 28 || repeat != 1 || pairs != 14 || both_fail != 14 {
+            return Err(format!("ab mock shape unexpected: arms={arms} repeat={repeat} pairs={pairs} both_fail={both_fail}"));
+        }
+
+        // 6) ab without API key → exit code 2
+        let (code, _, _) = run_cli(
+            bin,
+            &ws,
+            &cfg,
+            &["ab", "--provider", "deepseek"],
+            None,
+            &["DEEPSEEK_API_KEY", "TESSERA_API_KEY", "OPENAI_API_KEY"],
+        )?;
+        if code != Some(2) {
+            return Err(format!("ab without API key should exit 2, got {code:?}"));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// package-installer
+// ---------------------------------------------------------------------------
+
+/// NSIS installer script template (per-user, no admin). `{VERSION}`, `{SRCDIR}`, `{ICON}`, `{OUTFILE}`
+/// are replaced with Windows paths.
+const NSIS_TEMPLATE: &str = r#"; Tessera - pure-Rust native desktop installer (NSIS, per-user, no admin rights).
+; Generated by `cargo xtask package-installer`.
+; Registry layout matches the previous installer (HKCU\Software\Tessera\Tessera default value
+; = install dir, uninstall entry HKCU\...\Uninstall\Tessera) so upgrades replace cleanly.
+
+Unicode true
+!include "MUI2.nsh"
+
+Name "Tessera"
+OutFile "{OUTFILE}"
+InstallDir "$LOCALAPPDATA\Tessera"
+InstallDirRegKey HKCU "Software\Tessera\Tessera" ""
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+
+!define MUI_ICON "{ICON}"
+!define MUI_UNICON "{ICON}"
+!define MUI_ABORTWARNING
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Tessera"
+
+Section "Tessera" SecMain
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  File "{SRCDIR}\tessera-native.exe"
+  File "{SRCDIR}\tessera.exe"
+  File "/oname=tessera.ico" "{ICON}"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  WriteRegStr HKCU "Software\Tessera\Tessera" "" "$INSTDIR"
+  CreateDirectory "$SMPROGRAMS\Tessera"
+  CreateShortcut "$SMPROGRAMS\Tessera\Tessera.lnk" "$INSTDIR\tessera-native.exe" "" "$INSTDIR\tessera.ico" 0
+  CreateShortcut "$SMPROGRAMS\Tessera\Uninstall.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\tessera.ico" 0
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Tessera"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "{VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\tessera-native.exe"
+  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S"
+  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Tessera"
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 62000
+SectionEnd
+
+Section "Uninstall"
+  Delete "$INSTDIR\tessera-native.exe"
+  Delete "$INSTDIR\tessera.exe"
+  Delete "$INSTDIR\tessera.ico"
+  Delete "$INSTDIR\uninstall.exe"
+  ; files left over from the previous (Tauri/WebView2) build, if upgrading over it
+  Delete "$INSTDIR\WebView2Loader.dll"
+  Delete "$INSTDIR\tessera-desktop.exe"
+  RMDir "$INSTDIR"
+  Delete "$SMPROGRAMS\Tessera\Tessera.lnk"
+  Delete "$SMPROGRAMS\Tessera\Uninstall.lnk"
+  RMDir "$SMPROGRAMS\Tessera"
+  DeleteRegKey HKCU "${UNINST_KEY}"
+  DeleteRegKey HKCU "Software\Tessera"
+SectionEnd
+"#;
+
+fn find_makensis() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("MAKENSIS") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        cands.push(PathBuf::from(&local).join("tauri").join("NSIS-3.13").join("Bin").join("makensis.exe"));
+        cands.push(PathBuf::from(&local).join("tauri").join("NSIS").join("Bin").join("makensis.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
+        cands.push(PathBuf::from(&pf).join("NSIS").join("makensis.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        cands.push(PathBuf::from(&pf).join("NSIS").join("makensis.exe"));
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+fn sha256_hex(path: &Path) -> Result<String, String> {
+    let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let digest = Sha256::digest(&data);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn package_installer() -> Result<(), String> {
+    let root = repo_root();
+    step("building release tessera-cli + tessera-native");
+    run_cargo(&["build", "--release", "-p", "tessera-cli", "-p", "tessera-native"])?;
+
+    let rel = target_dir()?.join("release");
+    let release_dir = root.join("release");
+    let stage = release_dir.join("stage");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|e| format!("create {}: {e}", stage.display()))?;
+    for (src, dst) in [
+        (rel.join(exe_name("tessera-native")), stage.join("tessera-native.exe")),
+        (rel.join(exe_name("tessera")), stage.join("tessera.exe")),
+        (root.join("crates").join("tessera-native").join("icons").join("icon.ico"), stage.join("tessera.ico")),
+    ] {
+        std::fs::copy(&src, &dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    }
+
+    let out = release_dir.join(format!("Tessera_{VERSION}_x64-setup.exe"));
+    let _ = std::fs::remove_file(&out);
+    let nsi_path = stage.join("installer.nsi");
+    let nsi = NSIS_TEMPLATE
+        .replace("{VERSION}", VERSION)
+        .replace("{SRCDIR}", &stage.display().to_string())
+        .replace("{ICON}", &stage.join("tessera.ico").display().to_string())
+        .replace("{OUTFILE}", &out.display().to_string());
+    let mut bytes = vec![0xEFu8, 0xBB, 0xBF]; // NSIS Unicode scripts want UTF-8 with BOM
+    bytes.extend_from_slice(nsi.as_bytes());
+    std::fs::write(&nsi_path, bytes).map_err(|e| format!("write {}: {e}", nsi_path.display()))?;
+
+    step(&format!("makensis {VERSION}"));
+    let makensis = find_makensis().ok_or_else(|| "makensis not found — install NSIS (or set MAKENSIS)".to_string())?;
+    let status = Command::new(&makensis)
+        .arg("/V2")
+        .arg(&nsi_path)
+        .current_dir(&release_dir)
+        .status()
+        .map_err(|e| format!("failed to run {}: {e}", makensis.display()))?;
+    if !status.success() {
+        return Err(format!("makensis failed (exit {status})"));
+    }
+    if !out.is_file() {
+        return Err(format!("installer was not produced at {}", out.display()));
+    }
+
+    step("checksum");
+    let hash = sha256_hex(&out)?;
+    let cli_hash = sha256_hex(&release_dir.join("stage").join("tessera.exe"))?;
+    let native_hash = sha256_hex(&release_dir.join("stage").join("tessera-native.exe"))?;
+    let sum = format!(
+        "{hash} *Tessera_{VERSION}_x64-setup.exe\n{cli_hash} *tessera-x86_64-pc-windows-gnu.exe\n{native_hash} *tessera-native-x86_64-pc-windows-gnu.exe\n"
+    );
+    std::fs::write(release_dir.join("SHA256SUMS.txt"), &sum).map_err(|e| e.to_string())?;
+    print!("{sum}");
+    let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    println!("installer: {} ({size} bytes)", out.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CLI entry
+// ---------------------------------------------------------------------------
+
+fn usage() {
+    println!("Tessera xtask {VERSION} — Rust developer/CI tasks");
+    println!();
+    println!("USAGE: cargo xtask <command>");
+    println!();
+    println!("COMMANDS:");
+    println!("  release-check              offline release gate (workspace tests, eval, CLI smoke, native UI tests)");
+    println!("  package-installer           build release binaries + Windows NSIS installer into release/");
+    println!("  weak-proxy [port]          OpenAI-compatible tool-call repair proxy (default port 11435)");
+    println!("  make-icon                  regenerate the green \"Tea\" app icon (PNG sizes + icon.ico)");
+    println!("  help                       show this help");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    let result = match cmd {
+        "release-check" => release_check(),
+        "package-installer" => package_installer(),
+        "make-icon" => make_icon::run(),
+        "weak-proxy" => {
+            let port = args.get(1).and_then(|p| p.parse::<u16>().ok()).unwrap_or(11435);
+            weak_proxy::run(port);
+            Ok(())
+        }
+        "help" | "-h" | "--help" => {
+            usage();
+            Ok(())
+        }
+        other => Err(format!("unknown command `{other}` (try `cargo xtask help`)")),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_test_result_lines() {
+        let text = "test result: ok. 12 passed; 0 failed; finished\nnoise\ntest result: ok. 3 passed; 0 failed; 1 ignored\n";
+        assert_eq!(count_passed(text), 15);
+    }
+
+    #[test]
+    fn tail_keeps_char_boundaries() {
+        let s = "你好世界abcdef";
+        let t = tail(s, 5);
+        assert!(t.len() <= 5);
+        assert!(s.ends_with(&t));
+    }
+}

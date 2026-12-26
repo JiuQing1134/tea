@@ -3348,6 +3348,7 @@ dependencies = [
  "tessera-host",
  "tessera-office",
  "tessera-workspace",
+ "tokio",
 ]
 
 [[package]]
@@ -3470,6 +3471,16 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "tessera-xtask"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "image",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

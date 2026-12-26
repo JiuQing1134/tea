@@ -5,10 +5,10 @@
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{ActivityTab, ComposerMode, NativeApp, RightTab, SettingsPage, TabKind};
+use crate::app::{ComposerMode, NativeApp, SettingsPage, TabKind};
 use crate::icons::{self, Icon};
 use crate::i18n::{t, tv};
-use crate::state::{ChatState, Item, NoticeLevel, StreamBuf};
+use crate::state::{ChatState, Item, NoticeLevel};
 use crate::theme::Palette;
 use crate::ui::{alpha, btn_colors, Btn};
 
@@ -229,7 +229,7 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                draw_timeline(ui, app.theme.palette(), &app.state);
+                draw_timeline(ui, app.theme.palette(), &app.state, &app.settings.model);
             });
         });
     }
@@ -267,7 +267,7 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
     });
 }
 
-fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState) {
+fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str) {
     if let Some(plan) = &st.plan {
         egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_XL)).inner_margin(Margin::same(14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -295,20 +295,11 @@ fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState) {
                 });
                 ui.add_space(6.0);
             }
-            Item::Assistant { text, reasoning, usage, .. } => {
+            Item::Assistant { text, reasoning, usage, elapsed_ms, .. } => {
                 draw_assistant(ui, pal, text, reasoning, false);
                 if let Some(u) = usage {
-                    let inp = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let out = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let cache = u.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let mut parts = vec![format!("in {inp} · out {out}")];
-                    if cache > 0 && inp > 0 {
-                        parts.push(format!("cache {:.0}%", cache as f64 / inp as f64 * 100.0));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add_space(32.0);
-                        ui.label(RichText::new(parts.join(" · ")).size(10.5).color(pal.muted));
-                    });
+                    let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
+                    answer_stats(ui, pal, u, model, *elapsed_ms);
                 }
                 ui.add_space(6.0);
             }
@@ -396,6 +387,42 @@ fn draw_assistant(ui: &mut Ui, pal: &Palette, text: &str, reasoning: &str, strea
                 ui.add(egui::Label::new(RichText::new(text).size(13.5).color(pal.text)).wrap());
             });
         });
+    });
+}
+
+/// Per-answer stats line under an assistant bubble: prompt/output tokens, cache-hit %,
+/// speed (tok/s), elapsed time and the ≈ CNY cost estimate (reference pricing table).
+fn answer_stats(ui: &mut Ui, pal: &Palette, usage: &Value, model: &str, elapsed_ms: u64) {
+    use crate::pricing;
+    let n = |k: &str| usage.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let inp = n("input_tokens");
+    let cr = n("cache_read_tokens");
+    let cw = n("cache_creation_tokens");
+    let out = n("output_tokens");
+    let prompt_tokens = inp + cr + cw;
+    if prompt_tokens + out <= 0.0 {
+        return;
+    }
+    let cache_pct = if prompt_tokens > 0.0 { (cr / prompt_tokens * 100.0).round() as i64 } else { 0 };
+    let mut bits: Vec<String> = vec![
+        tv("in {n}", &[("n", &pricing::fmt_tokens(prompt_tokens))]),
+        tv("out {n}", &[("n", &pricing::fmt_tokens(out))]),
+        tv("cache {n}%", &[("n", &cache_pct.to_string())]),
+    ];
+    let speed = pricing::tokens_per_second(out, elapsed_ms as f64);
+    if speed > 0.0 {
+        let s = if speed >= 10.0 { format!("{}", speed.round() as u64) } else { format!("{speed:.1}") };
+        bits.push(tv("{n} tok/s", &[("n", &s)]));
+    }
+    if elapsed_ms > 0 {
+        bits.push(pricing::fmt_duration(elapsed_ms as f64));
+    }
+    if let Some(cost) = pricing::estimate_cost_cny(usage, model) {
+        bits.push(format!("≈{}", pricing::fmt_cny(cost)));
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(32.0);
+        ui.add(egui::Label::new(RichText::new(bits.join(" · ")).size(10.5).color(pal.muted)).wrap());
     });
 }
 
@@ -569,11 +596,42 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     }
     app.ctx_anchor = Some(ring_rect);
 
-    // Subagent chip (when subagents exist)
+    // Subagent chip (when subagents exist): click to open the list / live events popup.
     if !app.state.subagents.is_empty() {
         let running = app.state.subagents.iter().filter(|s| s.status == "running").count();
         let label = format!("{} {}/{}", t("Subagents"), running, app.state.subagents.len());
-        crate::ui::pill(&mut bui, pal, &label, pal.violet, pal.violet_soft, alpha(pal.violet, 70));
+        let resp = crate::ui::pill(&mut bui, pal, &label, pal.violet, pal.violet_soft, alpha(pal.violet, 70));
+        let resp = bui.interact(resp.rect, bui.id().with("subagent-chip"), Sense::click()).on_hover_text(t("Subagents"));
+        if resp.clicked() {
+            app.subagent_popup = !app.subagent_popup;
+            app.model_popup = false;
+            app.ws_popup = false;
+            app.ctx_popup = false;
+        }
+        app.subagent_anchor = Some(resp.rect);
+    }
+
+    // Active task chip: background Tasks still queued / running / awaiting approval.
+    let active_tasks = app
+        .state
+        .orch
+        .tasks
+        .iter()
+        .filter(|task| {
+            matches!(
+                task.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                "queued" | "running" | "waiting_approval"
+            )
+        })
+        .count();
+    if active_tasks > 0 {
+        let label = format!("{} {}", t("Active tasks"), active_tasks);
+        let resp = crate::ui::pill(&mut bui, pal, &label, pal.warning, pal.warning_soft, alpha(pal.warning, 70));
+        let resp = bui.interact(resp.rect, bui.id().with("active-tasks-chip"), Sense::click()).on_hover_text(t("Show items panel"));
+        if resp.clicked() {
+            app.right_open = true;
+            app.right_tab = crate::app::RightTab::Items;
+        }
     }
 
     // Right side: model button + send/stop
@@ -640,9 +698,26 @@ pub fn context_usage(st: &ChatState, settings_window: &str) -> (u64, u64, f32) {
         .and_then(|v| v.as_u64())
         .filter(|w| *w > 0)
         .or_else(|| settings_window.trim().parse::<u64>().ok())
+        .or_else(|| crate::pricing::context_window_for(&st.model_name))
         .unwrap_or(0);
     let pct = if window > 0 { total as f32 / window as f32 } else { 0.0 };
     (total, window, pct)
+}
+
+/// The model id the model picker currently targets (explicit field, profile default, or the
+/// provider's default model).
+fn selected_model_name(app: &NativeApp) -> String {
+    if !app.settings.model.trim().is_empty() {
+        return app.settings.model.trim().to_string();
+    }
+    if let Some(id) = app.settings.provider.strip_prefix("profile:") {
+        if let Some(p) = app.profiles.iter().find(|p| p.id == id) {
+            if !p.model.trim().is_empty() {
+                return p.model.clone();
+            }
+        }
+    }
+    default_model_for_provider(&app.settings.provider).to_string()
 }
 
 // ------------------------------------------------------------------ popups (areas)
@@ -674,6 +749,13 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
     if out_c {
         app.ctx_popup = false;
     }
+    let (out_s, _) = outside_click(ctx, app.subagent_anchor, app.subagent_popup_rect);
+    if out_s {
+        app.subagent_popup = false;
+    }
+    if app.subagent_popup && app.state.subagents.is_empty() {
+        app.subagent_popup = false;
+    }
 
     if app.model_popup {
         if let Some(anchor) = app.model_anchor {
@@ -701,6 +783,20 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
             app.ws_popup_rect = Some(inner.response.rect);
         } else {
             app.ws_popup = false;
+        }
+    }
+    if app.subagent_popup {
+        if let Some(anchor) = app.subagent_anchor {
+            let area = egui::Area::new(egui::Id::new("subagent-popup")).order(egui::Order::Foreground).fixed_pos(pos2(anchor.left().max(8.0), (anchor.top() - 6.0 - 320.0).max(44.0)));
+            let inner = area.show(ctx, |ui| {
+                popup_frame(pal).show(ui, |ui| {
+                    ui.set_width(380.0);
+                    draw_subagent_popup(app, ui);
+                });
+            });
+            app.subagent_popup_rect = Some(inner.response.rect);
+        } else {
+            app.subagent_popup = false;
         }
     }
     if app.ctx_popup {
@@ -765,6 +861,29 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         if let Some(p) = app.profiles.iter().find(|p| p.id == id).cloned() {
             ui.label(RichText::new(format!("{}: {}", t("Endpoint"), p.base_url)).size(10.5).color(pal.muted));
             ui.label(RichText::new(format!("API Key: {}", if p.has_key { format!("{} ({})", t("saved"), p.key_hint) } else { t("No API key saved") })).size(10.5).color(pal.muted));
+        }
+    }
+    // Reference price + context window of the selected model (when known).
+    {
+        let sel_model = selected_model_name(app);
+        if let Some(p) = crate::pricing::pricing_for(&sel_model) {
+            let num = |v: f64| if (v.fract()).abs() < 1e-9 { format!("{}", v as i64) } else { format!("{v}") };
+            ui.label(
+                RichText::new(tv(
+                    "Price / 1M tokens (CNY): in ¥{input} · cache read ¥{cacheRead} · cache write ¥{cacheWrite} · out ¥{output}",
+                    &[
+                        ("input", &num(p.input)),
+                        ("cacheRead", &num(p.cache_read)),
+                        ("cacheWrite", &num(p.cache_write)),
+                        ("output", &num(p.output)),
+                    ],
+                ))
+                .size(10.5)
+                .color(pal.muted),
+            );
+            if let Some(w) = p.context_window {
+                ui.label(RichText::new(format!("{}: {}", t("Context window"), crate::pricing::fmt_tokens_short(w))).size(10.5).color(pal.muted));
+            }
         }
     }
     ui.add_space(6.0);
@@ -850,6 +969,40 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
+/// Split `estimated` into display categories and scale them so they add up to the exact
+/// provider-reported prompt total (the raw estimator split is approximate).
+fn context_categories(c: &Value) -> (Vec<(&'static str, f64)>, f64) {
+    let e = c.get("estimated");
+    let num = |k: &str| e.and_then(|x| x.get(k)).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let reported = c.get("reported_input_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let est_total = e.and_then(|x| x.get("total")).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let total = if reported > 0.0 { reported } else { est_total };
+    let raw: Vec<(&'static str, f64)> = vec![
+        ("System prompt", num("system") + num("volatile")),
+        ("Project rules", num("rules")),
+        ("Memory files", num("memory")),
+        ("Skills index", num("skills")),
+        ("Built-in tools", num("tools_builtin")),
+        ("MCP tools", num("tools_mcp")),
+        ("Messages", num("messages")),
+    ];
+    let raw_sum: f64 = raw.iter().map(|(_, v)| *v).sum();
+    if total > 0.0 && raw_sum > 0.0 {
+        let mut cats: Vec<(&'static str, f64)> = raw.iter().map(|(k, v)| (*k, (v * total / raw_sum).round())).collect();
+        let diff = total - cats.iter().map(|(_, v)| *v).sum::<f64>();
+        if diff.abs() >= 1.0 {
+            if let Some((idx, _)) = cats.iter().enumerate().max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal)) {
+                cats[idx].1 = (cats[idx].1 + diff).max(0.0);
+            }
+        }
+        (cats, total)
+    } else if total > 0.0 {
+        (vec![("Messages", total)], total)
+    } else {
+        (Vec::new(), 0.0)
+    }
+}
+
 fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
     let pal = app.theme.palette();
     let (total, window, pct) = context_usage(&app.state, &app.settings.context_window);
@@ -862,39 +1015,126 @@ fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
             }
         });
     });
-    if window > 0 {
-        ui.label(RichText::new(format!("{total} / {window} tokens ({:.0}%)", pct * 100.0)).size(12.0).color(pal.text_2));
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
-        ui.painter().rect_filled(r, CornerRadius::same(4), pal.surface_3);
-        let w = (r.width() * pct.clamp(0.0, 1.0)).max(2.0);
-        let col = if pct > 0.85 { pal.danger } else if pct > 0.65 { pal.warning } else { pal.primary };
-        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(w, r.height())), CornerRadius::same(4), col);
-    } else {
-        ui.label(RichText::new(tv("{total} tokens · context window not set", &[("total", &total.to_string())])).size(12.0).color(pal.text_2));
+    let Some(c) = app.state.context.clone() else {
+        ui.label(RichText::new(t("No context usage yet — it appears after the first model call.")).size(11.5).color(pal.muted));
+        return;
+    };
+    let (cats, total_f) = context_categories(&c);
+    if total_f <= 0.0 && total == 0 {
+        ui.label(RichText::new(t("No context usage yet — it appears after the first model call.")).size(11.5).color(pal.muted));
+        return;
     }
-    if let Some(c) = &app.state.context {
-        if let Some(est) = c.get("estimated").and_then(|e| e.as_object()) {
-            ui.add_space(4.0);
-            for k in ["system", "tools_builtin", "messages"] {
-                if let Some(v) = est.get(k).and_then(|v| v.as_u64()) {
-                    let label = match k {
-                        "system" => t("System"),
-                        "tools_builtin" => t("Tool definitions"),
-                        _ => t("Messages"),
-                    };
+    let model = if !app.state.model_name.is_empty() { app.state.model_name.clone() } else { selected_model_name(app) };
+    if !model.is_empty() {
+        ui.label(RichText::new(crate::ui::truncate(&model, 48)).font(FontId::monospace(10.5)).color(pal.muted));
+    }
+    let tt = crate::pricing::fmt_tokens(total_f);
+    let wt = crate::pricing::fmt_tokens(window as f64);
+    let pct_i = (pct * 100.0).round() as i64;
+    let total_text = if window > 0 {
+        tv("{total} / {window} tokens ({pct}%)", &[("total", &tt), ("window", &wt), ("pct", &pct_i.to_string())])
+    } else {
+        tv("{total} tokens · context window not set", &[("total", &tt)])
+    };
+    ui.label(RichText::new(total_text).size(12.0).color(pal.text_2));
+    let buffer = c.get("reserve_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0)
+        + c.get("safety_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let buffer = buffer.min(window as f64);
+    // usage bar: used (coloured) + autocompact buffer (muted)
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(4), pal.surface_3);
+    if window > 0 {
+        let used_w = r.width() * pct.clamp(0.0, 1.0);
+        let col = if pct > 0.85 { pal.danger } else if pct > 0.65 { pal.warning } else { pal.primary };
+        if used_w > 0.0 {
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(used_w, r.height())), CornerRadius::same(4), col);
+        }
+        let buf_w = (r.width() * (buffer / window as f64) as f32).min(r.width() - used_w);
+        if buf_w > 0.0 {
+            ui.painter().rect_filled(Rect::from_min_size(pos2(r.left() + used_w, r.top()), vec2(buf_w, r.height())), CornerRadius::same(4), pal.border_strong);
+        }
+    }
+    ui.add_space(4.0);
+    let row = |ui: &mut Ui, label: String, tokens: String, pct_text: String, muted: bool| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).size(11.0).color(if muted { pal.muted } else { pal.text_2 }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(pct_text).font(FontId::monospace(10.5)).color(pal.muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new(tokens).font(FontId::monospace(10.5)).color(if muted { pal.muted } else { pal.text_2 }));
+            });
+        });
+    };
+    row(ui, t("Category"), t("Tokens"), "%".to_string(), true);
+    let pct_of = |n: f64| if window > 0 { format!("{:.1}%", n / window as f64 * 1000.0 / 10.0) } else { "—".to_string() };
+    for (key, n) in &cats {
+        if *n > 0.0 {
+            row(ui, t(*key), crate::pricing::fmt_tokens(*n), pct_of(*n), false);
+        }
+    }
+    if window > 0 {
+        let free = (window as f64 - total_f - buffer).max(0.0);
+        row(ui, t("Free space"), crate::pricing::fmt_tokens(free), pct_of(free), true);
+        row(ui, t("Autocompact buffer"), crate::pricing::fmt_tokens(buffer), pct_of(buffer), true);
+    }
+    ui.add_space(2.0);
+    ui.add(egui::Label::new(RichText::new(t("Total prompt tokens come from the provider usage (exact); the category split is estimated.")).size(10.0).color(pal.muted)).wrap());
+}
+
+/// Subagent list + live events (composer chip popup).
+fn draw_subagent_popup(app: &mut NativeApp, ui: &mut Ui) {
+    let pal = app.theme.palette();
+    ui.label(RichText::new(t("Subagents")).size(12.0).color(pal.text).strong());
+    let subs = app.state.subagents.clone();
+    egui::ScrollArea::vertical().id_salt("subagent-list").max_height(300.0).show(ui, |ui| {
+        for s in &subs {
+            let (col, bg) = if s.status == "running" {
+                (pal.primary_ink, pal.primary_soft)
+            } else if s.status == "finished" || s.status == "done" || s.outcome == "ok" {
+                (pal.success, pal.success_soft)
+            } else {
+                (pal.warning, pal.warning_soft)
+            };
+            egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).size(11.0).color(pal.muted));
+                        ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&s.task, 34)).size(12.0).color(pal.text).strong()).wrap());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(v.to_string()).font(FontId::monospace(11.0)).color(pal.text_2));
+                            crate::ui::pill(ui, pal, &t(&s.status), col, bg, alpha(col, 60));
                         });
                     });
-                }
-            }
+                    let mut meta: Vec<String> = Vec::new();
+                    if !s.model.is_empty() {
+                        meta.push(s.model.clone());
+                    }
+                    if s.steps > 0 {
+                        meta.push(format!("{} {}", t("steps"), s.steps));
+                    }
+                    if s.duration_ms > 0 {
+                        meta.push(crate::pricing::fmt_duration(s.duration_ms as f64));
+                    }
+                    let prompt = s.input_tokens + s.cache_read_tokens + s.cache_creation_tokens;
+                    if prompt + s.output_tokens > 0 {
+                        let cache_pct = if prompt > 0 { (s.cache_read_tokens as f64 / prompt as f64 * 100.0).round() as i64 } else { 0 };
+                        meta.push(tv("in {n}", &[("n", &crate::pricing::fmt_tokens(prompt as f64))]));
+                        meta.push(tv("out {n}", &[("n", &crate::pricing::fmt_tokens(s.output_tokens as f64))]));
+                        if s.cache_read_tokens + s.cache_creation_tokens > 0 {
+                            meta.push(tv("cache {n}%", &[("n", &cache_pct.to_string())]));
+                        }
+                    }
+                    if s.read_only {
+                        meta.push(t("Read only"));
+                    }
+                    if !meta.is_empty() {
+                        ui.label(RichText::new(meta.join(" · ")).size(10.5).color(pal.muted));
+                    }
+                    for ev in s.events.iter().rev().take(8).rev() {
+                        ui.add(egui::Label::new(RichText::new(format!("• {} {}", ev.kind, crate::ui::truncate(&ev.summary, 60))).size(10.5).color(pal.text_2)).wrap());
+                    }
+                });
+            });
+            ui.add_space(4.0);
         }
-    } else {
-        ui.label(RichText::new(t("Context usage appears after the first model call of the session.")).size(11.0).color(pal.muted));
-    }
-    let _ = ActivityTab::Problems;
-    let _ = RightTab::Items;
-    let _ = StreamBuf::default();
+    });
 }

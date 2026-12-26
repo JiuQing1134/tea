@@ -155,6 +155,45 @@ fn headless_ui_flow() {
     h.text("hi there");
     assert_eq!(h.app.composer_text, "hi there", "typing goes into the composer");
 
+    // ---- debug (DAP) panel: breakpoints persist, panel draws in idle state ----
+    h.app.debug_toggle_bp("src/hello.txt", 2);
+    assert_eq!(h.app.debug_bps.len(), 1);
+    assert_eq!(h.app.debug_bps[0].line, 2);
+    h.app.sidebar_open = true;
+    h.app.panel = crate::app::SidePanel::Debug;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.debug_add_bp("src/hello.txt".into(), 2, Some("x > 0".into()));
+    assert_eq!(h.app.debug_bps.len(), 1, "re-adding the same line updates the condition");
+    assert_eq!(h.app.debug_bps[0].condition.as_deref(), Some("x > 0"));
+    h.app.debug_set_bp_condition(0, String::new());
+    assert!(h.app.debug_bps[0].condition.is_none());
+    h.app.debug_remove_bp(0);
+    assert!(h.app.debug_bps.is_empty());
+    h.app.panel = crate::app::SidePanel::Chats;
+    h.step(vec![]);
+
+    // ---- collapsible sessions list (header chevron) ----
+    assert!(!h.app.settings.sessions_collapsed);
+    let chev_x = crate::ui::RAIL_W + 4.0 + 8.0 + 10.0;
+    let chev_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 10.0;
+    h.click(chev_x, chev_y);
+    assert!(h.app.settings.sessions_collapsed, "the sessions header chevron collapses the list");
+    h.click(chev_x, chev_y);
+    assert!(!h.app.settings.sessions_collapsed, "clicking again expands it");
+
+    // ---- collapsible settings cards (persisted titles) ----
+    h.app.toggle_section("Theme");
+    assert!(h.app.settings.collapsed_sections.iter().any(|s| s == "Theme"));
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Appearance;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.toggle_section("Theme");
+    assert!(!h.app.settings.collapsed_sections.iter().any(|s| s == "Theme"));
+    h.app.settings_open = false;
+    h.step(vec![]);
+
     // ---- close the workspace-tied background work quietly ----
     h.app.stop_session();
     let _ = std::fs::remove_dir_all(&root);

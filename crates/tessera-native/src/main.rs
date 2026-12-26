@@ -7,14 +7,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod debug;
 mod diff;
 mod fonts;
 mod i18n;
 mod icons;
 mod platform;
+mod pricing;
 mod rpc;
 mod settings;
 mod state;
+mod syntax;
 mod theme;
 mod ui;
 #[cfg(test)]

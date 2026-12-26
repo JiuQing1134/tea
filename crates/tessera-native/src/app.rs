@@ -210,6 +210,8 @@ pub struct ProfileDraft {
     pub auth: String,
     pub model: String,
     pub api_key: String,
+    /// Masked hint of the already-saved key (shown while editing; blank input keeps it).
+    pub key_hint: String,
     pub show_key: bool,
     pub busy: bool,
     pub error: Option<String>,
@@ -229,6 +231,7 @@ impl ProfileDraft {
             base_url: p.base_url.clone(),
             auth: if p.kind == "anthropic" && p.auth == "bearer" { "bearer".into() } else { "x-api-key".into() },
             model: p.model.clone(),
+            key_hint: p.key_hint.clone(),
             ..Default::default()
         }
     }
@@ -376,6 +379,23 @@ pub struct NativeApp {
     pub terminal_seq_seen: u64,
     pub terminal_error: Option<String>,
     pub terminal_height: f32,
+    // debug (DAP) — worker thread snapshot + panel form state (persisted in UiSettings)
+    pub debug: crate::debug::DebugBridge,
+    pub debug_seq_seen: u64,
+    pub debug_state: Value,
+    pub debug_error: Option<String>,
+    pub debug_program: String,
+    pub debug_args: String,
+    pub debug_adapter: String,
+    pub debug_stop_on_entry: bool,
+    pub debug_bps: Vec<settings::DebugBp>,
+    pub debug_bp_path: String,
+    pub debug_bp_line: String,
+    pub debug_bp_cond: String,
+    pub debug_bp_edit: Option<(usize, String)>,
+    pub debug_expr: String,
+    pub debug_watch_input: String,
+    pub debug_frame: i64,
     // popup anchors (per-frame screen rects)
     pub model_anchor: Option<egui::Rect>,
     pub model_popup_rect: Option<egui::Rect>,
@@ -383,6 +403,9 @@ pub struct NativeApp {
     pub ws_popup_rect: Option<egui::Rect>,
     pub ctx_anchor: Option<egui::Rect>,
     pub ctx_popup_rect: Option<egui::Rect>,
+    pub subagent_anchor: Option<egui::Rect>,
+    pub subagent_popup_rect: Option<egui::Rect>,
+    pub subagent_popup: bool,
     // prompt template editor
     pub prompt_draft: Option<PromptDraft>,
     // approvals
@@ -468,12 +491,31 @@ impl NativeApp {
             terminal_seq_seen: 0,
             terminal_error: None,
             terminal_height: 190.0,
+            debug: crate::debug::DebugBridge::spawn(),
+            debug_seq_seen: 0,
+            debug_state: crate::debug::idle_value(),
+            debug_error: None,
+            debug_program: settings.debug_program.clone(),
+            debug_args: settings.debug_args.clone(),
+            debug_adapter: settings.debug_adapter.clone(),
+            debug_stop_on_entry: settings.debug_stop_on_entry,
+            debug_bps: settings.debug_bps.clone(),
+            debug_bp_path: String::new(),
+            debug_bp_line: String::new(),
+            debug_bp_cond: String::new(),
+            debug_bp_edit: None,
+            debug_expr: String::new(),
+            debug_watch_input: String::new(),
+            debug_frame: 0,
             model_anchor: None,
             model_popup_rect: None,
             ws_anchor: None,
             ws_popup_rect: None,
             ctx_anchor: None,
             ctx_popup_rect: None,
+            subagent_anchor: None,
+            subagent_popup_rect: None,
+            subagent_popup: false,
             prompt_draft: None,
             approval_feedback: String::new(),
             approval_busy: false,
@@ -495,6 +537,7 @@ impl NativeApp {
             cfg_dir,
         };
         app.refresh_profiles();
+        app.debug.set_watch(app.settings.debug_watch.clone());
         // Restore the last workspace if it still exists.
         let last = app.settings.last_workspace.clone();
         if !last.is_empty() && Path::new(&last).is_dir() {
@@ -507,12 +550,27 @@ impl NativeApp {
         self.theme.palette()
     }
 
+    /// Collapse/expand a settings card header, remembered across restarts.
+    pub fn toggle_section(&mut self, title: &str) {
+        if let Some(i) = self.settings.collapsed_sections.iter().position(|s| s == title) {
+            self.settings.collapsed_sections.remove(i);
+        } else {
+            self.settings.collapsed_sections.push(title.to_string());
+        }
+        self.save_settings();
+    }
+
     pub fn save_settings(&mut self) {
         self.settings.sidebar_open = self.sidebar_open;
         self.settings.right_open = self.right_open;
         self.settings.side_w = Some(self.side_w);
         self.settings.right_w = Some(self.right_w);
         self.settings.theme = self.theme.id().to_string();
+        self.settings.debug_program = self.debug_program.clone();
+        self.settings.debug_args = self.debug_args.clone();
+        self.settings.debug_adapter = self.debug_adapter.clone();
+        self.settings.debug_stop_on_entry = self.debug_stop_on_entry;
+        self.settings.debug_bps = self.debug_bps.clone();
         let _ = self.settings.save(&self.cfg_dir);
     }
 
@@ -633,8 +691,10 @@ impl NativeApp {
 
     pub fn set_active_tab(&mut self, id: &str) {
         self.active_tab = id.to_string();
-        if id == "terminal" && !self.terminal_open {
-            self.terminal_toggle();
+        if id == "terminal" {
+            // Selecting the terminal tab must keep the terminal running (and
+            // start it on first use); it must never bounce back to the chat.
+            self.ensure_terminal_running();
         }
         if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
             if tab.kind == TabKind::File {
@@ -665,7 +725,28 @@ impl NativeApp {
         self.load_file(path);
     }
 
+    /// Normalise a path for tabs/files: absolute paths inside the workspace
+    /// become workspace-relative (`/`-separated) so `fsops` can read them;
+    /// everything else is returned with forward slashes.
+    pub fn workspace_rel(&self, path: &str) -> String {
+        let p = Path::new(path);
+        if let Some(root) = &self.root_path {
+            if let Ok(rel) = p.strip_prefix(root) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+            if let (Ok(rp), Ok(rr)) = (p.canonicalize(), root.canonicalize()) {
+                if let Ok(rel) = rp.strip_prefix(&rr) {
+                    return rel.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+        path.replace('\\', "/")
+    }
+
     pub fn open_file_at(&mut self, path: &str, line: usize, col: usize) {
+        // Paths from debug frames (DAP) and diagnostics may be absolute.
+        let path = self.workspace_rel(path);
+        let path = path.as_str();
         self.open_file(path);
         if let Some(buf) = self.files.get_mut(path) {
             buf.jump = Some((line.max(1), col.max(1)));
@@ -1864,6 +1945,151 @@ impl NativeApp {
         });
     }
 
+    // ------------------------------------------------------------------ debug (DAP)
+
+    /// Copy the worker snapshot into the app when it changed. Returns true when
+    /// a repaint is needed soon (changed, or a request is still in flight).
+    pub fn poll_debug(&mut self) -> bool {
+        let (seq, busy, state, err) = {
+            let s = self.debug.snapshot.lock().unwrap();
+            (s.seq, s.busy, s.state.clone(), s.error.clone())
+        };
+        let changed = seq != self.debug_seq_seen;
+        if changed {
+            self.debug_seq_seen = seq;
+            self.debug_state = state;
+            self.debug_error = err;
+            let top = self.debug_state.pointer("/stopped/frame/id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let still = self
+                .debug_state
+                .get("frames")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|f| f.get("id").and_then(|v| v.as_i64()) == Some(self.debug_frame)))
+                .unwrap_or(false);
+            if !still {
+                self.debug_frame = top;
+            }
+        }
+        changed || busy
+    }
+
+    pub fn debug_active_session(&self) -> Option<String> {
+        self.debug_state.get("active_id").and_then(|v| v.as_str()).map(str::to_string)
+    }
+
+    pub fn debug_launch(&mut self) {
+        let root = self
+            .root_path
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let program = self.debug_program.trim().to_string();
+        if program.is_empty() {
+            self.debug_error = Some(t("Program is required"));
+            return;
+        }
+        let bps = self.debug_bps.iter().map(|b| (b.path.clone(), b.line, b.condition.clone())).collect();
+        self.debug_error = None;
+        self.debug.launch(
+            root,
+            crate::debug::DebugLaunchParams {
+                program,
+                args: crate::debug::split_args(&self.debug_args),
+                cwd: None,
+                adapter: if self.debug_adapter.trim().is_empty() { None } else { Some(self.debug_adapter.clone()) },
+                breakpoints: bps,
+                stop_on_entry: self.debug_stop_on_entry,
+            },
+        );
+        self.save_settings();
+    }
+
+    /// Drive the active (or given) debug session.
+    pub fn debug_action(&mut self, action: &str, session_id: Option<String>) {
+        let fid = if self.debug_frame > 0 { Some(self.debug_frame) } else { None };
+        self.debug.action(action, None, fid, None, session_id);
+    }
+
+    pub fn debug_select_session(&mut self, id: &str) {
+        self.debug.action("select", None, None, None, Some(id.to_string()));
+    }
+
+    pub fn debug_eval(&mut self, expr: String) {
+        let expr = expr.trim().to_string();
+        if expr.is_empty() {
+            return;
+        }
+        let fid = if self.debug_frame > 0 { Some(self.debug_frame) } else { None };
+        let sid = self.debug_active_session();
+        self.debug.action("eval", Some(expr), fid, None, sid);
+    }
+
+    pub fn debug_toggle_bp(&mut self, path: &str, line: u32) {
+        if let Some(i) = self.debug_bps.iter().position(|b| b.path == path && b.line == line) {
+            self.debug_bps.remove(i);
+        } else {
+            self.debug_bps.push(settings::DebugBp { path: path.to_string(), line, condition: None });
+        }
+        self.debug_sync_bps();
+    }
+
+    pub fn debug_remove_bp(&mut self, idx: usize) {
+        if idx < self.debug_bps.len() {
+            self.debug_bps.remove(idx);
+            if let Some((edit_idx, _)) = self.debug_bp_edit.take() {
+                if edit_idx < idx {
+                    self.debug_bp_edit = Some((edit_idx, String::new()));
+                }
+            }
+            self.debug_sync_bps();
+        }
+    }
+
+    pub fn debug_set_bp_condition(&mut self, idx: usize, cond: String) {
+        if let Some(b) = self.debug_bps.get_mut(idx) {
+            let c = cond.trim().to_string();
+            b.condition = if c.is_empty() { None } else { Some(c) };
+        }
+        self.debug_sync_bps();
+    }
+
+    pub fn debug_add_bp(&mut self, path: String, line: u32, cond: Option<String>) {
+        let path = path.trim().to_string();
+        if path.is_empty() || line == 0 {
+            return;
+        }
+        let cond = cond.and_then(|c| {
+            let c = c.trim().to_string();
+            if c.is_empty() { None } else { Some(c) }
+        });
+        if let Some(b) = self.debug_bps.iter_mut().find(|b| b.path == path && b.line == line) {
+            b.condition = cond;
+        } else {
+            self.debug_bps.push(settings::DebugBp { path, line, condition: cond });
+        }
+        self.debug_sync_bps();
+    }
+
+    /// Persist breakpoints and push them to the active debug session (if any)
+    /// so toggling a gutter breakpoint while stopped updates the adapter live.
+    pub fn debug_sync_bps(&mut self) {
+        self.save_settings();
+        let has_active = self.debug_state.get("active_id").and_then(|v| v.as_str()).is_some();
+        if has_active {
+            if let Some(root) = self.root_path.clone() {
+                let bps = self.debug_bps.iter().map(|b| (b.path.clone(), b.line, b.condition.clone())).collect();
+                self.debug.set_breakpoints(root, self.debug_active_session(), bps);
+            }
+        }
+    }
+
+    pub fn debug_set_watch(&mut self, exprs: Vec<String>) {
+        let cleaned: Vec<String> = exprs.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        self.settings.debug_watch = cleaned.clone();
+        let _ = self.settings.save(&self.cfg_dir);
+        self.debug.set_watch(cleaned);
+    }
+
     // ------------------------------------------------------------------ terminal
 
     pub fn terminal_toggle(&mut self) {
@@ -1883,6 +2109,20 @@ impl NativeApp {
             self.ensure_terminal_running();
         }
         self.save_settings();
+    }
+
+    /// Open (or focus) the terminal as a full editor tab. The dock is hidden
+    /// while the tab is active so the terminal is rendered only once.
+    pub fn open_terminal_tab(&mut self) {
+        if !self.tabs.iter().any(|t| t.kind == TabKind::Terminal) {
+            self.tabs.push(Tab { id: "terminal".into(), kind: TabKind::Terminal, title: "Terminal".into(), path: None });
+        }
+        if self.terminal_open {
+            self.terminal_open = false;
+            self.save_settings();
+        }
+        self.ensure_terminal_running();
+        self.active_tab = "terminal".into();
     }
 
     pub fn ensure_terminal_running(&mut self) {

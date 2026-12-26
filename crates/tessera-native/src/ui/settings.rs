@@ -169,26 +169,73 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
             }
             ui.add_space(2.0);
         }
+        // Status summary pinned to the bottom of the nav column: current theme
+        // & language, saved provider count, policy mode and workspace trust.
+        let avail = ui.available_height();
+        if avail > 96.0 {
+            ui.add_space(avail - 86.0);
+            ui.painter().hline(ui.max_rect().x_range().shrink(4.0), ui.cursor().top(), Stroke::new(1.0_f32, pal.border));
+            ui.add_space(8.0);
+            let theme_label = t(app.theme.label_key());
+            let lang_label = i18n::lang().label();
+            let policy_label = match app.settings.policy_mode.as_str() {
+                "read-only" => t("Read only"),
+                "full-access" => t("Full access"),
+                _ => t("Smart authorization"),
+            };
+            let trust_label = match app.trust.as_ref().and_then(|v| v.get("trusted")).and_then(|v| v.as_bool()) {
+                Some(true) => t("trusted"),
+                Some(false) => t("not trusted"),
+                None => "—".to_string(),
+            };
+            let lines = [
+                format!("{theme_label} · {lang_label}"),
+                format!("{}: {}", t("Saved providers"), app.profiles.len()),
+                format!("{}: {policy_label}", t("Policy")),
+                format!("{}: {trust_label}", t("Workspace trust")),
+            ];
+            for line in lines {
+                ui.add(egui::Label::new(RichText::new(line).size(10.5).color(pal.muted)).wrap());
+            }
+        }
     });
 }
 
-fn section(pal: &Palette, ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+/// A settings card with a clickable header that collapses/expands the section.
+/// Returns `true` when the header was clicked (the caller flips the persisted
+/// `collapsed_sections` entry), so the collapse state survives restarts.
+fn section(pal: &Palette, ui: &mut Ui, title: &str, collapsed: bool, add: impl FnOnce(&mut Ui)) -> bool {
+    let mut toggled = false;
     egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_XL)).inner_margin(Margin::same(14)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.label(RichText::new(t(title)).size(12.5).color(pal.text).strong());
-            ui.add_space(6.0);
-            add(ui);
+            ui.horizontal(|ui| {
+                let icon = if collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
+                let (r, ir) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::click());
+                icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(13.0, 13.0)), icon, if ir.hovered() { pal.text } else { pal.text_2 });
+                let lr = ui.add(egui::Label::new(RichText::new(t(title)).size(12.5).color(pal.text).strong()).sense(Sense::click()));
+                if ir.hovered() || lr.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if ir.clicked() || lr.clicked() {
+                    toggled = true;
+                }
+            });
+            if !collapsed {
+                ui.add_space(6.0);
+                add(ui);
+            }
         });
     });
     ui.add_space(8.0);
+    toggled
 }
-
 fn appearance(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let current = app.theme;
     let mut pick: Option<ThemeId> = None;
-    section(pal, ui, "Theme", |ui| {
+    let collapsed_0 = app.settings.collapsed_sections.iter().any(|s| s == "Theme");
+    if section(pal, ui, "Theme", collapsed_0, |ui| {
         ui.horizontal_wrapped(|ui| {
             for th in ThemeId::ALL {
                 let p = th.palette();
@@ -210,13 +257,16 @@ fn appearance(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             }
         });
         ui.label(RichText::new(t("Color themes apply instantly and are remembered on this device.")).size(11.0).color(pal.muted));
-    });
+    }) {
+        app.toggle_section("Theme");
+    };
     if let Some(th) = pick {
         app.set_theme(th, ctx);
     }
     let pal = app.theme.palette();
     let cur_lang = i18n::lang();
-    section(pal, ui, "Language", |ui| {
+    let collapsed_1 = app.settings.collapsed_sections.iter().any(|s| s == "Language");
+    if section(pal, ui, "Language", collapsed_1, |ui| {
         let mut selected = cur_lang;
         egui::ComboBox::from_id_salt("settings-lang").selected_text(RichText::new(cur_lang.label()).size(12.5).color(pal.text)).width(200.0).show_ui(ui, |ui| {
             for l in Lang::ALL {
@@ -229,7 +279,9 @@ fn appearance(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         if selected != cur_lang {
             app.set_lang(selected, ctx);
         }
-    });
+    }) {
+        app.toggle_section("Language");
+    };
     let _ = icons::Icon::Info;
 }
 
@@ -240,7 +292,8 @@ fn providers(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         return;
     }
     let profiles = app.profiles.clone();
-    section(pal, ui, "Saved providers", |ui| {
+    let collapsed_2 = app.settings.collapsed_sections.iter().any(|s| s == "Saved providers");
+    if section(pal, ui, "Saved providers", collapsed_2, |ui| {
         if profiles.is_empty() {
             ui.label(RichText::new(t("No providers yet. Add one to use OpenAI / Anthropic endpoints with your own API key.")).size(12.0).color(pal.muted));
         }
@@ -282,11 +335,16 @@ fn providers(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         if crate::ui::text_button(ui, pal, &format!("+ {}", t("Add provider")), Btn::Primary, true).clicked() {
             app.profile_draft = Some(ProfileDraft::blank());
         }
-    });
-    section(pal, ui, "Providers", |ui| {
+    }) {
+        app.toggle_section("Saved providers");
+    };
+    let collapsed_3 = app.settings.collapsed_sections.iter().any(|s| s == "Providers");
+    if section(pal, ui, "Providers", collapsed_3, |ui| {
         ui.label(RichText::new(t("Saved profiles are used from the composer model button; the API key is passed to the sidecar through its environment only (never on the command line).")).size(11.5).color(pal.muted));
         ui.label(RichText::new(format!("{}: {}", t("Stored at"), app.providers_path)).font(FontId::monospace(10.5)).color(pal.muted));
-    });
+    }) {
+        app.toggle_section("Providers");
+    };
     let _ = ctx;
 }
 
@@ -300,6 +358,8 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let mut chosen_model: Option<String> = None;
     ui.label(RichText::new(t(if draft.editing_id.is_some() { "Edit provider" } else { "Add provider" })).size(13.0).color(pal.text).strong());
     ui.add_space(6.0);
+    let mut copy_key = String::new();
+    let mut copy_requested = false;
     egui::Grid::new("prov-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
         ui.label(RichText::new(t("Name")).size(12.0).color(pal.text_2));
         ui.add(egui::TextEdit::singleline(&mut draft.name).hint_text(t("e.g. company account")).desired_width(360.0));
@@ -340,12 +400,22 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.end_row();
         ui.label(RichText::new("API Key").size(12.0).color(pal.text_2));
         ui.horizontal(|ui| {
-            let (hint, _) = (if draft.editing_id.is_some() { t("Saved ({hint}) — leave blank to keep") } else { t("sk-…") }, ());
-            let hint = hint.replace("{hint}", if draft.editing_id.is_some() { "••••" } else { "" });
-            let te = egui::TextEdit::singleline(&mut draft.api_key).password(!draft.show_key).hint_text(hint).desired_width(280.0).font(FontId::monospace(12.0));
+            let hint = if draft.editing_id.is_some() {
+                let masked = if draft.key_hint.is_empty() { "••••".to_string() } else { draft.key_hint.clone() };
+                t("Saved ({hint}) — leave blank to keep").replace("{hint}", &masked)
+            } else {
+                t("sk-…")
+            };
+            let te = egui::TextEdit::singleline(&mut draft.api_key).password(!draft.show_key).hint_text(hint).desired_width(250.0).font(FontId::monospace(12.0));
             ui.add(te);
             if crate::ui::text_button(ui, pal, &t(if draft.show_key { "Hide key" } else { "Show key" }), Btn::Ghost, true).clicked() {
                 draft.show_key = !draft.show_key;
+            }
+            copy_key = draft.api_key.clone();
+            let copy_enabled = !copy_key.trim().is_empty();
+            let _ = &copy_key;
+            if crate::ui::text_button(ui, pal, &t("Copy"), Btn::Ghost, copy_enabled).clicked() {
+                copy_requested = true;
             }
         });
         ui.end_row();
@@ -362,6 +432,10 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         });
         ui.end_row();
     });
+    if copy_requested && !copy_key.trim().is_empty() {
+        ctx.copy_text(copy_key.trim().to_string());
+    }
+    let _ = &copy_requested;
     if let Some(err) = &draft.error {
         ui.label(RichText::new(err).size(11.5).color(pal.danger));
     }
@@ -369,11 +443,15 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.add_space(4.0);
         ui.label(RichText::new(tv("{n} model(s) fetched", &[("n", &draft.models.len().to_string())])).size(11.0).color(pal.success));
         ScrollArea::vertical().id_salt("fetched-models").max_height(110.0).show(ui, |ui| {
-            for m in draft.models.clone() {
-                if crate::ui::text_button(ui, pal, &m, Btn::Subtle, true).clicked() {
-                    chosen_model = Some(m);
+            ui.horizontal_wrapped(|ui| {
+                for m in draft.models.clone() {
+                    let selected = draft.model.trim() == m;
+                    let label = if selected { format!("✓ {m}") } else { m.clone() };
+                    if crate::ui::text_button(ui, pal, &label, if selected { Btn::Soft } else { Btn::Subtle }, true).clicked() {
+                        chosen_model = Some(m);
+                    }
                 }
-            }
+            });
         });
     }
     ui.add_space(6.0);
@@ -442,7 +520,8 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 
 fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     let pal = app.theme.palette();
-    section(pal, ui, "Policy", |ui| {
+    let collapsed_4 = app.settings.collapsed_sections.iter().any(|s| s == "Policy");
+    if section(pal, ui, "Policy", collapsed_4, |ui| {
         ui.horizontal(|ui| {
             for (mode, label) in [("workspace-write", "Smart authorization"), ("read-only", "Read only"), ("full-access", "Full access")] {
                 let active = app.settings.policy_mode == mode;
@@ -451,16 +530,25 @@ fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
                 }
             }
         });
-    });
-    section(pal, ui, "Plan", |ui| {
+    }) {
+        app.toggle_section("Policy");
+    };
+    let collapsed_5 = app.settings.collapsed_sections.iter().any(|s| s == "Plan");
+    if section(pal, ui, "Plan", collapsed_5, |ui| {
         ui.checkbox(&mut app.settings.plan_first, RichText::new(t("Plan before acting (plan_first)")).size(12.0).color(pal.text));
         ui.checkbox(&mut app.settings.verify_gate, RichText::new(t("Verify on stop (verify_gate)")).size(12.0).color(pal.text));
-    });
-    section(pal, ui, "Context window", |ui| {
+    }) {
+        app.toggle_section("Plan");
+    };
+    let collapsed_6 = app.settings.collapsed_sections.iter().any(|s| s == "Context window");
+    if section(pal, ui, "Context window", collapsed_6, |ui| {
         ui.add(egui::TextEdit::singleline(&mut app.settings.context_window).hint_text(t("auto")).desired_width(160.0).font(FontId::monospace(12.0)));
         ui.label(RichText::new(t("Optional — used when the composer model field is left empty.")).size(11.0).color(pal.muted));
-    });
-    section(pal, ui, "Provider", |ui| {
+    }) {
+        app.toggle_section("Context window");
+    };
+    let collapsed_7 = app.settings.collapsed_sections.iter().any(|s| s == "Provider");
+    if section(pal, ui, "Provider", collapsed_7, |ui| {
         let mut options: Vec<(String, String)> = vec![("mock".into(), "Mock (no key)".into()), ("deepseek".into(), "DeepSeek".into()), ("openai-compatible".into(), "OpenAI-compatible".into()), ("anthropic".into(), "Anthropic".into())];
         for p in &app.profiles {
             options.push((format!("profile:{}", p.id), format!("{} · {}", p.name, if p.kind == "anthropic" { "Anthropic" } else { "OpenAI" })));
@@ -482,7 +570,9 @@ fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
             ui.add(egui::TextEdit::singleline(&mut app.settings.model).desired_width(220.0).font(FontId::monospace(12.0)));
         });
         let _ = (pal.surface, Btn::Primary);
-    });
+    }) {
+        app.toggle_section("Provider");
+    };
     let _ = app.settings.save(&app.cfg_dir);
     let _ = i18n::lang();
 }
@@ -496,7 +586,8 @@ fn trust(app: &mut NativeApp, ui: &mut Ui) {
         Some(tr) => {
             let trusted = tr.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
             let root = tr.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            section(pal, ui, "Workspace", |ui| {
+            let collapsed_8 = app.settings.collapsed_sections.iter().any(|s| s == "Workspace");
+            if section(pal, ui, "Workspace", collapsed_8, |ui| {
                 ui.label(RichText::new(&root).font(FontId::monospace(11.5)).color(pal.text));
                 ui.horizontal(|ui| {
                     crate::ui::pill(ui, pal, &t(if trusted { "trusted" } else { "not trusted" }), if trusted { pal.success } else { pal.warning }, if trusted { pal.success_soft } else { pal.warning_soft }, pal.border);
@@ -514,9 +605,12 @@ fn trust(app: &mut NativeApp, ui: &mut Ui) {
                         }
                     }
                 }
-            });
+            }) {
+                app.toggle_section("Workspace");
+            };
             if let Some(eff) = tr.get("effective") {
-                section(pal, ui, "Effective settings", |ui| {
+                let collapsed_9 = app.settings.collapsed_sections.iter().any(|s| s == "Effective settings");
+                if section(pal, ui, "Effective settings", collapsed_9, |ui| {
                     let ei = eff.as_object().cloned().unwrap_or_default();
                     egui::Grid::new("trust-grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                         for (k, v) in ei.iter() {
@@ -530,7 +624,9 @@ fn trust(app: &mut NativeApp, ui: &mut Ui) {
                             ui.end_row();
                         }
                     });
-                });
+                }) {
+                    app.toggle_section("Effective settings");
+                };
             }
         }
     }
@@ -538,15 +634,19 @@ fn trust(app: &mut NativeApp, ui: &mut Ui) {
 
 fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    section(pal, ui, "Host", |ui| {
+    let collapsed_10 = app.settings.collapsed_sections.iter().any(|s| s == "Host");
+    if section(pal, ui, "Host", collapsed_10, |ui| {
         ui.label(RichText::new(format!("Tessera {} · native Rust UI (egui) · {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)).size(12.0).color(pal.text));
         let bin = tessera_host::sidecar::resolve_tessera_bin();
         match &bin {
             Ok(p) => ui.label(RichText::new(format!("sidecar: {}", p.display())).font(FontId::monospace(11.0)).color(pal.text_2)),
             Err(e) => ui.label(RichText::new(format!("sidecar: {e}")).size(11.0).color(pal.danger)),
         };
-    });
-    section(pal, ui, "Session", |ui| {
+    }) {
+        app.toggle_section("Host");
+    };
+    let collapsed_11 = app.settings.collapsed_sections.iter().any(|s| s == "Session");
+    if section(pal, ui, "Session", collapsed_11, |ui| {
         let st = &app.state;
         ui.label(RichText::new(format!("{}{}", t("Connection"), format!(": {:?}", st.connection))).size(12.0).color(pal.text));
         if let Some(sid) = &st.session_id {
@@ -565,8 +665,11 @@ fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         } else {
             ui.label(RichText::new(t("No session running.")).size(11.5).color(pal.muted));
         }
-    });
-    section(pal, ui, "Balance", |ui| {
+    }) {
+        app.toggle_section("Session");
+    };
+    let collapsed_12 = app.settings.collapsed_sections.iter().any(|s| s == "Balance");
+    if section(pal, ui, "Balance", collapsed_12, |ui| {
         ui.horizontal(|ui| {
             if crate::ui::text_button(ui, pal, &t("Refresh"), Btn::Ghost, !app.balance_loading).clicked() {
                 app.refresh_balance(ctx);
@@ -589,5 +692,7 @@ fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         } else {
             ui.label(RichText::new(t("Balance not loaded yet.")).size(11.5).color(pal.muted));
         }
-    });
+    }) {
+        app.toggle_section("Balance");
+    };
 }

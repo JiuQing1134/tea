@@ -3,9 +3,16 @@
 # rustup 1.99.1-x86_64-pc-windows-gnu toolchain, and pass an explicit ASCII
 # sysroot so GNU ld can read the bundled MinGW libs.
 [build]
+# ASCII target dir (the repo path contains a space, which GNU ld handles less reliably).
+target-dir = "C:/tessera-target"
 # ASCII -L for winapi-x86_64-pc-windows-gnu import libs (the crate path contains a
 # non-ASCII username, which GNU ld cannot open); libs copied to C:/rust-dlltool/winapi-libs.
 rustflags = ["--sysroot=C:/rust-gnu", "-L", "C:/rust-dlltool/winapi-libs"]
+
+# Developer/CI tasks in Rust (no shell / PowerShell / Python scripts in this repo):
+#   cargo xtask release-check | package-installer | weak-proxy [port] | help
+[alias]
+xtask = "run --quiet --offline --package tessera-xtask --"
 
 # C compiler for build scripts (tree-sitter grammars compile C through cc-rs).
 # This machine has no gcc.exe; zig 0.17.1 lives at C:/rust-zig/ziglang and the

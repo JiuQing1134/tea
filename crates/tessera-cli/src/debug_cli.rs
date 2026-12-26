@@ -14,8 +14,10 @@ use std::time::Duration;
 pub struct DebugCli {
     /// Program to debug (e.g. script.py or a compiled binary)
     pub program: String,
-    /// Breakpoint as PATH:LINE (repeatable; relative paths resolve against --cwd)
-    #[arg(long = "break", value_name = "PATH:LINE")]
+    /// Breakpoint as PATH:LINE[,COND] (repeatable; relative paths resolve
+    /// against --cwd). COND is a conditional-breakpoint expression, `hit=N`
+    /// for a hit-count condition, or `log=MSG` for a logpoint.
+    #[arg(long = "break", value_name = "PATH:LINE[,COND]")]
     pub breakpoints: Vec<String>,
     /// Stop at program entry before running
     #[arg(long)]
@@ -41,8 +43,15 @@ pub struct DebugCli {
     pub timeout_secs: u64,
 }
 
-fn parse_breakpoint(spec: &str, base: &Path) -> Result<(PathBuf, u32), String> {
-    let (path, line) = spec
+fn parse_breakpoint(spec: &str, base: &Path) -> Result<(PathBuf, tessera_dap::BreakpointSpec), String> {
+    // `PATH:LINE[,COND]` — the comma separates optional breakpoint features;
+    // the line number is split on the last ':' inside the location part so
+    // Windows drive letters (`C:/x/y.py:3`) keep working.
+    let (loc, extras) = match spec.split_once(',') {
+        Some((l, e)) => (l, Some(e.trim()).filter(|e| !e.is_empty())),
+        None => (spec, None),
+    };
+    let (path, line) = loc
         .rsplit_once(':')
         .ok_or_else(|| format!("invalid breakpoint `{spec}` (expected PATH:LINE)"))?;
     let line: u32 = line
@@ -54,7 +63,25 @@ fn parse_breakpoint(spec: &str, base: &Path) -> Result<(PathBuf, u32), String> {
     }
     let p = PathBuf::from(path);
     let p = if p.is_absolute() { p } else { base.join(p) };
-    Ok((p, line))
+    let mut bp = tessera_dap::BreakpointSpec::line(line);
+    if let Some(extra) = extras {
+        if let Some(hit) = extra.strip_prefix("hit=") {
+            let hit = hit.trim();
+            if hit.is_empty() {
+                return Err(format!("empty hit condition in breakpoint `{spec}`"));
+            }
+            bp.hit_condition = Some(hit.to_string());
+        } else if let Some(msg) = extra.strip_prefix("log=") {
+            let msg = msg.trim();
+            if msg.is_empty() {
+                return Err(format!("empty log message in breakpoint `{spec}`"));
+            }
+            bp.log_message = Some(msg.to_string());
+        } else {
+            bp.condition = Some(extra.to_string());
+        }
+    }
+    Ok((p, bp))
 }
 
 pub async fn run(a: DebugCli) -> anyhow::Result<i32> {
@@ -70,7 +97,7 @@ pub async fn run(a: DebugCli) -> anyhow::Result<i32> {
         eprintln!("debug error: program not found: {}", program.display());
         return Ok(1);
     }
-    let mut breakpoints: Vec<(PathBuf, u32)> = Vec::new();
+    let mut breakpoints: Vec<(PathBuf, tessera_dap::BreakpointSpec)> = Vec::new();
     for spec in &a.breakpoints {
         match parse_breakpoint(spec, &cwd) {
             Ok(bp) => breakpoints.push(bp),
@@ -81,7 +108,7 @@ pub async fn run(a: DebugCli) -> anyhow::Result<i32> {
         }
     }
     let timeout = Duration::from_secs(a.timeout_secs.max(1));
-    let summary = match tessera_dap::debug_program(
+    let summary = match tessera_dap::debug_program_specs(
         &program,
         &a.program_args,
         &breakpoints,
@@ -173,14 +200,26 @@ mod tests {
     #[test]
     fn parses_breakpoint_specs() {
         let base = Path::new("/work");
-        let (p, l) = parse_breakpoint("src/app.py:12", base).unwrap();
+        let (p, bp) = parse_breakpoint("src/app.py:12", base).unwrap();
         assert_eq!(p, PathBuf::from("/work").join("src/app.py"));
-        assert_eq!(l, 12);
-        let (p, l) = parse_breakpoint("C:/x/y.py:3", base).unwrap();
+        assert_eq!(bp.line, 12);
+        assert!(bp.condition.is_none() && bp.hit_condition.is_none() && bp.log_message.is_none());
+        let (p, bp) = parse_breakpoint("C:/x/y.py:3", base).unwrap();
         assert_eq!(p, PathBuf::from("C:/x/y.py"));
-        assert_eq!(l, 3);
+        assert_eq!(bp.line, 3);
+        // Conditional breakpoint, hit-count condition and logpoint.
+        let (_, bp) = parse_breakpoint("src/app.py:12,i > 3 && ok", base).unwrap();
+        assert_eq!(bp.line, 12);
+        assert_eq!(bp.condition.as_deref(), Some("i > 3 && ok"));
+        let (p, bp) = parse_breakpoint("C:/x/y.py:7,hit=>= 5", base).unwrap();
+        assert_eq!(p, PathBuf::from("C:/x/y.py"));
+        assert_eq!(bp.hit_condition.as_deref(), Some(">= 5"));
+        let (_, bp) = parse_breakpoint("a.py:9,log=x={x}", base).unwrap();
+        assert_eq!(bp.log_message.as_deref(), Some("x={x}"));
         assert!(parse_breakpoint("no-colon", base).is_err());
         assert!(parse_breakpoint("a.py:zero", base).is_err());
         assert!(parse_breakpoint("a.py:0", base).is_err());
+        assert!(parse_breakpoint("a.py:0,i>1", base).is_err());
+        assert!(parse_breakpoint("a.py:3,hit=", base).is_err());
     }
 }

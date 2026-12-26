@@ -27,6 +27,16 @@ impl Default for PromptItem {
     }
 }
 
+/// A breakpoint remembered by the Debug panel (path relative to the workspace
+/// or absolute, 1-based line, optional condition expression).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DebugBp {
+    pub path: String,
+    pub line: u32,
+    #[serde(default)]
+    pub condition: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct UiSettings {
@@ -49,6 +59,17 @@ pub struct UiSettings {
     pub context_window: String,
     pub active_profile_id: Option<String>,
     pub prompts: Vec<PromptItem>,
+    /// Titles of settings cards collapsed by the user (remembered on this device).
+    pub collapsed_sections: Vec<String>,
+    /// Whether the sessions list in the left sidebar is collapsed to its header.
+    pub sessions_collapsed: bool,
+    // Debug panel (DAP): last launch form, breakpoints and watch expressions.
+    pub debug_program: String,
+    pub debug_args: String,
+    pub debug_adapter: String,
+    pub debug_stop_on_entry: bool,
+    pub debug_bps: Vec<DebugBp>,
+    pub debug_watch: Vec<String>,
 }
 
 impl Default for UiSettings {
@@ -71,6 +92,14 @@ impl Default for UiSettings {
             context_window: String::new(),
             active_profile_id: None,
             prompts: Vec::new(),
+            collapsed_sections: Vec::new(),
+            sessions_collapsed: false,
+            debug_program: String::new(),
+            debug_args: String::new(),
+            debug_adapter: String::new(),
+            debug_stop_on_entry: false,
+            debug_bps: Vec::new(),
+            debug_watch: Vec::new(),
         }
     }
 }

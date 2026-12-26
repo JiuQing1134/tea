@@ -49,6 +49,7 @@ pub enum Icon {
     Menu,
     More,
     Sliders,
+    Cap,
 }
 
 fn at(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -287,6 +288,13 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             circle(painter, r, 12.0, 12.0, 1.3, Some(color), None);
             circle(painter, r, 18.0, 12.0, 1.3, Some(color), None);
         }
+        Icon::Cap => {
+            // mortarboard: diamond top, cap body, tassel
+            seg(painter, r, &[(12.0, 4.5), (21.0, 8.8), (12.0, 13.1), (3.0, 8.8)], color, w, true);
+            seg(painter, r, &[(6.6, 10.8), (6.6, 15.4), (9.2, 17.2), (12.0, 17.9), (14.8, 17.2), (17.4, 15.4), (17.4, 10.8)], color, w, false);
+            seg(painter, r, &[(20.6, 9.2), (20.6, 14.6)], color, w, false);
+            circle(painter, r, 20.6, 15.9, 1.3, Some(color), None);
+        }
         Icon::Sliders => {
             seg(painter, r, &[(4.0, 7.0), (11.0, 7.0)], color, w, false);
             seg(painter, r, &[(16.0, 7.0), (20.0, 7.0)], color, w, false);
@@ -298,18 +306,20 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
-/// Paint the rounded "Tea" brand tile (size × size) with its top-left at `min`.
+/// Paint the rounded green "Tea" brand tile (size × size) with its top-left at `min`.
+/// The wordmark uses the script-style `brand` font family (see `fonts::brand_family`).
 pub fn brand_tile(painter: &Painter, min: Pos2, size: f32, pal: &crate::theme::Palette) {
     let rect = eframe::egui::Rect::from_min_size(min, eframe::egui::vec2(size, size));
     let cr = (size * 0.26).round() as u8;
-    painter.rect_filled(rect, cr, pal.brand_2);
-    painter.rect_filled(rect.shrink(1.0), cr.saturating_sub(1), pal.brand_1);
-    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, pal.brand_border), eframe::egui::StrokeKind::Inside);
+    painter.rect_filled(rect, cr, pal.brand_1);
+    // subtle bottom tint + border ring
+    painter.rect_filled(rect.shrink(size * 0.03), cr.saturating_sub(1), pal.brand_1);
+    painter.rect_stroke(rect, cr, Stroke::new((size * 0.045).clamp(1.0, 3.0), pal.brand_border), eframe::egui::StrokeKind::Inside);
     painter.text(
-        rect.center() + eframe::egui::vec2(0.0, 0.5),
+        rect.center() + eframe::egui::vec2(0.0, size * 0.01),
         eframe::egui::Align2::CENTER_CENTER,
         "Tea",
-        eframe::egui::FontId::proportional(size * 0.42),
+        eframe::egui::FontId::new(size * 0.52, crate::fonts::brand_family()),
         pal.brand_ink,
     );
 }

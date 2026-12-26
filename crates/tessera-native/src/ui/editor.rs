@@ -2,7 +2,6 @@
 //! and the structural Office preview (docx paragraphs/tables, pptx slides, xlsx sheets).
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, TextStyle, Ui, UiBuilder};
-use eframe::egui::text::{LayoutJob, TextFormat};
 use serde_json::Value;
 
 use crate::app::NativeApp;
@@ -50,6 +49,17 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     }
 
     let body = Rect::from_min_max(pos2(rect.left(), rect.top() + head_h), rect.max);
+    // Breakpoints for this file shown in the gutter (click the gutter to toggle).
+    let tab_norm = path.replace('\\', "/");
+    let bp_lines: Vec<(u32, bool)> = app
+        .debug_bps
+        .iter()
+        .filter(|b| {
+            let bp = b.path.replace('\\', "/");
+            bp == tab_norm || bp.ends_with(&format!("/{tab_norm}"))
+        })
+        .map(|b| (b.line, b.condition.is_some()))
+        .collect();
     let Some(buf) = app.files.get_mut(&path) else { return };
     if let Some(err) = &buf.error {
         ui.scope_builder(UiBuilder::new().max_rect(body.shrink(18.0)), |ui| {
@@ -76,6 +86,7 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let content_w = (max_line_chars as f32 * 7.6 + 60.0).max(body.width() - 20.0);
     let read_only = buf.truncated;
     let mut changed = false;
+    let mut toggle_bp: Option<u32> = None;
     let editing = &mut buf.content;
 
     let card = body.shrink2(vec2(6.0, 6.0));
@@ -94,24 +105,39 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             let digits = line_count.to_string().len().max(3) as f32;
             let gw = digits * 7.6 + 20.0;
             let total_h = (line_count as f32 * row_h).max(body_inner.height());
-            let (grect, _) = ui.allocate_exact_size(vec2(gw, total_h), Sense::hover());
+            let (grect, gresp) = ui.allocate_exact_size(vec2(gw, total_h), Sense::click());
             let gp = ui.painter().clone();
             let first = ((ui.clip_rect().top() - grect.top()) / row_h).floor().max(0.0) as usize;
             let last = (((ui.clip_rect().bottom() - grect.top()) / row_h).ceil() as usize).min(line_count);
             for i in first..last {
                 gp.text(pos2(grect.right() - 8.0, grect.top() + i as f32 * row_h + row_h * 0.5), Align2::RIGHT_CENTER, (i + 1).to_string(), FontId::monospace(11.0), pal.muted);
             }
+            // Breakpoint dots (red = plain, amber = conditional).
+            for (bp_line, has_cond) in &bp_lines {
+                let idx = bp_line.saturating_sub(1) as usize;
+                if idx >= first && idx < last {
+                    let c = pos2(grect.left() + 8.0, grect.top() + idx as f32 * row_h + row_h * 0.5);
+                    gp.circle_filled(c, 4.0, if *has_cond { pal.warning } else { pal.danger });
+                }
+            }
+            if gresp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if gresp.clicked() {
+                if let Some(pos) = gresp.interact_pointer_pos() {
+                    let idx = ((pos.y - grect.top()) / row_h).floor();
+                    if idx >= 0.0 && (idx as usize) < line_count {
+                        toggle_bp = Some(idx as u32 + 1);
+                    }
+                }
+            }
             gp.rect_filled(Rect::from_min_max(pos2(grect.right() - 1.0, grect.top()), pos2(grect.right(), grect.top() + total_h)), 0.0, pal.border);
             // Text
             let text_color = pal.text;
             let font_clone = font.clone();
-            let mut layouter = |ui: &Ui, s: &dyn egui::TextBuffer, _wrap: f32| {
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = f32::INFINITY;
-                let mut fmt = TextFormat::default();
-                fmt.font_id = font_clone.clone();
-                fmt.color = text_color;
-                job.append(s.as_str(), 0.0, fmt);
+            let path_for_syntax = path.clone();
+            let mut layouter = move |ui: &Ui, s: &dyn egui::TextBuffer, _wrap: f32| {
+                let job = crate::syntax::highlight(&path_for_syntax, s.as_str(), &font_clone, pal);
                 ui.fonts_mut(|f| f.layout_job(job))
             };
             let te = egui::TextEdit::multiline(editing)
@@ -137,6 +163,9 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         if let Some(b) = app.files.get_mut(&path) {
             b.dirty = b.content != b.original;
         }
+    }
+    if let Some(line) = toggle_bp {
+        app.debug_toggle_bp(&path, line);
     }
     let _ = TextStyle::Body;
     let _ = Margin::same(0);

@@ -75,9 +75,9 @@ async fn fake_adapter_set_breakpoints_specs_sends_conditions() {
     client.launch(&source, &[], &cwd, Some(false)).await.unwrap();
 
     let specs = vec![
-        BreakpointSpec { line: 12, condition: Some(" x > 1 ".into()) },
+        BreakpointSpec { line: 12, condition: Some(" x > 1 ".into()), ..Default::default() },
         BreakpointSpec::line(15),
-        BreakpointSpec { line: 20, condition: Some("   ".into()) },
+        BreakpointSpec { line: 20, condition: Some("   ".into()), ..Default::default() },
     ];
     let res = client.set_breakpoints_specs(&source, &specs).await.unwrap();
     assert_eq!(res.len(), 3);
@@ -100,7 +100,7 @@ async fn fake_adapter_set_breakpoints_specs_sends_conditions() {
     assert_eq!(sent, serde_json::json!([{"line": 7}]));
 
     // Multi-line conditions collapse whitespace/newlines into one line.
-    let specs = vec![BreakpointSpec { line: 3, condition: Some("a > 0\n  and b < 9".into()) }];
+    let specs = vec![BreakpointSpec { line: 3, condition: Some("a > 0\n  and b < 9".into()), ..Default::default() }];
     client.set_breakpoints_specs(&source, &specs).await.unwrap();
     let raw = client.evaluate("__tessera_last_set_breakpoints", None, None).await.unwrap();
     let sent: Value = serde_json::from_str(&raw).unwrap();

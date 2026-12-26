@@ -26,18 +26,32 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for waiting on a `stopped` / `terminated` event.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A source breakpoint: 1-based line plus an optional condition expression
-/// (e.g. `a > 2` for debugpy / `$x == 3` for lldb-dap).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A source breakpoint: 1-based line plus optional DAP breakpoint features:
+/// - `condition`: expression that must be truthy to stop (e.g. `a > 2` for
+///   debugpy / `$x == 3` for lldb-dap)
+/// - `hit_condition`: stop only after the breakpoint has been hit this many
+///   times (e.g. `5`, `>= 10`, `% 2`)
+/// - `log_message`: logpoint message instead of stopping (adapters that
+///   support it substitute `{expr}` in the message and keep running)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BreakpointSpec {
     pub line: u32,
     pub condition: Option<String>,
+    pub hit_condition: Option<String>,
+    pub log_message: Option<String>,
 }
 
 impl BreakpointSpec {
     /// Unconditional breakpoint.
     pub fn line(line: u32) -> Self {
-        Self { line, condition: None }
+        Self { line, condition: None, hit_condition: None, log_message: None }
+    }
+}
+
+impl BreakpointSpec {
+    /// True when this is a plain line breakpoint without extra features.
+    pub fn is_plain(&self) -> bool {
+        self.condition.is_none() && self.hit_condition.is_none() && self.log_message.is_none()
     }
 }
 
@@ -55,6 +69,17 @@ pub fn normalize_breakpoint_condition(cond: Option<&str>) -> Option<String> {
         None
     } else {
         Some(cleaned.chars().take(500).collect())
+    }
+}
+
+/// Normalize a logpoint message: trim, empty → `None`, cap at 500 chars
+/// (newlines are kept so multi-line log messages survive).
+pub fn normalize_log_message(msg: Option<&str>) -> Option<String> {
+    let raw = msg?.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.chars().take(500).collect())
     }
 }
 
@@ -363,6 +388,12 @@ impl DapClient {
                 let mut obj = json!({"line": s.line});
                 if let Some(cond) = normalize_breakpoint_condition(s.condition.as_deref()) {
                     obj["condition"] = json!(cond);
+                }
+                if let Some(hit) = normalize_breakpoint_condition(s.hit_condition.as_deref()) {
+                    obj["hitCondition"] = json!(hit);
+                }
+                if let Some(msg) = normalize_log_message(s.log_message.as_deref()) {
+                    obj["logMessage"] = json!(msg);
                 }
                 obj
             })
@@ -864,6 +895,33 @@ pub async fn debug_program(
     evals: &[String],
     timeout: Duration,
 ) -> Result<Value, String> {
+    let specs: Vec<(PathBuf, BreakpointSpec)> =
+        breakpoints.iter().map(|(p, l)| (p.clone(), BreakpointSpec::line(*l))).collect();
+    debug_program_specs(
+        program,
+        program_args,
+        &specs,
+        stop_on_entry,
+        adapter_override,
+        cwd,
+        evals,
+        timeout,
+    )
+    .await
+}
+
+/// Like [`debug_program`] but each breakpoint carries full [`BreakpointSpec`]
+/// features (condition / hitCondition / logMessage).
+pub async fn debug_program_specs(
+    program: &Path,
+    program_args: &[String],
+    breakpoints: &[(PathBuf, BreakpointSpec)],
+    stop_on_entry: bool,
+    adapter_override: Option<&str>,
+    cwd: Option<&Path>,
+    evals: &[String],
+    timeout: Duration,
+) -> Result<Value, String> {
     let (adapter_prog, adapter_args) = match adapter_override {
         Some(a) if !a.trim().is_empty() => split_command_line(a),
         _ => adapter_command(program).ok_or_else(|| {
@@ -885,18 +943,18 @@ pub async fn debug_program(
         client.initialize("tessera", &adapter, Some(&cwd_path)).await?;
         let launch_pending = client.launch_begin(program, program_args, &cwd_path, Some(stop_on_entry)).await?;
         // Group breakpoints by file.
-        let mut by_file: Vec<(PathBuf, Vec<u32>)> = Vec::new();
-        for (path, line) in breakpoints {
+        let mut by_file: Vec<(PathBuf, Vec<BreakpointSpec>)> = Vec::new();
+        for (path, spec) in breakpoints {
             match by_file.iter_mut().find(|(p, _)| p == path) {
-                Some((_, lines)) => lines.push(*line),
-                None => by_file.push((path.clone(), vec![*line])),
+                Some((_, specs)) => specs.push(spec.clone()),
+                None => by_file.push((path.clone(), vec![spec.clone()])),
             }
         }
         let mut verified = 0u64;
         let mut total = 0u64;
-        for (path, lines) in &by_file {
-            let res = client.set_breakpoints(path, lines).await?;
-            total += lines.len() as u64;
+        for (path, specs) in &by_file {
+            let res = client.set_breakpoints_specs(path, specs).await?;
+            total += specs.len() as u64;
             for bp in &res {
                 if bp.get("verified").and_then(|v| v.as_bool()).unwrap_or(false) {
                     verified += 1;

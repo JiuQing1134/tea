@@ -3,6 +3,7 @@
 //! panel, settings hub, Quick Open palette and modals.
 
 pub mod chat;
+pub mod debug;
 pub mod editor;
 pub mod overlays;
 pub mod quick;
@@ -159,6 +160,10 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     if app.terminal_open && running {
         ctx.request_repaint_after(Duration::from_millis(140));
     }
+    // Debug (DAP) worker snapshot: repaint while a launch/continue is pending.
+    if app.poll_debug() {
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
     // Toasts dismiss themselves after a few seconds.
     if !app.state.toasts.is_empty() {
         app.state.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(5));
@@ -211,7 +216,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     // Global shortcuts are suspended while a blocking modal is open (except Esc).
     let modal_open = !app.state.pending_approvals.is_empty() || app.settings_open || app.profile_draft.is_some() || app.item_modal.is_some() || app.branch_dialog.is_some();
-    let (quick, quick_sym, find_files, problems, save, term, side, panel, escape) = ctx.input_mut(|i| {
+    let (quick, quick_sym, find_files, problems, save, term, side, panel, escape, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::COMMAND, Key::P),
             i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O),
@@ -222,6 +227,13 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             i.consume_key(Modifiers::COMMAND, Key::B),
             i.consume_key(Modifiers::COMMAND, Key::J),
             i.consume_key(Modifiers::NONE, Key::Escape),
+            // Debug shortcuts: F5 start/continue, Shift+F5 stop, F10 next,
+            // F11 step in, Shift+F11 step out.
+            i.consume_key(Modifiers::NONE, Key::F5),
+            i.consume_key(Modifiers::SHIFT, Key::F5),
+            i.consume_key(Modifiers::NONE, Key::F10),
+            i.consume_key(Modifiers::NONE, Key::F11),
+            i.consume_key(Modifiers::SHIFT, Key::F11),
         )
     });
     if escape {
@@ -266,6 +278,38 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     }
     if panel {
         app.terminal_toggle();
+    }
+    if dbg_f5 || dbg_stop || dbg_next || dbg_in || dbg_out {
+        debug_shortcut(app, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out);
+    }
+}
+
+/// F5 / Shift+F5 / F10 / F11 / Shift+F11 — start/continue, stop, next, step
+/// in, step out. Keyed off the active debug session state.
+fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
+    let state = app.debug_state.get("state").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
+    let has = app.debug_state.get("active_id").and_then(|v| v.as_str()).is_some();
+    if f5 {
+        if has && state == "stopped" {
+            app.debug_action("continue", None);
+        } else if !has || state == "exited" {
+            app.debug_launch();
+        }
+    }
+    if stop && has {
+        let sid = app.debug_active_session();
+        app.debug_action("terminate", sid);
+    }
+    if state == "stopped" {
+        if next {
+            app.debug_action("next", None);
+        }
+        if step_in {
+            app.debug_action("step_in", None);
+        }
+        if step_out {
+            app.debug_action("step_out", None);
+        }
     }
 }
 

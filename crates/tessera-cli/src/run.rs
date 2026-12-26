@@ -1506,6 +1506,13 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     let registry = Arc::new(registry);
     let mut ctx = ToolCtx::new(&cwd, &artifacts);
     ctx.verify_commands = eff.verify_commands();
+    // Same language-server diagnostics policy as the headless runner: attach
+    // when enabled and a runnable server is detected.
+    let diagnostics = if eff.config.lsp_enabled.unwrap_or(true) {
+        tessera_lsp::LspDiagnostics::detect(&cwd)
+    } else {
+        None
+    };
     let input: SharedLines = Arc::new(tokio::sync::Mutex::new(
         tokio::io::BufReader::new(tokio::io::stdin()).lines(),
     ));
@@ -1524,6 +1531,9 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
             workspace: cwd.clone(),
             ttl_days: eff.config.approval_grant_ttl_days,
         }));
+    if let Some(d) = &diagnostics {
+        runner = runner.with_diagnostics(d.clone());
+    }
     if let Some(vm) = verifier_model(&eff, &cfg.model) {
         runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(
             provider_for_verifier,

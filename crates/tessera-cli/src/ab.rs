@@ -688,6 +688,25 @@ pub struct AbArmResult {
     pub final_text: String,
 }
 
+/// Planning-level CNY cost estimate (per 1M tokens: input, cache read, output)
+/// for the models Tessera ships prices for. Mirrors the desktop app's pricing
+/// table (`crates/tessera-native/src/pricing.rs`); `None` for unknown models
+/// because vendor prices change.
+pub fn estimate_cost_cny(model: &str, input: u64, output: u64, cache_read: u64) -> Option<f64> {
+    let m = model.trim().to_ascii_lowercase();
+    let (p_in, p_cache, p_out) = if m.contains("deepseek-flash") {
+        (2.0, 0.5, 8.0)
+    } else if m.contains("deepseek-v4-pro") || m.contains("deepseek-pro") {
+        (4.0, 1.0, 16.0)
+    } else if m.contains("mock") {
+        (1.0, 0.25, 4.0)
+    } else {
+        return None;
+    };
+    let cost = (input as f64 * p_in + cache_read as f64 * p_cache + output as f64 * p_out) / 1_000_000.0;
+    Some(cost)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ArmSummary {
     pub tasks: usize,
@@ -699,6 +718,10 @@ pub struct ArmSummary {
     pub total_cache_read_tokens: u64,
     pub cache_hit_rate: f64,
     pub total_duration_ms: u64,
+    /// Estimated CNY cost of this arm's token usage (`None` for models without
+    /// a known price). Planning-level only — see [`estimate_cost_cny`].
+    #[serde(default)]
+    pub total_cost_cny: Option<f64>,
 }
 
 fn default_run() -> u32 {
@@ -910,7 +933,7 @@ pub fn paired_stats(arms: &[AbArmResult]) -> PairedStats {
     paired_stats_from_pairs(&pairs)
 }
 
-fn summarize(arm: &str, rows: &[AbArmResult]) -> ArmSummary {
+fn summarize(arm: &str, rows: &[AbArmResult], model: &str) -> ArmSummary {
     let sel: Vec<&AbArmResult> = rows.iter().filter(|r| r.arm == arm).collect();
     let n = sel.len();
     if n == 0 {
@@ -918,6 +941,7 @@ fn summarize(arm: &str, rows: &[AbArmResult]) -> ArmSummary {
     }
     let success = sel.iter().filter(|r| r.success).count();
     let total_input: u64 = sel.iter().map(|r| r.input_tokens).sum();
+    let total_output: u64 = sel.iter().map(|r| r.output_tokens).sum();
     let total_cache: u64 = sel.iter().map(|r| r.cache_read_tokens).sum();
     let denom = total_input + total_cache;
     ArmSummary {
@@ -926,10 +950,11 @@ fn summarize(arm: &str, rows: &[AbArmResult]) -> ArmSummary {
         success_rate: success as f64 / n as f64,
         avg_steps: sel.iter().map(|r| r.steps as f64).sum::<f64>() / n as f64,
         total_input_tokens: total_input,
-        total_output_tokens: sel.iter().map(|r| r.output_tokens).sum(),
+        total_output_tokens: total_output,
         total_cache_read_tokens: total_cache,
         cache_hit_rate: if denom > 0 { total_cache as f64 / denom as f64 } else { 0.0 },
         total_duration_ms: sel.iter().map(|r| r.duration_ms).sum(),
+        total_cost_cny: estimate_cost_cny(model, total_input, total_output, total_cache),
     }
 }
 
@@ -1157,8 +1182,8 @@ pub async fn run_ab(
             let _ = std::fs::remove_dir_all(&tess_dir);
         }
     }
-    let baseline = summarize("baseline", &arms);
-    let tessera = summarize("tessera", &arms);
+    let baseline = summarize("baseline", &arms, model);
+    let tessera = summarize("tessera", &arms, model);
     let paired = paired_stats(&arms);
     AbReport {
         provider: provider_name.to_string(),
@@ -1173,8 +1198,12 @@ pub async fn run_ab(
 }
 
 fn arm_markdown(title: &str, s: &ArmSummary) -> String {
+    let cost = match s.total_cost_cny {
+        Some(c) => format!(" · est. cost: ≈¥{c:.4}"),
+        None => String::new(),
+    };
     format!(
-        "### {title}\n\n- tasks: {} · success: {}/{} ({:.0}%)\n- avg steps: {:.2} · tokens in: {} · out: {} · cache read: {} · cache hit rate: {:.1}%\n- total duration: {} ms\n\n",
+        "### {title}\n\n- tasks: {} · success: {}/{} ({:.0}%)\n- avg steps: {:.2} · tokens in: {} · out: {} · cache read: {} · cache hit rate: {:.1}%{cost}\n- total duration: {} ms\n\n",
         s.tasks,
         s.success,
         s.tasks,
@@ -1215,10 +1244,13 @@ pub fn report_markdown(r: &AbReport) -> String {
         p.bootstrap_resamples,
         p.mcnemar_p
     ));
-    out.push_str("| task | run | arm | success | steps | tool calls | tokens in | out | cache read | duration ms | check |\n|---|---|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("| task | run | arm | success | steps | tool calls | tokens in | out | cache read | cost CNY | duration ms | check |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for a in &r.arms {
+        let cost = estimate_cost_cny(&r.model, a.input_tokens, a.output_tokens, a.cache_read_tokens)
+            .map(|c| format!("{c:.4}"))
+            .unwrap_or_else(|| "—".to_string());
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             a.task,
             a.run,
             a.arm,
@@ -1228,6 +1260,7 @@ pub fn report_markdown(r: &AbReport) -> String {
             a.input_tokens,
             a.output_tokens,
             a.cache_read_tokens,
+            cost,
             a.duration_ms,
             a.check_error.clone().unwrap_or_default().replace('|', "\\|")
         ));
@@ -2554,8 +2587,8 @@ mod tests {
         assert_eq!((paired.both_pass, paired.tessera_only, paired.baseline_only, paired.both_fail), (1, 1, 1, 1));
         assert_eq!(paired.diff, 0.0);
         assert_eq!(paired.mcnemar_p, 1.0);
-        let baseline = summarize("baseline", &arms);
-        let tessera = summarize("tessera", &arms);
+        let baseline = summarize("baseline", &arms, "mock-model");
+        let tessera = summarize("tessera", &arms, "mock-model");
         let report = AbReport {
             provider: "mock".into(),
             model: "mock-model".into(),
@@ -2585,4 +2618,49 @@ mod tests {
         assert!(md.contains("both pass 1 · tessera only 1 · baseline only 1 · both fail 1"), "{md}");
         assert!(md.contains("caveat"), "{md}");
     }
+    #[test]
+    fn ab_cost_estimate_uses_pricing_table() {
+        let c = estimate_cost_cny("deepseek-flash", 1_000_000, 1_000_000, 0).unwrap();
+        assert!((c - 10.0).abs() < 1e-9, "{c}");
+        let c = estimate_cost_cny("deepseek/deepseek-v4-pro", 0, 0, 2_000_000).unwrap();
+        assert!((c - 2.0).abs() < 1e-9, "{c}");
+        assert!(estimate_cost_cny("some-unknown-model", 10, 10, 0).is_none());
+        let report = report_markdown(&AbReport {
+            provider: "mock".into(),
+            model: "deepseek-flash".into(),
+            repeat: 1,
+            guard: false,
+            arms: vec![AbArmResult {
+                arm: "tessera".into(),
+                task: "t".into(),
+                run: 1,
+                success: true,
+                check_error: None,
+                steps: 1,
+                tool_calls: 0,
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_tokens: 2000,
+                duration_ms: 5,
+                final_text: String::new(),
+            }],
+            baseline: summarize("baseline", &[], "deepseek-flash"),
+            tessera: ArmSummary {
+                tasks: 1,
+                success: 1,
+                success_rate: 1.0,
+                avg_steps: 1.0,
+                total_input_tokens: 1000,
+                total_output_tokens: 500,
+                total_cache_read_tokens: 2000,
+                cache_hit_rate: 2000.0 / 3000.0,
+                total_duration_ms: 5,
+                total_cost_cny: estimate_cost_cny("deepseek-flash", 1000, 500, 2000),
+            },
+            paired: PairedStats::default(),
+        });
+        assert!(report.contains("est. cost: ≈¥"), "{report}");
+        assert!(report.contains("| cost CNY |"), "{report}");
+    }
+
 }

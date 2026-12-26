@@ -1,0 +1,16 @@
+[package]
+name = "tessera-xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust developer/CI tasks for Tessera: release gate, Windows installer packaging, weak-model tool-call proxy"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }

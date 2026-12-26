@@ -9,8 +9,20 @@ use tessera_protocol::{Block, FinishReason, Role, Usage};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Build an Anthropic Messages `/v1/messages` request body.
+/// Build an Anthropic Messages `/v1/messages` request body (no prompt-cache
+/// markers — see [`build_request_with_cache`]).
 pub fn build_request(req: &ModelRequest) -> Value {
+    build_request_with_cache(req, false)
+}
+
+/// Build an Anthropic Messages `/v1/messages` request body.
+///
+/// When `cache` is true, prompt-caching breakpoints (`cache_control:
+/// {"type": "ephemeral"}`) are attached to the stable prefix: the system
+/// prompt, the last tool definition, and the last content block of the final
+/// message (Anthropic allows up to 4 breakpoints). Only enable this against
+/// Anthropic's own API — some relays reject the extra field.
+pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
     let mut system = String::new();
     let mut messages = Vec::new();
     for m in &req.messages {
@@ -87,17 +99,42 @@ pub fn build_request(req: &ModelRequest) -> Value {
         "stream": true
     });
     if !system.is_empty() {
-        body["system"] = json!(system);
+        if cache {
+            body["system"] = json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+        } else {
+            body["system"] = json!(system);
+        }
     }
     if !req.tools.is_empty() {
-        body["tools"] = Value::Array(
-            req.tools
-                .iter()
-                .map(|t| {
-                    json!({"name": t.name, "description": t.description, "input_schema": t.schema})
-                })
-                .collect(),
-        );
+        let mut tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema}))
+            .collect();
+        if cache {
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = json!({"type": "ephemeral"});
+            }
+        }
+        body["tools"] = Value::Array(tools);
+    }
+    if cache {
+        // Mark the last cacheable block of the final message so each turn's
+        // prefix is reused on the next request.
+        if let Some(last_msg) = body["messages"].as_array_mut().and_then(|m| m.last_mut()) {
+            if let Some(blocks) = last_msg["content"].as_array_mut() {
+                if let Some(last_block) = blocks.last_mut() {
+                    let kind = last_block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(kind, "text" | "tool_result" | "tool_use" | "image" | "document") {
+                        last_block["cache_control"] = json!({"type": "ephemeral"});
+                    }
+                }
+            }
+        }
     }
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
@@ -236,6 +273,10 @@ pub struct AnthropicProvider {
     /// Send `Authorization: Bearer <key>` instead of `x-api-key` (for relays and
     /// Anthropic-compatible gateways that expect ANTHROPIC_AUTH_TOKEN-style auth).
     auth_bearer: bool,
+    /// Attach `cache_control` prompt-cache breakpoints. Enabled automatically
+    /// for Anthropic's own API (`api.anthropic.com`); relays can opt out via
+    /// [`AnthropicProvider::with_cache_breakpoints`].
+    prompt_cache: bool,
     client: reqwest::Client,
 }
 
@@ -246,7 +287,14 @@ impl AnthropicProvider {
             .timeout(Duration::from_secs(600))
             .build()
             .unwrap_or_default();
-        Self { base_url, api_key: api_key.into(), auth_bearer: false, client }
+        let prompt_cache = base_url.contains("api.anthropic.com");
+        Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, client }
+    }
+
+    /// Explicitly enable or disable prompt-cache breakpoints.
+    pub fn with_cache_breakpoints(mut self, yes: bool) -> Self {
+        self.prompt_cache = yes;
+        self
     }
 
     /// Switch the authentication header to `Authorization: Bearer <key>`.
@@ -277,7 +325,7 @@ impl AnthropicProvider {
 impl Provider for AnthropicProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
         let url = self.messages_url();
-        let body = build_request(&req);
+        let body = build_request_with_cache(&req, self.prompt_cache);
         let mut http = self.client.post(&url);
         http = if self.auth_bearer {
             http.header("Authorization", format!("Bearer {}", self.api_key))
@@ -392,6 +440,65 @@ mod tests {
         assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "tu_1");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
         assert_eq!(body["max_tokens"], 512);
+    }
+
+    #[test]
+    fn prompt_cache_breakpoints_are_opt_in() {
+        let req = ModelRequest {
+            model: "anthropic-test".into(),
+            messages: vec![
+                Message::system("sys"),
+                Message::user("hi"),
+                Message::assistant(vec![Block::ToolCall {
+                    id: "tu_1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a"}),
+                }]),
+                Message::user_blocks(vec![Block::ToolResult {
+                    call_id: "tu_1".into(),
+                    content: vec![Block::text("ok")],
+                    is_error: false,
+                }]),
+            ],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "read file".into(),
+                schema: json!({"type": "object"}),
+                read_only: true,
+                parallel_safe: true,
+                irreversible: false,
+            }],
+            max_output_tokens: Some(512),
+            temperature: None,
+        };
+        // Default (relay-safe): no cache_control anywhere, system stays a string.
+        let plain = build_request(&req);
+        assert_eq!(plain["system"], "sys");
+        assert!(plain["tools"][0].get("cache_control").is_none());
+        assert!(plain["messages"][2]["content"][0].get("cache_control").is_none());
+
+        // Cached: system + last tool + last block of the final message.
+        let cached = build_request_with_cache(&req, true);
+        assert_eq!(cached["system"][0]["type"], "text");
+        assert_eq!(cached["system"][0]["text"], "sys");
+        assert_eq!(cached["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(cached["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(cached["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert!(cached["messages"][1]["content"][0].get("cache_control").is_none());
+
+        // A thinking block as the final block must not receive cache_control.
+        let mut think_req = req.clone();
+        think_req.messages = vec![
+            Message::system("sys"),
+            Message::assistant(vec![Block::Reasoning { text: "t".into(), signature: None }]),
+        ];
+        let cached = build_request_with_cache(&think_req, true);
+        assert!(cached["messages"][0]["content"][0].get("cache_control").is_none());
+
+        // Official Anthropic API enables caching by default; relays opt in.
+        assert!(AnthropicProvider::new("https://api.anthropic.com", "k").prompt_cache);
+        assert!(!AnthropicProvider::new("https://relay.example.com", "k").prompt_cache);
+        assert!(AnthropicProvider::new("https://relay.example.com", "k").with_cache_breakpoints(true).prompt_cache);
     }
 
     #[test]

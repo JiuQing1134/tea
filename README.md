@@ -30,9 +30,9 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 - **沙箱**：Windows Job Object 杀进程树；Linux `bwrap` 与 Landlock（WSL 实测）；macOS Seatbelt profile（仅单测）；Windows lowbox 低完整性写沙箱（opt-in，`TESSERA_SANDBOX=lowbox`）。
 - **LSP 诊断**：rust-analyzer / pyright / clangd 懒启动诊断接入内核（改动文件后发布诊断、错误注入反馈、finalize 拦截）。
 - **MCP 客户端**：stdio 与 Streamable HTTP / SSE；OAuth 2.1（PKCE + 动态客户端注册 + token 缓存刷新）；`notifications/tools/list_changed` 热更新；崩溃重启与健康熔断；stdio 子进程最小环境白名单（`pass_env` / `env` / `inherit_env`）。
-- **扩展机制**：`[[hooks]]`（`pre_tool` / `post_tool` / `turn_end`，可阻断工具调用）；Skills（内置 catalog + 项目 / 全局 / 插件技能，`.tessera/skills/*/SKILL.md`）；Plugins（skills / hooks / mcp 组合，可启用停用）；`web_fetch`（私网 / 回环地址拦截与 DNS 钉扎）。
-- **子代理**：嵌套 `Runner`、独立上下文 / 预算 / 超时 / 子日志、只读默认、深度上限可配；子事件经父日志实时推送（`subagent/event`）。
-- **调试（DAP）**：`tessera-dap` 客户端 + `debug` 工具 + `tessera debug` CLI；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件）、步进、栈帧、Locals、Evaluate。
+- **扩展机制**：`[[hooks]]`（`pre_tool` / `post_tool` / `turn_end`，可阻断工具调用）；Skills（内置 catalog + 项目 / 全局 / 插件技能，`.tessera/skills/*/SKILL.md`；`skill` 工具按同样的优先级查找项目 → 全局 `<配置目录>/skills` → 已启用插件技能）；Plugins（skills / hooks / mcp 组合，可启用停用）；`web_fetch`（私网 / 回环地址拦截与 DNS 钉扎）。
+- **子代理**：嵌套 `Runner`、独立上下文 / 预算 / 超时 / 子日志、只读默认、深度上限可配；子事件经父日志实时推送（`subagent/event`）；`subagent/ended` 带 token 用量供桌面端展示。
+- **调试（DAP）**：`tessera-dap` 客户端 + `debug` 工具 + `tessera debug` CLI + 原生桌面 Debug 面板；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件 `condition`、命中次数 `hitCondition`、日志点 `logMessage`）、步进、栈帧、Locals、Evaluate；桌面面板另有断点 gutter / 条件编辑 / F5·Shift+F5·F10·F11 / 监视表达式（持久化、每次停下自动求值）/ 多会话 / 断点实时同步。
 - **编排（Items / Tasks）**：持久化 Item / Task，每个 Task 独立会话 + 审批 + 验证报告；信号量并发；git 仓库自动 worktree 隔离（`task diff` / `task cleanup`）；`pause` / `cancel` / `steer`。
 - **IDE 工作区能力**：Everything 风格文件索引（watcher 增量）、内容搜索、tree-sitter 精确符号索引（Rust / Python / JS / TS / C / C++ / Go，其余语言正则回退）、历史会话全文搜索。
 - **评测**：`tessera-eval` 21 个 mock 场景；`tessera ab` 真实模型 A/B（14 任务、`--repeat`、配对 McNemar / bootstrap 统计、`--full-guard`、weak-mock）。
@@ -43,16 +43,17 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 
 - **自绘标题栏（跨平台，VS Code 风格）**：Windows / Linux 使用无边框窗口，标题栏完全由应用自己绘制——品牌图标、居中的「命令中心」（显示当前工作区名，点击打开 Quick Open）、右侧布局开关（主侧栏 / 终端 / 右侧栏）与最小化 / 最大化 / 关闭按钮；拖拽移动、双击最大化、窗口边缘缩放全部通过 egui / winit 的跨平台视口命令实现。**不使用 Windows 原生标题栏着色（DWM caption / text / border 等系统设置）**——第二十轮的 `window_theme.rs`、`set_window_theme` 命令与前端调用已全部删除。macOS 保留系统红绿灯（透明覆盖式标题栏）。四套主题（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）同时作用于标题栏与全部界面。
 - **窗口行为**：首次打开按所在显示器**工作区**（扣除任务栏 / Dock）的约 86% 尺寸并居中（Windows 用 `SystemParametersInfo(SPI_GETWORKAREA)` + DPI 换算；其它平台回退到后端居中），聊天输入框不会沉到 Windows 任务栏下面；窗口图标使用应用自带图标；Windows 11 通过 DWM 圆角偏好请求圆角窗口（其它系统由窗口管理器决定）；普通 Z 序（不置顶、不抢前台、不锁定鼠标）。
-- **布局**：50px 活动栏（搜索 / Changes / 文件 / Debug / Skills / Prompts / Plugins / 设置，底部的连接指示）；左侧圆角侧栏卡片（上方功能视图、下方常驻会话列表，可收起 / 拖拽调宽并记忆宽度）；主列 = 顶栏（标题、会话 chip、标签页）+ 聊天 / 编辑器 / 终端标签页；**终端 dock 位于右侧栏底部**（可拖拽调高，也可作为编辑器标签打开）；右侧栏（Items / Activity：Problems · Events · Output）。面板、卡片、输入框、弹窗统一使用圆角与留白。
-- **聊天与 Composer**：流式回答、思考折叠、工具卡（名称 / 状态 / 摘要 / 预览）、Plan 卡、通知、Outcome；底部一行输入栏：Chat / Task 模式、工作区选择（最近工作区）、上下文用量环 + 弹层（精确用量 / 估算分类 / 「立即压缩」）、模型按钮（`厂商 · 模型`，弹层内切换厂商 / 模型 / 请求地址、列已保存服务商、应用到此会话、新建对话、管理服务商…）、发送 / 停止。
+- **布局**：50px 活动栏（搜索 / Changes / 文件 / Debug / Skills / Prompts / Plugins / 设置，底部的连接指示）；左侧圆角侧栏卡片（上方功能视图、下方常驻会话列表，标题可折叠 / 展开并记忆状态；可收起 / 拖拽调宽并记忆宽度）；主列 = 顶栏（标题、会话 chip、标签页）+ 聊天 / 编辑器 / 终端标签页；**终端 dock 位于右侧栏底部**（可拖拽调高，也可作为编辑器标签打开）；右侧栏（Items / Activity：Problems · Events · Output，Problems 点击跳到文件:行）。面板、卡片、输入框、弹窗统一使用圆角与留白；设置卡片标题可点击折叠并记忆折叠状态。
+- **聊天与 Composer**：流式回答、思考折叠、工具卡（名称 / 状态 / 摘要 / 预览）、Plan 卡、通知、Outcome；每条回答下方用量脚注（输入 / 输出 / 缓存命中% / tok/s / 耗时 / ≈费用 ¥，模型参考价在 `pricing.rs` 维护）；底部一行输入栏：Chat / Task 模式、工作区选择（最近工作区）、上下文用量环 + 弹层（精确总量 / 估算分类：System、Tools、MCP、Skills、Memory、Messages、剩余空间、自动压缩预留 / 「立即压缩」）、子代理 chip（点开列表：任务、状态、模型、步数、耗时、tokens、只读、最近事件）、活动任务 chip（点开 Items）、模型按钮（`厂商 · 模型`，弹层内切换厂商 / 模型 / 请求地址、列已保存服务商、参考价与上下文窗口、应用到此会话、新建对话、管理服务商…）、发送 / 停止。
 - **设置（左侧分类栏 + 右侧内容页）**：外观与语言（四套主题 + 简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch）、模型与 API（服务商档案：名称 / 备注 / 官网 / 接口格式 / 认证方式 / 请求地址 / API Key（掩码显示）/ 默认模型 / 获取模型列表 / 快速填入）、新会话设置（策略、plan_first、verify_gate、上下文窗口、默认厂商 / 模型）、工作区信任与生效配置、Host / 余额 / 当前会话。API Key 只保存在本机 `<配置目录>/providers.json`，通过 sidecar 子进程环境变量传递，不进命令行参数。
-- **编辑器**：Rust 原生文本编辑器（行号、跳转行、`Ctrl+S` 保存、只读截断保护）；Office 结构预览（docx 段落与表格、pptx 幻灯片、xlsx 表格 + 结构校验横幅）。
+- **编辑器**：Rust 原生文本编辑器（行号、跳转行、`Ctrl+S` 保存、只读截断保护、轻量词法语法高亮：Rust / Python / JS / TS / C / C++ / JSON / Markdown / Office）；行号槽显示断点并支持点击切换（条件断点显示为琥珀色），对应 Debug 面板与 F5 / Shift+F5 / F10 / F11 / Shift+F11 快捷键；Office 结构预览（docx 段落与表格、pptx 幻灯片、xlsx 表格 + 结构校验横幅）。
+- **Debug 面板（DAP）**：Program / Args / Adapter（留空自动推断 debugpy / lldb-dap）与「启动时暂停」；启动 / 停止、暂停 / 继续 / 单步跳过 / 单步进入 / 单步跳出；断点列表（条件编辑、删除、按路径:行:条件添加）；调用栈（点击切换帧并跳到源码，同时刷新 Locals）；Variables；Evaluate；Watch 监视表达式（随 `native-ui.json` 持久化，每次停下自动求值）；多会话切换；断点修改实时同步到活动会话。DAP 会话在独立的调试工作线程中运行（tokio + `tessera-dap`），不阻塞界面。
 - **Quick Open（`Ctrl+P`，`@` 或 `Ctrl+Shift+O` 符号）**：后台线程模糊文件名 + 工作区符号搜索，`↑↓` 选择、Enter 打开、Esc 关闭。
 - **搜索 / Changes / 扩展**：Find in Files（`Ctrl+Shift+F`，Files / Symbols / Sessions / Content 四标签）、Changes 视图（Working / Staged / Branch 的 git diff）、Skills / Plugins 目录（安装 / 移除 / 启用 / 停用）、Prompts（保存提示词一键填入输入框）。
 - **终端**：宿主持有的持久 shell（Windows PowerShell / cmd，Unix sh），行式输入输出，历史 `↑/↓`，清空 / 停止 / 关闭（非 PTY）。
 - **审批**：收到 `approval_request` 弹出模态框（工具、动作、资源、原因、预览），Deny / Deny with feedback / Allow once / Allow for session / Always allow，fail-closed。
 - **性能（本机 release 构建实测）**：启动到窗口可见 **~0.5 s**（旧 Tauri 版 ~1.8 s）；**单进程约 190 MB 工作集**（旧 Tauri 版：主进程 + 6 个 WebView2 进程合计 ~392 MB）；可执行文件 25 MB（旧版 38 MB + WebView2 运行时）；事件驱动重绘（终端运行时仅 160ms 轻量轮询）。
-- **尚未移植 / 局限**：Debug（DAP）面板未移植到原生界面（`tessera debug` CLI 可用）；编辑器无语法高亮 / 自动补全；Linux 与 macOS 尚未真机验证（仅在 Windows 11 上测试过）。
+- **已知局限**：编辑器有轻量词法语法高亮与断点 gutter，但无 LSP 补全 / 跳转；Debug 面板的条件编辑覆盖 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `tessera debug --break PATH:LINE[,hit=…|log=…]` 中可用）；变量只展开一层；Linux 与 macOS 尚未真机验证（仅在 Windows 11 上测试过）。
 
 ### CLI 一览
 
@@ -105,27 +106,29 @@ cargo run -p tessera-cli -- balance --provider deepseek
 
 ### 环境要求
 
-- **Rust**：`rust-toolchain.toml` 固定 `1.99.1-x86_64-pc-windows-gnu`；`.cargo/config.toml` 固定了作者 Windows GNU 机器上的 sysroot 与 C 编译器路径（`C:/rust-gnu`、`C:/rust-dlltool/winapi-libs`、`C:/rust-zig`）。**在其它机器或其它平台构建前，请先修改或删除这两个文件**（工具链改为本机 stable / MSVC 或系统 GNU 工具链，移除 `C:/...` 路径与 `CC_*` / `AR_*` 覆盖）。
-- **Python 3**（部分脚本与 A/B 任务；`tessera ab` 的 Python 任务需要 `python` 在 PATH）。
-- **不再需要 Node.js / WebView2**：桌面端是纯 Rust 原生应用（eframe / egui + glow / OpenGL）。运行需要可用的 OpenGL 驱动与系统字体（Windows 微软雅黑 + Malgun Gothic；macOS PingFang + AppleSDGothicNeo；Linux Noto CJK —— 启动时探测系统字体文件，缺失时退回 egui 内置字体）。
+- **Rust**：`rust-toolchain.toml` 固定 `1.99.1-x86_64-pc-windows-gnu`；`.cargo/config.toml` 固定了作者 Windows GNU 机器上的 sysroot、C 编译器与 target 目录（`C:/rust-gnu`、`C:/rust-dlltool/winapi-libs`、`C:/rust-zig`、`target-dir = "C:/tessera-target"`）。**在其它机器或其它平台构建前，请先修改或删除这两个文件**（工具链改为本机 stable / MSVC 或系统 GNU 工具链，移除 `C:/...` 路径与 `CC_*` / `AR_*` 覆盖）。
+- **Python 3**（仅 `tessera ab` 的 Python 任务目标需要 `python` 在 PATH；构建、测试、打包、发布工具全部是 Rust）。
+- **不再需要 Node.js / WebView2**：桌面端是纯 Rust 原生应用（eframe / egui + glow / OpenGL）。运行需要可用的 OpenGL 驱动与系统字体（Windows 微软雅黑 + Malgun Gothic + Segoe Script；macOS PingFang + AppleSDGothicNeo；Linux Noto CJK —— 启动时探测系统字体文件，缺失时退回 egui 内置字体）。
+- 仓库里**没有 shell / PowerShell / Python 脚本**：开发者与 CI 任务全部由 `cargo xtask`（`crates/tessera-xtask`）提供（`.cargo/config.toml` 已配置 `xtask` 别名）。Windows GNU 工具链需要的 `dlltool` 等目录由 xtask 自动加入子进程 PATH。
 
 ### 快速构建（TL;DR）
 
 ```bash
-source scripts/env.sh                         # 作者 Windows GNU 工具链的 PATH / CARGO_TARGET_DIR
-cargo build --release -p tessera-cli          # -> $CARGO_TARGET_DIR/release/tessera.exe
-cargo build --release -p tessera-native       # -> $CARGO_TARGET_DIR/release/tessera-native.exe
+cargo build --release -p tessera-cli          # -> C:/tessera-target/release/tessera.exe
+cargo build --release -p tessera-native       # -> C:/tessera-target/release/tessera-native.exe
+cargo xtask package-installer                 # 生成 release/Tessera_0.1.0_x64-setup.exe + SHA256SUMS.txt（需 NSIS makensis）
+cargo xtask release-check                     # 一键离线门禁：workspace 测试 / eval / CLI 冒烟 / 原生 UI 测试
+cargo xtask weak-proxy 11435                  # 弱模型工具调用格式修复代理（A/B 用）
 
 # 运行原生桌面端（sidecar 解析顺序：TESSERA_BIN > 可执行文件同目录 > target/{debug,release} > PATH）
-TESSERA_BIN="$CARGO_TARGET_DIR/release/tessera.exe" "$CARGO_TARGET_DIR/release/tessera-native.exe"
+TESSERA_BIN=C:/tessera-target/release/tessera.exe C:/tessera-target/release/tessera-native.exe
 ```
 
 ### 1. 构建 CLI / Rust workspace
 
 ```bash
-source scripts/env.sh
 cargo build --release -p tessera-cli
-cargo test --workspace          # 418 个用例（含 tessera-host 11 与 tessera-native 12）
+cargo test --workspace          # 436 个用例（含 tessera-host 11、tessera-native 20、tessera-xtask 6）
 cargo run -p tessera-eval       # 21 个 mock 场景
 ```
 
@@ -134,14 +137,15 @@ cargo run -p tessera-eval       # 21 个 mock 场景
 ### 2. 构建原生桌面端（`crates/tessera-native`）
 
 ```bash
-source scripts/env.sh
-cargo build --release -p tessera-native      # 优化 + strip，产物约 25 MB
-cargo test -p tessera-native                 # 12 个用例：主题 / 状态机 / i18n / diff / 无头 UI 流程
+cargo build --release -p tessera-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
+cargo test -p tessera-native                 # 20 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 无头 UI 流程
+cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```
 
 - `tessera-native` 通过 `tessera-host` 复用桌面宿主能力（工作区文件读写、`tessera rpc` 参数构建、服务商档案、Office 预览）。
-- 无头 UI 测试（`ui_tests.rs`）用合成的 egui 事件驱动真实 `ui::draw`（标题栏开关、设置分类栏、Quick Open、编辑器打开 / 保存、Composer 输入），**不移动系统鼠标、不抢焦点**。
+- 无头 UI 测试（`ui_tests.rs`）用合成的 egui 事件驱动真实 `ui::draw`（标题栏开关、设置分类栏、Quick Open、编辑器打开 / 保存、Composer 输入、Debug 面板绘制、断点增删改、会话列表折叠、设置卡片折叠），**不移动系统鼠标、不抢焦点**；`debug.rs` 单元测试用 `tessera-fake-dap` 跑通启动 → 命中断点 → 帧 / Locals / Watch → Evaluate → 单步 → 实时断点同步 → 终止。
 - 运行数据：主题 / 语言 / 面板宽度 / 最近工作区 / 服务商状态保存在 `<配置目录>/native-ui.json`；服务商档案在 `<配置目录>/providers.json`（与 CLI 共用配置目录，可用 `TESSERA_CONFIG_DIR` 覆盖）。
+- 图标：绿色圆角瓦片 + 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成，exe 资源 / 窗口 / 安装器 / 界面品牌瓦片共用。
 
 ## 项目结构
 
@@ -167,31 +171,31 @@ crates/
   tessera-cli           CLI：run / rpc / tui / sessions / item / task / debug / search / ab / doctor …
 crates/tessera-host    桌面宿主共享模块（工作区 fs、sidecar 参数、服务商档案、Office 预览）
 crates/tessera-native  纯 Rust 原生桌面 UI（eframe/egui，自绘标题栏，无 WebView/JS）
-fixtures/               Rust / Python / C++ 样例项目
-scripts/                release-check.sh、安装包签名脚本、弱模型工具调用代理
+crates/tessera-xtask   Rust 开发/CI 任务：release-check / package-installer / weak-proxy / make-icon
+fixtures/rust-app       Rust 样例项目（LSP 测试）
 AB-REPORT*.md           真实模型 / 弱模型 A/B 实测报告
 RELEASE.md              发布说明、配置速查、验证清单、已知限制、故障排查
 ```
 
 ## 验证与实测
 
-- 最近一次全量验证（第二十一~二十二轮）：Rust workspace **418** 用例（core 90 / tools 64 / cli 36 / llm 21 / tessera-host 11 / tessera-native 12，含无头 UI 流程）、`tessera-eval` **21/21**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
+- 最近一次全量验证（第二十三轮）：Rust workspace **436** 用例（较上轮 +12：tools 66（skill 全局 / 插件查找 + 调试条件断点解析）、cli 36+（A/B 成本估算）、llm 22（Anthropic `cache_control` 断点）、tessera-native 20（DAP 引擎 4 项 + 无头 UI 扩展）等，含 tessera-host 11、tessera-xtask 6）、`tessera-eval` **21/21**、`cargo xtask release-check` 通过（`RELEASE CHECK PASSED`）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
 - 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
 
 ## 已知限制
 
-- Windows 安装包**未签名**（无证书）；`scripts/sign-installer.ps1` 提供签名 + 校验流程（已用自签证书验证管线）。
+- Windows 安装包**未签名**（无证书；可信代码签名按用户要求放弃，不再提供签名脚本）。
 - 桌面终端面板**不是 PTY**（无 ANSI 全屏程序、Ctrl+C、resize）；PowerShell / cmd（Windows）或 sh（Unix）行式管道；终端位于右侧栏底部 dock 或编辑器标签。
-- 原生桌面端尚未移植 Debug（DAP）面板；编辑器为纯文本（无语法高亮 / 补全）；Linux 与 macOS 未经真机验证。
+- 原生桌面端 Debug 面板已实现（Program/Args/Adapter、gutter 断点、条件断点、F5/Shift+F5/F10/F11/Shift+F11、调用栈、变量、求值、监视持久化、多会话、断点实时同步）；界面条件编辑只覆盖 `condition`（hitCondition / logMessage 见 `debug` 工具与 CLI）；变量只展开一层；编辑器有轻量词法语法高亮、无 LSP 补全；Linux 与 macOS 未经真机验证。
 - 窄窗口（< 860px）下左右面板以浮层抽屉打开，聊天与输入框保持全宽；最小窗口 1000×640。
 - 确定性自动验证默认开启；LLM verifier 默认关闭（配置 `verifier_model` 或 `verifier_enabled=true` 才启用）。
 - 沙箱：Windows lowbox 只限制写入且默认关闭（opt-in）；macOS Seatbelt 仅单测、未真机验证；Linux bwrap / Landlock 在 WSL 验证；hooks 与桌面终端不走沙箱。
 - MCP OAuth 的机密客户端 / 公网 HTTPS IdP / 真实浏览器拉起未实测；stdio 子进程仅做环境变量白名单，不是文件系统隔离。
-- 调试面板变量只展开一层；未做列断点 / hitCondition / logpoint / 监视表达式持久化；多会话为 host 内存态。
+- 调试面板变量只展开一层；未做单独的「列断点」视图（断点显示在 Debug 面板列表与编辑器 gutter）；hitCondition / logpoint 未做成桌面界面的编辑项（工具与 CLI 已支持）；监视表达式已持久化；多会话保存在调试工作线程内存中，应用退出即结束。
 - 主题：4 套内置配色（默认 / 米黄 / 豆沙绿 / 纯黑）；豆沙绿为绿阶调色（画布 `#C7EDCC`）；纯黑为深色主题；所有界面（含标题栏）由 Rust 原生界面按主题自绘，不使用 Windows 原生标题栏着色；窗口圆角在 Windows 11 由 DWM 圆角偏好请求、macOS 由系统提供、其它平台取决于窗口管理器；Windows 10 下为直角窗口。主题与界面状态保存在本机 `<配置目录>/native-ui.json`。
-- 模型与 API：服务商档案保存在本机 `providers.json`（明文 JSON，仅当前 Windows 用户可读，未做系统凭据加密）；API Key 不经 IPC 回传前端，也无法在编辑时回显（编辑留空即保留原 Key，复制按钮只复制本次输入内容）；「获取模型列表」依赖端点提供 `/models` 或 `/v1/models` 且接受该 Key；服务商档案只在输入框模型按钮中选中后生效；Anthropic 的 `Authorization: Bearer` 认证通过环境变量 `TESSERA_ANTHROPIC_AUTH=bearer` 传给 sidecar。
+- 模型与 API：服务商档案保存在本机 `providers.json`（明文 JSON，仅当前 Windows 用户可读，未做系统凭据加密）；API Key 不经 IPC 回传前端，也无法在编辑时回显（编辑留空即保留原 Key，「复制」按钮只复制本次输入内容）；「获取模型列表」依赖端点提供 `/models` 或 `/v1/models` 且接受该 Key；服务商档案只在输入框模型按钮中选中后生效；Anthropic 的 `Authorization: Bearer` 认证通过环境变量 `TESSERA_ANTHROPIC_AUTH=bearer` 传给 sidecar。
 - 模型自管上下文 `context` 工具只编辑模型可见的消息范围（系统提示不可改；当前回合受保护；每步最多一次编辑；节省 tokens 为估算；被删消息仍留在事件日志中，仅通过 `context/snapshot` 改变后续投影）；桌面模型选择器的参考价为手工维护的 CNY 参考值（未知模型不显示价格）；「应用到此会话」以同一会话 id 重启 sidecar 恢复（历史保留，旧进程内后台 job / 调试会话不保留，运行中的回合会拒绝切换）；`sessions export` 为静态页面（不含子代理子日志）。
 - 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [crates/tessera-native/README.md](crates/tessera-native/README.md)。
 
@@ -203,4 +207,4 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 许可证
 
-MIT（见 `Cargo.toml`）。
+MIT（见 [LICENSE](LICENSE)）。

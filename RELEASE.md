@@ -1,5 +1,18 @@
 # Tessera 发布说明与发布候选检查表（RC）
 
+> **归档说明（第二十三轮，2026-12-27）**：本文件 §1–§7 记录的是第二十轮及以前的 Tauri/React 桌面端与脚本工具链。第二十二轮已整体删除 `apps/desktop`（React/TS/Tauri）与仓库内全部 `scripts/*.sh|*.ps1|*.py` 脚本，桌面端改为纯 Rust 原生实现（`crates/tessera-native`）。历史章节中出现的 `scripts/env.sh`、`scripts/release-check.sh`、`scripts/test-host.sh`、`scripts/weak-model-proxy.py`、`scripts/package-native-installer.sh`、`scripts/sign-installer.ps1`、`node --test`、`npm run build:*` 等均为历史记录，文件已不存在；对应能力现由 `cargo xtask` 提供：
+>
+> | 旧脚本 / 命令 | 现在 |
+> |---|---|
+> | `source scripts/env.sh` | 删除（`.cargo/config.toml` 已配置工具链路径、`target-dir` 与 `xtask` 别名） |
+> | `bash scripts/release-check.sh` | `cargo xtask release-check` |
+> | `python scripts/weak-model-proxy.py [port]` | `cargo xtask weak-proxy [port]` |
+> | `bash scripts/package-native-installer.sh` | `cargo xtask package-installer` |
+> | `scripts/sign-installer.ps1` | 已放弃（无证书、不签名） |
+> | `bash scripts/test-host.sh` / `node --test` | 删除（旧前端已移除；原生端见 `crates/tessera-native` 的 20 个测试） |
+>
+> 当前有效的发布、构建、验证与限制说明以 §8、§9、README.md 与 `crates/tessera-native/README.md` 为准。
+
 本文件是 Phase 7 的"发布说明 / 快速上手 / 故障排查 / 发布检查表"。**当前状态（第十一轮）：已产出可安装的 Windows NSIS 安装包并通过安装/启动/卸载/右侧面板真实 PowerShell 终端/多会话真实 debugpy 调试冒烟；第十二轮 UI 重设计（Goose 风格左栏紧凑会话列表 + 右键菜单、右栏默认收起 + 右下角终端 dock + 编辑器终端标签、composer 工具栏（工作区切换 chip/任务/子代理/上下文环）、每条回答统计脚注、Prompts 面板、kernel `context/usage` 与子代理 usage 事件）；第十三轮：Context 弹层 Compact now（RPC `compact` 立即压缩 + `context/snapshot` 跨轮持久化）、左右栏拖拽调宽持久化（`tessera.ui.panelWidths.v1`，双击复位）、子代理子事件经父日志 `subagent/event` 实时推送（去掉轮询）；第十一轮新增桌面终端面板（右侧面板第三标签，PowerShell/cmd 持久 shell，Ctrl+`；初版在底栏，后按用户反馈移入右栏）与 Skills 活动栏学士帽图标、更窄的左右侧栏（左 212 / 右 280）、7 语言 UI（简中/英/日/韩/俄/法/德，混合英文技术名词），以及 Debug 面板增强（多会话 chip、条件断点、编辑器 gutter 断点 + 停靠行高亮、F5/Shift+F5/F10/F11 快捷键、实时断点同步、DAP `BreakpointSpec` 条件下发）；第十轮新增确定性自动验证默认开、taint 结构化信号/同批绕过修复/`taint clear`、MCP stdio 子进程环境白名单、Windows lowbox 写沙箱（opt-in）与 A/B 14 任务 + 配对统计（McNemar/bootstrap CI）；真实模型 A/B（含陷阱任务、弱模型 `--repeat 3` 复测、14 任务 `deepseek-flash` 复测）与真实 DeepSeek 余额已实测；真实 LSP（rust-analyzer / pyright）端到端、Linux bwrap + Landlock 沙箱、真实 lldb-dap（WSL lldb-18）已在 WSL Ubuntu 实测；桌面前端为 **React 19 + TypeScript（strict，esbuild 打包）** + CodeMirror 6 编辑器（含 Debug 调试面板）；签名流程已脚本化并经自签管道验证。** 唯一未做的发布动作是用**可信证书**对安装包签名（没有证书，按用户要求放弃）。
 
 ## 1. 当前已验证状态
@@ -485,3 +498,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 | 运行 `tessera-native.exe` 提示找不到 `tessera` | 设置 `TESSERA_BIN` 指向 `tessera.exe`，或把 `tessera.exe` 放到同目录 |
 | 需要隔离测试配置 | 设 `TESSERA_CONFIG_DIR=<temp dir>`（`native-ui.json` / `providers.json` 写入该目录） |
 | 无头测试 / 不抢鼠标的验证 | `cargo test -p tessera-native`（`ui_tests::headless_ui_flow` 用合成 egui 事件） |
+
+
+## 9. 第二十三轮：按 TESSERA-REQUIREMENTS.md 补齐未完成项（2026-12-27）
+
+对照 `d:/My agent/TESSERA-REQUIREMENTS.md` 的 1–19 条冲突判定与三项独立合规审计（仓库/文档、原生 UI、内核），逐项修订：
+
+**内核**
+- **`skill` 工具路径一致**：除项目 `.tessera/skills` / `.claude/skills` 外，还会查找全局 `<配置目录>/skills` 与已启用插件的技能（`plugin.json` 的 `skills` 列表或 `skills/*/SKILL.md`，遵守 `plugins/state.json` 的启用状态），优先级 项目 → 全局 → 插件，与系统提示里的 Skills 索引一致（`crates/tessera-tools/src/skill.rs`，新增测试 `loads_global_and_plugin_skills`）。
+- **TUI 接入 LSP 诊断**：`tessera tui` 现在与 `run` 一样在启用且探测到语言服务器时挂载 `LspDiagnostics`（`crates/tessera-cli/src/run.rs`）。
+- **条件断点 / hitCondition / logpoint**：`BreakpointSpec` 增加 `hit_condition` 与 `log_message`（`setBreakpoint` 发送 `condition` / `hitCondition` / `logMessage`，规范化、上限 500 字符）；`tessera-dap` 新增 `debug_program_specs`；`debug` 工具 schema 与解析支持 `condition` / `hitCondition` / `logMessage`；`tessera debug --break PATH:LINE[,COND | hit=N | log=MSG]`；新增/更新测试（dap、tools `parses_conditional_hit_and_log_breakpoints`、cli `parses_breakpoint_specs`）。
+- **Anthropic prompt caching**：`build_request_with_cache(req, cache)` 在 system（数组块）、最后一个工具定义与最后一条消息的最后一个可缓存块上附加 `cache_control: {"type":"ephemeral"}`；`AnthropicProvider` 仅对 `api.anthropic.com` 默认开启（中继默认不发送，可用 `with_cache_breakpoints(true)` 显式开启）；测试 `prompt_cache_breakpoints_are_opt_in`。
+- **A/B 报告成本**：`estimate_cost_cny`（deepseek-flash / deepseek-v4-pro / mock 的 CNY 参考价）；`ArmSummary.total_cost_cny`（JSON 字段，`#[serde(default)]`）；Markdown 汇总行与明细表新增 `est. cost` / `cost CNY` 列；测试 `ab_cost_estimate_uses_pricing_table`。
+
+**原生桌面端（`crates/tessera-native`）**
+- **Debug（DAP）面板**：新增 `src/debug.rs`（独立工作线程 + tokio 运行时 + `tessera-dap`，多会话注册表、条件断点、实时断点同步、Evaluate、Watch 每次停下自动求值、JSON 快照）与 `src/ui/debug.rs`（Program / Args / Adapter / 启动时暂停、启动 / 停止、暂停 / 继续 / 下一步 / 单步进入 / 单步跳出、断点列表与条件编辑 / 添加 / 删除、调用栈点击跳源码、Locals、Evaluate、Watch 增删）；编辑器行号槽显示断点并支持点击切换（红 = 普通，琥珀 = 条件）；快捷键 F5（启动 / 继续）、Shift+F5（停止）、F10、F11、Shift+F11；断点与 Watch、表单、`stop_on_entry` 写入 `native-ui.json`。测试 `worker_drives_fake_adapter_end_to_end` 用 `tessera-fake-dap` 跑通全流程。
+- **会话行 `⋯` 按钮**：改为行内命中区域，点击打开会话菜单（恢复 / Fork / Rewind / 复制 id），不再额外占一行。
+- **活动任务 chip**：有 `queued` / `running` / `waiting_approval` 的 Task 时在输入框底栏显示，点击打开右侧 Items。
+- **终端**：右侧栏 dock 标题栏新增「在编辑器标签页打开」；修复选中终端标签会被 `terminal_toggle` 弹回聊天的问题（`set_active_tab("terminal")` 现在只确保终端在运行）。
+- **子代理弹层**：显示 tokens（输入 / 输出 / 缓存%）与只读标记（读取 `subagent/started.read_only` 与 `subagent/ended` 的 token 字段）。
+- **可折叠并记忆**：设置卡片标题点击折叠 / 展开（`collapsed_sections` 持久化）；左侧栏会话列表标题折叠 / 展开（`sessions_collapsed` 持久化，折叠时上方工具区占用腾出的空间）。
+- **首次启动跟随系统语言**：`platform::system_ui_lang()`（Windows `GetUserDefaultUILanguage` → zh / ja / ko / ru / fr / de / en）接在 `detect_lang` 的环境变量之后。
+- **设置**：左侧分类栏底部新增状态摘要（主题 · 语言 / 服务商数 / 策略 / 信任）；服务商编辑时 API Key 提示显示已保存掩码 `key_hint`；获取到的模型 chips 选中态高亮（`✓`）并自动换行；补齐缺失词条（Language / Providers / Balance / Effective settings / steps 等），6 份词典均为 **885 键**。
+- **启动不闪黑框**：eframe 0.33 自身以隐藏窗口渲染首帧后再显示（框架层已保证，无需额外代码）。
+- **断点 / Debug 测试**：原生测试 16 → **20**（新增 DAP 引擎 4 项：idle 状态、参数拆分、断点条件项、`tessera-fake-dap` 端到端）；无头 UI 流程扩展 Debug 面板绘制、断点增删改、会话折叠与设置卡片折叠。
+- **文档与许可**：README、`crates/tessera-native/README.md`、本文件同步；新增根目录 `LICENSE`（MIT）。
+
+**验证（第二十三轮）**
+- `cargo xtask release-check`：**RELEASE CHECK PASSED** —— workspace **436 passed / 0 failed**、`tessera-eval` **21/21**、CLI 冒烟（mock run / doctor / piped TUI / sessions export / ab JSON 校验 / 无 key 退出码 2）ok、`tessera-native` **20 passed**。
+- 未做 / 限制：桌面界面断点只编辑 `condition`（`hitCondition` / `logMessage` 见工具与 CLI）；变量只展开一层；无独立「列断点」视图（断点在 Debug 面板与 gutter 显示）；监视结果只在停下时刷新（编辑表达式后需再停下或重新求值）；Linux / macOS 未真机验证；GitHub Release 资产需按新构建重新上传（见下）。

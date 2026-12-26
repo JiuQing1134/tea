@@ -46,6 +46,41 @@ pub fn work_area() -> Option<(f32, f32, f32, f32)> {
     None
 }
 
+/// The operating system's UI language as one of Tessera's language codes, when
+/// it maps to one we ship. Used as the default UI language on first launch
+/// (after the explicit setting and `TESSERA_LANG` / `LANG` env overrides).
+#[cfg(windows)]
+pub fn system_ui_lang() -> Option<&'static str> {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // SAFETY: no preconditions, never fails (returns a LANGID).
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    lang_name_for_langid(langid)
+}
+
+/// Map a Win32 LANGID to a supported language code.
+fn lang_name_for_langid(langid: u16) -> Option<&'static str> {
+    match langid & 0x03ff {
+        0x04 => Some("zh"),
+        0x11 => Some("ja"),
+        0x12 => Some("ko"),
+        0x19 => Some("ru"),
+        0x0c => Some("fr"),
+        0x07 => Some("de"),
+        0x09 => Some("en"),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_ui_lang() -> Option<&'static str> {
+    // macOS / Linux: `detect_lang` already reads LC_ALL / LC_MESSAGES / LANG,
+    // which carries the system UI language on those platforms.
+    None
+}
+
 /// Initial window geometry `(x, y, w, h)` in logical points, centred in the usable work
 /// area so the window never slides under the Windows taskbar.
 pub fn initial_geometry() -> Option<(f32, f32, f32, f32)> {

@@ -19,3 +19,4 @@ tessera-office = { path = "../tessera-office" }
 tessera-workspace = { path = "../tessera-workspace" }
 tessera-dap = { path = "../tessera-dap" }
 raw-window-handle = "0.6"
+tokio.workspace = true

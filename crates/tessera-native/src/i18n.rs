@@ -117,7 +117,8 @@ pub fn lang() -> Lang {
     }
 }
 
-/// Detect the initial language: explicit setting > TESSERA_LANG > LANG/LC_ALL > zh.
+/// Detect the initial language: explicit setting > TESSERA_LANG > LANG/LC_ALL
+/// > the OS UI language (Windows `GetUserDefaultUILanguage`) > zh.
 pub fn detect_lang(setting: &str) -> Lang {
     if let Some(l) = Lang::from_code(setting) {
         return l;
@@ -127,6 +128,11 @@ pub fn detect_lang(setting: &str) -> Lang {
             if let Some(l) = Lang::from_code(&v) {
                 return l;
             }
+        }
+    }
+    if let Some(code) = crate::platform::system_ui_lang() {
+        if let Some(l) = Lang::from_code(code) {
+            return l;
         }
     }
     Lang::Zh
