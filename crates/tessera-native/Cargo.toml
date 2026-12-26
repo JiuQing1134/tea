@@ -1,0 +1,21 @@
+[package]
+name = "tessera-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tessera native desktop app — Rust + egui (GPU-light glow renderer), no WebView/JS"
+
+[[bin]]
+name = "tessera-native"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+serde.workspace = true
+serde_json.workspace = true
+tessera-config = { path = "../tessera-config" }
+tessera-host = { path = "../tessera-host" }
+tessera-office = { path = "../tessera-office" }
+tessera-workspace = { path = "../tessera-workspace" }
+tessera-dap = { path = "../tessera-dap" }
+raw-window-handle = "0.6"

@@ -1,0 +1,1982 @@
+//! Native Tessera desktop application state + actions (no WebView, no JS).
+//!
+//! The UI thread owns this struct. Background threads (sidecar readers, CLI helpers,
+//! search workers) send `UiMsg` values through a channel drained at the top of every
+//! frame; each message requests a repaint so the UI reacts immediately.
+
+use eframe::egui;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tessera_host::sidecar::{self, RpcStartOptions};
+use tessera_host::{fsops, office_view, providers};
+use tessera_workspace::index::SharedIndex;
+use tessera_workspace::symbols::SharedSymbolIndex;
+
+use crate::i18n::{self, t, tv, Lang};
+use crate::rpc::{self, CliResult, RpcHandle, Terminal, UiMsg};
+use crate::settings::{self, UiSettings};
+use crate::state::{ChatState, Connection};
+use crate::theme::{Palette, ThemeId};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidePanel {
+    Chats,
+    Search,
+    Changes,
+    Files,
+    Debug,
+    Skills,
+    Prompts,
+    Plugins,
+}
+
+impl SidePanel {
+    pub fn title_key(self) -> &'static str {
+        match self {
+            SidePanel::Chats => "Chats",
+            SidePanel::Search => "Search",
+            SidePanel::Changes => "Changes",
+            SidePanel::Files => "Files",
+            SidePanel::Debug => "Debug",
+            SidePanel::Skills => "Skills",
+            SidePanel::Prompts => "Prompts",
+            SidePanel::Plugins => "Plugins",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RightTab {
+    Items,
+    Activity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActivityTab {
+    Problems,
+    Events,
+    Output,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SettingsPage {
+    Home,
+    Appearance,
+    Providers,
+    SessionDefaults,
+    Trust,
+    About,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ComposerMode {
+    Chat,
+    Task,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TabKind {
+    Agent,
+    File,
+    Terminal,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tab {
+    pub id: String,
+    pub kind: TabKind,
+    pub title: String,
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct FileBuf {
+    pub content: String,
+    pub original: String,
+    pub dirty: bool,
+    pub truncated: bool,
+    pub size: u64,
+    pub error: Option<String>,
+    pub office: Option<Value>,
+    /// 1-based (line, column) jump target coming from Quick Open / Problems / Search.
+    pub jump: Option<(usize, usize)>,
+}
+
+#[derive(Default)]
+pub struct SearchState {
+    pub tab: usize,
+    pub query: String,
+    pub content_query: String,
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub file_results: Vec<Value>,
+    pub symbol_results: Vec<Value>,
+    pub session_results: Vec<Value>,
+    pub content_results: Vec<Value>,
+    pub content_files_scanned: u64,
+    pub content_truncated: bool,
+    pub indexed: Option<u64>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub seq: u64,
+    pub last_change: Option<Instant>,
+    pub pending: bool,
+}
+
+#[derive(Default)]
+pub struct QuickState {
+    pub open: bool,
+    pub symbols_only: bool,
+    pub query: String,
+    pub active: usize,
+    pub files: Vec<Value>,
+    pub symbols: Vec<Value>,
+    pub error: Option<String>,
+    pub indexed: Option<u64>,
+    pub loading: bool,
+    pub seq: u64,
+    pub last_change: Option<Instant>,
+    pub pending: bool,
+    pub focus: bool,
+}
+
+#[derive(Default)]
+pub struct ChangesState {
+    pub scope: String,
+    pub files: Vec<Value>,
+    pub truncated: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub seq: u64,
+    pub last_change: Option<Instant>,
+    pub pending: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct CatalogState {
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub query: String,
+    pub results: Vec<Value>,
+    pub installed: Vec<Value>,
+    pub detail: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct ProfileView {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    pub website: String,
+    pub kind: String,
+    pub base_url: String,
+    pub auth: String,
+    pub model: String,
+    pub has_key: bool,
+    pub key_hint: String,
+}
+
+impl ProfileView {
+    fn from_profile(p: &providers::ProviderProfile) -> Self {
+        Self {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            note: p.note.clone(),
+            website: p.website.clone(),
+            kind: p.kind.clone(),
+            base_url: p.base_url.clone(),
+            auth: p.auth.clone(),
+            model: p.model.clone(),
+            has_key: !p.api_key.trim().is_empty(),
+            key_hint: p.key_hint(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ProfileDraft {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub note: String,
+    pub website: String,
+    pub kind: String,
+    pub base_url: String,
+    pub auth: String,
+    pub model: String,
+    pub api_key: String,
+    pub show_key: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub models: Vec<String>,
+    pub models_loading: bool,
+    pub models_seq: u64,
+}
+
+impl ProfileDraft {
+    pub fn from_view(p: &ProfileView) -> Self {
+        Self {
+            editing_id: Some(p.id.clone()),
+            name: p.name.clone(),
+            note: p.note.clone(),
+            website: p.website.clone(),
+            kind: p.kind.clone(),
+            base_url: p.base_url.clone(),
+            auth: if p.kind == "anthropic" && p.auth == "bearer" { "bearer".into() } else { "x-api-key".into() },
+            model: p.model.clone(),
+            ..Default::default()
+        }
+    }
+    pub fn blank() -> Self {
+        Self { kind: "anthropic".into(), auth: "x-api-key".into(), ..Default::default() }
+    }
+}
+
+#[derive(Clone)]
+pub struct ItemDraft {
+    pub editing_id: Option<String>,
+    pub title: String,
+    pub goal: String,
+    pub brief: String,
+    pub project: String,
+}
+
+#[derive(Clone)]
+pub struct PromptDraft {
+    pub index: Option<usize>,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub struct BranchDraft {
+    pub session: String,
+    pub mode: String,
+    pub seq: String,
+}
+
+#[derive(Clone)]
+pub struct SessionMenu {
+    pub id: String,
+    pub last_seq: u64,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Split {
+    Side,
+    Right,
+    Terminal,
+}
+
+/// Continuation for a pending RPC response, keyed by request id (`c1`, `c2`, …).
+pub enum Pending {
+    GetState,
+    GetEvents,
+    Prompt,
+    Approval { id: String, decision: String, feedback: Option<String> },
+    Compact,
+    ItemList,
+    TaskList,
+    Dispatch,
+    TaskAction { verb: String },
+    ItemSave { editing_id: Option<String> },
+    ItemDelete { id: String },
+    Other,
+}
+
+pub struct NativeApp {
+    pub settings: UiSettings,
+    pub cfg_dir: PathBuf,
+    pub theme: ThemeId,
+    pub theme_applied: Option<ThemeId>,
+    pub state: ChatState,
+    pub tx: Sender<UiMsg>,
+    pub rx: Receiver<UiMsg>,
+    pub rpc: Option<RpcHandle>,
+    pub pending: HashMap<String, Pending>,
+    pub next_req_id: u64,
+    pub expecting_exit: bool,
+    pub start_in_flight: u8,
+    pub pending_prompt: Option<String>,
+    pub pending_dispatch: Option<(String, Option<String>)>,
+    pub started_resumed: bool,
+    pub connecting: bool,
+    pub start_error: String,
+    // chrome
+    pub sidebar_open: bool,
+    pub right_open: bool,
+    pub side_w: f32,
+    pub right_w: f32,
+    pub panel: SidePanel,
+    pub right_tab: RightTab,
+    pub activity_tab: ActivityTab,
+    pub settings_open: bool,
+    pub settings_page: SettingsPage,
+    pub dragging_split: Option<Split>,
+    // tabs & files
+    pub tabs: Vec<Tab>,
+    pub active_tab: String,
+    pub files: HashMap<String, FileBuf>,
+    // explorer
+    pub root_path: Option<PathBuf>,
+    pub tree_children: HashMap<String, Vec<fsops::DirEntryInfo>>,
+    pub tree_expanded: HashSet<String>,
+    pub tree_error: Option<String>,
+    // sessions
+    pub sessions: Vec<Value>,
+    pub sessions_error: Option<String>,
+    pub session_menu: Option<SessionMenu>,
+    pub branch_dialog: Option<BranchDraft>,
+    // composer
+    pub composer_text: String,
+    pub composer_mode: ComposerMode,
+    pub task_item_id: Option<String>,
+    pub model_popup: bool,
+    pub ws_popup: bool,
+    pub ws_path_input: String,
+    pub ctx_popup: bool,
+    pub composer_focus: bool,
+    // profiles / providers
+    pub profiles: Vec<ProfileView>,
+    pub providers_path: String,
+    pub profile_draft: Option<ProfileDraft>,
+    pub fetch_seq: u64,
+    // trust / balance
+    pub trust: Option<Value>,
+    pub trust_error: Option<String>,
+    pub balance: Option<Value>,
+    pub balance_loading: bool,
+    // search / quick open / changes
+    pub search: SearchState,
+    pub quick: QuickState,
+    pub changes: ChangesState,
+    pub file_index: Option<(PathBuf, Arc<SharedIndex>)>,
+    pub symbol_index: Option<(PathBuf, Arc<SharedSymbolIndex>)>,
+    // catalogs
+    pub skills: CatalogState,
+    pub plugins: CatalogState,
+    // right panel
+    pub item_search: String,
+    pub item_modal: Option<ItemDraft>,
+    pub task_detail: Option<String>,
+    // terminal
+    pub terminal: Terminal,
+    pub terminal_open: bool,
+    pub terminal_input: String,
+    pub terminal_history: Vec<String>,
+    pub terminal_hist_idx: Option<usize>,
+    pub terminal_output: String,
+    pub terminal_seq_seen: u64,
+    pub terminal_error: Option<String>,
+    pub terminal_height: f32,
+    // popup anchors (per-frame screen rects)
+    pub model_anchor: Option<egui::Rect>,
+    pub model_popup_rect: Option<egui::Rect>,
+    pub ws_anchor: Option<egui::Rect>,
+    pub ws_popup_rect: Option<egui::Rect>,
+    pub ctx_anchor: Option<egui::Rect>,
+    pub ctx_popup_rect: Option<egui::Rect>,
+    // prompt template editor
+    pub prompt_draft: Option<PromptDraft>,
+    // approvals
+    pub approval_feedback: String,
+    pub approval_busy: bool,
+    // misc
+    pub last_clipboard_msg: Option<String>,
+}
+
+impl NativeApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::platform::round_corners(cc);
+        Self::with_ctx(&cc.egui_ctx)
+    }
+
+    /// Build the app state against an egui context (used by `new` and by headless UI tests).
+    pub fn with_ctx(ctx: &egui::Context) -> Self {
+        crate::fonts::install(ctx);
+        let cfg_dir = settings::config_dir();
+        let settings = UiSettings::load(&cfg_dir);
+        let theme = ThemeId::from_id(&settings.theme);
+        i18n::set_lang(i18n::detect_lang(&settings.lang));
+        theme.palette().install(ctx);
+        let (tx, rx) = channel();
+        let side_w = settings.side_w.unwrap_or(212.0).clamp(168.0, 340.0);
+        let right_w = settings.right_w.unwrap_or(280.0).clamp(220.0, 420.0);
+        let mut app = Self {
+            theme,
+            theme_applied: Some(theme),
+            sidebar_open: settings.sidebar_open,
+            right_open: settings.right_open,
+            side_w,
+            right_w,
+            panel: SidePanel::Chats,
+            right_tab: RightTab::Items,
+            activity_tab: ActivityTab::Problems,
+            settings_open: false,
+            settings_page: SettingsPage::Home,
+            dragging_split: None,
+            tabs: vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }],
+            active_tab: "agent".into(),
+            files: HashMap::new(),
+            root_path: None,
+            tree_children: HashMap::new(),
+            tree_expanded: HashSet::new(),
+            tree_error: None,
+            sessions: Vec::new(),
+            sessions_error: None,
+            session_menu: None,
+            branch_dialog: None,
+            composer_text: String::new(),
+            composer_mode: ComposerMode::Chat,
+            task_item_id: None,
+            model_popup: false,
+            ws_popup: false,
+            ws_path_input: settings.last_workspace.clone(),
+            ctx_popup: false,
+            composer_focus: false,
+            profiles: Vec::new(),
+            providers_path: String::new(),
+            profile_draft: None,
+            fetch_seq: 0,
+            trust: None,
+            trust_error: None,
+            balance: None,
+            balance_loading: false,
+            search: SearchState::default(),
+            quick: QuickState::default(),
+            changes: ChangesState { scope: "working".into(), ..Default::default() },
+            file_index: None,
+            symbol_index: None,
+            skills: CatalogState::default(),
+            plugins: CatalogState::default(),
+            item_search: String::new(),
+            item_modal: None,
+            task_detail: None,
+            terminal: Terminal::default(),
+            terminal_open: false,
+            terminal_input: String::new(),
+            terminal_history: Vec::new(),
+            terminal_hist_idx: None,
+            terminal_output: String::new(),
+            terminal_seq_seen: 0,
+            terminal_error: None,
+            terminal_height: 190.0,
+            model_anchor: None,
+            model_popup_rect: None,
+            ws_anchor: None,
+            ws_popup_rect: None,
+            ctx_anchor: None,
+            ctx_popup_rect: None,
+            prompt_draft: None,
+            approval_feedback: String::new(),
+            approval_busy: false,
+            last_clipboard_msg: None,
+            state: ChatState::new(),
+            tx,
+            rx,
+            rpc: None,
+            pending: HashMap::new(),
+            next_req_id: 0,
+            expecting_exit: false,
+            start_in_flight: 0,
+            pending_prompt: None,
+            pending_dispatch: None,
+            started_resumed: false,
+            connecting: false,
+            start_error: String::new(),
+            settings,
+            cfg_dir,
+        };
+        app.refresh_profiles();
+        // Restore the last workspace if it still exists.
+        let last = app.settings.last_workspace.clone();
+        if !last.is_empty() && Path::new(&last).is_dir() {
+            app.set_workspace(last, ctx);
+        }
+        app
+    }
+
+    pub fn pal(&self) -> &'static Palette {
+        self.theme.palette()
+    }
+
+    pub fn save_settings(&mut self) {
+        self.settings.sidebar_open = self.sidebar_open;
+        self.settings.right_open = self.right_open;
+        self.settings.side_w = Some(self.side_w);
+        self.settings.right_w = Some(self.right_w);
+        self.settings.theme = self.theme.id().to_string();
+        let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    pub fn set_theme(&mut self, id: ThemeId, ctx: &egui::Context) {
+        self.theme = id;
+        id.palette().install(ctx);
+        self.theme_applied = Some(id);
+        self.settings.theme = id.id().to_string();
+        let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    pub fn set_lang(&mut self, l: Lang, ctx: &egui::Context) {
+        i18n::set_lang(l);
+        self.settings.lang = l.code().to_string();
+        let _ = self.settings.save(&self.cfg_dir);
+        ctx.request_repaint();
+    }
+
+    pub fn root(&self) -> Option<PathBuf> {
+        self.root_path.clone()
+    }
+
+    pub fn workspace_name(&self) -> String {
+        let ws = &self.state.workspace;
+        if ws.is_empty() {
+            return String::new();
+        }
+        let p = ws.replace('\\', "/");
+        let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+        if name.is_empty() { ws.clone() } else { name }
+    }
+
+    // ------------------------------------------------------------------ workspace
+
+    pub fn open_workspace(&mut self, path: &str, ctx: &egui::Context) {
+        let p = path.trim().to_string();
+        if p.is_empty() {
+            self.state.toast("warn", t("Enter a workspace folder path"));
+            return;
+        }
+        match std::fs::canonicalize(&p) {
+            Ok(c) if c.is_dir() => self.set_workspace(display_path(&c), ctx),
+            Ok(_) => self.state.toast("error", format!("not a directory: {p}")),
+            Err(e) => self.state.toast("error", format!("{p}: {e}")),
+        }
+    }
+
+    pub fn set_workspace(&mut self, root: String, ctx: &egui::Context) {
+        self.state.workspace = root.clone();
+        self.settings.last_workspace = root.clone();
+        self.settings.recent_workspaces.retain(|x| x != &root);
+        self.settings.recent_workspaces.insert(0, root.clone());
+        self.settings.recent_workspaces.truncate(6);
+        let _ = self.settings.save(&self.cfg_dir);
+        self.ws_path_input = root.clone();
+        self.root_path = Path::new(&root).canonicalize().ok();
+        self.tree_children.clear();
+        self.tree_expanded.clear();
+        self.tree_error = None;
+        self.file_index = None;
+        self.symbol_index = None;
+        self.bulk_refresh(&root);
+        self.refresh_trust();
+        self.refresh_sessions(ctx);
+        self.refresh_balance(ctx);
+        self.refresh_changes(ctx);
+    }
+
+    fn bulk_refresh(&mut self, root: &str) {
+        let p = PathBuf::from(root);
+        match fsops::list_dir(&p, None) {
+            Ok(entries) => {
+                self.tree_children.insert(String::new(), entries);
+            }
+            Err(e) => self.tree_error = Some(e),
+        }
+    }
+
+    pub fn refresh_explorer(&mut self) {
+        let root = match &self.root_path {
+            Some(r) => r.clone(),
+            None => return,
+        };
+        let expanded: Vec<String> = self.tree_expanded.iter().cloned().collect();
+        self.tree_children.clear();
+        self.tree_error = None;
+        match fsops::list_dir(&root, None) {
+            Ok(e) => {
+                self.tree_children.insert(String::new(), e);
+            }
+            Err(e) => self.tree_error = Some(e),
+        }
+        for rel in expanded {
+            if let Ok(e) = fsops::list_dir(&root, Some(&rel)) {
+                self.tree_children.insert(rel, e);
+            }
+        }
+    }
+
+    pub fn toggle_dir(&mut self, rel: &str) {
+        if self.tree_expanded.contains(rel) {
+            self.tree_expanded.remove(rel);
+            return;
+        }
+        let Some(root) = self.root_path.clone() else { return };
+        if !self.tree_children.contains_key(rel) {
+            match fsops::list_dir(&root, Some(rel)) {
+                Ok(e) => {
+                    self.tree_children.insert(rel.to_string(), e);
+                }
+                Err(e) => self.tree_error = Some(e),
+            }
+        }
+        self.tree_expanded.insert(rel.to_string());
+    }
+
+    // ------------------------------------------------------------------ tabs / files
+
+    pub fn set_active_tab(&mut self, id: &str) {
+        self.active_tab = id.to_string();
+        if id == "terminal" && !self.terminal_open {
+            self.terminal_toggle();
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            if tab.kind == TabKind::File {
+                if let Some(p) = &tab.path {
+                    if let Some(buf) = self.files.get_mut(p) {
+                        if let Some(j) = buf.jump.take() {
+                            // Keep the jump on the buffer for the editor to consume this frame.
+                            buf.jump = Some(j);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn open_file(&mut self, path: &str) {
+        let id = format!("file:{path}");
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            self.active_tab = tab.id.clone();
+            if tab.kind == TabKind::File {
+                self.active_tab = tab.id.clone();
+            }
+            return;
+        }
+        let title = path.replace('\\', "/").rsplit('/').next().unwrap_or(path).to_string();
+        self.tabs.push(Tab { id: id.clone(), kind: TabKind::File, title, path: Some(path.to_string()) });
+        self.active_tab = id;
+        self.load_file(path);
+    }
+
+    pub fn open_file_at(&mut self, path: &str, line: usize, col: usize) {
+        self.open_file(path);
+        if let Some(buf) = self.files.get_mut(path) {
+            buf.jump = Some((line.max(1), col.max(1)));
+        }
+        self.active_tab = format!("file:{path}");
+    }
+
+    fn load_file(&mut self, path: &str) {
+        let Some(root) = self.root_path.clone() else {
+            self.files.insert(path.to_string(), FileBuf { error: Some("no workspace is open".into()), ..Default::default() });
+            return;
+        };
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "docx" | "pptx" | "xlsx") {
+            let buf = match office_view::preview(&root, path) {
+                Ok(view) => FileBuf { office: Some(view), ..Default::default() },
+                Err(e) => FileBuf { error: Some(e), ..Default::default() },
+            };
+            self.files.insert(path.to_string(), buf);
+            return;
+        }
+        let buf = match fsops::read_text(&root, path) {
+            Ok(r) => FileBuf {
+                content: r.content.clone(),
+                original: r.content,
+                dirty: false,
+                truncated: r.truncated,
+                size: r.size,
+                ..Default::default()
+            },
+            Err(e) => FileBuf { error: Some(e), ..Default::default() },
+        };
+        self.files.insert(path.to_string(), buf);
+    }
+
+    pub fn close_tab(&mut self, id: &str) {
+        if id == "agent" {
+            return;
+        }
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let gone = self.tabs.remove(idx);
+        if gone.kind == TabKind::File {
+            if let Some(p) = &gone.path {
+                self.files.remove(p);
+            }
+        }
+        if gone.kind == TabKind::Terminal {
+            self.terminal.stop();
+        }
+        if self.active_tab == id {
+            let next = self.tabs.get(idx.saturating_sub(1)).map(|t| t.id.clone()).unwrap_or_else(|| "agent".into());
+            self.active_tab = next;
+        }
+    }
+
+    pub fn active_file(&self) -> Option<(&str, &FileBuf)> {
+        let tab = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File)?;
+        let p = tab.path.as_deref()?;
+        self.files.get(p).map(|b| (p, b))
+    }
+
+    pub fn save_active_file(&mut self) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File) else { return };
+        let Some(path) = tab.path.clone() else { return };
+        let Some(root) = self.root_path.clone() else { return };
+        let Some(buf) = self.files.get(&path) else { return };
+        if buf.truncated || buf.office.is_some() {
+            return;
+        }
+        if !buf.dirty {
+            return;
+        }
+        let content = buf.content.clone();
+        match fsops::write_text(&root, &path, &content) {
+            Ok(_) => {
+                if let Some(buf) = self.files.get_mut(&path) {
+                    buf.original = content;
+                    buf.dirty = false;
+                    buf.size = buf.original.len() as u64;
+                }
+                self.state.toast("success", tv("Saved {path}", &[("path", &path)]));
+            }
+            Err(e) => self.state.toast("error", tv("Save failed: {error}", &[("error", &e)])),
+        }
+    }
+
+    // ------------------------------------------------------------------ sessions
+
+    pub fn refresh_sessions(&mut self, ctx: &egui::Context) {
+        if self.state.workspace.is_empty() {
+            self.sessions.clear();
+            return;
+        }
+        let root = self.state.workspace.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tessera_bin()?;
+                let args: Vec<String> = vec!["sessions".into(), "list".into(), "--json".into(), "--cwd".into(), root];
+                rpc::run_cli_json(&bin, &args)
+            })();
+            CliResult::Sessions(res)
+        });
+    }
+
+    pub fn branch_session(&mut self, session: &str, upto: u64, mode: &str, ctx: &egui::Context) {
+        let root = self.state.workspace.clone();
+        let session = session.to_string();
+        let mode = mode.to_string();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tessera_bin()?;
+                let mut args: Vec<String> = vec!["sessions".into()];
+                match mode.as_str() {
+                    "fork" => args.extend(["fork".into(), session.clone(), "--upto".into(), upto.to_string()]),
+                    "rewind" => args.extend(["rewind".into(), session.clone(), "--to".into(), upto.to_string()]),
+                    other => return Err(format!("unknown mode `{other}` (use fork | rewind)")),
+                }
+                args.extend(["--json".into(), "--cwd".into(), root]);
+                rpc::run_cli_json(&bin, &args)
+            })();
+            CliResult::Branch(res)
+        });
+    }
+
+    // ------------------------------------------------------------------ trust / balance
+
+    pub fn refresh_trust(&mut self) {
+        match &self.root_path {
+            Some(root) => {
+                self.trust = Some(trust_view(root));
+                self.trust_error = None;
+            }
+            None => self.trust = None,
+        }
+    }
+
+    pub fn set_trust(&mut self, trusted: bool) {
+        let Some(root) = self.root_path.clone() else { return };
+        let cfg = self.cfg_dir.clone();
+        let r = if trusted {
+            tessera_config::allow_workspace(&root, &cfg).map_err(|e| format!("failed to trust workspace: {e}"))
+        } else {
+            tessera_config::revoke_workspace(&root, &cfg).map(|_| ()).map_err(|e| format!("failed to revoke trust: {e}"))
+        };
+        match r {
+            Ok(_) => {
+                self.refresh_trust();
+                self.state.toast("success", t(if trusted { "Workspace trusted — project config will load for new sessions" } else { "Workspace trust revoked" }));
+            }
+            Err(e) => self.state.toast("error", tv("Trust update failed: {error}", &[("error", &e)])),
+        }
+    }
+
+    pub fn refresh_balance(&mut self, ctx: &egui::Context) {
+        if self.state.workspace.is_empty() {
+            return;
+        }
+        let root = self.state.workspace.clone();
+        self.balance_loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tessera_bin()?;
+                let args: Vec<String> = vec!["balance".into(), "--json".into(), "--cwd".into(), root];
+                rpc::run_cli_json_lenient(&bin, &args)
+            })();
+            CliResult::Balance(res)
+        });
+    }
+
+    // ------------------------------------------------------------------ provider profiles
+
+    pub fn refresh_profiles(&mut self) {
+        let list = providers::load_profiles(&self.cfg_dir);
+        self.profiles = list.iter().map(ProfileView::from_profile).collect();
+        self.providers_path = providers::providers_path(&self.cfg_dir).display().to_string();
+    }
+
+    pub fn save_profile_draft(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.profile_draft.clone() else { return };
+        let payload = json!({
+            "id": draft.editing_id.clone().unwrap_or_default(),
+            "name": draft.name,
+            "note": draft.note,
+            "website": draft.website,
+            "kind": draft.kind,
+            "base_url": draft.base_url,
+            "api_key": draft.api_key,
+            "auth": draft.auth,
+            "model": draft.model,
+        });
+        match providers::upsert(&self.cfg_dir, &payload) {
+            Ok(_) => {
+                self.refresh_profiles();
+                self.profile_draft = None;
+                self.state.toast("success", t("Provider saved"));
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                if let Some(d) = self.profile_draft.as_mut() {
+                    d.error = Some(e);
+                }
+            }
+        }
+    }
+
+    pub fn delete_profile(&mut self, id: &str) {
+        match providers::delete(&self.cfg_dir, id) {
+            Ok(_) => {
+                self.refresh_profiles();
+                if self.settings.provider == format!("profile:{id}") {
+                    self.settings.provider = "mock".into();
+                    self.settings.model.clear();
+                    self.settings.active_profile_id = None;
+                }
+                self.state.toast("success", t("Provider deleted"));
+            }
+            Err(e) => self.state.toast("error", tv("Delete failed: {error}", &[("error", &e)])),
+        }
+    }
+
+    pub fn fetch_models_for_draft(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.profile_draft.clone() else { return };
+        let kind = if draft.kind == "openai" { "openai" } else { "anthropic" };
+        let base_url = draft.base_url.trim().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            self.state.toast("warn", t("Enter the request URL first"));
+            return;
+        }
+        let mut key = draft.api_key.trim().to_string();
+        if key.is_empty() {
+            if let Some(id) = &draft.editing_id {
+                key = providers::load_profiles(&self.cfg_dir).into_iter().find(|p| &p.id == id).map(|p| p.api_key).unwrap_or_default();
+            }
+        }
+        if key.is_empty() {
+            self.state.toast("warn", t("Enter the API key first"));
+            return;
+        }
+        let auth = providers::normalize_auth(kind, &draft.auth);
+        self.fetch_seq += 1;
+        let seq = self.fetch_seq;
+        if let Some(d) = self.profile_draft.as_mut() {
+            d.models_loading = true;
+            d.models_seq = seq;
+            d.error = None;
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tessera_bin()?;
+                let mut args: Vec<String> = vec!["models".into(), "--kind".into(), kind.into(), "--base-url".into(), base_url];
+                if kind == "anthropic" && auth == "bearer" {
+                    args.push("--bearer".into());
+                }
+                let out = rpc::hidden_command(&bin)
+                    .args(&args)
+                    .env("TESSERA_API_KEY", &key)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let msg: String = stderr.trim().chars().take(300).collect();
+                    return Err(if msg.is_empty() { "tessera models failed".into() } else { msg });
+                }
+                serde_json::from_slice::<Value>(&out.stdout).map_err(|e| format!("tessera models returned invalid JSON: {e}"))
+            })();
+            CliResult::FetchModels { seq, result: res }
+        });
+    }
+
+    // ------------------------------------------------------------------ RPC requests
+
+    pub fn rpc_request(&mut self, mut cmd: Value, pending: Pending) -> Option<String> {
+        self.next_req_id += 1;
+        let id = format!("c{}", self.next_req_id);
+        if let Some(o) = cmd.as_object_mut() {
+            o.insert("id".into(), Value::String(id.clone()));
+        }
+        let Some(rpc) = self.rpc.as_mut() else {
+            self.state.toast("error", "no rpc session is running");
+            return None;
+        };
+        if let Err(e) = rpc.send_line(&cmd.to_string()) {
+            self.state.toast("error", e);
+            return None;
+        }
+        self.pending.insert(id.clone(), pending);
+        Some(id)
+    }
+
+    // ------------------------------------------------------------------ session control
+
+    pub fn start_session(&mut self, resume: Option<String>, ctx: &egui::Context) {
+        if self.connecting {
+            return;
+        }
+        let ws = self.state.workspace.clone();
+        if ws.is_empty() {
+            self.start_error = t("Open a workspace folder first (use the workspace button in the composer).");
+            return;
+        }
+        self.connecting = true;
+        self.start_error.clear();
+        self.active_tab = "agent".into();
+        if self.state.connection == Connection::Connected || self.state.connection == Connection::Starting || self.rpc.is_some() {
+            self.shutdown_rpc();
+        }
+        self.state.reset_timeline();
+        self.state.connection = Connection::Starting;
+
+        self.started_resumed = resume.is_some();
+        let mut envs: Vec<(String, String)> = Vec::new();
+        let provider = self.settings.provider.clone();
+        let profile_id = provider.strip_prefix("profile:").map(str::to_string);
+        let mut provider_arg = provider.clone();
+        let mut base_url: Option<String> = None;
+        let mut model: Option<String> = if self.settings.model.trim().is_empty() { None } else { Some(self.settings.model.trim().to_string()) };
+        if let Some(pid) = &profile_id {
+            match providers::resolve_start(&self.cfg_dir, pid) {
+                Ok(sp) => {
+                    provider_arg = sp.provider.clone();
+                    base_url = Some(sp.base_url.clone());
+                    if model.is_none() && !sp.model.trim().is_empty() {
+                        model = Some(sp.model.clone());
+                    }
+                    if !sp.api_key.trim().is_empty() {
+                        envs.push(("TESSERA_API_KEY".into(), sp.api_key.clone()));
+                    }
+                    envs.push((
+                        "TESSERA_ANTHROPIC_AUTH".into(),
+                        if sp.auth == "bearer" { "bearer".into() } else { "x-api-key".into() },
+                    ));
+                }
+                Err(e) => {
+                    self.connecting = false;
+                    self.state.connection = Connection::Disconnected;
+                    self.start_error = e.clone();
+                    self.state.toast("error", tv("Failed to start session: {error}", &[("error", &e)]));
+                    return;
+                }
+            }
+        } else if !self.settings.base_url.trim().is_empty() {
+            base_url = Some(self.settings.base_url.trim().to_string());
+        }
+        let opts = RpcStartOptions {
+            cwd: ws,
+            provider: Some(provider_arg),
+            model,
+            base_url,
+            policy_mode: Some(self.settings.policy_mode.clone()),
+            context_window: self.settings.context_window.trim().parse::<u64>().ok().filter(|n| *n > 0),
+            no_verify: !self.settings.verify_gate,
+            no_plan: !self.settings.plan_first,
+            resume,
+            profile_id: None,
+        };
+        self.expecting_exit = false;
+        match rpc::spawn_rpc(&opts, &envs, ctx, self.tx.clone()) {
+            Ok(handle) => {
+                self.rpc = Some(handle);
+                self.state.connection = Connection::Connected;
+                self.start_in_flight = 2;
+                self.rpc_request(json!({"type": "get_state"}), Pending::GetState);
+                self.rpc_request(json!({"type": "get_events", "after_seq": 0, "limit": 4000}), Pending::GetEvents);
+                self.refresh_orch();
+                self.refresh_sessions(ctx);
+            }
+            Err(e) => {
+                self.connecting = false;
+                self.state.connection = Connection::Disconnected;
+                self.start_error = e.clone();
+                self.state.toast("error", tv("Failed to start session: {error}", &[("error", &e)]));
+            }
+        }
+    }
+
+    /// Ask the sidecar to shut down and close its stdin; the exit notice arrives via `UiMsg::Exit`.
+    pub fn shutdown_rpc(&mut self) {
+        if let Some(rpc) = self.rpc.as_mut() {
+            self.expecting_exit = true;
+            let _ = rpc.send_line("{\"type\":\"shutdown\"}");
+            rpc.stdin.take(); // closing stdin lets `tessera rpc` exit cleanly on EOF
+        }
+    }
+
+    pub fn stop_session(&mut self) {
+        self.shutdown_rpc();
+        self.state.connection = Connection::Disconnected;
+        self.state.busy = false;
+        self.state.stream.clear();
+        self.state.pending_approvals.clear();
+    }
+
+    pub fn new_chat(&mut self) {
+        if self.connecting {
+            return;
+        }
+        self.stop_session();
+        self.state.reset_timeline();
+        self.state.session_id = None;
+        self.state.session = None;
+        self.state.connection = Connection::Disconnected;
+        self.active_tab = "agent".into();
+        self.right_tab = RightTab::Items;
+    }
+
+    /// Returns true when the text was accepted (and the composer can be cleared).
+    pub fn send_prompt(&mut self, text: String, ctx: &egui::Context) -> bool {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() || self.connecting {
+            return false;
+        }
+        if self.composer_mode == ComposerMode::Task {
+            return self.dispatch_task(trimmed, ctx);
+        }
+        if self.state.connection != Connection::Connected {
+            if self.state.workspace.is_empty() {
+                self.state.toast("warn", t("Open a workspace folder first"));
+                return false;
+            }
+            self.pending_prompt = Some(trimmed);
+            self.start_session(None, ctx);
+            return true;
+        }
+        if self.state.is_busy() {
+            self.state.toast("warn", t("Tessera is still working — wait or press Stop first"));
+            return false;
+        }
+        self.rpc_request(json!({"type": "prompt", "text": trimmed}), Pending::Prompt);
+        true
+    }
+
+    pub fn cancel_turn(&mut self) {
+        self.rpc_request(json!({"type": "cancel"}), Pending::Other);
+    }
+
+    pub fn respond_approval(&mut self, id: &str, decision: &str, feedback: &str) {
+        if self.approval_busy || id.is_empty() {
+            return;
+        }
+        let fb = if decision == "deny_with_feedback" { feedback.trim().to_string() } else { String::new() };
+        let mut cmd = json!({"type": "approval_response", "request_id": id, "decision": decision});
+        if !fb.is_empty() {
+            cmd["feedback"] = json!(fb);
+        }
+        self.approval_busy = true;
+        let norm = if decision.starts_with("deny") { "deny" } else { decision }.to_string();
+        let pending = Pending::Approval { id: id.to_string(), decision: norm, feedback: if fb.is_empty() { None } else { Some(fb) } };
+        self.rpc_request(cmd, pending);
+    }
+
+    pub fn compact_context(&mut self) {
+        self.rpc_request(json!({"type": "compact"}), Pending::Compact);
+    }
+
+    pub fn refresh_orch(&mut self) {
+        if self.state.connection != Connection::Connected {
+            return;
+        }
+        self.rpc_request(json!({"type": "item_list"}), Pending::ItemList);
+        self.rpc_request(json!({"type": "task_list"}), Pending::TaskList);
+    }
+
+    pub fn dispatch_task(&mut self, prompt: String, ctx: &egui::Context) -> bool {
+        if self.state.connection != Connection::Connected {
+            if self.state.workspace.is_empty() {
+                self.state.toast("warn", t("Open a workspace folder first"));
+                return false;
+            }
+            self.pending_dispatch = Some((prompt, self.task_item_id.clone()));
+            self.start_session(None, ctx);
+            return true;
+        }
+        let mut cmd = json!({"type": "task_dispatch", "prompt": prompt});
+        if let Some(id) = &self.task_item_id {
+            cmd["item_id"] = json!(id);
+        }
+        self.rpc_request(cmd, Pending::Dispatch);
+        true
+    }
+
+    pub fn task_action(&mut self, verb: &str, task_id: &str) {
+        let cmd = json!({"type": format!("task_{verb}"), "task_id": task_id});
+        self.rpc_request(cmd, Pending::TaskAction { verb: verb.to_string() });
+    }
+
+    pub fn save_item_draft(&mut self, draft: ItemDraft) {
+        let editing = draft.editing_id.clone();
+        let cmd = if let Some(id) = &editing {
+            json!({"type": "item_update", "item_id": id, "title": draft.title, "goal": draft.goal, "brief": draft.brief, "projects": project_list(&draft.project)})
+        } else {
+            json!({"type": "item_create", "title": draft.title, "goal": draft.goal, "brief": draft.brief, "projects": project_list(&draft.project)})
+        };
+        self.rpc_request(cmd, Pending::ItemSave { editing_id: editing });
+    }
+
+    pub fn delete_item(&mut self, id: &str) {
+        self.rpc_request(json!({"type": "item_delete", "item_id": id}), Pending::ItemDelete { id: id.to_string() });
+    }
+
+    // ------------------------------------------------------------------ RPC / background messages
+
+    pub fn handle_msg(&mut self, msg: UiMsg, ctx: &egui::Context) {
+        match msg {
+            UiMsg::Record(v) => self.handle_record(v, ctx),
+            UiMsg::Log { stream, line } => self.state.push_log(&stream, &line),
+            UiMsg::Exit { pid, code, success } => {
+                if self.rpc.as_ref().map(|r| r.pid) == Some(pid) {
+                    self.rpc = None;
+                }
+                self.pending.clear();
+                self.state.rpc_exit();
+                self.connecting = false;
+                if self.start_in_flight > 0 {
+                    self.start_in_flight = 0;
+                }
+                if !self.expecting_exit && code.is_some() && code != Some(0) {
+                    self.state.toast("warn", tv("Sidecar exited with code {code}", &[("code", &code.unwrap_or(0).to_string())]));
+                }
+                let _ = success;
+                self.expecting_exit = false;
+            }
+            UiMsg::Cli(c) => self.handle_cli(c, ctx),
+        }
+    }
+
+    fn handle_record(&mut self, record: Value, ctx: &egui::Context) {
+        let rtype = record.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        self.state.apply_record(&record);
+        if rtype == "event" {
+            if record.pointer("/event/type").and_then(|v| v.as_str()) == Some("turn/ended") {
+                self.refresh_sessions(ctx);
+            }
+            return;
+        }
+        if rtype == "response" {
+            let id = record.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if let Some(p) = self.pending.remove(&id) {
+                self.handle_response(p, &record, ctx);
+            }
+        }
+    }
+
+    fn handle_response(&mut self, pending: Pending, resp: &Value, ctx: &egui::Context) {
+        let ok = resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+        let data = resp.get("data").cloned().unwrap_or(Value::Null);
+        match pending {
+            Pending::GetState => {
+                if ok && !data.is_null() {
+                    self.state.session_from_state(&data);
+                }
+                self.finish_start_step();
+            }
+            Pending::GetEvents => {
+                if ok {
+                    if let Some(events) = data.get("events").and_then(|v| v.as_array()) {
+                        if !events.is_empty() {
+                            self.state.hydrate(events);
+                        }
+                    }
+                }
+                self.finish_start_step();
+            }
+            Pending::Prompt => {}
+            Pending::Approval { id, decision, feedback } => {
+                self.approval_busy = false;
+                if ok {
+                    self.state.answer_approval(&id, &decision, feedback.as_deref());
+                    self.approval_feedback.clear();
+                }
+            }
+            Pending::Compact => {
+                if ok {
+                    let compacted = data.get("compacted").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if compacted {
+                        let dropped = data.get("dropped_messages").and_then(|v| v.as_u64()).unwrap_or(0);
+                        self.state.toast(
+                            "success",
+                            tv("Context compacted — {dropped} messages folded; usage refreshes on the next model call.", &[("dropped", &dropped.to_string())]),
+                        );
+                    } else {
+                        self.state.toast("info", t("Nothing to compact yet."));
+                    }
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Compact failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::ItemList => {
+                if ok {
+                    if let Some(items) = data.get("items").and_then(|v| v.as_array()) {
+                        self.state.orch.items = items.clone();
+                    }
+                }
+            }
+            Pending::TaskList => {
+                if ok {
+                    if let Some(tasks) = data.get("tasks").and_then(|v| v.as_array()) {
+                        self.state.orch.tasks = tasks.clone();
+                    }
+                }
+            }
+            Pending::Dispatch => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !id.is_empty() {
+                            if let Some(slot) = self.state.orch.tasks.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                                *slot = task.clone();
+                            } else {
+                                self.state.orch.tasks.push(task.clone());
+                            }
+                        }
+                    }
+                    if let Some(item) = data.get("item") {
+                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !id.is_empty() {
+                            if let Some(slot) = self.state.orch.items.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                                *slot = item.clone();
+                            } else {
+                                self.state.orch.items.push(item.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Pending::TaskAction { verb } => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !id.is_empty() {
+                            if let Some(slot) = self.state.orch.tasks.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                                *slot = task.clone();
+                            } else {
+                                self.state.orch.tasks.push(task.clone());
+                            }
+                        }
+                    }
+                    let _ = verb;
+                }
+            }
+            Pending::ItemSave { editing_id } => {
+                if ok {
+                    if let Some(item) = data.get("item") {
+                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !id.is_empty() {
+                            if let Some(slot) = self.state.orch.items.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                                *slot = item.clone();
+                            } else {
+                                self.state.orch.items.push(item.clone());
+                            }
+                        }
+                    }
+                    self.item_modal = None;
+                    self.state.toast("success", t(if editing_id.is_some() { "Item saved" } else { "Item created" }));
+                }
+            }
+            Pending::ItemDelete { id } => {
+                if ok {
+                    self.state.orch.items.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+                    self.state.toast("success", t("Item deleted"));
+                }
+            }
+            Pending::Other => {}
+        }
+        ctx.request_repaint();
+    }
+
+    fn finish_start_step(&mut self) {
+        if self.start_in_flight == 0 {
+            return;
+        }
+        self.start_in_flight -= 1;
+        if self.start_in_flight == 0 {
+            self.connecting = false;
+            self.start_error.clear();
+            let pid = self.rpc.as_ref().map(|r| r.pid).unwrap_or(0);
+            let resumed = self.started_resumed;
+            let mut msg = t("Session started");
+            if resumed {
+                if let Some(sid) = &self.state.session_id {
+                    msg.push_str(&tv(" (resumed {session})", &[("session", sid)]));
+                }
+            }
+            if pid > 0 {
+                msg.push_str(&tv(" — pid {pid}", &[("pid", &pid.to_string())]));
+            }
+            self.state.toast("success", msg);
+            if let Some(p) = self.pending_prompt.take() {
+                self.send_prompt(p, &egui::Context::default());
+            }
+            if let Some((prompt, item_id)) = self.pending_dispatch.take() {
+                let mut cmd = json!({"type": "task_dispatch", "prompt": prompt});
+                if let Some(id) = item_id {
+                    cmd["item_id"] = json!(id);
+                }
+                self.rpc_request(cmd, Pending::Dispatch);
+            }
+        }
+    }
+
+    fn handle_cli(&mut self, c: CliResult, ctx: &egui::Context) {
+        match c {
+            CliResult::Sessions(res) => match res {
+                Ok(v) => {
+                    let list = if let Some(arr) = v.as_array() {
+                        arr.clone()
+                    } else if let Some(arr) = v.get("sessions").and_then(|x| x.as_array()) {
+                        arr.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    self.sessions = list;
+                    self.sessions_error = None;
+                }
+                Err(e) => self.sessions_error = Some(e),
+            },
+            CliResult::Balance(res) => {
+                self.balance_loading = false;
+                self.balance = Some(match res {
+                    Ok(v) => v,
+                    Err(e) => json!({"supported": false, "error": e}),
+                });
+            }
+            CliResult::Branch(res) => match res {
+                Ok(v) => {
+                    let sid = v.get("session").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let events = v.get("events").and_then(|x| x.as_u64()).unwrap_or(0);
+                    self.state.toast("success", format!("{} → {sid} ({events} events)", t("Forked")));
+                    self.refresh_sessions(ctx);
+                }
+                Err(e) => self.state.toast("error", e),
+            },
+            CliResult::SkillsList(res) => {
+                self.skills.loading = false;
+                self.skills.loaded = true;
+                match res {
+                    Ok(v) => {
+                        self.skills.installed = v.get("skills").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        // Listing also refreshes the catalog search results (installed first).
+                        self.skills.results = self.skills.installed.iter().map(|s| {
+                            let mut o = s.clone();
+                            o["source"] = json!("installed");
+                            o["installed"] = json!(true);
+                            o
+                        }).collect();
+                        self.skills.error = None;
+                    }
+                    Err(e) => self.skills.error = Some(e),
+                }
+            }
+            CliResult::SkillsSearch { query, result } => {
+                self.skills.loading = false;
+                if self.skills.query == query {
+                    match result {
+                        Ok(v) => {
+                            self.skills.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.skills.error = None;
+                        }
+                        Err(e) => self.skills.error = Some(e),
+                    }
+                }
+            }
+            CliResult::SkillsChanged(res) => {
+                self.skills.loading = false;
+                match res {
+                    Ok(_) => {
+                        self.state.toast("success", t("Done"));
+                        self.load_skills(ctx);
+                    }
+                    Err(e) => self.state.toast("error", e),
+                }
+            }
+            CliResult::PluginsList(res) => {
+                self.plugins.loading = false;
+                self.plugins.loaded = true;
+                match res {
+                    Ok(v) => {
+                        self.plugins.installed = v.get("plugins").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.plugins.results = self.plugins.installed.clone();
+                        self.plugins.error = None;
+                    }
+                    Err(e) => self.plugins.error = Some(e),
+                }
+            }
+            CliResult::PluginsSearch { query, result } => {
+                self.plugins.loading = false;
+                if self.plugins.query == query {
+                    match result {
+                        Ok(v) => {
+                            self.plugins.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.plugins.error = None;
+                        }
+                        Err(e) => self.plugins.error = Some(e),
+                    }
+                }
+            }
+            CliResult::PluginsChanged(res) => {
+                self.plugins.loading = false;
+                match res {
+                    Ok(_) => {
+                        self.state.toast("success", t("Done"));
+                        self.load_plugins(ctx);
+                    }
+                    Err(e) => self.state.toast("error", e),
+                }
+            }
+            CliResult::FetchModels { seq, result } => {
+                if let Some(d) = self.profile_draft.as_mut() {
+                    if d.models_seq == seq {
+                        d.models_loading = false;
+                        match result {
+                            Ok(v) => {
+                                let models: Vec<String> = v
+                                    .get("models")
+                                    .and_then(|m| m.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|m| {
+                                                m.get("id")
+                                                    .and_then(|x| x.as_str())
+                                                    .or_else(|| m.as_str())
+                                                    .map(str::to_string)
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let n = models.len();
+                                d.models = models;
+                                d.error = if n == 0 { Some(t("Fetch failed")) } else { None };
+                                if n > 0 {
+                                    self.state.toast("success", tv("{n} model(s) fetched", &[("n", &n.to_string())]));
+                                }
+                            }
+                            Err(e) => d.error = Some(e),
+                        }
+                    }
+                }
+            }
+            CliResult::QuickSearch { seq, files, symbols, indexed, error } => {
+                self.quick.loading = false;
+                if self.quick.open && self.quick.seq == seq {
+                    if let Some(f) = files {
+                        self.quick.files = f;
+                    }
+                    if let Some(s) = symbols {
+                        self.quick.symbols = s;
+                    }
+                    if let Some(i) = indexed {
+                        self.quick.indexed = Some(i);
+                        self.search.indexed = Some(i);
+                    }
+                    self.quick.error = error;
+                    let n = self.quick.files.len() + self.quick.symbols.len();
+                    self.quick.active = if n == 0 { 0 } else { self.quick.active.min(n - 1) };
+                }
+            }
+            CliResult::FileSearch { seq, query, result } => {
+                self.quick.loading = false;
+                self.search.loading = false;
+                if (self.quick.open && self.quick.seq == seq) || self.search.seq == seq {
+                    match result {
+                        Ok(v) => {
+                            let files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.quick.indexed = v.get("indexed").and_then(|x| x.as_u64());
+                            self.search.indexed = self.quick.indexed;
+                            self.quick.error = None;
+                            self.quick.files = files.clone();
+                            if self.search.query == query {
+                                self.search.file_results = files;
+                                self.search.error = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.quick.error = Some(e.clone());
+                            self.search.error = Some(e);
+                        }
+                    }
+                    self.quick.active = self.quick.active.min(self.quick.files.len().saturating_sub(1));
+                }
+            }
+            CliResult::SymbolSearch { seq, query, result } => {
+                self.quick.loading = false;
+                self.search.loading = false;
+                if (self.quick.open && self.quick.seq == seq) || self.search.seq == seq {
+                    match result {
+                        Ok(v) => {
+                            let syms = v.get("symbols").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.quick.indexed = v.get("indexed").and_then(|x| x.as_u64());
+                            self.search.indexed = self.quick.indexed;
+                            self.quick.error = None;
+                            self.quick.symbols = syms.clone();
+                            if self.search.query == query {
+                                self.search.symbol_results = syms;
+                                self.search.error = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.quick.error = Some(e.clone());
+                            self.search.error = Some(e);
+                        }
+                    }
+                    self.quick.active = self.quick.active.min(self.quick.symbols.len().saturating_sub(1));
+                }
+            }
+            CliResult::ContentSearch { seq, query, result } => {
+                self.search.loading = false;
+                if self.search.seq == seq {
+                    match result {
+                        Ok(v) => {
+                            self.search.content_results = v.get("matches").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.search.content_truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+                            self.search.content_files_scanned = v.get("files_scanned").and_then(|x| x.as_u64()).unwrap_or(0);
+                            self.search.error = None;
+                        }
+                        Err(e) => {
+                            self.search.content_results.clear();
+                            self.search.error = Some(e);
+                        }
+                    }
+                    let _ = query;
+                }
+            }
+            CliResult::SessionSearch { seq, query, result } => {
+                self.search.loading = false;
+                if self.search.seq == seq {
+                    match result {
+                        Ok(v) => {
+                            self.search.session_results = v.get("hits").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.search.error = None;
+                        }
+                        Err(e) => {
+                            self.search.session_results.clear();
+                            self.search.error = Some(e);
+                        }
+                    }
+                    let _ = query;
+                }
+            }
+            CliResult::GitDiff { scope, result } => {
+                self.changes.loading = false;
+                if self.changes.scope == scope {
+                    match result {
+                        Ok(v) => {
+                            self.changes.files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.changes.truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+                            self.changes.error = None;
+                        }
+                        Err(e) => self.changes.error = Some(e),
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    // ------------------------------------------------------------------ search / quick open / changes
+
+    fn ensure_file_index(&mut self, root: &Path) -> Arc<SharedIndex> {
+        if let Some((r, idx)) = &self.file_index {
+            if r == root {
+                return idx.clone();
+            }
+        }
+        let idx = Arc::new(SharedIndex::with_watch(root));
+        self.file_index = Some((root.to_path_buf(), idx.clone()));
+        idx
+    }
+
+    fn ensure_symbol_index(&mut self, root: &Path) -> Arc<SharedSymbolIndex> {
+        if let Some((r, idx)) = &self.symbol_index {
+            if r == root {
+                return idx.clone();
+            }
+        }
+        let idx = Arc::new(SharedSymbolIndex::with_watch(root));
+        self.symbol_index = Some((root.to_path_buf(), idx.clone()));
+        idx
+    }
+
+    pub fn run_quick_search(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.root_path.clone() else { return };
+        let q = self.quick.query.trim().to_string();
+        let at_prefix = q.starts_with('@');
+        let stripped = if at_prefix { q[1..].trim().to_string() } else { q.clone() };
+        let symbols_only = self.quick.symbols_only || at_prefix;
+        self.quick.seq += 1;
+        let seq = self.quick.seq;
+        self.quick.loading = true;
+        let want_files = !symbols_only;
+        let min_symbols = if symbols_only { 1 } else { 2 };
+        let want_symbols = stripped.chars().count() >= min_symbols;
+        if !want_files {
+            self.quick.files.clear();
+        }
+        if !want_symbols {
+            self.quick.symbols.clear();
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let fidx = if want_files { Some(self.ensure_file_index(&root)) } else { None };
+        let sidx = if want_symbols { Some(self.ensure_symbol_index(&root)) } else { None };
+        rpc::spawn_work(&ctx, tx, move || {
+            let mut indexed: Option<u64> = None;
+            let files = fidx.map(|idx| {
+                let (fs, n) = idx.search(&q, 80);
+                indexed = Some(n as u64);
+                fs.iter().map(|m| json!({"path": m.path, "score": m.score, "indices": m.matched_indices})).collect::<Vec<Value>>()
+            });
+            let symbols = sidx.map(|idx| {
+                let (ss, n) = idx.search(&stripped, 40);
+                if indexed.is_none() {
+                    indexed = Some(n as u64);
+                }
+                ss.iter().map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col})).collect::<Vec<Value>>()
+            });
+            CliResult::QuickSearch { seq, files, symbols, indexed, error: None }
+        });
+    }
+
+    pub fn open_quick(&mut self, open: bool, symbols_only: bool) {
+        self.quick.open = open;
+        if open {
+            self.quick.symbols_only = symbols_only;
+            self.quick.active = 0;
+            self.quick.focus = true;
+            self.quick.last_change = Some(Instant::now() - Duration::from_secs(1));
+            self.quick.pending = true;
+        }
+    }
+
+    pub fn run_search(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.root_path.clone() else { return };
+        let tab = self.search.tab;
+        let query = self.search.query.trim().to_string();
+        let cquery = self.search.content_query.trim().to_string();
+        self.search.seq += 1;
+        let seq = self.search.seq;
+        self.search.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        match tab {
+            0 => {
+                let idx = self.ensure_file_index(&root);
+                let q = query.clone();
+                rpc::spawn_work(&ctx, tx, move || {
+                    let (files, indexed) = idx.search(&q, 80);
+                    let list: Vec<Value> = files.iter().map(|m| json!({"path": m.path, "score": m.score, "indices": m.matched_indices})).collect();
+                    CliResult::FileSearch { seq, query: q, result: Ok(json!({"files": list, "indexed": indexed})) }
+                });
+            }
+            1 => {
+                let sidx = self.ensure_symbol_index(&root);
+                let q = query.clone();
+                rpc::spawn_work(&ctx, tx, move || {
+                    let (syms, indexed) = sidx.search(&q, 50);
+                    let list: Vec<Value> = syms
+                        .iter()
+                        .map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col}))
+                        .collect();
+                    CliResult::SymbolSearch { seq, query: q, result: Ok(json!({"symbols": list, "indexed": indexed})) }
+                });
+            }
+            2 => {
+                let q = query.clone();
+                rpc::spawn_work(&ctx, tx, move || {
+                    let hits = tessera_workspace::sessions::search_sessions(&root, &q, 50);
+                    CliResult::SessionSearch { seq, query: q, result: Ok(json!({"hits": hits})) }
+                });
+            }
+            _ => {
+                let q = cquery.clone();
+                let cs = self.search.case_sensitive;
+                let regex = self.search.regex;
+                rpc::spawn_work(&ctx, tx, move || {
+                    if q.is_empty() {
+                        let r: Result<Value, String> = Ok(json!({"matches": [], "truncated": false, "files_scanned": 0}));
+                        return CliResult::ContentSearch { seq, query: q, result: r };
+                    }
+                    let res = tessera_workspace::index::search_content(&root, &q, cs, regex, 200).map(|r| {
+                        let matches: Vec<Value> = r.matches.iter().map(|m| json!({"path": m.path, "line": m.line, "col": m.col, "preview": m.preview})).collect();
+                        json!({"matches": matches, "truncated": r.truncated, "files_scanned": r.files_scanned})
+                    });
+                    CliResult::ContentSearch { seq, query: q, result: res }
+                });
+            }
+        }
+    }
+
+    pub fn refresh_changes(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.root_path.clone() else { return };
+        let scope = self.changes.scope.clone();
+        self.changes.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            CliResult::GitDiff { scope: scope.clone(), result: Ok(crate::diff::git_diff_in(&root, Some(&scope))) }
+        });
+    }
+
+    // ------------------------------------------------------------------ skills / plugins
+
+    pub fn load_skills(&mut self, ctx: &egui::Context) {
+        self.skills.loading = true;
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tessera_workspace::config_dir();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let list = tessera_workspace::skills::list_installed(&root, &cfg);
+            CliResult::SkillsList(serde_json::to_value(json!({"skills": list})).map_err(|e| e.to_string()))
+        });
+    }
+
+    pub fn search_skills(&mut self, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tessera_workspace::config_dir();
+        let q = self.skills.query.clone();
+        self.skills.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tessera_workspace::skills::search(&root, &cfg, &q);
+            CliResult::SkillsSearch { query: q, result: serde_json::to_value(json!({"results": res})).map_err(|e| e.to_string()) }
+        });
+    }
+
+    pub fn skill_action(&mut self, name: Option<&str>, path: Option<&str>, url: Option<&str>, remove: bool, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tessera_workspace::config_dir();
+        let name = name.map(str::to_string);
+        let path = path.map(str::to_string);
+        let url = url.map(str::to_string);
+        self.skills.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = if remove {
+                tessera_workspace::skills::remove(&root, &cfg, name.as_deref().unwrap_or("")).map(|_| json!({}))
+            } else {
+                tessera_workspace::skills::install(&root, &cfg, name.as_deref(), path.as_deref(), url.as_deref()).map(|_| json!({}))
+            };
+            CliResult::SkillsChanged(res.map_err(|e| e.to_string()))
+        });
+    }
+
+    pub fn load_plugins(&mut self, ctx: &egui::Context) {
+        self.plugins.loading = true;
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tessera_workspace::config_dir();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let list = tessera_workspace::plugins::list(&root, &cfg);
+            CliResult::PluginsList(serde_json::to_value(json!({"plugins": list})).map_err(|e| e.to_string()))
+        });
+    }
+
+    pub fn search_plugins(&mut self, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tessera_workspace::config_dir();
+        let q = self.plugins.query.clone();
+        self.plugins.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tessera_workspace::plugins::search(&root, &cfg, &q);
+            CliResult::PluginsSearch { query: q, result: serde_json::to_value(json!({"results": res})).map_err(|e| e.to_string()) }
+        });
+    }
+
+    pub fn plugin_action(&mut self, verb: &str, name: &str, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tessera_workspace::config_dir();
+        let verb = verb.to_string();
+        let name = name.to_string();
+        self.plugins.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = match verb.as_str() {
+                "remove" => tessera_workspace::plugins::remove(&root, &cfg, &name).map(|_| json!({})),
+                "enable" => tessera_workspace::plugins::set_enabled(&cfg, &name, true).map(|_| json!({})),
+                "disable" => tessera_workspace::plugins::set_enabled(&cfg, &name, false).map(|_| json!({})),
+                _ => tessera_workspace::plugins::install(&root, &cfg, Some(&name), None, None).map(|_| json!({})),
+            };
+            CliResult::PluginsChanged(res.map_err(|e| e.to_string()))
+        });
+    }
+
+    // ------------------------------------------------------------------ terminal
+
+    pub fn terminal_toggle(&mut self) {
+        // A terminal editor tab exists → flip focus between it and the chat (VS Code style).
+        if self.tabs.iter().any(|t| t.kind == TabKind::Terminal) {
+            if self.active_tab == "terminal" {
+                self.active_tab = "agent".into();
+            } else {
+                self.set_active_tab("terminal");
+            }
+            return;
+        }
+        // Otherwise toggle the terminal dock at the bottom of the right panel.
+        self.terminal_open = !self.terminal_open;
+        if self.terminal_open {
+            self.right_open = true;
+            self.ensure_terminal_running();
+        }
+        self.save_settings();
+    }
+
+    pub fn ensure_terminal_running(&mut self) {
+        let running = self.terminal.shared.lock().map(|s| s.running).unwrap_or(false);
+        if !running && self.root_path.is_some() {
+            self.terminal_start();
+        }
+    }
+
+    pub fn terminal_start(&mut self) {
+        let Some(root) = self.root_path.clone() else {
+            self.terminal_error = Some("no workspace is open".into());
+            return;
+        };
+        self.terminal_error = None;
+        if let Err(e) = self.terminal.start(&root, None, None) {
+            self.terminal_error = Some(e.clone());
+            self.state.toast("error", tv("Terminal failed to start: {error}", &[("error", &e)]));
+        }
+    }
+
+    pub fn terminal_submit(&mut self) {
+        let line = self.terminal_input.trim_end().to_string();
+        if line.is_empty() {
+            return;
+        }
+        let running = self.terminal.shared.lock().unwrap().running;
+        if !running {
+            self.terminal_start();
+        }
+        if let Err(e) = self.terminal.write(&format!("{line}\n")) {
+            self.terminal_error = Some(e);
+            return;
+        }
+        self.terminal_history.push(line);
+        self.terminal_hist_idx = None;
+        self.terminal_input.clear();
+    }
+
+    pub fn poll_terminal(&mut self) -> bool {
+        let s = self.terminal.shared.lock().unwrap();
+        if s.seq != self.terminal_seq_seen || s.output.len() != self.terminal_output.len() {
+            self.terminal_seq_seen = s.seq;
+            self.terminal_output = s.output.clone();
+            self.terminal_error = None;
+        }
+        // Always report whether the shell is alive: the caller keeps a light repaint timer
+        // running while it is, so output that arrives asynchronously shows up promptly.
+        s.running
+    }
+
+    /// Copy text to the system clipboard (through egui's clipboard integration).
+    pub fn copy_text(&mut self, ctx: &egui::Context, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        ctx.copy_text(text.to_string());
+        self.state.toast("info", tv("Copied {text}", &[("text", text)]));
+    }
+}
+
+pub fn display_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+pub fn project_list(s: &str) -> Vec<String> {
+    s.split('\n').map(|x| x.trim()).filter(|x| !x.is_empty()).map(str::to_string).collect()
+}
+
+/// Trust / effective-config view shown in Settings → Workspace trust (port of the host's `trust_view`).
+pub fn trust_view(root: &Path) -> Value {
+    let config_dir = tessera_config::default_config_dir();
+    let eff = tessera_config::load_effective_in(root, &config_dir);
+    json!({
+        "root": display_path(root),
+        "config_dir": config_dir.display().to_string(),
+        "user_config_path": eff.user_config_path.display().to_string(),
+        "project_config_path": eff.project_config_path.display().to_string(),
+        "trusted": eff.trusted,
+        "project_config_loaded": eff.project_config_loaded,
+        "warnings": eff.warnings,
+        "effective": {
+            "provider": eff.config.provider,
+            "model": eff.config.model,
+            "planner_model": eff.config.planner_model,
+            "verifier_model": eff.config.verifier_model,
+            "policy_mode": eff.config.policy_mode,
+            "context_window": eff.config.context_window,
+            "plan_first": eff.config.plan_first,
+            "no_verify": eff.config.no_verify,
+            "scope_allow": eff.config.scope_allow,
+            "verify_commands": eff.verify_commands(),
+            "lsp_enabled": eff.config.lsp_enabled,
+        },
+    })
+}

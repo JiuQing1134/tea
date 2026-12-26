@@ -1,0 +1,315 @@
+//! Small vector icons painted directly with the egui painter (no image assets, no
+//! font dependencies). Every icon is authored on a 24×24 grid and scaled into the
+//! square `rect` passed by the caller.
+
+use eframe::egui::{emath::Rect, Color32, Painter, Pos2, Stroke};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Search,
+    Changes,
+    Files,
+    Debug,
+    Skills,
+    Prompts,
+    Plugins,
+    Settings,
+    PanelLeft,
+    PanelRight,
+    Terminal,
+    Plus,
+    Refresh,
+    Close,
+    Minimize,
+    Maximize,
+    Restore,
+    ChevronDown,
+    ChevronRight,
+    Back,
+    Folder,
+    File,
+    Chat,
+    Items,
+    Bell,
+    Trash,
+    Check,
+    Warn,
+    Info,
+    Send,
+    Stop,
+    Copy,
+    Edit,
+    Play,
+    Fork,
+    Rewind,
+    Sparkle,
+    Clock,
+    Shield,
+    Code,
+    Menu,
+    More,
+    Sliders,
+}
+
+fn at(rect: Rect, x: f32, y: f32) -> Pos2 {
+    rect.min + eframe::egui::vec2(x / 24.0 * rect.width(), y / 24.0 * rect.height())
+}
+
+fn seg(painter: &Painter, rect: Rect, pts: &[(f32, f32)], color: Color32, w: f32, closed: bool) {
+    let mut v: Vec<Pos2> = pts.iter().map(|&(x, y)| at(rect, x, y)).collect();
+    if closed {
+        if let Some(&first) = v.first() {
+            v.push(first);
+        }
+    }
+    painter.add(eframe::egui::Shape::line(v, Stroke::new(w, color)));
+}
+
+fn circle(painter: &Painter, rect: Rect, cx: f32, cy: f32, r: f32, fill: Option<Color32>, stroke: Option<(Color32, f32)>) {
+    let c = at(rect, cx, cy);
+    let rr = r / 24.0 * rect.width();
+    if let Some(f) = fill {
+        painter.circle_filled(c, rr, f);
+    }
+    if let Some((col, w)) = stroke {
+        let pts: Vec<Pos2> = (0..=28)
+            .map(|i| {
+                let a = i as f32 / 28.0 * std::f32::consts::TAU;
+                c + eframe::egui::vec2(a.cos() * rr, a.sin() * rr)
+            })
+            .collect();
+        painter.add(eframe::egui::Shape::line(pts, Stroke::new(w, col)));
+    }
+}
+
+fn boxr(painter: &Painter, rect: Rect, x0: f32, y0: f32, x1: f32, y1: f32, fill: Option<Color32>, stroke: Option<(Color32, f32)>, radius: f32) {
+    let r = eframe::egui::Rect::from_min_max(at(rect, x0, y0), at(rect, x1, y1));
+    let cr = eframe::egui::CornerRadius::same((radius / 24.0 * rect.width()).round().clamp(0.0, 255.0) as u8);
+    if let Some(f) = fill {
+        painter.rect_filled(r, cr, f);
+    }
+    if let Some((col, w)) = stroke {
+        painter.rect_stroke(r, cr, Stroke::new(w, col), eframe::egui::StrokeKind::Inside);
+    }
+}
+
+/// Paint `icon` inside `rect` (a square; the icon is centred and scaled to fit).
+pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let side = rect.width().min(rect.height());
+    let r = eframe::egui::Rect::from_center_size(rect.center(), eframe::egui::vec2(side, side));
+    let w = (side / 12.0).clamp(1.1, 1.9);
+    match icon {
+        Icon::Search => {
+            circle(painter, r, 10.5, 10.5, 6.0, None, Some((color, w)));
+            seg(painter, r, &[(15.2, 15.2), (20.0, 20.0)], color, w, false);
+        }
+        Icon::Changes => {
+            seg(painter, r, &[(6.0, 4.5), (6.0, 19.5)], color, w, false);
+            seg(painter, r, &[(12.0, 8.0), (19.0, 8.0)], color, w, false);
+            seg(painter, r, &[(15.5, 4.5), (15.5, 11.5)], color, w, false);
+            seg(painter, r, &[(12.0, 16.0), (19.0, 16.0)], color, w, false);
+            circle(painter, r, 6.0, 12.0, 2.0, Some(color), None);
+        }
+        Icon::Files | Icon::Folder => {
+            seg(painter, r, &[(3.5, 7.0), (3.5, 19.0), (20.5, 19.0), (20.5, 10.0), (11.5, 10.0), (9.5, 7.0)], color, w, true);
+        }
+        Icon::Debug => {
+            circle(painter, r, 12.0, 13.5, 4.8, None, Some((color, w)));
+            seg(painter, r, &[(12.0, 8.5), (12.0, 6.0)], color, w, false);
+            seg(painter, r, &[(10.0, 5.0), (12.0, 6.5), (14.0, 5.0)], color, w, false);
+            seg(painter, r, &[(7.2, 11.0), (4.0, 9.5)], color, w, false);
+            seg(painter, r, &[(16.8, 11.0), (20.0, 9.5)], color, w, false);
+            seg(painter, r, &[(7.2, 16.0), (4.5, 17.5)], color, w, false);
+            seg(painter, r, &[(16.8, 16.0), (19.5, 17.5)], color, w, false);
+            seg(painter, r, &[(12.0, 10.0), (12.0, 18.0)], color, w * 0.8, false);
+        }
+        Icon::Skills | Icon::Sparkle => {
+            seg(painter, r, &[(11.0, 3.5), (13.3, 9.7), (19.5, 12.0), (13.3, 14.3), (11.0, 20.5), (8.7, 14.3), (2.5, 12.0), (8.7, 9.7)], color, w, true);
+            circle(painter, r, 18.5, 5.5, 1.6, Some(color), None);
+        }
+        Icon::Prompts | Icon::Chat => {
+            seg(painter, r, &[(3.5, 5.0), (20.5, 5.0), (20.5, 16.5), (10.0, 16.5), (5.0, 20.5), (5.5, 16.5), (3.5, 16.5)], color, w, true);
+            seg(painter, r, &[(8.0, 9.5), (16.0, 9.5)], color, w, false);
+            seg(painter, r, &[(8.0, 13.0), (13.0, 13.0)], color, w, false);
+        }
+        Icon::Plugins => {
+            seg(painter, r, &[(9.0, 3.5), (9.0, 8.0)], color, w, false);
+            seg(painter, r, &[(15.0, 3.5), (15.0, 8.0)], color, w, false);
+            seg(painter, r, &[(6.5, 8.0), (17.5, 8.0), (17.5, 12.5), (14.5, 16.0), (9.5, 16.0), (6.5, 12.5)], color, w, true);
+            seg(painter, r, &[(12.0, 16.0), (12.0, 20.5)], color, w, false);
+        }
+        Icon::Settings => {
+            circle(painter, r, 12.0, 12.0, 3.2, None, Some((color, w)));
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                seg(painter, r, &[(12.0 + a.cos() * 6.0, 12.0 + a.sin() * 6.0), (12.0 + a.cos() * 9.0, 12.0 + a.sin() * 9.0)], color, w, false);
+            }
+            circle(painter, r, 12.0, 12.0, 6.0, None, Some((color, w)));
+        }
+        Icon::PanelLeft => {
+            boxr(painter, r, 3.5, 4.5, 20.5, 19.5, None, Some((color, w)), 3.0);
+            seg(painter, r, &[(9.5, 4.5), (9.5, 19.5)], color, w, false);
+        }
+        Icon::PanelRight => {
+            boxr(painter, r, 3.5, 4.5, 20.5, 19.5, None, Some((color, w)), 3.0);
+            seg(painter, r, &[(14.5, 4.5), (14.5, 19.5)], color, w, false);
+        }
+        Icon::Terminal => {
+            boxr(painter, r, 3.5, 5.0, 20.5, 19.0, None, Some((color, w)), 3.0);
+            seg(painter, r, &[(7.0, 10.0), (10.0, 12.5), (7.0, 15.0)], color, w, false);
+            seg(painter, r, &[(12.5, 15.0), (17.0, 15.0)], color, w, false);
+        }
+        Icon::Plus => {
+            seg(painter, r, &[(12.0, 5.0), (12.0, 19.0)], color, w, false);
+            seg(painter, r, &[(5.0, 12.0), (19.0, 12.0)], color, w, false);
+        }
+        Icon::Refresh => {
+            let pts: Vec<(f32, f32)> = (0..=22)
+                .map(|i| {
+                    let a = -0.35 + i as f32 / 22.0 * 5.2;
+                    (12.0 + a.cos() * 7.5, 12.0 + a.sin() * 7.5)
+                })
+                .collect();
+            seg(painter, r, &pts, color, w, false);
+            seg(painter, r, &[(19.0, 6.0), (19.5, 11.0), (14.6, 10.2)], color, w, false);
+        }
+        Icon::Close => {
+            seg(painter, r, &[(6.0, 6.0), (18.0, 18.0)], color, w, false);
+            seg(painter, r, &[(18.0, 6.0), (6.0, 18.0)], color, w, false);
+        }
+        Icon::Minimize => {
+            seg(painter, r, &[(6.0, 12.0), (18.0, 12.0)], color, w, false);
+        }
+        Icon::Maximize => {
+            boxr(painter, r, 6.0, 6.0, 18.0, 18.0, None, Some((color, w)), 1.5);
+        }
+        Icon::Restore => {
+            boxr(painter, r, 5.0, 8.0, 15.5, 18.5, None, Some((color, w)), 1.5);
+            seg(painter, r, &[(8.5, 8.0), (8.5, 5.5), (19.0, 5.5), (19.0, 15.5), (16.0, 15.5)], color, w, false);
+        }
+        Icon::ChevronDown => {
+            seg(painter, r, &[(6.5, 9.5), (12.0, 15.0), (17.5, 9.5)], color, w, false);
+        }
+        Icon::ChevronRight => {
+            seg(painter, r, &[(9.5, 6.5), (15.0, 12.0), (9.5, 17.5)], color, w, false);
+        }
+        Icon::Back => {
+            seg(painter, r, &[(14.5, 6.0), (8.5, 12.0), (14.5, 18.0)], color, w, false);
+        }
+        Icon::File => {
+            seg(painter, r, &[(6.5, 3.5), (14.0, 3.5), (18.0, 7.5), (18.0, 20.5), (6.5, 20.5)], color, w, true);
+            seg(painter, r, &[(14.0, 3.5), (14.0, 7.5), (18.0, 7.5)], color, w, false);
+        }
+        Icon::Items => {
+            seg(painter, r, &[(12.0, 3.5), (20.0, 8.0), (12.0, 12.5), (4.0, 8.0)], color, w, true);
+            seg(painter, r, &[(4.0, 12.5), (12.0, 17.0), (20.0, 12.5)], color, w, false);
+            seg(painter, r, &[(4.0, 16.5), (12.0, 21.0), (20.0, 16.5)], color, w, false);
+        }
+        Icon::Bell => {
+            seg(painter, r, &[(6.0, 16.5), (6.0, 11.0), (7.5, 7.5), (12.0, 5.5), (16.5, 7.5), (18.0, 11.0), (18.0, 16.5), (19.5, 18.5), (4.5, 18.5)], color, w, true);
+            seg(painter, r, &[(10.0, 21.0), (14.0, 21.0)], color, w, false);
+        }
+        Icon::Trash => {
+            seg(painter, r, &[(4.5, 7.0), (19.5, 7.0)], color, w, false);
+            seg(painter, r, &[(9.5, 7.0), (9.5, 4.8), (14.5, 4.8), (14.5, 7.0)], color, w, false);
+            seg(painter, r, &[(7.0, 7.0), (7.8, 19.5), (16.2, 19.5), (17.0, 7.0)], color, w, false);
+            seg(painter, r, &[(10.3, 10.5), (10.3, 16.0)], color, w, false);
+            seg(painter, r, &[(13.7, 10.5), (13.7, 16.0)], color, w, false);
+        }
+        Icon::Check => {
+            seg(painter, r, &[(5.0, 12.5), (9.5, 17.0), (19.0, 7.0)], color, w, false);
+        }
+        Icon::Warn => {
+            seg(painter, r, &[(12.0, 3.5), (2.5, 20.5), (21.5, 20.5)], color, w, true);
+            seg(painter, r, &[(12.0, 9.5), (12.0, 14.5)], color, w, false);
+            circle(painter, r, 12.0, 17.2, 0.7, Some(color), None);
+        }
+        Icon::Info => {
+            circle(painter, r, 12.0, 12.0, 8.5, None, Some((color, w)));
+            seg(painter, r, &[(12.0, 11.0), (12.0, 16.0)], color, w, false);
+            circle(painter, r, 12.0, 7.8, 0.7, Some(color), None);
+        }
+        Icon::Send => {
+            seg(painter, r, &[(12.0, 19.0), (12.0, 5.0)], color, w, false);
+            seg(painter, r, &[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)], color, w, false);
+        }
+        Icon::Stop => {
+            boxr(painter, r, 5.5, 5.5, 18.5, 18.5, Some(color), None, 2.5);
+        }
+        Icon::Copy => {
+            boxr(painter, r, 8.5, 8.5, 19.5, 19.5, None, Some((color, w)), 2.0);
+            seg(painter, r, &[(5.5, 15.5), (4.5, 15.5), (4.5, 4.5), (15.5, 4.5), (15.5, 5.5)], color, w, false);
+        }
+        Icon::Edit => {
+            seg(painter, r, &[(4.0, 20.0), (5.0, 15.5), (16.5, 4.0), (20.0, 7.5), (8.5, 19.0)], color, w, true);
+            seg(painter, r, &[(14.5, 6.0), (18.0, 9.5)], color, w, false);
+        }
+        Icon::Play => {
+            seg(painter, r, &[(8.0, 5.5), (18.0, 12.0), (8.0, 18.5)], color, w, true);
+        }
+        Icon::Fork => {
+            circle(painter, r, 6.5, 5.5, 2.2, None, Some((color, w)));
+            circle(painter, r, 6.5, 18.5, 2.2, None, Some((color, w)));
+            circle(painter, r, 17.5, 8.5, 2.2, None, Some((color, w)));
+            seg(painter, r, &[(6.5, 7.7), (6.5, 16.3)], color, w, false);
+            seg(painter, r, &[(6.5, 12.0), (10.5, 12.0), (14.5, 10.0), (15.3, 9.2)], color, w, false);
+        }
+        Icon::Rewind => {
+            let pts: Vec<(f32, f32)> = (0..=24)
+                .map(|i| {
+                    let a = -2.6 + i as f32 / 24.0 * 5.2;
+                    (12.0 + a.cos() * 7.5, 12.0 + a.sin() * 7.5)
+                })
+                .collect();
+            seg(painter, r, &pts, color, w, false);
+            seg(painter, r, &[(9.5, 3.8), (9.5, 8.0), (5.3, 8.0)], color, w, false);
+        }
+        Icon::Clock => {
+            circle(painter, r, 12.0, 12.0, 8.5, None, Some((color, w)));
+            seg(painter, r, &[(12.0, 7.5), (12.0, 12.0), (15.0, 13.8)], color, w, false);
+        }
+        Icon::Shield => {
+            seg(painter, r, &[(12.0, 3.0), (20.0, 6.0), (20.0, 12.0), (17.0, 17.0), (12.0, 21.0), (7.0, 17.0), (4.0, 12.0), (4.0, 6.0)], color, w, true);
+            seg(painter, r, &[(8.8, 12.2), (11.1, 14.5), (15.3, 10.1)], color, w, false);
+        }
+        Icon::Code => {
+            seg(painter, r, &[(8.5, 8.0), (4.5, 12.0), (8.5, 16.0)], color, w, false);
+            seg(painter, r, &[(15.5, 8.0), (19.5, 12.0), (15.5, 16.0)], color, w, false);
+            seg(painter, r, &[(13.5, 6.0), (10.5, 18.0)], color, w, false);
+        }
+        Icon::Menu => {
+            seg(painter, r, &[(4.5, 7.0), (19.5, 7.0)], color, w, false);
+            seg(painter, r, &[(4.5, 12.0), (19.5, 12.0)], color, w, false);
+            seg(painter, r, &[(4.5, 17.0), (19.5, 17.0)], color, w, false);
+        }
+        Icon::More => {
+            circle(painter, r, 6.0, 12.0, 1.3, Some(color), None);
+            circle(painter, r, 12.0, 12.0, 1.3, Some(color), None);
+            circle(painter, r, 18.0, 12.0, 1.3, Some(color), None);
+        }
+        Icon::Sliders => {
+            seg(painter, r, &[(4.0, 7.0), (11.0, 7.0)], color, w, false);
+            seg(painter, r, &[(16.0, 7.0), (20.0, 7.0)], color, w, false);
+            circle(painter, r, 13.5, 7.0, 2.2, None, Some((color, w)));
+            seg(painter, r, &[(4.0, 17.0), (6.0, 17.0)], color, w, false);
+            seg(painter, r, &[(11.0, 17.0), (20.0, 17.0)], color, w, false);
+            circle(painter, r, 8.5, 17.0, 2.2, None, Some((color, w)));
+        }
+    }
+}
+
+/// Paint the rounded "Tea" brand tile (size × size) with its top-left at `min`.
+pub fn brand_tile(painter: &Painter, min: Pos2, size: f32, pal: &crate::theme::Palette) {
+    let rect = eframe::egui::Rect::from_min_size(min, eframe::egui::vec2(size, size));
+    let cr = (size * 0.26).round() as u8;
+    painter.rect_filled(rect, cr, pal.brand_2);
+    painter.rect_filled(rect.shrink(1.0), cr.saturating_sub(1), pal.brand_1);
+    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, pal.brand_border), eframe::egui::StrokeKind::Inside);
+    painter.text(
+        rect.center() + eframe::egui::vec2(0.0, 0.5),
+        eframe::egui::Align2::CENTER_CENTER,
+        "Tea",
+        eframe::egui::FontId::proportional(size * 0.42),
+        pal.brand_ink,
+    );
+}

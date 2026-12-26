@@ -69,11 +69,8 @@ if [ "$AB_CODE" != "2" ]; then echo "ab without API key should exit 2, got $AB_C
 rm -rf "$TMPD"
 echo "cli smoke: ok"
 
-step "desktop frontend node --test"
-( cd apps/desktop && node --test 2>&1 | grep -E "^ℹ (tests|pass|fail)" )
-
-step "desktop host tests (scripts/test-host.sh)"
-( cd apps/desktop && bash scripts/test-host.sh 2>&1 | tail -3 )
+step "native desktop UI (tessera-native incl. headless egui UI flow)"
+( cargo test --offline -p tessera-native 2>&1 | grep -E "^test result|FAILED|panicked" | tail -3 )
 
 echo
 echo "RELEASE CHECK PASSED"

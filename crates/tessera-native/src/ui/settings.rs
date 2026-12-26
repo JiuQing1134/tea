@@ -1,0 +1,593 @@
+//! Settings hub overlay: category home + sub-pages (Appearance & language, Models &
+//! API provider profiles, New session settings, Workspace trust, Host/balance/session).
+
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder};
+use serde_json::Value;
+
+use crate::app::{NativeApp, ProfileDraft, SettingsPage};
+use crate::icons::{self, Icon};
+use crate::i18n::{self, t, tv, Lang};
+use crate::theme::{Palette, ThemeId};
+use crate::ui::Btn;
+
+fn page_title(p: SettingsPage) -> &'static str {
+    match p {
+        SettingsPage::Home => "Settings",
+        SettingsPage::Appearance => "Appearance & language",
+        SettingsPage::Providers => "Models & API",
+        SettingsPage::SessionDefaults => "New session settings",
+        SettingsPage::Trust => "Workspace trust & configuration",
+        SettingsPage::About => "Host, balance & session",
+    }
+}
+
+fn page_sub(p: SettingsPage) -> &'static str {
+    match p {
+        SettingsPage::Home => "",
+        SettingsPage::Appearance => "Theme palette and interface language",
+        SettingsPage::Providers => "OpenAI-compatible and Anthropic endpoints with their API keys",
+        SettingsPage::SessionDefaults => "Defaults applied when a new session starts",
+        SettingsPage::Trust => "Workspace trust, project configuration and effective settings",
+        SettingsPage::About => "Desktop host info, provider balance and the running session",
+    }
+}
+
+pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    if !app.settings_open {
+        return;
+    }
+    let pal = app.theme.palette();
+    let screen = ctx.content_rect();
+    let mut backdrop_clicked = false;
+    egui::Area::new(egui::Id::new("settings-backdrop")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 70));
+        if resp.clicked() {
+            backdrop_clicked = true;
+        }
+    });
+    if backdrop_clicked {
+        app.settings_open = false;
+        return;
+    }
+
+    let sheet_w = (screen.width() - 60.0).clamp(380.0, 940.0);
+    let sheet_h = (screen.height() - 90.0).clamp(340.0, 660.0).min(screen.height() - 30.0);
+    let pos = pos2((screen.center().x - sheet_w / 2.0).max(12.0), (screen.center().y - sheet_h / 2.0).max(44.0));
+    let page = if app.settings_page == SettingsPage::Home { SettingsPage::Appearance } else { app.settings_page };
+    egui::Area::new(egui::Id::new("settings-sheet")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_XXL))
+            .inner_margin(Margin::same(0))
+            .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: pal.shadow_color() })
+            .show(ui, |ui| {
+                ui.set_width(sheet_w);
+                ui.set_min_height(sheet_h);
+                ui.set_max_height(sheet_h);
+                let origin = ui.cursor().min;
+                let total = Rect::from_min_size(origin, vec2(sheet_w, sheet_h));
+                // Left nav column (settings categories, like a sidebar).
+                let nav_w = 224.0_f32.min(sheet_w * 0.38);
+                let nav_rect = Rect::from_min_max(total.min, pos2(total.left() + nav_w, total.bottom()));
+                let content_rect = Rect::from_min_max(pos2(nav_rect.right(), total.top()), total.max);
+                let nav_cr = CornerRadius { nw: crate::ui::R_XXL, ne: 0, sw: crate::ui::R_XXL, se: 0 };
+                ui.painter().rect_filled(nav_rect, nav_cr, pal.surface_2);
+                ui.painter().rect_filled(Rect::from_min_max(pos2(nav_rect.right() - 1.0, nav_rect.top() + 16.0), pos2(nav_rect.right(), nav_rect.bottom() - 16.0)), 0.0, pal.border);
+                ui.scope_builder(UiBuilder::new().max_rect(nav_rect.shrink2(vec2(10.0, 14.0))), |ui| {
+                    draw_nav(app, ui, page);
+                });
+                // Right content: page header + scrollable body.
+                let cr = content_rect.shrink2(vec2(22.0, 16.0));
+                ui.scope_builder(UiBuilder::new().max_rect(cr).layout(Layout::top_down(Align::Min)), |ui| {
+                    ui.set_width(cr.width());
+                    ui.set_max_height(cr.height());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(t(page_title(page))).size(16.5).color(pal.text).strong());
+                            if !page_sub(page).is_empty() {
+                                ui.label(RichText::new(t(page_sub(page))).size(11.5).color(pal.muted));
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if crate::ui::icon_button(ui, pal, Icon::Close, 26.0, false, t("Close")).clicked() {
+                                app.settings_open = false;
+                            }
+                            if crate::ui::icon_button(ui, pal, Icon::Refresh, 26.0, false, t("Refresh")).clicked() {
+                                app.refresh_profiles();
+                                app.refresh_trust();
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let h = ui.available_height().max(40.0);
+                    ScrollArea::vertical().id_salt(("settings-scroll", page_title(page))).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                        match page {
+                            SettingsPage::Appearance => appearance(app, ui, ctx),
+                            SettingsPage::Providers => providers(app, ui, ctx),
+                            SettingsPage::SessionDefaults => session_defaults(app, ui),
+                            SettingsPage::Trust => trust(app, ui),
+                            SettingsPage::About => about(app, ui, ctx),
+                            SettingsPage::Home => appearance(app, ui, ctx),
+                        }
+                    });
+                });
+            });
+    });
+}
+
+/// Left-hand category list inside the settings sheet (mirrors a sidebar: back + pages).
+fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
+    let pal = app.theme.palette();
+    ui.set_width(ui.available_width());
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        let w = ui.available_width();
+        // Back row (returns to the app)
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), pal.surface_3);
+        }
+        icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(15.0, 15.0)), Icon::Back, if resp.hovered() { pal.text } else { pal.text_2 });
+        ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, t("Back"), FontId::proportional(13.0), if resp.hovered() { pal.text } else { pal.text_2 });
+        if resp.clicked() {
+            app.settings_open = false;
+        }
+        ui.add_space(10.0);
+        let items: [(SettingsPage, Icon, &str); 5] = [
+            (SettingsPage::Appearance, Icon::Sparkle, "Appearance & language"),
+            (SettingsPage::Providers, Icon::Settings, "Models & API"),
+            (SettingsPage::SessionDefaults, Icon::Sliders, "New session settings"),
+            (SettingsPage::Trust, Icon::Shield, "Workspace trust & configuration"),
+            (SettingsPage::About, Icon::Info, "Host, balance & session"),
+        ];
+        for (p, icon, label) in items {
+            let active = page == p;
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
+            let fill = if active {
+                pal.selected
+            } else if resp.hovered() {
+                pal.surface_3
+            } else {
+                Color32::TRANSPARENT
+            };
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
+            }
+            let fg = if active { pal.primary_ink } else if resp.hovered() { pal.text } else { pal.text_2 };
+            icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)), icon, fg);
+            ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, crate::ui::truncate(&t(label), 26), FontId::proportional(13.0), if active { pal.primary_ink } else { pal.text });
+            if resp.clicked() && !active {
+                app.settings_page = p;
+                if p == SettingsPage::Providers {
+                    app.refresh_profiles();
+                    app.profile_draft = None;
+                }
+                if p == SettingsPage::Trust {
+                    app.refresh_trust();
+                }
+            }
+            ui.add_space(2.0);
+        }
+    });
+}
+
+fn section(pal: &Palette, ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_XL)).inner_margin(Margin::same(14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.label(RichText::new(t(title)).size(12.5).color(pal.text).strong());
+            ui.add_space(6.0);
+            add(ui);
+        });
+    });
+    ui.add_space(8.0);
+}
+
+fn appearance(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    let current = app.theme;
+    let mut pick: Option<ThemeId> = None;
+    section(pal, ui, "Theme", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for th in ThemeId::ALL {
+                let p = th.palette();
+                let active = current == th;
+                let (fill, fg, border) = if active { (pal.primary_soft, pal.primary_ink, pal.primary_soft_2) } else { (pal.surface_2, pal.text_2, pal.border) };
+                let btn = egui::Button::new(RichText::new(format!("{}  {}", if active { "●" } else { "○" }, t(th.label_key()))).size(12.5).color(fg))
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(0.0, 28.0));
+                let resp = ui.add(btn);
+                // colour swatch next to the label
+                let sw = Rect::from_center_size(pos2(resp.rect.left() + 14.0, resp.rect.center().y), vec2(10.0, 10.0));
+                ui.painter().circle_filled(sw.center(), 5.0, p.canvas);
+                ui.painter().circle_stroke(sw.center(), 5.0, Stroke::new(1.5_f32, p.primary));
+                if resp.clicked() && !active {
+                    pick = Some(th);
+                }
+            }
+        });
+        ui.label(RichText::new(t("Color themes apply instantly and are remembered on this device.")).size(11.0).color(pal.muted));
+    });
+    if let Some(th) = pick {
+        app.set_theme(th, ctx);
+    }
+    let pal = app.theme.palette();
+    let cur_lang = i18n::lang();
+    section(pal, ui, "Language", |ui| {
+        let mut selected = cur_lang;
+        egui::ComboBox::from_id_salt("settings-lang").selected_text(RichText::new(cur_lang.label()).size(12.5).color(pal.text)).width(200.0).show_ui(ui, |ui| {
+            for l in Lang::ALL {
+                if ui.selectable_label(l == cur_lang, l.label()).clicked() {
+                    selected = l;
+                }
+            }
+        });
+        ui.label(RichText::new("简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch").size(11.0).color(pal.muted));
+        if selected != cur_lang {
+            app.set_lang(selected, ctx);
+        }
+    });
+    let _ = icons::Icon::Info;
+}
+
+fn providers(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    if app.profile_draft.is_some() {
+        profile_editor(app, ui, ctx);
+        return;
+    }
+    let profiles = app.profiles.clone();
+    section(pal, ui, "Saved providers", |ui| {
+        if profiles.is_empty() {
+            ui.label(RichText::new(t("No providers yet. Add one to use OpenAI / Anthropic endpoints with your own API key.")).size(12.0).color(pal.muted));
+        }
+        let mut edit: Option<ProfileDraft> = None;
+        let mut del: Option<String> = None;
+        for p in &profiles {
+            let kind = if p.kind == "anthropic" { "Anthropic Messages" } else { "OpenAI-compatible" };
+            egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_LG)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&p.name).size(13.0).color(pal.text).strong());
+                        crate::ui::pill(ui, pal, kind, pal.primary_ink, pal.primary_soft, pal.primary_soft_2);
+                        ui.label(RichText::new(format!("{}: {}", t("API Key"), if p.has_key { p.key_hint.clone() } else { t("No API key saved").to_string() })).size(10.5).color(pal.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if crate::ui::icon_button(ui, pal, Icon::Trash, 22.0, false, t("Delete")).clicked() {
+                                del = Some(p.id.clone());
+                            }
+                            if crate::ui::icon_button(ui, pal, Icon::Edit, 22.0, false, t("Edit")).clicked() {
+                                edit = Some(ProfileDraft::from_view(p));
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(crate::ui::truncate(&p.base_url, 70)).font(FontId::monospace(10.5)).color(pal.text_2));
+                    if !p.model.is_empty() {
+                        ui.label(RichText::new(format!("{}: {}", t("Default model"), p.model)).size(10.5).color(pal.muted));
+                    }
+                });
+            });
+            ui.add_space(5.0);
+        }
+        if let Some(d) = edit {
+            app.profile_draft = Some(d);
+        }
+        if let Some(id) = del {
+            app.delete_profile(&id);
+        }
+        ui.add_space(4.0);
+        if crate::ui::text_button(ui, pal, &format!("+ {}", t("Add provider")), Btn::Primary, true).clicked() {
+            app.profile_draft = Some(ProfileDraft::blank());
+        }
+    });
+    section(pal, ui, "Providers", |ui| {
+        ui.label(RichText::new(t("Saved profiles are used from the composer model button; the API key is passed to the sidecar through its environment only (never on the command line).")).size(11.5).color(pal.muted));
+        ui.label(RichText::new(format!("{}: {}", t("Stored at"), app.providers_path)).font(FontId::monospace(10.5)).color(pal.muted));
+    });
+    let _ = ctx;
+}
+
+fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    let Some(draft) = app.profile_draft.as_mut() else { return };
+    let mut save = false;
+    let mut cancel = false;
+    let mut fetch = false;
+    let mut preset: Option<&'static str> = None;
+    let mut chosen_model: Option<String> = None;
+    ui.label(RichText::new(t(if draft.editing_id.is_some() { "Edit provider" } else { "Add provider" })).size(13.0).color(pal.text).strong());
+    ui.add_space(6.0);
+    egui::Grid::new("prov-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+        ui.label(RichText::new(t("Name")).size(12.0).color(pal.text_2));
+        ui.add(egui::TextEdit::singleline(&mut draft.name).hint_text(t("e.g. company account")).desired_width(360.0));
+        ui.end_row();
+        ui.label(RichText::new(t("Note")).size(12.0).color(pal.text_2));
+        ui.add(egui::TextEdit::singleline(&mut draft.note).desired_width(360.0));
+        ui.end_row();
+        ui.label(RichText::new(t("Website")).size(12.0).color(pal.text_2));
+        ui.add(egui::TextEdit::singleline(&mut draft.website).hint_text("https://…").desired_width(360.0));
+        ui.end_row();
+        ui.label(RichText::new(t("Upstream format")).size(12.0).color(pal.text_2));
+        ui.horizontal(|ui| {
+            let is_oai = draft.kind == "openai";
+            if ui.selectable_label(!is_oai, t("Anthropic Messages")).clicked() {
+                draft.kind = "anthropic".into();
+            }
+            if ui.selectable_label(is_oai, t("OpenAI-compatible (/chat/completions)")).clicked() {
+                draft.kind = "openai".into();
+                draft.auth = "bearer".into();
+            }
+        });
+        ui.end_row();
+        if draft.kind == "anthropic" {
+            ui.label(RichText::new("Auth").size(12.0).color(pal.text_2));
+            ui.horizontal(|ui| {
+                let xkey = draft.auth != "bearer";
+                if ui.selectable_label(xkey, "x-api-key").clicked() {
+                    draft.auth = "x-api-key".into();
+                }
+                if ui.selectable_label(!xkey, "Authorization: Bearer").clicked() {
+                    draft.auth = "bearer".into();
+                }
+            });
+            ui.end_row();
+        }
+        ui.label(RichText::new(t("Request URL")).size(12.0).color(pal.text_2));
+        ui.add(egui::TextEdit::singleline(&mut draft.base_url).hint_text("https://api.example.com/v1").desired_width(360.0).font(FontId::monospace(12.0)));
+        ui.end_row();
+        ui.label(RichText::new("API Key").size(12.0).color(pal.text_2));
+        ui.horizontal(|ui| {
+            let (hint, _) = (if draft.editing_id.is_some() { t("Saved ({hint}) — leave blank to keep") } else { t("sk-…") }, ());
+            let hint = hint.replace("{hint}", if draft.editing_id.is_some() { "••••" } else { "" });
+            let te = egui::TextEdit::singleline(&mut draft.api_key).password(!draft.show_key).hint_text(hint).desired_width(280.0).font(FontId::monospace(12.0));
+            ui.add(te);
+            if crate::ui::text_button(ui, pal, &t(if draft.show_key { "Hide key" } else { "Show key" }), Btn::Ghost, true).clicked() {
+                draft.show_key = !draft.show_key;
+            }
+        });
+        ui.end_row();
+        ui.label(RichText::new(t("Default model")).size(12.0).color(pal.text_2));
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut draft.model).desired_width(240.0).font(FontId::monospace(12.0)));
+            if crate::ui::text_button(ui, pal, &t("Fetch model list"), Btn::Soft, !draft.models_loading).clicked() {
+                fetch = true;
+            }
+            if draft.models_loading {
+                ui.spinner();
+                ui.label(RichText::new(t("Fetching models…")).size(11.0).color(pal.muted));
+            }
+        });
+        ui.end_row();
+    });
+    if let Some(err) = &draft.error {
+        ui.label(RichText::new(err).size(11.5).color(pal.danger));
+    }
+    if !draft.models.is_empty() {
+        ui.add_space(4.0);
+        ui.label(RichText::new(tv("{n} model(s) fetched", &[("n", &draft.models.len().to_string())])).size(11.0).color(pal.success));
+        ScrollArea::vertical().id_salt("fetched-models").max_height(110.0).show(ui, |ui| {
+            for m in draft.models.clone() {
+                if crate::ui::text_button(ui, pal, &m, Btn::Subtle, true).clicked() {
+                    chosen_model = Some(m);
+                }
+            }
+        });
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("Quick fill")).size(11.0).color(pal.muted));
+        for (label, id) in [("Anthropic", "anthropic"), ("OpenAI", "openai"), ("DeepSeek", "deepseek")] {
+            if crate::ui::text_button(ui, pal, label, Btn::Ghost, true).clicked() {
+                preset = Some(id);
+            }
+        }
+    });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if crate::ui::text_button(ui, pal, &t("Save provider"), Btn::Primary, true).clicked() {
+            save = true;
+        }
+        if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::Ghost, true).clicked() {
+            cancel = true;
+        }
+    });
+    // Apply deferred actions (avoid holding the &mut draft borrow).
+    if let Some(p) = preset {
+        if let Some(d) = app.profile_draft.as_mut() {
+            match p {
+                "anthropic" => {
+                    d.kind = "anthropic".into();
+                    d.auth = "x-api-key".into();
+                    d.base_url = "https://api.anthropic.com".into();
+                    if d.model.is_empty() {
+                        d.model = "claude-sonnet-4-5".into();
+                    }
+                }
+                "openai" => {
+                    d.kind = "openai".into();
+                    d.auth = "bearer".into();
+                    d.base_url = "https://api.openai.com/v1".into();
+                }
+                _ => {
+                    d.kind = "openai".into();
+                    d.auth = "bearer".into();
+                    d.base_url = "https://api.deepseek.com".into();
+                    if d.model.is_empty() {
+                        d.model = "deepseek-flash".into();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(m) = chosen_model {
+        if let Some(d) = app.profile_draft.as_mut() {
+            d.model = m;
+        }
+    }
+    if fetch {
+        app.fetch_models_for_draft(ctx);
+        // keep the just-set loading flag visible even though the draft was borrowed above
+        ctx.request_repaint();
+    }
+    if cancel {
+        app.profile_draft = None;
+    }
+    if save {
+        app.save_profile_draft(ctx);
+    }
+}
+
+fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
+    let pal = app.theme.palette();
+    section(pal, ui, "Policy", |ui| {
+        ui.horizontal(|ui| {
+            for (mode, label) in [("workspace-write", "Smart authorization"), ("read-only", "Read only"), ("full-access", "Full access")] {
+                let active = app.settings.policy_mode == mode;
+                if crate::ui::text_button(ui, pal, &t(label), if active { Btn::Soft } else { Btn::Ghost }, true).clicked() && !active {
+                    app.settings.policy_mode = mode.into();
+                }
+            }
+        });
+    });
+    section(pal, ui, "Plan", |ui| {
+        ui.checkbox(&mut app.settings.plan_first, RichText::new(t("Plan before acting (plan_first)")).size(12.0).color(pal.text));
+        ui.checkbox(&mut app.settings.verify_gate, RichText::new(t("Verify on stop (verify_gate)")).size(12.0).color(pal.text));
+    });
+    section(pal, ui, "Context window", |ui| {
+        ui.add(egui::TextEdit::singleline(&mut app.settings.context_window).hint_text(t("auto")).desired_width(160.0).font(FontId::monospace(12.0)));
+        ui.label(RichText::new(t("Optional — used when the composer model field is left empty.")).size(11.0).color(pal.muted));
+    });
+    section(pal, ui, "Provider", |ui| {
+        let mut options: Vec<(String, String)> = vec![("mock".into(), "Mock (no key)".into()), ("deepseek".into(), "DeepSeek".into()), ("openai-compatible".into(), "OpenAI-compatible".into()), ("anthropic".into(), "Anthropic".into())];
+        for p in &app.profiles {
+            options.push((format!("profile:{}", p.id), format!("{} · {}", p.name, if p.kind == "anthropic" { "Anthropic" } else { "OpenAI" })));
+        }
+        let cur = app.settings.provider.clone();
+        let mut next: Option<String> = None;
+        egui::ComboBox::from_id_salt("sd-provider").selected_text(RichText::new(options.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.clone()).unwrap_or_else(|| cur.clone())).size(12.0).color(pal.text)).width(300.0).show_ui(ui, |ui| {
+            for (v, l) in &options {
+                if ui.selectable_label(*v == cur, l).clicked() && *v != cur {
+                    next = Some(v.clone());
+                }
+            }
+        });
+        if let Some(v) = next {
+            crate::settings::set_provider(&mut app.settings, &v);
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Model")).size(12.0).color(pal.text_2));
+            ui.add(egui::TextEdit::singleline(&mut app.settings.model).desired_width(220.0).font(FontId::monospace(12.0)));
+        });
+        let _ = (pal.surface, Btn::Primary);
+    });
+    let _ = app.settings.save(&app.cfg_dir);
+    let _ = i18n::lang();
+}
+
+fn trust(app: &mut NativeApp, ui: &mut Ui) {
+    let pal = app.theme.palette();
+    match app.trust.clone() {
+        None => {
+            ui.label(RichText::new(t("Open a workspace folder first.")).size(12.0).color(pal.muted));
+        }
+        Some(tr) => {
+            let trusted = tr.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let root = tr.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            section(pal, ui, "Workspace", |ui| {
+                ui.label(RichText::new(&root).font(FontId::monospace(11.5)).color(pal.text));
+                ui.horizontal(|ui| {
+                    crate::ui::pill(ui, pal, &t(if trusted { "trusted" } else { "not trusted" }), if trusted { pal.success } else { pal.warning }, if trusted { pal.success_soft } else { pal.warning_soft }, pal.border);
+                    if crate::ui::text_button(ui, pal, &t("Trust workspace"), Btn::Primary, !trusted).clicked() {
+                        app.set_trust(true);
+                    }
+                    if crate::ui::text_button(ui, pal, &t("Revoke trust"), Btn::Ghost, trusted).clicked() {
+                        app.set_trust(false);
+                    }
+                });
+                if let Some(warn) = tr.get("warnings").and_then(|v| v.as_array()) {
+                    for w in warn {
+                        if let Some(s) = w.as_str() {
+                            ui.label(RichText::new(format!("⚠ {s}")).size(11.5).color(pal.warning));
+                        }
+                    }
+                }
+            });
+            if let Some(eff) = tr.get("effective") {
+                section(pal, ui, "Effective settings", |ui| {
+                    let ei = eff.as_object().cloned().unwrap_or_default();
+                    egui::Grid::new("trust-grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        for (k, v) in ei.iter() {
+                            let txt = match v {
+                                Value::String(s) => s.clone(),
+                                Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
+                                other => other.to_string(),
+                            };
+                            ui.label(RichText::new(k).size(11.5).color(pal.muted));
+                            ui.label(RichText::new(if txt.is_empty() { "—".into() } else { txt }).font(FontId::monospace(11.0)).color(pal.text_2));
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+        }
+    }
+}
+
+fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    section(pal, ui, "Host", |ui| {
+        ui.label(RichText::new(format!("Tessera {} · native Rust UI (egui) · {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)).size(12.0).color(pal.text));
+        let bin = tessera_host::sidecar::resolve_tessera_bin();
+        match &bin {
+            Ok(p) => ui.label(RichText::new(format!("sidecar: {}", p.display())).font(FontId::monospace(11.0)).color(pal.text_2)),
+            Err(e) => ui.label(RichText::new(format!("sidecar: {e}")).size(11.0).color(pal.danger)),
+        };
+    });
+    section(pal, ui, "Session", |ui| {
+        let st = &app.state;
+        ui.label(RichText::new(format!("{}{}", t("Connection"), format!(": {:?}", st.connection))).size(12.0).color(pal.text));
+        if let Some(sid) = &st.session_id {
+            ui.label(RichText::new(format!("session: {sid}")).font(FontId::monospace(11.0)).color(pal.text_2));
+        }
+        if !st.provider_name.is_empty() || !st.model_name.is_empty() {
+            ui.label(RichText::new(format!("{} · {}", st.provider_name, st.model_name)).size(12.0).color(pal.text_2));
+        }
+        if !st.is_busy() && st.connection == crate::state::Connection::Connected {
+            if crate::ui::text_button(ui, pal, &t("Stop session"), Btn::Danger, true).clicked() {
+                app.stop_session();
+                ctx.request_repaint();
+            }
+        } else if st.is_busy() {
+            ui.label(RichText::new(t("Tessera is working")).size(11.5).color(pal.muted));
+        } else {
+            ui.label(RichText::new(t("No session running.")).size(11.5).color(pal.muted));
+        }
+    });
+    section(pal, ui, "Balance", |ui| {
+        ui.horizontal(|ui| {
+            if crate::ui::text_button(ui, pal, &t("Refresh"), Btn::Ghost, !app.balance_loading).clicked() {
+                app.refresh_balance(ctx);
+            }
+            if app.balance_loading {
+                ui.spinner();
+            }
+        });
+        if let Some(b) = &app.balance {
+            let supported = b.get("supported").and_then(|v| v.as_bool()).unwrap_or(true);
+            if let Some(err) = b.get("error").and_then(|v| v.as_str()) {
+                if !err.is_empty() {
+                    ui.label(RichText::new(err).size(11.5).color(pal.warning));
+                }
+            }
+            if supported {
+                let text = serde_json::to_string(b).unwrap_or_default();
+                ui.label(RichText::new(crate::ui::truncate(&text, 220)).font(FontId::monospace(10.5)).color(pal.text_2));
+            }
+        } else {
+            ui.label(RichText::new(t("Balance not loaded yet.")).size(11.5).color(pal.muted));
+        }
+    });
+}

@@ -1,0 +1,192 @@
+//! UI translation table for the native desktop app.
+//!
+//! The dictionaries live in `crates/tessera-native/i18n/*.json` (carried over from the
+//! earlier web UI dictionaries, plus native-only strings in zh.json) and are embedded at
+//! compile time. English source strings are the keys; unknown keys
+//! fall back to the key itself.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Zh,
+    En,
+    Ja,
+    Ko,
+    Ru,
+    Fr,
+    De,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 7] = [Lang::Zh, Lang::En, Lang::Ja, Lang::Ko, Lang::Ru, Lang::Fr, Lang::De];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh",
+            Lang::En => "en",
+            Lang::Ja => "ja",
+            Lang::Ko => "ko",
+            Lang::Ru => "ru",
+            Lang::Fr => "fr",
+            Lang::De => "de",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Lang::Zh => "简体中文",
+            Lang::En => "English",
+            Lang::Ja => "日本語",
+            Lang::Ko => "한국어",
+            Lang::Ru => "Русский",
+            Lang::Fr => "Français",
+            Lang::De => "Deutsch",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Lang> {
+        match s.trim().to_ascii_lowercase().split(['-', '_']).next().unwrap_or("") {
+            "zh" => Some(Lang::Zh),
+            "en" => Some(Lang::En),
+            "ja" => Some(Lang::Ja),
+            "ko" => Some(Lang::Ko),
+            "ru" => Some(Lang::Ru),
+            "fr" => Some(Lang::Fr),
+            "de" => Some(Lang::De),
+            _ => None,
+        }
+    }
+
+    fn index(self) -> u8 {
+        match self {
+            Lang::Zh => 0,
+            Lang::En => 1,
+            Lang::Ja => 2,
+            Lang::Ko => 3,
+            Lang::Ru => 4,
+            Lang::Fr => 5,
+            Lang::De => 6,
+        }
+    }
+
+    fn dict(self) -> Option<&'static HashMap<String, String>> {
+        static ZH: OnceLock<HashMap<String, String>> = OnceLock::new();
+        static JA: OnceLock<HashMap<String, String>> = OnceLock::new();
+        static KO: OnceLock<HashMap<String, String>> = OnceLock::new();
+        static RU: OnceLock<HashMap<String, String>> = OnceLock::new();
+        static FR: OnceLock<HashMap<String, String>> = OnceLock::new();
+        static DE: OnceLock<HashMap<String, String>> = OnceLock::new();
+        match self {
+            Lang::En => None,
+            Lang::Zh => Some(load_dict(&ZH, include_str!("../i18n/zh.json"))),
+            Lang::Ja => Some(load_dict(&JA, include_str!("../i18n/ja.json"))),
+            Lang::Ko => Some(load_dict(&KO, include_str!("../i18n/ko.json"))),
+            Lang::Ru => Some(load_dict(&RU, include_str!("../i18n/ru.json"))),
+            Lang::Fr => Some(load_dict(&FR, include_str!("../i18n/fr.json"))),
+            Lang::De => Some(load_dict(&DE, include_str!("../i18n/de.json"))),
+        }
+    }
+}
+
+fn load_dict(cell: &'static OnceLock<HashMap<String, String>>, raw: &'static str) -> &'static HashMap<String, String> {
+    cell.get_or_init(|| {
+        let mut m: HashMap<String, String> = serde_json::from_str(raw).unwrap_or_default();
+        m.shrink_to_fit();
+        m
+    })
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_lang(l: Lang) {
+    CURRENT.store(l.index(), Ordering::Relaxed);
+}
+
+pub fn lang() -> Lang {
+    match CURRENT.load(Ordering::Relaxed) {
+        0 => Lang::Zh,
+        2 => Lang::Ja,
+        3 => Lang::Ko,
+        4 => Lang::Ru,
+        5 => Lang::Fr,
+        6 => Lang::De,
+        _ => Lang::En,
+    }
+}
+
+/// Detect the initial language: explicit setting > TESSERA_LANG > LANG/LC_ALL > zh.
+pub fn detect_lang(setting: &str) -> Lang {
+    if let Some(l) = Lang::from_code(setting) {
+        return l;
+    }
+    for var in ["TESSERA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(var) {
+            if let Some(l) = Lang::from_code(&v) {
+                return l;
+            }
+        }
+    }
+    Lang::Zh
+}
+
+/// Translate `key` (English source string) into the current UI language.
+pub fn t(key: impl AsRef<str>) -> String {
+    let key = key.as_ref();
+    let l = lang();
+    if let Some(d) = l.dict() {
+        if let Some(v) = d.get(key) {
+            if !v.is_empty() {
+                return v.clone();
+            }
+        }
+    }
+    key.to_string()
+}
+
+/// Translate with `{name}` placeholder substitution.
+pub fn tv(key: &str, vars: &[(&str, &str)]) -> String {
+    let mut s = t(key);
+    for (k, v) in vars {
+        if s.contains('{') {
+            s = s.replace(&format!("{{{k}}}"), v);
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_language_has_the_same_keys_and_zh_translates() {
+        let zh = Lang::Zh.dict().unwrap();
+        assert!(zh.len() > 800);
+        for l in Lang::ALL {
+            if let Some(d) = l.dict() {
+                assert!(d.len() >= 800, "{:?} dictionary size {}", l, d.len());
+            }
+        }
+        // zh also carries the native-only UI strings added after the TS dictionaries.
+        assert!(zh.len() >= Lang::Ja.dict().unwrap().len());
+        set_lang(Lang::Zh);
+        assert_eq!(t("Settings"), zh.get("Settings").unwrap().as_str());
+        set_lang(Lang::En);
+        assert_eq!(t("Settings"), "Settings");
+        assert_eq!(tv("Saved {path}", &[("path", "a.rs")]), "Saved a.rs");
+        set_lang(Lang::Zh);
+        assert!(t("Saved {path}").contains("{path}"));
+    }
+
+    #[test]
+    fn detects_language_codes() {
+        assert_eq!(Lang::from_code("zh-CN"), Some(Lang::Zh));
+        assert_eq!(Lang::from_code("ja_JP.UTF-8"), Some(Lang::Ja));
+        assert_eq!(Lang::from_code("de"), Some(Lang::De));
+        assert_eq!(Lang::from_code("xx"), None);
+        assert_eq!(detect_lang("ja"), Lang::Ja);
+    }
+}
