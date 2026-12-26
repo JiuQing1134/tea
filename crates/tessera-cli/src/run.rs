@@ -1783,6 +1783,47 @@ pub struct BalanceArgs {
 
 /// `tessera balance`: query the provider account balance (DeepSeek only).
 /// The API key stays in this process and is only sent to `api.deepseek.com`.
+/// `tessera models --kind openai|anthropic --base-url URL [--bearer]`:
+/// list the models an endpoint exposes (used by the desktop provider settings).
+/// The API key comes from the environment (`TESSERA_API_KEY`, or the provider's
+/// usual variable) and is never printed; errors go to stderr with exit code 2.
+pub async fn models(kind: String, base_url: String, bearer: bool) -> anyhow::Result<i32> {
+    let env_key = |names: &[&str]| -> String {
+        for n in names {
+            if let Ok(v) = std::env::var(n) {
+                if !v.trim().is_empty() {
+                    return v;
+                }
+            }
+        }
+        String::new()
+    };
+    let anthropic = matches!(kind.trim().to_ascii_lowercase().as_str(), "anthropic" | "claude");
+    let key = if anthropic {
+        env_key(&["TESSERA_API_KEY", "ANTHROPIC_API_KEY"])
+    } else {
+        env_key(&["TESSERA_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"])
+    };
+    let kind_norm = if anthropic { "anthropic".to_string() } else { "openai".to_string() };
+    match tessera_llm::list_models(&kind_norm, &base_url, &key, bearer).await {
+        Ok(models) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "kind": kind_norm,
+                    "base_url": base_url.trim().trim_end_matches('/'),
+                    "models": models,
+                })
+            );
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(2)
+        }
+    }
+}
+
 pub async fn balance(args: BalanceArgs) -> anyhow::Result<i32> {
     let cwd = match args.cwd.clone() {
         Some(c) => c,

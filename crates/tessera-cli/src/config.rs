@@ -63,7 +63,13 @@ impl AppConfig {
                 if key.is_empty() {
                     anyhow::bail!("missing API key: set TESSERA_API_KEY or ANTHROPIC_API_KEY");
                 }
-                Ok(Arc::new(AnthropicProvider::new(base, key)))
+                // TESSERA_ANTHROPIC_AUTH=bearer → `Authorization: Bearer` instead of
+                // `x-api-key` (relays / ANTHROPIC_AUTH_TOKEN-style gateways; set by the
+                // desktop host for provider profiles configured with Bearer auth).
+                let bearer = std::env::var("TESSERA_ANTHROPIC_AUTH")
+                    .map(|v| v.trim().eq_ignore_ascii_case("bearer"))
+                    .unwrap_or(false);
+                Ok(Arc::new(AnthropicProvider::new(base, key).with_bearer(bearer)))
             }
             other => anyhow::bail!(
                 "unknown provider `{other}` (use mock | deepseek | openai-compatible | anthropic)"

@@ -482,6 +482,38 @@ export interface ItemModalState {
   editing: Item | null;
 }
 
+/** Settings hub pages (hub → one page at a time; see Settings.tsx). */
+export type SettingsPage = 'home' | 'appearance' | 'providers' | 'session-defaults' | 'trust' | 'about';
+
+/** Saved provider profile as exposed to the UI (public view; the raw API key never crosses IPC). */
+export interface ProviderProfile {
+  id: string;
+  name: string;
+  note: string;
+  website: string;
+  /** Wire format: 'anthropic' (Messages API) or 'openai' (OpenAI-compatible /chat/completions). */
+  kind: 'anthropic' | 'openai' | string;
+  base_url: string;
+  /** Anthropic-style auth header: 'x-api-key' (default) or 'bearer'. OpenAI-compatible always uses Bearer. */
+  auth: string;
+  model: string;
+  has_key: boolean;
+  key_hint: string;
+}
+
+/** Draft of a provider profile sent to the host when saving (api_key may be empty to keep the saved key). */
+export interface ProviderDraft {
+  id?: string;
+  name: string;
+  note?: string;
+  website?: string;
+  kind: string;
+  base_url: string;
+  api_key?: string;
+  auth?: string;
+  model?: string;
+}
+
 export interface UIState {
   panel: SidebarPanel;
   /** Left contextual sidebar visible (persisted in the collapse map as `sidebar`). */
@@ -490,6 +522,12 @@ export interface UIState {
   rightTab: 'items' | 'activity';
   activityTab: ActivityTab;
   settingsOpen: boolean;
+  /** Active Settings hub page (reset to 'home' whenever Settings opens). */
+  settingsPage: SettingsPage;
+  /** Saved provider profiles (public views loaded from the host; never include raw keys). */
+  profiles: ProviderProfile[];
+  /** Profile id used by the running session (for the model button label / diffing); null for built-ins. */
+  activeProfileId: string | null;
   taskPopoverOpen: boolean;
   composerMode: ComposerMode;
   /** Selected item for Task-mode dispatch; null = default Inbox (backend auto-files). */
@@ -564,6 +602,11 @@ export interface HostBridge {
   trustStatus(): Promise<any>;
   trustSet(trusted: boolean): Promise<any>;
   providerBalance(): Promise<any>;
+  /** Provider profiles (Settings → 模型与 API): list/save/delete + model-list lookup. */
+  providersList(): Promise<{ profiles: ProviderProfile[]; path?: string }>;
+  providersSave(profile: ProviderDraft): Promise<{ profiles: ProviderProfile[]; saved_id: string }>;
+  providersDelete(id: string): Promise<{ profiles: ProviderProfile[] }>;
+  providersFetchModels(args: { id?: string; kind: string; base_url: string; auth?: string; api_key?: string }): Promise<{ models: Array<{ id: string; display_name?: string }> }>;
   // Fast search + Skills/Plugins catalogs (workspace-scoped host APIs).
   search_files(args: { query: string; limit?: number }): Promise<any>;
   search_content(args: { query: string; case_sensitive?: boolean; regex?: boolean; max_results?: number }): Promise<any>;

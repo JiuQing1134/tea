@@ -27,6 +27,23 @@ const PROVIDERS: Array<[string, string]> = [
   ['anthropic', 'Anthropic'],
 ];
 
+/** Display label of the provider the current session is running on (profile name when known). */
+function providerLabelOfActive(kind: string, profile: { name: string } | null): string {
+  return profile ? profile.name : providerDisplay(kind);
+}
+
+/** Map a profile kind (`openai` | `anthropic`) to the provider name the sidecar reports. */
+function kindToProvider(kind: string): string {
+  return kind === 'openai' ? 'openai-compatible' : kind;
+}
+
+/** True when a saved profile belongs to the provider kind the live session reports. */
+function profileMatchesProvider(profile: { kind: string } | null, activeProvider: string): boolean {
+  if (!profile) return false;
+  const k = kindToProvider(profile.kind);
+  return k === activeProvider || profile.kind === activeProvider;
+}
+
 function elapsedText(task: Task): string {
   if (task.duration_ms) return `${(task.duration_ms / 1000).toFixed(1)}s`;
   if (task.status === 'running' && task.started_at) {
@@ -268,6 +285,8 @@ const WorkspaceChip = memo(function WorkspaceChip() {
  */
 const ModelPicker = memo(function ModelPicker() {
   const o = useStore((s) => s.ui.options);
+  const profiles = useStore((s) => s.ui.profiles);
+  const activeProfileId = useStore((s) => s.ui.activeProfileId);
   const connection = useStore((s) => s.app.connection);
   const connecting = useStore((s) => s.ui.connecting);
   const providerName = useStore((s) => s.app.providerName);
@@ -294,13 +313,21 @@ const ModelPicker = memo(function ModelPicker() {
   }, [open]);
 
   const connected = connection === 'connected';
-  const activeProvider = providerName || o.provider;
-  const activeModel = modelName || o.model || defaultModelForProvider(activeProvider);
-  const selModel = o.model || defaultModelForProvider(o.provider);
-  const showProvider = connected ? activeProvider : o.provider;
-  const showModel = connected ? activeModel : selModel;
-  const needsBaseUrl = o.provider === 'openai-compatible' || o.provider === 'anthropic';
-  const differs = connected && (o.provider !== activeProvider || selModel !== activeModel);
+  // A saved provider profile (Settings → 模型与 API) is selected with `profile:<id>`.
+  const selProfile = o.provider.startsWith('profile:') ? profiles.find((p) => 'profile:' + p.id === o.provider) || null : null;
+  // Provider name the selected profile resolves to (openai → openai-compatible, anthropic → anthropic).
+  const selKind = kindToProvider(selProfile ? selProfile.kind : o.provider);
+  const profileDefault = selProfile ? selProfile.model || (selProfile.kind === 'anthropic' ? 'claude-sonnet-4-5' : defaultModelForProvider('deepseek')) : '';
+  const selDefault = selProfile ? profileDefault : defaultModelForProvider(o.provider);
+  const activeProvider = providerName || selKind;
+  const activeModel = modelName || o.model || selDefault;
+  const selModel = o.model || selDefault;
+  const showProvider = connected ? activeProvider : selKind;
+  const activeProfile = connected && activeProfileId ? profiles.find((p) => p.id === activeProfileId) || null : null;
+  const showProfile = connected ? (profileMatchesProvider(activeProfile, activeProvider) ? activeProfile : null) : selProfile;
+  const providerLabel = showProfile ? showProfile.name : providerDisplay(showProvider);
+  const needsBaseUrl = !selProfile && (o.provider === 'openai-compatible' || o.provider === 'anthropic');
+  const differs = connected && (selKind !== activeProvider || selModel !== activeModel);
   const policy = connected ? policyMode || o.policy_mode : o.policy_mode;
   const pricing = pricingFor(selModel);
   const ctxWindow = contextWindowFor(selModel);
@@ -314,8 +341,8 @@ const ModelPicker = memo(function ModelPicker() {
         type="button"
         className={`tb-chip model-pick${open ? ' active' : ''}`}
         data-action="model-picker"
-        data-provider={showProvider}
-        data-model={showModel}
+        data-provider={showProfile ? 'profile:' + showProfile.id : showProvider}
+        data-model={connected ? activeModel : selModel}
         title={t('Switch provider & model')}
         disabled={connecting}
         onClick={() => setOpen((v) => !v)}
@@ -324,9 +351,9 @@ const ModelPicker = memo(function ModelPicker() {
           <span className="mp-model">{t('Starting…')}</span>
         ) : (
           <>
-            <span className="mp-prov">{providerDisplay(showProvider)}</span>
+            <span className="mp-prov">{providerLabel}</span>
             <span className="mp-sep">·</span>
-            <span className="mp-model">{showModel}</span>
+            <span className="mp-model">{connected ? activeModel : selModel}</span>
           </>
         )}
         <ChevronDownIcon size={11} />
@@ -346,13 +373,22 @@ const ModelPicker = memo(function ModelPicker() {
                   {t(label)}
                 </option>
               ))}
+              {profiles.length ? (
+                <optgroup label={t('Saved providers')}>
+                  {profiles.map((p) => (
+                    <option key={p.id} value={`profile:${p.id}`}>
+                      {p.name}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
             </select>
             <input
               id="opt-model"
               data-opt="model"
               aria-label={t('Model')}
               value={o.model}
-              placeholder={defaultModelForProvider(o.provider)}
+              placeholder={selDefault}
               spellCheck={false}
               autoComplete="off"
               onChange={(e) => controller.setOption('model', e.target.value)}
@@ -370,6 +406,30 @@ const ModelPicker = memo(function ModelPicker() {
               autoComplete="off"
               onChange={(e) => controller.setOption('base_url', e.target.value)}
             />
+          ) : null}
+          {selProfile ? (
+            <div className="mp-profile" data-profile-note data-profile-id={selProfile.id}>
+              <div className="mp-profile-line">
+                <span className="mp-profile-label">{t('Endpoint')}</span>
+                <code className="mp-profile-url" title={selProfile.base_url}>{selProfile.base_url}</code>
+              </div>
+              <div className="mp-profile-foot">
+                <span className="mp-profile-key" data-profile-key={selProfile.has_key ? 'saved' : 'none'}>
+                  {selProfile.has_key ? t('API key saved ({hint})', { hint: selProfile.key_hint }) : t('No API key saved')}
+                </span>
+                <button
+                  type="button"
+                  className="link mp-settings-link"
+                  data-action="model-open-providers"
+                  onClick={() => {
+                    setOpen(false);
+                    controller.openSettings('providers');
+                  }}
+                >
+                  {t('Manage providers…')}
+                </button>
+              </div>
+            </div>
           ) : null}
           {pricing ? (
             <div className="mp-price" data-model-price>
@@ -392,7 +452,7 @@ const ModelPicker = memo(function ModelPicker() {
             <div className="mp-note" data-model-pending>
               <span>
                 {t('Current session uses {active}.', {
-                  active: `${providerDisplay(activeProvider)} · ${activeModel}`,
+                  active: `${providerLabelOfActive(activeProvider, activeProfile)} · ${activeModel}`,
                 })}
               </span>
               <div className="mp-note-actions">

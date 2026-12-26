@@ -278,6 +278,56 @@ function cloneJson(v) {
 export function createBrowserHost() {
   let root = DEMO_ROOT;
   let trusted = false;
+  // Provider profiles (Settings → 模型与 API) in the browser mock: kept in memory and
+  // persisted to localStorage so the form survives a reload. Keys are never shown raw
+  // (same public view contract as the Rust host's providers_list).
+  let providers = [];
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('tessera.browser.providers.v1') : null;
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) providers = parsed.filter((p) => p && p.id && p.name && p.base_url);
+  } catch {
+    providers = [];
+  }
+  const persistProviders = () => {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('tessera.browser.providers.v1', JSON.stringify(providers));
+    } catch {
+      /* ignore quota / privacy mode */
+    }
+  };
+  const maskKey = (key) => {
+    const k = String(key || '').trim();
+    if (!k) return '';
+    if (k.length <= 8) return '••••';
+    return `${k.slice(0, 3)}…${k.slice(-4)}`;
+  };
+  const publicProfile = (p) => ({
+    id: p.id,
+    name: p.name,
+    note: p.note || '',
+    website: p.website || '',
+    kind: p.kind,
+    base_url: p.base_url,
+    auth: p.auth,
+    model: p.model || '',
+    has_key: Boolean(String(p.api_key || '').trim()),
+    key_hint: maskKey(p.api_key),
+  });
+  const normKind = (k) => {
+    const v = String(k || '').trim().toLowerCase();
+    if (v === 'anthropic' || v === 'claude' || v === 'anthropic-messages') return 'anthropic';
+    if (v === '' || v === 'openai' || v === 'openai-compatible' || v === 'openai_compatible') return 'openai';
+    throw new Error(`unknown provider kind \`${k}\` (use openai | anthropic)`);
+  };
+  const normAuth = (kind, a) => (kind === 'anthropic' ? (String(a || '').trim().toLowerCase() === 'bearer' ? 'bearer' : 'x-api-key') : 'bearer');
+  const checkBaseUrl = (u) => {
+    const base = String(u || '').trim().replace(/\/+$/, '');
+    if (!base) throw new Error('base URL is required');
+    if (!/^https?:\/\//i.test(base)) throw new Error('base URL must start with http:// or https://');
+    if (/[\s\u0000-\u001f]/.test(base)) throw new Error('base URL must not contain whitespace or control characters');
+    return base;
+  };
   let sessions = [
     {
       session: 'ses_demo_a1b2c3',
@@ -658,6 +708,73 @@ export function createBrowserHost() {
           'Browser mock has no provider account. In the desktop host or CLI, `tessera balance` queries DeepSeek with TESSERA_API_KEY / DEEPSEEK_API_KEY.',
         transient: false,
       };
+    },
+    // --- provider profiles (mirrors the host's providers_* commands) ------------
+    async providersList() {
+      return { profiles: providers.map(publicProfile), path: '(browser mock — localStorage)' };
+    },
+    async providersSave(profile) {
+      const d = profile || {};
+      const name = String(d.name || '').trim();
+      if (!name) throw new Error('name is required');
+      const kind = normKind(d.kind);
+      const base_url = checkBaseUrl(d.base_url);
+      const auth = normAuth(kind, d.auth);
+      const idIn = String(d.id || '').trim();
+      const existing = providers.find((p) => p.id === idIn);
+      const id = existing ? idIn : `prv_mock_${Math.random().toString(36).slice(2, 8)}`;
+      const api_key = String(d.api_key || '').trim() || (existing ? existing.api_key : '');
+      const website = String(d.website || '').trim();
+      const next = {
+        id,
+        name,
+        note: String(d.note || '').trim(),
+        website: website && !/^https?:\/\//i.test(website) ? `https://${website}` : website,
+        kind,
+        base_url,
+        api_key,
+        auth,
+        model: String(d.model || '').trim(),
+      };
+      providers = existing ? providers.map((p) => (p.id === id ? next : p)) : [...providers, next];
+      persistProviders();
+      return { profiles: providers.map(publicProfile), saved_id: id };
+    },
+    async providersDelete(id) {
+      const before = providers.length;
+      providers = providers.filter((p) => p.id !== String(id || '').trim());
+      if (providers.length === before) throw new Error(`provider profile \`${id}\` not found`);
+      persistProviders();
+      return { profiles: providers.map(publicProfile) };
+    },
+    async providersFetchModels(args) {
+      const a = args || {};
+      const kind = normKind(a.kind);
+      checkBaseUrl(a.base_url);
+      let key = String(a.api_key || '').trim();
+      if (!key && a.id) {
+        const found = providers.find((p) => p.id === String(a.id));
+        key = found ? found.api_key : '';
+      }
+      if (!key) throw new Error('missing API key: enter the key first (or save it with the profile)');
+      await new Promise((r) => setTimeout(r, 250));
+      if (/fail|invalid|offline/i.test(String(a.base_url || ''))) {
+        throw new Error('mock: could not reach the endpoint (HTTP 401: invalid api key)');
+      }
+      const models =
+        kind === 'anthropic'
+          ? [
+              { id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' },
+              { id: 'claude-opus-5-6', display_name: 'Claude Opus 5.6' },
+              { id: 'claude-haiku-5-5', display_name: 'Claude Haiku 5.5' },
+            ]
+          : [
+              { id: 'deepseek-flash' },
+              { id: 'deepseek-v4-pro' },
+              { id: 'gpt-4o-mini' },
+              { id: 'gpt-6.3-astra' },
+            ];
+      return { kind, base_url: String(a.base_url || '').trim().replace(/\/+$/, ''), models };
     },
     // --- fast search -----------------------------------------------------------
     async search_files({ query = '', limit = 50 } = {}) {

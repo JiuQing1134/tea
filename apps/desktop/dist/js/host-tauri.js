@@ -25,6 +25,12 @@ export function createTauriHost(tauri) {
     trustStatus: () => invoke('trust_status'),
     trustSet: (trusted) => invoke('trust_set', { trusted }),
     providerBalance: () => invoke('provider_balance'),
+    // Provider profiles (Settings → 模型与 API): saved OpenAI-compatible / Anthropic endpoints.
+    // The host returns public views only (has_key / key_hint); the raw key never crosses IPC.
+    providersList: () => invoke('providers_list'),
+    providersSave: (profile) => invoke('providers_save', { profile }),
+    providersDelete: (id) => invoke('providers_delete', { id }),
+    providersFetchModels: (args) => invoke('providers_fetch_models', { args }),
     // Fast search + Skills/Plugins catalog (Rust host commands; see host-browser.js for mock equivalents).
     search_files: (args) => call('search_files', args),
     search_content: (args) => call('search_content', args),

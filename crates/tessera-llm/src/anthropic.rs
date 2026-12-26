@@ -233,6 +233,9 @@ fn parse_usage(u: &Value) -> Usage {
 pub struct AnthropicProvider {
     base_url: String,
     api_key: String,
+    /// Send `Authorization: Bearer <key>` instead of `x-api-key` (for relays and
+    /// Anthropic-compatible gateways that expect ANTHROPIC_AUTH_TOKEN-style auth).
+    auth_bearer: bool,
     client: reqwest::Client,
 }
 
@@ -243,7 +246,13 @@ impl AnthropicProvider {
             .timeout(Duration::from_secs(600))
             .build()
             .unwrap_or_default();
-        Self { base_url, api_key: api_key.into(), client }
+        Self { base_url, api_key: api_key.into(), auth_bearer: false, client }
+    }
+
+    /// Switch the authentication header to `Authorization: Bearer <key>`.
+    pub fn with_bearer(mut self, yes: bool) -> Self {
+        self.auth_bearer = yes;
+        self
     }
 
     pub fn from_env() -> Self {
@@ -269,10 +278,13 @@ impl Provider for AnthropicProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
         let url = self.messages_url();
         let body = build_request(&req);
-        let resp = self
-            .client
-            .post(&url)
-            .header("x-api-key", &self.api_key)
+        let mut http = self.client.post(&url);
+        http = if self.auth_bearer {
+            http.header("Authorization", format!("Bearer {}", self.api_key))
+        } else {
+            http.header("x-api-key", &self.api_key)
+        };
+        let resp = http
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
             .json(&body)
@@ -400,5 +412,61 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 12 && usage.cache_read_tokens == 8 && usage.cache_creation_tokens == 2)));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::ToolCalls, .. })));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.output_tokens == 7)));
+    }
+
+    /// One-shot local server that records the request head and answers 401.
+    async fn capture_unauthorized() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = String::new();
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                head.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if head.contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno")
+                .await;
+            let _ = tx.send(head);
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_switches_from_x_api_key_to_authorization_header() {
+        let req = ModelRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_output_tokens: Some(16),
+            temperature: Some(0.0),
+        };
+        let (base, rx) = capture_unauthorized().await;
+        let p = AnthropicProvider::new(&base, "sk-ant-default");
+        assert!(p.stream(req.clone(), CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("x-api-key: sk-ant-default"), "{head}");
+        assert!(!lower.contains("authorization:"), "{head}");
+        assert!(lower.contains("anthropic-version: 2023-06-01"), "{head}");
+
+        let (base, rx) = capture_unauthorized().await;
+        let p = AnthropicProvider::new(&base, "tok-relay").with_bearer(true);
+        assert!(p.stream(req, CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer tok-relay"), "{head}");
+        assert!(!lower.contains("x-api-key:"), "{head}");
+        assert!(lower.contains("anthropic-version: 2023-06-01"), "{head}");
     }
 }

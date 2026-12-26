@@ -41,7 +41,9 @@ import type {
   HostBridge,
   Item,
   PluginResult,
+  ProviderDraft,
   ReviewNote,
+  SettingsPage,
   SidebarPanel,
   SkillResult,
   StartOptions,
@@ -407,13 +409,70 @@ export function setActivityTab(tab: ActivityTab): void {
   store.patchUi({ rightTab: 'activity', activityTab: tab });
 }
 
-export function openSettings(): void {
-  store.patchUi({ settingsOpen: true, itemModal: { open: false, editing: null } });
+export function openSettings(page: SettingsPage = 'home'): void {
+  store.patchUi({ settingsOpen: true, settingsPage: page, itemModal: { open: false, editing: null } });
   void refreshSettings();
 }
 
 export function closeSettings(): void {
   store.patchUi({ settingsOpen: false });
+}
+
+/** Switch the Settings hub to one page ('home' = the category buttons). */
+export function setSettingsPage(page: SettingsPage): void {
+  store.patchUi({ settingsPage: page });
+}
+
+/** Reload saved provider profiles (public views: has_key / key_hint only) from the host. */
+export async function refreshProfiles(): Promise<void> {
+  try {
+    const r = await host.providersList();
+    const list = r && Array.isArray(r.profiles) ? r.profiles : [];
+    store.patchUi({ profiles: list });
+  } catch {
+    store.patchUi({ profiles: [] });
+  }
+}
+
+/** Create or update a provider profile (Settings → 模型与 API). */
+export async function saveProvider(draft: ProviderDraft): Promise<{ ok: boolean; error?: string; id?: string }> {
+  try {
+    const r = await host.providersSave(draft);
+    store.patchUi({ profiles: r && Array.isArray(r.profiles) ? r.profiles : [] });
+    addToast('success', draft.id ? t('Provider saved') : t('Provider added'));
+    return { ok: true, id: r && r.saved_id };
+  } catch (e) {
+    return { ok: false, error: errMsg(e) };
+  }
+}
+
+export async function deleteProvider(id: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const r = await host.providersDelete(id);
+    store.patchUi({ profiles: r && Array.isArray(r.profiles) ? r.profiles : [] });
+    addToast('success', t('Provider deleted'));
+    return { ok: true };
+  } catch (e) {
+    const error = errMsg(e);
+    addToast('error', t('Delete failed: {error}', { error }));
+    return { ok: false, error };
+  }
+}
+
+/** Ask the host to list models exposed by an endpoint (tessera models; key stays host-side). */
+export async function fetchProviderModels(args: {
+  id?: string;
+  kind: string;
+  base_url: string;
+  auth?: string;
+  api_key?: string;
+}): Promise<{ ok: boolean; models?: Array<{ id: string; display_name?: string }>; error?: string }> {
+  try {
+    const r = await host.providersFetchModels(args);
+    return { ok: true, models: r && Array.isArray(r.models) ? r.models : [] };
+  } catch (e) {
+    return { ok: false, error: errMsg(e) };
+  }
 }
 
 /** Start a fresh chat: stop any running sidecar, clear the timeline, keep Items/Tasks. */
@@ -430,6 +489,7 @@ export async function newChat(): Promise<void> {
     activeTab: 'agent',
     rightTab: 'items',
     taskDetailId: null,
+    activeProfileId: null,
     options: { ...ui.options, resume: null },
     scrollNonce: ui.scrollNonce + 1,
   }));
@@ -592,6 +652,11 @@ export async function startSession({ resume = null }: { resume?: string | null }
   store.dispatch({ type: 'timeline/reset' });
   store.dispatch({ type: 'connection', status: 'starting' });
 
+  // A saved provider profile (`profile:<id>`) is resolved by the host: it supplies the
+  // provider kind, base URL and model default, and passes the API key to the sidecar
+  // through the child process environment (the key never enters the UI or argv).
+  const profileId = opts.provider.startsWith('profile:') ? opts.provider.slice('profile:'.length) : '';
+  const profile = profileId ? cur.ui.profiles.find((p) => p.id === profileId) : null;
   const startOpts: Record<string, unknown> = {
     cwd: store.getState().app.workspace,
     provider: opts.provider,
@@ -601,12 +666,19 @@ export async function startSession({ resume = null }: { resume?: string | null }
     no_plan: !opts.plan_first,
     resume: opts.resume || null,
   };
-  if (opts.base_url) startOpts.base_url = opts.base_url;
+  if (profileId) {
+    startOpts.profile_id = profileId;
+    startOpts.provider = profile ? profile.kind : 'anthropic';
+    if (!opts.model && profile && profile.model) startOpts.model = profile.model;
+  } else if (opts.base_url) {
+    startOpts.base_url = opts.base_url;
+  }
   if (opts.context_window && Number(opts.context_window) > 0) startOpts.context_window = Number(opts.context_window);
 
   try {
     const info = await client.start(startOpts);
     store.dispatch({ type: 'connection', status: 'connected' });
+    store.patchUi({ activeProfileId: profileId || null });
     const st = await client.getState();
     if (st && st.success && st.data) store.dispatch({ type: 'session/state', data: st.data });
     const ev = await client.getEvents(0, 4000);
@@ -1766,6 +1838,7 @@ export async function refreshSettings(): Promise<void> {
     store.patchUi({ hostInfo: { name: 'Tessera', version: '?', host: 'unknown', platform: '?', tessera_bin_error: errMsg(e) } });
   }
   await refreshTrust();
+  await refreshProfiles();
 }
 
 export async function refreshBalance(): Promise<void> {
@@ -1969,6 +2042,7 @@ export async function init(): Promise<void> {
   } catch (e) {
     store.patchUi({ hostInfo: { name: 'Tessera', version: '?', host: 'unknown', platform: '?', tessera_bin_error: errMsg(e) } });
   }
+  void refreshProfiles();
   try {
     let root = await host.getRoot();
     if (!root && isMock) {
@@ -2025,6 +2099,11 @@ export const controller = {
   setActivityTab,
   openSettings,
   closeSettings,
+  setSettingsPage,
+  refreshProfiles,
+  saveProvider,
+  deleteProvider,
+  fetchProviderModels,
   newChat,
   getComposerDraft,
   subscribeComposerDraft,

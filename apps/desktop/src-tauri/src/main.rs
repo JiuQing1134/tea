@@ -12,6 +12,7 @@
 
 mod fsops;
 mod office_view;
+mod providers;
 mod sidecar;
 
 use fsops::{DirEntryInfo, ReadOut, WriteOut};
@@ -239,6 +240,29 @@ fn rpc_start(
     }
     let mut opts = opts;
     opts.cwd = display_path(&canon);
+    // Provider profile (Settings → 模型与 API): resolve kind / base URL / model / key on
+    // the host side. The API key is passed to the sidecar through its environment only.
+    let mut profile_key: Option<String> = None;
+    let mut profile_auth: Option<String> = None;
+    if let Some(pid) = opts
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let config_dir = tessera_config::default_config_dir();
+        let sp = providers::resolve_start(&config_dir, &pid)?;
+        opts.provider = Some(sp.provider);
+        opts.base_url = Some(sp.base_url);
+        if opts.model.as_deref().map(|m| m.trim().is_empty()).unwrap_or(true) && !sp.model.trim().is_empty() {
+            opts.model = Some(sp.model);
+        }
+        if !sp.api_key.trim().is_empty() {
+            profile_key = Some(sp.api_key);
+        }
+        profile_auth = Some(if sp.auth == "bearer" { "bearer".to_string() } else { "x-api-key".to_string() });
+    }
     let args = sidecar::build_rpc_args(&opts)?;
 
     let mut cmd = hidden_command(&bin);
@@ -247,6 +271,12 @@ fn rpc_start(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(key) = &profile_key {
+        cmd.env("TESSERA_API_KEY", key);
+    }
+    if let Some(auth) = &profile_auth {
+        cmd.env("TESSERA_ANTHROPIC_AUTH", auth);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
@@ -422,6 +452,81 @@ fn provider_balance(state: State<'_, AppState>) -> Result<Value, String> {
         display_path(&root),
     ];
     run_cli_json_lenient(&bin, &args)
+}
+
+// ---------------------------------------------------------------------------
+// Provider profiles (Settings → 模型与 API): OpenAI-compatible / Anthropic endpoints + keys
+// ---------------------------------------------------------------------------
+
+/// Public list of saved provider profiles (never includes the raw API key).
+#[tauri::command]
+fn providers_list() -> Result<Value, String> {
+    let config_dir = tessera_config::default_config_dir();
+    let profiles = providers::load_profiles(&config_dir);
+    Ok(json!({
+        "profiles": providers::public_views(&profiles),
+        "path": providers::providers_path(&config_dir).display().to_string(),
+    }))
+}
+
+/// Create or update a provider profile; an empty `api_key` keeps the stored key.
+#[tauri::command]
+fn providers_save(profile: Value) -> Result<Value, String> {
+    let config_dir = tessera_config::default_config_dir();
+    let (profiles, saved_id) = providers::upsert(&config_dir, &profile)?;
+    Ok(json!({ "profiles": providers::public_views(&profiles), "saved_id": saved_id }))
+}
+
+#[tauri::command]
+fn providers_delete(id: String) -> Result<Value, String> {
+    let config_dir = tessera_config::default_config_dir();
+    let profiles = providers::delete(&config_dir, &id)?;
+    Ok(json!({ "profiles": providers::public_views(&profiles) }))
+}
+
+/// Fetch the model list of a draft/saved provider (delegates to `tessera models`,
+/// with the API key in the CLI child's environment only).
+#[tauri::command]
+fn providers_fetch_models(args: Value) -> Result<Value, String> {
+    let config_dir = tessera_config::default_config_dir();
+    let kind = providers::normalize_kind(args.get("kind").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let base_url = providers::validate_base_url(args.get("base_url").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let mut key = args.get("api_key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if key.is_empty() {
+        if let Some(id) = args.get("id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            key = providers::load_profiles(&config_dir)
+                .into_iter()
+                .find(|p| p.id == id)
+                .map(|p| p.api_key)
+                .unwrap_or_default();
+        }
+    }
+    if key.is_empty() {
+        return Err("missing API key: enter the key first (or save it with the profile)".into());
+    }
+    let auth = providers::normalize_auth(&kind, args.get("auth").and_then(|v| v.as_str()).unwrap_or(""));
+    let bin = sidecar::resolve_tessera_bin()?;
+    let mut cli_args: Vec<String> = vec!["models".into(), "--kind".into(), kind.clone(), "--base-url".into(), base_url];
+    if kind == "anthropic" && auth == "bearer" {
+        cli_args.push("--bearer".into());
+    }
+    let out = hidden_command(&bin)
+        .args(&cli_args)
+        .env("TESSERA_API_KEY", &key)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg: String = stderr.trim().chars().take(300).collect();
+        return Err(if msg.is_empty() {
+            format!("tessera models failed (exit {})", out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()))
+        } else {
+            msg
+        });
+    }
+    serde_json::from_slice::<Value>(&out.stdout)
+        .map_err(|e| format!("tessera models returned invalid JSON: {e}"))
 }
 
 #[tauri::command]
@@ -2133,6 +2238,10 @@ fn main() {
             trust_status,
             trust_set,
             provider_balance,
+            providers_list,
+            providers_save,
+            providers_delete,
+            providers_fetch_models,
             search_files,
             search_content,
             skills_list,

@@ -456,3 +456,49 @@ bash scripts/test-host.sh                                       # 14 个 host �
   - `r16-05-session-export.png` + `r16-session-export.html`（CLI `sessions export` 生成的单文件 HTML）
   - `r16-06..08-installed-*.png` + `r16-desktop-session-export.html`（安装版真实 sidecar：同一 session 恢复、历史保留、安装版 CLI 导出真实桌面会话）
 - **局限**：`应用到此会话` 依赖 sidecar 重启恢复（旧进程内后台 shell job / 调试会话不保留；运行中回合会拒绝）；浏览器 mock 恢复只显示固定种子历史；参考价为手工维护的 CNY 参考价，未知模型不显示；上下文 chip 在恢复后要等下一次模型调用才刷新（原有行为）。
+
+## 第十七~十九轮（2026-12-26）：豆沙绿 + 纯黑主题 / 设置中心化 + 模型与 API（服务商与 API Key）/ 豆沙绿 v2 分层配色
+
+用户反馈依次为：①「我要的是豆沙绿，不是豆香和豆沙…还应该有一种纯黑的主题」；②「设置里面需要有能够支持输入 openai、anthropic 的接口的地方和输入 apikey 的地方…设置过于臃肿，可以单独有按钮打开对应不同的设置界面」；③「颜色搭配看起来很突兀…标题至少不能是白色吧，左边侧边栏是不是颜色太浅了…参考一下 vscode 里面的主题设计」。
+
+### 主题（第十七轮 + 第十九轮）
+
+- `dist/js/theme.js`：`THEMES` = `light`（Default/默认）、`cream`（Cream/米黄）、`green`（Bean green/豆沙绿，swatch `#c7edcc`）、`black`（Pure black/纯黑，swatch `#000000`）；删除 `oat`（豆香）与 `beans`（豆沙），旧持久化 id 归一化为默认主题。`tests/theme.test.mjs` 更新（含"移除的调色板回退到默认"断言）。
+- `dist/index.html` 首帧前内联脚本允许 `cream|green|black`；i18n 主题标签（`Bean green`/`Pure black`）与说明键（`Color themes apply instantly and are remembered on this device.`）×6 词典。
+- **豆沙绿 v2（round 19）**：以 `#C7EDCC` 为画布，参考 VS Code 主题的 chrome/editor 分层思路给出同色系深浅阶梯，全部改为变量（不再有近白色面板）：
+  - 活动栏 `#a9d7b0` → 侧栏/右栏 `#b6e0bb` → 画布 `#c7edcc`（`--canvas-top #c4ebc9`）→ 卡片/输入框/弹窗/激活标签 `#d6f0d9`（`--surface-2 #c0e8c5`、`--surface-3 #b3dfb9`、`--border #a1cfa7`、`--border-strong #84b78c`、`--text #142e1d`、`--text-2 #2d4c38`、`--muted #4d6d57`、`--primary #256b41`、`--primary-hover #1d5a36`、`--primary-soft #a6d8ae`、`--primary-soft-2 #8cc697`、`--primary-ink #195a34`、`--assistant-bubble #d9f2dc`、`--editor-active #b9e3c0`、mint/violet/success/warning/danger 及其 soft、user-bubble、brand、阴影全部绿色调）。
+  - round 19 段 `html[data-theme="green"]` 覆盖：`.rail` / `.sidebar` / `.rightpanel` 背景；`.rail-btn`（muted 色，hover surface-2，active 为 canvas 色 + border 描边 + primary-ink 图标）；`.tab:hover` → surface-2、`.tab.active` → surface（不再是白胶囊）；`.sid-chip` `.chip` `.sb-chip` `.verify-summary` `.office-check code` → surface；`.task-summary` `.session-row:hover` → surface-2；`.session-row.active` → surface。
+- **纯黑（round 17）**：`html[data-theme="black"]`（`color-scheme: dark`）：`--canvas #000000`、`--surface #0c0c0c`、`--surface-2 #141414`、`--surface-3 #1d1d1d`、`--border #242424`、`--border-strong #3a3a3a`、`--text #ededed`、`--text-2 #c4c4c4`、`--muted #8f8f8f`、`--primary #3b9bff`、`--primary-soft #0f2238`、`--primary-soft-2 #17365a`、`--primary-ink #6cb0ff`、`--user-bubble #2563eb`、`--assistant-bubble #151515`、`--editor-active #10151c`、mint `#2dd4bf` / violet `#a78bfa` / success `#3ddc97` / warning `#f3b545` / danger `#ff7b72` 及各自 soft（深色底）、黑色阴影；外加约 60 条 `html[data-theme="black"]` 覆盖修正基础 CSS 里剩余的浅色硬编码（assistant 气泡文字、md code、tool-card 边框、tool-preview/stderr、term-pre/error/prompt.off/input::placeholder、term-resize-grip、ctx-bar-buffer、switch-slider、session-dot、rail-btn、sid-chip/tab:hover/chip/sb-chip/verify-summary/task-summary/office-check code 的半透明白、item-body、diff-note-editor/hunk hover、warn/amber 边框与文字、verify/outcome/chip-ok/td-error/error-note/office-check/chip-danger 边框、qo-row.active、tree svg/qo-ico、搜索与命中 mark、diff-line.add/del 文字与 hover、diff-ln.old、diff-banner/review-notes-title/review-note-card、kind-function/struct、wt-chip、dbg-local-name/stop log/cond、sub-ico/status tone、sb-term.active）。
+- **CodeMirror 语法高亮跟随主题**：`frontend-src/editor.js` 的 `HighlightStyle` 颜色改为 `var(--syn-*, fallback)`（keyword/string/number/comment/function/def/type/property/operator/meta/heading/link/invalid），`.cm-stopped-line` 改用 `--stopped-line-bg/bar`；`:root` 定义浅色默认值（与原硬编码一致），`html[data-theme="black"]` 覆写为暗色（`#7aa2ff` / `#7ec699` / `#f0a35e` / `#7d7d7d` / `#c3a6ff` / `#e8e8e8` / `#5fd0e6` / `#b3b3b3` / `#9c9c9c` / `#f2f2f2` / `#6cb0ff` / `#ff6b6b`）。
+
+### 设置中心（第十八轮）
+
+- `Settings.tsx` 重写：`SettingsOverlay` 头部在入口页显示盾牌图标 + 「设置 / 选择要配置的分类」，子页显示返回按钮（`data-action="settings-back"`）+ 页标题/副标题；内容区 `data-settings-page` = `home` | `appearance` | `providers` | `session-defaults` | `trust` | `about`。
+- 入口页 `settings-hub`：5 个分类按钮 `data-action="settings-open-<page>"`（图标 + 标题 + 当前状态摘要 + 箭头）：
+  - `appearance` 外观与语言（摘要：当前主题 · 当前语言）→ 主题卡（`#settings:theme`，4 个 `set-theme-*`）+ 语言卡（`#settings:language`，7 个 `set-lang-*`）
+  - `providers` 模型与 API（摘要：已保存 N 个服务商 或 「OpenAI / Anthropic 接口与 API Key」）→ `ProvidersPage`
+  - `session-defaults` 新会话设置（摘要：策略 · 上下文窗口）→ `#settings:session-defaults`（策略/上下文窗口/Planner/验证门禁）
+  - `trust` 工作区信任与配置（摘要：信任状态 · 根目录）→ `#settings:trust`
+  - `about` Host、余额与当前会话（摘要：Tessera 版本 · host）→ `#settings:host` + `#settings:balance` + `#settings:session`
+- `controller.openSettings(page = 'home')`、`setSettingsPage(page)`；ui 状态新增 `settingsPage`、`profiles`、`activeProfileId`。i18n 新增 67 键 ×6（词典各 826 条）。
+
+### 模型与 API：服务商档案与 API Key（第十八轮）
+
+- **宿主** `src-tauri/src/providers.rs`：`ProviderProfile { id, name, note, website, kind: anthropic|openai, base_url, api_key, auth: x-api-key|bearer, model }`，保存到 `<tessera_config::default_config_dir()>/providers.json`（`{version:1, profiles:[…]}`；Unix 0600）。校验：名称必填 ≤80 字符；`base_url` 必须 `http://`/`https://` 且不含空白/控制字符；`kind` 归一化（openai/claude 别名）；`auth`：Anthropic → `x-api-key`（默认）或 `bearer`，OpenAI 兼容恒为 `bearer`；官网无 scheme 自动补 `https://`。`public_view()` 不含 `api_key`，只给 `has_key` 与 `key_hint`（前 3 + `…` + 后 4，短 Key 为 `••••`）。`upsert` 编辑时 `api_key` 留空保留原 Key；`delete`；`resolve_start` → `StartProfile { provider: anthropic|openai-compatible, base_url, model, api_key, auth }`。单测 4 个。
+- **宿主命令**（`main.rs`）：`providers_list` → `{profiles, path}`；`providers_save(profile)` → `{profiles, saved_id}`；`providers_delete(id)` → `{profiles}`；`providers_fetch_models(args)` → 校验 kind/base_url，取 draft key 或已保存 key，调用 `tessera models --kind … --base-url … [--bearer]`，`TESSERA_API_KEY` 只放在子进程环境变量里；失败把 CLI stderr 作为错误返回。`rpc_start`：`RpcStartOptions.profile_id` → 宿主解析档案，覆盖 provider/base_url/model，`cmd.env("TESSERA_API_KEY", key)`、`cmd.env("TESSERA_ANTHROPIC_AUTH", "bearer"|"x-api-key")`（argv 不含 Key）。
+- **sidecar**：`tessera-cli/src/config.rs` Anthropic 分支读取 `TESSERA_ANTHROPIC_AUTH`（`bearer` → `AnthropicProvider::with_bearer(true)`）；`tessera-llm/src/anthropic.rs` 新增 `auth_bearer` 字段 + `with_bearer`（`Authorization: Bearer` 或 `x-api-key`，仍带 `anthropic-version`）+ 本地捕获请求头单测；`tessera-llm/src/models.rs`：`ModelInfo {id, display_name?}`、`models_url(kind, base)`（openai → `{base}/models`；anthropic → `{base}/v1/models` 或 base 以 `/v1` 结尾时 `{base}/models`）、`validate_base_url`、`parse_models`（`data[].id`，去重排序，容错 `name`/裸数组）、`list_models(kind, base, key, bearer)`（20s 超时；非 2xx → `HTTP {status}: {body≤300}`）；单测 6 个（URL、校验、解析、OpenAI bearer 请求头、Anthropic x-api-key/Bearer 请求头、错误/缺 Key）。
+- **CLI**：`tessera models --kind openai|anthropic --base-url URL [--bearer] [--json]`（`run::models`：Key 取 `TESSERA_API_KEY`（或 `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`/`DEEPSEEK_API_KEY`），成功打印 `{kind, base_url, models}`，失败 stderr + 退出码 2）。实测 Command Code 中转 `https://api.commandcode.ai/provider` 返回 119 个模型（`--kind anthropic` 带/不带 `--bearer` 与 `--kind openai` 均可）。
+- **前端**：
+  - `dist/js/host-tauri.js`：`providersList/providersSave(profile)/providersDelete(id)/providersFetchModels(args)`；`dist/js/host-browser.js`：mock 实现（localStorage `tessera.browser.providers.v1`，`providersFetchModels` 返回按 kind 的假模型列表，URL 含 `fail|invalid|offline` 时抛错），同样的公开视图/掩码/校验规则。
+  - `controller`：`refreshProfiles()`（`init()` 与 `refreshSettings()` 自动调用）、`saveProvider(draft)`（成功 toast「已添加/已保存服务商」）、`deleteProvider(id)`、`fetchProviderModels(args)`；`startSession`：`options.provider` 为 `profile:<id>` 时 `startOpts.profile_id = id`、`provider = profile.kind`、`model = options.model || profile.model || null`（不发 base_url），成功后 `patchUi({ activeProfileId: id })`；`newChat` 清空 `activeProfileId`。
+  - `Composer.tsx` ModelPicker：服务商下拉内置 4 项 + `<optgroup label="已保存的服务商">`（`profile:<id>`，显示档案名）；`kindToProvider()` 把 `openai` 映射为 sidecar 的 `openai-compatible`（`differs`/标签比对用）；选中档案时隐藏 Base URL 输入，显示 `.mp-profile`（请求地址、`API Key 已保存（sk-…cdef）`/`未保存 API Key`、「管理服务商…」`data-action="model-open-providers"` → `openSettings('providers')`）；连接后若 `activeProfileId` 匹配当前 provider kind 则模型按钮显示档案名（`Installed Test · deepseek-flash`）。
+  - `Settings.tsx` `ProvidersPage`：列表态（说明、`data-action="prov-new"` 添加服务商、档案卡 `data-provider-id`：名称、`OpenAI-compatible`/`Anthropic Messages` 标签、Bearer 标签、备注、请求地址、默认模型、掩码 Key、`prov-edit` 编辑、`prov-delete` → `prov-delete-confirm`/`prov-delete-cancel` 两步确认、「已在输入框的模型按钮中选中」）与表单态：名称* `#prov-name`、备注 `#prov-note`（占位「例如：公司专用账号」）、官网链接 `#prov-website`、API Key* `#prov-key`（password/text 切换 `prov-toggle-key`，复制已输入内容 `prov-copy-key`，已保存提示 `data-prov-hint`，占位「已保存（sk-…cdef）——留空保持不变」）、请求地址* `#prov-base-url`（下方实时显示 `https://…/chat/completions` 或 `…/v1/messages`）、`<details class="prov-adv">` 高级选项（接口格式 `#prov-kind`、Anthropic 认证方式 `#prov-auth`、默认模型 `#prov-model` + 「获取模型列表」`prov-fetch-models` + 模型 chip `.prov-model-chip`、快速填入 `prov-preset`：Anthropic / OpenAI / DeepSeek）、消息区 `data-prov-msg`、保存 `prov-save` / 取消 `prov-cancel`。
+  - CSS：round 17/18/19 段追加（`.settings-hub*`、`.settings-page*`、`.prov-*`、`.mp-profile*` 等）。
+
+### 验证
+
+- typecheck 0；`app-bundle.js` 950.5 KiB；`node --test` 65/65；Rust workspace 395（llm 21 / core 90 / tools 64 / cli 36）；host 20/20；eval 21/21；`release-check.sh` PASSED。
+- Playwright mock 截图：`.playwright-mcp/round17/`（豆沙绿/纯黑设置页、纯黑审批/聊天/编辑器）、`round18/`（纯黑 hub、纯黑服务商表单、模型按钮档案、豆沙绿 hub、豆沙绿服务商列表）、`round19/`（豆沙绿 v2 欢迎页/聊天页、安装版 hub、安装版档案会话）。
+- 安装版 CDP 实测：见 `RELEASE.md` 第十七~十九轮行（豆沙绿计算色、真实 `tessera.exe models` 401 回显、档案会话 Key 经环境变量送达、删除档案清理 `providers.json`）。
+- 安装包 12,369,070 B SHA256 `d53d484a…7f26`；独立 CLI 35,043,188 B SHA256 `3bfddd4d…c8b7`；安装版 `tessera-desktop.exe` 37,983,367 B。
+- **局限**：原生窗口标题栏不随主题变暗；`providers.json` 明文（未用系统凭据加密）；API Key 不回显；「获取模型列表」依赖端点 `/models`；档案只在模型按钮选中后用于新会话；`tessera models` Key 只取环境变量。

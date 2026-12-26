@@ -31,6 +31,8 @@ enum Cmd {
     Trust(TrustCli),
     /// Query the provider account balance / remaining quota (DeepSeek).
     Balance(BalanceCli),
+    /// List models exposed by an OpenAI-compatible or Anthropic Messages endpoint.
+    Models(ModelsCli),
     /// Inspect or revoke persisted "always allow" approval grants.
     Approvals(ApprovalsCli),
     /// Inspect or clear the taint flag of a session (untrusted-content gate).
@@ -255,6 +257,22 @@ struct BalanceCli {
     json: bool,
     #[arg(long)]
     cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct ModelsCli {
+    /// Wire format: openai (OpenAI-compatible /models) or anthropic (Messages /v1/models)
+    #[arg(long, default_value = "openai")]
+    kind: String,
+    /// Provider base URL (e.g. https://api.openai.com/v1 or https://api.anthropic.com)
+    #[arg(long)]
+    base_url: String,
+    /// Use `Authorization: Bearer` instead of `x-api-key` for Anthropic-style endpoints
+    #[arg(long)]
+    bearer: bool,
+    /// Print a JSON object
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -641,6 +659,7 @@ async fn main() {
             })
             .await
         }
+        Cmd::Models(a) => run::models(a.kind, a.base_url, a.bearer).await,
         Cmd::Approvals(a) => {
             let cmd = match a.cmd {
                 ApprovalsCmd::List { json, all } => run::ApprovalsAction::List { json, all },

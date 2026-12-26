@@ -73,7 +73,7 @@ const tesseraTheme = EditorView.theme(
     ".cm-bp-dot": { color: "#e5484d", fontWeight: "700" },
     ".cm-bp-dot.unverified": { color: "#e39a00" },
     ".cm-bp-dot.stopped": { color: "var(--primary, #2f8bff)" },
-    ".cm-stopped-line": { backgroundColor: "#fff6d8 !important", boxShadow: "inset 3px 0 0 #f0b400" },
+    ".cm-stopped-line": { backgroundColor: "var(--stopped-line-bg, #fff6d8) !important", boxShadow: "inset 3px 0 0 var(--stopped-line-bar, #f0b400)" },
     ".cm-activeLine": { backgroundColor: "var(--editor-active, #f5f9ff)" },
     ".cm-activeLineGutter": { backgroundColor: "var(--primary-soft, #eaf4ff)", color: "var(--primary-ink, #2f8bff)" },
     "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
@@ -93,21 +93,21 @@ const tesseraTheme = EditorView.theme(
 );
 
 const tesseraHighlight = HighlightStyle.define([
-  { tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.modifier], color: "#2f6feb" },
-  { tag: [t.string, t.regexp], color: "#1a8f5b" },
-  { tag: [t.number, t.bool, t.null], color: "#c25e00" },
-  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: "#94a3b8", fontStyle: "italic" },
-  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: "#7c4ddb" },
-  { tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: "#1f2a37" },
-  { tag: [t.typeName, t.className, t.namespace], color: "#0e8fa8" },
-  { tag: [t.propertyName, t.attributeName], color: "#0e8fa8" },
-  { tag: [t.operator, t.punctuation], color: "#526174" },
-  { tag: [t.meta, t.annotation], color: "#8a96a8" },
-  { tag: t.heading, color: "#1f2a37", fontWeight: "bold" },
+  { tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.modifier], color: "var(--syn-keyword, #2f6feb)" },
+  { tag: [t.string, t.regexp], color: "var(--syn-string, #1a8f5b)" },
+  { tag: [t.number, t.bool, t.null], color: "var(--syn-number, #c25e00)" },
+  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: "var(--syn-comment, #94a3b8)", fontStyle: "italic" },
+  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: "var(--syn-function, #7c4ddb)" },
+  { tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: "var(--syn-def, #1f2a37)" },
+  { tag: [t.typeName, t.className, t.namespace], color: "var(--syn-type, #0e8fa8)" },
+  { tag: [t.propertyName, t.attributeName], color: "var(--syn-property, #0e8fa8)" },
+  { tag: [t.operator, t.punctuation], color: "var(--syn-operator, #526174)" },
+  { tag: [t.meta, t.annotation], color: "var(--syn-meta, #8a96a8)" },
+  { tag: t.heading, color: "var(--syn-heading, #1f2a37)", fontWeight: "bold" },
   { tag: t.strong, fontWeight: "bold" },
   { tag: t.emphasis, fontStyle: "italic" },
-  { tag: t.link, color: "#2f6feb", textDecoration: "underline" },
-  { tag: t.invalid, color: "#e5484d" },
+  { tag: t.link, color: "var(--syn-link, #2f6feb)", textDecoration: "underline" },
+  { tag: t.invalid, color: "var(--syn-invalid, #e5484d)" },
 ]);
 
 function langFor(path) {

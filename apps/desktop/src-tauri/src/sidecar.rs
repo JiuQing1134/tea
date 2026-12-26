@@ -31,6 +31,11 @@ pub struct RpcStartOptions {
     pub no_plan: bool,
     #[serde(default)]
     pub resume: Option<String>,
+    /// Saved provider profile id (Settings → 模型与 API). When set, the host resolves the
+    /// profile's kind / base URL / model / API key itself and passes the key to the sidecar
+    /// through its environment (`TESSERA_API_KEY`) — never through argv.
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 fn clean_opt(v: &Option<String>) -> Option<String> {
@@ -204,6 +209,7 @@ mod tests {
             no_verify: true,
             no_plan: true,
             resume: Some("ses_abc".into()),
+            profile_id: Some("prv_test".into()),
         };
         let args = build_rpc_args(&opts).unwrap();
         assert_eq!(
