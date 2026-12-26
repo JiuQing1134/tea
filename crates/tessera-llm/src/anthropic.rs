@@ -229,7 +229,7 @@ fn parse_usage(u: &Value) -> Usage {
     }
 }
 
-/// Anthropic Messages provider (the API Claude Code uses).
+/// Anthropic Messages provider.
 pub struct AnthropicProvider {
     base_url: String,
     api_key: String,
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn request_shape() {
         let req = ModelRequest {
-            model: "claude-test".into(),
+            model: "anthropic-test".into(),
             messages: vec![
                 Message::system("sys"),
                 Message::user("hi"),

@@ -14,7 +14,7 @@ pub fn deepseek_caps() -> ModelCaps {
     }
 }
 
-/// Anthropic Messages wire (Claude Code uses the same API).
+/// Anthropic Messages wire.
 pub fn anthropic_caps() -> ModelCaps {
     ModelCaps {
         wire: "anthropic-messages".into(),

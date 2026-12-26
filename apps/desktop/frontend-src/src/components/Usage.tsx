@@ -6,7 +6,7 @@ import { t } from '../i18n';
 import { CloseIcon } from '../icons';
 import type { ContextUsage } from '../types';
 
-/** Ring + percentage + Claude-Code-style "Context usage" popover (exact total, estimated split). */
+/** Ring + percentage + "Context usage" popover (exact total, estimated split). */
 
 interface Cat {
   key: string;
