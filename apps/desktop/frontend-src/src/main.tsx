@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { controller } from './controller';
 import { getLang, subscribeLang, t } from './i18n';
+import { initTheme } from './theme';
 
 window.addEventListener('unhandledrejection', (e) => {
   const reason: any = e.reason;
@@ -16,6 +17,9 @@ function Root() {
   const lang = useSyncExternalStore(subscribeLang, getLang);
   return <App key={lang} />;
 }
+
+// Apply the persisted eye-care color theme to <html> before the first render (no flash).
+initTheme();
 
 const rootEl = document.getElementById('root');
 if (rootEl) {

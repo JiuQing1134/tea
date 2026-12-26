@@ -1,10 +1,11 @@
-import { memo } from 'react';
+import { memo, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
 import { CloseIcon, RefreshIcon, ShieldIcon } from '../icons';
 import { CollapsibleSection } from './Collapsible';
 import { LANGS, getLang, setLang, t } from '../i18n';
+import { THEMES, getTheme, setTheme, subscribeTheme } from '../theme';
 
 const POLICIES = ['workspace-write', 'read-only', 'full-access'];
 
@@ -21,6 +22,7 @@ export const SettingsOverlay = memo(function SettingsOverlay() {
   const modelName = useStore((s) => s.app.modelName);
   const policyMode = useStore((s) => s.app.policyMode);
   const options = useStore((s) => s.ui.options);
+  const theme = useSyncExternalStore(subscribeTheme, getTheme);
 
   if (!open) return null;
 
@@ -252,6 +254,24 @@ export const SettingsOverlay = memo(function SettingsOverlay() {
               </label>
             </div>
             <div className="panel-note subtle">{t("Provider, model and Base URL are set from the model button at the bottom-right of the composer.")}</div>
+          </CollapsibleSection>
+          <CollapsibleSection id="settings:theme" title={t("Theme")} className="settings-card" headClassName="sub-head">
+            <div className="trust-actions theme-actions" role="group" aria-label={t("Theme")}>
+              {THEMES.map((th) => (
+                <button
+                  key={th.id}
+                  type="button"
+                  className={`btn small theme-btn${theme === th.id ? ' primary' : ''}`}
+                  data-action={`set-theme-${th.id}`}
+                  aria-pressed={theme === th.id}
+                  onClick={() => setTheme(th.id)}
+                >
+                  <span className="theme-dot" style={{ background: th.swatch, borderColor: th.accent }} aria-hidden="true" />
+                  {t(th.label)}
+                </button>
+              ))}
+            </div>
+            <div className="panel-note subtle">{t("Eye-care color themes apply instantly and are remembered on this device.")}</div>
           </CollapsibleSection>
           <CollapsibleSection id="settings:host" title={t("Host")} className="settings-card" headClassName="sub-head">
             {infoBlock}

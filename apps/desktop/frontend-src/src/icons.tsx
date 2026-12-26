@@ -10,11 +10,11 @@ export function BrandMark({ size = 28 }: { size?: number }) {
     <svg viewBox="0 0 64 64" width={size} height={size} aria-hidden="true" className="brand-svg">
       <defs>
         <linearGradient id="teaGrad" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#F2F8FF" />
-          <stop offset="1" stopColor="#D6EAFF" />
+          <stop offset="0" stopColor="var(--brand-1, #F2F8FF)" />
+          <stop offset="1" stopColor="var(--brand-2, #D6EAFF)" />
         </linearGradient>
       </defs>
-      <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#teaGrad)" stroke="#C9E1FB" strokeWidth="1.6" />
+      <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#teaGrad)" stroke="var(--brand-border, #C9E1FB)" strokeWidth="1.6" />
       <text
         x="32"
         y="42"
@@ -23,7 +23,7 @@ export function BrandMark({ size = 28 }: { size?: number }) {
         fontSize="27"
         fontWeight="800"
         letterSpacing="-0.6"
-        fill="#2F8BFF"
+        fill="var(--brand-ink, #2F8BFF)"
       >
         Tea
       </text>

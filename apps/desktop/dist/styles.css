@@ -6098,3 +6098,218 @@ body.panel-resizing iframe { pointer-events: none; }
 .side-tool .dbg-inline-row .dbg-grow,
 .side-tool .dbg-args-field { flex: 1 1 auto; width: 100%; }
 .side-tool .dbg-check-inline { height: auto; padding-bottom: 0; }
+
+/* ================================================================== round 15: eye-care color themes (2026-12-26)
+   Palettes are selected from Settings → Theme (persisted in localStorage `tessera.ui.theme.v1`,
+   applied as `data-theme="<id>"` on <html>; default removes the attribute). The base :root
+   palette stays the airy blue-white light theme. */
+
+:root {
+  /* extra palette slots used by the CSS below and the CodeMirror editor theme */
+  --primary-ink: #2f7ddb;
+  --primary-ink-2: #1f6fd0;
+  --editor-active: #f5f9ff;
+  --brand-1: #f2f8ff;
+  --brand-2: #d6eaff;
+  --brand-border: #c9e1fb;
+  --brand-ink: #2f8bff;
+}
+
+/* ---- 米黄 Cream: warm paper ---- */
+html[data-theme="cream"] {
+  --brand-1: #fff9ec;
+  --brand-2: #f3e3c2;
+  --brand-border: #e3d0a7;
+  --brand-ink: #8a5a1e;
+  --canvas: #f5eedd;
+  --canvas-top: #f8f2e4;
+  --surface: #fdf9ef;
+  --surface-2: #f4ecd9;
+  --surface-3: #ece2cc;
+  --border: #e4d8bf;
+  --border-strong: #d3c3a3;
+  --text: #3b3324;
+  --text-2: #5d5240;
+  --muted: #8a7d66;
+  --placeholder: #a79a82;
+  --primary: #8a5a1e;
+  --primary-hover: #774c17;
+  --primary-soft: #efe1c4;
+  --primary-soft-2: #e3d0a7;
+  --primary-ink: #7a4e16;
+  --primary-ink-2: #66400f;
+  --mint: #3f8f7f;
+  --mint-soft: #e0efe9;
+  --violet: #7a63a8;
+  --violet-soft: #ece5f2;
+  --success: #3f8a3c;
+  --success-soft: #e7f0d6;
+  --warning: #b3741a;
+  --warning-soft: #f8ebcf;
+  --danger: #b5483f;
+  --danger-soft: #f6dfd8;
+  --user-bubble: #8a5a1e;
+  --user-bubble-2: #9c6a28;
+  --assistant-bubble: #f1e8d5;
+  --editor-active: #f3e8cf;
+  --shadow-xs: 0 1px 2px rgba(61, 46, 16, 0.05);
+  --shadow-sm: 0 1px 2px rgba(61, 46, 16, 0.05), 0 6px 18px rgba(61, 46, 16, 0.05);
+  --shadow-md: 0 12px 36px rgba(61, 46, 16, 0.14), 0 2px 6px rgba(61, 46, 16, 0.06);
+}
+
+/* ---- 护眼绿 Eye-care green: soft bean-green paper ---- */
+html[data-theme="green"] {
+  --brand-1: #f4faf2;
+  --brand-2: #d4e9cf;
+  --brand-border: #c6dfc0;
+  --brand-ink: #2f7d4f;
+  --canvas: #e6f0e4;
+  --canvas-top: #edf5ea;
+  --surface: #f5f9f3;
+  --surface-2: #eaf2e7;
+  --surface-3: #dfebdc;
+  --border: #cfdec9;
+  --border-strong: #b7cdb0;
+  --text: #223228;
+  --text-2: #45584a;
+  --muted: #738778;
+  --placeholder: #92a596;
+  --primary: #2f7d4f;
+  --primary-hover: #266b42;
+  --primary-soft: #dcedd8;
+  --primary-soft-2: #c6dfc0;
+  --primary-ink: #256b42;
+  --primary-ink-2: #1c5a36;
+  --mint: #2f9a86;
+  --mint-soft: #d9efeb;
+  --violet: #6e69ac;
+  --violet-soft: #e8e6f4;
+  --success: #2e8b57;
+  --success-soft: #daf0e2;
+  --warning: #a9741a;
+  --warning-soft: #f6edcf;
+  --danger: #bd4a45;
+  --danger-soft: #f6dfdc;
+  --user-bubble: #2f7d4f;
+  --user-bubble-2: #368558;
+  --assistant-bubble: #e3efdf;
+  --editor-active: #dfeedb;
+  --shadow-xs: 0 1px 2px rgba(24, 48, 30, 0.05);
+  --shadow-sm: 0 1px 2px rgba(24, 48, 30, 0.05), 0 6px 18px rgba(24, 48, 30, 0.05);
+  --shadow-md: 0 12px 36px rgba(24, 48, 30, 0.14), 0 2px 6px rgba(24, 48, 30, 0.06);
+}
+
+/* ---- 豆香 Soy milk: oat / soy-milk paper with olive accent ---- */
+html[data-theme="oat"] {
+  --brand-1: #fbfaf0;
+  --brand-2: #e3e6c8;
+  --brand-border: #d7dcb7;
+  --brand-ink: #5f6f32;
+  --canvas: #f2efe3;
+  --canvas-top: #f7f4e9;
+  --surface: #fbfaf3;
+  --surface-2: #f2efe2;
+  --surface-3: #e9e5d4;
+  --border: #dfdac7;
+  --border-strong: #cbc4aa;
+  --text: #2f3329;
+  --text-2: #535948;
+  --muted: #838974;
+  --placeholder: #a1a690;
+  --primary: #5f6f32;
+  --primary-hover: #51602a;
+  --primary-soft: #e8ebd1;
+  --primary-soft-2: #d7dcb7;
+  --primary-ink: #4f5c28;
+  --primary-ink-2: #414c20;
+  --mint: #3f8e7c;
+  --mint-soft: #dbece6;
+  --violet: #71689f;
+  --violet-soft: #e9e5f2;
+  --success: #3f8a52;
+  --success-soft: #e0eed8;
+  --warning: #a9741c;
+  --warning-soft: #f5eacd;
+  --danger: #b94a45;
+  --danger-soft: #f5dcd8;
+  --user-bubble: #5f6f32;
+  --user-bubble-2: #6a7b3c;
+  --assistant-bubble: #ecead9;
+  --editor-active: #ebe8d5;
+  --shadow-xs: 0 1px 2px rgba(46, 46, 24, 0.05);
+  --shadow-sm: 0 1px 2px rgba(46, 46, 24, 0.05), 0 6px 18px rgba(46, 46, 24, 0.05);
+  --shadow-md: 0 12px 36px rgba(46, 46, 24, 0.14), 0 2px 6px rgba(46, 46, 24, 0.06);
+}
+
+/* ---- 豆沙 Bean paste: muted red-bean / warm rose paper ---- */
+html[data-theme="beans"] {
+  --brand-1: #fdf5f1;
+  --brand-2: #efd9d1;
+  --brand-border: #e8cac1;
+  --brand-ink: #9c5b52;
+  --canvas: #f4e9e3;
+  --canvas-top: #f9efea;
+  --surface: #fcf6f2;
+  --surface-2: #f4e8e1;
+  --surface-3: #ebddd5;
+  --border: #e4d2c9;
+  --border-strong: #d1b9ae;
+  --text: #3b2b27;
+  --text-2: #5f4a45;
+  --muted: #8d7974;
+  --placeholder: #aa9690;
+  --primary: #9c5b52;
+  --primary-hover: #884c44;
+  --primary-soft: #f2ded8;
+  --primary-soft-2: #e8cac1;
+  --primary-ink: #8a4a42;
+  --primary-ink-2: #763c35;
+  --mint: #4a8c84;
+  --mint-soft: #deecea;
+  --violet: #7c68a8;
+  --violet-soft: #ebe5f3;
+  --success: #4a885a;
+  --success-soft: #e2efdf;
+  --warning: #ad701c;
+  --warning-soft: #f6e9d1;
+  --danger: #bf484b;
+  --danger-soft: #f6dedc;
+  --user-bubble: #9c5b52;
+  --user-bubble-2: #a36259;
+  --assistant-bubble: #f0e2dc;
+  --editor-active: #f1e2db;
+  --shadow-xs: 0 1px 2px rgba(58, 32, 28, 0.05);
+  --shadow-sm: 0 1px 2px rgba(58, 32, 28, 0.05), 0 6px 18px rgba(58, 32, 28, 0.05);
+  --shadow-md: 0 12px 36px rgba(58, 32, 28, 0.14), 0 2px 6px rgba(58, 32, 28, 0.06);
+}
+
+/* ---- theme-aware replacements for colors that used to be hard-coded ---- */
+.composer-card { border-color: var(--border); }
+.composer-card:focus-within { border-color: var(--primary-soft-2); box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 12px 34px rgba(16, 24, 40, 0.1); }
+.item-card, .catalog-card { border-color: var(--border); }
+.catalog-card.active { border-color: var(--primary-soft-2); }
+.chip-soft, .pill-btn.active, .pill-btn.static, .btn.soft-blue, .opt-toggle.on, .dbg-pill.running, .dbg-frame.active, .resume-pill, .resume-chip, .apr-context, .td-live { border-color: var(--primary-soft-2); }
+.chip-soft, .pill-btn.active, .pill-btn.static, .btn.soft-blue, .opt-toggle.on, .dbg-pill.running, .dbg-session.active, .src-badge.src-builtin, .resume-chip, .resume-pill { color: var(--primary-ink); }
+.task-chip.blue .task-chip-label, .item-state.blue, .ev-type, .dbg-running-note, .dbg-watch-expr, .material-chip:hover, .quickopen-entry:hover { color: var(--primary-ink); }
+.diff-note-target code, .review-note-top code, .mention-row:hover, .mention-row.active, .td-live-head:hover { color: var(--primary-ink-2); }
+.term-prompt { color: var(--primary); }
+.dbg-session-dot.stopped { background: var(--primary); }
+.dbg-session.active { background: var(--primary-soft); border-color: var(--primary-soft-2); }
+.dbg-bp-cond-form input { background: var(--surface); }
+.diff-hunk-head { background: var(--surface-2); color: var(--muted); border-bottom-color: var(--border); }
+.diff-line:hover { background: var(--surface-2); }
+.review-notes-panel { background: var(--surface); border-color: var(--border); }
+.plan-card { background: linear-gradient(180deg, var(--violet-soft) 0%, var(--surface) 100%); }
+.td-live { background: var(--surface); }
+.term-output, .terminal-panel, .term-dock { background: var(--surface-2); }
+.term-head { background: var(--surface-2); }
+::-webkit-scrollbar-thumb { background: var(--border-strong); }
+::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+
+/* ---- Settings → Theme picker ---- */
+.theme-actions { flex-wrap: wrap; gap: 6px; }
+.theme-btn { gap: 6px; }
+.theme-dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid; display: inline-block; flex: none; box-sizing: border-box; }
+.theme-btn.primary .theme-dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.65) inset; }
+
+.send-btn:disabled { background: var(--primary-soft-2); color: #fff; }

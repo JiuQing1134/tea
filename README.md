@@ -51,7 +51,8 @@ Tauri 2 host（Rust）+ React 19 / TypeScript（strict）+ esbuild + CodeMirror 
 - **搜索与审查**：Quick Open（`Ctrl+P`，含 `@` 符号模式）、Find in Files（`Ctrl+Shift+F`）、Search 的 Files / Symbols / Sessions 三标签、Changes / Diff 审查（Working / Staged / Branch，行级 review note 注入 composer；窄栏内横向滚动）。
 - **扩展管理**：Skills / Plugins 管理器（搜索、安装、启用 / 停用、删除、详情）；Prompts 面板（本地常用提示词，一键插入）。
 - **多语言**：简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch 自由切换（Settings），技术名词保留英文。
-- **浏览器 Mock 模式**：不启动 sidecar 也能在浏览器里体验完整流程（虚拟工作区、模拟 turn、审批、子代理事件、页内 DAP、office 预览）；窄窗口 / 手机宽度（< 860px）同样可用。
+- **主题（护眼配色）**：Settings →「主题」可切换 **默认 / 米黄 / 护眼绿 / 豆香 / 豆沙** 5 套配色——画布、卡片、边框、文字、强调色、聊天气泡、按钮、品牌瓦片与 CodeMirror 编辑器（背景 / 行号 / 当前行 / 选区 / 补全弹窗）全部跟随；切换立即生效并记住在本机（`tessera.ui.theme.v1`），首帧前即应用避免闪色。
+- **浏览器 Mock 模式**：不启动 sidecar 也能在浏览器里体验完整流程（虚拟工作区、模拟 turn、审批、子代理事件、页内 DAP、office 预览）；**界面随浏览器窗口大小自动重排**（面板宽度随断点收窄，< 860px 时左右抽屉自动收起并以浮层打开、主区与输入框始终全宽、Settings 单列）。
 
 ### CLI 一览
 
@@ -228,7 +229,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第十四轮）：Rust workspace **374** 用例、`tessera-eval` **21/21**、前端 `node --test` **61/61**、host **16/16**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`）。
+- 最近一次全量验证（第十五轮）：Rust workspace **374** 用例、`tessera-eval` **21/21**、前端 `node --test` **64/64**、host **16/16**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`）。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
 

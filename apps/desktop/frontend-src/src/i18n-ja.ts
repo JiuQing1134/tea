@@ -754,4 +754,11 @@ export const JA: Record<string, string> = {
   "{title} — click again to close": "{title} — もう一度クリックで閉じる",
   "Open a workspace folder from the workspace button in the composer to begin.": "入力を始めるには、入力欄左下のワークスペースボタンからワークスペースフォルダーを開いてください。",
   "Expand sidebar": "サイドバーを展開",
+  "Theme": "テーマ",
+  "Default": "デフォルト",
+  "Cream": "クリーム",
+  "Eye-care green": "目に優しいグリーン",
+  "Soy milk": "豆乳",
+  "Bean paste": "小豆",
+  "Eye-care color themes apply instantly and are remembered on this device.": "配色テーマはすぐに反映され、この端末に保存されます。",
 };

@@ -753,4 +753,11 @@ export const RU: Record<string, string> = {
   "{title} — click again to close": "{title} — нажмите ещё раз, чтобы закрыть",
   "Open a workspace folder from the workspace button in the composer to begin.": "Чтобы начать, откройте папку рабочей области кнопкой рабочей области в поле ввода.",
   "Expand sidebar": "Развернуть боковую панель",
+  "Theme": "Тема",
+  "Default": "По умолчанию",
+  "Cream": "Кремовый",
+  "Eye-care green": "Зелёный для глаз",
+  "Soy milk": "Соевый",
+  "Bean paste": "Бобовый",
+  "Eye-care color themes apply instantly and are remembered on this device.": "Цветовые темы применяются сразу и запоминаются на этом устройстве.",
 };

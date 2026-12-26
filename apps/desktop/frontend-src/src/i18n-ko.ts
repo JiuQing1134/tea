@@ -753,4 +753,11 @@ export const KO: Record<string, string> = {
   "{title} — click again to close": "{title} — 다시 클릭하면 닫힘",
   "Open a workspace folder from the workspace button in the composer to begin.": "시작하려면 입력창 왼쪽 아래의 작업 공간 버튼에서 작업 공간 폴더를 여세요.",
   "Expand sidebar": "사이드바 펼치기",
+  "Theme": "테마",
+  "Default": "기본",
+  "Cream": "크림",
+  "Eye-care green": "눈 보호 그린",
+  "Soy milk": "두유",
+  "Bean paste": "단팥",
+  "Eye-care color themes apply instantly and are remembered on this device.": "색상 테마는 즉시 적용되며 이 기기에 저장됩니다.",
 };

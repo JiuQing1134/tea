@@ -50,14 +50,16 @@ import { cpp } from "@codemirror/lang-cpp";
 import { json } from "@codemirror/lang-json";
 import { markdown } from "@codemirror/lang-markdown";
 
+// Editor chrome follows the active UI theme through the CSS variables defined in
+// dist/styles.css (default light + the eye-care palettes) so the editor matches the app.
 const tesseraTheme = EditorView.theme(
   {
-    "&": { height: "100%", backgroundColor: "#ffffff", color: "#26313d", fontSize: "13px" },
+    "&": { height: "100%", backgroundColor: "var(--surface, #ffffff)", color: "var(--text, #26313d)", fontSize: "13px" },
     ".cm-scroller": { fontFamily: "var(--mono, 'Cascadia Code', Consolas, monospace)", lineHeight: "1.65", overflow: "auto" },
-    ".cm-content": { caretColor: "#2f8bff", padding: "12px 0" },
-    ".cm-gutters": { backgroundColor: "#f7f9fb", color: "#94a3b8", border: "none", borderRight: "1px solid #eef1f6" },
+    ".cm-content": { caretColor: "var(--primary, #2f8bff)", padding: "12px 0" },
+    ".cm-gutters": { backgroundColor: "var(--surface-2, #f7f9fb)", color: "var(--muted, #94a3b8)", border: "none", borderRight: "1px solid var(--border, #eef1f6)" },
     ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 12px", minWidth: "34px" },
-    ".cm-bp-gutter": { backgroundColor: "#f7f9fb", borderRight: "none", width: "20px", cursor: "pointer" },
+    ".cm-bp-gutter": { backgroundColor: "var(--surface-2, #f7f9fb)", borderRight: "none", width: "20px", cursor: "pointer" },
     ".cm-bp-gutter .cm-gutterElement": {
       display: "flex",
       alignItems: "center",
@@ -70,22 +72,22 @@ const tesseraTheme = EditorView.theme(
     },
     ".cm-bp-dot": { color: "#e5484d", fontWeight: "700" },
     ".cm-bp-dot.unverified": { color: "#e39a00" },
-    ".cm-bp-dot.stopped": { color: "#2f8bff" },
+    ".cm-bp-dot.stopped": { color: "var(--primary, #2f8bff)" },
     ".cm-stopped-line": { backgroundColor: "#fff6d8 !important", boxShadow: "inset 3px 0 0 #f0b400" },
-    ".cm-activeLine": { backgroundColor: "#f5f9ff" },
-    ".cm-activeLineGutter": { backgroundColor: "#eaf4ff", color: "#2f8bff" },
+    ".cm-activeLine": { backgroundColor: "var(--editor-active, #f5f9ff)" },
+    ".cm-activeLineGutter": { backgroundColor: "var(--primary-soft, #eaf4ff)", color: "var(--primary-ink, #2f8bff)" },
     "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
-      backgroundColor: "#d9ecff !important",
+      backgroundColor: "var(--primary-soft-2, #d9ecff) !important",
     },
-    ".cm-cursor": { borderLeftColor: "#2f8bff" },
-    ".cm-selectionMatch": { backgroundColor: "#fff3d1" },
-    ".cm-matchingBracket": { backgroundColor: "#e6f8f5", outline: "1px solid #1fb6a6" },
-    ".cm-panels": { backgroundColor: "#f7f9fb", color: "#26313d", borderColor: "#e7ecf3" },
-    ".cm-textfield": { backgroundColor: "#ffffff", color: "#26313d", border: "1px solid #d9e2ec" },
-    ".cm-button": { backgroundImage: "none", backgroundColor: "#ffffff", color: "#26313d", border: "1px solid #d9e2ec" },
-    ".cm-foldPlaceholder": { backgroundColor: "#eef3f9", border: "none", color: "#526174" },
-    ".cm-tooltip": { backgroundColor: "#ffffff", color: "#26313d", border: "1px solid #d9e2ec", boxShadow: "0 8px 24px rgba(16,24,40,.10)" },
-    ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "#eaf4ff", color: "#1f2a37" },
+    ".cm-cursor": { borderLeftColor: "var(--primary, #2f8bff)" },
+    ".cm-selectionMatch": { backgroundColor: "var(--warning-soft, #fff3d1)" },
+    ".cm-matchingBracket": { backgroundColor: "var(--mint-soft, #e6f8f5)", outline: "1px solid var(--mint, #1fb6a6)" },
+    ".cm-panels": { backgroundColor: "var(--surface-2, #f7f9fb)", color: "var(--text, #26313d)", borderColor: "var(--border, #e7ecf3)" },
+    ".cm-textfield": { backgroundColor: "var(--surface, #ffffff)", color: "var(--text, #26313d)", border: "1px solid var(--border-strong, #d9e2ec)" },
+    ".cm-button": { backgroundImage: "none", backgroundColor: "var(--surface, #ffffff)", color: "var(--text, #26313d)", border: "1px solid var(--border-strong, #d9e2ec)" },
+    ".cm-foldPlaceholder": { backgroundColor: "var(--surface-3, #eef3f9)", border: "none", color: "var(--text-2, #526174)" },
+    ".cm-tooltip": { backgroundColor: "var(--surface, #ffffff)", color: "var(--text, #26313d)", border: "1px solid var(--border-strong, #d9e2ec)", boxShadow: "0 8px 24px rgba(16,24,40,.10)" },
+    ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "var(--primary-soft, #eaf4ff)", color: "var(--text, #1f2a37)" },
   },
   { dark: false },
 );

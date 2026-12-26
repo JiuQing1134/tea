@@ -753,4 +753,11 @@ export const DE: Record<string, string> = {
   "{title} — click again to close": "{title} — erneut klicken zum Schließen",
   "Open a workspace folder from the workspace button in the composer to begin.": "Zum Beginnen einen Arbeitsordner über die Arbeitsbereich-Schaltfläche im Eingabefeld öffnen.",
   "Expand sidebar": "Seitenleiste ausklappen",
+  "Theme": "Design",
+  "Default": "Standard",
+  "Cream": "Creme",
+  "Eye-care green": "Augenschonendes Grün",
+  "Soy milk": "Sojamilch",
+  "Bean paste": "Bohnenpaste",
+  "Eye-care color themes apply instantly and are remembered on this device.": "Farbthemen werden sofort angewendet und auf diesem Gerät gespeichert.",
 };

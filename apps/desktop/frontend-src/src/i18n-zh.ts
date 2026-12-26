@@ -755,4 +755,11 @@ export const ZH: Record<string, string> = {
   "{title} — click again to close": "{title} — 再次点击关闭",
   "Open a workspace folder from the workspace button in the composer to begin.": "在输入框左下角的工作区按钮中选择工作区目录即可开始。",
   "Expand sidebar": "展开侧栏",
+  "Theme": "主题",
+  "Default": "默认",
+  "Cream": "米黄",
+  "Eye-care green": "护眼绿",
+  "Soy milk": "豆香",
+  "Bean paste": "豆沙",
+  "Eye-care color themes apply instantly and are remembered on this device.": "护眼配色主题立即生效，并在本机记住选择。",
 };
