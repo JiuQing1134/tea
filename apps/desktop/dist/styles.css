@@ -146,8 +146,8 @@ kbd {
 
 /* ------------------------------------------------------------------ shell */
 .shell {
-  --side-w: 252px;
-  --right-w: 336px;
+  --side-w: 212px;
+  --right-w: 280px;
   display: grid;
   grid-template-columns: 52px var(--side-w) minmax(0, 1fr) var(--right-w);
   grid-template-rows: minmax(0, 1fr);
@@ -3926,25 +3926,25 @@ kbd {
    980px when there is no persisted preference). */
 @media (max-width: 1180px) {
   .shell {
-    --right-w: 312px;
+    --right-w: 258px;
   }
 }
 @media (max-width: 1080px) {
   .shell {
-    --side-w: 232px;
-    --right-w: 300px;
+    --side-w: 200px;
+    --right-w: 250px;
   }
   .shell.panel-changes {
-    --side-w: 392px;
+    --side-w: 348px;
   }
 }
 @media (max-width: 960px) {
   .shell {
-    --side-w: 212px;
-    --right-w: 284px;
+    --side-w: 188px;
+    --right-w: 236px;
   }
   .shell.panel-changes {
-    --side-w: 356px;
+    --side-w: 312px;
   }
 }
 
@@ -3995,7 +3995,7 @@ kbd {
 /* --- Changes / diff review --- */
 /* The diff needs horizontal room: widen the contextual sidebar while it is open. */
 .shell.panel-changes {
-  --side-w: 468px;
+  --side-w: 400px;
 }
 .diff-view {
   flex: 1;
@@ -5071,16 +5071,16 @@ button.td-prompt-label:hover {
 /* keep the explicit collapsed state winning over responsive widths (order matters) */
 @media (max-width: 1080px) {
   .shell.panel-changes {
-    --side-w: 392px;
+    --side-w: 348px;
   }
 }
 @media (max-width: 960px) {
   .shell {
-    --side-w: 212px;
-    --right-w: 284px;
+    --side-w: 188px;
+    --right-w: 236px;
   }
   .shell.panel-changes {
-    --side-w: 356px;
+    --side-w: 312px;
   }
 }
 .shell.sidebar-closed {
@@ -5100,9 +5100,9 @@ button.td-prompt-label:hover {
 
 /* ------------------------------------------------------------------ debug panel (DAP) */
 /* The Debug panel (breakpoints, call stack, variables, evaluate) needs a little
-   more room than the default 252px sidebar. */
+   more room than the default 212px sidebar. */
 .shell.panel-debug {
-  --side-w: 340px;
+  --side-w: 312px;
 }
 .debug-view {
   flex: 1;
@@ -5771,7 +5771,7 @@ button.td-prompt-label:hover {
 
 /* ------------------------------------------------------------------ round 11 update: terminal lives in the right panel (third tab) */
 .shell.right-terminal {
-  --right-w: 440px;
+  --right-w: 380px;
 }
 .rp-term-dot {
   width: 6px;
@@ -5808,11 +5808,47 @@ button.td-prompt-label:hover {
 }
 @media (max-width: 1180px) {
   .shell.right-terminal {
-    --right-w: 360px;
+    --right-w: 316px;
   }
 }
 @media (max-width: 960px) {
   .shell.right-terminal {
-    --right-w: 320px;
+    --right-w: 280px;
+  }
+}
+
+/* ------------------------------------------------------------------ narrower side panels (2026-12-26 follow-up)
+   Left sidebar 212px (was 252px), right panel 280px (was 336px), terminal tab 380px (was 440px).
+   The chat session card's Fork/Rewind row is made flexible so it still fits on one line. */
+.branch-box input {
+  width: auto;
+  flex: 1 1 34px;
+  min-width: 30px;
+}
+.branch-box .btn {
+  padding: 0 6px;
+}
+@media (max-width: 1080px) {
+  .branch-box {
+    flex-wrap: wrap;
+  }
+  .branch-box .btn {
+    flex: 1 1 auto;
+  }
+}
+.activity-tabs {
+  flex-wrap: wrap;
+}
+.atab {
+  white-space: nowrap;
+}
+@media (max-width: 1080px) {
+  .shell.panel-debug {
+    --side-w: 288px;
+  }
+}
+@media (max-width: 960px) {
+  .shell.panel-debug {
+    --side-w: 268px;
   }
 }
