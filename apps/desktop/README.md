@@ -141,7 +141,7 @@ TESSERA_BIN="C:/tessera-target/debug/tessera.exe" "C:/tessera-target/debug/tesse
 说明：
 - `dist/` 在 host 编译时由 tauri-codegen **嵌入**（`frontendDist: "../dist"`，非 devUrl），改前端后需重新
   `cargo build`。
-- **NSIS 安装包（已产出，2026-12-26 14:03 用第十一轮代码重建：桌面终端面板（PowerShell/cmd 持久 shell）+ Debug 面板增强（多会话/条件断点/编辑器 gutter 断点/停止行高亮/F5·Shift+F5·F10·F11 快捷键/实时断点同步）+ sidecar 含确定性自动验证、taint 加深 + `tessera taint status|clear`、MCP 环境白名单（`pass_env`/`inherit_env`）、Windows lowbox 写沙箱（`__sandbox-exec`）、14 任务 A/B + 配对统计、tree-sitter + 可折叠 UI + Tea 图标）**：`release/Tessera_0.1.0_x64-setup.exe`（12,193,032 字节 / 11.63 MiB，SHA256 `80395dc5…` 见 `release/SHA256SUMS.txt`，
+- **NSIS 安装包（已产出，2026-12-26 14:15 用第十一轮代码重建（含 UI 调整：终端面板移入右侧面板第三标签 + Skills 学士帽图标）：右侧面板 Terminal 标签（PowerShell/cmd 持久 shell，Ctrl+` 开关）+ Debug 面板增强（多会话/条件断点/编辑器 gutter 断点/停止行高亮/F5·Shift+F5·F10·F11 快捷键/实时断点同步）+ sidecar 含确定性自动验证、taint 加深 + `tessera taint status|clear`、MCP 环境白名单（`pass_env`/`inherit_env`）、Windows lowbox 写沙箱（`__sandbox-exec`）、14 任务 A/B + 配对统计、tree-sitter + 可折叠 UI + Tea 图标）**：`release/Tessera_0.1.0_x64-setup.exe`（12,194,035 字节 / 11.63 MiB，SHA256 `a5b448af…` 见 `release/SHA256SUMS.txt`，
   正式产物未签名；`scripts/sign-installer.ps1` 支持 `-PfxPath/-Thumbprint/-SelfSigned` 签名+校验，自签管道已实测）。安装包通过 `bundle.externalBin = ["binaries/tessera"]` 内置 CLI sidecar（安装为 `%LOCALAPPDATA%\Tessera\tessera.exe`，
   host 在 exe 同目录自动发现）。一键重建（需网络拉取 `@tauri-apps/cli` 与 NSIS）：
   `bash scripts/package-installer.sh`（源码见脚本：release CLI → 复制 `src-tauri/binaries/tessera-x86_64-pc-windows-gnu.exe`
@@ -223,7 +223,7 @@ bash scripts/test-host.sh                                       # 14 个 host �
 - Office 为结构预览（段落/表格/幻灯片/网格 + 校验），无 LibreOffice 渲染；“渲染 PDF”未做。
 - LSP 诊断已接入 kernel `diagnostics/published` 并在 Problems 面板展示；Rust 侧真实 rust-analyzer/pyright
   端到端测试已通过（`crates/tessera-lsp/tests/real_servers.rs`），但**原生桌面窗口内**连接真实语言服务器的走查未做——
-  由 `tessera-fake-lsp` 端到端测试与浏览器 mock 的 `diagnostics/published` 覆盖；底栏 Terminal 面板已做（第十一轮，PowerShell/cmd 持久 shell + 轮询显示）；独立后台任务面板未做。
+  由 `tessera-fake-lsp` 端到端测试与浏览器 mock 的 `diagnostics/published` 覆盖；右侧面板 Terminal 标签已做（第十一轮，PowerShell/cmd 持久 shell + 轮询显示；UI 调整后从底栏移入右侧面板第三标签）；独立后台任务面板未做。
 - 会话列表的“查看历史但不续跑”、多窗口、`set_policy_mode` 会话中切换未做（RPC v1 明确报错，UI 提示新建会话）。
 - 图标资产（`src-tauri/icons/*`、`dist/icon.png`、NSIS 安装器/卸载器图标）已按 "Tea" 品牌重生成（`scripts/make_icon.py`）。
 - Search / Skills / Plugins 的真实数据由 Tauri host 命令提供（`search_files/search_content/skills_*/plugins_*`、`search_symbols` 等）；安装版已通过 CDP 验证 `ws_set_root` + `search_symbols`（tree-sitter 精确符号），Skills/Plugins 安装/移除在真实安装版未逐一走查（浏览器 mock + fake-invoke 单测覆盖）；Skills/Plugins 的 Install 仅支持按名称（模态未提供 path/url 输入）；任务审批与 modal 并发多请求时仅显示队首（计数器提示 1 of N）；无终端面板。
@@ -298,7 +298,7 @@ bash scripts/test-host.sh                                       # 14 个 host �
 
 ## Terminal 面板（第十一轮，2026-12-26）
 
-- **形态**：`TerminalPanel.tsx` 停靠在中间列底部（`.main` 的 content 与 statusbar 之间，236px 高浅色卡片）；状态栏新增 `terminal ▾/▴` 开关（运行中带绿点），快捷键 **Ctrl+`** 开关；面板头部有 shell 选择（PowerShell / Command Prompt）、cwd、运行状态、清空、停止/重启、关闭按钮。
+- **形态**：`TerminalPanel.tsx` 是**右侧面板的第三个标签**（`RightPanel.tsx`：`Items | Activity | Terminal`；`ui.rightTab` 含 `'terminal'`；终端标签激活时 `.shell.right-terminal` 令 `--right-w: 440px`，`max-width:1180px` → 360px、`960px` → 320px；右栏标题显示 `Terminal`、隐藏刷新/新建 Item 按钮，运行中标签带绿点 `.rp-term-dot`；不再放在聊天框正下方的底栏，初版 236px 底栏已移除）。状态栏 `terminal ▾/▴` 开关（仅当右栏打开 + 处于 terminal 标签 + `ui.terminal.open` 时高亮，运行中带绿点），快捷键 **Ctrl+`** 同开关；`setRightTab('terminal')`/`terminalOpen()`/`terminalToggle()`/`terminalClose()`/`setRightOpen()`/`setActivityTab()`/`toggleProblems()`/`openTask()` 统一维护 `rightOpen/rightTab/terminal.open`——切到 Items/Activity 或关闭只隐藏视图，host shell 进程继续运行，切回不重启。面板头部（右栏标题之下）有 shell 选择（PowerShell / Command Prompt）、cwd、运行状态、清空、停止/重启、关闭按钮。
 - **Host（`src-tauri/src/main.rs`，`AppState.terminal: Arc<HostTerminal>`）**：持久 shell 子进程（stdin/stdout/stderr 管道；PowerShell 默认 `-NoLogo -NoProfile -Command "[Console]::OutputEncoding=UTF8; $Input | ForEach-Object { Invoke-Expression $_ }"`（变量跨行持久、UTF-8 输出），cmd 为 `cmd.exe /D /Q` 并自动写 `chcp 65001>nul`；`CREATE_NO_WINDOW`；cwd=工作区根或 `cwd` 参数解析后的目录）。命令：`terminal_start(shell?, cwd?) -> state`、`terminal_write(data) -> state`、`terminal_state() -> state`、`terminal_stop() -> state`、`terminal_clear() -> state`；状态 `{running, id, shell, cwd, output, seq, exit_code}`；输出缓存保留尾部 ≤200,000 字符；`id` 每次启动自增、`seq` 每输出 chunk 自增；读取线程 + `try_wait` 轮询 waiter + 代际守卫（防旧进程迟到输出混入新会话）；非 Windows 返回 `terminal is only supported on Windows`。
 - **前端**：`ui.terminal`（open/running/id/shell/cwd/output/seq/exitCode/starting/error/input/history/histIndex）；面板打开时每 250 ms 轮询 `terminal_state`（以 host 缓冲为准，重开面板/刷新 webview 不丢输出；打开前先同步 host 状态，已有运行中 shell 不会被重启）；输入框 Enter 发送 `line + "\r\n"`（shell 未运行时先自动 `terminal_start`），↑/↓ 历史（最多 60 条）；输出渲染前 `sanitizeTerminalText`（CRLF→LF、去孤立 CR）+ `tailTerminalOutput` 只渲染最后 60,000 字符；纯函数在 `dist/js/terminal-util.js`（`tests/terminal.test.mjs` 覆盖）。
 - **浏览器 mock**：`host-browser.js` 的 `terminal_*` 模拟持久 shell（`echo`/`pwd`/`clear`/`exit N` 等，回显 `> cmd`）。
@@ -335,3 +335,16 @@ bash scripts/test-host.sh                                       # 14 个 host �
   - 调试：`debug_launch` 两次（`demo.py:2` 条件 `a > 1` → `dbg_1` stopped `add:2`；`demo.py:4` → `dbg_2` stopped `add:3`）→ Debug rail 显示两个会话 chip（`dbg_1:false` / `dbg_2:true`）与 Call Stack `add:3, main:7, <module>:10`；点 `dbg_1` chip 切回 → `add:2, main:7, <module>:10`，pill `Paused at add · C:\...\demo.py:2`（debugpy 的 `\\?\` 前缀已剥离）；关闭 `dbg_1` chip → `dbg_2` 成为活动并恢复 `add:3`；Stop → idle；终端 Stop → exited。
 - 截图：`d:\My agent\.playwright-mcp\round11\installed-terminal-debug.png`（浅色 Debug 面板 + 会话 chip + Call Stack + 底栏 Terminal PowerShell Running 输出 `installed-term-r11` / `typed-installed` + 状态栏 `● terminal ▾` + toast `Debug session dbg_1 terminated`）。
 - 卸载：关闭桌面进程后 `uninstall.exe /S` 成功（exit 0），安装目录与 `HKCU\...\Uninstall\Tessera` 清除（`uninstall.exe` 自身残留手动删除）。
+
+### UI 调整（第十一轮后，2026-12-26 14:15）
+
+- **终端移至右侧面板**：用户反馈底栏在聊天框正下方占位置、不好看 → `TerminalPanel.tsx` 从 `.main` 底栏移入 `RightPanel.tsx` 第三标签（`Items | Activity | Terminal`），`types.ts` `rightTab: 'items' | 'activity' | 'terminal'`；终端激活时 `.shell.right-terminal` `--right-w: 440px`（`<1180px` 360px、`<960px` 320px）；右栏标题 `Terminal`；`controller.ts` 各面板切换函数统一收起 `ui.terminal.open` 但保留 host 进程；`dist/styles.css` 末尾追加覆盖样式（右栏内 `.terminal-panel` 撑满、去边框/圆角、`.term-head` 紧凑布局）；`App.tsx` 移除底栏 `<TerminalPanel />`，`StatusBar.tsx` 用 `terminalActive = rightOpen && rightTab === 'terminal' && terminalOpen` 决定高亮。
+- **Skills 图标**：`icons.tsx` 新增学士帽 `SkillsIcon`（18px stroke：帽檐菱形 + 帽身 + 流苏）；活动栏 `skills` 与 Skills/Plugins 目录的技能卡（`Catalog.tsx`）由拼图块 `PuzzleIcon` 换为 `SkillsIcon`；Plugins 保持插头 `PlugIcon`。
+- **验证**：`npm run typecheck` 0 error；`npm run build` → `app-bundle.js` 499,523 B / gzip 143,300 B、`editor-bundle.js` 842,376 B；`node --test` 55/55；`bash scripts/test-host.sh` 16/16；Playwright mock（`http.server 4173`）：终端位于 `#right-panel` 内（不在 `.content`）、宽 440px、标签 `items/activity/terminal*`、mock `echo right-panel-term` 输出、切 Items 隐藏后切回输出保留、Ctrl+` 隐藏回落 items / 再按恢复、Debug rail 正常、Skills rail SVG 为学士帽三路径；截图 `d:\My agent\.playwright-mcp\round11\right-panel-terminal.png`。
+
+### 安装版冒烟（第十一轮 UI 调整安装包 `Tessera_0.1.0_x64-setup.exe`，2026-12-26 14:15）
+
+- 安装包 12,194,035 字节 / 11.63 MiB，SHA256 `a5b448af71ff93f64bb4cac29651369819de7f66c7aec553a7d3ebee92b62e23`（`release/SHA256SUMS.txt`）；静默安装 → `%LOCALAPPDATA%\Tessera`：`tessera-desktop.exe` 37,819,929 B、`tessera.exe`（sidecar）34,499,910 B、`WebView2Loader.dll` 160,880 B、`uninstall.exe` 94,310 B。
+- CDP 实测：标题 `Tessera`、`window.__TAURI__` 可用、rail 按钮 chats/search/changes/files/debug/skills/plugins/settings 齐全、Skills rail SVG 三路径为学士帽（`M2.5 9.2 12 4.5l9.5 4.7L12 13.9 2.5 9.2z` 等）；`ws_set_root` → `D:\My agent\tessera`；点状态栏 `terminal ▴` → `#terminal-panel` 在 `#right-panel` 内（`.content` 内无终端）、右栏宽 440px、面板高 660px、标签 `items/activity/terminal*`、右栏标题 `Terminal`、真实 PowerShell 自动启动 `running`（cwd `D:\My agent\tessera`）→ UI 输入 `echo right-panel-term-$((6*7))` → 输出 `right-panel-term-42`；切 Items → 面板卸载、active `items`；切回 Terminal → 输出保留、`terminal_state.id` 仍为 1（未重启）；Ctrl+` → 面板移除、active 回 `items`、`.shell` 去掉 `right-terminal`；再按 Ctrl+` → 面板恢复、输出保留、同一进程 id=1。
+- 截图：`d:\My agent\.playwright-mcp\round11\installed-right-terminal.png`（右侧面板标题 Terminal + 三标签 + PowerShell Running 输出 `right-panel-term-42` + 状态栏 `● terminal ▾` + 左栏学士帽 Skills 图标 + 中间聊天区完整无底栏遮挡）。
+- 卸载：关闭 `tessera-desktop.exe` 后 `uninstall.exe /S` 成功（exit 0），安装目录清除（`uninstall.exe` 自身残留手动删除）。

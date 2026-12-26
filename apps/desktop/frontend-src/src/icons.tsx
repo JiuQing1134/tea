@@ -255,6 +255,15 @@ export const GripIcon = strokeIcon(
   16,
 );
 
+export const SkillsIcon = strokeIcon(
+  <>
+    <path d="M2.5 9.2 12 4.5l9.5 4.7L12 13.9 2.5 9.2z" />
+    <path d="M6.5 11.4v4c0 1.5 2.5 2.7 5.5 2.7s5.5-1.2 5.5-2.7v-4" />
+    <path d="M21.5 9.2v5.4" />
+    <circle cx="21.5" cy="16" r="0.9" fill="currentColor" stroke="none" />
+  </>,
+  18,
+);
 export const PuzzleIcon = strokeIcon(
   <>
     <path d="M9.5 4.5h3.2a1.8 1.8 0 0 1 0 3.6h-.7v2.7h3.6v-.6a1.8 1.8 0 1 1 3.6 0v4.4a1.8 1.8 0 1 1-3.6 0v-.6H12v3.2h.6a1.8 1.8 0 1 1 0 3.6H8.4a1.8 1.8 0 1 1 0-3.6h.6V6.3h.5a1.8 1.8 0 0 1 0-3.6z" />

@@ -340,17 +340,30 @@ export async function setPluginEnabled(name: string, enabled: boolean): Promise<
 
 export function setRightOpen(open: boolean): void {
   persistCollapsed('right', !open);
-  if (store.getState().ui.rightOpen !== !!open) store.patchUi({ rightOpen: !!open });
+  const ui = store.getState().ui;
+  if (ui.rightOpen !== !!open) store.patchUi({ rightOpen: !!open });
+  if (!open) {
+    // Hiding the panel also hides the terminal tab; the shell process keeps running.
+    if (ui.terminal.open) terminalPatch({ open: false });
+  } else if (ui.rightTab === 'terminal') {
+    void terminalOpen();
+  }
 }
 
 export function openItemsPanel(): void {
-  setRightOpen(true);
-  store.patchUi({ rightTab: 'items' });
+  setRightTab('items');
 }
 
-export function setRightTab(tab: 'items' | 'activity'): void {
-  setRightOpen(true);
-  store.patchUi({ rightTab: tab });
+export function setRightTab(tab: 'items' | 'activity' | 'terminal'): void {
+  persistCollapsed('right', false);
+  const ui = store.getState().ui;
+  if (tab === 'terminal') {
+    if (!ui.rightOpen || ui.rightTab !== 'terminal') store.patchUi({ rightOpen: true, rightTab: 'terminal' });
+    void terminalOpen();
+    return;
+  }
+  if (ui.terminal.open) terminalPatch({ open: false });
+  store.patchUi({ rightOpen: true, rightTab: tab });
 }
 
 export function toggleRight(): void {
@@ -358,6 +371,7 @@ export function toggleRight(): void {
 }
 
 export function setActivityTab(tab: ActivityTab): void {
+  if (store.getState().ui.terminal.open) terminalPatch({ open: false });
   setRightOpen(true);
   store.patchUi({ rightTab: 'activity', activityTab: tab });
 }
@@ -440,6 +454,7 @@ export function toggleProblems(): void {
   if (showing) {
     setRightOpen(false);
   } else {
+    if (store.getState().ui.terminal.open) terminalPatch({ open: false });
     setRightOpen(true);
     store.patchUi({ rightTab: 'activity', activityTab: 'problems' });
   }
@@ -1418,10 +1433,13 @@ export async function terminalStart(shellOverride?: string): Promise<void> {
 }
 
 export async function terminalOpen(): Promise<void> {
-  const term = store.getState().ui.terminal;
-  if (term.open) return;
-  terminalPatch({ open: true });
-  if (term.running) {
+  const ui = store.getState().ui;
+  const term = ui.terminal;
+  persistCollapsed('right', false);
+  if (!ui.rightOpen || ui.rightTab !== 'terminal') store.patchUi({ rightOpen: true, rightTab: 'terminal' });
+  if (!term.open) terminalPatch({ open: true });
+  const cur = store.getState().ui.terminal;
+  if (cur.running) {
     void terminalPoll();
     return;
   }
@@ -1433,14 +1451,15 @@ export async function terminalOpen(): Promise<void> {
     const now = store.getState().ui.terminal;
     if (!now.running && !now.starting) await terminalStart(now.shell);
   } catch {
-    if (!store.getState().ui.terminal.running) await terminalStart(term.shell);
+    if (!store.getState().ui.terminal.running) await terminalStart(cur.shell);
   }
 }
 
 export function terminalToggle(): void {
-  const term = store.getState().ui.terminal;
-  if (term.open) {
+  const ui = store.getState().ui;
+  if (ui.rightOpen && ui.rightTab === 'terminal' && ui.terminal.open) {
     terminalPatch({ open: false });
+    store.patchUi({ rightTab: 'items' });
     return;
   }
   void terminalOpen();
@@ -1448,6 +1467,7 @@ export function terminalToggle(): void {
 
 export function terminalClose(): void {
   terminalPatch({ open: false });
+  if (store.getState().ui.rightTab === 'terminal') store.patchUi({ rightTab: 'items' });
 }
 
 export async function terminalWriteLine(data: string): Promise<void> {
@@ -1698,6 +1718,7 @@ export function selectTaskItem(id: string | null): void {
 
 export function openTask(id: string): void {
   setRightOpen(true);
+  if (store.getState().ui.terminal.open) terminalPatch({ open: false });
   store.patchUi({ taskDetailId: id, rightTab: 'items' });
 }
 

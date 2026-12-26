@@ -434,7 +434,7 @@ export interface UIState {
   /** Left contextual sidebar visible (persisted in the collapse map as `sidebar`). */
   sidebarOpen: boolean;
   rightOpen: boolean;
-  rightTab: 'items' | 'activity';
+  rightTab: 'items' | 'activity' | 'terminal';
   activityTab: ActivityTab;
   settingsOpen: boolean;
   sessionSettingsOpen: boolean;

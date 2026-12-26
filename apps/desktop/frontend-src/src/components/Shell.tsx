@@ -10,7 +10,7 @@ import {
   FilesIcon,
   ChangesIcon,
   DebugIcon,
-  PuzzleIcon,
+  SkillsIcon,
   PlugIcon,
   SettingsIcon,
   PanelRightIcon,
@@ -57,7 +57,7 @@ export const ActivityBar = memo(function ActivityBar() {
       {item('changes', 'Changes', 'Changes · diff review & notes', <ChangesIcon size={19} />)}
       {item('files', 'Files', 'Files / Explorer', <FilesIcon size={19} />)}
       {item('debug', 'Debug', 'Debug · DAP session, breakpoints, call stack & variables', <DebugIcon size={19} />)}
-      {item('skills', 'Skills', 'Skills', <PuzzleIcon size={19} />)}
+      {item('skills', 'Skills', 'Skills · reusable instructions & prompts', <SkillsIcon size={19} />)}
       {item('plugins', 'Plugins', 'Plugins', <PlugIcon size={19} />)}
       <button
         className={`rail-btn${settingsOpen ? ' active' : ''}`}

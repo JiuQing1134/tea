@@ -2,7 +2,7 @@ import { memo, useEffect, useRef } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
 import { sanitizeTerminalText, tailTerminalOutput, terminalStatusLabel, shortCwd } from '../logic';
-import { TerminalIcon, CloseIcon, TrashIcon, StopIcon, PlayIcon } from '../icons';
+import { CloseIcon, TrashIcon, StopIcon, PlayIcon } from '../icons';
 
 /**
  * Docked terminal panel (VS Code-style bottom dock under the editor / chat).
@@ -44,9 +44,6 @@ export const TerminalPanel = memo(function TerminalPanel() {
   return (
     <section className="terminal-panel" id="terminal-panel" data-terminal-status={statusKey} aria-label="Terminal">
       <div className="term-head">
-        <span className="term-title">
-          <TerminalIcon size={14} /> Terminal
-        </span>
         <select
           className="term-shell"
           data-terminal-shell
@@ -59,7 +56,7 @@ export const TerminalPanel = memo(function TerminalPanel() {
           <option value="cmd">Command Prompt</option>
         </select>
         <span className="term-cwd" title={term.cwd || 'no workspace'}>
-          {shortCwd(term.cwd || 'no workspace', 46)}
+          {shortCwd(term.cwd || 'no workspace', 36)}
         </span>
         <span className={`term-status ${statusKey}`} data-terminal-status-label={statusKey}>
           <span className="term-dot" aria-hidden="true" />

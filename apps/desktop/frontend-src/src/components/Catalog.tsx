@@ -3,7 +3,7 @@ import type { MouseEvent } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
 import {
-  PuzzleIcon,
+  SkillsIcon,
   PlugIcon,
   SearchIcon,
   CloseIcon,
@@ -142,7 +142,7 @@ export const SkillsView = memo(function SkillsView() {
               onClick={() => setDetailName(r.name)}
             >
               <div className="catalog-ico skill">
-                <PuzzleIcon size={17} />
+                <SkillsIcon size={17} />
               </div>
               <div className="catalog-body">
                 <div className="catalog-title-row">
@@ -192,7 +192,7 @@ export const SkillsView = memo(function SkillsView() {
           <div className="modal catalog-modal" role="dialog" aria-modal="true" aria-label={`Skill ${detail.name}`} onClick={stop}>
             <div className="modal-head">
               <span className="catalog-ico skill big">
-                <PuzzleIcon size={20} />
+                <SkillsIcon size={20} />
               </span>
               <div className="modal-head-text">
                 <div className="modal-title">{detail.name}</div>
@@ -319,7 +319,7 @@ export const PluginsView = memo(function PluginsView() {
                 <div className="catalog-desc">{p.description}</div>
                 <div className="contributes">
                   <span title="Contributed skills">
-                    <PuzzleIcon size={12} /> {p.skills ?? 0}
+                    <SkillsIcon size={12} /> {p.skills ?? 0}
                   </span>
                   <span title="Contributed hooks">
                     <LayersIcon size={12} /> {p.hooks ?? 0}
@@ -399,7 +399,7 @@ export const PluginsView = memo(function PluginsView() {
             <p className="catalog-detail-desc">{detail.description}</p>
             <div className="contributes big">
               <span>
-                <PuzzleIcon size={13} /> {detail.skills ?? 0} skills
+                <SkillsIcon size={13} /> {detail.skills ?? 0} skills
               </span>
               <span>
                 <LayersIcon size={13} /> {detail.hooks ?? 0} hooks

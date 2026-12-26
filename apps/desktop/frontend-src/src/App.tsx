@@ -11,7 +11,6 @@ import { StatusBar } from './components/StatusBar';
 import { ApprovalModal, ItemModal, Toasts } from './components/Overlays';
 import { SettingsOverlay } from './components/Settings';
 import { QuickOpen } from './components/QuickOpen';
-import { TerminalPanel } from './components/TerminalPanel';
 import { debugShortcutAction } from './logic';
 
 function useGlobalShortcuts() {
@@ -92,6 +91,7 @@ export function App() {
   const tabs = useStore((s) => s.ui.tabs);
   const activeTab = useStore((s) => s.ui.activeTab);
   const rightOpen = useStore((s) => s.ui.rightOpen);
+  const rightTab = useStore((s) => s.ui.rightTab);
   const sidebarOpen = useStore((s) => s.ui.sidebarOpen);
   const panel = useStore((s) => s.ui.panel);
   const active = tabs.find((t) => t.id === activeTab);
@@ -99,7 +99,7 @@ export function App() {
   useGlobalShortcuts();
 
   return (
-    <div className={`shell panel-${panel}${rightOpen ? '' : ' right-closed'}${sidebarOpen ? '' : ' sidebar-closed'}`} id="shell">
+    <div className={`shell panel-${panel}${rightOpen ? '' : ' right-closed'}${sidebarOpen ? '' : ' sidebar-closed'}${rightOpen && rightTab === 'terminal' ? ' right-terminal' : ''}`} id="shell">
       <ActivityBar />
       <aside className="sidebar" id="sidebar" hidden={!sidebarOpen}>
         <Sidebar />
@@ -118,7 +118,6 @@ export function App() {
             {isFileView ? <FileTab /> : null}
           </div>
         </section>
-        <TerminalPanel />
         <footer className="statusbar" id="statusbar">
           <StatusBar />
         </footer>
