@@ -1,0 +1,35 @@
+[package]
+name = "tessera-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tessera"
+path = "src/main.rs"
+
+[dependencies]
+tessera-protocol = { path = "../tessera-protocol" }
+tessera-llm = { path = "../tessera-llm" }
+tessera-core = { path = "../tessera-core" }
+tessera-tools = { path = "../tessera-tools" }
+tessera-session = { path = "../tessera-session" }
+tessera-policy = { path = "../tessera-policy" }
+tessera-rpc = { path = "../tessera-rpc" }
+tessera-runner = { path = "../tessera-runner" }
+tessera-lsp = { path = "../tessera-lsp" }
+tessera-config = { path = "../tessera-config" }
+tessera-mcp = { path = "../tessera-mcp" }
+tessera-orchestrator = { path = "../tessera-orchestrator" }
+tessera-workspace = { path = "../tessera-workspace" }
+tessera-dap = { path = "../tessera-dap" }
+tokio.workspace = true
+tokio-util.workspace = true
+clap.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+futures-util.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }

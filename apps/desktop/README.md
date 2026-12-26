@@ -1,0 +1,303 @@
+# Tessera Desktop (Phase 4 — first slice)
+
+可安装桌面端：**Tauri 2 host（Rust） + React 19 / TypeScript 前端（esbuild 打包，MiniMax Code 风格 light 主题 + VS Code 风格活动栏） + CodeMirror 6 light 编辑器 + Items/Tasks 编排面板 + Skills/Plugins 管理器 + Debug 面板（DAP 调试） + Quick Open / Find in Files**，通过 JSONL RPC 驱动 `tessera rpc` sidecar。
+
+```
+apps/desktop/
+  frontend-src/
+    editor.js               CodeMirror 6 编辑器源码（light 主题；esbuild 打包 → dist/js/editor-bundle.js）
+    src/main.tsx            入口：createRoot + controller.init()
+    src/App.tsx             外壳（ActivityBar + TopBar/Tabs + Sidebar + Chat + Composer/TaskBar + FileTab + RightPanel + StatusBar + QuickOpen + Overlays/Settings）+ 全局快捷键（Ctrl+P / Ctrl+Shift+F / Ctrl+Shift+M / Ctrl+S）
+    src/store.ts            外部 store（app reducer 结果 + UI slice）+ `useStore(selector, isEqual)`（useSyncExternalStore）
+    src/controller.ts       RPC 客户端 + host 桥 + 全部异步动作（session/approval/workspace/file/save/sessions/trust/balance + orchestrator items/tasks + search/skills/plugins + settings/quick open + composer draft）
+    src/logic.ts            对 dist/js 纯逻辑模块的类型化封装（store/rpc-client/format/mock-transport/host-*）
+    src/util.ts             时间/相对时间/policy 标签/任务状态元数据
+    src/types.ts, icons.tsx 类型 + 内联 SVG 图标（品牌为 "Tea" 字母瓦片 BrandMark）
+    src/components/
+      Shell.tsx             ActivityBar（52px rail：Chat / Search / Changes / Files / Debug / Skills / Plugins / Settings，底部 Mock|Local + "Tea" 品牌瓦片）、TopBar（标题/标签/QuickOpen 按钮/审批铃/Problems chip/policy chip/model chip/右栏开关）、Tabs、ConnPill
+      Sidebar.tsx           上下文侧栏（Chats 会话 / Search / Changes / Files Explorer / Debug / Skills / Plugins 由 rail 切换；顶部工作区路径输入）
+      SearchView.tsx        Find in Files（Aa/.* 开关、按文件分组、命中高亮、点击打开并跳转行列、错误与空态、indexed N files、Quick Open 入口）
+      Catalog.tsx           SkillsView / PluginsView（搜索、All/Installed 过滤、卡片、Install / Installed ✓ / Remove、插件 enable 开关、详情模态展示 SKILL.md / manifest 与贡献计数）
+      Chat.tsx              欢迎页（Tea 64 瓦片 + 标题 + 建议 chips）、蓝色用户气泡、浅灰助手气泡、推理折叠、工具卡、计划/验证/结果卡、流式气泡、working 行
+      Composer.tsx          统一 composer（Chat | Task 切换、Item 选择器、Session settings pill、policy pill、模型 pill、圆形发送/停止按钮、textarea 自动增高）、TaskBar（待审批/运行中 chips + 汇总弹层）、StartOptionsPopover（#composer-start）
+      RightPanel.tsx        "My items" / Activity 标签；In progress / Items（或 Ended）分组；Item 卡片（展开/编辑按钮、任务行、Materials chips）；TaskDetail（prompt/元数据/live stream/summary/report/files/verification/risks/Pause/Cancel/Steer）
+      BottomPanel.tsx       ActivityPanel（Problems / Events / Output 子标签，右侧面板内）
+      Settings.tsx          SettingsOverlay（Host / Trust & configuration / Provider balance / Session 居中卡片）
+      Overlays.tsx          ApprovalModal（任务上下文 + Deny / Deny with feedback / Allow once / Allow for session / Always allow）、ItemModal（新建/编辑/删除 Item）、Toasts
+      QuickOpen.tsx         Ctrl+P 浮层（fuzzy 文件名搜索、匹配高亮、↑↓ / Enter / Esc、indexed N files 状态）
+      FileTab.tsx           CodeMirror（按需挂载/销毁、jumpTo、getCursor、dirty/Save）+ Office 结构预览卡片
+      DebugView.tsx         Debug 面板（DAP：Launch 表单 / 断点列表与 Add at cursor / Continue·Next·Step In·Step Out·Pause / Call Stack / Variables / Evaluate·Watch / Output 日志；CollapsibleSection 分区）
+      StatusBar.tsx         细状态栏（连接、session、workspace、usage、panel 开关）
+  dist/                     构建产物（index.html 仅 `<div id="root">` + editor-bundle.js + app-bundle.js）
+    index.html, styles.css  light 主题 CSS 变量 + 新布局（52px rail / 252px sidebar / 1fr main / 336px right panel；≤1080px 隐藏右栏、≤760px 隐藏侧栏）
+    js/app-bundle.js        React 19 + 应用 + 纯逻辑模块的压缩 IIFE bundle（`npm run build:ui`，esbuild；479,023 B / 467.8 KiB，gzip 137,820 B ≙ 134.6 KiB）
+    js/editor-bundle.js     CodeMirror 6 light 主题 + 语法高亮/搜索/折叠/自动补全/Mod-s 保存 + getCursor（`npm run build:editor`，839,972 B）
+    js/store.js             纯 reducer（stream_delta、事件→时间线、审批队列、usage、orch items/tasks/streams + task_update/task_delta）——保留为 ESM 供 node 测试直接导入
+    js/rpc-client.js        JSONL 解析、请求 id 关联、超时、退出 fail-closed、item_*/task_* 便捷方法
+    js/mock-transport.js    浏览器内模拟 `tessera rpc`（聊天 turn + 审批 + diagnostics；orchestrator：种子 items/tasks、task_dispatch → running → approval → done/delta、cancel/pause/steer、item CRUD）
+    js/host-browser.js      浏览器内虚拟工作区（文件含 examples/demo.py、office 预览、会话、信任 + search_files/search_content/skills_*/plugins_* mock 后端 + debug_launch/debug_action/debug_state 的页内 DAP 状态机）
+    js/host-tauri.js        Tauri invoke / event 适配（window.__TAURI__；含 11 个 search/skills/plugins + 3 个 symbols/diff/sessions + 3 个 debug_launch/debug_action/debug_state invoke 命令）
+    js/debug-util.js        Debug 面板纯函数（parseBreakpoint / formatBreakpoint / splitArgs / debugStatusLabel），供 node 测试直接导入
+    js/format.js            Markdown/摘要/转义/格式化（纯函数）
+  src-tauri/                Tauri 2 host（独立 workspace，不拖慢根 cargo test）
+    src/main.rs             33 个命令：RPC sidecar 管理、ws_set/get_root、fs_list/read/write、office_preview、sessions_list、session_branch、trust_status/set、provider_balance、app_info、search_files/search_content/skills_*/plugins_*（第六轮 11 个）、search_symbols/git_diff/sessions_search（第七轮 3 个）、debug_launch/debug_action/debug_state（第九轮 3 个，tessera-dap 会话，见下文 Debug 面板）
+    src/fsops.rs            工作区受限文件操作（拒绝绝对路径/../symlink 逃逸；读 512KB 截断、写 2MB 上限）
+    src/office_view.rs      真实 tessera-office 结构预览（docx 段落/表格、pptx 幻灯片、xlsx 表格网格）
+    src/sidecar.rs          tessera 二进制定位 + `rpc` 参数构建（argv 直传，不经 shell）
+    icons/                  新 "Tea" 字母图标资产（PIL 生成：icon.ico 16/32/48/128/256 + PNG）
+  scripts/make_icon.py      图标生成器（Pillow）：浅天蓝渐变圆角瓦片 + 蓝色 "Tea" 字母 + 薄荷小圆点；写 ICO/PNG 并复制 favicon 到 dist/icon.png
+  scripts/env.sh            本机桌面构建环境（GNU 工具链 PATH / RC / windres 预处理 shim）
+  scripts/build-host.sh     本机离线构建脚本（sidecar + host）
+  scripts/test-host.sh      本机 host 单元测试脚本（带同样环境）
+  scripts/windres-shim/     GNU windres 预处理 shim（见下文）
+  tests/                    Node 内置测试（50 个：format 6、rpc-client 9、store 9、orch-store 5、host-search 5、orca-ui 6、collapse 5、debug 5）
+  package.json              `type: module`；devDependencies：React 19 + @types + TypeScript 5.9 + esbuild + CodeMirror 6；`npm run build` = build:editor + build:ui；`npm run typecheck`；`node --test` 50 用例
+```
+
+## 功能（UI 重设计后）
+
+- **设计参考**：MiniMax Code 桌面端（airier 浅色布局、蓝色用户气泡、浅灰助手气泡、圆角卡片、右侧 My items 面板、composer 上方任务状态条）+ VS Code（52px 浅色活动栏 / 上下文侧栏 / Quick Open `Ctrl+P` / Find in Files `Ctrl+Shift+F` / `Ctrl+Shift+M` Problems）；仅参考布局与交互范式，代码全部自写。**light 配色**（CSS 变量）：canvas `#F7F9FC` + 顶部 `#F1F7FF` 渐变、surface `#FFFFFF`、border `#E7ECF3`、text `#1F2A37`、primary `#3B9BFF`/soft `#EAF4FF`、mint `#1FB6A6`、violet `#7C6CF0`、success `#16A36A`、warning `#D98A00`、danger `#E5484D`；无 dark/navy/black 面板；CodeMirror 6 也切换为 light 主题（白底、浅灰 gutter、蓝/绿/橙/紫语法色）。
+- **品牌**：应用内品牌为简单字母标记 **"Tea"**（`BrandMark` SVG：浅天蓝渐变圆角瓦片 + 蓝色 "Tea" 字母；欢迎页 64px、头像 26px、rail 底部 30px、右栏标题 22px）；`dist/icon.png`、`src-tauri/icons/*`（ICO 16–256 / PNG）与 NSIS 安装器/卸载器图标已由 `scripts/make_icon.py` 重新生成为同款 "Tea" 浅色瓦片。
+- **布局**：`52px` 活动栏（Chat / Search / Changes / Files / Debug / Skills / Plugins / Settings + 底部 `Mock`|`Local` 状态点 + "Tea" 瓦片；active 图标浅蓝底 `#EAF4FF`）；`252px` 上下文侧栏（随活动栏切换 Chats / Search / Changes / Files / Debug / Skills / Plugins；Debug 与 Changes 打开时分别加宽到 `340px` / `468px`；顶部总是显示工作区路径输入）；主区域（渐变 canvas + 顶栏 + Chat/文件标签视图 + 底部 composer dock + 26px 状态栏）；`336px` 右栏 "My items"（可折叠，顶栏/右栏按钮往返 `336px ↔ 0`）。
+- **聊天**：欢迎页（Tea 64 + "Tessera makes work reliable." + 4 个建议 chip 点击填入 composer）；蓝色渐变用户气泡右对齐；浅灰助手气泡左对齐（`in·out·cache` 元信息、Reasoning 折叠卡）；白色圆角工具卡（图标圆 + 名称 + 参数摘要 + 状态 pill + 耗时/exit/预览）；紫色 tint Plan 卡、绿色/红色 tint Verify 卡、tint Outcome 卡；流式光标；working 行。
+- **审批**：白色圆角模态（浅色遮罩 + backdrop blur 2px），显示 Tool/Action/Resource/Why、preview、可选反馈、不可记忆请求说明；**5 个按钮**：`Deny`、`Deny with feedback`（有反馈时高亮）、`Allow once`、`Allow for session`、`Always allow`（蓝 primary；rememberable=false 时后两者禁用）；任务审批额外显示 `Task · <标题>` 上下文 chip；顶栏审批铃数量；`document.title` 提示待审批。
+- **Items / Tasks（编排层 UI）**：右栏 "My items" 分组 `In progress` / `Items`（有进行中任务时）或 `Ended`；Item 卡片（chevron 展开、标题 · N tasks、goal 单行、状态 `N to handle` / `N running` / 相对时间、编辑按钮；展开后任务行按状态着色：queued 空心点 / running 蓝色 spinner / waiting_approval 琥珀脉冲点 / paused / done 绿勾 / failed 红叉 / cancelled；Materials chips 来自任务 report.files，点击用现有 openFile 打开文件）；`+` 新建、编辑、删除 Item 模态（title / goal / brief / project path）；任务行点击进入 **Task detail**（Back、标题+状态、Item、Prompt、元数据 model/steps/tool_calls/tokens/cache%/duration/session/created、live output 流（来自 `task_delta` 缓冲）、summary、Report（files chips / verification 列表 / risks 列表）、error、Pause / Cancel（active 时）、Steer 输入框（running 时排队、paused/done/failed 时续跑、cancelled 禁用））。
+- **任务派发与状态条**：composer 左下 `Chat | Task` 分段切换；Task 模式显示 Item 选择器（`Inbox` 默认 + 各 Item + `＋ New item…`），Enter/发送按钮调用 `task_dispatch`（mock 下无需先连会话；Tauri 下未连接则自动启动 sidecar）；清空输入并 toast `Task dispatched`。`TaskBar` 位于 composer 上方：有待审批任务显示琥珀 chip `Awaiting approval · <title>`（点击进入 Task detail）、有运行中/排队任务显示蓝色 spinner chip `Running · <title>`、右侧汇总 `N running · M pending` 可展开弹层（每行状态/ item / 已运行秒数 / Open item / 点击打开任务）。
+- **Search + Quick Open**：`Search` 活动图标打开 Find in Files 侧栏（输入防抖 160ms；`Aa` 大小写、`.*` 正则开关；状态行 `N matches in M files · scanned K`、截断提示、`invalid regex` 错误；结果按文件分组，命中文本 `<mark>` 高亮；点击结果调用 `openProblem(path, line, col-1)` 打开文件并跳转行列）；`indexed N files` 状态（来自 `search_files`）；`Quick Open files by name` 入口按钮。`Ctrl+P` 打开 Quick Open 浮层（自动聚焦、fuzzy 文件名搜索 `search_files`、匹配字符蓝色高亮、↑↓ 选择 / Enter 打开 / Esc 关闭、鼠标 hover 选中、`indexed N files` + 快捷键提示 footer）；`Ctrl+Shift+F` 直接切到 Search 面板并聚焦输入；`Ctrl+Shift+M` 切换 Problems；空/错/加载态齐全。
+- **Debug 面板（DAP，本轮新增）**：rail 的 bug 图标（Files 与 Skills 之间）→ 340px 侧栏 `DebugView`：顶部状态 pill（`Idle` / `Paused at add · examples/demo.py:4` / `Running…` / `Exited (0)`）+ adapter chip；`Launch`（Program、Arguments、Adapter (optional)、Stop on entry、Launch / Stop；Program 为空时禁用，打开面板时若当前文件是 `.py/.pyw/.rs/.c/.cc/.cpp/.cxx` 自动预填，否则用上次程序）；`Breakpoints`（输入 `path:line` 回车/Add、`Add at cursor` 用 `window.TesseraEditor.getCursor()` 或 textarea 回退读取当前行、删除/清空；launch 后按 adapter 返回的 `verified` 显示红点 ● / 灰叉 ✕ / 未验证 ○，badge `1/1`）；`Debugger`（Continue / Next / Step In / Step Out / Pause，badge 显示 stop reason；`Exited (0)` 提示条）；`Call Stack`（帧列表，点击打开文件并 `jumpTo` 该帧行，同时 `locals` 动作拉取该帧变量）；`Variables`（name = value · type）；`Evaluate / Watch`（表达式回车/Evaluate → `a*b → 6` 或内联错误，保留最近 30 条）；`Output`（默认折叠，badge 计数，Launch/Paused/step/eval/exited/terminate 日志带时间戳）。每次暂停自动打开并跳转到栈顶帧位置。
+- **Skills 管理器**：rail `Skills` 图标 → 侧栏（搜索框 `Search skills…`、`All / Installed` 过滤 chip、刷新）；卡片含 icon、名称、来源 badge（Bundled / Installed / Project）、描述、`Install` 或 `Installed ✓ + Remove`；点击卡片打开详情模态（名称、来源+origin、描述、`SKILL.md` 内容、Install/Installed+Remove）；空/加载/错误态。`skills_search` / `skills_install` / `skills_remove`。
+- **Plugins 管理器**：rail `Plugins` 图标 → 同构侧栏（`Search plugins…`、`All / Installed`、刷新）；卡片含名称、`vX.Y.Z`、来源 badge、描述、贡献计数（skills / hooks / mcp 图标+数字）、作者、`Install` 或 enable 开关 + `Enabled/Disabled` + `Remove`；详情模态展示 manifest 内容、贡献计数、enable 开关、Remove；`plugins_search` / `plugins_install` / `plugins_remove` / `plugins_set_enabled`。
+- **工作区 / 文件 / 会话**：Files 侧栏懒加载目录树（`data-tree-file` / `data-tree-dir`、refresh）；文件标签打开 CodeMirror light 编辑器或 Office 结构预览（docx 4 段 1 表 / pptx 2 页 / xlsx 1 表 4 行，白色卡片风格）；编辑 dirty pill `modified`→`saved`、Save 按钮、`Ctrl+S`/`Mod-s` 保存、toast；Chats 侧栏会话卡片（id、outcome tag、prompt、meta、Resume / seq 输入 / Fork / Rewind）；右栏 Activity 标签：Problems（严重度图标、`file:line:col`、消息、code/source、点击跳转）、Events（最近 300 条、`content-visibility: auto`）、Output。
+- **Settings**：rail 底部 Settings 图标打开居中 Settings sheet（Host / Trust & configuration + Effective config / Provider balance / Session），保留 `trust-allow`、`trust-revoke`、`refresh-balance`、`stop-session`、`refresh-settings` 等动作。
+- **会话启动**：未连接时 composer 左下显示 `Session settings` pill（toggle `#composer-start` popover：provider / model / policy / context window / base_url（openai-compatible/anthropic）/ Planner / Verify 开关 / `#btn-start` / 错误提示 / resume chip）；直接发送 Chat 消息会自动启动 sidecar 再发送（mock 与 Tauri 均走 `startSession`）；连接后显示 policy pill（`workspace-write → Smart authorization`、`read-only → Read only`、`full-access → Full access`，title 提示原始 policy）与模型 pill。
+
+## Host JS API（与 Rust Tauri 命令一一对应）
+
+`host-tauri.js` 以 `invoke(<name>, args)` 调用以下命令；`host-browser.js` 提供同名 mock 实现（内存态，随页面重建）：
+
+| JS 方法（`HostBridge`） | Tauri invoke 命令 | 参数 | 返回 |
+|---|---|---|---|
+| `search_files(args)` | `search_files` | `{ query, limit? }` | `{ files: [{ path, score? }], indexed }` |
+| `search_content(args)` | `search_content` | `{ query, case_sensitive?, regex?, max_results? }` | `{ matches: [{ path, line, col, preview }], truncated, files_scanned? }`（line/col 1-based） |
+| `skills_list()` | `skills_list` | `{}` | `{ skills: [{ name, description, path?, source, origin? }] }` |
+| `skills_search(args)` | `skills_search` | `{ query }` | `{ results: [{ name, description, source, installed, origin?, content? }] }` |
+| `skills_install(args)` | `skills_install` | `{ name?, path?, url? }` | `{ installed: { name, description, path } }` |
+| `skills_remove(args)` | `skills_remove` | `{ name }` | `{ removed: true }` |
+| `plugins_list()` | `plugins_list` | `{}` | `{ plugins: [{ name, version, description, author?, source, path, enabled, skills, hooks, mcp }] }` |
+| `plugins_search(args)` | `plugins_search` | `{ query }` | `{ results: [{ name, version, description, author?, source, installed, enabled?, skills?, hooks?, mcp?, content? }] }` |
+| `plugins_install(args)` | `plugins_install` | `{ name?, path?, url? }` | `{ installed: { name, version, description, path, enabled } }` |
+| `plugins_remove(args)` | `plugins_remove` | `{ name }` | `{ removed: true }` |
+| `plugins_set_enabled(args)` | `plugins_set_enabled` | `{ name, enabled }` | `{ plugin: {...} }` |
+| `debug_launch(args)` | `debug_launch` | `{ program, args?, cwd?, adapter?, breakpoints?: [{ path, line }], stop_on_entry? }` | `{ running, state: 'stopped'\|'exited', adapter, program, breakpoints: { verified, total, items: [{ path, line, verified }] }, stopped?: { reason, thread_id, description?, text?, frame, frames, locals }, exited?: { detail, code } }` |
+| `debug_action(args)` | `debug_action` | `{ action, expression?, frame_id?, thread_id?, timeout_ms? }`（action: `continue\|next\|step_in\|step_out\|pause\|stack\|locals\|eval\|threads\|terminate\|status`） | 控制类：`{ running, state: 'stopped', stopped }` / `{ running: false, state: 'exited', exited }` / 超时 `{ running: true, state: 'running', note }`；`stack` → `{ frames, thread_id }`；`locals` → `{ locals, frame_id }`；`eval` → `{ expression, result }` 或 `{ expression, error }`；`threads` → `{ threads: [{ id, name }] }`；`terminate` → `{ running: false }`；`status` → 同 `debug_state` |
+| `debug_state()` | `debug_state` | `{}` | `{ running, state, adapter, program, breakpoints, stopped, exited }`；无会话时 `{ running: false, state: 'idle', adapter: null, program: null, breakpoints: { verified: 0, total: 0, items: [] }, stopped: null, exited: null }` |
+
+`host-tauri.js` 会剔除值为 `undefined` 的可选参数再 invoke；`tests/host-search.test.mjs` / `tests/orca-ui.test.mjs` / `tests/debug.test.mjs` 用假 `tauri.core.invoke` 断言命令名与参数形状。Mock 种子：8 个文本/office 文件（`README.md`、`src/lib.rs`、`tests/demo.rs`、`examples/demo.py`、`docs/notes.md` + 3 个 office 文件）；技能 4 个（`commit-message` 已安装、`code-review-checklist`、`docx-report`、`release-notes` 项目技能）；插件 3 个（`office-kit` 已安装启用、`git-guard`、`mcp-bridge`）。
+
+## 新 RPC / 状态扩展（orchestrator 前端部分）
+
+- `dist/js/store.js`：`AppState.orch = { items, tasks, streams }`；`applyRecord` 处理 `task_update`（按 id upsert；终态 done/failed/cancelled/paused 清空 `streams[id]`；新 turn 从非 running 变 running 时清空旧 stream）、`task_delta`（按 task_id 累积，上限 120k 字符）、`approval_request.task_id`（可选，透传进 `pendingApprovals`）；`reduce` 新增 `orch/items`、`orch/tasks`、`orch/task`；`timeline/reset` 保留 items/tasks 仅清 streams；旧 sidecar 对 `item_*`/`task_*` 返回 unknown/invalid command 时不弹错误 toast。
+- `dist/js/rpc-client.js`：新增 `itemList/itemCreate/itemUpdate/itemDelete/taskList/taskGet/taskDispatch/taskCancel/taskPause/taskSteer` 包装（底层仍 `send({type,...})`）。
+- `dist/js/mock-transport.js`：实现上述全部命令 + 推送 `task_update` / `task_delta` / 带 `task_id` 的 `approval_request`；每个派发任务先 `queued → running → waiting_approval`（`cargo test` shell 审批）→ 批准后 `done`（report.files：`Release notes brief` item 为 `docs/notes.md`，其他为 `README.md`；verification 3 行；拒绝则 done + risk 提示）；支持 cancel / pause（中断 pending 审批）/ steer（运行中排队，paused/done/failed 续跑，cancelled 报错）/ item CRUD（删除 item 级联删除其任务）。
+- `controller.ts` 中任务审批复用现有 `approval_response` 通道与 `pendingApprovals` 队列（`respondApproval` 同时支持 `deny` 与 `deny_with_feedback`；`approval/answer` 把二者都记为 `deny`）。
+
+## 运行
+
+### 1) 浏览器 mock 模式（无需构建，无需 Tauri）
+
+```bash
+cd "d:/My agent/tessera/apps/desktop"
+python -m http.server 4173 --directory dist
+# 打开 http://127.0.0.1:4173/
+```
+
+没有 `window.__TAURI__` 时自动使用 `host-browser.js` + `mock-transport.js`：虚拟工作区
+（README/源码/示例 docx·pptx·xlsx）、模拟的完整 turn（plan → read → shell 审批 → verify → 结束，
+或含 office_check 的 office 任务，或失败验证路径）、orchestrator 种子 Items/Tasks（Release notes brief
+含已完成任务与 Materials）、search/skills/plugins mock 后端、会话列表/分叉/续跑、信任切换、
+页内 DAP mock（`examples/demo.py`：断点/停靠/next·step_in·step_out/continue 退出/eval `a*b`→6）。
+底部 rail 显示 `Mock` 状态点，不会假装连了真实 sidecar。
+
+### 2) 原生 Tauri host（本机 Windows GNU 工具链，离线）
+
+先决条件见 `../../README.md`（`C:/rust-gnu` junction、`C:/rust-dlltool`、`C:/tessera-target`）。另外，
+Tauri 在 Windows 上编译资源文件（图标 + manifest）需要 GNU `windres`，而 rustup GNU 工具链不带：
+
+- 本机从 `C:\msys2-binutils\binutils.pkg.tar.zst` 解出 `windres.exe` 到
+  `C:/msys2-binutils/extract/mingw64/bin/windres.exe`；
+- 该 windres 会用 `gcc -E` 预处理 `.rc`，而 rustup 自带 gcc 缺 cc1，所以用 `scripts/windres-shim/pp.py`
+  做透传预处理器，并在 `C:/rust-res-tools/bin/gcc.bat` 放一个调用它的批处理；
+- 通过环境变量 `RC` 指定 windres（`embed-resource` 识别 `RC_<target>` / `RC`）。
+
+一键构建（内部已设置 PATH / RC / CARGO_TARGET_DIR）：
+
+```bash
+cd "d:/My agent/tessera/apps/desktop"
+bash scripts/build-host.sh            # 先 cargo build -p tessera-cli，再 cargo build 桌面 host（离线）
+# 运行（开发态）：host 自动寻找 TESSERA_BIN 或同目录 tessera.exe 或 target/{debug,release}/tessera.exe
+TESSERA_BIN="C:/tessera-target/debug/tessera.exe" "C:/tessera-target/debug/tessera-desktop.exe"
+```
+
+说明：
+- `dist/` 在 host 编译时由 tauri-codegen **嵌入**（`frontendDist: "../dist"`，非 devUrl），改前端后需重新
+  `cargo build`。
+- **NSIS 安装包（已产出，2026-12-26 01:45 用第九轮代码重建：Debug 面板 + tree-sitter + taint + 插件 MCP env/cwd + 可折叠 UI + Tea 图标）**：`release/Tessera_0.1.0_x64-setup.exe`（12,071,827 字节 / 11.51 MiB，SHA256 `80130ff0…` 见 `release/SHA256SUMS.txt`，
+  正式产物未签名；`scripts/sign-installer.ps1` 支持 `-PfxPath/-Thumbprint/-SelfSigned` 签名+校验，自签管道已实测）。安装包通过 `bundle.externalBin = ["binaries/tessera"]` 内置 CLI sidecar（安装为 `%LOCALAPPDATA%\Tessera\tessera.exe`，
+  host 在 exe 同目录自动发现）。一键重建（需网络拉取 `@tauri-apps/cli` 与 NSIS）：
+  `bash scripts/package-installer.sh`（源码见脚本：release CLI → 复制 `src-tauri/binaries/tessera-x86_64-pc-windows-gnu.exe`
+  → `npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis` → 拷贝到 `release/` 并写校验和）。
+  注意 `scripts/env.sh` 会把 windres shim 目录转成 POSIX 路径加入 PATH（否则 MSYS 在冒号处拆坏 `C:/...` 条目，
+  windres 找不到 `gcc`，资源编译失败）。已实测静默安装/启动（WebView2 页面加载）/静默卸载。
+- 图标设计：**浅色圆角瓦片 + "Tea" 字母标记**（浅天蓝渐变 `#F8FCFF→#DAEDFF`、边框 `#BCDBFF`、字母 `#2F8BFF`、右上角薄荷绿 `#1FB6A6` 小圆点；不再使用深蓝/鲸鱼图案）。重新生成（需 Pillow）：
+  `python scripts/make_icon.py src-tauri/icons`（写 `icon.ico`(16/32/48/128/256)、`32x32.png`、`128x128.png`、`128x128@2x.png`、`icon.png`；同时把 256px `icon.png` 复制到 `dist/icon.png` 作为 favicon；UI 内 `BrandMark` SVG 为同款 "Tea" 字母瓦片）。
+
+## UI 重设计验证记录（2026-12-25，mock 模式 Playwright 1440×900，0 console error / 0 warning）
+
+- `npm run typecheck`（`tsc --noEmit`，strict）0 error；`npm run build` 通过（`app-bundle.js` 451,388 B / 440.8 KiB minified，gzip 130,719 B）；`node --test` **45/45**（`orch-store` 5 + `host-search` 5 + `orca-ui` 6 + `collapse` 5）。
+- 布局：初始 `#shell` 网格 52 / 252 / 800 / 336 px、高度 900 满屏；rail 6 个图标（chats/search/files/skills/plugins/settings）+ 底部 Mock 圆点 + "Tea" 瓦片；右栏折叠 `336 → 0 → 336`（`shell.right-closed`）；1440×900 初始 **288 DOM 节点 / JS heap 7.87 MB**；一轮 office 对话后 **411 节点 / 14.95 MB**；3 轮对话 + 1 个任务后 664 节点 / 12.19 MB。
+- 聊天：点建议 chip 填入 composer → `#btn-send` 自动启动会话（Connected）→ 流式/Plan/Reasoning/工具卡（Read/Shell/Verify 三张 `ok`）→ 审批模态（5 按钮）→ `Allow once` → Verify 卡 `Verification passed · cargo test: ok (3 passed, 0 failed)`、Outcome `Turn finished verified`、Problems chip `▲ 1`；模态截图 `.playwright-mcp/ui-redesign/02-approval-modal.png`、完成态 `03-chat-finished.png`。
+- 审批拒绝：输入反馈 `use python instead` → 按钮文本变 `Deny with feedback` → 点击后工具卡 `denied`、预览 `[approval: denied] (use python instead)`、助手回复含反馈、Outcome `no verification needed`。
+- Problems：点击 `▲ 1` chip 打开右栏 Activity → Problems（`mock-lsp · round 1 · 1 file(s)`，行 `src/lib.rs:4:9 unused variable: seed`）→ 点行打开 `src/lib.rs`，CodeMirror 挂载（`.cm-editor`=1、18 行号、84 span、白色背景 `rgb(255,255,255)`、gutter `rgb(247,249,251)`），活动行 `let seed = 0;`、选中 `s`（line 4 col 8 0-based）→ 截图 `04-file-editor-problems.png`。
+- 编辑器：`fill` 改动 → pill `modified` + Save 可用 → 点 Save → `saved` + toast `Saved src/lib.rs`；点击编辑器 + End + 键入 `x` → `modified` → `Ctrl+S` → `saved` + toast；切回 Chat 标签 `.cm-editor` 1→0 且 `TesseraEditor.isMounted()` false。
+- Items / Tasks：Task 模式选 `Release notes brief` → 输入 prompt → 发送（未先连 chat 会话）→ 右栏 `In progress` 卡片 `1 to handle`、新任务行 `Awaiting approval`、composer 上方任务条 `Awaiting approval · <title>` + `0 running · 1 pending`、模态显示 `Task · <title>` 上下文（截图 `05-task-approval-modal.png`）→ `Allow once` → 任务条消失、任务行 `Done`、Materials 去重 `docs/notes.md`、toast；点击任务行进入 Task detail（prompt、meta `3 · 2`、`in 6.2k · out 236 · cache 41%`、summary、Report：files `docs/notes.md`、verification 3 行、risks 空、Steer 输入）——截图 `06-task-detail.png`；点 Report 文件 chip 打开 `docs/notes.md`（CM 挂载，`# Release notes`），Back 返回列表。
+- Item 模态：`+` 新建（Title/Goal/Brief/Project）→ 卡片出现 + toast `Item created · Quarterly report`；点编辑按钮 → 模态预填 → 改标题保存 → `Item updated · Quarterly report v2`；再编辑 → Delete → 卡片消失 + `Item deleted` + 模态关闭。
+- Search：rail Search → `indexed 7 files`；输入 `sample` → `3 matches in 2 files · scanned 4`，按文件分组（README.md 2、src/lib.rs 1），命中 `<mark>` 高亮；`fn add` 字面量 4 行；开 `.*` 后正则匹配 `fn add` 4 行（`pub fn add`、`fn adds`…）；正则 `fn\s+add` 同样 4 行；非法正则 `(` → `invalid regex … Unterminated group` 错误态；点击 `src/lib.rs` 行（line 1 col 5 1-based）→ 打开并选中 `S`（0-based col 4）。
+- Quick Open：`Ctrl+P` 打开浮层并聚焦 `#quick-open-input`，列出 7 文件、`indexed 7 files`；输入 `lib` → 唯一结果 `src/lib.rs` 且 `lib` 字符高亮（截图 `07-quick-open.png`）；`Enter` 打开文件（CM 挂载，活动行首行）；`Ctrl+P` → `Esc` 关闭且不切文件；`Ctrl+Shift+F` 打开 Search 面板并聚焦 `#search-input`。
+- Skills：4 卡片（commit-message Installed、code-review-checklist Bundled、docx-report Bundled、release-notes Project）；`Installed` 过滤 → 2 张；点 `docx-report` → 详情模态显示 `SKILL.md` 内容 → Install → `Installed` + toast `Installed skill · docx-report` → Remove → 回到 Install；关闭模态。截图 `08-skills.png`。
+- Plugins：3 卡片（office-kit v0.2.0 Installed/Enabled、git-guard v0.1.3、mcp-bridge v0.1.0 by Community）；`Installed` 过滤 → 1 张；关闭 office-kit 开关 → `Disabled` + `data-plugin-enabled=false` → 再打开；git-guard 详情模态（manifest `# git-guard 0.1.3…`）→ Install → 详情内开关 → `Disabled` → Remove；截图 `09-plugins.png`。
+- Settings sheet：Host / Trust & configuration / Effective config / Provider balance / Session 五块；`Trust workspace` → `trusted`；`Query balance` → mock 说明 + 按钮变 `Refresh balance`；关闭。截图 `10-settings.png`。
+- Office / Explorer / Chats：Files 树展开 docs/decks/sheets → `docs/demo.docx`（4 段 + 1 表 + `Structure check passed`，CM=0，截图 `11-office-docx.png`）、`decks/roadmap.pptx`（2 页，首标题 Tessera Roadmap）、`sheets/budget.xlsx`（1 表 4 行 Budget）；Chats Fork `ses_demo_a1b2c3` → `ses_fork_24_1` + toast。
+- 流式隔离实测（已连接状态下的第 3 轮 office turn，MutationObserver subtree/childList/characterData/attributes）：`#sidebar` **0**、`#right-panel` **0**、`#items-tab` **0**、`#chat-scroll` 111、`#statusbar` 11（仅 chat 内容与状态栏 usage/busy 更新）。
+
+## React + TypeScript 重写（前一轮，历史记录）
+
+原 `dist/js/app.js`（1046 行）+ `render.js`（714 行）的命令式全量 `innerHTML` 渲染已替换为 **React 19 + TypeScript**（strict）+ esbuild 单文件打包；纯逻辑模块（store/rpc-client/format/mock-transport/host-*）保持原样为 ESM，由 `src/logic.ts` 做类型化封装，`node --test` 继续直接导入它们（24/24）。
+
+**状态与订阅**：单一外部 store（`{ app, ui }`；`app` 由原纯 reducer `reduce()` 折叠，`ui` 不可变更新 tabs/tree/files/options/面板等）；`useStore(selector, isEqual)` 用 `useSyncExternalStore` 做**按切片订阅** + 缓存比较，值未变时 React bail out。流式 `stream_delta` 只改 `app.stream` → 仅 `ChatView` 的 `StreamBubble` 重渲染；Explorer / Tabs / Settings / Problems 等订阅切片未变不重渲染；时间线条目 `TimelineRow`/`ToolCard`/`Markdown` 均 `React.memo`（流式期间 `items` 引用不变，不重算 Markdown）。实测一轮完整对话（27 events，含流式）期间 `#sidebar` 与 `#tabs` 的 DOM MutationObserver 计数均为 **0**，`#chat-scroll` 86 次变化仅发生在聊天区。
+
+**内存/性能**：CodeMirror 仅在文件标签激活时挂载，切到 Agent/Office 标签或关闭标签即 `TesseraEditor.destroy()`（实测 `.cm-editor` DOM 数 1→0→1）；编辑器内容保存在非响应式 `drafts` Map，逐键输入仅在 dirty 翻转时更新 store（不触发整棵树重渲染）；textarea 回退用局部 state；底部 Events 仅渲染最近 300 条 + `.ev-row { content-visibility: auto; contain-intrinsic-size: auto 22px }` 跳过屏外布局/绘制；toast 自动消失定时器放在 `ToastItem` 内并在卸载时清理；全局键盘处理只注册一次（`App` 挂载）。实测（Chromium 1440×900，mock 模式）：初始 173 DOM 节点 / JS heap 14.6 MB；完整对话+审批后 236–388 节点 / heap 11.8–16.4 MB。Bundle 325,069 B（317.5 KiB）minified，gzip 98,715 B（~96 KiB，含 React 运行时）。
+
+**功能对照**：流式聊天（文本/推理/工具卡/通知/Plan/Verify/Outcome/Working）、审批模态框（四种决定、Deny+反馈、rememberable=false 禁用 session/always）、Problems 面板（点击打开文件并由 CodeMirror `jumpTo` 定位到行/列，0-based col；textarea 回退路径保留）、Events/Output、状态栏（usage/缓存命中/Problems chip/panel 开关）、Explorer（展开/加载/刷新）、CodeMirror 6 编辑器（`Ctrl+S`/`Mod-s` 保存、dirty 点、保存 toast、未挂载回退 textarea）、Office 预览（docx/pptx/xlsx）、Sessions（Resume/Fork/Rewind + 输入 seq）、Settings（Host/Trust/Effective config/Balance/Session stop）、toast 自动消失、`Ctrl+Shift+M` 切换 Problems、浏览器 mock 模式（无 `__TAURI__` 自动启用）。
+
+**Playwright mock 走查（0 console error / 0 warning）**：启动 session → 发 prompt → 流式（推理折叠/工具卡/Plan）→ 审批弹窗（Allow once 与 Deny+反馈各一轮）→ Verify 卡 / Outcome 卡 → Problems 面板（`mock-lsp · round 1 · 1 file(s)`，1 warning `src/lib.rs:4:9 unused variable: seed`）→ 点问题行打开 `src/lib.rs` 并定位第 4 行第 9 列（`cm-activeLine` = `let seed = 0;`，选中 `s`，18 行号 / 84 span / 9 色高亮）→ 在 CM 输入 → `modified` pill + dirty 点 + Save 可用 → Save 按钮与 `Ctrl+S` 保存（toast `Saved src/lib.rs`）→ 切 Agent 标签 CM 销毁、切回重挂载 → 打开 `README.md`、`docs/demo.docx`（4 段/1 表/检查通过）、`decks/roadmap.pptx`（2 页）、`sheets/budget.xlsx`（1 表 4 行）→ Sessions 面板 Fork（2→3 张卡 + toast）→ Settings（余额 mock 说明、Trust 切换、Stop session 回到开始表单）→ 关闭标签 / 底部面板开关 / `Ctrl+Shift+M`。`tsc --noEmit` 0 error；`node --test` 24/24；`npm run build` 通过；`bash scripts/build-host.sh` 通过（host 嵌入新 dist）。
+
+## 测试
+
+```bash
+cd "d:/My agent/tessera/apps/desktop" && node --test          # 50 个测试：format / rpc-client / store / orch-store / host-search / orca-ui / collapse / debug
+bash scripts/test-host.sh                                       # 14 个 host 测试（fs 越界/截断/预览/参数/二进制定位/search/skills/plugins/symbols/git_diff/sessions_search + debug 会话（fake adapter））
+```
+
+## 前一轮验证记录（React 重写时，2026-12-25）
+
+- `node --test`：24/24 通过（含 mock 传输端到端：happy path、拒绝+反馈、取消、office_check、失败验证、
+  同 transport 重启、resume 历史回填；以及 diagnostics/published → Problems 状态 reducer 测试）。
+- 浏览器 mock 模式 Playwright 走查（1440×900，0 console error）：启动会话 → 流式输出 → 审批弹窗
+  （Allow once / Allow for session；Deny + 反馈）→ 验证通过/失败结果卡 → docx/pptx/xlsx 预览 →
+  编辑 README 并 `Ctrl+S` 保存 → Sessions Fork（2→3）与 Resume（回填历史）→ Settings 信任切换。
+- Problems 面板走查（Phase 2 第二轮，浏览器 mock，0 console error）：正常任务后状态栏 `▲ 1`、Problems
+  列出 `src/lib.rs:4:9 unused variable: seed [unused_variables]`（横幅 `mock-lsp · round 1 · 1 file(s)`），
+  点击行打开 `src/lib.rs` 并聚焦选中第 4 行第 8 列（0-based col 8）；失败任务后状态栏 `✕ 1 · ▲ 1`，
+  Problems 列出 `tests/demo.rs:5:21 mismatched types… [E0308]` + 警告，点击错误行打开 `tests/demo.rs`
+  跳到第 5 行（`assert_eq!(add(1, "2"), 3);`），聊天区出现 `LSP diagnostics: 1 error(s)` 与
+  `Verification failed` 通知。
+- 原生 Tauri host 实测（WebView2 159，CDP 驱动真实窗口，0 异常）：启动 `tessera-desktop.exe` →
+  Explorer 打开 `C:\tessera-demo\ws_ui` → Start session 真实拉起
+  `tessera.exe rpc --cwd ... --provider mock --policy-mode workspace-write` → 两轮 prompt（第二轮
+  为多轮续问，事件 seq 7→13）→ 打开真实 docx 显示段落与“Structure check passed” → 编辑 README
+  并保存（磁盘内容已更新）→ Sessions 列表来自 `tessera sessions list --json`（13 events）→ Resume 拉起
+  `--resume <同一 session id>` 进程并回填 2 条用户消息（同一 session id）→ Stop session 后
+  `rpc_status.running = false`。
+- 原生窗口内的 **审批弹窗** 未实测：mock provider 不产生工具调用，真实模型 A/B 需要 API key；
+  审批往返已由 RPC 集成测试与浏览器 mock 走查覆盖。
+
+## 已知限制（未做 / 后续）
+
+- 前端是 **React 19 + TypeScript（strict）+ esbuild** 打包（`frontend-src/src/` → `dist/js/app-bundle.js`，esbuild 直出，未用 Vite dev server / HMR）+ **CodeMirror 6 编辑器**：`frontend-src/editor.js` 由 esbuild
+  打包为 `dist/js/editor-bundle.js`（CodeMirror 6 state/view/commands、Rust/Python/C/C++/JS/TS/JSON/Markdown
+  语法高亮与自动补全、搜索、折叠、历史、`Mod-s` 保存），`FileTab.tsx` 在文件标签激活时挂载（`window.TesseraEditor`），
+  `jumpTo(line,col)` 供 Problems 面板跳转；未挂载时回退 `<textarea>`。Playwright mock 实测：打开 README.md / src/lib.rs
+  有行号与语法高亮、输入置脏并保存、Problems 跳转定位到行列、`Ctrl+S` 保存，0 console error。
+  纯逻辑模块（store/rpc-client/format/mock-transport/host-*）仍以 ESM 保留在 `dist/js/` 供 `node --test` 直接导入；无服务端渲染、无路由、无第三方状态库（~20 行自建外部 store）。
+- 安装包**未做代码签名**（无可信证书；`scripts/sign-installer.ps1` 已提供 `-PfxPath/-Thumbprint/-SelfSigned` 签名+校验流程，`-SelfSigned` 仅用于验证管线，实测签名后 `Get-AuthenticodeSignature` 可见证书但链不受信任）；未在第二台干净机器做安装 smoke；跨平台（macOS/Linux）未构建。
+- Office 为结构预览（段落/表格/幻灯片/网格 + 校验），无 LibreOffice 渲染；“渲染 PDF”未做。
+- LSP 诊断已接入 kernel `diagnostics/published` 并在 Problems 面板展示；Rust 侧真实 rust-analyzer/pyright
+  端到端测试已通过（`crates/tessera-lsp/tests/real_servers.rs`），但**原生桌面窗口内**连接真实语言服务器的走查未做——
+  由 `tessera-fake-lsp` 端到端测试与浏览器 mock 的 `diagnostics/published` 覆盖；终端/后台任务面板未做。
+- 会话列表的“查看历史但不续跑”、多窗口、`set_policy_mode` 会话中切换未做（RPC v1 明确报错，UI 提示新建会话）。
+- 图标资产（`src-tauri/icons/*`、`dist/icon.png`、NSIS 安装器/卸载器图标）已按 "Tea" 品牌重生成（`scripts/make_icon.py`）。
+- Search / Skills / Plugins 的真实数据由 Tauri host 命令提供（`search_files/search_content/skills_*/plugins_*`、`search_symbols` 等）；安装版已通过 CDP 验证 `ws_set_root` + `search_symbols`（tree-sitter 精确符号），Skills/Plugins 安装/移除在真实安装版未逐一走查（浏览器 mock + fake-invoke 单测覆盖）；Skills/Plugins 的 Install 仅支持按名称（模态未提供 path/url 输入）；任务审批与 modal 并发多请求时仅显示队首（计数器提示 1 of N）；无终端面板。
+- `fs_write` 为用户手动保存路径，不经过 agent 的 FileLedger；agent 下次编辑时会因指纹变化得到 `Changed` 提示。
+
+
+## Orca 风格扩展（本轮新增，2026-12-25）
+
+参考 `stablyai/orca` 的 diff review / workspace symbols / session search / parallel worktree 思路，在现有浅色主题上增量扩展（不重做设计）：
+
+- **Changes（diff review，活动栏 `Changes` 图标）**：`ChangesView.tsx` 读取 `host.git_diff({ scope: "working"|"staged"|"branch", root? })`；分段切换 Working/Staged/Branch + 刷新；摘要 `N files · +A −D`；文件卡（状态徽标 M/A/D/R、路径、+/− 统计、折叠）；hunk 头 + 行号（old/new）+ 浅绿 add / 浅红 del 行；**点击任意行**弹出内联备注编辑器（Enter 添加、Shift+Enter 换行、Esc 取消）→ 生成 `ReviewNote{id, path, side, line, quote, body}`；顶部 `Review notes (N)` 面板可逐条删除 / Clear notes / **Send review notes to agent**（`formatReviewNotes` 生成 Markdown 列表，写入 composer 并切回 Chat + 聚焦，toast `Review notes added to composer`）；打开 Changes 时侧栏加宽到 468px 以便阅读 diff。空态（clean / 非 git 仓库 / 无 staged / 无 branch 变更）与错误态；hunk/行/备注卡片带 `content-visibility:auto`。Task 详情带 `worktree` 时点击 **View diff** → 以横幅 `worktree · <branch>` 显示该 worktree 的 diff（`root = worktree.path`），可关闭横幅回到工作区 diff。
+- **Symbols**：`QuickOpen` 在 `@` 前缀或 `Ctrl+Shift+O` 下进入 symbol-only 模式（`host.search_symbols({query, limit})`，120ms 防抖）；普通 `Ctrl+P` 输入 ≥2 字符时同时显示 `Files` / `Symbols` 两个分组（`data-quick-symbol`，kind 徽标 fn/cls/str/enm/trt/cst/mod/h…），↑↓/Enter 打开文件并跳转 `path:line:col`。Search 侧栏新增 **Symbols** 标签页（≥2 字符，行点击跳转）。
+- **Sessions 搜索**：Search 侧栏改为 `Files | Symbols | Sessions` 三标签；Sessions 调 `host.sessions_search({query, limit})`，命中行显示 `session_id · seq · kind 徽标(user/reply/tool)` + 高亮 snippet，点击调用 `resumeSessionHit` → `startSession({resume})` 继续该会话。
+- **Task worktree（Orca Parallel Worktrees 前端）**：`Task` 新增 `isolate` / `worktree{path,branch,base_ref?}`；Task 详情显示 `worktree: <branch>` chip + 路径 + **View diff** + **Cleanup worktree**（RPC `task_cleanup` → 更新 task + toast；运行中任务不显示清理按钮）。
+- **Composer `@` 文件引用**：输入 `@`（词首/空白后）弹出文件候选（`search_files`，120ms 防抖，↑↓/Enter/Tab 插入 `@path `、Esc 关闭；`onMouseDown` 选择不丢焦点；draft 被外部替换时自动关闭）；`tessera-focus-composer` 事件让 "Send review notes" 自动聚焦。
+- **纯逻辑/协议**：`dist/js/format.js` 新增 `formatReviewNotes`；`rpc-client.js` 新增 `taskCleanup`/`taskDiff`，`taskDispatch` 透传 `isolate`；`host-tauri.js` 新增 `search_symbols` / `git_diff` / `sessions_search` invoke 包装；`host-browser.js` 提供演示数据（6 symbols、2 文件 working diff + 空 staged/branch、6 条 session hits、worktree diff）；`mock-transport.js` 种子任务带 worktree、dispatch 默认 `isolate:true` 生成 worktree、新增 `task_cleanup`（拒绝清理无 worktree/活跃任务，force 可强制）与 `task_diff`。
+- **测试与走查**：`npm run typecheck` 0 error；`npm run build` → `app-bundle.js` 451,388 B / 440.8 KiB（gzip 130,719 B）；`node --test` **40/40**（新增 `tests/orca-ui.test.mjs` 6 个：formatReviewNotes、browser host symbols/diff/session search、tauri host invoke 名、mock 传输 worktree/cleanup/diff）；Playwright mock（1440×900，0 console error / 0 warning）：Changes 渲染 2 文件 `+6 −3` / 6 add + 3 del 行 → 行点击加 2 条备注 → 删除/计数徽标 → Send 写入 composer（Markdown 精确）→ 发送后 mock 对话完成（审批/verify/outcome）→ `@add` Quick Open 4 个 symbol → Enter 打开 `src/lib.rs` 第 3 行（activeLine 正确）→ `Ctrl+Shift+O` 符号模式 → 普通查询 `te` 同时出现 `FILES 3` / `SYMBOLS 4` 分组 → Search `Sessions` 标签 `verify` 命中 1 条 → Search `Symbols` 标签 `add` 4 条 → Task 详情 worktree chip + View diff（横幅 + 1 文件 `+1 −0`）→ Cleanup 成功 toast 且 chip 消失 → Staged 空态 "No staged changes." → composer `@li` 弹窗选择插入 `please check @src/lib.rs`（不误发送）。截图保存于 `d:\My agent\.playwright-mcp\orca-ui\`（`changes-diff.png`、`review-notes.png`、`quick-open-symbols.png`、`sessions-search.png`、`task-worktree.png`）。
+- **已知局限**：请以父任务最终集成的 Tauri 侧命令为准（前端按约定调用 `search_symbols` / `git_diff` / `sessions_search`；未在真实 Tauri 窗口内走查，仅 mock + fake-invoke 单测）；Sessions 命中点击会重启 RPC 进程续跑（与 Chats 的 Resume 相同，无只读预览）；diff 仅展示文本 hunk（二进制/大文件由后端截断）；备注只保存在视图内存态（切换视图会保留，刷新页面丢失），未持久化到工作区；`@` 引用仅插入文件路径文本，不做上下文自动展开。
+
+## 可折叠界面 + 首开比例适配（2026-12-26）
+
+- **统一折叠状态**：`dist/js/collapse.js`（纯逻辑，node 测试）+ `frontend-src/src/collapse.ts`（`useCollapsed(id, defaultOpen)`，`useSyncExternalStore`，单一 localStorage key `tessera.ui.collapsed.v1`，只重渲染被切换的区域）；`CollapsibleSection`（`components/Collapsible.tsx`）提供 `aria-expanded` 的头部按钮 + 可点击 chevron，原生 `<button>` 支持 Enter/Space。
+- **可折叠范围**：左侧栏（活动栏再次点击当前图标 / 头部 `‹` 按钮 / 任意 rail 图标重新展开 + `sidebar-closed` 网格列 0）；Workspace 输入行；Chats（带数量 badge）与 Files 树；右侧面板（点击 "My items" 标题或右上按钮折叠，持久化）；Items 分组 `In progress`/`Ended`、Item 卡片、Materials 子块；Task 详情 Prompt / Live output / Error / Summary / Report（Files / Verification / Risks）、Steer；Changes（diff 文件、每个 hunk、Review notes 列表）；Search（文件分组、Symbols/Sessions 结果区）；Activity（Problems / Events / Output）；Settings 四张卡片（Host / Trust / Balance / Session）。
+- **首开比例与响应式**：`html/body/#root/.shell` 全视口填充（`100vw/100dvh`，无横向滚动）；网格改为 `52px var(--side-w) minmax(0,1fr) var(--right-w)` + 显式 `grid-column`（隐藏侧栏不会让主区错位）；首次打开无持久化偏好时，宽度 <1180px 右侧面板默认收起、<980px 侧栏默认收起（rail 保留，可随时展开）；窄屏下侧栏 232/212px、右栏 300/284px、Changes 侧栏 392/356px；持久化偏好优先于默认。
+- **验证**：`npm run typecheck` 0 error；`npm run build` → `app-bundle.js` 440.8 KiB（gzip ~128 KB）；`node --test` **45/45**；Playwright mock（1440×900 / 1321×743 / 1100×700）0 console error/warning；1440×900 网格 52/252/800/336 铺满，1321×743 为 52/252/682/336 无溢出，1100×700 默认右栏收起、main 796px，展开后 484+312 无横向滚动；rail 再次点击/头部按钮折叠/展开侧栏、`sidebar-closed` 时 main 占满剩余宽度（1052px / 1388px）；Enter 键盘可切换折叠；刷新后折叠状态保留。截图 `.playwright-mcp/collapsible/{1440x900,1321x743,1100x700}.png`。
+- 局限：折叠动画未做（即时切换）；Review notes / diff 文件折叠状态中 hunk 与 notes 持久化，diff 文件卡片本身保持组件内状态；`<980px` 宽度下仍是 rail + 主区（点击 rail 图标可展开 212px 侧栏，未做浮层覆盖）。
+
+## Debug 面板（DAP，2026-12-26）
+
+桌面端 Debug 面板：前端 `DebugView.tsx` + Tauri host 的 3 个异步命令（基于 `tessera-dap`，与 CLI `tessera debug` 同一套 DAP 客户端），浏览器 mock 模式由 `host-browser.js` 的页内 DAP 状态机模拟同一契约。
+
+### Host 命令（`src-tauri/src/main.rs`，`AppState.debug: tauri::async_runtime::Mutex<Option<HostDebugSession>>` 单会话）
+
+| 命令（`rename_all = "snake_case"`，`debug_state` 除外） | 参数 | 行为 / 返回 |
+|---|---|---|
+| `debug_launch` | `program: String, args?: Vec<String>, cwd?: Option<String>, adapter?: Option<String>, breakpoints?: Vec<{path, line}>, stop_on_entry?: Option<bool>` | 相对路径按工作区根解析（`program`、`cwd`、断点 path）；adapter 优先级：显式 `adapter`（`tessera_dap::split_command_line`）> `TESSERA_DAP_ADAPTER` > `tessera_dap::adapter_command(program)`（`.py` → `python -m debugpy.adapter`，`.rs/.c/.cpp…` → `lldb-dap`），否则报错 `no debug adapter configured for …`。先断开旧会话，再走 `DapClient::spawn → initialize("tessera", adapter_id, cwd) → launch_begin → 按文件分组 setBreakpoints → setExceptionBreakpoints([]) → configurationDone → finish_launch(1500ms) → wait_stopped(15s)`；停靠时 `describe_stop(…, 40)` 后把 `frames` 计数替换为完整帧数组 `[{id,name,path,line,column}]`，`frame` 为栈顶帧。返回 `{running, state, adapter, program, breakpoints: {verified, total, items: [{path, line, verified}]}, stopped?}`；程序在停靠前正常退出返回 `{running: false, state: "exited", …, exited: {detail, code}}`（会话仍保留为 exited，可直接 Stop 清除）。失败时 `disconnect(true)` 并清空 slot。`adapter` 字段为 id（`debugpy` / `lldb-dap` / `tessera-fake-dap` / `dap`）。 |
+| `debug_action` | `action: String, expression?: Option<String>, frame_id?: Option<i64>, thread_id?: Option<i64>, timeout_ms?: Option<u64>` | `continue/next/step_in/step_out`（仅 stopped；向当前线程发 DAP 请求后 `wait_stopped(timeout_ms ?? 15000, clamp 100..120000)`）：停靠 → `{running: true, state: "stopped", stopped}` 并更新会话；退出 → `{running: false, state: "exited", exited: {detail, code}}`；超时 → `{running: true, state: "running", note}`；`pause` 仅 running 允许（否则 `already stopped`）；exited 后步进报错。`stack` → `{frames, thread_id}`；`locals` → `{locals, frame_id}`（Locals scope 或首个 scope，最多 200 项）；`eval` → `{expression, result}` 或 `{expression, error}`（adapter 求值错误内联返回）；`threads` → `{threads: [{id, name}]}`；`terminate` → `disconnect(true)` + 清空 slot → `{running: false}`；`status` → 同 `debug_state`。无会话（除 `status`）→ `Err("no active debug session")`。 |
+| `debug_state` | `{}` | `{running, state, adapter, program, breakpoints, stopped, exited}`；无会话 `{running: false, state: "idle", adapter: null, program: null, breakpoints: {verified: 0, total: 0, items: []}, stopped: null, exited: null}`。 |
+
+`src-tauri/Cargo.toml` 新增 `tessera-dap = { path = "../../../crates/tessera-dap" }`；`main.rs` 注册 3 个命令（共 33 个）。host 单测 `debug_session_commands_drive_fake_adapter` 用 `tessera_dap::fake_adapter_exe()`（找不到二进制时跳过并打印原因）：无会话错误、空 program / 未配置 adapter 校验、带断点 launch（adapter id、program、断点 verified、stopped frame/frames/locals）、eval `x+1`→`43` / `a*b`→`fake:a*b`、空表达式报错、`next`→line 4、`stack`/`locals`/`threads`、`status` 快照、stopped 时 `pause` 报错、`continue`→exited(code 0)、exited 后步进报错、`terminate` 清空 slot、`stop_on_entry` 无断点停在 entry（line 10）、重复 launch 替换旧会话。
+
+### 前端（`DebugView.tsx` + `controller.ts` 的 debug 段 + `types.ts` / `store.ts` 的 `ui.debug`）
+
+- 活动栏新增 `debug`（`DebugIcon` 小虫图标，位于 Files 与 Skills 之间；`SidebarPanel` 增加 `'debug'`，`VIEW_TITLES.debug = 'Debug'`，`.shell.panel-debug { --side-w: 340px; }`）。
+- 状态全部在外部 store 的 `ui.debug`（跨文件标签切换 / 面板切换保留）：`session, running, status, adapter, program, breakpoints, stopped, exited, frames, locals, threads, selectedFrameId, busy, error, form{program,args,adapter,stop_on_entry}, watches, evalInput, log, lastProgram`。
+- `controller` 新增：`debugSetForm / debugAddBreakpoint / debugAddBreakpointAtCursor / debugRemoveBreakpoint / debugClearBreakpoints / debugSetEvalInput / debugLaunch / debugContinue / debugNext / debugStepIn / debugStepOut / debugPause / debugStop / debugEvaluate / debugSelectFrame / debugRefreshState / debugPrefillProgram`。`setPanel('debug')` 与 `DebugView` 挂载时调用 `debugRefreshState()` 同步 host 会话（Tauri 下重开面板可恢复）并预填 Program。
+- 断点输入解析与参数拆分在 `dist/js/debug-util.js`（`parseBreakpoint` 取最后一个冒号后的行号，兼容 `C:\...:7`；`splitArgs` 支持单/双引号与空引号参数；`debugStatusLabel` 生成 pill 文案）；`frontend-src/editor.js` 新增 `TesseraEditor.getCursor() -> {line, col}`（1-based），`Add at cursor` 在 CodeMirror 未挂载时回退到 `#editor-textarea` 的 `selectionStart` 行号。
+- 自动跳转：launch / 步进 / continue 停靠后调用 `openProblem(frame.path, frame.line, column-1)` 打开文件并定位；点击 Call Stack 帧同样打开定位并发 `locals(frame_id)` 刷新 Variables。
+- Tauri 命令参数用 `snake_case`（`stop_on_entry` / `frame_id` / `thread_id` / `timeout_ms`），`host-tauri.js` 对 `debug_launch` / `debug_action` 走 `definedArgs` 剔除 `undefined`，`debug_state` 直接 `invoke('debug_state', {})`。
+
+### 浏览器 mock（`host-browser.js`）
+
+- `examples/demo.py`（7 行：`def add(a, b)` / `total = a + b` / `return total` / 空行 / `def main()` / `x = add(2, 3)` / `print(x)`）加入虚拟工作区。
+- `debug_launch`：校验 program；断点 `verified = path === program || path in files`；有已验证断点停在第一条（`add`，reason `breakpoint`），否则 `stop_on_entry` 停第 1 行（reason `entry`），否则直接 `exited`（code 0）；调用栈在 `add` 段为 `[add(id 2, 当前行), main(id 1, 6)]`，`main` 段为 `[main(id 1, 当前行)]`；locals：`a=2, b=3`（line ≥ 3 追加 `total=5`），main 帧 `x=5`。
+- `debug_action`：`next`/`step_in` 行 +1（`step_in` 在 line 6 进入 `add` 第 1 行）；`step_out` 从 `add` 跳到 `main` 第 6 行；越过第 7 行或 `continue` → `exited(code 0)`；`eval`：`a*b` → `6`，已知局部变量 → 其值，否则 `mock:<expr>`；`stack`/`locals`/`threads`/`terminate`/`status` 与 host 返回同形；`eval` 空表达式、无会话、exited 后步进、`pause` 在 stopped 时报错与 host 一致。
+
+### 验证（2026-12-26）
+
+- 前端：`npm run typecheck`（strict）0 error；`npm run build` → `app-bundle.js` **479,023 B / 467.8 KiB**，gzip **137,820 B（134.6 KiB）**；`editor-bundle.js` 839,972 B（含 `getCursor`）。
+- Node：`node --test` **50/50**（新增 `tests/debug.test.mjs` 5 个：debug-util 纯函数与状态文案；mock launch 停靠/帧/locals/断点 verified/unverified、stop_on_entry、直接退出；mock step 序列、step_out/step_in、stack/locals/eval/threads、步进至退出；mock continue/exited/status/terminate、重复 launch、未知 action；tauri bridge 的 `debug_state`/`debug_launch`/`debug_action` invoke 名称与参数、剔除 `undefined`）。
+- Host：`bash scripts/test-host.sh` **14/14** 通过（原 13 + `debug_session_commands_drive_fake_adapter`，使用 `C:/tessera-target/debug/tessera-fake-dap.exe`）。
+- Playwright mock 走查（`python -m http.server 4173 --directory dist`，1440×900，**0 console error / 0 warning**）：点 rail Debug → 侧栏 340px、标题 `Debug`、pill `Idle` → Program 填 `examples/demo.py` → 断点输入 `examples/demo.py:3` 回车（0/1，○）→ Launch → pill `Paused at add · examples/demo.py:3`、adapter `mock-dap`、断点 ● verified（1/1）、Call Stack `add:3`（active）+ `main:6`、Variables `a=2 / b=3 / total=5`、编辑器自动打开 `examples/demo.py` 并高亮第 3 行 → Next → pill `Paused at add · examples/demo.py:4`、Debugger badge `step`、编辑器跳到第 4 行 → Evaluate 输入 `a*b` 回车 → Watch `a*b → 6` → 点 Call Stack `main` 帧 → 编辑器跳到第 6 行（`x = add(2, 3)`）、Variables 变为 `x=5`、active 帧 `main` → 点回 `add` 帧恢复 → 展开 Output 见 5 条日志（Launch / Paused breakpoint / ▶ next / Paused step / eval）并折叠 → Continue → pill `Exited (0)`、提示 `Program exited (code 0) — program exited with code 0`、帧/变量清空、步进与 Evaluate 禁用、Stop 可用 → Stop → pill `Idle`、`No active session`、Stop 禁用 → 编辑器 `jumpTo(6, 8)` 后点 **Add at cursor** → 新增 `examples/demo.py:4`（○，toast `Breakpoint added at examples/demo.py:4`）→ 删除该断点。截图：`d:\My agent\.playwright-mcp\debug-ui\debug-panel.png`（暂停状态：Launch / Breakpoints 1/1 / Debugger / Call Stack / Variables / Evaluate Watch + 编辑器 `examples/demo.py` 第 4 行高亮）。
+
+### 局限
+
+- 真实 Tauri 窗口走查：**安装版 CDP 已用真实 debugpy 走通 host 命令链**（`debug_launch(demo.py, break line 2)` → 断点 verified、locals a=2/b=3、`eval a+b=5`、`next`→line 3 total=5、`continue`→exited 0；点 rail Debug 面板渲染全部段，截图 `installed-debug-panel.png`），但面板按钮的**鼠标点击交互**只在浏览器 mock 走查；`lldb-dap` 在 WSL 经 `tessera-dap` 集成测试 + `debug_program` 实测，未在桌面端走查；真实 adapter 下 `pause`、超时转 `running` 未在桌面端实测。
+- 单会话（一个全局调试会话，launch 会替换旧会话）；断点行号未做列/条件/日志点；变量仅 Locals（或首个）scope 的平铺值，不展开结构化子变量（`variablesReference` 子级未递归）；`eval` 固定 `repl` 上下文。
+- 断点只在 launch 时下发给 adapter；会话运行中新增/删除的 UI 断点要等到下次 launch 才生效（mock 同）。`verified` 标记按 `path + line` 合并，切换文件相对/绝对写法可能匹配不上（UI 始终发送输入原文）。
+- mock 的 DAP 只针对 `examples/demo.py` 的 7 行程序建模（其它程序路径仍可用，但步进行为相同）；mock 没有异步 `running` 状态（`pause` 在 stopped 时报错），`exited` 后需 Stop 或重新 Launch。
+- 调试会话是 host 进程内的全局状态，不随工作区切换自动清理；关闭窗口时会话随进程结束（`DapClient` Drop 会 kill adapter 子进程）。
+- 编辑器内未画断点 gutter 圆点/高亮行（断点仅在 Debug 面板列出）；未做快捷键（F5/F10/F11 等）。
+
+### 安装版冒烟（第九轮安装包 `Tessera_0.1.0_x64-setup.exe`，2026-12-26）
+
+- 静默安装后 CDP：页面标题 `Tessera`、窗口 `1322×744`（86% 显示器居中）、237 DOM 节点；点 rail `Debug` 后面板 353 节点、10 个 `aria-expanded`，文本含 Program/Arguments/Adapter/Stop on entry/Launch/Stop/Breakpoints/Add at cursor/Continue/Next/Step In/Step Out/Pause/Call Stack/Variables/Evaluate·Watch/Output（状态 pill `Exited (0) · debugpy`）。
+- `window.__TAURI__.core.invoke` 实测：`ws_set_root` → `search_symbols("Greeter")` 返回 `Greeter` class（col 7, line 1）且 docstring/字符串中的 `def fake_*` 未索引，`search_symbols("add")` 返回 2 个 function；`debug_launch` + `debug_action` 真实 debugpy 链路（见上）；`uninstall.exe /S` 清除安装目录与注册表项。
+- 截图：`d:\My agent\.playwright-mcp\debug-ui\installed-debug-panel.png`（浅色 Debug 面板 + 空态 "Program exited (code 0)" + Tea 图标 + My items 右栏）。

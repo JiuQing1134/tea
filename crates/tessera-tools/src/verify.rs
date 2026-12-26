@@ -1,0 +1,372 @@
+use crate::artifact::ArtifactStore;
+use crate::tool::*;
+use crate::truncate::{collapse_carriage_returns, truncate_middle};
+use async_trait::async_trait;
+use serde_json::json;
+use std::time::{Duration, Instant};
+use tessera_protocol::{ToolCall, ToolResult, ToolSpec};
+
+const MAX_PREVIEW_CHARS: usize = 12_000;
+const PER_COMMAND_PREVIEW_CHARS: usize = 2_500;
+
+/// `verify`: runs the project's build/test suite (auto-detected or explicit
+/// shell commands) and returns a compact structured summary. A successful
+/// `verify` is what the completion gate looks for after file edits.
+pub struct VerifyTool;
+
+struct CmdSpec {
+    name: String,
+    program: String,
+    args: Vec<String>,
+    shell: bool,
+}
+
+fn display(spec: &CmdSpec) -> String {
+    if spec.shell {
+        spec.args.join(" ")
+    } else if spec.args.is_empty() {
+        spec.program.clone()
+    } else {
+        format!("{} {}", spec.program, spec.args.join(" "))
+    }
+}
+
+async fn run_one(spec: &CmdSpec, cwd: &std::path::Path, timeout_ms: u64) -> (Option<i32>, String, u64, bool) {
+    let started = Instant::now();
+    let mut cmd = if spec.shell {
+        if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.arg("/C").arg(spec.args.join(" "));
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(spec.args.join(" "));
+            c
+        }
+    } else {
+        let mut c = tokio::process::Command::new(&spec.program);
+        c.args(&spec.args);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                None,
+                format!("spawn failed: {e}"),
+                started.elapsed().as_millis() as u64,
+                false,
+            )
+        }
+    };
+    let pid = child.id();
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
+        Err(_) => {
+            if let Some(pid) = pid {
+                #[cfg(windows)]
+                {
+                    let _ = tokio::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await;
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                }
+            }
+            (
+                None,
+                format!("timed out after {timeout_ms} ms (process tree killed)"),
+                started.elapsed().as_millis() as u64,
+                true,
+            )
+        }
+        Ok(Err(e)) => (
+            None,
+            format!("wait failed: {e}"),
+            started.elapsed().as_millis() as u64,
+            false,
+        ),
+        Ok(Ok(out)) => {
+            let stdout = collapse_carriage_returns(&String::from_utf8_lossy(&out.stdout));
+            let stderr = collapse_carriage_returns(&String::from_utf8_lossy(&out.stderr));
+            let mut combined = stdout;
+            if !stderr.trim().is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str("[stderr]\n");
+                combined.push_str(&stderr);
+            }
+            (
+                out.status.code(),
+                combined,
+                started.elapsed().as_millis() as u64,
+                false,
+            )
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for VerifyTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "verify".into(),
+            description: "Run the project's verification suite (build/test/lint). Auto-detects Rust (cargo check + cargo test), Python (pytest or unittest), C/C++ (cmake/make + ctest). Optionally pass `commands` (shell strings) to run explicit checks instead. After editing files, run this before claiming completion.".into(),
+            schema: schema_object(
+                json!({
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "optional explicit shell commands; when present, auto-detection is skipped"
+                    },
+                    "timeout_ms": {"type": "integer", "description": "per-command timeout in ms (default 120000, max 600000)"}
+                }),
+                &[],
+            ),
+            read_only: false,
+            parallel_safe: false,
+            irreversible: false,
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let timeout_ms = call
+            .arguments
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120_000)
+            .clamp(1, 600_000);
+        let mut specs: Vec<CmdSpec> = Vec::new();
+        let mut header_note: Option<String> = None;
+        if let Some(arr) = call.arguments.get("commands") {
+            let Some(list) = arr.as_array() else {
+                return ToolResult::error(&call.id, "`commands` must be an array of strings");
+            };
+            for (i, v) in list.iter().enumerate() {
+                let Some(s) = v.as_str() else {
+                    return ToolResult::error(&call.id, format!("commands[{i}] must be a string"));
+                };
+                if s.trim().is_empty() {
+                    return ToolResult::error(&call.id, format!("commands[{i}] must not be empty"));
+                }
+                specs.push(CmdSpec {
+                    name: format!("cmd{}", i + 1),
+                    program: String::new(),
+                    args: vec![s.to_string()],
+                    shell: true,
+                });
+            }
+        }
+        if specs.is_empty() && !ctx.verify_commands.is_empty() {
+            for (i, s) in ctx.verify_commands.iter().enumerate() {
+                specs.push(CmdSpec {
+                    name: format!("cfg{}", i + 1),
+                    program: String::new(),
+                    args: vec![s.clone()],
+                    shell: true,
+                });
+            }
+            header_note = Some("source=config verify.commands".to_string());
+        }
+        if specs.is_empty() {
+            let plan = tessera_runner::detect_verify_plan(&ctx.cwd);
+            if plan.commands.is_empty() {
+                let notes = if plan.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", plan.notes.join("; "))
+                };
+                return ToolResult::error(
+                    &call.id,
+                    format!(
+                        "no verify plan: no supported project detected{notes}. Pass `commands` explicitly or configure a project file (Cargo.toml / pyproject.toml / CMakeLists.txt / Makefile)."
+                    ),
+                );
+            }
+            header_note = Some(format!(
+                "language={} notes={}",
+                plan.language,
+                if plan.notes.is_empty() { "-".to_string() } else { plan.notes.join(" | ") }
+            ));
+            for c in plan.commands {
+                specs.push(CmdSpec {
+                    name: c.name,
+                    program: c.program,
+                    args: c.args,
+                    shell: false,
+                });
+            }
+        }
+
+        let total = specs.len();
+        let mut lines: Vec<String> = Vec::new();
+        let mut full_log = String::new();
+        let mut passed = 0usize;
+        let mut first_fail_code: Option<i32> = None;
+        let mut any_timeout = false;
+
+        for (i, spec) in specs.iter().enumerate() {
+            let (code, output, ms, timed_out) = run_one(spec, &ctx.cwd, timeout_ms).await;
+            let ok = code == Some(0) && !timed_out;
+            if ok {
+                passed += 1;
+            } else if first_fail_code.is_none() {
+                first_fail_code = code.or(Some(-1));
+            }
+            any_timeout |= timed_out;
+            let status = if ok {
+                "PASS".to_string()
+            } else if timed_out {
+                "TIMEOUT".to_string()
+            } else {
+                format!("FAIL(exit={})", code.map(|c| c.to_string()).unwrap_or_else(|| "none".into()))
+            };
+            let cmdline = display(spec);
+            lines.push(format!(
+                "[{}/{}] {} `{}` -> {} ({} ms)",
+                i + 1,
+                total,
+                spec.name,
+                cmdline,
+                status,
+                ms
+            ));
+            let snippet = truncate_middle(&output, PER_COMMAND_PREVIEW_CHARS);
+            if !snippet.text.trim().is_empty() {
+                lines.push(snippet.text.trim_end().to_string());
+            }
+            full_log.push_str(&format!(
+                "===== [{}/{}] {}: {} ({}, {} ms) =====\n{}\n",
+                i + 1,
+                total,
+                spec.name,
+                cmdline,
+                status,
+                ms,
+                output
+            ));
+        }
+
+        let all_ok = passed == total;
+        let mut preview = String::new();
+        preview.push_str(&format!(
+            "verify {}: {}/{} passed{}",
+            if all_ok { "PASSED" } else { "FAILED" },
+            passed,
+            total,
+            header_note.map(|n| format!(" ({n})")).unwrap_or_default()
+        ));
+        preview.push_str("\n---\n");
+        preview.push_str(&lines.join("\n"));
+
+        let mut stored: Option<String> = None;
+        if full_log.len() > MAX_PREVIEW_CHARS {
+            let store = ArtifactStore::new(&ctx.artifact_dir);
+            if let Ok(handle) = store.save(&full_log) {
+                preview.push_str(&format!(
+                    "\n[full verify log saved: handle={handle}; use read_handle to inspect]"
+                ));
+                stored = Some(handle);
+            }
+        }
+        let truncated = truncate_middle(&preview, MAX_PREVIEW_CHARS);
+        let mut result = if all_ok {
+            ToolResult::ok(&call.id, truncated.text)
+        } else {
+            let mut r = ToolResult::error(&call.id, truncated.text);
+            r.exit_code = first_fail_code;
+            if any_timeout {
+                r.status = tessera_protocol::ToolStatus::Timeout;
+            }
+            r
+        };
+        if truncated.truncated {
+            result.truncated = true;
+        }
+        if let Some(h) = stored {
+            result.artifact = Some(h.clone());
+            result.stdout_handle = Some(h);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(name: &str) -> (ToolCtx, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tessera_verify_test_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (ToolCtx::new(&dir, dir.join("artifacts")), dir)
+    }
+
+    #[tokio::test]
+    async fn explicit_commands_pass_and_fail() {
+        let (ctx, dir) = ctx("explicit");
+        let ok = ToolCall {
+            id: "c1".into(),
+            name: "verify".into(),
+            arguments: json!({"commands": ["echo verify-ok"]}),
+        };
+        let r = VerifyTool.execute(&ok, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("verify PASSED: 1/1 passed"));
+        assert!(r.preview.contains("verify-ok"));
+
+        let fail_cmd = if cfg!(windows) { "echo boom & exit /b 3" } else { "echo boom; exit 3" };
+        let bad = ToolCall {
+            id: "c2".into(),
+            name: "verify".into(),
+            arguments: json!({"commands": [fail_cmd]}),
+        };
+        let r = VerifyTool.execute(&bad, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
+        assert_eq!(r.exit_code, Some(3));
+        assert!(r.preview.contains("verify FAILED: 0/1 passed"));
+        assert!(r.preview.contains("boom"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn no_project_is_explicit_error() {
+        let (ctx, dir) = ctx("noproj");
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "verify".into(),
+            arguments: json!({}),
+        };
+        let r = VerifyTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
+        assert!(r.preview.contains("no verify plan"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn timeout_is_reported_and_killed() {
+        let (ctx, dir) = ctx("timeout");
+        let slow = if cfg!(windows) { "ping -n 6 127.0.0.1 >nul" } else { "sleep 5" };
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "verify".into(),
+            arguments: json!({"commands": [slow], "timeout_ms": 250}),
+        };
+        let r = VerifyTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Timeout);
+        assert!(r.preview.contains("TIMEOUT"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

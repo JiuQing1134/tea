@@ -1,0 +1,404 @@
+use crate::provider::*;
+use crate::sse::{close_truncated_json, SseReader};
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Duration;
+use tessera_protocol::{Block, FinishReason, Role, Usage};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Build an Anthropic Messages `/v1/messages` request body.
+pub fn build_request(req: &ModelRequest) -> Value {
+    let mut system = String::new();
+    let mut messages = Vec::new();
+    for m in &req.messages {
+        match m.role {
+            Role::System => {
+                if !system.is_empty() {
+                    system.push('\n');
+                }
+                system.push_str(&m.text());
+            }
+            Role::User => {
+                let mut blocks = Vec::new();
+                for b in &m.content {
+                    match b {
+                        Block::Text { text } => {
+                            if !text.is_empty() {
+                                blocks.push(json!({"type": "text", "text": text}));
+                            }
+                        }
+                        Block::ToolResult { call_id, content, is_error } => {
+                            let c = content
+                                .iter()
+                                .filter_map(|x| x.as_text())
+                                .collect::<Vec<_>>()
+                                .join("");
+                            blocks.push(json!({
+                                "type": "tool_result",
+                                "tool_use_id": call_id,
+                                "content": c,
+                                "is_error": is_error
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({"type": "text", "text": ""}));
+                }
+                messages.push(json!({"role": "user", "content": blocks}));
+            }
+            Role::Assistant => {
+                let mut blocks = Vec::new();
+                for b in &m.content {
+                    match b {
+                        Block::Text { text } => {
+                            if !text.is_empty() {
+                                blocks.push(json!({"type": "text", "text": text}));
+                            }
+                        }
+                        Block::Reasoning { text, signature } => {
+                            let mut o = json!({"type": "thinking", "thinking": text});
+                            if let Some(sig) = signature {
+                                o["signature"] = json!(sig);
+                            }
+                            blocks.push(o);
+                        }
+                        Block::ToolCall { id, name, arguments } => {
+                            blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": arguments}));
+                        }
+                        _ => {}
+                    }
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({"type": "text", "text": ""}));
+                }
+                messages.push(json!({"role": "assistant", "content": blocks}));
+            }
+        }
+    }
+    let mut body = json!({
+        "model": req.model,
+        "max_tokens": req.max_output_tokens.unwrap_or(8192),
+        "messages": messages,
+        "stream": true
+    });
+    if !system.is_empty() {
+        body["system"] = json!(system);
+    }
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(
+            req.tools
+                .iter()
+                .map(|t| {
+                    json!({"name": t.name, "description": t.description, "input_schema": t.schema})
+                })
+                .collect(),
+        );
+    }
+    if let Some(t) = req.temperature {
+        body["temperature"] = json!(t);
+    }
+    body
+}
+
+#[derive(Default)]
+pub struct AnthropicStreamState {
+    pending: HashMap<u64, (String, String, String)>,
+    finished: bool,
+}
+
+impl AnthropicStreamState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed_event(&mut self, event_name: &str, data: &str) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { return out };
+        let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or(event_name);
+        match typ {
+            "message_start" => {
+                if let Some(u) = v.pointer("/message/usage") {
+                    out.push(StreamEvent::Usage { usage: parse_usage(u) });
+                }
+            }
+            "content_block_start" => {
+                let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cb = &v["content_block"];
+                if cb.get("type").and_then(|x| x.as_str()) == Some("tool_use") {
+                    let id = cb.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let name = cb.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    self.pending.insert(idx, (id.clone(), name.clone(), String::new()));
+                    out.push(StreamEvent::ToolCallStart { id, name });
+                }
+            }
+            "content_block_delta" => {
+                let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
+                let d = &v["delta"];
+                match d.get("type").and_then(|x| x.as_str()) {
+                    Some("text_delta") => {
+                        if let Some(t) = d.get("text").and_then(|x| x.as_str()) {
+                            if !t.is_empty() {
+                                out.push(StreamEvent::text(t));
+                            }
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(t) = d.get("thinking").and_then(|x| x.as_str()) {
+                            if !t.is_empty() {
+                                out.push(StreamEvent::ReasoningDelta { text: t.to_string() });
+                            }
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(ent) = self.pending.get_mut(&idx) {
+                            if let Some(p) = d.get("partial_json").and_then(|x| x.as_str()) {
+                                ent.2.push_str(p);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
+                if let Some((id, name, args)) = self.pending.remove(&idx) {
+                    let arguments = close_truncated_json(&args).unwrap_or_else(|| json!({}));
+                    out.push(StreamEvent::tool_call_done(id, name, arguments));
+                }
+            }
+            "message_delta" => {
+                if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                    out.push(StreamEvent::Usage { usage: parse_usage(u) });
+                }
+                if let Some(sr) = v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
+                    out.push(StreamEvent::Finish {
+                        reason: map_stop(sr),
+                        raw: Some(sr.to_string()),
+                    });
+                    self.finished = true;
+                }
+            }
+            "message_stop" => {
+                if !self.finished {
+                    out.push(StreamEvent::Finish { reason: FinishReason::Stop, raw: None });
+                    self.finished = true;
+                }
+            }
+            "error" => {
+                out.push(StreamEvent::Finish { reason: FinishReason::Error, raw: Some(data.to_string()) });
+                self.finished = true;
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        vec![StreamEvent::Finish { reason: FinishReason::Stop, raw: None }]
+    }
+}
+
+fn map_stop(raw: &str) -> FinishReason {
+    match raw {
+        "end_turn" | "stop_sequence" => FinishReason::Stop,
+        "max_tokens" => FinishReason::Length,
+        "tool_use" => FinishReason::ToolCalls,
+        "refusal" => FinishReason::ContentFilter,
+        _ => FinishReason::Stop,
+    }
+}
+
+fn parse_usage(u: &Value) -> Usage {
+    Usage {
+        input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        cache_read_tokens: u.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        cache_creation_tokens: u
+            .get("cache_creation_input_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+    }
+}
+
+/// Anthropic Messages provider (the API Claude Code uses).
+pub struct AnthropicProvider {
+    base_url: String,
+    api_key: String,
+    client: reqwest::Client,
+}
+
+impl AnthropicProvider {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .build()
+            .unwrap_or_default();
+        Self { base_url, api_key: api_key.into(), client }
+    }
+
+    pub fn from_env() -> Self {
+        let base_url = std::env::var("TESSERA_ANTHROPIC_BASE_URL")
+            .unwrap_or_else(|_| "https://api.anthropic.com".into());
+        let api_key = std::env::var("TESSERA_API_KEY")
+            .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
+            .unwrap_or_default();
+        Self::new(base_url, api_key)
+    }
+
+    fn messages_url(&self) -> String {
+        if self.base_url.ends_with("/v1") {
+            format!("{}/messages", self.base_url)
+        } else {
+            format!("{}/v1/messages", self.base_url)
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
+        let url = self.messages_url();
+        let body = build_request(&req);
+        let resp = self
+            .client
+            .post(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    LlmError::Timeout(e.to_string())
+                } else {
+                    LlmError::Transport(e.to_string())
+                }
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(classify_http_status(status.as_u16(), &text));
+        }
+        let (tx, rx) = mpsc::channel::<Result<StreamEvent, LlmError>>(256);
+        tokio::spawn(async move {
+            let mut stream = resp.bytes_stream();
+            let mut reader = SseReader::new();
+            let mut state = AnthropicStreamState::new();
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tx.send(Err(LlmError::Unknown("cancelled".into()))).await;
+                        return;
+                    }
+                    chunk = stream.next() => {
+                        match chunk {
+                            None => break,
+                            Some(Err(e)) => {
+                                let _ = tx.send(Err(LlmError::Transport(e.to_string()))).await;
+                                return;
+                            }
+                            Some(Ok(bytes)) => {
+                                let s = String::from_utf8_lossy(&bytes).to_string();
+                                for (ev_name, data) in reader.feed(&s) {
+                                    for ev in state.feed_event(&ev_name, &data) {
+                                        if tx.send(Ok(ev)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((n, d)) = reader.flush() {
+                for ev in state.feed_event(&n, &d) {
+                    let _ = tx.send(Ok(ev)).await;
+                }
+            }
+            for ev in state.finish() {
+                let _ = tx.send(Ok(ev)).await;
+            }
+        });
+        Ok(stream_from_receiver(rx))
+    }
+
+    fn capabilities(&self, _model: &str) -> ModelCaps {
+        crate::caps::anthropic_caps()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessera_protocol::{Message, ToolSpec};
+
+    #[test]
+    fn request_shape() {
+        let req = ModelRequest {
+            model: "claude-test".into(),
+            messages: vec![
+                Message::system("sys"),
+                Message::user("hi"),
+                Message::assistant(vec![Block::ToolCall {
+                    id: "tu_1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a"}),
+                }]),
+                Message::user_blocks(vec![Block::ToolResult {
+                    call_id: "tu_1".into(),
+                    content: vec![Block::text("ok")],
+                    is_error: false,
+                }]),
+            ],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "read file".into(),
+                schema: json!({"type": "object"}),
+                read_only: true,
+                parallel_safe: true,
+                irreversible: false,
+            }],
+            max_output_tokens: Some(512),
+            temperature: Some(0.0),
+        };
+        let body = build_request(&req);
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "tu_1");
+        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(body["max_tokens"], 512);
+    }
+
+    #[test]
+    fn stream_events() {
+        let mut st = AnthropicStreamState::new();
+        let mut evs = Vec::new();
+        evs.extend(st.feed_event("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":8,"cache_creation_input_tokens":2}}}"#));
+        evs.extend(st.feed_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#));
+        evs.extend(st.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#));
+        evs.extend(st.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#));
+        evs.extend(st.feed_event("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"read","input":{}}}"#));
+        evs.extend(st.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\""}}"#));
+        evs.extend(st.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":1}"#));
+        evs.extend(st.feed_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#));
+
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::TextDelta { text } if text == "Hi")));
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::ToolCallDone { name, arguments, .. } if name == "read" && arguments["path"] == "a.txt")));
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 12 && usage.cache_read_tokens == 8 && usage.cache_creation_tokens == 2)));
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::ToolCalls, .. })));
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.output_tokens == 7)));
+    }
+}

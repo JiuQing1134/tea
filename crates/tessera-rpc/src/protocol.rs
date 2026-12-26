@@ -1,0 +1,251 @@
+use serde::{Deserialize, Serialize};
+use tessera_protocol::Event;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandFrame {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub command: RpcCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcCommand {
+    GetState,
+    GetEvents {
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Prompt {
+        text: String,
+    },
+    Cancel,
+    ApprovalResponse {
+        request_id: String,
+        decision: String,
+        #[serde(default)]
+        feedback: Option<String>,
+    },
+    SetPolicyMode {
+        mode: String,
+    },
+    /// Orchestrator: list items (durable work themes).
+    ItemList,
+    ItemCreate {
+        title: String,
+        #[serde(default)]
+        goal: String,
+        #[serde(default)]
+        brief: String,
+        #[serde(default)]
+        projects: Vec<String>,
+    },
+    ItemUpdate {
+        item_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        goal: Option<String>,
+        #[serde(default)]
+        brief: Option<String>,
+        #[serde(default)]
+        projects: Option<Vec<String>>,
+    },
+    ItemDelete {
+        item_id: String,
+    },
+    /// Orchestrator: list tasks (optionally filtered by item).
+    TaskList {
+        #[serde(default)]
+        item_id: Option<String>,
+    },
+    TaskGet {
+        task_id: String,
+    },
+    /// Dispatch a new task (runs asynchronously; updates stream as `task_update`).
+    TaskDispatch {
+        prompt: String,
+        #[serde(default)]
+        item_id: Option<String>,
+        #[serde(default)]
+        item_title: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        /// Git worktree isolation: `Some(true)` requires a git repo with a
+        /// commit, `Some(false)` disables, absent → auto when git HEAD exists.
+        #[serde(default)]
+        isolate: Option<bool>,
+    },
+    TaskCancel {
+        task_id: String,
+    },
+    TaskPause {
+        task_id: String,
+    },
+    TaskSteer {
+        task_id: String,
+        text: String,
+    },
+    /// Remove the git worktree created for an isolated task.
+    TaskCleanup {
+        task_id: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    /// Unified diff of a task's worktree (or the main workspace).
+    TaskDiff {
+        task_id: String,
+    },
+    Shutdown,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcOut {
+    Response {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        command: String,
+        success: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Event {
+        event: Event,
+    },
+    ApprovalRequest {
+        id: String,
+        call_id: String,
+        tool: String,
+        action: String,
+        resource: String,
+        reason: String,
+        preview: String,
+        /// False for dynamic/unparseable/sensitive requests: session/always
+        /// grants are downgraded to a one-time allow by the kernel.
+        #[serde(default = "default_true")]
+        rememberable: bool,
+        /// Present when the request comes from an orchestrated task (as
+        /// opposed to the main chat session).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
+    StreamDelta {
+        item_id: String,
+        kind: String,
+        delta: String,
+    },
+    /// Orchestrator task snapshot changed (status, tokens, report, ...).
+    TaskUpdate {
+        task: serde_json::Value,
+    },
+    /// Streaming text delta from an orchestrated task.
+    TaskDelta {
+        task_id: String,
+        kind: String,
+        delta: String,
+    },
+}
+
+impl RpcOut {
+    pub fn ok(id: Option<String>, command: &str, data: Option<serde_json::Value>) -> Self {
+        RpcOut::Response { id, command: command.to_string(), success: true, data, error: None }
+    }
+    pub fn err(id: Option<String>, command: &str, error: impl Into<String>) -> Self {
+        RpcOut::Response {
+            id,
+            command: command.to_string(),
+            success: false,
+            data: None,
+            error: Some(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands_with_optional_id() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"req-1","type":"get_state"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("req-1"));
+        assert_eq!(f.command, RpcCommand::GetState);
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"2","type":"prompt","text":"hi"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::Prompt { text: "hi".into() });
+
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"get_events","after_seq":5,"limit":10}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::GetEvents { after_seq: 5, limit: Some(10) });
+
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"get_events"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::GetEvents { after_seq: 0, limit: None });
+
+        let f: CommandFrame = serde_json::from_str(
+            r#"{"id":"3","type":"approval_response","request_id":"a1","decision":"allow_once"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::ApprovalResponse {
+                request_id: "a1".into(),
+                decision: "allow_once".into(),
+                feedback: None
+            }
+        );
+    }
+
+    #[test]
+    fn parses_orchestrator_isolation_cleanup_and_diff_commands() {
+        let f: CommandFrame = serde_json::from_str(
+            r#"{"id":"d1","type":"task_dispatch","prompt":"x","item_title":"Inbox","isolate":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::TaskDispatch {
+                prompt: "x".into(),
+                item_id: None,
+                item_title: Some("Inbox".into()),
+                title: None,
+                isolate: Some(true),
+            }
+        );
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"task_dispatch","prompt":"x"}"#).unwrap();
+        assert!(matches!(f.command, RpcCommand::TaskDispatch { isolate: None, .. }));
+        let f: CommandFrame =
+            serde_json::from_str(r#"{"type":"task_cleanup","task_id":"task_1","delete_branch":true}"#).unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::TaskCleanup { task_id: "task_1".into(), force: false, delete_branch: true }
+        );
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"task_diff","task_id":"task_1"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::TaskDiff { task_id: "task_1".into() });
+    }
+
+    #[test]
+    fn serializes_responses_and_events() {
+        let r = RpcOut::ok(Some("1".into()), "get_state", Some(serde_json::json!({"ok": true})));
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains("\"type\":\"response\""));
+        assert!(s.contains("\"id\":\"1\""));
+
+        let mut log = tessera_protocol::EventLog::new("ses_rpc");
+        log.emit("turn/started", serde_json::json!({"input": "hi"}));
+        let out = RpcOut::Event { event: log.events()[0].clone() };
+        let s = serde_json::to_string(&out).unwrap();
+        assert!(s.contains("\"type\":\"event\""));
+        assert!(s.contains("\"kind\"") || s.contains("\"type\":\"turn/started\""));
+    }
+}

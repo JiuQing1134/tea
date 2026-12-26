@@ -1,0 +1,255 @@
+import { memo, useCallback, useMemo } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
+import { useStore } from '../store';
+import { controller } from '../controller';
+import {
+  BrandMark,
+  CloseIcon,
+  ChatIcon,
+  SearchIcon,
+  FilesIcon,
+  ChangesIcon,
+  DebugIcon,
+  PuzzleIcon,
+  PlugIcon,
+  SettingsIcon,
+  PanelRightIcon,
+  BellIcon,
+  ShieldIcon,
+} from '../icons';
+import { defaultModelForProvider, policyLabel } from '../util';
+import type { Tab } from '../types';
+
+/** Narrow VS Code-style activity rail with the "Tea" brand tile at the bottom. */
+export const ActivityBar = memo(function ActivityBar() {
+  const panel = useStore((s) => s.ui.panel);
+  const sidebarOpen = useStore((s) => s.ui.sidebarOpen);
+  const settingsOpen = useStore((s) => s.ui.settingsOpen);
+  const mock = useStore((s) => s.ui.mock);
+  const host = useStore((s) => s.ui.hostInfo?.host || '');
+
+  const item = (id: 'chats' | 'search' | 'changes' | 'files' | 'debug' | 'skills' | 'plugins', label: string, title: string, icon: ReactNode) => {
+    const active = panel === id && !settingsOpen;
+    const tip = active ? `${title} — click again to ${sidebarOpen ? 'collapse' : 'expand'} the sidebar` : title;
+    return (
+      <button
+        className={`rail-btn${active ? ' active' : ''}${active && !sidebarOpen ? ' rail-collapsed' : ''}`}
+        data-rail={id}
+        data-panel={id}
+        data-sidebar-open={sidebarOpen ? 'true' : 'false'}
+        aria-expanded={active ? sidebarOpen : undefined}
+        title={tip}
+        aria-label={label}
+        onClick={() => controller.setPanel(id)}
+      >
+        {icon}
+      </button>
+    );
+  };
+
+  const connLabel = mock ? 'Mock' : host && host !== 'tauri' ? 'Local' : 'Local';
+  const connTitle = mock ? 'browser mock — the sidecar is simulated in-page' : `Tauri host${host ? ` (${host})` : ''} — local`;
+
+  return (
+    <nav className="rail" id="activity" aria-label="Activity bar">
+      {item('chats', 'Chat', 'Chat', <ChatIcon size={19} />)}
+      {item('search', 'Search', 'Search (Ctrl+Shift+F) · Quick Open (Ctrl+P)', <SearchIcon size={19} />)}
+      {item('changes', 'Changes', 'Changes · diff review & notes', <ChangesIcon size={19} />)}
+      {item('files', 'Files', 'Files / Explorer', <FilesIcon size={19} />)}
+      {item('debug', 'Debug', 'Debug · DAP session, breakpoints, call stack & variables', <DebugIcon size={19} />)}
+      {item('skills', 'Skills', 'Skills', <PuzzleIcon size={19} />)}
+      {item('plugins', 'Plugins', 'Plugins', <PlugIcon size={19} />)}
+      <button
+        className={`rail-btn${settingsOpen ? ' active' : ''}`}
+        data-rail="settings"
+        data-panel="settings"
+        title="Settings & trust"
+        aria-label="Settings"
+        onClick={() => (settingsOpen ? controller.closeSettings() : controller.openSettings())}
+      >
+        <SettingsIcon size={19} />
+      </button>
+      <div className="rail-spacer" />
+      <span className={`rail-conn${mock ? ' mock' : ''}`} data-connection={mock ? 'mock' : 'local'} title={connTitle}>
+        <span className="rail-conn-dot" />
+        {connLabel}
+      </span>
+      <div className="rail-brand" title="Tessera — Tea">
+        <BrandMark size={30} />
+      </div>
+    </nav>
+  );
+});
+
+const ConnPill = memo(function ConnPill() {
+  const mock = useStore((s) => s.ui.mock);
+  const host = useStore((s) => (s.ui.hostInfo && s.ui.hostInfo.host) || '');
+  if (mock) {
+    return (
+      <span className="conn-pill mock" title="No Tauri host detected — the sidecar is simulated in-page">
+        browser mock
+      </span>
+    );
+  }
+  return (
+    <span className="conn-pill local" title="Running inside the Tauri desktop host">
+      {host && host !== 'tauri' ? host : 'Local'}
+    </span>
+  );
+});
+
+const TabItem = memo(function TabItem({ tab, active, dirty }: { tab: Tab; active: boolean; dirty: boolean }) {
+  const onClose = useCallback(
+    (e: MouseEvent) => {
+      e.stopPropagation();
+      controller.closeTab(tab.id);
+    },
+    [tab.id],
+  );
+  return (
+    <div
+      className={`tab${active ? ' active' : ''}${tab.kind === 'agent' ? ' tab-agent' : ''}`}
+      data-tab={tab.id}
+      title={tab.path || tab.title}
+      onClick={() => controller.setActiveTab(tab.id)}
+    >
+      {tab.kind === 'agent' ? (
+        <span className="tab-chat-dot" />
+      ) : (
+        <span className="tab-ext">{((tab.path || tab.title).split('.').pop() || '').slice(0, 4)}</span>
+      )}
+      <span className="tab-title">{tab.title}</span>
+      {tab.kind === 'file' && dirty ? (
+        <span className="dirty" title="Unsaved changes">
+          ●
+        </span>
+      ) : null}
+      {tab.kind === 'file' ? (
+        <button className="tab-close" data-tab-close={tab.id} title="Close tab" onClick={onClose}>
+          <CloseIcon size={12} />
+        </button>
+      ) : null}
+    </div>
+  );
+});
+
+const Tabs = memo(function Tabs() {
+  const tabs = useStore((s) => s.ui.tabs);
+  const activeTab = useStore((s) => s.ui.activeTab);
+  const files = useStore((s) => s.ui.files);
+  return (
+    <>
+      {tabs.map((tab) => (
+        <TabItem
+          key={tab.id}
+          tab={tab}
+          active={tab.id === activeTab}
+          dirty={!!(tab.kind === 'file' && tab.path && files[tab.path] && files[tab.path].dirty)}
+        />
+      ))}
+    </>
+  );
+});
+
+const ProblemChip = memo(function ProblemChip() {
+  const problems = useStore((s) => s.app.problems);
+  const problemInfo = useStore((s) => s.app.problemInfo);
+  const unavailable = useStore((s) => s.app.problemUnavailable);
+  const { errN, warnN } = useMemo(() => {
+    let e = 0;
+    let w = 0;
+    for (const p of problems) {
+      if (p.severity === 'error') e++;
+      else if (p.severity === 'warning') w++;
+    }
+    return { errN: e, warnN: w };
+  }, [problems]);
+  if (!problemInfo && !unavailable) return null;
+  return (
+    <button
+      className={`chip${errN ? ' chip-danger' : warnN ? ' chip-warn' : ' chip-ok'}`}
+      data-action="open-problems"
+      title="Open Problems"
+      onClick={() => controller.toggleProblems()}
+    >
+      {errN ? <span className="chip-x">✕ {errN}</span> : null}
+      {warnN ? <span className="chip-w">▲ {warnN}</span> : null}
+      {!errN && !warnN ? <span>✓ 0</span> : null}
+    </button>
+  );
+});
+
+const ApprovalBell = memo(function ApprovalBell() {
+  const count = useStore((s) => s.app.pendingApprovals.length);
+  if (!count) return null;
+  return (
+    <span className="chip chip-warn chip-bell" data-approval-bell title={`${count} pending approval(s)`}>
+      <BellIcon size={14} />
+      {count}
+    </span>
+  );
+});
+
+/** Top bar: current context title + open tabs on the left, status chips on the right. */
+export const TopBar = memo(function TopBar() {
+  const tabs = useStore((s) => s.ui.tabs);
+  const activeTab = useStore((s) => s.ui.activeTab);
+  const sessionId = useStore((s) => s.app.sessionId);
+  const connection = useStore((s) => s.app.connection);
+  const modelName = useStore((s) => s.app.modelName);
+  const policyMode = useStore((s) => s.app.policyMode);
+  const providerName = useStore((s) => s.app.providerName);
+  const optProvider = useStore((s) => s.ui.options.provider);
+  const optModel = useStore((s) => s.ui.options.model);
+  const optPolicy = useStore((s) => s.ui.options.policy_mode);
+  const rightOpen = useStore((s) => s.ui.rightOpen);
+
+  const active = tabs.find((t) => t.id === activeTab);
+  const isFile = !!(active && active.kind === 'file');
+  const title = isFile && active ? active.title : connection === 'connected' ? 'Chat' : 'New chat';
+  const modelLabel = modelName || optModel || defaultModelForProvider(providerName || optProvider);
+  const policy = policyMode || optPolicy || 'workspace-write';
+  const shortSid = sessionId ? sessionId.slice(0, 16) : '';
+
+  return (
+    <header className="topbar" id="topbar">
+      <div className="top-left">
+        <span className="top-title" title={isFile && active ? active.path : title}>
+          {title}
+        </span>
+        {!isFile && connection === 'connected' && shortSid ? (
+          <button className="sid-chip" data-action="copy" data-copy={sessionId || ''} title="Copy session id" onClick={() => controller.copyText(sessionId || '')}>
+            {shortSid}
+          </button>
+        ) : null}
+        <div className="tabs" id="tabs">
+          <Tabs />
+        </div>
+      </div>
+      <div className="top-right">
+        <button className="icon-btn top-icon" data-action="quick-open" title="Quick Open (Ctrl+P)" onClick={() => controller.openQuickOpen(true)}>
+          <SearchIcon size={16} />
+        </button>
+        <ApprovalBell />
+        <ProblemChip />
+        <span className="chip chip-soft" data-policy-chip title={`Policy mode: ${policy}`}>
+          <ShieldIcon size={13} />
+          {policyLabel(policy)}
+        </span>
+        <span className="chip chip-model" data-model-chip title={`${providerName || optProvider} / ${modelLabel}`}>
+          {modelLabel}
+        </span>
+        <button
+          className={`icon-btn top-icon${rightOpen ? ' active' : ''}`}
+          data-action="toggle-right-panel"
+          title={rightOpen ? 'Hide items panel' : 'Show items panel'}
+          onClick={() => controller.toggleRight()}
+        >
+          <PanelRightIcon size={17} />
+        </button>
+      </div>
+    </header>
+  );
+});
+
+export { ConnPill, Tabs };

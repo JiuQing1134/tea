@@ -1,0 +1,113 @@
+import { useEffect } from 'react';
+import { useStore, store } from './store';
+import { controller } from './controller';
+import { ActivityBar, TopBar } from './components/Shell';
+import { Sidebar } from './components/Sidebar';
+import { ChatView } from './components/Chat';
+import { Composer, TaskBar } from './components/Composer';
+import { FileTab } from './components/FileTab';
+import { RightPanel } from './components/RightPanel';
+import { StatusBar } from './components/StatusBar';
+import { ApprovalModal, ItemModal, Toasts } from './components/Overlays';
+import { SettingsOverlay } from './components/Settings';
+import { QuickOpen } from './components/QuickOpen';
+
+function useGlobalShortcuts() {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return; // already handled (e.g. CodeMirror keymap, inputs)
+      const key = String(e.key).toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      const target = e.target as HTMLElement | null;
+      const inField = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (mod && !e.shiftKey && !e.altKey && key === 's') {
+        const ui = store.getState().ui;
+        const active = ui.tabs.find((t) => t.id === ui.activeTab);
+        if (active && active.kind === 'file') {
+          e.preventDefault();
+          void controller.saveActiveFile();
+        }
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && key === 'p') {
+        // Quick Open (VS Code convention). Works from anywhere, including webview body.
+        e.preventDefault();
+        const ui = store.getState().ui;
+        controller.openQuickOpen(!ui.quickOpenOpen || ui.quickOpenMode !== 'files', 'files');
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && key === 'o') {
+        // Go to Symbol in Workspace (VS Code convention): Quick Open in symbol-only mode.
+        e.preventDefault();
+        controller.openQuickOpen(true, 'symbols');
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && key === 'f') {
+        // Find in Files (VS Code convention) — opens the Search view.
+        e.preventDefault();
+        controller.openQuickOpen(false);
+        controller.openSearchPanel();
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && key === 'm') {
+        // Ctrl+Shift+M toggles the Problems panel (VS Code convention).
+        e.preventDefault();
+        controller.toggleProblems();
+        return;
+      }
+      if (inField) return;
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+}
+
+export function App() {
+  const tabs = useStore((s) => s.ui.tabs);
+  const activeTab = useStore((s) => s.ui.activeTab);
+  const rightOpen = useStore((s) => s.ui.rightOpen);
+  const sidebarOpen = useStore((s) => s.ui.sidebarOpen);
+  const panel = useStore((s) => s.ui.panel);
+  const active = tabs.find((t) => t.id === activeTab);
+  const isFileView = !!(active && active.kind === 'file');
+  useGlobalShortcuts();
+
+  return (
+    <div className={`shell panel-${panel}${rightOpen ? '' : ' right-closed'}${sidebarOpen ? '' : ' sidebar-closed'}`} id="shell">
+      <ActivityBar />
+      <aside className="sidebar" id="sidebar" hidden={!sidebarOpen}>
+        <Sidebar />
+      </aside>
+      <main className="main" id="main">
+        <TopBar />
+        <section className="content">
+          <div id="view-agent" className="view agent-view" hidden={isFileView}>
+            <ChatView />
+            <div className="composer-dock">
+              <TaskBar />
+              <Composer />
+            </div>
+          </div>
+          <div id="view-file" className="view file-view" hidden={!isFileView}>
+            {isFileView ? <FileTab /> : null}
+          </div>
+        </section>
+        <footer className="statusbar" id="statusbar">
+          <StatusBar />
+        </footer>
+      </main>
+      <aside className="rightpanel" id="right-panel" hidden={!rightOpen}>
+        <RightPanel />
+      </aside>
+      <SettingsOverlay />
+      <ItemModal />
+      <div id="modal-root">
+        <ApprovalModal />
+      </div>
+      <QuickOpen />
+      <div id="toasts" aria-live="polite">
+        <Toasts />
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,171 @@
+use crate::artifact::ArtifactStore;
+use crate::edit::make_diff;
+use crate::tool::*;
+use async_trait::async_trait;
+use serde_json::json;
+use tessera_protocol::{ToolCall, ToolResult, ToolSpec};
+
+const MAX_REVERT_DIFF_CHARS: usize = 2000;
+
+/// Restore a file from a pre-edit snapshot handle returned by write/edit
+/// (`ToolResult.artifact`). Enables undo of bad edits (D22).
+pub struct RevertTool;
+
+#[async_trait]
+impl Tool for RevertTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "revert".into(),
+            description: "Restore a file from a pre-edit snapshot handle (artifact handle returned by edit/write as `pre-image`). Use to undo a bad change; returns a diff.".into(),
+            schema: schema_object(
+                json!({
+                    "path": {"type": "string"},
+                    "handle": {"type": "string", "description": "artifact handle of the pre-image snapshot"}
+                }),
+                &["path", "handle"],
+            ),
+            read_only: false,
+            parallel_safe: false,
+            irreversible: true,
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let Some(path_str) = arg_str(&call.arguments, "path") else {
+            return missing_arg_error(&call.id, "revert", "path");
+        };
+        let Some(handle) = arg_str(&call.arguments, "handle") else {
+            return missing_arg_error(&call.id, "revert", "handle");
+        };
+        let store = ArtifactStore::new(&ctx.artifact_dir);
+        let snapshot = match store.load(&handle) {
+            Ok(s) => s,
+            Err(e) => return ToolResult::error(&call.id, format!("revert failed: {e}")),
+        };
+        let path = ctx.resolve(&path_str);
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        {
+            let mut ledger = match ctx.ledger.lock() {
+                Ok(l) => l,
+                Err(_) => return ToolResult::error(&call.id, "internal ledger error"),
+            };
+            if let Err(d) = ledger.claim(&path, &call.id) {
+                return ToolResult::error(&call.id, d.message(&path_str, "revert"));
+            }
+        }
+        let write_res: Result<(), String> = (|| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
+            }
+            std::fs::write(&path, &snapshot).map_err(|e| format!("write failed: {path_str}: {e}"))
+        })();
+        if let Err(e) = write_res {
+            if let Ok(mut ledger) = ctx.ledger.lock() {
+                ledger.release(&path, &call.id);
+            }
+            return ToolResult::error(&call.id, e);
+        }
+        let fp = FileFingerprint::from_bytes(&path, snapshot.as_bytes());
+        if let Ok(mut ledger) = ctx.ledger.lock() {
+            ledger.release(&path, &call.id);
+            ledger.record_written(&path, fp);
+        }
+        let mut diff = make_diff(&old, &snapshot);
+        let mut truncated = false;
+        if diff.chars().count() > MAX_REVERT_DIFF_CHARS {
+            diff = diff.chars().take(MAX_REVERT_DIFF_CHARS).collect::<String>() + "\n...[diff truncated]";
+            truncated = true;
+        }
+        let mut result = ToolResult::ok(
+            &call.id,
+            format!(
+                "reverted {path_str} from snapshot {handle} ({} bytes)\n{diff}",
+                snapshot.len()
+            ),
+        );
+        result.truncated = truncated;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::EditTool;
+    use crate::read::ReadTool;
+    use crate::write::WriteTool;
+
+    fn setup(name: &str, content: &str) -> (ToolCtx, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tessera_revert_test_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.txt");
+        std::fs::write(&path, content).unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        (ctx, path)
+    }
+
+    #[tokio::test]
+    async fn edit_snapshot_then_revert_restores_original() {
+        let (ctx, path) = setup("edit", "alpha\nbeta\n");
+        let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
+        ReadTool.execute(&read, &ctx).await;
+        let edit = ToolCall {
+            id: "e1".into(),
+            name: "edit".into(),
+            arguments: json!({"path": "file.txt", "old_string": "beta", "new_string": "gamma"}),
+        };
+        let res = EditTool.execute(&edit, &ctx).await;
+        assert!(!res.status.is_error(), "{}", res.preview);
+        let handle = res.artifact.clone().expect("edit must return a pre-image handle");
+        assert!(res.preview.contains(&handle));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
+
+        let revert = ToolCall {
+            id: "v1".into(),
+            name: "revert".into(),
+            arguments: json!({"path": "file.txt", "handle": handle}),
+        };
+        let rr = RevertTool.execute(&revert, &ctx).await;
+        assert!(!rr.status.is_error(), "{}", rr.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nbeta\n");
+        assert!(rr.preview.contains("reverted file.txt"));
+    }
+
+    #[tokio::test]
+    async fn write_overwrite_snapshot_then_revert() {
+        let (ctx, path) = setup("write", "original\n");
+        let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
+        ReadTool.execute(&read, &ctx).await;
+        let write = ToolCall {
+            id: "w1".into(),
+            name: "write".into(),
+            arguments: json!({"path": "file.txt", "content": "replaced\n"}),
+        };
+        let res = WriteTool.execute(&write, &ctx).await;
+        assert!(!res.status.is_error(), "{}", res.preview);
+        let handle = res.artifact.clone().expect("overwrite must return pre-image handle");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced\n");
+        let revert = ToolCall {
+            id: "v1".into(),
+            name: "revert".into(),
+            arguments: json!({"path": "file.txt", "handle": handle}),
+        };
+        let rr = RevertTool.execute(&revert, &ctx).await;
+        assert!(!rr.status.is_error(), "{}", rr.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
+    }
+
+    #[tokio::test]
+    async fn new_file_has_no_preimage() {
+        let (ctx, _path) = setup("new", "x\n");
+        let write = ToolCall {
+            id: "w1".into(),
+            name: "write".into(),
+            arguments: json!({"path": "created.txt", "content": "hello\n"}),
+        };
+        let res = WriteTool.execute(&write, &ctx).await;
+        assert!(!res.status.is_error(), "{}", res.preview);
+        assert!(res.artifact.is_none());
+    }
+}

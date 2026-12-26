@@ -1,0 +1,869 @@
+//! Plugins manager: bundled catalog + install (bundled name, local directory
+//! containing `plugin.json`, or git URL), list/search, enable/disable (state
+//! persisted in `<config_dir>/plugins/state.json`) and remove.
+//!
+//! A plugin is a directory under `<config_dir>/plugins/<name>/` with a
+//! `plugin.json` manifest and optional `skills/*/SKILL.md` (or explicit
+//! `skills` dirs). Hooks and MCP entries in a manifest are parsed, counted
+//! and exposed via [`enabled_plugin_hooks`] / [`enabled_plugin_mcp`] for
+//! callers to wire up; this module never executes them itself.
+
+use crate::is_valid_name;
+use crate::skills::{bundled_skill_content, plugin_skill_dirs, run_git_clone};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const MAX_PLUGIN_FILES: usize = 200;
+const MAX_PLUGIN_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct PluginHook {
+    pub event: String,
+    pub command: String,
+    #[serde(default)]
+    pub matcher: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PluginManifest {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    /// Optional explicit skill directories relative to the plugin root.
+    /// Empty = auto-discover `skills/*/SKILL.md`.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub hooks: Vec<PluginHook>,
+    #[serde(default)]
+    pub mcp: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginInfo {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    /// Always `installed` for installed plugins.
+    pub source: String,
+    pub path: String,
+    pub enabled: bool,
+    pub skills: usize,
+    pub hooks: usize,
+    pub mcp: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginSearchResult {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    /// `builtin` for bundled catalog entries not installed, `installed`
+    /// otherwise.
+    pub source: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub skills: usize,
+    pub hooks: usize,
+    pub mcp: usize,
+    /// Human-readable detail view: manifest + contributed skill descriptions.
+    pub content: Option<String>,
+}
+
+struct BundledPlugin {
+    name: &'static str,
+    version: &'static str,
+    description: &'static str,
+    author: &'static str,
+    skills: &'static [&'static str],
+}
+
+const BUNDLED_PLUGINS: &[BundledPlugin] = &[
+    BundledPlugin {
+        name: "office-kit",
+        version: "1.0.0",
+        description: "Office document workflow: report writing skill for docx, pptx and xlsx deliverables",
+        author: "Tessera",
+        skills: &["docx-report"],
+    },
+    BundledPlugin {
+        name: "review-kit",
+        version: "1.0.0",
+        description: "Code review & commit-message skills for reviewing diffs and writing commits",
+        author: "Tessera",
+        skills: &["code-review-checklist", "commit-message"],
+    },
+    BundledPlugin {
+        name: "debug-kit",
+        version: "1.0.0",
+        description: "Systematic debugging skill: reproduce, isolate, root-cause, verify",
+        author: "Tessera",
+        skills: &["systematic-debugging"],
+    },
+];
+
+fn plugins_root(config_dir: &Path) -> PathBuf {
+    config_dir.join("plugins")
+}
+
+fn load_state(config_dir: &Path) -> BTreeMap<String, bool> {
+    std::fs::read_to_string(plugins_root(config_dir).join("state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(config_dir: &Path, state: &BTreeMap<String, bool>) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(state).map_err(|e| format!("serialize state: {e}"))?;
+    crate::write_atomic(&plugins_root(config_dir).join("state.json"), json.as_bytes())
+}
+
+fn normalize_manifest(mut m: PluginManifest) -> Result<PluginManifest, String> {
+    m.name = m.name.trim().to_string();
+    if !is_valid_name(&m.name) {
+        return Err(format!(
+            "invalid plugin name `{}` (use [a-z0-9][a-z0-9_-]*, max 64 chars)",
+            m.name
+        ));
+    }
+    m.version = m.version.trim().to_string();
+    if m.version.is_empty() {
+        m.version = "0.0.0".into();
+    }
+    if m.version.chars().count() > 32 {
+        return Err("plugin version must be at most 32 characters".into());
+    }
+    for rel in &m.skills {
+        let p = Path::new(rel);
+        let safe = !rel.trim().is_empty()
+            && !p.is_absolute()
+            && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !safe {
+            return Err(format!("invalid skills dir `{rel}` (must be a relative path without `..`)"));
+        }
+    }
+    for h in &m.hooks {
+        if h.event.trim().is_empty() || h.command.trim().is_empty() {
+            return Err("plugin hooks require non-empty `event` and `command`".into());
+        }
+    }
+    m.description = m.description.trim().to_string();
+    m.author = m.author.trim().to_string();
+    Ok(m)
+}
+
+fn read_manifest(dir: &Path) -> Result<PluginManifest, String> {
+    let raw = std::fs::read_to_string(dir.join("plugin.json"))
+        .map_err(|e| format!("read {}/plugin.json: {e}", dir.display()))?;
+    let m: PluginManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid plugin.json in {}: {e}", dir.display()))?;
+    normalize_manifest(m)
+}
+
+fn skill_summaries(plugin_dir: &Path, manifest: &PluginManifest) -> Vec<(String, String)> {
+    plugin_skill_dirs(plugin_dir, &manifest.skills)
+        .into_iter()
+        .filter_map(|dir| {
+            let content = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+            let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
+            Some(tessera_context::prompt::parse_skill_md(&content, fallback))
+        })
+        .collect()
+}
+
+fn bundled_manifest(b: &BundledPlugin) -> PluginManifest {
+    PluginManifest {
+        name: b.name.to_string(),
+        version: b.version.to_string(),
+        description: b.description.to_string(),
+        author: b.author.to_string(),
+        skills: b.skills.iter().map(|s| format!("skills/{s}")).collect(),
+        hooks: Vec::new(),
+        mcp: Vec::new(),
+    }
+}
+
+fn bundled_skill_summaries(b: &BundledPlugin) -> Vec<(String, String)> {
+    b.skills
+        .iter()
+        .filter_map(|name| {
+            let content = bundled_skill_content(name)?;
+            Some(tessera_context::prompt::parse_skill_md(content, name))
+        })
+        .collect()
+}
+
+fn detail_view(manifest: &PluginManifest, summaries: &[(String, String)]) -> String {
+    let manifest_json = serde_json::to_string_pretty(manifest).unwrap_or_default();
+    let mut out = format!(
+        "# {} {}\n\n{}\n\nauthor: {}\nskills: {} · hooks: {} · mcp: {}\n\n## plugin.json\n```json\n{}\n```\n",
+        manifest.name,
+        manifest.version,
+        manifest.description,
+        manifest.author,
+        summaries.len(),
+        manifest.hooks.len(),
+        manifest.mcp.len(),
+        manifest_json
+    );
+    if !summaries.is_empty() {
+        out.push_str("\n## Skills\n");
+        for (name, desc) in summaries {
+            out.push_str(&format!("- `{name}`: {desc}\n"));
+        }
+    }
+    out
+}
+
+fn info_from_dir(dir: &Path, _config_dir: &Path, state: &BTreeMap<String, bool>) -> Option<PluginInfo> {
+    let manifest = read_manifest(dir).ok()?;
+    let skills = skill_summaries(dir, &manifest).len();
+    let enabled = state.get(&manifest.name).copied().unwrap_or(true);
+    Some(PluginInfo {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description,
+        author: manifest.author,
+        source: "installed".into(),
+        path: dir.display().to_string(),
+        enabled,
+        skills,
+        hooks: manifest.hooks.len(),
+        mcp: manifest.mcp.len(),
+    })
+}
+
+/// Installed plugins (sorted by name). `cwd` is accepted for API symmetry
+/// with project-level plugins (currently all plugins live in config_dir).
+pub fn list(_cwd: &Path, config_dir: &Path) -> Vec<PluginInfo> {
+    let state = load_state(config_dir);
+    let mut out: Vec<PluginInfo> = Vec::new();
+    for (dir, _, _) in installed_dirs(config_dir) {
+        if let Some(info) = info_from_dir(&dir, config_dir, &state) {
+            out.push(info);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.dedup_by(|a, b| a.name == b.name);
+    out
+}
+
+/// Plugin dirs with a readable `plugin.json` (skips staging/tmp dirs).
+fn installed_dirs(config_dir: &Path) -> Vec<(PathBuf, String, bool)> {
+    let root = plugins_root(config_dir);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| !n.starts_with('.'))
+                .unwrap_or(false)
+        })
+        .collect();
+    dirs.sort();
+    let mut out = Vec::new();
+    for dir in dirs {
+        if let Ok(manifest) = read_manifest(&dir) {
+            out.push((dir, manifest.name, true));
+        }
+    }
+    out
+}
+
+fn score_plugin(tokens: &[String], hay: &str, name: &str) -> i64 {
+    if tokens.is_empty() {
+        return 0;
+    }
+    let name_l = name.to_lowercase();
+    let hay_l = hay.to_lowercase();
+    let mut score = 0;
+    for t in tokens {
+        if name_l == *t {
+            score += 200;
+        } else if name_l.contains(t.as_str()) {
+            score += 120;
+        }
+        if hay_l.contains(t.as_str()) {
+            score += 20;
+        }
+    }
+    score
+}
+
+/// Search installed + bundled plugins. Empty query lists installed first then
+/// the remaining bundled catalog (alphabetical within each group). A query is
+/// an AND over whitespace-separated tokens against name, description, author,
+/// version and contributed skill names.
+pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchResult> {
+    let state = load_state(config_dir);
+    let tokens: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let mut entries: Vec<(i64, PluginSearchResult)> = Vec::new();
+    let mut installed_names: Vec<String> = Vec::new();
+    for (dir, _, _) in installed_dirs(config_dir) {
+        let Ok(manifest) = read_manifest(&dir) else { continue };
+        if installed_names.contains(&manifest.name) {
+            continue;
+        }
+        let summaries = skill_summaries(&dir, &manifest);
+        let mut hay = format!(
+            "{} {} {} {} {}",
+            manifest.name,
+            manifest.description,
+            manifest.author,
+            manifest.version,
+            summaries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ")
+        );
+        hay = hay.to_lowercase();
+        if !tokens.iter().all(|t| hay.contains(t)) {
+            continue;
+        }
+        let enabled = state.get(&manifest.name).copied().unwrap_or(true);
+        let score = score_plugin(&tokens, &hay, &manifest.name);
+        let info = PluginSearchResult {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            author: manifest.author.clone(),
+            source: "installed".into(),
+            installed: true,
+            enabled,
+            skills: summaries.len(),
+            hooks: manifest.hooks.len(),
+            mcp: manifest.mcp.len(),
+            content: Some(detail_view(&manifest, &summaries)),
+        };
+        installed_names.push(manifest.name);
+        entries.push((score, info));
+    }
+    for b in BUNDLED_PLUGINS {
+        if installed_names.iter().any(|n| n == b.name) {
+            continue;
+        }
+        let manifest = bundled_manifest(b);
+        let summaries = bundled_skill_summaries(b);
+        let hay = format!(
+            "{} {} {} {} {}",
+            manifest.name,
+            manifest.description,
+            manifest.author,
+            manifest.version,
+            summaries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ")
+        )
+        .to_lowercase();
+        if !tokens.iter().all(|t| hay.contains(t)) {
+            continue;
+        }
+        let score = score_plugin(&tokens, &hay, &manifest.name);
+        entries.push((
+            score,
+            PluginSearchResult {
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                description: manifest.description.clone(),
+                author: manifest.author.clone(),
+                source: "builtin".into(),
+                installed: false,
+                enabled: true,
+                skills: summaries.len(),
+                hooks: manifest.hooks.len(),
+                mcp: manifest.mcp.len(),
+                content: Some(detail_view(&manifest, &summaries)),
+            },
+        ));
+    }
+    if tokens.is_empty() {
+        entries.sort_by(|a, b| {
+            b.1.installed
+                .cmp(&a.1.installed)
+                .then_with(|| a.1.name.cmp(&b.1.name))
+        });
+    } else {
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    }
+    entries.into_iter().map(|(_, e)| e).collect()
+}
+
+/// Copy a plugin directory into staging with limits: at most
+/// [`MAX_PLUGIN_FILES`] files and [`MAX_PLUGIN_BYTES`] bytes, no symlinks,
+/// skips hidden entries (e.g. `.git`).
+fn copy_plugin_tree(src: &Path, dst: &Path, budget: &mut (usize, u64)) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+        .map_err(|e| format!("read {}: {e}", src.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("plugin contains a symlink (not allowed): {}", path.display()));
+        }
+        let target = dst.join(name);
+        if meta.is_dir() {
+            copy_plugin_tree(&path, &target, budget)?;
+        } else if meta.is_file() {
+            budget.0 += 1;
+            budget.1 += meta.len();
+            if budget.0 > MAX_PLUGIN_FILES {
+                return Err(format!("plugin has too many files (max {MAX_PLUGIN_FILES})"));
+            }
+            if budget.1 > MAX_PLUGIN_BYTES {
+                return Err(format!("plugin is too large (max {} bytes)", MAX_PLUGIN_BYTES));
+            }
+            std::fs::copy(&path, &target).map_err(|e| format!("copy {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn tmp_name(prefix: &str) -> String {
+    format!(
+        ".{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+fn finalize_install(
+    config_dir: &Path,
+    staging: &Path,
+    manifest: &PluginManifest,
+) -> Result<PluginInfo, String> {
+    let dest = plugins_root(config_dir).join(&manifest.name);
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).map_err(|e| format!("replace {}: {e}", dest.display()))?;
+    }
+    if let Err(e) = std::fs::rename(staging, &dest) {
+        let _ = std::fs::remove_dir_all(staging);
+        return Err(format!("install to {}: {e}", dest.display()));
+    }
+    let mut state = load_state(config_dir);
+    state.insert(manifest.name.clone(), true);
+    save_state(config_dir, &state)?;
+    info_from_dir(&dest, config_dir, &state).ok_or_else(|| "installed plugin is unreadable".to_string())
+}
+
+/// Install a plugin from exactly one source:
+/// - `name`: a bundled catalog plugin;
+/// - `path`: a local directory containing `plugin.json` (copied; ≤ 200 files,
+///   ≤ 5 MB, no symlinks);
+/// - `url`: an `https://` or `git@` git repository with `plugin.json` at the
+///   root or one level deep (`git clone --depth 1`).
+pub fn install(
+    _cwd: &Path,
+    config_dir: &Path,
+    name: Option<&str>,
+    path: Option<&str>,
+    url: Option<&str>,
+) -> Result<PluginInfo, String> {
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    let path = path.map(str::trim).filter(|s| !s.is_empty());
+    let url = url.map(str::trim).filter(|s| !s.is_empty());
+    let sources = [name.is_some(), path.is_some(), url.is_some()].iter().filter(|b| **b).count();
+    if sources != 1 {
+        return Err("provide exactly one of `name`, `path` or `url`".into());
+    }
+    let root = plugins_root(config_dir);
+    if let Some(name) = name {
+        if !is_valid_name(name) {
+            return Err(format!("invalid plugin name `{name}`"));
+        }
+        let Some(b) = BUNDLED_PLUGINS.iter().find(|p| p.name == name) else {
+            return Err(format!(
+                "no bundled plugin named `{name}` (available: {})",
+                BUNDLED_PLUGINS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")
+            ));
+        };
+        let staging = root.join(tmp_name("tmp-install"));
+        let result = (|| -> Result<PluginInfo, String> {
+            std::fs::create_dir_all(&staging).map_err(|e| format!("create staging: {e}"))?;
+            let manifest = bundled_manifest(b);
+            let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+            crate::write_atomic(&staging.join("plugin.json"), manifest_json.as_bytes())?;
+            for skill in b.skills {
+                let content = bundled_skill_content(skill)
+                    .ok_or_else(|| format!("bundled plugin `{}` references unknown skill `{skill}`", b.name))?;
+                crate::write_atomic(&staging.join("skills").join(skill).join("SKILL.md"), content.as_bytes())?;
+            }
+            finalize_install(config_dir, &staging, &manifest)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        return result;
+    }
+    if let Some(path) = path {
+        let src = PathBuf::from(path);
+        if !src.is_dir() {
+            return Err(format!("plugin path is not a directory: {}", src.display()));
+        }
+        let manifest = read_manifest(&src)?;
+        let staging = root.join(tmp_name("tmp-install"));
+        let result = (|| -> Result<PluginInfo, String> {
+            let mut budget = (0usize, 0u64);
+            copy_plugin_tree(&src, &staging, &mut budget)?;
+            // The manifest inside the copy must still be valid.
+            let copied = read_manifest(&staging)?;
+            if copied.name != manifest.name {
+                return Err("plugin.json changed while copying".into());
+            }
+            finalize_install(config_dir, &staging, &copied)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        return result;
+    }
+    // url
+    let url = url.unwrap();
+    if !(url.starts_with("https://") || url.starts_with("git@")) {
+        return Err("url must start with https:// or git@".into());
+    }
+    let clone_dir = root.join(tmp_name("tmp-clone"));
+    let clone_res = run_git_clone(url, &clone_dir);
+    let result = (|| -> Result<PluginInfo, String> {
+        clone_res?;
+        // plugin.json at root or one level deep.
+        let plugin_src = if clone_dir.join("plugin.json").is_file() {
+            clone_dir.clone()
+        } else {
+            let mut candidates: Vec<PathBuf> = std::fs::read_dir(&clone_dir)
+                .map_err(|e| format!("read clone dir: {e}"))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_dir()
+                        && !p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with('.'))
+                            .unwrap_or(false)
+                        && p.join("plugin.json").is_file()
+                })
+                .collect();
+            candidates.sort();
+            candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| "repository does not contain a plugin.json (root or one level deep)".to_string())?
+        };
+        let _manifest = read_manifest(&plugin_src)?; // validates manifest before copying
+        let staging = root.join(tmp_name("tmp-install"));
+        let result = (|| -> Result<PluginInfo, String> {
+            let mut budget = (0usize, 0u64);
+            copy_plugin_tree(&plugin_src, &staging, &mut budget)?;
+            let copied = read_manifest(&staging)?;
+            finalize_install(config_dir, &staging, &copied)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        result
+    })();
+    let _ = std::fs::remove_dir_all(&clone_dir);
+    result
+}
+
+/// Remove an installed plugin and its enable state.
+pub fn remove(_cwd: &Path, config_dir: &Path, name: &str) -> Result<bool, String> {
+    let name = name.trim();
+    if !is_valid_name(name) {
+        return Err(format!("invalid plugin name `{name}`"));
+    }
+    let dest = plugins_root(config_dir).join(name);
+    if !dest.is_dir() {
+        return Err(format!("plugin `{name}` is not installed"));
+    }
+    std::fs::remove_dir_all(&dest).map_err(|e| format!("remove {}: {e}", dest.display()))?;
+    let mut state = load_state(config_dir);
+    if state.remove(name).is_some() {
+        let _ = save_state(config_dir, &state);
+    }
+    Ok(true)
+}
+
+/// Enable or disable an installed plugin (persisted in `plugins/state.json`).
+pub fn set_enabled(config_dir: &Path, name: &str, enabled: bool) -> Result<PluginInfo, String> {
+    let name = name.trim();
+    if !is_valid_name(name) {
+        return Err(format!("invalid plugin name `{name}`"));
+    }
+    let dest = plugins_root(config_dir).join(name);
+    if !dest.is_dir() {
+        return Err(format!("plugin `{name}` is not installed"));
+    }
+    let manifest = read_manifest(&dest)?;
+    let mut state = load_state(config_dir);
+    state.insert(manifest.name.clone(), enabled);
+    save_state(config_dir, &state)?;
+    info_from_dir(&dest, config_dir, &state).ok_or_else(|| "plugin is unreadable".to_string())
+}
+
+fn enabled_manifests(config_dir: &Path) -> Vec<(PathBuf, PluginManifest)> {
+    let state = load_state(config_dir);
+    let mut out = Vec::new();
+    for (dir, _, _) in installed_dirs(config_dir) {
+        let Ok(manifest) = read_manifest(&dir) else { continue };
+        if !state.get(&manifest.name).copied().unwrap_or(true) {
+            continue;
+        }
+        out.push((dir, manifest));
+    }
+    out
+}
+
+/// Hooks contributed by installed, enabled plugins, paired with the plugin
+/// name that declared each hook (plugin-name order).
+pub fn enabled_plugin_hooks_with_source(config_dir: &Path) -> Vec<(String, PluginHook)> {
+    let mut out = Vec::new();
+    for (_, manifest) in enabled_manifests(config_dir) {
+        for hook in manifest.hooks {
+            out.push((manifest.name.clone(), hook));
+        }
+    }
+    out
+}
+
+/// Hooks contributed by installed, enabled plugins (in plugin-name order).
+pub fn enabled_plugin_hooks(config_dir: &Path) -> Vec<PluginHook> {
+    enabled_plugin_hooks_with_source(config_dir).into_iter().map(|(_, h)| h).collect()
+}
+
+/// MCP server entries contributed by installed, enabled plugins, paired with
+/// the plugin name that declared each entry (plugin-name order).
+pub fn enabled_plugin_mcp_with_source(config_dir: &Path) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    for (_, manifest) in enabled_manifests(config_dir) {
+        for entry in manifest.mcp {
+            out.push((manifest.name.clone(), entry));
+        }
+    }
+    out
+}
+
+/// MCP server entries contributed by installed, enabled plugins.
+pub fn enabled_plugin_mcp(config_dir: &Path) -> Vec<serde_json::Value> {
+    enabled_plugin_mcp_with_source(config_dir).into_iter().map(|(_, v)| v).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tessera_workspace_plugins_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bundled_plugins_search_install_toggle_and_remove() {
+        let root = tmp("bundled");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // Catalog search with empty query lists all bundled plugins, uninstalled.
+        let all = search(&cwd, &cfg, "");
+        let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["debug-kit", "office-kit", "review-kit"], "{all:?}");
+        assert!(all.iter().all(|p| !p.installed && p.source == "builtin" && p.enabled));
+        let review = all.iter().find(|p| p.name == "review-kit").unwrap();
+        assert_eq!(review.skills, 2);
+        assert!(review.content.as_deref().unwrap().contains("\"name\": \"review-kit\""));
+        assert!(review.content.as_deref().unwrap().contains("code-review-checklist"));
+
+        // Token queries.
+        let hits = search(&cwd, &cfg, "office docx");
+        assert_eq!(hits[0].name, "office-kit");
+        let hits = search(&cwd, &cfg, "commit");
+        assert_eq!(hits[0].name, "review-kit");
+        assert!(hits.iter().any(|p| p.name == "review-kit"));
+        assert!(search(&cwd, &cfg, "zzz-nothing").is_empty());
+
+        // Install bundled review-kit.
+        let info = install(&cwd, &cfg, Some("review-kit"), None, None).unwrap();
+        assert_eq!(info.name, "review-kit");
+        assert_eq!(info.version, "1.0.0");
+        assert_eq!(info.source, "installed");
+        assert!(info.enabled);
+        assert_eq!((info.skills, info.hooks, info.mcp), (2, 0, 0));
+        assert!(cfg.join("plugins/review-kit/plugin.json").is_file());
+        assert!(cfg.join("plugins/review-kit/skills/commit-message/SKILL.md").is_file());
+        assert_eq!(list(&cwd, &cfg).len(), 1);
+
+        // Search now reports it installed; it sorts first for empty query.
+        let all = search(&cwd, &cfg, "");
+        assert_eq!(all[0].name, "review-kit");
+        assert!(all[0].installed && all[0].source == "installed" && all[0].enabled);
+        assert_eq!(all.len(), 3);
+
+        // Skills contributed by the enabled plugin are discovered in prompts.
+        let skills = tessera_context::discover_skills_in(&cwd, &cfg);
+        let names: Vec<&str> = skills.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"commit-message"));
+        assert!(names.contains(&"code-review-checklist"));
+        assert!(!names.contains(&"docx-report"), "office-kit is not installed: {names:?}");
+
+        // Disable → plugin skills disappear from discovery, state/list reflect it.
+        let off = set_enabled(&cfg, "review-kit", false).unwrap();
+        assert!(!off.enabled);
+        let skills = tessera_context::discover_skills_in(&cwd, &cfg);
+        assert!(skills.is_empty(), "{skills:?}");
+        assert!(!list(&cwd, &cfg)[0].enabled);
+        let s = search(&cwd, &cfg, "review");
+        let r = s.iter().find(|p| p.name == "review-kit").unwrap();
+        assert!(r.installed && !r.enabled);
+
+        // Re-enable.
+        let on = set_enabled(&cfg, "review-kit", true).unwrap();
+        assert!(on.enabled);
+        assert_eq!(tessera_context::discover_skills_in(&cwd, &cfg).len(), 2);
+
+        // Validation / errors.
+        assert!(install(&cwd, &cfg, Some("nope"), None, None).is_err());
+        assert!(install(&cwd, &cfg, Some("Bad Name"), None, None).is_err());
+        assert!(install(&cwd, &cfg, None, None, None).is_err());
+        assert!(install(&cwd, &cfg, Some("review-kit"), Some("/x"), None).is_err());
+        assert!(set_enabled(&cfg, "missing", true).is_err());
+        assert!(remove(&cwd, &cfg, "missing").is_err());
+
+        // Remove → catalog shows it as not installed again.
+        assert!(remove(&cwd, &cfg, "review-kit").unwrap());
+        assert!(list(&cwd, &cfg).is_empty());
+        assert!(!cfg.join("plugins/review-kit").exists());
+        let all = search(&cwd, &cfg, "");
+        assert!(all.iter().all(|p| !p.installed));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_from_local_directory_with_hooks_mcp_and_limits() {
+        let root = tmp("local");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let src = root.join("local-plug");
+        std::fs::create_dir_all(src.join("skills/extra")).unwrap();
+        std::fs::write(
+            src.join("plugin.json"),
+            r#"{
+  "name": "local-plug",
+  "version": "0.2.0",
+  "description": "A local test plugin",
+  "author": "me",
+  "hooks": [{"event": "pre_tool", "command": "echo hi", "matcher": "shell*", "timeout_ms": 1000}],
+  "mcp": [{"name": "demo", "command": "demo-mcp", "args": ["--stdio"]}]
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("skills/extra/SKILL.md"),
+            "---\nname: extra-skill\ndescription: from a local plugin\n---\nbody\n",
+        )
+        .unwrap();
+        // Also drop a .git dir which must be skipped when copying.
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let info = install(&cwd, &cfg, None, Some(src.to_str().unwrap()), None).unwrap();
+        assert_eq!(info.name, "local-plug");
+        assert_eq!(info.version, "0.2.0");
+        assert_eq!(info.author, "me");
+        assert_eq!((info.skills, info.hooks, info.mcp), (1, 1, 1));
+        assert!(info.enabled);
+        assert!(!cfg.join("plugins/local-plug/.git").exists(), ".git must not be copied");
+        assert!(cfg.join("plugins/local-plug/skills/extra/SKILL.md").is_file());
+
+        // Hooks/MCP exposed when enabled, hidden when disabled.
+        let hooks = enabled_plugin_hooks(&cfg);
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].event, "pre_tool");
+        assert_eq!(hooks[0].matcher.as_deref(), Some("shell*"));
+        assert_eq!(enabled_plugin_mcp(&cfg).len(), 1);
+        let skills = tessera_context::discover_skills_in(&cwd, &cfg);
+        assert!(skills.iter().any(|(n, _)| n == "extra-skill"), "{skills:?}");
+        set_enabled(&cfg, "local-plug", false).unwrap();
+        assert!(enabled_plugin_hooks(&cfg).is_empty());
+        assert!(enabled_plugin_mcp(&cfg).is_empty());
+        assert!(tessera_context::discover_skills_in(&cwd, &cfg).is_empty());
+        set_enabled(&cfg, "local-plug", true).unwrap();
+
+        // Invalid manifest (bad name) is rejected.
+        let bad = root.join("bad-plug");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("plugin.json"), r#"{"name":"Bad Name!"}"#).unwrap();
+        assert!(install(&cwd, &cfg, None, Some(bad.to_str().unwrap()), None).is_err());
+
+        // Too many files rejected (> 200).
+        let big = root.join("big-plug");
+        std::fs::create_dir_all(big.join("skills")).unwrap();
+        std::fs::write(big.join("plugin.json"), r#"{"name":"big-plug"}"#).unwrap();
+        for i in 0..205 {
+            std::fs::write(big.join("skills").join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let err = install(&cwd, &cfg, None, Some(big.to_str().unwrap()), None).unwrap_err();
+        assert!(err.contains("too many files"), "{err}");
+
+        // Explicit skills dir escaping the plugin root is rejected.
+        let esc = root.join("esc-plug");
+        std::fs::create_dir_all(&esc).unwrap();
+        std::fs::write(esc.join("plugin.json"), r#"{"name":"esc-plug","skills":["../outside"]}"#).unwrap();
+        assert!(install(&cwd, &cfg, None, Some(esc.to_str().unwrap()), None).is_err());
+
+        // No plugin.json in the source directory → error.
+        let empty = root.join("empty-plug");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(install(&cwd, &cfg, None, Some(empty.to_str().unwrap()), None).is_err());
+
+        // URL validation.
+        assert!(install(&cwd, &cfg, None, None, Some("http://example.com/x.git")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installing_over_existing_plugin_replaces_it() {
+        let root = tmp("replace");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let i1 = install(&cwd, &cfg, Some("office-kit"), None, None).unwrap();
+        assert_eq!(i1.skills, 1);
+        let i2 = install(&cwd, &cfg, Some("office-kit"), None, None).unwrap();
+        assert_eq!(i2.skills, 1);
+        assert_eq!(list(&cwd, &cfg).len(), 1);
+        assert!(cfg.join("plugins/office-kit/skills/docx-report/SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

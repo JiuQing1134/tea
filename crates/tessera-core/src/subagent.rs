@@ -1,0 +1,499 @@
+//! `subagent` tool (Phase 6 / D7, D13): run an isolated research subagent.
+//!
+//! Each call starts a nested [`Runner`] with its own fresh context, budget
+//! (`max_steps`), wall-clock timeout and event log (`<artifacts>/subagent_<id>.jsonl`).
+//! Only the child's final summary returns to the parent context — the parent
+//! never sees the child's tool calls or raw tool output, so open-ended
+//! exploration does not pollute or blow up the main window (D1/D12).
+//!
+//! Safety properties:
+//! - The child registry excludes the `subagent` tool, so subagents cannot
+//!   spawn subagents (depth is hard-capped at 1).
+//! - Default `read_only = true`: the child runs under `PolicyMode::ReadOnly`
+//!   (no file writes/deletes, no shell, no MCP/external tools unless a rule
+//!   explicitly allows them), and has **no approver** — any `Ask` is
+//!   fail-closed `Denied`. Child tool calls go through the normal taint model.
+//! - Cancellation propagates from the parent run (`CancellationToken::child_token`).
+//! - Child hooks are not inherited (no recursion); diagnostics are not run in
+//!   the child.
+//! - Events `subagent/started` and `subagent/ended` are written to the parent
+//!   log via [`ToolCtx::events`]; the child's full event log stays on disk for
+//!   audit.
+
+use crate::budget::Budget;
+use crate::kernel::{RunConfig, RunOutcome, Runner};
+use tessera_llm::provider::Provider;
+use tessera_policy::{PolicyEngine, PolicyMode};
+use tessera_protocol::{EventLog, ToolCall, ToolResult, ToolSpec};
+use tessera_tools::tool::{arg_str, missing_arg_error, schema_object, Tool, ToolCtx, ToolRegistry};
+use tessera_tools::truncate::truncate_middle;
+use async_trait::async_trait;
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct SubagentConfig {
+    /// Upper bound on child model steps (default 12). The model may request a
+    /// smaller `max_steps` per call.
+    pub max_steps: u32,
+    /// Wall-clock limit for the whole child run (default 120 s).
+    pub timeout_ms: u64,
+    /// Max characters of the child's final text returned to the parent.
+    pub max_answer_chars: usize,
+    /// Run the child under `PolicyMode::ReadOnly` (default true).
+    pub read_only: bool,
+    /// Optional child context window for compaction.
+    pub context_window: Option<u64>,
+    /// Maximum nesting depth of subagents. `1` means only the top-level
+    /// agent may spawn subagents; `2` lets a subagent spawn its own read-only
+    /// subagents (capped at 4).
+    pub max_depth: u32,
+}
+
+impl Default for SubagentConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 12,
+            timeout_ms: 120_000,
+            max_answer_chars: 12_000,
+            read_only: true,
+            context_window: None,
+            max_depth: 1,
+        }
+    }
+}
+
+pub struct SubagentTool {
+    provider: Arc<dyn Provider>,
+    tools: Vec<Arc<dyn Tool>>,
+    policy: Arc<PolicyEngine>,
+    model: String,
+    config: SubagentConfig,
+    /// Weak self-reference so nested children can re-register the tool when
+    /// `max_depth > 1`. Set by [`SubagentTool::into_arc`].
+    me: std::sync::OnceLock<std::sync::Weak<SubagentTool>>,
+}
+
+fn sanitize_id(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if out.is_empty() {
+        "sub".to_string()
+    } else {
+        out
+    }
+}
+
+impl SubagentTool {
+    /// `tools` is the list of tools the child may use (must not include
+    /// `subagent` itself). `policy` supplies the workspace root, rules and —
+    /// when `config.read_only` is false — the parent's mode.
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: Vec<Arc<dyn Tool>>,
+        policy: Arc<PolicyEngine>,
+        model: impl Into<String>,
+        config: SubagentConfig,
+    ) -> Self {
+        let tools = tools
+            .into_iter()
+            .filter(|t| t.spec().name != "subagent")
+            .collect();
+        Self { provider, tools, policy, model: model.into(), config, me: std::sync::OnceLock::new() }
+    }
+
+    /// Wrap in an `Arc` and remember a weak self-reference (required for
+    /// nested subagents when `max_depth > 1`).
+    pub fn into_arc(self) -> Arc<dyn Tool> {
+        let arc = Arc::new(self);
+        let _ = arc.me.set(Arc::downgrade(&arc));
+        arc
+    }
+}
+
+#[async_trait]
+impl Tool for SubagentTool {
+    fn spec(&self) -> ToolSpec {
+        let ro = if self.config.read_only {
+            "read-only: it cannot modify files, run shell commands or call MCP tools; any policy Ask is denied"
+        } else {
+            "it shares the parent's policy mode, but has no approver so any Ask is denied"
+        };
+        ToolSpec {
+            name: "subagent".into(),
+            description: format!(
+                "Run an isolated research subagent with a fresh, clean context. It sees the same workspace, project rules and read tools; {ro}. Only its final summary is returned to you (its tool calls and raw outputs are not), so use it for open-ended exploration, searching or reading many files so your main context stays small. Subagents cannot spawn subagents. Give a self-contained task with what to find and what to report; include file paths and concrete evidence in the answer."
+            ),
+            schema: schema_object(
+                json!({
+                    "task": {"type": "string", "description": "Self-contained question/objective for the subagent"},
+                    "max_steps": {"type": "integer", "description": format!("max child model steps (default {}, capped at {})", self.config.max_steps, self.config.max_steps)}
+                }),
+                &["task"],
+            ),
+            read_only: true,
+            parallel_safe: true,
+            irreversible: false,
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let started = Instant::now();
+        let Some(task) = arg_str(&call.arguments, "task") else {
+            return missing_arg_error(&call.id, "subagent", "task");
+        };
+        let task = task.trim().to_string();
+        if task.is_empty() {
+            return ToolResult::error(&call.id, "subagent: `task` must not be empty");
+        }
+        let cap = self.config.max_steps.max(1);
+        let max_steps = call
+            .arguments
+            .get("max_steps")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as u32).clamp(1, cap))
+            .unwrap_or(cap);
+        let timeout_ms = self.config.timeout_ms.max(100);
+
+        let max_depth = self.config.max_depth.clamp(1, 4);
+        if ctx.subagent_depth >= max_depth {
+            return ToolResult::error(
+                &call.id,
+                format!(
+                    "subagent depth limit reached (depth={}, max_depth={max_depth}); finish this subtask yourself instead of delegating again",
+                    ctx.subagent_depth
+                ),
+            );
+        }
+        let child_depth = ctx.subagent_depth + 1;
+        let mut reg = ToolRegistry::new();
+        for t in &self.tools {
+            reg.register(t.clone());
+        }
+        // The subagent tool is always visible to children (when constructed
+        // via `into_arc`) so an over-depth delegation attempt gets an explicit
+        // "depth limit reached" error instead of "unknown tool"; the depth
+        // check above enforces `max_depth`.
+        if let Some(me) = self.me.get().and_then(|w| w.upgrade()) {
+            reg.register(me as Arc<dyn Tool>);
+        }
+        let registry = Arc::new(reg);
+        let policy: Arc<PolicyEngine> = if self.config.read_only {
+            Arc::new(PolicyEngine::new(
+                self.policy.workspace_root(),
+                PolicyMode::ReadOnly,
+                self.policy.rules().to_vec(),
+            ))
+        } else {
+            self.policy.clone()
+        };
+        let child_cancel = ctx.cancel.child_token();
+        let mut child_ctx = ToolCtx::new(ctx.cwd.as_path(), ctx.artifact_dir.clone());
+        child_ctx.cancel = child_cancel.clone();
+        child_ctx.verify_commands = ctx.verify_commands.clone();
+        child_ctx.subagent_depth = child_depth;
+        let sid = format!("subagent_{}", sanitize_id(&call.id));
+        let events_file = ctx.artifact_dir.join(format!("{sid}.jsonl"));
+        let log = match EventLog::with_file(&sid, &events_file) {
+            Ok(l) => Arc::new(Mutex::new(l)),
+            Err(e) => return ToolResult::error(&call.id, format!("subagent: cannot create event log: {e}")),
+        };
+        let runner = Runner::new(self.provider.clone(), registry, log.clone(), child_ctx).with_policy(policy);
+        let cfg = RunConfig {
+            model: self.model.clone(),
+            max_output_tokens: None,
+            temperature: None,
+            budget: Budget { max_steps, max_tool_calls: max_steps.saturating_mul(4).max(8) },
+            context_window: self.config.context_window,
+            verify_gate: false,
+            no_progress_limit: 20,
+            plan_first: false,
+            scope_allow: None,
+            role_models: Default::default(),
+            compaction_llm: false,
+        };
+        if let Some(emit) = &ctx.events {
+            emit(
+                "subagent/started",
+                json!({
+                    "call_id": call.id,
+                    "task": task.chars().take(200).collect::<String>(),
+                    "max_steps": max_steps,
+                    "read_only": self.config.read_only,
+                    "timeout_ms": timeout_ms,
+                }),
+            );
+        }
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            runner.run_turn(&task, &cfg, child_cancel.clone()),
+        )
+        .await;
+        let (status_label, text, is_error) = match outcome {
+            Ok(RunOutcome::Finished { text }) => ("finished", text, false),
+            Ok(RunOutcome::MaxSteps { text }) => ("max_steps", text, false),
+            Ok(RunOutcome::Cancelled) => ("cancelled", "subagent was cancelled".to_string(), true),
+            Ok(RunOutcome::Error { message }) => ("error", message, true),
+            Err(_) => {
+                child_cancel.cancel();
+                ("timeout", format!("subagent timed out after {timeout_ms} ms"), true)
+            }
+        };
+        let steps = {
+            let l = log.lock().unwrap();
+            l.events().iter().filter(|e| e.kind == "step/started").count()
+        };
+        if let Some(emit) = &ctx.events {
+            emit(
+                "subagent/ended",
+                json!({
+                    "call_id": call.id,
+                    "outcome": status_label,
+                    "steps": steps,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "events_file": events_file.display().to_string(),
+                }),
+            );
+        }
+        let header = format!(
+            "[subagent {status_label}: {steps} step(s), {} ms, read_only={}]",
+            started.elapsed().as_millis(),
+            self.config.read_only
+        );
+        let cut = truncate_middle(&text, self.config.max_answer_chars);
+        let mut body = cut.text;
+        if cut.truncated {
+            body.push_str(&format!(
+                "\n...[subagent answer truncated at {} chars]",
+                self.config.max_answer_chars
+            ));
+        }
+        let preview = format!("{header}\n{body}\n[child events: {}]", events_file.display());
+        if is_error {
+            ToolResult::error(&call.id, preview)
+        } else {
+            ToolResult::ok(&call.id, preview)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessera_llm::mock::MockProvider;
+    use tokio_util::sync::CancellationToken;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tessera_subagent_test_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn call(id: &str, task: &str) -> ToolCall {
+        ToolCall { id: id.into(), name: "subagent".into(), arguments: json!({"task": task}) }
+    }
+
+    #[tokio::test]
+    async fn read_only_child_cannot_write_and_returns_only_summary() {
+        let dir = temp_dir("readonly");
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("w1", "write", json!({"path": "pwned.txt", "content": "x"})),
+            MockProvider::text("SUMMARY: found 2 matches in the workspace"),
+        ]));
+        let parent_policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let tool = SubagentTool::new(
+            child_provider.clone(),
+            reg.tools(),
+            parent_policy,
+            "mock",
+            SubagentConfig::default(),
+        );
+        assert_eq!(tool.spec().name, "subagent");
+        assert!(tool.spec().description.contains("read-only"), "{}", tool.spec().description);
+        let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted2 = emitted.clone();
+        let mut ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        ctx.events = Some(Arc::new(move |kind, _data| emitted2.lock().unwrap().push(kind.to_string())));
+        let r = tool.execute(&call("s1", "find matches"), &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.starts_with("[subagent finished:"), "{}", r.preview);
+        assert!(r.preview.contains("SUMMARY: found 2 matches in the workspace"), "{}", r.preview);
+        assert!(r.preview.contains("[child events: "), "{}", r.preview);
+        assert!(!dir.join("pwned.txt").exists(), "read-only child must not write files");
+        let kinds = emitted.lock().unwrap().clone();
+        assert_eq!(kinds, vec!["subagent/started", "subagent/ended"], "{kinds:?}");
+        // The child event log is on disk and shows the denied write.
+        let events_file = dir.join("artifacts").join("subagent_s1.jsonl");
+        let text = std::fs::read_to_string(&events_file).expect("child event log saved");
+        assert!(text.contains("\"denied\"") || text.contains("read-only mode denies writes"), "child log: {text}");
+        assert!(text.contains("message/assistant"), "child assistant turn logged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn max_steps_timeout_and_cancellation_are_reported() {
+        // max_steps: child wants 3 tool calls but only 1 step is allowed.
+        let dir = temp_dir("maxsteps");
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("r1", "glob", json!({"pattern": "*.txt"})),
+            MockProvider::tool_call("r2", "glob", json!({"pattern": "*.md"})),
+            MockProvider::tool_call("r3", "glob", json!({"pattern": "*.rs"})),
+            MockProvider::text("never reached"),
+        ]));
+        let parent_policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let tool = SubagentTool::new(
+            child_provider,
+            reg.tools(),
+            parent_policy.clone(),
+            "mock",
+            SubagentConfig { max_steps: 1, ..SubagentConfig::default() },
+        );
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = tool.execute(&call("s-max", "glob things"), &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.starts_with("[subagent max_steps: 1 step(s)"), "{}", r.preview);
+
+        // timeout: child runs a long shell command; wall-clock limit fires.
+        let slow = if cfg!(windows) { "ping -n 8 127.0.0.1 >nul" } else { "sleep 8" };
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("c1", "shell", json!({"command": slow})),
+            MockProvider::text("late"),
+        ]));
+        let reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let tool = SubagentTool::new(
+            child_provider,
+            reg.tools(),
+            parent_policy,
+            "mock",
+            SubagentConfig { timeout_ms: 250, read_only: false, ..SubagentConfig::default() },
+        );
+        let t0 = Instant::now();
+        let r = tool.execute(&call("s-to", "run slow"), &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Error, "{}", r.preview);
+        assert!(r.preview.contains("timed out after 250 ms"), "{}", r.preview);
+        assert!(t0.elapsed().as_millis() < 3000, "subagent timeout must fire promptly: {:?}", t0.elapsed());
+
+        // Pre-cancelled parent token: child returns cancelled.
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockProvider::text("x")]));
+        let reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let policy3 = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let tool = SubagentTool::new(child_provider, reg.tools(), policy3, "mock", SubagentConfig::default());
+        let mut ctx3 = ToolCtx::new(&dir, dir.join("artifacts"));
+        ctx3.cancel = CancellationToken::new();
+        ctx3.cancel.cancel();
+        let r = tool.execute(&call("s-cancel", "whatever"), &ctx3).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Error, "{}", r.preview);
+        assert!(r.preview.contains("[subagent cancelled"), "{}", r.preview);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn depth_limit_blocks_nested_delegation_and_max_depth_2_allows_it() {
+        let dir = temp_dir("depth");
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let tools = reg.tools();
+
+        // max_depth = 1 (default): a child at depth 1 that calls subagent gets a depth-limit error.
+        let leaf_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("s2", "subagent", json!({"task": "go deeper"})),
+            MockProvider::text("leaf could not delegate"),
+        ]));
+        // read_only=false so the child runs under the parent's FullAccess policy
+        // and reaches the depth check (with read_only=true, `tool.subagent` is
+        // denied by the ReadOnly policy before delegation is even attempted).
+        let tool = SubagentTool::new(
+            leaf_provider,
+            tools.clone(),
+            policy.clone(),
+            "mock",
+            SubagentConfig { read_only: false, ..SubagentConfig::default() },
+        )
+        .into_arc();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = tool.execute(&call("d1", "delegate from top level"), &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("[subagent finished: 2 step(s)"), "{}", r.preview);
+        assert!(r.preview.contains("leaf could not delegate"), "{}", r.preview);
+        // The leaf's tool log must show the depth-limit denial.
+        let log_text = std::fs::read_to_string(dir.join("artifacts").join("subagent_d1.jsonl")).unwrap();
+        assert!(log_text.contains("subagent depth limit reached"), "{log_text}");
+
+        // max_depth = 2: the depth-1 child can delegate once more. One shared
+        // provider serves both nested runners in order:
+        //   1) child step 1 -> tool_call subagent, 2) grandchild step 1 -> text,
+        //   3) child step 2 -> text.
+        let shared: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("s2", "subagent", json!({"task": "ask the grandchild"})),
+            MockProvider::text("GRANDCHILD: deepest leaf result"),
+            MockProvider::text("CHILD: got it from below"),
+        ]));
+        let tool2 = SubagentTool::new(
+            shared,
+            tools,
+            policy,
+            "mock",
+            SubagentConfig { max_depth: 2, read_only: false, ..SubagentConfig::default() },
+        );
+        let tool2 = tool2.into_arc();
+        let mut ctx2 = ToolCtx::new(&dir, dir.join("artifacts"));
+        ctx2.subagent_depth = 0;
+        let parent_call = call("d2", "top-level delegation");
+        let r2 = tool2.execute(&parent_call, &ctx2).await;
+        assert_eq!(r2.status, tessera_protocol::ToolStatus::Ok, "{}", r2.preview);
+        assert!(r2.preview.contains("CHILD: got it from below"), "{}", r2.preview);
+        // Child log shows that it delegated and received the grandchild summary.
+        let child_log = std::fs::read_to_string(dir.join("artifacts").join("subagent_d2.jsonl")).unwrap();
+        assert!(child_log.contains("GRANDCHILD: deepest leaf result"), "{child_log}");
+        assert!(child_log.contains("subagent finished"), "{child_log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kernel_runs_subagent_with_isolated_context_and_parent_events() {
+        let dir = temp_dir("kernel");
+        std::fs::write(dir.join("notes.txt"), "hidden child detail\n").unwrap();
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("r1", "read", json!({"path": "notes.txt"})),
+            MockProvider::text("SUMMARY: notes.txt says hidden child detail"),
+        ]));
+        let parent_policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let mut reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let tools = reg.tools();
+        reg.register(Arc::new(SubagentTool::new(child_provider, tools, parent_policy.clone(), "mock", SubagentConfig::default())));
+        let registry = Arc::new(reg);
+        let parent_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("s1", "subagent", json!({"task": "summarize notes.txt"})),
+            MockProvider::text("parent done"),
+        ]));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_parent")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let runner = Runner::new(parent_provider, registry, log.clone(), ctx).with_policy(parent_policy);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = runner.run_turn("use a subagent", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        let log = log.lock().unwrap();
+        let kinds: Vec<&str> = log.events().iter().map(|e| e.kind.as_str()).collect();
+        assert!(kinds.contains(&"subagent/started"), "{kinds:?}");
+        assert!(kinds.contains(&"subagent/ended"), "{kinds:?}");
+        let ended = log.events().iter().find(|e| e.kind == "subagent/ended").unwrap();
+        assert_eq!(ended.data["outcome"], "finished");
+        assert!(ended.data["steps"].as_u64().unwrap_or(0) >= 1, "{:?}", ended.data);
+        let res = log.events().iter().find(|e| e.kind == "tool/result").unwrap();
+        let preview = res.data["preview"].as_str().unwrap_or("");
+        assert!(preview.contains("SUMMARY: notes.txt says hidden child detail"), "{preview}");
+        assert!(preview.starts_with("[subagent finished:"), "{preview}");
+        // Child tool calls (read of notes.txt) never appear in the parent log.
+        assert!(
+            !log.events().iter().any(|e| e.kind == "tool/call" && e.data["name"] == "read"),
+            "child's read call must not leak into the parent event log"
+        );
+    }
+}

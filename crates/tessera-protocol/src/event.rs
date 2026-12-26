@@ -1,0 +1,231 @@
+use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+/// Append-only event envelope (§16.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub v: u32,
+    pub id: String,
+    pub seq: u64,
+    pub ts: String,
+    pub session_id: String,
+    pub parent_id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub data: serde_json::Value,
+}
+
+pub fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+/// In-memory + optional JSONL-backed event log.
+pub struct EventLog {
+    pub session_id: String,
+    events: Vec<Event>,
+    next_seq: u64,
+    file: Option<PathBuf>,
+}
+
+impl EventLog {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: None }
+    }
+
+    pub fn with_file(session_id: impl Into<String>, path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Ok(Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: Some(path) })
+    }
+
+    pub fn set_file(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.file = Some(path);
+        Ok(())
+    }
+
+    /// Rebuild a log from an existing JSONL file (crash recovery, §16.1).
+    /// A truncated or malformed trailing line is skipped: the append-only writer
+    /// may have been killed mid-write. The log keeps appending to the same file
+    /// with `seq` continuing after the last valid event.
+    pub fn replay(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path)?;
+        // If the previous writer died mid-line, terminate the torn line so
+        // events appended after recovery start on a fresh line.
+        if !content.is_empty() && !content.ends_with('\n') {
+            if let Ok(mut f) = OpenOptions::new().append(true).open(path) {
+                let _ = f.write_all(b"\n");
+            }
+        }
+        let mut events: Vec<Event> = Vec::new();
+        let mut next_seq = 1u64;
+        let mut session_id = String::new();
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Event>(line) else {
+                continue;
+            };
+            if session_id.is_empty() {
+                session_id = ev.session_id.clone();
+            }
+            next_seq = next_seq.max(ev.seq + 1);
+            events.push(ev);
+        }
+        Ok(Self { session_id, events, next_seq, file: Some(path.to_path_buf()) })
+    }
+
+    /// Emit a synthetic `tool/result` with `status: "unknown"` for every tool
+    /// call that has no recorded result (used after a crash).
+    pub fn mark_orphans_unknown(&mut self) -> Vec<String> {
+        let orphans = self.orphan_calls();
+        for id in &orphans {
+            self.emit(
+                "tool/result",
+                serde_json::json!({
+                    "call_id": id,
+                    "status": "unknown",
+                    "preview": "no tool result recorded before crash; outcome unknown (do not assume success)"
+                }),
+            );
+        }
+        orphans
+    }
+
+    pub fn emit(&mut self, kind: impl Into<String>, mut data: serde_json::Value) -> &Event {
+        // Secret redaction (Phase 5): events are persistent and may be read by
+        // the UI/model/CLI, so credential-looking strings never land verbatim.
+        crate::redact::redact_json(&mut data);
+        let ev = Event {
+            v: 1,
+            id: format!("evt_{}", uuid::Uuid::new_v4().simple()),
+            seq: self.next_seq,
+            ts: now_rfc3339(),
+            session_id: self.session_id.clone(),
+            parent_id: None,
+            kind: kind.into(),
+            data,
+        };
+        self.next_seq += 1;
+        if let Some(path) = &self.file {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
+        self.events.push(ev);
+        self.events.last().expect("just pushed")
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub fn to_ndjson(&self) -> String {
+        self.events
+            .iter()
+            .filter_map(|e| serde_json::to_string(e).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Replay helper: tool call ids that never received a result (crash recovery, §16.1).
+    pub fn orphan_calls(&self) -> Vec<String> {
+        orphan_calls(&self.events)
+    }
+}
+
+pub fn orphan_calls(events: &[Event]) -> Vec<String> {
+    let mut called: Vec<String> = Vec::new();
+    let mut resulted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in events {
+        match e.kind.as_str() {
+            "tool/call" => {
+                if let Some(id) = e.data.get("call_id").and_then(|v| v.as_str()) {
+                    called.push(id.to_string());
+                }
+            }
+            "tool/result" => {
+                if let Some(id) = e.data.get("call_id").and_then(|v| v.as_str()) {
+                    resulted.insert(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    called.into_iter().filter(|id| !resulted.contains(id)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seq_monotonic_and_orphans() {
+        let mut log = EventLog::new("ses_test");
+        log.emit("session/created", serde_json::json!({"cwd": "."}));
+        log.emit("tool/call", serde_json::json!({"call_id": "c1", "name": "read"}));
+        assert_eq!(log.orphan_calls(), vec!["c1".to_string()]);
+        log.emit("tool/result", serde_json::json!({"call_id": "c1", "status": "ok"}));
+        assert!(log.orphan_calls().is_empty());
+        let seqs: Vec<u64> = log.events().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        let line = log.events().last().unwrap();
+        assert_eq!(line.kind, "tool/result");
+    }
+
+    #[test]
+    fn replay_recovers_from_truncated_tail() {
+        let dir = std::env::temp_dir().join(format!("tessera_evlog_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        {
+            let mut log = EventLog::with_file("ses_replay", &path).unwrap();
+            log.emit("session/created", serde_json::json!({"cwd": "."}));
+            log.emit("tool/call", serde_json::json!({"call_id": "c1", "name": "read"}));
+        }
+        // Simulate a writer killed mid-line.
+        {
+            use std::io::Write;
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            write!(f, "{{\"v\":1,\"id\":\"evt_torn\",\"seq\":3").unwrap();
+        }
+        let mut log = EventLog::replay(&path).unwrap();
+        assert_eq!(log.session_id, "ses_replay");
+        assert_eq!(log.len(), 2);
+        assert_eq!(log.orphan_calls(), vec!["c1".to_string()]);
+        let marked = log.mark_orphans_unknown();
+        assert_eq!(marked, vec!["c1".to_string()]);
+        assert!(log.orphan_calls().is_empty());
+        let ev = log.emit("turn/ended", serde_json::json!({"outcome": "interrupted"}));
+        assert_eq!(ev.seq, 4);
+        // Replay again: all 4 events readable from disk.
+        let again = EventLog::replay(&path).unwrap();
+        assert_eq!(again.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

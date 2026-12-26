@@ -1,0 +1,25 @@
+# Rust build outputs
+/target/
+/apps/desktop/src-tauri/target/
+**/*.rs.bk
+**/__pycache__/
+*.pyc
+
+# Node
+/apps/desktop/node_modules/
+
+# Desktop generated bundles / packaging artifacts
+/apps/desktop/dist/js/app-bundle.js
+/apps/desktop/dist/js/editor-bundle.js
+/apps/desktop/src-tauri/gen/
+/apps/desktop/src-tauri/binaries/
+/apps/desktop/release/
+
+# Local runtime state
+.tessera/
+*.log
+
+# OS / editor
+Thumbs.db
+.DS_Store
+*.swp
