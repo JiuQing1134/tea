@@ -74,7 +74,7 @@ export function defaultModelForProvider(provider: string): string {
     case 'mock':
       return 'mock-agent';
     case 'anthropic':
-      return 'claude';
+      return 'claude-sonnet-4-5';
     default:
       return provider || 'model';
   }

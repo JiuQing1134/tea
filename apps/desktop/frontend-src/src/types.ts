@@ -490,7 +490,6 @@ export interface UIState {
   rightTab: 'items' | 'activity';
   activityTab: ActivityTab;
   settingsOpen: boolean;
-  sessionSettingsOpen: boolean;
   taskPopoverOpen: boolean;
   composerMode: ComposerMode;
   /** Selected item for Task-mode dispatch; null = default Inbox (backend auto-files). */

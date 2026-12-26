@@ -293,7 +293,7 @@ const Welcome = memo(function Welcome({ connected, workspace, mock }: { connecte
       ) : null}
       {!connected ? (
         <div className="welcome-hint">
-          {workspace ? t('Send a message below to start a session — or switch the composer to Task to dispatch background work.') : t('Open a workspace folder in the left sidebar to begin.')}
+          {workspace ? t('Send a message below to start a session — or switch the composer to Task to dispatch background work.') : t('Open a workspace folder from the workspace button in the composer to begin.')}
         </div>
       ) : null}
     </div>

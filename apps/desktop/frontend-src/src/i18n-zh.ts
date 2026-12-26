@@ -747,4 +747,12 @@ export const ZH: Record<string, string> = {
   "Waiting for events…": "等待事件…",
   "Resize sidebar": "调整侧栏宽度",
   "Resize right panel": "调整右侧面板宽度",
+  "New session settings": "新会话设置",
+  "Provider, model and Base URL are set from the model button at the bottom-right of the composer.": "服务商、模型与 Base URL 在输入框右下角的模型按钮中设置。",
+  "Switch provider & model": "切换服务商与模型",
+  "Current session uses {active}. Changes apply to a new session.": "当前会话使用 {active}；更改将在新会话生效。",
+  "All settings…": "全部设置…",
+  "{title} — click again to close": "{title} — 再次点击关闭",
+  "Open a workspace folder from the workspace button in the composer to begin.": "在输入框左下角的工作区按钮中选择工作区目录即可开始。",
+  "Expand sidebar": "展开侧栏",
 };

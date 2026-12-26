@@ -3934,17 +3934,11 @@ kbd {
     --side-w: 200px;
     --right-w: 250px;
   }
-  .shell.panel-changes {
-    --side-w: 348px;
-  }
 }
 @media (max-width: 960px) {
   .shell {
     --side-w: 188px;
     --right-w: 236px;
-  }
-  .shell.panel-changes {
-    --side-w: 312px;
   }
 }
 
@@ -3993,10 +3987,6 @@ kbd {
 }
 
 /* --- Changes / diff review --- */
-/* The diff needs horizontal room: widen the contextual sidebar while it is open. */
-.shell.panel-changes {
-  --side-w: 400px;
-}
 .diff-view {
   flex: 1;
   min-height: 0;
@@ -5069,18 +5059,10 @@ button.td-prompt-label:hover {
 }
 
 /* keep the explicit collapsed state winning over responsive widths (order matters) */
-@media (max-width: 1080px) {
-  .shell.panel-changes {
-    --side-w: 348px;
-  }
-}
 @media (max-width: 960px) {
   .shell {
     --side-w: 188px;
     --right-w: 236px;
-  }
-  .shell.panel-changes {
-    --side-w: 312px;
   }
 }
 .shell.sidebar-closed {
@@ -5101,9 +5083,6 @@ button.td-prompt-label:hover {
 /* ------------------------------------------------------------------ debug panel (DAP) */
 /* The Debug panel (breakpoints, call stack, variables, evaluate) needs a little
    more room than the default 212px sidebar. */
-.shell.panel-debug {
-  --side-w: 312px;
-}
 .debug-view {
   flex: 1;
   min-height: 0;
@@ -5770,9 +5749,6 @@ button.td-prompt-label:hover {
 }
 
 /* ------------------------------------------------------------------ round 11 update: terminal lives in the right panel (third tab) */
-.shell.right-terminal {
-  --right-w: 380px;
-}
 .rp-term-dot {
   width: 6px;
   height: 6px;
@@ -5806,16 +5782,6 @@ button.td-prompt-label:hover {
 .term-input-row {
   padding: 6px 12px 8px;
 }
-@media (max-width: 1180px) {
-  .shell.right-terminal {
-    --right-w: 316px;
-  }
-}
-@media (max-width: 960px) {
-  .shell.right-terminal {
-    --right-w: 280px;
-  }
-}
 
 /* ------------------------------------------------------------------ narrower side panels (2026-12-26 follow-up)
    Left sidebar 212px (was 252px), right panel 280px (was 336px), terminal tab 380px (was 440px).
@@ -5841,16 +5807,6 @@ button.td-prompt-label:hover {
 }
 .atab {
   white-space: nowrap;
-}
-@media (max-width: 1080px) {
-  .shell.panel-debug {
-    --side-w: 288px;
-  }
-}
-@media (max-width: 960px) {
-  .shell.panel-debug {
-    --side-w: 268px;
-  }
 }
 
 /* ================================================================== round 12 UI redesign (2026-12-26)
@@ -6029,7 +5985,7 @@ button.td-prompt-label:hover {
 .shell.right-closed { --right-w: 0px; }
 body.panel-resizing { user-select: none; cursor: col-resize; }
 body.panel-resizing iframe { pointer-events: none; }
-.panel-resizer { position: absolute; top: 0; bottom: 26px; width: 7px; z-index: 44; cursor: col-resize; touch-action: none; }
+.panel-resizer { position: absolute; top: 0; bottom: 0; width: 7px; z-index: 44; cursor: col-resize; touch-action: none; }
 .panel-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; transition: background 0.12s ease; }
 .panel-resizer:hover::after, .panel-resizer.dragging::after { background: var(--primary, #2f8bff); }
 .resizer-side { left: calc(52px + var(--side-w) - 4px); }
@@ -6037,3 +5993,108 @@ body.panel-resizing iframe { pointer-events: none; }
 .shell.sidebar-closed .resizer-side, .shell.right-closed .resizer-right { display: none; }
 .ctx-pop-head-actions { display: inline-flex; align-items: center; gap: 4px; }
 .ctx-compact-btn { height: 24px; padding: 0 8px; font-size: 11.5px; }
+
+/* ================================================================== round 14 UI cleanup (2026-12-26)
+   - Left sidebar is a Goose-style stack: the selected tool view on top, the session list
+     pinned below. Clicking the active tool icon again (or the Chat icon) closes the tool view.
+   - Uniform panel widths: every left-side view uses the sidebar width and every right-panel tab
+     uses the right-panel width (resizers + responsive `.shell` rules still apply).
+   - Composer: one bottom bar inside the card (mode toggle, workspace chip, context ring,
+     subagents, active tasks, model picker at the right); the start-settings popover, top
+     toolbar row, footer hint and window status bar are gone. */
+
+/* ---- left sidebar: tool view on top + sessions pinned below ---- */
+.side-tool { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.side-tool > .sidebar-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.side-sessions { flex: 0 0 38%; min-height: 112px; max-height: 48%; min-width: 0; display: flex; flex-direction: column; overflow: hidden; border-top: 1px solid var(--border); background: var(--surface); }
+.side-sessions > .sidebar-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.sidebar-inner.chats-only .side-sessions { flex: 1 1 auto; max-height: none; border-top: 0; }
+.side-head { padding: 10px 8px 6px 12px; gap: 6px; }
+.side-title { font-size: 13px; }
+.side-head-right { gap: 2px; }
+.side-head-right .icon-btn { width: 24px; height: 24px; border-radius: 7px; color: var(--muted); }
+.side-head-right .icon-btn:hover { color: var(--text); background: var(--surface-2); }
+.side-sessions-head { padding: 7px 8px 4px 12px; }
+.side-sessions-head .side-title { font-size: 10.5px; font-weight: 650; letter-spacing: 0.045em; text-transform: uppercase; color: var(--muted); }
+.side-sessions .sessions-list { padding: 0 6px 8px; }
+.side-sessions .session-row { padding: 5px 4px 5px 8px; gap: 6px; }
+.side-sessions .session-row-main { flex-direction: row; align-items: center; gap: 6px; }
+.side-sessions .session-row-title { flex: 1 1 auto; min-width: 0; font-size: 12px; }
+.session-row-time { flex: none; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ---- composer: single bottom bar inside the card ---- */
+.composer-card { padding: 10px 12px 8px; }
+#composer-input { padding: 2px 4px 0; }
+.composer-bottom { margin-top: 6px; margin-bottom: 0; flex-wrap: wrap; row-gap: 6px; align-items: center; }
+.composer-bottom .composer-left { flex: 1 1 auto; min-width: 0; flex-wrap: wrap; row-gap: 4px; gap: 4px; }
+.composer-bottom .composer-right { flex: none; gap: 6px; margin-left: auto; }
+.composer-bottom .mode-toggle { height: 26px; }
+.composer-bottom .mode-seg { padding: 2px 10px; font-size: 11.5px; }
+.composer-bottom .tb-chip { height: 26px; padding: 0 7px; }
+.composer-bottom .item-select-wrap { height: 26px; }
+.composer-bottom .tb-chip.model-pick { gap: 5px; max-width: 270px; border: 1px solid transparent; }
+.composer-bottom .tb-chip.model-pick:hover, .composer-bottom .tb-chip.model-pick.active { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+.model-pick .mp-prov { color: var(--text-2); font-size: 11.5px; white-space: nowrap; }
+.model-pick .mp-sep { color: var(--muted); }
+.model-pick .mp-model { font-family: var(--mono); font-size: 11px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-bottom .ws-pop { top: auto; bottom: calc(100% + 10px); left: 0; }
+.resume-pill { gap: 4px; background: var(--primary-soft); color: #2f7ddb; }
+.resume-pill .resume-pill-id { font-family: var(--mono); font-size: 10.5px; }
+.resume-clear { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; opacity: 0.7; }
+.resume-clear:hover { opacity: 1; background: rgba(47, 125, 219, 0.14); }
+
+/* model picker popover (opens above the bottom-right button) */
+.model-pop { position: absolute; right: 0; bottom: calc(100% + 10px); z-index: 78; width: 336px; max-width: 84vw; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 16px 44px rgba(16, 24, 40, 0.18); padding: 9px; display: flex; flex-direction: column; gap: 7px; text-align: left; }
+.mp-row { display: flex; align-items: center; gap: 6px; }
+.mp-row select, .mp-row input, .mp-url { height: 30px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); padding: 0 8px; font-size: 12px; color: var(--text); outline: none; min-width: 0; }
+.mp-row select { flex: 0 0 116px; }
+.mp-row input { flex: 1 1 auto; font-family: var(--mono); font-size: 11.5px; }
+.mp-row select:focus, .mp-row input:focus, .mp-url:focus { border-color: var(--primary); background: var(--surface); box-shadow: 0 0 0 3px rgba(59, 155, 255, 0.12); }
+.mp-url { width: 100%; font-family: var(--mono); font-size: 11.5px; }
+.mp-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11px; line-height: 1.4; color: #a86a00; background: #fffaf0; border: 1px solid #ffe1ab; border-radius: 9px; padding: 6px 8px; }
+.mp-note .btn { height: 24px; padding: 0 8px; font-size: 11.5px; }
+.mp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--muted); padding: 0 2px; }
+.mp-settings-link { font-size: 11px; }
+
+/* settings: new-session defaults card */
+.settings-session-grid { margin-bottom: 2px; }
+.settings-session-grid select, .settings-session-grid input { background: var(--surface-2); }
+
+/* ---- narrow windows / phones (< 860px): drawers overlay the full-width chat ----
+   The grid keeps no sidebar/right-panel columns, so the chat + composer always use the
+   full width (no squeezed 0-width main column and no empty strip on the right). Sidebar
+   and right panel open on top as fixed drawers. */
+@media (max-width: 860px) {
+  .shell { grid-template-columns: 52px 0px minmax(0, 1fr) 0px; }
+  .sidebar { position: fixed; top: 0; left: 52px; bottom: 0; width: min(320px, calc(100vw - 52px)); z-index: 43; box-shadow: 12px 0 32px rgba(16, 24, 40, 0.16); }
+  .rightpanel { position: fixed; top: 0; right: 0; bottom: 0; width: min(320px, calc(100vw - 52px)); z-index: 42; box-shadow: -12px 0 32px rgba(16, 24, 40, 0.16); }
+  .panel-resizer { display: none; }
+  .topbar { padding: 0 10px; gap: 6px; }
+  .top-title { max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .top-right { gap: 2px; }
+  .sid-chip { display: none; }
+  .composer-dock { padding: 4px 10px 10px; }
+  .composer-bottom { gap: 4px; }
+  .composer-bottom .composer-right { gap: 4px; }
+  .composer-bottom .tb-chip.model-pick { max-width: 150px; }
+  .welcome { padding: 16px 10px 10px; }
+  .welcome p { max-width: 100%; }
+  .side-sessions { flex-basis: 42%; }
+  .settings-sheet { width: calc(100vw - 20px) !important; max-width: calc(100vw - 20px) !important; margin: 10px; }
+  .settings-grid { grid-template-columns: 1fr !important; }
+}
+
+/* round 14 follow-ups: diff inside the uniform-width sidebar scrolls horizontally
+   instead of wrapping every few characters; model picker provider fit. */
+.side-tool .diff-file-body { overflow-x: auto; }
+.side-tool .diff-line { width: max-content; min-width: 100%; white-space: pre; word-break: normal; grid-template-columns: 30px 30px 16px minmax(0, max-content); }
+.side-tool .diff-text { white-space: pre; word-break: normal; }
+.mp-row select { flex-basis: 132px; }
+
+/* round 14: Debug view inside the uniform-width sidebar — stack the Launch form rows */
+.side-tool .dbg-status-row { flex-wrap: wrap; }
+.side-tool .dbg-inline-row { flex-direction: column; align-items: stretch; gap: 4px; }
+.side-tool .dbg-inline-row.dbg-two .dbg-grow,
+.side-tool .dbg-inline-row .dbg-grow,
+.side-tool .dbg-args-field { flex: 1 1 auto; width: 100%; }
+.side-tool .dbg-check-inline { height: auto; padding-bottom: 0; }

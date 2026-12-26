@@ -105,7 +105,12 @@ export function getDraft(path: string): string | undefined {
 }
 
 const client = createRpcClient(transport, {
-  onRecord: (record: any) => store.dispatch({ type: 'rpc/record', record }),
+  onRecord: (record: any) => {
+    store.dispatch({ type: 'rpc/record', record });
+    // Keep the pinned session list current: refresh when a turn finishes so the
+    // new session's prompt title / event count show up without a manual refresh.
+    if (record && record.type === 'event' && record.event && record.event.type === 'turn/ended') void refreshSessions();
+  },
   onLog: (entry: any) => store.dispatch({ type: 'log', stream: entry && entry.stream, line: entry && entry.line }),
   onExit: (info: any) => {
     store.dispatch({ type: 'rpc/exit', info });
@@ -122,14 +127,26 @@ const client = createRpcClient(transport, {
 
 export function setPanel(panel: SidebarPanel): void {
   const ui = store.getState().ui;
-  // VS Code behavior: clicking the active rail icon again collapses the sidebar.
+  if (panel === 'chats') {
+    // Clicking the active Chat icon again collapses the sidebar.
+    if (ui.panel === 'chats' && !ui.settingsOpen && ui.sidebarOpen) {
+      setSidebarOpen(false);
+      return;
+    }
+    if (!ui.sidebarOpen) setSidebarOpen(true);
+    store.patchUi({ panel: 'chats', settingsOpen: false });
+    void refreshSessions();
+    return;
+  }
+  // Stacked sidebar (tool view on top, session list below): clicking the active
+  // function icon again closes the tool view and returns to the session list.
   if (ui.panel === panel && !ui.settingsOpen && ui.sidebarOpen) {
-    setSidebarOpen(false);
+    store.patchUi({ panel: 'chats', settingsOpen: false });
+    void refreshSessions();
     return;
   }
   if (!ui.sidebarOpen) setSidebarOpen(true);
   store.patchUi({ panel, settingsOpen: false });
-  if (panel === 'chats') void refreshSessions();
   if (panel === 'search') {
     if (store.getState().ui.searchIndexed == null) void refreshSearchIndex();
   }
@@ -398,10 +415,6 @@ export function closeSettings(): void {
   store.patchUi({ settingsOpen: false });
 }
 
-export function toggleSessionSettings(): void {
-  store.setUi((ui) => ({ ...ui, sessionSettingsOpen: !ui.sessionSettingsOpen }));
-}
-
 /** Start a fresh chat: stop any running sidecar, clear the timeline, keep Items/Tasks. */
 export async function newChat(): Promise<void> {
   const st = store.getState();
@@ -416,7 +429,6 @@ export async function newChat(): Promise<void> {
     activeTab: 'agent',
     rightTab: 'items',
     taskDetailId: null,
-    sessionSettingsOpen: false,
     options: { ...ui.options, resume: null },
     scrollNonce: ui.scrollNonce + 1,
   }));
@@ -486,6 +498,11 @@ export function setActiveTab(id: string): void {
 
 export function setOption<K extends keyof StartOptions>(key: K, value: StartOptions[K]): void {
   store.setUi((ui) => ({ ...ui, options: { ...ui.options, [key]: value } }));
+}
+
+/** Switch provider from the composer model picker; resets the model so the new provider's default applies. */
+export function setProvider(provider: string): void {
+  store.setUi((ui) => ({ ...ui, options: { ...ui.options, provider, model: '' } }));
 }
 
 export function setBottomTab(tab: ActivityTab): void {
@@ -561,7 +578,7 @@ export async function startSession({ resume = null }: { resume?: string | null }
   const opts: StartOptions = { ...cur.ui.options, resume: resume || null };
   store.patchUi({ options: opts });
   if (!cur.app.workspace) {
-    store.patchUi({ startError: 'Open a workspace folder first (Explorer panel on the left).' });
+    store.patchUi({ startError: 'Open a workspace folder first (use the workspace button in the composer).' });
     return;
   }
   store.setUi((ui) => ({ ...ui, connecting: true, startError: '', activeTab: 'agent', scrollNonce: ui.scrollNonce + 1 }));
@@ -598,6 +615,8 @@ export async function startSession({ resume = null }: { resume?: string | null }
     store.patchUi({ startError: '' });
     addToast('success', t('Session started') + (opts.resume ? t(' (resumed {session})', { session: opts.resume }) : '') + (info && info.pid ? t(' — pid {pid}', { pid: info.pid }) : ''));
     void refreshOrch();
+    // Keep the pinned session list in sync (the new session log already exists on disk).
+    void refreshSessions();
   } catch (e) {
     const msg = errMsg(e);
     store.patchUi({ startError: msg });
@@ -1979,7 +1998,6 @@ export const controller = {
   setActivityTab,
   openSettings,
   closeSettings,
-  toggleSessionSettings,
   newChat,
   getComposerDraft,
   subscribeComposerDraft,
@@ -1987,6 +2005,7 @@ export const controller = {
   fillComposer,
   setActiveTab,
   setOption,
+  setProvider,
   setBottomTab,
   toggleBottom,
   toggleProblems,

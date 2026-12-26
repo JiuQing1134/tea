@@ -5,7 +5,6 @@ import { controller } from '../controller';
 import {
   BrandMark,
   CloseIcon,
-  ChatIcon,
   SearchIcon,
   FilesIcon,
   ChangesIcon,
@@ -14,11 +13,11 @@ import {
   PlugIcon,
   PromptIcon,
   SettingsIcon,
+  PanelLeftIcon,
   PanelRightIcon,
   BellIcon,
-  ShieldIcon,
+  TerminalIcon,
 } from '../icons';
-import { defaultModelForProvider, policyLabel } from '../util';
 import type { Tab } from '../types';
 import { t } from '../i18n';
 
@@ -30,9 +29,9 @@ export const ActivityBar = memo(function ActivityBar() {
   const mock = useStore((s) => s.ui.mock);
   const host = useStore((s) => s.ui.hostInfo?.host || '');
 
-  const item = (id: 'chats' | 'search' | 'changes' | 'files' | 'debug' | 'skills' | 'prompts' | 'plugins', label: string, title: string, icon: ReactNode) => {
+  const item = (id: 'search' | 'changes' | 'files' | 'debug' | 'skills' | 'prompts' | 'plugins', label: string, title: string, icon: ReactNode) => {
     const active = panel === id && !settingsOpen;
-    const tip = active ? t('{title} — click again to {action} the sidebar', { title, action: sidebarOpen ? t('collapse') : t('expand') }) : title;
+    const tip = active && sidebarOpen ? t('{title} — click again to close') : title;
     return (
       <button
         className={`rail-btn${active ? ' active' : ''}${active && !sidebarOpen ? ' rail-collapsed' : ''}`}
@@ -54,7 +53,6 @@ export const ActivityBar = memo(function ActivityBar() {
 
   return (
     <nav className="rail" id="activity" aria-label={t("Activity bar")}>
-      {item('chats', t('Chat'), t('Chat'), <ChatIcon size={19} />)}
       {item('search', t('Search'), t('Search (Ctrl+Shift+F) · Quick Open (Ctrl+P)'), <SearchIcon size={19} />)}
       {item('changes', t('Changes'), t('Changes · diff review & notes'), <ChangesIcon size={19} />)}
       {item('files', t('Files'), t('Files / Explorer'), <FilesIcon size={19} />)}
@@ -192,30 +190,36 @@ const ApprovalBell = memo(function ApprovalBell() {
   );
 });
 
-/** Top bar: current context title + open tabs on the left, status chips on the right. */
+/** Top bar: current context title + open tabs on the left, compact icon actions on the right. */
 export const TopBar = memo(function TopBar() {
   const tabs = useStore((s) => s.ui.tabs);
   const activeTab = useStore((s) => s.ui.activeTab);
   const sessionId = useStore((s) => s.app.sessionId);
   const connection = useStore((s) => s.app.connection);
-  const modelName = useStore((s) => s.app.modelName);
-  const policyMode = useStore((s) => s.app.policyMode);
-  const providerName = useStore((s) => s.app.providerName);
-  const optProvider = useStore((s) => s.ui.options.provider);
-  const optModel = useStore((s) => s.ui.options.model);
-  const optPolicy = useStore((s) => s.ui.options.policy_mode);
+  const sidebarOpen = useStore((s) => s.ui.sidebarOpen);
   const rightOpen = useStore((s) => s.ui.rightOpen);
+  const terminalOpen = useStore((s) => s.ui.terminal.open);
+  const terminalRunning = useStore((s) => s.ui.terminal.running);
+  const hasTermTab = useStore((s) => s.ui.tabs.some((x) => x.kind === 'terminal'));
 
   const active = tabs.find((t) => t.id === activeTab);
   const isFile = !!(active && active.kind === 'file');
   const title = active && active.kind !== 'agent' ? active.title : connection === 'connected' ? t('Chat') : t('New chat');
-  const modelLabel = modelName || optModel || defaultModelForProvider(providerName || optProvider);
-  const policy = policyMode || optPolicy || 'workspace-write';
   const shortSid = sessionId ? sessionId.slice(0, 16) : '';
+  const terminalActive = terminalOpen && (hasTermTab ? activeTab === 'terminal' : rightOpen);
 
   return (
     <header className="topbar" id="topbar">
       <div className="top-left">
+        <button
+          className={`icon-btn top-icon${sidebarOpen ? ' active' : ''}`}
+          data-action="toggle-sidebar"
+          title={sidebarOpen ? t('Collapse sidebar') : t('Expand sidebar')}
+          aria-label={sidebarOpen ? t('Collapse sidebar') : t('Expand sidebar')}
+          onClick={() => controller.toggleSidebar()}
+        >
+          <PanelLeftIcon size={16} />
+        </button>
         <span className="top-title" title={isFile && active ? active.path : title}>
           {title}
         </span>
@@ -234,13 +238,15 @@ export const TopBar = memo(function TopBar() {
         </button>
         <ApprovalBell />
         <ProblemChip />
-        <span className="chip chip-soft" data-policy-chip title={t('Policy mode: {policy}', { policy })}>
-          <ShieldIcon size={13} />
-          {policyLabel(policy)}
-        </span>
-        <span className="chip chip-model" data-model-chip title={`${providerName || optProvider} / ${modelLabel}`}>
-          {modelLabel}
-        </span>
+        <button
+          className={`icon-btn top-icon${terminalActive ? ' active' : ''}`}
+          data-action="toggle-terminal"
+          data-terminal-running={terminalRunning ? 'true' : 'false'}
+          title={t('Toggle terminal panel (Ctrl+`)')}
+          onClick={() => controller.terminalToggle()}
+        >
+          <TerminalIcon size={16} />
+        </button>
         <button
           className={`icon-btn top-icon${rightOpen ? ' active' : ''}`}
           data-action="toggle-right-panel"

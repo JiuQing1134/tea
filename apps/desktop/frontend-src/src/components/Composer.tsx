@@ -6,16 +6,12 @@ import { isBusy, basename } from '../logic';
 import {
   SendIcon,
   StopIcon,
-  PlusIcon,
   ChevronDownIcon,
-  ShieldIcon,
-  SlidersIcon,
   ClockIcon,
   CloseIcon,
-  CheckCircleIcon,
   FolderIcon,
-  XCircleIcon,
   FileIcon,
+  HistoryIcon,
 } from '../icons';
 import { defaultModelForProvider, isActiveTaskStatus, policyLabel, providerDisplay, taskStatusMeta } from '../util';
 import type { ComposerMode, StartOptions, Task } from '../types';
@@ -29,123 +25,6 @@ const PROVIDERS: Array<[string, string]> = [
   ['openai-compatible', 'OpenAI-compatible'],
   ['anthropic', 'Anthropic'],
 ];
-const POLICIES = ['workspace-write', 'read-only', 'full-access'];
-
-const StartOptionsPopover = memo(function StartOptionsPopover() {
-  const o = useStore((s) => s.ui.options);
-  const connecting = useStore((s) => s.ui.connecting);
-  const startError = useStore((s) => s.ui.startError);
-  const workspace = useStore((s) => s.app.workspace);
-  const hint = connecting ? t('Starting sidecar…') : workspace ? t('Workspace: {path}', { path: workspace }) : t('Open a workspace folder first.');
-  const needsBaseUrl = o.provider === 'openai-compatible' || o.provider === 'anthropic';
-  return (
-    <div id="composer-start" className="start-pop" data-popover="session-settings">
-      <div className="start-pop-head">
-        <span>{t("Session settings")}</span>
-        <button className="icon-btn" data-action="close-session-settings" onClick={() => controller.toggleSessionSettings()}>
-          <CloseIcon size={13} />
-        </button>
-      </div>
-      {o.resume ? (
-        <div className="resume-chip">
-          {t("Resuming session")}<code>{o.resume}</code>{' '}
-          <button className="link" data-action="clear-resume" onClick={() => controller.setOption('resume', null)}>
-            {t("start fresh instead")}</button>
-        </div>
-      ) : null}
-      <div className="start-grid">
-        <label>
-          {t("Provider")}<select id="opt-provider" data-opt="provider" value={o.provider} onChange={(e) => controller.setOption('provider', e.target.value)}>
-            {PROVIDERS.map(([v, label]) => (
-              <option key={v} value={v}>
-                {t(label)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          {t("Model")}<input
-            id="opt-model"
-            data-opt="model"
-            value={o.model}
-            placeholder={t("(provider default)")}
-            spellCheck={false}
-            onChange={(e) => controller.setOption('model', e.target.value)}
-          />
-        </label>
-        <label>
-          {t("Policy")}<select id="opt-policy" data-opt="policy_mode" value={o.policy_mode} onChange={(e) => controller.setOption('policy_mode', e.target.value)}>
-            {POLICIES.map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          {t("Context window")}<input
-            id="opt-context"
-            data-opt="context_window"
-            value={o.context_window}
-            placeholder={t("auto")}
-            inputMode="numeric"
-            spellCheck={false}
-            onChange={(e) => controller.setOption('context_window', e.target.value.replace(/[^0-9]/g, ''))}
-          />
-        </label>
-        {needsBaseUrl ? (
-          <label className="span-2">
-            {t("Base URL")}<input
-              id="opt-base-url"
-              data-opt="base_url"
-              value={o.base_url}
-              placeholder={t("https://…/v1")}
-              spellCheck={false}
-              onChange={(e) => controller.setOption('base_url', e.target.value)}
-            />
-          </label>
-        ) : null}
-      </div>
-      <div className="start-checks">
-        <label className="check">
-          <input
-            type="checkbox"
-            id="opt-plan"
-            data-opt="plan_first"
-            checked={o.plan_first}
-            onChange={(e) => controller.setOption('plan_first', e.target.checked)}
-          />{' '}
-          {t("Planner pre-pass")}</label>
-        <label className="check">
-          <input
-            type="checkbox"
-            id="opt-verify"
-            data-opt="verify_gate"
-            checked={o.verify_gate}
-            onChange={(e) => controller.setOption('verify_gate', e.target.checked)}
-          />{' '}
-          {t("Verify-on-stop gate")}</label>
-      </div>
-      <div className="start-row">
-        <button
-          id="btn-start"
-          className="btn primary"
-          data-action="start-session"
-          disabled={connecting}
-          onClick={() => {
-            void controller.startSession({ resume: o.resume || null });
-          }}
-        >
-          {connecting ? t('Starting…') : t('Start session')}
-        </button>
-        <span className="hint" id="start-hint">
-          {hint}
-        </span>
-      </div>
-      {startError ? <div className="start-error">{startError}</div> : null}
-    </div>
-  );
-});
 
 function elapsedText(task: Task): string {
   if (task.duration_ms) return `${(task.duration_ms / 1000).toFixed(1)}s`;
@@ -156,7 +35,7 @@ function elapsedText(task: Task): string {
   return '';
 }
 
-/** Task status bar above the composer: attention chips + expandable popover. */
+/** Task status bar: only rendered while background tasks are active (attention chips + popover). */
 export const TaskBar = memo(function TaskBar() {
   const tasks = useStore((s) => s.app.orch.tasks);
   const items = useStore((s) => s.app.orch.items);
@@ -280,6 +159,7 @@ const ItemSelector = memo(function ItemSelector() {
   );
 });
 
+/** Workspace picker inside the composer bottom bar (switch folder / recent workspaces). */
 const WorkspaceChip = memo(function WorkspaceChip() {
   const workspace = useStore((s) => s.app.workspace);
   const recent = useStore((s) => s.ui.recentWorkspaces);
@@ -346,6 +226,7 @@ const WorkspaceChip = memo(function WorkspaceChip() {
               placeholder={t('Workspace folder path')}
               spellCheck={false}
               autoComplete="off"
+              autoFocus
             />
             <button type="submit" className="btn small primary" data-action="workspace-open">
               {t('Open')}
@@ -379,19 +260,181 @@ const WorkspaceChip = memo(function WorkspaceChip() {
   );
 });
 
+/**
+ * Bottom-right model button: shows the active provider · model and opens a
+ * one-row picker (provider + model; Base URL only when the provider needs one).
+ * Policy, context window, planner and verify gate live in Settings.
+ */
+const ModelPicker = memo(function ModelPicker() {
+  const o = useStore((s) => s.ui.options);
+  const connection = useStore((s) => s.app.connection);
+  const connecting = useStore((s) => s.ui.connecting);
+  const providerName = useStore((s) => s.app.providerName);
+  const modelName = useStore((s) => s.app.modelName);
+  const policyMode = useStore((s) => s.app.policyMode);
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const el = ref.current;
+      if (el && e.target instanceof Node && !el.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const connected = connection === 'connected';
+  const activeProvider = providerName || o.provider;
+  const activeModel = modelName || o.model || defaultModelForProvider(activeProvider);
+  const selModel = o.model || defaultModelForProvider(o.provider);
+  const showProvider = connected ? activeProvider : o.provider;
+  const showModel = connected ? activeModel : selModel;
+  const needsBaseUrl = o.provider === 'openai-compatible' || o.provider === 'anthropic';
+  const differs = connected && (o.provider !== activeProvider || selModel !== activeModel);
+  const policy = connected ? policyMode || o.policy_mode : o.policy_mode;
+
+  return (
+    <span className="composer-toolbar-item model-picker-wrap" ref={ref}>
+      <button
+        type="button"
+        className={`tb-chip model-pick${open ? ' active' : ''}`}
+        data-action="model-picker"
+        data-provider={showProvider}
+        data-model={showModel}
+        title={t('Switch provider & model')}
+        disabled={connecting}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {connecting ? (
+          <span className="mp-model">{t('Starting…')}</span>
+        ) : (
+          <>
+            <span className="mp-prov">{providerDisplay(showProvider)}</span>
+            <span className="mp-sep">·</span>
+            <span className="mp-model">{showModel}</span>
+          </>
+        )}
+        <ChevronDownIcon size={11} />
+      </button>
+      {open ? (
+        <div className="model-pop" id="model-pop" data-popover="model-picker">
+          <div className="mp-row">
+            <select
+              id="opt-provider"
+              data-opt="provider"
+              aria-label={t('Provider')}
+              value={o.provider}
+              onChange={(e) => controller.setProvider(e.target.value)}
+            >
+              {PROVIDERS.map(([v, label]) => (
+                <option key={v} value={v}>
+                  {t(label)}
+                </option>
+              ))}
+            </select>
+            <input
+              id="opt-model"
+              data-opt="model"
+              aria-label={t('Model')}
+              value={o.model}
+              placeholder={defaultModelForProvider(o.provider)}
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(e) => controller.setOption('model', e.target.value)}
+            />
+          </div>
+          {needsBaseUrl ? (
+            <input
+              id="opt-base-url"
+              data-opt="base_url"
+              className="mp-url"
+              aria-label={t('Base URL')}
+              value={o.base_url}
+              placeholder={t('Base URL')}
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(e) => controller.setOption('base_url', e.target.value)}
+            />
+          ) : null}
+          {differs ? (
+            <div className="mp-note" data-model-pending>
+              <span>
+                {t('Current session uses {active}. Changes apply to a new session.', {
+                  active: `${providerDisplay(activeProvider)} · ${activeModel}`,
+                })}
+              </span>
+              <button
+                type="button"
+                className="btn small"
+                data-action="model-new-chat"
+                onClick={() => {
+                  setOpen(false);
+                  void controller.newChat();
+                }}
+              >
+                {t('New chat')}
+              </button>
+            </div>
+          ) : null}
+          <div className="mp-foot">
+            <span className="mp-meta">
+              {t('Policy')}: {policyLabel(policy)}
+            </span>
+            <button
+              type="button"
+              className="link mp-settings-link"
+              data-action="model-open-settings"
+              onClick={() => {
+                setOpen(false);
+                controller.openSettings();
+              }}
+            >
+              {t('All settings…')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </span>
+  );
+});
+
+/** Pending resume target (only shown while disconnected; × starts fresh instead). */
+const ResumeChip = memo(function ResumeChip({ id }: { id: string }) {
+  return (
+    <span className="composer-toolbar-item">
+      <span className="tb-chip resume-pill" data-resume-chip={id} title={t('Resuming session') + ': ' + id}>
+        <HistoryIcon size={13} />
+        <span className="resume-pill-id">{id.slice(0, 10)}…</span>
+        <button
+          type="button"
+          className="resume-clear"
+          data-action="clear-resume"
+          title={t('start fresh instead')}
+          aria-label={t('start fresh instead')}
+          onClick={() => controller.setOption('resume', null)}
+        >
+          <CloseIcon size={11} />
+        </button>
+      </span>
+    </span>
+  );
+});
+
 export function Composer() {
   const connection = useStore((s) => s.app.connection);
   const busy = useStore((s) => isBusy(s.app));
   const connecting = useStore((s) => s.ui.connecting);
   const mode = useStore((s) => s.ui.composerMode);
-  const settingsOpen = useStore((s) => s.ui.sessionSettingsOpen);
-  const providerName = useStore((s) => s.app.providerName);
-  const modelName = useStore((s) => s.app.modelName);
-  const policyMode = useStore((s) => s.app.policyMode);
-  const optProvider = useStore((s) => s.ui.options.provider);
-  const optModel = useStore((s) => s.ui.options.model);
-  const optPolicy = useStore((s) => s.ui.options.policy_mode);
-  const sessionId = useStore((s) => s.app.sessionId);
+  const resume = useStore((s) => s.ui.options.resume);
   const draft = useSyncExternalStore(controller.subscribeComposerDraft, controller.getComposerDraft, controller.getComposerDraft);
   const taRef = useRef<HTMLTextAreaElement>(null);
   // Composer `@` file mention popup (Orca/VS Code-style references).
@@ -406,9 +449,6 @@ export function Composer() {
   const mentionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const connected = connection === 'connected';
-  const provider = connected ? providerName || optProvider : optProvider;
-  const model = connected ? modelName || optModel || defaultModelForProvider(provider) : optModel || defaultModelForProvider(provider);
-  const policy = connected ? policyMode || optPolicy : optPolicy;
   const chatBusy = connected && busy;
   const canSend = draft.trim().length > 0 && !connecting && !(mode === 'chat' && chatBusy);
 
@@ -513,11 +553,10 @@ export function Composer() {
       if (ok) controller.setComposerDraft('');
     } else {
       if (connected && busy) return;
+      // Not connected yet: sendPrompt starts the sidecar automatically with the
+      // current provider/model and Settings defaults, then sends the prompt.
       const ok = await controller.sendPrompt(text);
       if (ok) controller.setComposerDraft('');
-      else if (!ok) {
-        // If session start failed, keep the draft so the user can retry.
-      }
     }
     taRef.current?.focus();
   };
@@ -556,28 +595,6 @@ export function Composer() {
   return (
     <div className="composer" id="composer">
       <div id="composer-input-wrap" className="composer-card">
-        <div className="composer-toolbar" id="composer-toolbar">
-          <WorkspaceChip />
-          <TaskBar />
-          <SubagentsChip />
-          <ContextChip />
-          <span className="composer-toolbar-spacer" />
-          {!connected ? (
-            <button
-              type="button"
-              className={`tb-chip model-chip${settingsOpen ? ' active' : ''}`}
-              data-action="toolbar-model"
-              title={t('Session settings (provider, model, policy)')}
-              onClick={() => controller.toggleSessionSettings()}
-            >
-              <span>{model}</span>
-            </button>
-          ) : (
-            <span className="tb-chip model-chip static" title={`${providerDisplay(provider)} / ${model}`}>
-              {model}
-            </span>
-          )}
-        </div>
         {mention ? (
           <div className="mention-pop" id="mention-pop" data-mention-pop role="listbox" aria-label={t("File mentions")}>
             {mention.items.map((it, i) => (
@@ -623,7 +640,7 @@ export function Composer() {
           onKeyDown={onKeyDown}
           onBlur={() => setTimeout(() => setMention(null), 150)}
         />
-        <div className="composer-actions">
+        <div className="composer-actions composer-toolbar composer-bottom" id="composer-toolbar">
           <div className="composer-left">
             <div className="mode-toggle" role="tablist" aria-label={t("Send mode")}>
               <button
@@ -644,24 +661,14 @@ export function Composer() {
                 {t("Task")}</button>
             </div>
             {mode === 'task' ? <ItemSelector /> : null}
-            {!connected ? (
-              <button
-                className={`pill-btn${settingsOpen ? ' active' : ''}`}
-                data-action="toggle-session-settings"
-                title={t("Session settings (provider, model, policy)")}
-                onClick={() => controller.toggleSessionSettings()}
-              >
-                <SlidersIcon size={14} />
-                <span>{connecting ? t('Starting…') : t('Session settings')}</span>
-              </button>
-            ) : (
-              <span className="pill-btn static" data-policy-pill title={t('Policy mode: {policy} (fixed for this session)', { policy })}>
-                <ShieldIcon size={14} />
-                <span>{policyLabel(policy)}</span>
-              </span>
-            )}
+            <WorkspaceChip />
+            <ContextChip />
+            <SubagentsChip />
+            <TaskBar />
+            {!connected && resume ? <ResumeChip id={resume} /> : null}
           </div>
           <div className="composer-right">
+            <ModelPicker />
             {mode === 'chat' && chatBusy ? (
               <button id="btn-cancel" className="send-btn stop" data-action="cancel-turn" title={t("Stop (cancel the current turn)")} onClick={() => void controller.cancelTurn()}>
                 <StopIcon size={14} />
@@ -681,13 +688,6 @@ export function Composer() {
             )}
           </div>
         </div>
-        {settingsOpen && !connected ? <StartOptionsPopover /> : null}
-      </div>
-      <div className="composer-foot" id="composer-hint">
-        {mode === 'task'
-          ? t('Task mode · dispatches background work under an Item · {provider}', { provider: providerDisplay(provider) })
-          : t('Enter send · Shift+Enter newline · 本机运行，密钥仅走环境变量') +
-            (connected && sessionId ? ' · ' + t('session {id}', { id: sessionId.slice(0, 12) }) : '')}
       </div>
     </div>
   );

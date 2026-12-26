@@ -745,4 +745,12 @@ export const RU: Record<string, string> = {
   "Waiting for events…": "Ожидание событий…",
   "Resize sidebar": "Изменить ширину боковой панели",
   "Resize right panel": "Изменить ширину правой панели",
+  "New session settings": "Настройки новой сессии",
+  "Provider, model and Base URL are set from the model button at the bottom-right of the composer.": "Провайдер, модель и Base URL задаются кнопкой модели в правом нижнем углу поля ввода.",
+  "Switch provider & model": "Переключить провайдера и модель",
+  "Current session uses {active}. Changes apply to a new session.": "Текущая сессия использует {active}. Изменения применятся к новой сессии.",
+  "All settings…": "Все настройки…",
+  "{title} — click again to close": "{title} — нажмите ещё раз, чтобы закрыть",
+  "Open a workspace folder from the workspace button in the composer to begin.": "Чтобы начать, откройте папку рабочей области кнопкой рабочей области в поле ввода.",
+  "Expand sidebar": "Развернуть боковую панель",
 };

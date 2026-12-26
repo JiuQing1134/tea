@@ -745,4 +745,12 @@ export const KO: Record<string, string> = {
   "Waiting for events…": "이벤트 대기 중…",
   "Resize sidebar": "사이드바 너비 조절",
   "Resize right panel": "오른쪽 패널 너비 조절",
+  "New session settings": "새 세션 설정",
+  "Provider, model and Base URL are set from the model button at the bottom-right of the composer.": "공급자, 모델, Base URL은 입력창 오른쪽 아래의 모델 버튼에서 설정합니다.",
+  "Switch provider & model": "공급자 및 모델 전환",
+  "Current session uses {active}. Changes apply to a new session.": "현재 세션은 {active}을(를) 사용 중입니다. 변경 사항은 새 세션에 적용됩니다.",
+  "All settings…": "모든 설정…",
+  "{title} — click again to close": "{title} — 다시 클릭하면 닫힘",
+  "Open a workspace folder from the workspace button in the composer to begin.": "시작하려면 입력창 왼쪽 아래의 작업 공간 버튼에서 작업 공간 폴더를 여세요.",
+  "Expand sidebar": "사이드바 펼치기",
 };

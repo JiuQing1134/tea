@@ -122,6 +122,13 @@ export const RefreshIcon = strokeIcon(
   </>,
   15,
 );
+export const PanelLeftIcon = strokeIcon(
+  <>
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <path d="M9 4v16" />
+  </>,
+  17,
+);
 export const PanelRightIcon = strokeIcon(
   <>
     <rect x="3" y="4" width="18" height="16" rx="3" />

@@ -746,4 +746,12 @@ export const JA: Record<string, string> = {
   "Waiting for events…": "イベントを待機中…",
   "Resize sidebar": "サイドバーの幅を調整",
   "Resize right panel": "右パネルの幅を調整",
+  "New session settings": "新しいセッション設定",
+  "Provider, model and Base URL are set from the model button at the bottom-right of the composer.": "プロバイダー・モデル・Base URL は入力欄右下のモデルボタンで設定します。",
+  "Switch provider & model": "プロバイダーとモデルを切り替え",
+  "Current session uses {active}. Changes apply to a new session.": "現在のセッションは {active} を使用中。変更は新しいセッションに適用されます。",
+  "All settings…": "すべての設定…",
+  "{title} — click again to close": "{title} — もう一度クリックで閉じる",
+  "Open a workspace folder from the workspace button in the composer to begin.": "入力を始めるには、入力欄左下のワークスペースボタンからワークスペースフォルダーを開いてください。",
+  "Expand sidebar": "サイドバーを展開",
 };

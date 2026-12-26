@@ -745,4 +745,12 @@ export const DE: Record<string, string> = {
   "Waiting for events…": "Warte auf Ereignisse…",
   "Resize sidebar": "Seitenleiste in der Breite ändern",
   "Resize right panel": "Rechtes Panel in der Breite ändern",
+  "New session settings": "Einstellungen für neue Sitzungen",
+  "Provider, model and Base URL are set from the model button at the bottom-right of the composer.": "Anbieter, Modell und Base-URL werden über die Modell-Schaltfläche unten rechts im Eingabefeld festgelegt.",
+  "Switch provider & model": "Anbieter & Modell wechseln",
+  "Current session uses {active}. Changes apply to a new session.": "Die aktuelle Sitzung verwendet {active}. Änderungen gelten für eine neue Sitzung.",
+  "All settings…": "Alle Einstellungen…",
+  "{title} — click again to close": "{title} — erneut klicken zum Schließen",
+  "Open a workspace folder from the workspace button in the composer to begin.": "Zum Beginnen einen Arbeitsordner über die Arbeitsbereich-Schaltfläche im Eingabefeld öffnen.",
+  "Expand sidebar": "Seitenleiste ausklappen",
 };

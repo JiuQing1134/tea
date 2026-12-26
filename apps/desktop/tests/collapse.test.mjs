@@ -50,6 +50,14 @@ test('initialChromeState: right panel defaults collapsed, persisted preferences 
     sidebarOpen: false,
     rightOpen: false,
   });
+  // Narrow windows / phones: both drawers start closed (overlays) even if a
+  // persisted desktop preference says otherwise — the chat keeps full width.
+  assert.deepEqual(initialChromeState({}, 435), { sidebarOpen: false, rightOpen: false });
+  assert.deepEqual(initialChromeState({ sidebar: false, right: false }, 480), {
+    sidebarOpen: false,
+    rightOpen: false,
+  });
+  assert.deepEqual(initialChromeState({ sidebar: false, right: false }, 860), { sidebarOpen: true, rightOpen: true });
   // Missing/invalid width falls back to the wide sidebar default.
   assert.deepEqual(initialChromeState({}, NaN), { sidebarOpen: true, rightOpen: false });
 });

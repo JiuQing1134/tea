@@ -61,14 +61,17 @@ export function nextCollapsed(map, id, collapsed) {
 
 /**
  * Initial sidebar / right-panel visibility on first open.
- * - persisted choice always wins;
+ * - narrow windows / phones (< 860px): both drawers start closed and open as
+ *   overlays, so the chat and composer keep the full width (no empty column);
+ * - otherwise the persisted choice wins;
  * - the right panel starts collapsed by default (it is an on-demand drawer:
- *   open it from the top bar / status bar / task detail / terminal dock);
+ *   open it from the top bar / task detail / terminal dock);
  * - the sidebar starts open on windows >= 980px (the rail stays visible).
  */
 export function initialChromeState(collapsed, viewportWidth) {
   const map = collapsed && typeof collapsed === 'object' ? collapsed : {};
   const width = Number.isFinite(Number(viewportWidth)) ? Number(viewportWidth) : 1440;
+  if (width < 860) return { sidebarOpen: false, rightOpen: false };
   const sidebarOpen = map.sidebar !== undefined ? !map.sidebar : width >= 980;
   const rightOpen = map.right !== undefined ? !map.right : false;
   return { sidebarOpen, rightOpen };

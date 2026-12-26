@@ -41,17 +41,17 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 
 Tauri 2 host（Rust）+ React 19 / TypeScript（strict）+ esbuild + CodeMirror 6 编辑器，通过 JSONL RPC 驱动 `tessera rpc` sidecar。
 
-- **布局**：52px 活动栏（Chat / Search / Changes / Files / Debug / Skills / Plugins / Prompts / Settings）+ 可拖拽调宽并记忆的侧栏（默认 212px，范围 168–340）+ 最大化的聊天 / 编辑器主区 + 可收起右栏（默认收起，范围 220–420）+ 细状态栏；折叠状态与面板宽度本地持久化，双击拖拽手柄复位。
+- **布局（Goose 式左侧栏）**：52px 活动栏（Search / Changes / Files / Debug / Skills / Prompts / Plugins / Settings）+ 可拖拽调宽并记忆的左侧栏（默认 212px，范围 168–340）：**会话列表常驻下方，功能视图（搜索 / Changes / 文件树 / Debug / Skills / Prompts / Plugins）展开在上方**，再次点击当前功能图标（或 Chat 开关）即可收起功能视图；顶部栏有左右面板开关与终端开关；右侧栏（Items / Activity + 底部终端 dock，默认收起，范围 220–420）**各标签统一宽度**；无窗口底部状态栏；折叠状态与面板宽度本地持久化，双击拖拽手柄复位；窄屏（< 860px）左右抽屉改为浮层覆盖，聊天与输入框始终占满宽度。
 - **聊天**：流式回答、推理折叠、工具卡、Plan / Verify / Outcome 卡、每条回答统计脚注（输入 / 输出 / 缓存命中% / tok/s / 耗时 / 估算费用）、紧凑欢迎页。
-- **Composer**：工作区 chip（最近工作区切换）、Chat / Task 模式、TaskBar chips、子代理 chip（实时事件列表与详情）、上下文用量环 + Context usage 弹层（精确总量 + 估算分类 + 「立即压缩」按钮）、模型 / policy chip、`@` 文件引用。
-- **会话**：紧凑单行会话列表 + 右键菜单（恢复 / Fork… / Rewind… / 复制 session id）；会话历史搜索。
+- **Composer（一行底栏）**：输入框内部底栏集成 Chat / Task 模式、工作区 chip（最近工作区切换）、上下文用量环 + Context usage 弹层（精确总量 + 估算分类 + 「立即压缩」按钮）、子代理 chip（实时事件列表与详情，有子代理时出现）、活动任务 chip；**右下角模型按钮显示当前 `厂商 · 模型`**，点开一行切换厂商与模型（OpenAI-compatible / Anthropic 时才多一行 Base URL，并显示当前策略与「全部设置…」入口）；策略、上下文窗口、Planner 预处理、停止前验证门禁在 **Settings → 新会话设置**；未连接时发送消息自动启动会话；`@` 文件引用。
+- **会话**：左侧栏下方的紧凑单行会话列表（标题 + 时间）+ 新建对话按钮 + 右键菜单（恢复 / Fork… / Rewind… / 复制 session id）；会话历史搜索。
 - **编辑器**：CodeMirror 6（语法高亮、补全、搜索、折叠、`Mod-s` 保存、跳转行列）、文件树、Problems / Events / Output、Office 文件结构预览（docx / pptx / xlsx）。
-- **终端**：右侧面板 Terminal 标签或编辑器终端标签双形态（同一持久 shell 不重启）；PowerShell / cmd；`Ctrl` + 反引号键切换；拖拽调高底栏 dock。**不是 PTY**（行式 stdin / stdout，仅 Windows host）。
-- **Debug 面板**：DAP Launch、多会话 chip、断点（`path:line`、gutter 点击、条件断点）、Continue / Next / Step In / Step Out / Pause、Call Stack、Variables、Evaluate / Watch、Output；F5 / Shift+F5 / F10 / F11 快捷键、停止行高亮、实时断点同步。
-- **搜索与审查**：Quick Open（`Ctrl+P`，含 `@` 符号模式）、Find in Files（`Ctrl+Shift+F`）、Search 的 Files / Symbols / Sessions 三标签、Changes / Diff 审查（Working / Staged / Branch，行级 review note 注入 composer）。
+- **终端**：右侧面板底部终端 dock 或编辑器终端标签双形态（同一持久 shell 不重启）；PowerShell / cmd；`Ctrl` + 反引号键或顶栏终端图标切换；拖拽调高 dock。**不是 PTY**（行式 stdin / stdout，仅 Windows host）。
+- **Debug 面板**：左侧栏上方功能视图（与其它视图统一宽度）；DAP Launch、多会话 chip、断点（`path:line`、gutter 点击、条件断点）、Continue / Next / Step In / Step Out / Pause、Call Stack、Variables、Evaluate / Watch、Output；F5 / Shift+F5 / F10 / F11 快捷键、停止行高亮、实时断点同步。
+- **搜索与审查**：Quick Open（`Ctrl+P`，含 `@` 符号模式）、Find in Files（`Ctrl+Shift+F`）、Search 的 Files / Symbols / Sessions 三标签、Changes / Diff 审查（Working / Staged / Branch，行级 review note 注入 composer；窄栏内横向滚动）。
 - **扩展管理**：Skills / Plugins 管理器（搜索、安装、启用 / 停用、删除、详情）；Prompts 面板（本地常用提示词，一键插入）。
-- **多语言**：简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch 自由切换（Settings 或状态栏循环），技术名词保留英文。
-- **浏览器 Mock 模式**：不启动 sidecar 也能在浏览器里体验完整流程（虚拟工作区、模拟 turn、审批、子代理事件、页内 DAP、office 预览）。
+- **多语言**：简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch 自由切换（Settings），技术名词保留英文。
+- **浏览器 Mock 模式**：不启动 sidecar 也能在浏览器里体验完整流程（虚拟工作区、模拟 turn、审批、子代理事件、页内 DAP、office 预览）；窄窗口 / 手机宽度（< 860px）同样可用。
 
 ### CLI 一览
 
@@ -228,7 +228,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第十三轮）：Rust workspace **374** 用例、`tessera-eval` **21/21**、前端 `node --test` **61/61**、host **16/16**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`）。
+- 最近一次全量验证（第十四轮）：Rust workspace **374** 用例、`tessera-eval` **21/21**、前端 `node --test` **61/61**、host **16/16**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`）。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
 
@@ -236,6 +236,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 - Windows 安装包**未签名**（无证书）；`scripts/sign-installer.ps1` 提供签名 + 校验流程（已用自签证书验证管线）。
 - 桌面终端面板**不是 PTY**（无 ANSI 全屏程序、Ctrl+C、resize），且仅 Windows host；PowerShell / cmd 行式管道。
+- 窄屏（< 860px）下左右面板以浮层抽屉打开，聊天与输入框保持全宽；该布局在浏览器 mock 435×900 实测，桌面安装版最小窗口宽度为 1000px。
 - 确定性自动验证默认开启；LLM verifier 默认关闭（配置 `verifier_model` 或 `verifier_enabled=true` 才启用）。
 - 桌面前端用 esbuild 打包（无 HMR / dev server）；改前端后需 `npm run build` 并重新构建 host。
 - 沙箱：Windows lowbox 只限制写入且默认关闭（opt-in）；macOS Seatbelt 仅单测、未真机验证；Linux bwrap / Landlock 在 WSL 验证；hooks 与桌面终端不走沙箱。

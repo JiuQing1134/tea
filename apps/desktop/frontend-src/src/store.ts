@@ -77,7 +77,6 @@ function makeInitialUi(mock: boolean): UIState {
     rightTab: 'items',
     activityTab: 'problems',
     settingsOpen: false,
-    sessionSettingsOpen: false,
     taskPopoverOpen: false,
     composerMode: 'chat',
     taskItemId: null,

@@ -6,6 +6,8 @@ import { CloseIcon, RefreshIcon, ShieldIcon } from '../icons';
 import { CollapsibleSection } from './Collapsible';
 import { LANGS, getLang, setLang, t } from '../i18n';
 
+const POLICIES = ['workspace-write', 'read-only', 'full-access'];
+
 /** Centered light Settings sheet (opened from the activity rail). */
 export const SettingsOverlay = memo(function SettingsOverlay() {
   const open = useStore((s) => s.ui.settingsOpen);
@@ -18,6 +20,7 @@ export const SettingsOverlay = memo(function SettingsOverlay() {
   const providerName = useStore((s) => s.app.providerName);
   const modelName = useStore((s) => s.app.modelName);
   const policyMode = useStore((s) => s.app.policyMode);
+  const options = useStore((s) => s.ui.options);
 
   if (!open) return null;
 
@@ -203,6 +206,52 @@ export const SettingsOverlay = memo(function SettingsOverlay() {
                 </button>
               ))}
             </div>
+          </CollapsibleSection>
+          <CollapsibleSection
+            id="settings:session-defaults"
+            title={
+              <>
+                {t("New session settings")}<span className="sub-note">{t("(applies to new sessions)")}</span>
+              </>
+            }
+            className="settings-card"
+            headClassName="sub-head"
+          >
+            <div className="start-grid settings-session-grid">
+              <label>
+                {t("Policy")}
+                <select id="opt-policy" data-opt="policy_mode" value={options.policy_mode} onChange={(e) => controller.setOption('policy_mode', e.target.value)}>
+                  {POLICIES.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                {t("Context window")}
+                <input
+                  id="opt-context"
+                  data-opt="context_window"
+                  value={options.context_window}
+                  placeholder={t("auto")}
+                  inputMode="numeric"
+                  spellCheck={false}
+                  onChange={(e) => controller.setOption('context_window', e.target.value.replace(/[^0-9]/g, ''))}
+                />
+              </label>
+            </div>
+            <div className="start-checks">
+              <label className="check">
+                <input type="checkbox" id="opt-plan" data-opt="plan_first" checked={options.plan_first} onChange={(e) => controller.setOption('plan_first', e.target.checked)} />{' '}
+                {t("Planner pre-pass")}
+              </label>
+              <label className="check">
+                <input type="checkbox" id="opt-verify" data-opt="verify_gate" checked={options.verify_gate} onChange={(e) => controller.setOption('verify_gate', e.target.checked)} />{' '}
+                {t("Verify-on-stop gate")}
+              </label>
+            </div>
+            <div className="panel-note subtle">{t("Provider, model and Base URL are set from the model button at the bottom-right of the composer.")}</div>
           </CollapsibleSection>
           <CollapsibleSection id="settings:host" title={t("Host")} className="settings-card" headClassName="sub-head">
             {infoBlock}

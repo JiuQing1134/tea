@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from 'react';
-import type { CSSProperties, FormEvent, ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
 import { fmtTime } from '../logic';
@@ -10,9 +10,9 @@ import {
   PlayIcon,
   ForkIcon,
   RewindIcon,
-  OpenIcon,
   BackIcon,
   CloseIcon,
+  PlusIcon,
 } from '../icons';
 import { CollapsibleSection } from './Collapsible';
 import { PromptsPanel } from './Prompts';
@@ -190,7 +190,7 @@ export const SessionsPanel = memo(function SessionsPanel() {
           key={id}
           data-session={id}
           data-session-outcome={outcome}
-          title={s.first_prompt || id}
+          title={`${s.first_prompt || t('(no prompt recorded)')}\n${t(outcome)} · ${s.events ?? 0} ${t('events ·')} ${s.created_at ? fmtTime(s.created_at) : ''}`}
           onClick={() => resume(id)}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -200,9 +200,7 @@ export const SessionsPanel = memo(function SessionsPanel() {
           <span className={`session-dot ${ok ? 'ok' : active ? 'live' : ''}`} aria-hidden="true" />
           <span className="session-row-main">
             <span className="session-row-title">{s.first_prompt || t('(no prompt recorded)')}</span>
-            <span className="session-row-meta">
-              {t(outcome)} · {s.events ?? 0} {t('events ·')} {s.created_at ? fmtTime(s.created_at) : ''}
-            </span>
+            <span className="session-row-time">{s.created_at ? fmtTime(s.created_at).slice(0, 5) : ''}</span>
           </span>
           <button
             type="button"
@@ -311,72 +309,68 @@ const VIEW_TITLES: Record<string, string> = {
   plugins: 'Plugins',
 };
 
+/**
+ * Goose-style left column: the session list stays pinned at the bottom, and the
+ * selected tool view (Search / Changes / Files / Debug / Skills / Prompts /
+ * Plugins) opens above it. Clicking the Chat rail icon (or the active tool icon
+ * again) returns to the session list only. Workspace switching lives in the
+ * composer's workspace button — not here.
+ */
 export const Sidebar = memo(function Sidebar() {
   const panel = useStore((s) => s.ui.panel);
-  const workspace = useStore((s) => s.app.workspace);
-  const [pathInput, setPathInput] = useState(workspace);
-  useEffect(() => setPathInput(workspace), [workspace]);
 
-  const onSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    controller.openWorkspace(pathInput);
-  };
+  let tool: ReactNode = null;
+  if (panel === 'search') tool = <SearchView />;
+  else if (panel === 'changes') tool = <ChangesView />;
+  else if (panel === 'files') tool = <ExplorerPanel />;
+  else if (panel === 'debug') tool = <DebugView />;
+  else if (panel === 'skills') tool = <SkillsView />;
+  else if (panel === 'plugins') tool = <PluginsView />;
+  else if (panel === 'prompts') tool = <PromptsPanel />;
+  const hasTool = tool !== null;
+  const title = hasTool ? t(VIEW_TITLES[panel] || 'Chats') : t('Chats');
 
-  let content: ReactNode;
-  if (panel === 'search') content = <SearchView />;
-  else if (panel === 'changes') content = <ChangesView />;
-  else if (panel === 'files') content = <ExplorerPanel />;
-  else if (panel === 'debug') content = <DebugView />;
-  else if (panel === 'skills') content = <SkillsView />;
-  else if (panel === 'plugins') content = <PluginsView />;
-  else if (panel === 'prompts') content = <PromptsPanel />;
-  else content = <SessionsPanel />;
+  const collapseBtn = (
+    <button
+      type="button"
+      className="icon-btn side-collapse-btn"
+      data-action="collapse-sidebar"
+      title={t("Collapse sidebar (click the active rail icon again to bring it back)")}
+      aria-label={t("Collapse sidebar")}
+      onClick={() => controller.toggleSidebar()}
+    >
+      <BackIcon size={15} />
+    </button>
+  );
 
   return (
-    <div className="sidebar-inner" id="sidebar-inner">
-      <div className="side-head">
-        <span className="side-title">{t(VIEW_TITLES[panel] || 'Chats')}</span>
-        <span className="side-head-right">
-          {panel === 'chats' ? (
-            <button className="icon-btn" data-action="refresh-sessions" title={t("Refresh sessions")} onClick={() => void controller.refreshSessions()}>
+    <div className={`sidebar-inner${hasTool ? ' has-tool' : ' chats-only'}`} id="sidebar-inner" data-side-stack={hasTool ? 'tool-sessions' : 'sessions'}>
+      {hasTool ? (
+        <section className="side-tool" data-side-tool={panel} id="side-tool">
+          <div className="side-head">
+            <span className="side-title">{title}</span>
+            <span className="side-head-right">{collapseBtn}</span>
+          </div>
+          <div className="sidebar-content">{tool}</div>
+        </section>
+      ) : null}
+      <section className="side-sessions" data-side-sessions id="side-sessions">
+        <div className="side-head side-sessions-head">
+          <span className="side-title">{hasTool ? t('Chats') : title}</span>
+          <span className="side-head-right">
+            <button className="icon-btn" data-action="new-chat" title={t('New chat')} aria-label={t('New chat')} onClick={() => void controller.newChat()}>
+              <PlusIcon size={15} />
+            </button>
+            <button className="icon-btn" data-action="refresh-sessions" title={t('Refresh sessions')} aria-label={t('Refresh sessions')} onClick={() => void controller.refreshSessions()}>
               <RefreshIcon size={14} />
             </button>
-          ) : null}
-          <span className="side-brand" title={t("Tessera")}>
-            {t("Tessera")}</span>
-          <button
-            type="button"
-            className="icon-btn side-collapse-btn"
-            data-action="collapse-sidebar"
-            title={t("Collapse sidebar (click the active rail icon again to bring it back)")}
-            aria-label={t("Collapse sidebar")}
-            onClick={() => controller.toggleSidebar()}
-          >
-            <BackIcon size={15} />
-          </button>
-        </span>
-      </div>
-      <CollapsibleSection id="sidebar-workspace" title={t("Workspace")} className="sidebar-ws-collapsible" headClassName="ws-collapse-head" defaultOpen={false}>
-        <form className="ws-form" data-form="open-workspace" onSubmit={onSubmit}>
-          <div className="ws-line">
-            <FolderIcon size={15} />
-            <input
-              id="ws-input"
-              name="path"
-              value={pathInput}
-              onChange={(e) => setPathInput(e.target.value)}
-              placeholder={t("Workspace folder path")}
-              spellCheck={false}
-              autoComplete="off"
-            />
-            <button className="ws-open icon-btn" type="submit" title={t("Open workspace")} data-action="open-workspace">
-              <OpenIcon size={14} />
-              <span className="sr-only">{t("Open")}</span>
-            </button>
-          </div>
-        </form>
-      </CollapsibleSection>
-      <div className="sidebar-content">{content}</div>
+            {hasTool ? null : collapseBtn}
+          </span>
+        </div>
+        <div className="sidebar-content">
+          <SessionsPanel />
+        </div>
+      </section>
     </div>
   );
 });

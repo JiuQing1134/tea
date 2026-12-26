@@ -9,7 +9,6 @@ import { TerminalPanel } from './components/TerminalPanel';
 import { PanelResizers } from './components/Resizer';
 import { FileTab } from './components/FileTab';
 import { RightPanel } from './components/RightPanel';
-import { StatusBar } from './components/StatusBar';
 import { ApprovalModal, ItemModal, Toasts } from './components/Overlays';
 import { SettingsOverlay } from './components/Settings';
 import { QuickOpen } from './components/QuickOpen';
@@ -101,6 +100,19 @@ export function App() {
   const isAgentView = !isFileView && !isTerminalView;
   useGlobalShortcuts();
 
+  // On narrow windows (< 860px; phones / snapped browser windows) both drawers
+  // become overlays: close any open drawer when shrinking so the chat and
+  // composer stay visible (without overwriting the persisted desktop choice).
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth >= 860) return;
+      const ui = store.getState().ui;
+      if (ui.sidebarOpen || ui.rightOpen) store.patchUi({ sidebarOpen: false, rightOpen: false });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   return (
     <div className={`shell panel-${panel}${rightOpen ? '' : ' right-closed'}${sidebarOpen ? '' : ' sidebar-closed'}`} id="shell">
       <ActivityBar />
@@ -123,9 +135,6 @@ export function App() {
             {isTerminalView ? <TerminalPanel variant="editor" /> : null}
           </div>
         </section>
-        <footer className="statusbar" id="statusbar">
-          <StatusBar />
-        </footer>
       </main>
       <aside className="rightpanel" id="right-panel" hidden={!rightOpen}>
         <RightPanel />
