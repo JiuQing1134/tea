@@ -455,38 +455,24 @@ export function usePrompt(text: string): void {
   }
 }
 
-/** Read a subagent's child event log (`.tessera/.../artifacts/subagent_<id>.jsonl`). */
-export async function readSubagentLog(eventsFile: string): Promise<any[]> {
-  if (!eventsFile) return [];
-  const root = store.getState().app.workspace || '';
-  const norm = (x: string) => x.replace(/\\/g, '/').replace(/\/+$/, '');
-  let rel = '';
-  const nf = norm(eventsFile);
-  const nr = norm(root);
-  if (nr && nf.toLowerCase().startsWith(nr.toLowerCase() + '/')) rel = nf.slice(nr.length + 1);
-  else {
-    const i = nf.toLowerCase().indexOf('.tessera/');
-    if (i >= 0) rel = nf.slice(i);
-  }
-  if (!rel) return [];
+/** Ask the sidecar to compact the current session context now (RPC `compact`). */
+export async function compactContext(): Promise<void> {
   try {
-    const res: any = await host.read(rel);
-    const content = typeof res === 'string' ? res : res && typeof res.content === 'string' ? res.content : '';
-    const out: any[] = [];
-    for (const line of content.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t) continue;
-      try {
-        out.push(JSON.parse(t));
-      } catch {
-        /* skip malformed line */
+    const r = await client.send({ type: 'compact' }, { timeoutMs: 60000 });
+    if (r && r.success && r.data) {
+      if (r.data.compacted) {
+        addToast('success', t('Context compacted — {dropped} messages folded; usage refreshes on the next model call.', { dropped: Number(r.data.dropped_messages) || 0 }));
+      } else {
+        addToast('info', t('Nothing to compact yet.'));
       }
+    } else {
+      addToast('error', t('Compact failed: {error}', { error: (r && r.error) || t('unknown error') }));
     }
-    return out;
-  } catch {
-    return [];
+  } catch (e) {
+    addToast('error', t('Compact failed: {error}', { error: errMsg(e) }));
   }
 }
+
 
 export function setActiveTab(id: string): void {
   store.patchUi({ activeTab: id });
@@ -2050,7 +2036,7 @@ export const controller = {
   terminalDockToSidebar,
   terminalPoll,
   usePrompt,
-  readSubagentLog,
+  compactContext,
   terminalWriteLine,
   terminalSubmit,
   terminalStop,

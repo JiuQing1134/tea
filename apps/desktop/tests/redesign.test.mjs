@@ -77,3 +77,34 @@ test('timeline reset clears subagents and context (new chat)', () => {
   assert.deepEqual(s.subagents, []);
   assert.equal(s.context, null);
 });
+
+test('subagent/event appends pushed child events in order, survives ended, and caps at 200', () => {
+  let s = initialState();
+  s = feed(s, ev(1, 'subagent/started', { call_id: 'c9', task: 't', model: 'm' }));
+  s = feed(s, ev(2, 'subagent/event', { call_id: 'c9', seq: 1, kind: 'step/started', summary: 'step 1' }));
+  s = feed(s, ev(3, 'subagent/event', { call_id: 'c9', seq: 2, kind: 'tool/call', summary: 'read {}' }));
+  assert.equal(s.subagents[0].events.length, 2);
+  assert.equal(s.subagents[0].events[1].kind, 'tool/call');
+  assert.equal(s.subagents[0].events[1].summary, 'read {}');
+  s = feed(s, ev(4, 'subagent/ended', { call_id: 'c9', outcome: 'finished', steps: 2, duration_ms: 100 }));
+  assert.equal(s.subagents.length, 1);
+  assert.equal(s.subagents[0].events.length, 2, 'ended keeps pushed events');
+  assert.equal(s.subagents[0].status, 'finished');
+
+  let t = initialState();
+  t = feed(t, ev(1, 'subagent/started', { call_id: 'cap', task: 't' }));
+  for (let i = 0; i < 205; i++) {
+    t = feed(t, ev(2 + i, 'subagent/event', { call_id: 'cap', seq: i + 1, kind: 'step/started', summary: 's' + i }));
+  }
+  assert.equal(t.subagents[0].events.length, 200);
+  assert.equal(t.subagents[0].events[199].seq, 205);
+});
+
+test('manual context/compacted event renders a readable notice (messages folded)', () => {
+  let s = initialState();
+  s = feed(s, ev(1, 'context/compacted', { manual: true, before_messages: 9, after_messages: 5, dropped_messages: 4, evidence_records: 2, summary_chars: 100, llm_summary: false }));
+  const notice = s.items[s.items.length - 1];
+  assert.equal(notice.kind, 'notice');
+  assert.equal(notice.title, 'Context compacted');
+  assert.equal(notice.detail, '9 → 5 messages · 4 folded · manual');
+});

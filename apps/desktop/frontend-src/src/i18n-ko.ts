@@ -734,4 +734,15 @@ export const KO: Record<string, string> = {
   "MCP tools": "MCP 도구",
   "Messages": "메시지",
   "timeout": "시간 초과",
+
+  // ---- round 13 ----
+  "Compact now": "지금 압축",
+  "Compacting…": "압축 중…",
+  "Context compacted — {dropped} messages folded; usage refreshes on the next model call.": "컨텍스트가 압축되었습니다 — {dropped}개 메시지가 접혔습니다. 사용량은 다음 모델 호출 후 갱신됩니다.",
+  "Nothing to compact yet.": "아직 압축할 내용이 없습니다.",
+  "Compact failed: {error}": "압축 실패: {error}",
+  "Drag to resize · double-click to reset": "드래그하여 크기 조절 · 더블클릭으로 초기화",
+  "Waiting for events…": "이벤트 대기 중…",
+  "Resize sidebar": "사이드바 너비 조절",
+  "Resize right panel": "오른쪽 패널 너비 조절",
 };

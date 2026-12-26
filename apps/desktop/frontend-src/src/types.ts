@@ -217,6 +217,8 @@ export interface SubagentInfo {
   ended_seq?: number;
   started_at?: string | null;
   ended_at?: string | null;
+  /** Child events pushed from the parent log (`subagent/event`), newest last (capped at 200). */
+  events?: Array<{ seq?: number; kind: string; summary: string }>;
 }
 
 /** Latest `context/usage` event: exact provider-reported prompt total + raw category estimates. */

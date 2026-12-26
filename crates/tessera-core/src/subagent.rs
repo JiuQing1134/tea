@@ -64,6 +64,97 @@ impl Default for SubagentConfig {
     }
 }
 
+fn squash_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let one = squash_ws(s);
+    if one.chars().count() <= max {
+        one
+    } else {
+        let mut out: String = one.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// One-line human summary of a child event, forwarded to the parent log as
+/// `subagent/event` so the desktop UI can stream subagent activity without
+/// polling the child's JSONL file.
+fn summarize_child_event(kind: &str, data: &serde_json::Value) -> String {
+    match kind {
+        "message/assistant" => {
+            let blocks: Vec<serde_json::Value> = data
+                .get("blocks")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let texts: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect();
+            if !texts.is_empty() {
+                return clip_chars(&texts.join(" "), 220);
+            }
+            let reasons: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("reasoning"))
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect();
+            if !reasons.is_empty() {
+                return clip_chars(&reasons.join(" "), 220);
+            }
+            let calls: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_call"))
+                .filter_map(|b| b.get("name").and_then(|v| v.as_str()))
+                .collect();
+            clip_chars(&calls.join(", "), 220)
+        }
+        "message/user" => clip_chars(data.get("content").and_then(|v| v.as_str()).unwrap_or(""), 220),
+        "step/started" => {
+            let step = data.get("step").and_then(|v| v.as_u64()).unwrap_or(0);
+            clip_chars(&format!("step {step}"), 80)
+        }
+        "tool/call" => {
+            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+            let args = data.get("args").or_else(|| data.get("arguments")).cloned().unwrap_or(serde_json::Value::Null);
+            let args = serde_json::to_string(&args).unwrap_or_default();
+            clip_chars(&format!("{name} {args}"), 220)
+        }
+        "tool/result" => {
+            let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
+            let preview = data.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+            clip_chars(&format!("{status} {preview}"), 220)
+        }
+        "turn/ended" => {
+            let outcome = data.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
+            let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            clip_chars(format!("{outcome} {msg}").trim(), 220)
+        }
+        "error" => {
+            let msg = data
+                .get("message")
+                .and_then(|v| v.as_str())
+                .or_else(|| data.get("code").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            clip_chars(msg, 220)
+        }
+        "usage/reported" => {
+            let inp = data.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let out = data.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cr = data.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            format!("in {inp} · out {out} · cache {cr}")
+        }
+        _ => {
+            let raw = serde_json::to_string(data).unwrap_or_default();
+            clip_chars(&raw, 160)
+        }
+    }
+}
+
 pub struct SubagentTool {
     provider: Arc<dyn Provider>,
     tools: Vec<Arc<dyn Tool>>,
@@ -201,7 +292,24 @@ impl Tool for SubagentTool {
             Ok(l) => Arc::new(Mutex::new(l)),
             Err(e) => return ToolResult::error(&call.id, format!("subagent: cannot create event log: {e}")),
         };
-        let runner = Runner::new(self.provider.clone(), registry, log.clone(), child_ctx).with_policy(policy);
+        let mut runner = Runner::new(self.provider.clone(), registry, log.clone(), child_ctx).with_policy(policy);
+        // Forward every durable child event to the parent session log as
+        // `subagent/event` (one-line summary) so the UI gets subagent progress
+        // pushed through the normal event stream instead of polling the file.
+        if let Some(forward) = ctx.events.clone() {
+            let call_id_fwd = call.id.clone();
+            runner = runner.with_event_hook(Arc::new(move |seq, kind, data| {
+                forward(
+                    "subagent/event",
+                    json!({
+                        "call_id": call_id_fwd,
+                        "seq": seq,
+                        "kind": kind,
+                        "summary": summarize_child_event(kind, data),
+                    }),
+                );
+            }));
+        }
         let cfg = RunConfig {
             model: self.model.clone(),
             max_output_tokens: None,
@@ -345,12 +453,26 @@ mod tests {
         assert!(!dir.join("pwned.txt").exists(), "read-only child must not write files");
         let captured = emitted.lock().unwrap().clone();
         let kinds: Vec<&str> = captured.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(kinds, vec!["subagent/started", "subagent/ended"], "{kinds:?}");
+        assert_eq!(kinds.first().copied(), Some("subagent/started"), "{kinds:?}");
+        assert_eq!(kinds.last().copied(), Some("subagent/ended"), "{kinds:?}");
+        let forwarded: Vec<&(String, serde_json::Value)> = captured.iter().filter(|(k, _)| k == "subagent/event").collect();
+        assert!(!forwarded.is_empty(), "expected forwarded subagent/event events: {kinds:?}");
+        assert!(kinds[1..kinds.len() - 1].iter().all(|k| *k == "subagent/event"), "only started/event/ended in between: {kinds:?}");
+        for (_, data) in &forwarded {
+            assert_eq!(data["call_id"], "s1");
+            assert!(data["seq"].is_u64() && data["seq"].as_u64().unwrap_or(0) > 0, "{data}");
+            assert!(data["kind"].as_str().map(|k| !k.is_empty()).unwrap_or(false), "{data}");
+            assert!(data["summary"].as_str().map(|k| !k.is_empty()).unwrap_or(false), "{data}");
+        }
+        let forwarded_kinds: Vec<&str> = forwarded.iter().filter_map(|(_, d)| d["kind"].as_str()).collect();
+        assert!(forwarded_kinds.contains(&"step/started"), "{forwarded_kinds:?}");
+        assert!(forwarded_kinds.iter().any(|k| *k == "tool/call" || *k == "tool/result"), "{forwarded_kinds:?}");
+        assert!(forwarded_kinds.contains(&"message/assistant"), "{forwarded_kinds:?}");
         let started_data = &captured[0].1;
         assert_eq!(started_data["call_id"], "s1");
         assert_eq!(started_data["model"], "mock");
         assert_eq!(started_data["depth"], 1);
-        let ended_data = &captured[1].1;
+        let ended_data = &captured.last().unwrap().1;
         for key in ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "requests"] {
             assert!(ended_data[key].is_u64(), "ended event missing numeric {key}: {ended_data}");
         }
@@ -410,13 +532,22 @@ mod tests {
         let r = tool.execute(&call("s-u", "glob things"), &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
         let captured = emitted.lock().unwrap().clone();
-        assert_eq!(captured.len(), 2, "{captured:?}");
-        let started = &captured[0].1;
-        assert_eq!(captured[0].0, "subagent/started");
+        let started_ev = captured.iter().find(|(k, _)| k == "subagent/started").expect("started");
+        let ended_ev = captured.iter().find(|(k, _)| k == "subagent/ended").expect("ended");
+        let started = &started_ev.1;
         assert_eq!(started["model"], "child-model");
         assert_eq!(started["depth"], 1);
-        let ended = &captured[1].1;
-        assert_eq!(captured[1].0, "subagent/ended");
+        let ended = &ended_ev.1;
+        // Child events are forwarded in between started and ended.
+        let fwd_kinds: Vec<&str> = captured
+            .iter()
+            .filter(|(k, _)| k == "subagent/event")
+            .filter_map(|(_, d)| d["kind"].as_str())
+            .collect();
+        assert!(fwd_kinds.contains(&"usage/reported"), "forwarded usage/reported: {fwd_kinds:?}");
+        assert!(fwd_kinds.contains(&"step/started"), "forwarded step/started: {fwd_kinds:?}");
+        let last_kind = captured.last().map(|(k, _)| k.as_str());
+        assert_eq!(last_kind, Some("subagent/ended"), "ended must be last: {captured:?}");
         assert_eq!(ended["outcome"], "finished");
         assert_eq!(ended["input_tokens"], 240);
         assert_eq!(ended["output_tokens"], 60);
@@ -577,6 +708,15 @@ mod tests {
         let started = log.events().iter().find(|e| e.kind == "subagent/started").unwrap();
         assert_eq!(started.data["model"], "mock");
         assert_eq!(started.data["depth"], 1);
+        let forwarded: Vec<&tessera_protocol::Event> = log.events().iter().filter(|e| e.kind == "subagent/event").collect();
+        assert!(!forwarded.is_empty(), "parent log must carry forwarded child events: {kinds:?}");
+        let ended_idx = log.events().iter().position(|e| e.kind == "subagent/ended").unwrap();
+        let first_fwd_idx = log.events().iter().position(|e| e.kind == "subagent/event").unwrap();
+        assert!(first_fwd_idx < ended_idx, "forwarded events must arrive before subagent/ended");
+        for ev in &forwarded {
+            assert_eq!(ev.data["call_id"], "s1");
+            assert!(ev.data["summary"].as_str().map(|v| !v.is_empty()).unwrap_or(false), "{:?}", ev.data);
+        }
         let ended = log.events().iter().find(|e| e.kind == "subagent/ended").unwrap();
         assert_eq!(ended.data["outcome"], "finished");
         assert!(ended.data["steps"].as_u64().unwrap_or(0) >= 1, "{:?}", ended.data);

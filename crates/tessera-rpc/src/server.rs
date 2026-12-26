@@ -485,6 +485,84 @@ impl RpcServer {
                             });
                             active_cancel = Some(cancel);
                         }
+                        RpcCommand::Compact => {
+                            if active_cancel.is_some() {
+                                let _ = out_tx.send(RpcOut::err(id, "compact", "turn already running"));
+                                continue;
+                            }
+                            let prior = {
+                                let log = self.log.lock().unwrap();
+                                tessera_session::resume_state(log.events()).messages
+                            };
+                            let mut msgs: Vec<tessera_protocol::Message> = Vec::with_capacity(prior.len() + 1);
+                            msgs.push(tessera_protocol::Message::system(self.runner.build_system_prompt()));
+                            msgs.extend(prior.iter().cloned());
+                            let task = prior
+                                .iter()
+                                .find(|m| {
+                                    m.role == tessera_protocol::Role::User
+                                        && !m.content.iter().any(|b| matches!(b, tessera_protocol::Block::ToolResult { .. }))
+                                })
+                                .map(|m| m.text())
+                                .unwrap_or_default();
+                            let before = msgs.len();
+                            let cfg = self.config.run_cfg.clone();
+                            match self.runner.compact_messages(&msgs, &task, &cfg).await {
+                                Some((new_messages, result)) => {
+                                    let snapshot: Vec<tessera_protocol::Message> = new_messages
+                                        .into_iter()
+                                        .filter(|m| m.role != tessera_protocol::Role::System)
+                                        .collect();
+                                    let after = snapshot.len();
+                                    let summary_chars = result.summary.chars().count();
+                                    {
+                                        let mut log = self.log.lock().unwrap();
+                                        log.emit(
+                                            "context/compacted",
+                                            serde_json::json!({
+                                                "manual": true,
+                                                "before_messages": before,
+                                                "after_messages": snapshot.len(),
+                                                "dropped_messages": result.dropped_messages,
+                                                "evidence_records": result.evidence.len(),
+                                                "summary_chars": summary_chars,
+                                                "llm_summary": cfg.compaction_llm,
+                                            }),
+                                        );
+                                        let checkpoint = serde_json::to_value(&result.checkpoint).unwrap_or_default();
+                                        log.emit("context/checkpoint", checkpoint);
+                                        log.emit(
+                                            "context/snapshot",
+                                            serde_json::json!({"messages": snapshot, "reason": "manual"}),
+                                        );
+                                    }
+                                    let _ = out_tx.send(RpcOut::ok(
+                                        id,
+                                        "compact",
+                                        Some(serde_json::json!({
+                                            "compacted": true,
+                                            "before_messages": before,
+                                            "after_messages": after,
+                                            "dropped_messages": result.dropped_messages,
+                                            "evidence_records": result.evidence.len(),
+                                            "summary_chars": summary_chars,
+                                            "llm_summary": cfg.compaction_llm,
+                                        })),
+                                    ));
+                                }
+                                None => {
+                                    let _ = out_tx.send(RpcOut::ok(
+                                        id,
+                                        "compact",
+                                        Some(serde_json::json!({
+                                            "compacted": false,
+                                            "reason": "nothing to compact",
+                                            "before_messages": before,
+                                        })),
+                                    ));
+                                }
+                            }
+                        }
                         RpcCommand::Cancel => {
                             let cancelled = if let Some(c) = &active_cancel {
                                 c.cancel();
@@ -1115,6 +1193,139 @@ mod tests {
 
         send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_compact_folds_history_emits_snapshot_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "tessera_rpc_compact_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Seed a long single-turn history: task message + 8 assistant(tool_call)/tool_result rounds + final answer.
+        let mut seeded = EventLog::new("ses_compact_rpc");
+        seeded.emit(
+            "session/created",
+            serde_json::json!({"cwd": dir.display().to_string(), "model": "mock", "provider": "mock"}),
+        );
+        seeded.emit("message/user", serde_json::json!({"content": "fix the build"}));
+        for i in 0..8 {
+            let call_id = format!("c{i}");
+            let args = serde_json::json!({"path": format!("src/f{i}.rs")});
+            seeded.emit(
+                "message/assistant",
+                serde_json::json!({
+                    "blocks": [
+                        {"type": "text", "text": format!("step {i}")},
+                        {"type": "tool_call", "id": call_id, "name": "read", "arguments": args}
+                    ],
+                    "usage": {"input_tokens": 100 + i, "output_tokens": 5},
+                    "stop_reason": "tool_calls"
+                }),
+            );
+            seeded.emit("tool/call", serde_json::json!({"call_id": call_id, "name": "read", "args": args}));
+            let res = tessera_protocol::ToolResult::ok(call_id.clone(), format!("contents of f{i}.rs"));
+            seeded.emit("tool/result", serde_json::to_value(res).unwrap());
+        }
+        seeded.emit(
+            "message/assistant",
+            serde_json::json!({"blocks": [{"type": "text", "text": "done"}], "usage": {"input_tokens": 200, "output_tokens": 2}}),
+        );
+        seeded.emit("turn/ended", serde_json::json!({"outcome": "finished", "text": "done"}));
+        let before_msgs = tessera_session::derive_messages(seeded.events()).len();
+        assert!(before_msgs >= 16, "seeded history should be long: {before_msgs}");
+        let log = Arc::new(Mutex::new(seeded));
+
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![]));
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let cfg = RpcConfig {
+            workspace: dir.clone(),
+            provider_name: "mock".into(),
+            policy_mode: PolicyMode::FullAccess,
+            run_cfg: RunConfig::new("mock"),
+            verify_commands: vec![],
+            diagnostics: None,
+            policy_rules: vec![],
+            grant_sink: None,
+            hooks: None,
+            verifier_model: None,
+            subagent: None,
+            task_max_concurrent: 3,
+        };
+        let server = RpcServer::new(cfg, provider, registry, log.clone());
+        let (client, server_io) = tokio::io::duplex(256 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let handle = tokio::spawn(async move {
+            server.run(sr, sw).await.unwrap();
+        });
+        let (cr, mut cw) = tokio::io::split(client);
+        let mut lines = BufReader::new(cr).lines();
+
+        send(&mut cw, r#"{"id":"c1","type":"compact"}"#).await;
+        let mut pushed: Vec<Value> = Vec::new();
+        let resp = loop {
+            let v = read_json(&mut lines).await;
+            if v["type"] == "event" {
+                pushed.push(v["event"].clone());
+            }
+            if v["type"] == "response" && v["id"] == "c1" {
+                break v;
+            }
+        };
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(resp["data"]["compacted"], true, "{resp}");
+        let dropped = resp["data"]["dropped_messages"].as_u64().unwrap_or(0);
+        let before = resp["data"]["before_messages"].as_u64().unwrap_or(0) as usize;
+        let after = resp["data"]["after_messages"].as_u64().unwrap_or(0) as usize;
+        assert!(dropped > 0, "expected dropped messages: {resp}");
+        assert!(after < before, "after {after} should be < before {before}");
+        assert_eq!(resp["data"]["llm_summary"], false, "{resp}");
+        let _ = &pushed; // events may also arrive on the tick after the response
+
+        let evs: Vec<tessera_protocol::Event> = log.lock().unwrap().events().to_vec();
+        let comp = evs.iter().find(|e| e.kind == "context/compacted").expect("context/compacted");
+        assert_eq!(comp.data["manual"], true, "{:?}", comp.data);
+        assert_eq!(comp.data["dropped_messages"], dropped);
+        assert!(evs.iter().any(|e| e.kind == "context/checkpoint"), "context/checkpoint");
+        let snap_ev = evs.iter().find(|e| e.kind == "context/snapshot").expect("context/snapshot");
+        assert_eq!(snap_ev.data["reason"], "manual");
+        let snap_msgs = snap_ev.data["messages"].as_array().expect("snapshot messages");
+        assert_eq!(snap_msgs.len(), after);
+        assert!(snap_msgs.iter().all(|m| m["role"] != "system"), "snapshot strips system messages");
+        // Projection resumes from the compacted snapshot (summary kept, fewer messages).
+        let projected = tessera_session::derive_messages(&evs);
+        assert_eq!(projected.len(), after, "projection must equal the snapshot size");
+        assert!(projected.iter().all(|m| m.role != tessera_protocol::Role::System));
+        assert!(
+            projected[0]
+                .content
+                .iter()
+                .any(|b| matches!(b, tessera_protocol::Block::Text { text } if text.contains("[compacted]"))),
+            "compacted summary kept in the task message: {:?}",
+            projected[0]
+        );
+
+        // Nothing left to drop: the second compact is a no-op.
+        send(&mut cw, r#"{"id":"c2","type":"compact"}"#).await;
+        let resp2 = loop {
+            let v = read_json(&mut lines).await;
+            if v["type"] == "response" && v["id"] == "c2" {
+                break v;
+            }
+        };
+        assert_eq!(resp2["success"], true, "{resp2}");
+        assert_eq!(resp2["data"]["compacted"], false, "{resp2}");
+        assert_eq!(resp2["data"]["reason"], "nothing to compact", "{resp2}");
+
+        // The compacted history survives into the next prompt as the prior conversation.
+        send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

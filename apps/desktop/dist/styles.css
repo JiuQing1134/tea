@@ -6020,3 +6020,20 @@ button.td-prompt-label:hover {
 .suggestion-chip { padding: 6px 11px; font-size: 12px; }
 .welcome-hint { margin-top: 10px; font-size: 12px; }
 .mock-note { margin-top: 10px; font-size: 11.5px; padding: 5px 10px; }
+
+/* ------------------------------------------------------------------ round 13: resizable panels + compact button (2026-12-26) */
+.shell { position: relative; }
+.shell.has-side-w { --side-w: var(--side-w-user); }
+.shell.has-right-w { --right-w: var(--right-w-user); }
+.shell.sidebar-closed { --side-w: 0px; }
+.shell.right-closed { --right-w: 0px; }
+body.panel-resizing { user-select: none; cursor: col-resize; }
+body.panel-resizing iframe { pointer-events: none; }
+.panel-resizer { position: absolute; top: 0; bottom: 26px; width: 7px; z-index: 44; cursor: col-resize; touch-action: none; }
+.panel-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; transition: background 0.12s ease; }
+.panel-resizer:hover::after, .panel-resizer.dragging::after { background: var(--primary, #2f8bff); }
+.resizer-side { left: calc(52px + var(--side-w) - 4px); }
+.resizer-right { right: calc(var(--right-w) - 4px); }
+.shell.sidebar-closed .resizer-side, .shell.right-closed .resizer-right { display: none; }
+.ctx-pop-head-actions { display: inline-flex; align-items: center; gap: 4px; }
+.ctx-compact-btn { height: 24px; padding: 0 8px; font-size: 11.5px; }

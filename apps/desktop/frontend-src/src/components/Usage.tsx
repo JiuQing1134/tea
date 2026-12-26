@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../store';
+import { controller } from '../controller';
 import { fmtTokens } from '../logic';
 import { t } from '../i18n';
 import { CloseIcon } from '../icons';
@@ -45,6 +46,7 @@ function computeCats(ctx: ContextUsage | null): { cats: Cat[]; total: number; ra
 const ContextPopover = memo(function ContextPopover({ onClose }: { onClose: () => void }) {
   const ctx = useStore((s) => s.app.context);
   const model = useStore((s) => s.app.modelName || s.ui.options.model || '');
+  const [compacting, setCompacting] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -73,9 +75,27 @@ const ContextPopover = memo(function ContextPopover({ onClose }: { onClose: () =
     <div className="ctx-pop" id="context-pop" data-popover="context-usage" ref={ref}>
       <div className="ctx-pop-head">
         <span className="ctx-pop-title">{t('Context usage')}</span>
-        <button type="button" className="icon-btn" data-action="context-pop-close" onClick={onClose} aria-label={t('Close')}>
-          <CloseIcon size={13} />
-        </button>
+        <span className="ctx-pop-head-actions">
+          <button
+            type="button"
+            className="btn small ctx-compact-btn"
+            data-action="context-compact"
+            disabled={compacting}
+            onClick={async () => {
+              setCompacting(true);
+              try {
+                await controller.compactContext();
+              } finally {
+                setCompacting(false);
+              }
+            }}
+          >
+            {compacting ? t('Compacting…') : t('Compact now')}
+          </button>
+          <button type="button" className="icon-btn" data-action="context-pop-close" onClick={onClose} aria-label={t('Close')}>
+            <CloseIcon size={13} />
+          </button>
+        </span>
       </div>
       {!ctx || total <= 0 ? (
         <div className="empty-note small">{t('No context usage yet — it appears after the first model call.')}</div>

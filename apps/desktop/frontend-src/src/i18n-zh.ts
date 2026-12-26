@@ -736,4 +736,15 @@ export const ZH: Record<string, string> = {
   "MCP tools": "MCP 工具",
   "Messages": "消息",
   "timeout": "超时",
+
+  // ---- round 13 ----
+  "Compact now": "立即压缩",
+  "Compacting…": "正在压缩…",
+  "Context compacted — {dropped} messages folded; usage refreshes on the next model call.": "上下文已压缩 — 折叠了 {dropped} 条消息；用量将在下次模型调用后刷新。",
+  "Nothing to compact yet.": "暂无可压缩的内容。",
+  "Compact failed: {error}": "压缩失败：{error}",
+  "Drag to resize · double-click to reset": "拖动调整宽度 · 双击恢复默认",
+  "Waiting for events…": "等待事件…",
+  "Resize sidebar": "调整侧栏宽度",
+  "Resize right panel": "调整右侧面板宽度",
 };

@@ -734,4 +734,15 @@ export const FR: Record<string, string> = {
   "MCP tools": "Outils MCP",
   "Messages": "Messages",
   "timeout": "délai dépassé",
+
+  // ---- round 13 ----
+  "Compact now": "Compacter maintenant",
+  "Compacting…": "Compactage…",
+  "Context compacted — {dropped} messages folded; usage refreshes on the next model call.": "Contexte compacté — {dropped} messages repliés ; l'utilisation se met à jour après le prochain appel au modèle.",
+  "Nothing to compact yet.": "Rien à compacter pour l'instant.",
+  "Compact failed: {error}": "Échec du compactage : {error}",
+  "Drag to resize · double-click to reset": "Glisser pour redimensionner · double-clic pour réinitialiser",
+  "Waiting for events…": "En attente d'événements…",
+  "Resize sidebar": "Redimensionner la barre latérale",
+  "Resize right panel": "Redimensionner le panneau de droite",
 };

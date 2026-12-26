@@ -535,6 +535,10 @@ impl RunOutcome {
 /// Transient streaming hook: `(step, kind, delta)` where kind is "text" or "reasoning".
 pub type DeltaHook = Arc<dyn Fn(u32, &str, &str) + Send + Sync>;
 
+/// Fired after every durable event is appended: `(seq, kind, data)`.
+/// Used to forward child (subagent) events to the parent session log in real time.
+pub type EventHook = Arc<dyn Fn(u64, &str, &serde_json::Value) + Send + Sync>;
+
 pub struct Runner {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
@@ -544,6 +548,7 @@ pub struct Runner {
     verifier: Option<Arc<dyn Verifier>>,
     approver: Option<Arc<dyn ApprovalHandler>>,
     delta_hook: Option<DeltaHook>,
+    event_hook: Option<EventHook>,
     diagnostics: Option<Arc<dyn DiagnosticsProvider>>,
     grant_sink: Option<Arc<dyn GrantSink>>,
     hooks: Option<Arc<dyn HookRunner>>,
@@ -576,6 +581,7 @@ impl Runner {
             verifier: None,
             approver: None,
             delta_hook: None,
+            event_hook: None,
             diagnostics: None,
             grant_sink: None,
             hooks: None,
@@ -605,6 +611,12 @@ impl Runner {
     /// Install a transient streaming-delta hook (RPC `stream_delta`).
     pub fn with_delta_hook(mut self, hook: DeltaHook) -> Self {
         self.delta_hook = Some(hook);
+        self
+    }
+
+    /// Attach a hook called after every durable event is appended (seq, kind, raw data).
+    pub fn with_event_hook(mut self, hook: EventHook) -> Self {
+        self.event_hook = Some(hook);
         self
     }
 
@@ -671,8 +683,13 @@ impl Runner {
     }
 
     pub fn emit(&self, kind: &str, data: serde_json::Value) {
+        let mut seq = 0u64;
         if let Ok(mut log) = self.events.lock() {
-            log.emit(kind, data);
+            let ev = log.emit(kind, data.clone());
+            seq = ev.seq;
+        }
+        if let Some(hook) = &self.event_hook {
+            hook(seq, kind, &data);
         }
     }
 
@@ -828,6 +845,18 @@ impl Runner {
             }
         }
         Some((result.messages.clone(), result))
+    }
+
+    /// Manual compaction entry point (RPC `compact`): deterministic compaction with
+    /// the optional LLM narrative summary. `Some((new_messages, result))` when
+    /// something was folded; `None` when the history is already short enough.
+    pub async fn compact_messages(
+        &self,
+        messages: &[Message],
+        task: &str,
+        cfg: &RunConfig,
+    ) -> Option<(Vec<Message>, tessera_context::compact::CompactionResult)> {
+        self.compact_with_optional_llm(messages, task, cfg).await
     }
 
     async fn call_summarizer(&self, model: &str, task: &str, transcript: &str) -> Result<String, String> {
@@ -1097,6 +1126,8 @@ impl Runner {
                             }),
                         );
                         self.emit("context/checkpoint", checkpoint);
+                        let snapshot: Vec<Message> = messages.iter().filter(|m| m.role != Role::System).cloned().collect();
+                        self.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "auto"}));
                     }
                 }
             }
@@ -1136,6 +1167,8 @@ impl Runner {
                                     }),
                                 );
                                 self.emit("context/checkpoint", checkpoint);
+                                let snapshot: Vec<Message> = messages.iter().filter(|m| m.role != Role::System).cloned().collect();
+                                self.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "overflow"}));
                                 continue;
                             }
                         }
@@ -4766,6 +4799,14 @@ mod tests {
             assert_eq!(comp.data["llm_summary"], true);
             let cp = log.events().iter().find(|e| e.kind == "context/checkpoint").expect("checkpoint");
             assert!(!cp.data["exact_identifiers"].as_array().unwrap().is_empty());
+            let snap = log.events().iter().find(|e| e.kind == "context/snapshot").expect("context/snapshot");
+            let snap_msgs = snap.data["messages"].as_array().expect("snapshot messages array");
+            assert!(!snap_msgs.is_empty(), "snapshot must carry the compacted history");
+            assert!(snap_msgs.iter().all(|m| m["role"] != "system"), "snapshot strips the system prompt");
+            assert!(
+                snap_msgs.iter().any(|m| serde_json::to_string(m).unwrap_or_default().contains("[compacted]")),
+                "snapshot keeps the compacted summary"
+            );
         }
 
         // (b) Summarizer failure: deterministic fallback, turn still finishes.

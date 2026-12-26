@@ -76,6 +76,19 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                 });
             }
             "turn/ended" => flush_pending(&mut messages, &mut pending),
+            // Manual or automatic compaction committed a compacted history
+            // (summary + kept recent messages): replace everything projected so far.
+            "context/snapshot" => {
+                flush_pending(&mut messages, &mut pending);
+                if let Some(parsed) = e
+                    .data
+                    .get("messages")
+                    .and_then(|v| serde_json::from_value::<Vec<Message>>(v.clone()).ok())
+                {
+                    messages = parsed.into_iter().filter(|m| m.role != Role::System).collect();
+                    call_names.clear();
+                }
+            }
             _ => {}
         }
     }
@@ -203,5 +216,51 @@ mod tests {
         assert_ne!(forked[0].id, events[0].id);
         let msgs = derive_messages(&forked);
         assert_eq!(msgs.len(), 2); // user + assistant (no tool result yet)
+    }
+
+    #[test]
+    fn derive_messages_honours_context_snapshot_and_folds_later_events() {
+        let mut log = EventLog::new("ses_snap");
+        log.emit("message/user", serde_json::json!({"content": "old task"}));
+        log.emit(
+            "message/assistant",
+            serde_json::json!({"blocks": [{"type": "text", "text": "old answer"}], "usage": {"input_tokens": 5, "output_tokens": 1}}),
+        );
+        log.emit("message/user", serde_json::json!({"content": "second turn"}));
+        log.emit(
+            "message/assistant",
+            serde_json::json!({"blocks": [{"type": "text", "text": "second answer"}], "usage": {"input_tokens": 6, "output_tokens": 1}}),
+        );
+        assert_eq!(derive_messages(log.events()).len(), 4);
+        // Snapshot: a compacted history (task message carrying the [compacted] summary + kept recent answer).
+        let snapshot = vec![
+            Message {
+                role: Role::User,
+                content: vec![Block::text("old task\n[compacted] 2 earlier messages folded"), Block::text("summary body")],
+                usage: None,
+            },
+            Message::assistant(vec![Block::text("kept recent answer")]),
+        ];
+        log.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "manual"}));
+        let msgs = derive_messages(log.events());
+        assert_eq!(msgs.len(), 2, "snapshot replaces everything before it: {msgs:?}");
+        assert!(msgs[0].text().contains("[compacted]"), "{:?}", msgs[0]);
+        assert_eq!(msgs[1].text(), "kept recent answer");
+        // A system message inside a snapshot is stripped.
+        let with_sys = vec![Message::system("sys"), Message::user("task after sys snapshot")];
+        log.emit("context/snapshot", serde_json::json!({"messages": with_sys, "reason": "manual"}));
+        let msgs = derive_messages(log.events());
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, Role::User);
+        // Events after the snapshot keep folding on top.
+        log.emit("message/user", serde_json::json!({"content": "next ask"}));
+        log.emit(
+            "message/assistant",
+            serde_json::json!({"blocks": [{"type": "text", "text": "next answer"}], "usage": {"input_tokens": 7, "output_tokens": 1}}),
+        );
+        let msgs = derive_messages(log.events());
+        assert_eq!(msgs.len(), 3, "{msgs:?}");
+        assert_eq!(msgs[1].text(), "next ask");
+        assert_eq!(msgs[2].text(), "next answer");
     }
 }

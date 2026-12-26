@@ -6,6 +6,7 @@ import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/Chat';
 import { Composer } from './components/Composer';
 import { TerminalPanel } from './components/TerminalPanel';
+import { PanelResizers } from './components/Resizer';
 import { FileTab } from './components/FileTab';
 import { RightPanel } from './components/RightPanel';
 import { StatusBar } from './components/StatusBar';
@@ -129,6 +130,7 @@ export function App() {
       <aside className="rightpanel" id="right-panel" hidden={!rightOpen}>
         <RightPanel />
       </aside>
+      <PanelResizers />
       <SettingsOverlay />
       <ItemModal />
       <div id="modal-root">

@@ -734,4 +734,15 @@ export const RU: Record<string, string> = {
   "MCP tools": "Инструменты MCP",
   "Messages": "Сообщения",
   "timeout": "таймаут",
+
+  // ---- round 13 ----
+  "Compact now": "Сжать сейчас",
+  "Compacting…": "Сжатие…",
+  "Context compacted — {dropped} messages folded; usage refreshes on the next model call.": "Контекст сжат — свёрнуто сообщений: {dropped}; использование обновится после следующего вызова модели.",
+  "Nothing to compact yet.": "Пока нечего сжимать.",
+  "Compact failed: {error}": "Ошибка сжатия: {error}",
+  "Drag to resize · double-click to reset": "Потяните для изменения ширины · двойной клик — сброс",
+  "Waiting for events…": "Ожидание событий…",
+  "Resize sidebar": "Изменить ширину боковой панели",
+  "Resize right panel": "Изменить ширину правой панели",
 };

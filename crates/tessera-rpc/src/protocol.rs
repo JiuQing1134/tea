@@ -22,6 +22,8 @@ pub enum RpcCommand {
     Prompt {
         text: String,
     },
+    /// Immediately compact the current session history (manual Context "Compact" button).
+    Compact,
     Cancel,
     ApprovalResponse {
         request_id: String,

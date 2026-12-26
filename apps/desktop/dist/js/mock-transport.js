@@ -222,6 +222,24 @@ export class MockTransport {
         this._respond(id, 'cancel', true, { cancelled: was });
         break;
       }
+      case 'compact': {
+        if (this.activeTurn) {
+          this._respond(id, 'compact', false, undefined, 'turn already running');
+          break;
+        }
+        const total = this.events.filter((e) => e.type === 'message/user' || e.type === 'message/assistant').length;
+        const msgs = Math.max(0, total - (this._compactDrop || 0));
+        if (msgs <= 3) {
+          this._respond(id, 'compact', true, { compacted: false, reason: 'nothing to compact', before_messages: msgs });
+          break;
+        }
+        const dropped = Math.max(1, Math.floor(msgs / 2));
+        this._compactDrop = (this._compactDrop || 0) + dropped;
+        this._event('context/compacted', { manual: true, before_messages: msgs, after_messages: msgs - dropped, dropped_messages: dropped, evidence_records: 1, summary_chars: 120, llm_summary: false });
+        this._event('context/checkpoint', { goal: 'demo', pending_asks: [], in_progress: [], next: [], done: ['compact (demo)'], decisions: [], constraints: [], exact_identifiers: [], unverified: [] });
+        this._respond(id, 'compact', true, { compacted: true, before_messages: msgs, after_messages: msgs - dropped, dropped_messages: dropped, evidence_records: 1, summary_chars: 120, llm_summary: false });
+        break;
+      }
       case 'approval_response': {
         const rid = cmd.request_id;
         const resolve = this._approvals.get(rid);
@@ -805,6 +823,20 @@ export class MockTransport {
       // Demo data for the composer's subagents chip + live-events panel.
       const sid = `call_sub_${++this._callCounter}`;
       this._event('subagent/started', { call_id: sid, task: input.slice(0, 160), model: this.model, max_steps: 6, read_only: true, timeout_ms: 60000, depth: 1 });
+      const childEvents = [
+        { kind: 'step/started', summary: 'step 1' },
+        { kind: 'tool/call', summary: 'read {"path":"README.md"}' },
+        { kind: 'tool/result', summary: 'ok # Tessera Demo Workspace…' },
+        { kind: 'message/assistant', summary: 'The README describes a tiny sample Rust project.' },
+        { kind: 'step/started', summary: 'step 2' },
+        { kind: 'turn/ended', summary: 'finished' },
+      ];
+      childEvents.forEach((ev, i) => {
+        setTimeout(() => {
+          if (this._closed) return;
+          this._event('subagent/event', { call_id: sid, seq: i + 1, kind: ev.kind, summary: ev.summary });
+        }, 100 * (i + 1));
+      });
       setTimeout(() => {
         if (this._closed) return;
         this._event('subagent/ended', {

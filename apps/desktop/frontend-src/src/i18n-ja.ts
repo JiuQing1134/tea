@@ -735,4 +735,15 @@ export const JA: Record<string, string> = {
   "MCP tools": "MCP ツール",
   "Messages": "メッセージ",
   "timeout": "タイムアウト",
+
+  // ---- round 13 ----
+  "Compact now": "今すぐコンパクト",
+  "Compacting…": "コンパクト中…",
+  "Context compacted — {dropped} messages folded; usage refreshes on the next model call.": "コンテキストを圧縮しました — {dropped} 件のメッセージを要約に畳み込みました。使用量は次のモデル呼び出し後に更新されます。",
+  "Nothing to compact yet.": "まだ圧縮できる内容がありません。",
+  "Compact failed: {error}": "コンパクトに失敗しました: {error}",
+  "Drag to resize · double-click to reset": "ドラッグでサイズ変更 · ダブルクリックでリセット",
+  "Waiting for events…": "イベントを待機中…",
+  "Resize sidebar": "サイドバーの幅を調整",
+  "Resize right panel": "右パネルの幅を調整",
 };

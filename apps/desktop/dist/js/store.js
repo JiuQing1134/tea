@@ -453,6 +453,20 @@ export function applyEvent(state, ev) {
       };
       break;
     }
+    case 'subagent/event': {
+      // Child event pushed from the parent log (`subagent/event`); keep the last 200 per subagent.
+      const id = String(d.call_id ?? '');
+      if (!id) break;
+      const prev = next.subagents.find((x) => x.call_id === id);
+      const base = prev || { call_id: id, task: '', status: 'running' };
+      const item = { seq: Number(d.seq) || 0, kind: String(d.kind ?? ''), summary: String(d.summary ?? '') };
+      const entry = { ...base, events: [...(base.events || []), item].slice(-200) };
+      next = {
+        ...next,
+        subagents: prev ? next.subagents.map((x) => (x.call_id === id ? entry : x)) : [...next.subagents, entry],
+      };
+      break;
+    }
     case 'subagent/ended': {
       const id = String(d.call_id ?? '');
       if (!id) break;
@@ -553,7 +567,9 @@ export function applyEvent(state, ev) {
           'Context compacted',
           d.before_tokens !== undefined
             ? `${d.before_tokens} → ${d.after_tokens} tokens`
-            : JSON.stringify(d),
+            : d.before_messages !== undefined
+              ? `${d.before_messages} → ${d.after_messages !== undefined ? d.after_messages : Math.max(0, (Number(d.before_messages) || 0) - (Number(d.dropped_messages) || 0))} messages · ${d.dropped_messages ?? 0} folded${d.manual ? ' · manual' : ''}`
+              : JSON.stringify(d),
         ),
       };
       break;

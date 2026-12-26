@@ -1,6 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../store';
-import { controller } from '../controller';
 import { fmtDuration, fmtTokens } from '../logic';
 import { t, tp } from '../i18n';
 import { BranchIcon, ChevronRightIcon, CloseIcon } from '../icons';
@@ -24,51 +23,9 @@ function subTokens(s: SubagentInfo): string {
   return t('in {n}', { n: fmtTokens(inp) }) + ' · ' + t('out {n}', { n: fmtTokens(out) });
 }
 
-function eventSummary(ev: any): string {
-  const d = ev && ev.data && typeof ev.data === 'object' ? ev.data : {};
-  if (ev.type === 'message/assistant') {
-    const blocks = Array.isArray(d.blocks) ? d.blocks : [];
-    const text = blocks.filter((b: any) => b && b.type === 'text').map((b: any) => b.text).join(' ');
-    if (text) return text.replace(/\s+/g, ' ').slice(0, 140);
-  }
-  if (ev.type === 'tool/call') return `${d.name || 'tool'} ${JSON.stringify(d.arguments || {}).slice(0, 110)}`;
-  if (ev.type === 'tool/result') return `${d.name || 'tool'} · ${String(d.status || 'ok')} ${String(d.preview || '').replace(/\s+/g, ' ').slice(0, 90)}`;
-  try {
-    return JSON.stringify(d).slice(0, 140);
-  } catch {
-    return '';
-  }
-}
-
 const SubagentDetail = memo(function SubagentDetail({ sub, onBack }: { sub: SubagentInfo; onBack: () => void }) {
-  const [events, setEvents] = useState<any[]>([]);
-  const [note, setNote] = useState('');
-  const [nonce, setNonce] = useState(0);
-  const file = sub.events_file || '';
   const running = sub.status === 'running';
-
-  useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const load = async () => {
-      if (!file) {
-        if (!cancelled) setNote(t('No events recorded.'));
-        return;
-      }
-      const list = await controller.readSubagentLog(file);
-      if (cancelled) return;
-      setEvents(list);
-      setNote(list.length ? '' : t('No events recorded.'));
-      if (running) timer = setTimeout(load, 1000);
-    };
-    void load();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [file, running, nonce]);
-
-  const shown = events.slice(-80);
+  const shown = (sub.events || []).slice(-80);
   return (
     <div className="sub-detail" data-subagent-detail={sub.call_id}>
       <div className="sub-detail-head">
@@ -79,9 +36,6 @@ const SubagentDetail = memo(function SubagentDetail({ sub, onBack }: { sub: Suba
           {running ? <span className="spinner small" /> : null}
           {subStatusText(sub)}
         </span>
-        <button type="button" className="icon-btn" title={t('Reload events')} onClick={() => setNonce((n) => n + 1)}>
-          ↻
-        </button>
       </div>
       <div className="sub-detail-task">{sub.task || t('(no prompt recorded)')}</div>
       <div className="sub-detail-meta">
@@ -95,19 +49,19 @@ const SubagentDetail = memo(function SubagentDetail({ sub, onBack }: { sub: Suba
       {shown.length ? (
         <div className="sub-events">
           {shown.map((ev, i) => (
-            <div className="sub-event" key={i} data-event-type={ev.type}>
+            <div className="sub-event" key={i} data-event-type={ev.kind}>
               <span className="sub-event-seq">#{ev.seq}</span>
-              <span className="sub-event-type">{ev.type}</span>
-              <span className="sub-event-sum">{eventSummary(ev)}</span>
+              <span className="sub-event-type">{ev.kind}</span>
+              <span className="sub-event-sum">{ev.summary}</span>
             </div>
           ))}
         </div>
       ) : (
-        <div className="empty-note small">{note || t('No events recorded.')}</div>
+        <div className="empty-note small">{running ? t('Waiting for events…') : t('No events recorded.')}</div>
       )}
-      {file ? (
-        <div className="sub-detail-file" title={file}>
-          {file}
+      {sub.events_file ? (
+        <div className="sub-detail-file" title={sub.events_file}>
+          {sub.events_file}
         </div>
       ) : null}
     </div>
