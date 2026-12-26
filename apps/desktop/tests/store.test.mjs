@@ -302,3 +302,42 @@ test('rpc/exit and timeline/reset clean transient state', () => {
   assert.equal(s.sessionId, null);
   assert.deepEqual(s.items, []);
 });
+
+test('context/edit from the model-managed context tool becomes an info notice', () => {
+  let s = initialState();
+  s = feed(
+    s,
+    eventRec(1, 'context/edit', {
+      action: 'drop',
+      from: 2,
+      to: 3,
+      messages: 2,
+      tokens_before_est: 5000,
+      tokens_after_est: 1200,
+      tokens_saved_est: 3800,
+      source: 'model',
+      call_id: 'c2',
+    }),
+  );
+  let notice = s.items.find((i) => i.kind === 'notice');
+  assert.ok(notice, 'drop notice expected');
+  assert.equal(notice.title, 'Context edited by model');
+  assert.match(notice.detail, /#2–#3 \(2 message\(s\)\) dropped · ~3800 tokens saved/);
+
+  s = feed(
+    s,
+    eventRec(2, 'context/edit', {
+      action: 'replace',
+      from: 1,
+      to: 3,
+      messages: 3,
+      summary_chars: 50,
+      tokens_saved_est: 900,
+      source: 'model',
+      call_id: 'c3',
+    }),
+  );
+  const replace = s.items.filter((i) => i.kind === 'notice').pop();
+  assert.equal(replace.title, 'Context edited by model');
+  assert.match(replace.detail, /#1–#3 \(3 message\(s\)\) replaced by a 50-char summary · ~900 tokens saved/);
+});

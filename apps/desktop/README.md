@@ -435,3 +435,24 @@ bash scripts/test-host.sh                                       # 14 个 host �
 - **响应式缩放排查（用户反馈“浏览器缩小但界面不缩”）**：实测真实浏览器窗口缩放（通过 CDP `Emulation.setDeviceMetricsOverride({width:0,height:0,deviceScaleFactor:0,mobile:false})` 解除 Playwright 的固定视口覆盖，再用 `Browser.setWindowBounds` 依次设窗口 1280/1000/820/640/460）：页面 `innerWidth` 随窗口变化（1267/987/807/627/502），左栏 212→200→(自动收起)0、右栏 280→250→(自动收起)0、主区宽度 723→485→755→575→450、输入框 675→437→735→555→430，全部 0 横向溢出；<860px 时两抽屉自动关闭并以浮层打开，Settings 单列。根因是测试所用 Playwright Chrome 窗口之前被 `browser_resize` 固定了页面视口（`innerWidth` 恒为 900/1440 而真实窗口 `outerWidth` 已变），并非应用本身不响应式；已在测试浏览器解除视口固定（`innerWidth` 跟随 `outerWidth`）。桌面安装版窗口仍按 `tauri.conf.json` 最小 1000×640。
 - **安装版 CDP 冒烟**：静默覆盖安装到 `D:\Applications\Tessera`（`tessera-desktop.exe` 37,954,018 B、`tessera.exe` 34,664,261 B）；启动窗口约 1.09s 出现（黑框修复仍生效）；打开 Settings 显示 5 个主题按钮 → 切「护眼绿」后 `data-theme=green`、`localStorage=green`、`body` 背景 `rgb(230,240,228)`、`--canvas=#e6f0e4`、`--primary=#2f7d4f`、`aria-pressed=护眼绿`、0 溢出 → 切回「默认」恢复 `#f7f9fc`；截图 `round15/installed-r15-green.png`、`installed-r15.png`。
 - **安装包**：重建 `Tessera_0.1.0_x64-setup.exe` **12,270,438 B / 11.70 MiB**，SHA256 `3a2b24e6933474486e09bb47a75c3df5755e5db81cb659129b8f2013e298d186`；独立 CLI 不变（34,664,261 B，SHA256 `a989f79c…`）。
+
+## 第十六轮（2026-12-26）：借鉴 microsoft/FreeHand（模型选择器价格与上下文窗口 / 会话内切换模型 / 上下文编辑通知 / 会话导出）
+
+来源：`microsoft/FreeHand`（MIT，`51617ce`，v0.2.0 Preview）审计见 `HARNESS-ANALYSIS.md` §26；本轮桌面端改动：
+
+- **模型选择器（`frontend-src/src/components/Composer.tsx` `ModelPicker`、`pricing.ts`、`controller.ts`）**
+  - `pricing.ts`：`ModelPricing.contextWindow?`（deepseek-flash / deepseek-v4-pro `128000`、mock-agent `32000`）、`contextWindowFor(model)`、`fmtTokensShort(n)`（32000 → `32k`，1000000 → `1M`）。
+  - 弹层新增 `.mp-price`（`data-model-price`）：`价格行`（`Price / 1M tokens (CNY): in ¥… · cache read ¥… · cache write ¥… · out ¥…`；中文界面显示「参考价（元 / 百万 tokens）：输入 ¥… · 缓存读 ¥… · 缓存写 ¥… · 输出 ¥…」；未知模型如 Anthropic 默认模型不显示）+ `data-model-context`（`上下文窗口: 128k`）；切换服务商 / 模型即更新。
+  - 所选与当前会话不同（`differs`）时：提示改为 `当前会话使用 {active}。`（`data-model-pending`），按钮两枚：**应用到此会话**（`data-action="model-apply-session"`，`data-apply-target` 为当前模型）与 **新建对话**（`data-action="model-new-chat"`）。
+  - `controller.applyModelToSession()`（导出到 `controller`）：未连接 / 无会话 → toast 警告；`app.busy` → toast「请等当前回合结束后再切换模型。」并返回；否则 `await startSession({ resume: sid })`——以**同一 session id** 重启 sidecar，`get_state` 返回新 `provider` / `model`，`events/hydrate` 恢复完整历史；成功后 toast「已在本会话切换到 {model}」。失败路径由 `startSession` 负责 toast 与错误状态。
+- **上下文编辑通知（`dist/js/store.js`）**：`case 'context/edit'` → info 通知 `Context edited by model`，detail：drop 为 `#a–#b (n message(s)) dropped · ~X tokens saved`，replace 为 `#a–#b (n message(s)) replaced by a k-char summary · ~X tokens saved`（`tests/store.test.mjs` 新增断言）。
+- **样式（`dist/styles.css` 末尾 `round 16` 段）**：`.mp-price` / `.mp-price-line` / `.mp-ctx` / `.mp-note-actions`；`.mp-note` 改用主题变量 `--warning` / `--warning-soft` / `--border`（五套护眼主题下颜色协调）。
+- **i18n**：`Current session uses {active}. Changes apply to a new session.` 替换为 `Current session uses {active}.`；新增 5 键（价格行、`Apply to this session`、`Switched to {model} in this session`、等待回合提示、先开始会话提示）×6 词典（各 760 条；字面 `t()` 键 0 缺失、占位符一致；中文译文：`应用到此会话`、`已在本会话切换到 {model}`、`参考价（元 / 百万 tokens）：输入 ¥{input} · 缓存读 ¥{cacheRead} · 缓存写 ¥{cacheWrite} · 输出 ¥{output}` 等）。
+- **验证**：typecheck 0；node **65/65**（`store.test.mjs` +1）；Playwright mock 与安装版 CDP 实测见 `RELEASE.md` 第十六轮行；截图 `.playwright-mcp/round16/`：
+  - `r16-01-mock-price.png`（mock-agent：输入 ¥1 / 缓存读 ¥0.25 / 缓存写 ¥1 / 输出 ¥4，上下文窗口 32k）
+  - `r16-02-deepseek-price.png`（DeepSeek：2 / 0.5 / 2 / 8，128k；Anthropic 未知模型无价格行）
+  - `r16-03-pending-two-actions.png`（改 `mock-2` 后待应用提示 + 「应用到此会话 / 新建对话」）
+  - `r16-04-applied-to-session.png`（浏览器 mock：点击应用 → `Mock · mock-2`，toast「已在本会话切换到 mock-2」）
+  - `r16-05-session-export.png` + `r16-session-export.html`（CLI `sessions export` 生成的单文件 HTML）
+  - `r16-06..08-installed-*.png` + `r16-desktop-session-export.html`（安装版真实 sidecar：同一 session 恢复、历史保留、安装版 CLI 导出真实桌面会话）
+- **局限**：`应用到此会话` 依赖 sidecar 重启恢复（旧进程内后台 shell job / 调试会话不保留；运行中回合会拒绝）；浏览器 mock 恢复只显示固定种子历史；参考价为手工维护的 CNY 参考价，未知模型不显示；上下文 chip 在恢复后要等下一次模型调用才刷新（原有行为）。

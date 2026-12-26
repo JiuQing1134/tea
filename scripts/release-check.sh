@@ -50,6 +50,16 @@ SMOKE_OUT="$( cd "$TMPD/ws" && "$BIN" doctor )"
 grep -q "sandbox:" <<<"$SMOKE_OUT"
 SMOKE_OUT="$( cd "$TMPD/ws" && printf 'hello\n/status\n/quit\n' | "$BIN" tui --provider mock --no-plan --no-verify )"
 grep -q "\[finished" <<<"$SMOKE_OUT"
+# sessions export: self-contained offline HTML for the newest session.
+SMOKE_OUT="$( cd "$TMPD/ws" && "$BIN" sessions list --json )"
+SID="$( printf '%s' "$SMOKE_OUT" | python -c "import json,sys; rows=[r for r in json.load(sys.stdin) if r.get('first_prompt')]; print(rows[0]['session'] if rows else '')" )"
+if [ -z "$SID" ]; then echo "sessions list: no session with a prompt found"; exit 1; fi
+SMOKE_OUT="$( cd "$TMPD/ws" && "$BIN" sessions export "$SID" --json )"
+grep -q '"out"' <<<"$SMOKE_OUT"
+grep -q "<!doctype html>" "$TMPD/ws/.tessera/exports/$SID.html"
+grep -q "Tessera session export" "$TMPD/ws/.tessera/exports/$SID.html"
+if grep -q "<script" "$TMPD/ws/.tessera/exports/$SID.html"; then echo "export must not contain scripts"; exit 1; fi
+echo "sessions export: ok ($SID)"
 ( cd "$TMPD/ws" && "$BIN" ab --provider mock --json | python -c "import json,sys; d=json.load(sys.stdin); assert len(d['arms'])==28 and d['repeat']==1 and d['paired']['pairs']==14 and d['paired']['both_fail']==14, d" )
 set +e
 ( cd "$TMPD/ws" && env -u DEEPSEEK_API_KEY -u TESSERA_API_KEY -u OPENAI_API_KEY "$BIN" ab --provider deepseek >/dev/null 2>&1 )

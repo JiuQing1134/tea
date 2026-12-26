@@ -21,9 +21,9 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 ### Agent Harness（Rust 内核）
 
 - **多 provider**：DeepSeek（`deepseek-flash` / `deepseek-v4-pro`）主适配，另支持 OpenAI-compatible、Anthropic Messages API 与 Mock；`preset = fast | balanced | ultimate | custom` 角色预设；DeepSeek 余额查询（`tessera balance`）。
-- **上下文工程**：缓存稳定的分层 system prompt（L0 静态 → L1 `AGENTS.md` → L1.5 `.tessera/MEMORY.md` → L2 skills 索引 → L3 易变尾部）；token 估算 + usage 校准；结构化压缩（9 段 checkpoint + 证据账本 + 可选 LLM 摘要），支持自动压缩（`auto` / `overflow`）与手动立即压缩（RPC `compact`），`context/snapshot` 让压缩结果跨轮持久。
-- **会话**：只追加事件日志 `events.jsonl`（`replay` 崩溃恢复、孤儿工具调用标记）；`sessions list / show / fork / rewind / search`；桌面端会话右键菜单 Fork / Rewind。
-- **工具集**：`read` / `write` / `edit` / `apply_patch`（V4A 多文件补丁，先全量校验再落盘，失败回滚）/ `revert`（pre-image 快照）/ `read_handle` / `glob` / `grep` / `shell`（超时杀进程树、输出脱敏、`background=true` 后台任务）+ `job` / `verify` / `memory` / `skill` / `todo` / `web_fetch` / `office_read | create | edit | check` / `debug` / `subagent`。
+- **上下文工程**：缓存稳定的分层 system prompt（L0 静态 → L1 `AGENTS.md` → L1.5 `.tessera/MEMORY.md` → L2 skills 索引 → L3 易变尾部）；token 估算 + usage 校准；结构化压缩（9 段 checkpoint + 证据账本 + 可选 LLM 摘要），支持自动压缩（`auto` / `overflow`）与手动立即压缩（RPC `compact`），`context/snapshot` 让压缩结果跨轮持久；**模型自管上下文**（借鉴 microsoft/FreeHand 的 editable transcript）：`context` 工具让模型 `view` 自己的消息窗口（1-based 编号 / 估算 tokens / 预览 / 受保护标记），用 `drop` 或 `replace`（附摘要）删改旧消息——当前回合受保护、工具调用与结果必须成对编辑、drop 后须保留用户指令，内核二次校验后生效并落 `context/edit` + `context/snapshot{reason:"model"}`，跨 resume / fork 持久。
+- **会话**：只追加事件日志 `events.jsonl`（`replay` 崩溃恢复、孤儿工具调用标记）；`sessions list / show / fork / rewind / export / search`（`export` 输出单文件、离线、自包含、无脚本的 HTML 会话报告，本地链接只保留文字）；桌面端会话右键菜单 Fork / Rewind。
+- **工具集**：`read` / `write` / `edit` / `apply_patch`（V4A 多文件补丁，先全量校验再落盘，失败回滚）/ `revert`（pre-image 快照）/ `read_handle` / `glob` / `grep` / `shell`（超时杀进程树、输出脱敏、`background=true` 后台任务）+ `job` / `verify` / `memory` / `skill` / `todo` / `web_fetch` / `office_read | create | edit | check` / `debug` / `subagent` / `context`（模型自管上下文：`view` / `drop` / `replace`）。
 - **完成门禁与自动验证**：改过文件后 harness 自动调用 `verify`（自动探测 Rust / Python / C / C++ 的 build / test 计划），失败输出回灌模型继续修（每轮 ≤2 次）；另有 `[verify gate]`、可选 LLM verifier 角色、引用存在性检查、scope 审计与循环守卫。
 - **权限与审批**：`full-access` / `workspace-write` / `read-only` 三档策略；`[[permissions]]` 规则（allow / ask / deny、`exact`、优先级）；shell 静态解析（危险命令 Deny、动态 / 不可逆 Ask）；测试 / 断言文件写入强制审批；交互审批（once / session / always / deny + feedback）；`approvals.toml` 持久化授权与 TTL；不可记忆请求降级。
 - **安全（prompt injection 防护）**：外部内容（`web_fetch`、MCP、命中注入特征的文件读取）包裹不可信信封并触发 **taint**，后续副作用工具升级为一次性审批；注入检测覆盖覆盖式短语、Unicode 双向 / 标签 / 零宽字符与 base64 混淆；`taint status | clear`；工具结果写入日志 / 上下文前做 secret 脱敏。
@@ -43,7 +43,7 @@ Tauri 2 host（Rust）+ React 19 / TypeScript（strict）+ esbuild + CodeMirror 
 
 - **布局（Goose 式左侧栏）**：52px 活动栏（Search / Changes / Files / Debug / Skills / Prompts / Plugins / Settings）+ 可拖拽调宽并记忆的左侧栏（默认 212px，范围 168–340）：**会话列表常驻下方，功能视图（搜索 / Changes / 文件树 / Debug / Skills / Prompts / Plugins）展开在上方**，再次点击当前功能图标（或 Chat 开关）即可收起功能视图；顶部栏有左右面板开关与终端开关；右侧栏（Items / Activity + 底部终端 dock，默认收起，范围 220–420）**各标签统一宽度**；无窗口底部状态栏；折叠状态与面板宽度本地持久化，双击拖拽手柄复位；窄屏（< 860px）左右抽屉改为浮层覆盖，聊天与输入框始终占满宽度。
 - **聊天**：流式回答、推理折叠、工具卡、Plan / Verify / Outcome 卡、每条回答统计脚注（输入 / 输出 / 缓存命中% / tok/s / 耗时 / 估算费用）、紧凑欢迎页。
-- **Composer（一行底栏）**：输入框内部底栏集成 Chat / Task 模式、工作区 chip（最近工作区切换）、上下文用量环 + Context usage 弹层（精确总量 + 估算分类 + 「立即压缩」按钮）、子代理 chip（实时事件列表与详情，有子代理时出现）、活动任务 chip；**右下角模型按钮显示当前 `厂商 · 模型`**，点开一行切换厂商与模型（OpenAI-compatible / Anthropic 时才多一行 Base URL，并显示当前策略与「全部设置…」入口）；策略、上下文窗口、Planner 预处理、停止前验证门禁在 **Settings → 新会话设置**；未连接时发送消息自动启动会话；`@` 文件引用。
+- **Composer（一行底栏）**：输入框内部底栏集成 Chat / Task 模式、工作区 chip（最近工作区切换）、上下文用量环 + Context usage 弹层（精确总量 + 估算分类 + 「立即压缩」按钮）、子代理 chip（实时事件列表与详情，有子代理时出现）、活动任务 chip；**右下角模型按钮显示当前 `厂商 · 模型`**，点开一行切换厂商与模型（OpenAI-compatible / Anthropic 时才多一行 Base URL，并显示当前策略与「全部设置…」入口；下方显示所选模型的参考价（元 / 百万 tokens：输入 / 缓存读 / 缓存写 / 输出）与上下文窗口；所选与当前会话不同时提供 **应用到此会话**（以同一会话恢复并切换模型）与 **新建对话**）；策略、上下文窗口、Planner 预处理、停止前验证门禁在 **Settings → 新会话设置**；未连接时发送消息自动启动会话；`@` 文件引用。
 - **会话**：左侧栏下方的紧凑单行会话列表（标题 + 时间）+ 新建对话按钮 + 右键菜单（恢复 / Fork… / Rewind… / 复制 session id）；会话历史搜索。
 - **编辑器**：CodeMirror 6（语法高亮、补全、搜索、折叠、`Mod-s` 保存、跳转行列）、文件树、Problems / Events / Output、Office 文件结构预览（docx / pptx / xlsx）。
 - **终端**：右侧面板底部终端 dock 或编辑器终端标签双形态（同一持久 shell 不重启）；PowerShell / cmd；`Ctrl` + 反引号键或顶栏终端图标切换；拖拽调高 dock。**不是 PTY**（行式 stdin / stdout，仅 Windows host）。
@@ -61,7 +61,7 @@ Tauri 2 host（Rust）+ React 19 / TypeScript（strict）+ esbuild + CodeMirror 
 | `tessera run` | 无头运行单个任务（`--json` 输出 NDJSON 事件；`--provider` / `--model` / `--policy-mode` / `--resume` 等） |
 | `tessera tui` | 全屏 ratatui TUI（非 TTY 自动回退行式） |
 | `tessera rpc` | JSONL RPC 控制面（桌面端入口） |
-| `tessera sessions` | `list / show / fork / rewind / search` |
+| `tessera sessions` | `list / show / fork / rewind / export / search`（`export` 单文件离线 HTML 会话报告） |
 | `tessera item` / `tessera task` | 编排 Items / Tasks（`dispatch / list / show / cancel / pause / steer / cleanup / diff`） |
 | `tessera debug` | DAP 调试（debugpy / lldb-dap） |
 | `tessera search` | `files / content / symbols` 快速搜索 |
@@ -229,7 +229,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第十五轮）：Rust workspace **374** 用例、`tessera-eval` **21/21**、前端 `node --test` **64/64**、host **16/16**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`）。
+- 最近一次全量验证（第十六轮）：Rust workspace **388** 用例（core 90 / tools 64 / cli 36）、`tessera-eval` **21/21**、前端 `node --test` **65/65**、host **16/16**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`，CLI 冒烟含 `sessions export`）。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
 
@@ -243,6 +243,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 - 沙箱：Windows lowbox 只限制写入且默认关闭（opt-in）；macOS Seatbelt 仅单测、未真机验证；Linux bwrap / Landlock 在 WSL 验证；hooks 与桌面终端不走沙箱。
 - MCP OAuth 的机密客户端 / 公网 HTTPS IdP / 真实浏览器拉起未实测；stdio 子进程仅做环境变量白名单，不是文件系统隔离。
 - 调试面板变量只展开一层；未做列断点 / hitCondition / logpoint / 监视表达式持久化；多会话为 host 内存态。
+- 模型自管上下文 `context` 工具只编辑模型可见的消息范围（系统提示不可改；当前回合受保护；每步最多一次编辑；节省 tokens 为估算；被删消息仍留在事件日志中，仅通过 `context/snapshot` 改变后续投影）；桌面模型选择器的参考价为手工维护的 CNY 参考值（未知模型不显示价格）；「应用到此会话」以同一会话 id 重启 sidecar 恢复（历史保留，旧进程内后台 job / 调试会话不保留，运行中的回合会拒绝切换）；`sessions export` 为静态页面（不含子代理子日志）。
 - 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [apps/desktop/README.md](apps/desktop/README.md)。
 
 ## 文档

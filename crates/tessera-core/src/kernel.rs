@@ -20,10 +20,12 @@ use tessera_protocol::{
     Message, Role, ToolCall, ToolResult, ToolStatus, Usage,
 };
 use tessera_tools::tool::{ToolCtx, ToolRegistry};
+use tessera_tools::context::{validate_context_edit, ContextOp, ContextView};
 use tokio_util::sync::CancellationToken;
 
 pub const SYSTEM_PROMPT: &str = "You are Tessera, a reliable coding agent. Use tools to inspect and change files. \
-Read before editing. Prefer the cheapest sufficient tool. Never claim a tool action succeeded unless a tool result proves it.";
+Read before editing. Prefer the cheapest sufficient tool. Never claim a tool action succeeded unless a tool result proves it. \
+When older tool output or stale discussion clutters your context, use the context tool to view, drop, or replace parts of your own context.";
 
 const MAX_MODEL_RETRIES: u32 = 3;
 const RETRY_BASE_MS: u64 = 500;
@@ -203,8 +205,33 @@ fn evaluate_call_base(policy: &PolicyEngine, call: &ToolCall) -> Decision {
                 policy.check("memory.write", "project")
             }
         }
+        // Model-managed context (round 16, FreeHand borrow): inspecting and
+        // curating the in-flight message history is in-memory only — no file,
+        // shell or network access — so it is allowed in every policy mode.
+        "context" => Decision {
+            effect: Effect::Allow,
+            reason: "context: model-managed conversation context (no file or shell access)".into(),
+            matched_rule: None,
+            rememberable: true,
+        },
         other => policy.check(&format!("tool.{other}"), other),
     }
+}
+
+/// Build the model-visible view of the conversation (system prompt excluded)
+/// handed to the `context` tool for one model step.
+fn context_view_for(messages: &[Message], context_window: Option<u64>) -> ContextView {
+    let visible: Vec<Message> = messages
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .cloned()
+        .collect();
+    ContextView::build(
+        &visible,
+        context_window,
+        &|m| estimate_messages_tokens(std::slice::from_ref(m)),
+        None,
+    )
 }
 
 /// Combine two policy decisions for a multi-file operation: the stricter
@@ -1625,6 +1652,9 @@ impl Runner {
                 );
             }
 
+            // Round 16: attach a fresh view of the conversation window and an
+            // edit queue for the `context` tool (model-managed context).
+            let context_ops: Arc<Mutex<Vec<ContextOp>>> = Arc::new(Mutex::new(Vec::new()));
             let ctx = ToolCtx {
                 cancel: cancel.clone(),
                 events: Some({
@@ -1635,6 +1665,8 @@ impl Runner {
                         }
                     })
                 }),
+                context_state: Some(Arc::new(Mutex::new(context_view_for(&messages, cfg.context_window)))),
+                context_ops: Some(context_ops.clone()),
                 ..self.ctx.clone()
             };
             // Policy gate (fail-closed): Deny and Ask both become a `Denied`
@@ -2195,6 +2227,96 @@ impl Runner {
                 }
             }
             messages.push(Message::user_blocks(tool_blocks));
+
+            // Model-managed context (round 16, FreeHand borrow): the `context`
+            // tool queued at most one validated edit for this step. Apply it to
+            // the in-flight history (never touches disk), log `context/edit` and
+            // persist the curated history as a `context/snapshot` so resume and
+            // fork replay the same window. The next model call sees the edit.
+            let queued: Vec<ContextOp> = context_ops
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if let Some(op) = queued.into_iter().next() {
+                let (action, from, to, summary, call_id) = match &op {
+                    ContextOp::Drop { from, to, call_id } => {
+                        ("drop", *from, *to, None, call_id.clone())
+                    }
+                    ContextOp::Replace { from, to, summary, call_id } => {
+                        ("replace", *from, *to, Some(summary.clone()), call_id.clone())
+                    }
+                };
+                let current_view = context_view_for(&messages, cfg.context_window);
+                if let Err(err) = validate_context_edit(&current_view, from, to, summary.as_deref()) {
+                    self.emit(
+                        "error",
+                        serde_json::json!({
+                            "scope": "context",
+                            "code": "edit_rejected",
+                            "message": format!("context edit #{from}–#{to} rejected: {err}"),
+                        }),
+                    );
+                } else {
+                    let positions: Vec<usize> = messages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.role != Role::System)
+                        .map(|(i, _)| i)
+                        .collect();
+                    match (positions.get(from.saturating_sub(1)), positions.get(to.saturating_sub(1))) {
+                        (Some(&start), Some(&end)) if start <= end => {
+                            let tokens_before = estimate_messages_tokens(&messages);
+                            let removed = to - from + 1;
+                            match &op {
+                                ContextOp::Drop { .. } => {
+                                    messages.drain(start..=end);
+                                }
+                                ContextOp::Replace { summary, .. } => {
+                                    messages.splice(
+                                        start..=end,
+                                        [Message::user(format!("[context edit] {}", summary.trim()))],
+                                    );
+                                }
+                            }
+                            let tokens_after = estimate_messages_tokens(&messages);
+                            let mut data = serde_json::json!({
+                                "action": action,
+                                "from": from,
+                                "to": to,
+                                "messages": removed,
+                                "tokens_before_est": tokens_before,
+                                "tokens_after_est": tokens_after,
+                                "tokens_saved_est": tokens_before.saturating_sub(tokens_after),
+                                "source": "model",
+                                "call_id": call_id,
+                            });
+                            if let ContextOp::Replace { summary, .. } = &op {
+                                data["summary_chars"] = serde_json::json!(summary.trim().chars().count());
+                            }
+                            self.emit("context/edit", data);
+                            let snapshot: Vec<Message> = messages
+                                .iter()
+                                .filter(|m| m.role != Role::System)
+                                .cloned()
+                                .collect();
+                            self.emit(
+                                "context/snapshot",
+                                serde_json::json!({"messages": snapshot, "reason": "model"}),
+                            );
+                        }
+                        _ => {
+                            self.emit(
+                                "error",
+                                serde_json::json!({
+                                    "scope": "context",
+                                    "code": "edit_rejected",
+                                    "message": format!("context edit #{from}–#{to} rejected: range no longer maps to messages"),
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
 
             // Language-server diagnostics for files mutated in this step.
             // Emitted for the Problems panel; error diagnostics are fed back
@@ -4899,5 +5021,216 @@ mod tests {
         cancel.cancel();
         let out = r.run_turn("x", &RunConfig::new("mock"), cancel).await;
         assert!(matches!(out, RunOutcome::Cancelled));
+    }
+
+    // ---- round 16: model-managed context (`context` tool, FreeHand borrow) ----
+
+    #[test]
+    fn default_registry_includes_context_tool() {
+        let dir = temp_dir("ctx_registry");
+        let reg = tessera_tools::default_registry(dir.join("artifacts"));
+        let names = reg.names();
+        assert!(names.contains(&"context".to_string()), "{names:?}");
+        let spec = reg.get("context").unwrap().spec();
+        assert!(spec.read_only && !spec.parallel_safe && !spec.irreversible);
+        assert_eq!(spec.schema["required"], serde_json::json!(["action"]));
+    }
+
+    #[tokio::test]
+    async fn context_tool_view_lists_messages_and_protects_current_turn() {
+        let dir = temp_dir("ctx_view");
+        let script = vec![
+            MockProvider::text("first answer"),
+            MockProvider::tool_call("c1", "context", serde_json::json!({"action": "view"})),
+            MockProvider::text("done"),
+        ];
+        let (r, log) = runner(script, &dir);
+        let cfg = RunConfig::new("mock");
+        let out = r.run_turn("remember the magic word pineapple", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        let history = tessera_session::derive_messages(&log.lock().unwrap().events().to_vec());
+        let out = r.resume_turn(history, "what did I say?", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        let events = log.lock().unwrap().events().to_vec();
+        let tr = events
+            .iter()
+            .find(|e| e.kind == "tool/result" && e.data["call_id"] == "c1")
+            .expect("context tool result");
+        let preview = tr.data["preview"].as_str().unwrap_or("");
+        assert!(preview.contains("Context: 4 message(s)"), "{preview}");
+        assert!(preview.contains("#1 "), "{preview}");
+        assert!(preview.contains("pineapple"), "{preview}");
+        assert!(preview.contains("[protected]"), "{preview}");
+        assert!(preview.contains("Protected (current turn): #4–#4"), "{preview}");
+        assert!(preview.contains("Editable: #1–#3"), "{preview}");
+        assert!(tr.data["status"] == "ok", "{}", tr.data["status"]);
+        // A pure view never edits the context.
+        assert!(events.iter().all(|e| e.kind != "context/edit"));
+    }
+
+    #[tokio::test]
+    async fn context_tool_drop_applies_to_next_model_call_and_persists() {
+        let dir = temp_dir("ctx_drop");
+        std::fs::write(dir.join("hello.txt"), "hello tessera secret body\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("r1", "read", serde_json::json!({"path": "hello.txt"})),
+            MockProvider::tool_call("c2", "context", serde_json::json!({"action": "drop", "from": 2, "to": 3})),
+            MockProvider::text("done"),
+        ];
+        let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> =
+            Arc::new(RecordingProvider { inner: MockProvider::new(script), seen: seen.clone() });
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_ctx_drop")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let cfg = RunConfig::new("mock");
+        let out = r.run_turn("remember the magic word pineapple", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
+
+        let flat = |m: &Message| -> String {
+            m.content
+                .iter()
+                .map(|b| match b {
+                    Block::Text { text } => text.clone(),
+                    Block::Reasoning { text, .. } => text.clone(),
+                    Block::ToolCall { name, arguments, .. } => format!("{name}{arguments}"),
+                    Block::ToolResult { content, .. } => {
+                        content.iter().filter_map(|c| c.as_text()).collect::<Vec<_>>().join("")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "three model calls expected");
+        assert!(flat(&seen[1][0]).len() > 0 && seen[1].len() == 4, "request 2 has user+call+result");
+        let second = &seen[1];
+        assert!(flat(&second[3]).contains("hello tessera"), "tool result visible before the edit");
+        let third = &seen[2];
+        assert_eq!(third.len(), 4, "system + user task + context call + context result: {third:#?}");
+        assert_eq!(third[0].role, Role::System);
+        let joined = third.iter().map(&flat).collect::<Vec<_>>().join("\n---\n");
+        assert!(!joined.contains("hello tessera secret body"), "dropped tool result must not reach the next call");
+        assert!(joined.contains("remember the magic word pineapple"), "task kept: {joined}");
+        assert!(joined.contains("context: dropped messages #2–#3"), "{joined}");
+
+        let events = log.lock().unwrap().events().to_vec();
+        let edit = events.iter().find(|e| e.kind == "context/edit").expect("context/edit event");
+        assert_eq!(edit.data["action"], "drop");
+        assert_eq!(edit.data["from"], 2);
+        assert_eq!(edit.data["to"], 3);
+        assert_eq!(edit.data["messages"], 2);
+        assert_eq!(edit.data["source"], "model");
+        assert_eq!(edit.data["call_id"], "c2");
+        assert!(edit.data["tokens_saved_est"].as_u64().unwrap() > 0, "{:?}", edit.data);
+        let snap = events
+            .iter()
+            .find(|e| e.kind == "context/snapshot" && e.data["reason"] == "model")
+            .expect("context/snapshot reason=model");
+        let snap_len = snap.data["messages"].as_array().unwrap().len();
+        assert_eq!(snap_len, 3, "curated history: user task + context call + context result");
+        // Persisted history: derive_messages replays the snapshot, then the final reply.
+        let derived = tessera_session::derive_messages(&events);
+        assert_eq!(derived.len(), 4, "{derived:#?}");
+        assert!(flat(&derived[0]).contains("pineapple"));
+        assert!(!derived.iter().any(|m| flat(m).contains("hello tessera secret body")));
+        assert_eq!(flat(derived.last().unwrap()), "done");
+    }
+
+    #[tokio::test]
+    async fn context_tool_rejects_protected_range() {
+        let dir = temp_dir("ctx_protected");
+        let script = vec![
+            MockProvider::text("first answer"),
+            MockProvider::tool_call("c1", "context", serde_json::json!({"action": "drop", "from": 3, "to": 4})),
+            MockProvider::text("second answer"),
+        ];
+        let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> =
+            Arc::new(RecordingProvider { inner: MockProvider::new(script), seen: seen.clone() });
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_ctx_protected")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let cfg = RunConfig::new("mock");
+        let _ = r.run_turn("first question", &cfg, CancellationToken::new()).await;
+        let history = tessera_session::derive_messages(&log.lock().unwrap().events().to_vec());
+        let out = r.resume_turn(history, "second question", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "second answer"), "{out:?}");
+        let events = log.lock().unwrap().events().to_vec();
+        let tr = events
+            .iter()
+            .find(|e| e.kind == "tool/result" && e.data["call_id"] == "c1")
+            .expect("context tool result");
+        assert_eq!(tr.data["status"], "error", "{}", tr.data);
+        let preview = tr.data["preview"].as_str().unwrap_or("");
+        assert!(preview.contains("protected"), "expected protected-range rejection: {preview}");
+        assert!(events.iter().all(|e| e.kind != "context/edit"), "no edit may be logged");
+        assert!(events.iter().all(|e| !(e.kind == "context/snapshot" && e.data["reason"] == "model")));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[2].len(), 6, "history unchanged after rejected edit");
+    }
+
+    #[tokio::test]
+    async fn context_tool_replace_inserts_summary() {
+        let dir = temp_dir("ctx_replace");
+        std::fs::write(dir.join("notes.txt"), "groceries: apples, pears\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("r1", "read", serde_json::json!({"path": "notes.txt"})),
+            MockProvider::tool_call(
+                "c2",
+                "context",
+                serde_json::json!({"action": "replace", "from": 1, "to": 3, "summary": "Task was to read notes.txt; it is a grocery list."}),
+            ),
+            MockProvider::text("done"),
+        ];
+        let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> =
+            Arc::new(RecordingProvider { inner: MockProvider::new(script), seen: seen.clone() });
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_ctx_replace")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let out = r.run_turn("read the notes file and summarise it", &RunConfig::new("mock"), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
+        let seen = seen.lock().unwrap();
+        let third = &seen[2];
+        assert_eq!(third.len(), 4, "system + summary + context call + context result: {third:#?}");
+        let summary_msg = &third[1];
+        assert_eq!(summary_msg.role, Role::User);
+        assert_eq!(
+            summary_msg.text(),
+            "[context edit] Task was to read notes.txt; it is a grocery list."
+        );
+        let flat = |m: &Message| -> String {
+            m.content
+                .iter()
+                .map(|b| match b {
+                    Block::Text { text } => text.clone(),
+                    Block::Reasoning { text, .. } => text.clone(),
+                    Block::ToolCall { name, arguments, .. } => format!("{name}{arguments}"),
+                    Block::ToolResult { content, .. } => {
+                        content.iter().filter_map(|c| c.as_text()).collect::<Vec<_>>().join("")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let joined = third.iter().map(&flat).collect::<Vec<_>>().join("\n---\n");
+        assert!(!joined.contains("groceries: apples, pears"), "replaced messages leave the context");
+        assert!(joined.contains("[context edit] Task was to read notes.txt"));
+        let events = log.lock().unwrap().events().to_vec();
+        let edit = events.iter().find(|e| e.kind == "context/edit").expect("context/edit event");
+        assert_eq!(edit.data["action"], "replace");
+        assert_eq!(edit.data["messages"], 3);
+        assert_eq!(
+            edit.data["summary_chars"].as_u64(),
+            Some("Task was to read notes.txt; it is a grocery list.".chars().count() as u64)
+        );
+        assert!(edit.data["tokens_saved_est"].as_u64().unwrap() > 0, "{:?}", edit.data);
+        let derived = tessera_session::derive_messages(&events);
+        assert!(derived.iter().any(|m| m.text().starts_with("[context edit] Task was to read notes.txt")));
+        assert!(!derived.iter().any(|m| flat(m).contains("apples, pears")));
     }
 }

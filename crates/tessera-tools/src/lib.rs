@@ -1,4 +1,5 @@
 pub mod artifact;
+pub mod context;
 pub mod debug;
 pub mod edit;
 pub mod glob;
@@ -20,6 +21,7 @@ pub mod web_fetch;
 pub mod write;
 
 pub use artifact::{ArtifactStore, ReadHandleTool};
+pub use context::{ContextEntry, ContextOp, ContextTool, ContextView};
 pub use debug::{DapRegistry, DebugTool};
 pub use edit::EditTool;
 pub use glob::GlobTool;
@@ -66,5 +68,6 @@ pub fn default_registry(artifact_dir: impl Into<std::path::PathBuf>) -> ToolRegi
     reg.register(Arc::new(JobTool));
     reg.register(Arc::new(WebFetchTool::default()));
     reg.register(Arc::new(DebugTool));
+    reg.register(Arc::new(ContextTool));
     reg
 }

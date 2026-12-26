@@ -36,6 +36,12 @@ pub struct ToolCtx {
     pub subagent_depth: u32,
     /// Live DAP debug sessions (shared across turns of one session).
     pub debug: Arc<crate::debug::DapRegistry>,
+    /// Model-managed context: read-only view of the current conversation window,
+    /// attached by the kernel for each model step (`None` outside the agent loop).
+    pub context_state: Option<Arc<Mutex<crate::context::ContextView>>>,
+    /// Model-managed context: edits queued by the `context` tool during a step;
+    /// the kernel drains and applies them before the next model call.
+    pub context_ops: Option<Arc<Mutex<Vec<crate::context::ContextOp>>>>,
 }
 
 impl ToolCtx {
@@ -51,6 +57,8 @@ impl ToolCtx {
             jobs: Arc::new(JobRegistry::new()),
             subagent_depth: 0,
             debug: Arc::new(crate::debug::DapRegistry::new()),
+            context_state: None,
+            context_ops: None,
         }
     }
 

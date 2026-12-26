@@ -14,6 +14,7 @@ import {
   HistoryIcon,
 } from '../icons';
 import { defaultModelForProvider, isActiveTaskStatus, policyLabel, providerDisplay, taskStatusMeta } from '../util';
+import { contextWindowFor, fmtTokensShort, pricingFor } from '../pricing';
 import type { ComposerMode, StartOptions, Task } from '../types';
 import { t } from '../i18n';
 import { ContextChip } from './Usage';
@@ -301,6 +302,11 @@ const ModelPicker = memo(function ModelPicker() {
   const needsBaseUrl = o.provider === 'openai-compatible' || o.provider === 'anthropic';
   const differs = connected && (o.provider !== activeProvider || selModel !== activeModel);
   const policy = connected ? policyMode || o.policy_mode : o.policy_mode;
+  const pricing = pricingFor(selModel);
+  const ctxWindow = contextWindowFor(selModel);
+  // The session that "Apply to this session" resumes: the live one, or a pending resume target.
+  const applyTarget = connected ? modelName || activeModel : '';
+  const canApply = connected && !!activeProvider;
 
   return (
     <span className="composer-toolbar-item model-picker-wrap" ref={ref}>
@@ -365,24 +371,57 @@ const ModelPicker = memo(function ModelPicker() {
               onChange={(e) => controller.setOption('base_url', e.target.value)}
             />
           ) : null}
+          {pricing ? (
+            <div className="mp-price" data-model-price>
+              <span className="mp-price-line">
+                {t('Price / 1M tokens (CNY): in ¥{input} · cache read ¥{cacheRead} · cache write ¥{cacheWrite} · out ¥{output}', {
+                  input: String(pricing.input),
+                  cacheRead: String(pricing.cacheRead),
+                  cacheWrite: String(pricing.cacheWrite),
+                  output: String(pricing.output),
+                })}
+              </span>
+              {ctxWindow ? (
+                <span className="mp-ctx" data-model-context>
+                  {t('Context window')}: {fmtTokensShort(ctxWindow)}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           {differs ? (
             <div className="mp-note" data-model-pending>
               <span>
-                {t('Current session uses {active}. Changes apply to a new session.', {
+                {t('Current session uses {active}.', {
                   active: `${providerDisplay(activeProvider)} · ${activeModel}`,
                 })}
               </span>
-              <button
-                type="button"
-                className="btn small"
-                data-action="model-new-chat"
-                onClick={() => {
-                  setOpen(false);
-                  void controller.newChat();
-                }}
-              >
-                {t('New chat')}
-              </button>
+              <div className="mp-note-actions">
+                <button
+                  type="button"
+                  className="btn small primary"
+                  data-action="model-apply-session"
+                  data-apply-target={applyTarget}
+                  disabled={!canApply}
+                  title={t('Apply to this session')}
+                  onClick={() => {
+                    setOpen(false);
+                    void controller.applyModelToSession();
+                  }}
+                >
+                  {t('Apply to this session')}
+                </button>
+                <button
+                  type="button"
+                  className="btn small"
+                  data-action="model-new-chat"
+                  onClick={() => {
+                    setOpen(false);
+                    void controller.newChat();
+                  }}
+                >
+                  {t('New chat')}
+                </button>
+              </div>
             </div>
           ) : null}
           <div className="mp-foot">

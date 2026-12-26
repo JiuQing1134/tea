@@ -814,6 +814,7 @@ pub enum SessionsAction {
     Show { session: String, json: bool },
     Fork { session: String, upto: u64, json: bool },
     Rewind { session: String, to: u64, json: bool },
+    Export { session: String, out: Option<PathBuf>, json: bool },
 }
 
 pub struct SessionsArgs {
@@ -1159,6 +1160,42 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
         }
         SessionsAction::Rewind { session, to, json } => {
             branch_session(&cwd, &session, to, "rewound", json)
+        }
+        SessionsAction::Export { session, out, json } => {
+            let path = resolve_session_path(&cwd, &session)?;
+            let log = EventLog::replay(&path)?;
+            let html = crate::export::render_session_html(&log.session_id, log.events());
+            let out_path = match out {
+                Some(p) if p.is_absolute() => p,
+                Some(p) => cwd.join(p),
+                None => cwd
+                    .join(".tessera/exports")
+                    .join(format!("{}.html", crate::export::safe_export_name(&log.session_id, &session))),
+            };
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&out_path, &html)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "session": log.session_id,
+                        "events": log.events().len(),
+                        "out": out_path.display().to_string(),
+                        "bytes": html.len(),
+                    })
+                );
+            } else {
+                println!(
+                    "exported session {} ({} events) -> {} ({} bytes)",
+                    log.session_id,
+                    log.events().len(),
+                    out_path.display(),
+                    html.len()
+                );
+            }
+            Ok(0)
         }
     }
 }

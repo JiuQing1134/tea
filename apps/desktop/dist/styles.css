@@ -6313,3 +6313,14 @@ html[data-theme="beans"] {
 .theme-btn.primary .theme-dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.65) inset; }
 
 .send-btn:disabled { background: var(--primary-soft-2); color: #fff; }
+
+/* ================================================================== round 16: FreeHand borrowings (2026-12-26)
+   Model picker: reference price + context window for the selected model, and a
+   two-way choice when the selection differs from the live session (apply to
+   this session by resuming it with the new model, or start a new chat). */
+.mp-price { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap; font-size: 10.5px; line-height: 1.45; color: var(--muted); padding: 0 2px; }
+.mp-price-line { flex: 1 1 auto; min-width: 0; }
+.mp-ctx { white-space: nowrap; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.mp-note { color: var(--warning); background: var(--warning-soft); border-color: var(--border); }
+.mp-note-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.mp-note .btn.primary { color: #fff; border-color: transparent; }

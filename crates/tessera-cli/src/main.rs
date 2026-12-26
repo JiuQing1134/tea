@@ -1,6 +1,7 @@
 mod ab;
 mod config;
 mod debug_cli;
+mod export;
 mod ide;
 mod orchestrate;
 mod run;
@@ -425,6 +426,17 @@ enum SessionsCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Export a session as one self-contained, offline HTML page.
+    Export {
+        /// Session id or path to events.jsonl
+        session: String,
+        /// Output HTML file (default: .tessera/exports/<session>.html)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the result as a JSON object
+        #[arg(long)]
+        json: bool,
+    },
     /// Full-text search across all session event logs (user/assistant/tool text)
     Search {
         query: String,
@@ -603,6 +615,9 @@ async fn main() {
                     }
                     SessionsCmd::Rewind { session, to, json } => {
                         run::SessionsAction::Rewind { session, to, json }
+                    }
+                    SessionsCmd::Export { session, out, json } => {
+                        run::SessionsAction::Export { session, out, json }
                     }
                     SessionsCmd::Search { .. } => unreachable!(),
                 };

@@ -5,6 +5,7 @@
 import { store, isMock } from './store';
 import { t } from './i18n';
 import { persistCollapsed } from './collapse';
+import { defaultModelForProvider } from './util';
 import {
   createRpcClient,
   createMockTransport,
@@ -624,6 +625,32 @@ export async function startSession({ resume = null }: { resume?: string | null }
     addToast('error', t('Failed to start session: {error}', { error: msg }));
   } finally {
     store.patchUi({ connecting: false });
+  }
+}
+
+/**
+ * Apply the provider/model selected in the model picker to the live session
+ * (round 16, FreeHand borrow: switch models inside a conversation). The sidecar
+ * restarts with the same session resumed, so history stays and the next model
+ * call uses the new provider/model. Refuses while a turn is running.
+ */
+export async function applyModelToSession(): Promise<void> {
+  const st = store.getState();
+  if (st.ui.connecting) return;
+  const sid = st.app.sessionId || st.ui.options.resume || '';
+  if (st.app.connection !== 'connected' || !sid) {
+    addToast('warn', t('Start a session first; the model switch applies to the active conversation.'));
+    return;
+  }
+  if (st.app.busy) {
+    addToast('warn', t('Wait for the current turn to finish before switching the model.'));
+    return;
+  }
+  const opts = st.ui.options;
+  const model = opts.model || defaultModelForProvider(opts.provider);
+  await startSession({ resume: sid });
+  if (store.getState().app.connection === 'connected') {
+    addToast('success', t('Switched to {model} in this session', { model }));
   }
 }
 
@@ -2013,6 +2040,7 @@ export const controller = {
   copyText,
   stopSession,
   startSession,
+  applyModelToSession,
   sendPrompt,
   cancelTurn,
   respondApproval,

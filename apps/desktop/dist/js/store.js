@@ -573,6 +573,23 @@ export function applyEvent(state, ev) {
         ),
       };
       break;
+    case 'context/edit': {
+      // Model-managed context (round 16): the model dropped or replaced part of
+      // its own history via the `context` tool.
+      const from = d.from ?? '?';
+      const to = d.to ?? '?';
+      const n = d.messages ?? 0;
+      const saved = d.tokens_saved_est ?? 0;
+      const detail =
+        d.action === 'replace'
+          ? `#${from}–#${to} (${n} message(s)) replaced by a ${d.summary_chars ?? 0}-char summary · ~${saved} tokens saved`
+          : `#${from}–#${to} (${n} message(s)) dropped · ~${saved} tokens saved`;
+      next = {
+        ...next,
+        items: pushNotice(items, ev, 'info', 'Context edited by model', detail),
+      };
+      break;
+    }
     case 'model/retry':
       next = {
         ...next,

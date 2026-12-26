@@ -13,14 +13,16 @@ export interface ModelPricing {
   cacheWrite: number;
   /** Output price per 1M tokens. */
   output: number;
+  /** Context window in tokens (shown in the model picker). */
+  contextWindow?: number;
 }
 
 export const PRICING: Record<string, ModelPricing> = {
   // DeepSeek reference prices (CNY / 1M tokens); update when prices change.
-  'deepseek-flash': { input: 2, cacheRead: 0.5, cacheWrite: 2, output: 8 },
-  'deepseek-v4-pro': { input: 4, cacheRead: 1, cacheWrite: 4, output: 16 },
+  'deepseek-flash': { input: 2, cacheRead: 0.5, cacheWrite: 2, output: 8, contextWindow: 128000 },
+  'deepseek-v4-pro': { input: 4, cacheRead: 1, cacheWrite: 4, output: 16, contextWindow: 128000 },
   // Demo prices for the browser mock model only (so the mock UI can show the cost estimate).
-  'mock-agent': { input: 1, cacheRead: 0.25, cacheWrite: 1, output: 4 },
+  'mock-agent': { input: 1, cacheRead: 0.25, cacheWrite: 1, output: 4, contextWindow: 32000 },
 };
 
 export function pricingFor(model: string): ModelPricing | null {
@@ -60,4 +62,18 @@ export function fmtCny(v: number): string {
 export function tokensPerSecond(outputTokens: number, elapsedMs: number): number {
   if (!(outputTokens > 0) || !(elapsedMs > 0)) return 0;
   return outputTokens / (elapsedMs / 1000);
+}
+
+/** Context window (tokens) for a known model, or null when unknown. */
+export function contextWindowFor(model: string): number | null {
+  const p = pricingFor(model);
+  return p && p.contextWindow && p.contextWindow > 0 ? p.contextWindow : null;
+}
+
+/** Compact token counts: 32000 → 32k, 128000 → 128k, 1000000 → 1M. */
+export function fmtTokensShort(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000) return `${Number((n / 1_000_000).toFixed(1))}M`;
+  if (n >= 1000) return `${Number((n / 1000).toFixed(1))}k`;
+  return String(Math.round(n));
 }
