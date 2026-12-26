@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useStore, store } from '../store';
 import { controller } from '../controller';
-import { fmtBytes } from '../logic';
+import { fmtBytes, breakpointLinesForFile, sourcePathMatches } from '../logic';
 import type { FileState } from '../types';
 
 function jumpTextarea(ta: HTMLTextAreaElement, line: number, col: number): void {
@@ -27,6 +27,9 @@ const FileEditor = memo(function FileEditor({ path, f }: { path: string; f: File
   const [cmTick, setCmTick] = useState(0);
   const [taValue, setTaValue] = useState(() => controller.getDraft(path) ?? f.content ?? '');
   const pendingJump = useStore((s) => s.ui.pendingJump);
+  const dbgBreakpoints = useStore((s) => s.ui.debug.breakpoints);
+  const dbgStopped = useStore((s) => s.ui.debug.stopped);
+  const dbgStatus = useStore((s) => s.ui.debug.status);
 
   // Reset the textarea fallback when a file is saved/reloaded (nonce changes).
   useEffect(() => {
@@ -50,6 +53,9 @@ const FileEditor = memo(function FileEditor({ path, f }: { path: string; f: File
         const cur = store.getState().ui.files[path];
         if (cur && cur.dirty && !cur.truncated) void controller.saveActiveFile();
       },
+      onToggleBreakpoint(line: number) {
+        controller.debugToggleBreakpointAtLine(path, line);
+      },
     });
     setCmReady(true);
     setCmTick((n) => n + 1);
@@ -58,6 +64,22 @@ const FileEditor = memo(function FileEditor({ path, f }: { path: string; f: File
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path, f.nonce, f.truncated]);
+
+  // Gutter breakpoint dots + highlighted stopped line follow the Debug panel state.
+  useEffect(() => {
+    if (!cmReady) return;
+    const ext = (window as any).TesseraEditor;
+    if (!ext || typeof ext.setDebugMarks !== 'function') return;
+    const lines = breakpointLinesForFile(dbgBreakpoints, path);
+    const frame = dbgStopped && dbgStopped.frame;
+    const stoppedLine =
+      dbgStatus === 'stopped' && frame && frame.path && sourcePathMatches(path, frame.path) ? frame.line : null;
+    try {
+      ext.setDebugMarks({ breakpoints: lines, stoppedLine });
+    } catch {
+      /* best-effort decoration update */
+    }
+  }, [dbgBreakpoints, dbgStopped, dbgStatus, path, cmReady, cmTick]);
 
   // Jump to a problem location once the editor for this path is ready.
   useEffect(() => {

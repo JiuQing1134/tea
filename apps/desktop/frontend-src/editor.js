@@ -11,9 +11,11 @@
 //   TesseraEditor.getValue() / setValue(text)
 //   TesseraEditor.jumpTo(line, col)  // 1-based line, 0-based column (LSP)
 //   TesseraEditor.getCursor()        // { line, col } 1-based (for breakpoints)
+//   TesseraEditor.setDebugMarks({ breakpoints: [{line,verified,condition}], stoppedLine })
+//                                    // gutter breakpoint dots + highlighted stopped line
 //   TesseraEditor.focus() / isMounted()
 
-import { EditorState } from "@codemirror/state";
+import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import {
   EditorView,
   keymap,
@@ -25,6 +27,9 @@ import {
   rectangularSelection,
   crosshairCursor,
   highlightSpecialChars,
+  gutter,
+  GutterMarker,
+  Decoration,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches, search } from "@codemirror/search";
@@ -52,6 +57,21 @@ const tesseraTheme = EditorView.theme(
     ".cm-content": { caretColor: "#2f8bff", padding: "12px 0" },
     ".cm-gutters": { backgroundColor: "#f7f9fb", color: "#94a3b8", border: "none", borderRight: "1px solid #eef1f6" },
     ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 12px", minWidth: "34px" },
+    ".cm-bp-gutter": { backgroundColor: "#f7f9fb", borderRight: "none", width: "20px", cursor: "pointer" },
+    ".cm-bp-gutter .cm-gutterElement": {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      width: "20px",
+      padding: "0",
+      fontSize: "11px",
+      lineHeight: "1",
+      userSelect: "none",
+    },
+    ".cm-bp-dot": { color: "#e5484d", fontWeight: "700" },
+    ".cm-bp-dot.unverified": { color: "#e39a00" },
+    ".cm-bp-dot.stopped": { color: "#2f8bff" },
+    ".cm-stopped-line": { backgroundColor: "#fff6d8 !important", boxShadow: "inset 3px 0 0 #f0b400" },
     ".cm-activeLine": { backgroundColor: "#f5f9ff" },
     ".cm-activeLineGutter": { backgroundColor: "#eaf4ff", color: "#2f8bff" },
     "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
@@ -126,6 +146,75 @@ function langFor(path) {
 
 let view = null;
 let suppress = false;
+let toggleBreakpointCb = null;
+/** Persistent debug marks (breakpoint lines + stopped line) across editor mounts. */
+let marks = { bps: [], stopped: null };
+
+const setDebugMarksEffect = StateEffect.define();
+const debugMarksField = StateField.define({
+  create: () => ({ bps: marks.bps.map((b) => ({ ...b })), stopped: marks.stopped }),
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setDebugMarksEffect)) return e.value;
+    }
+    return value;
+  },
+});
+
+const stoppedLineDeco = EditorView.decorations.compute([debugMarksField], (state) => {
+  const { stopped } = state.field(debugMarksField);
+  if (!stopped || stopped < 1 || stopped > state.doc.lines) return Decoration.none;
+  const line = state.doc.line(stopped);
+  return Decoration.set([Decoration.line({ class: "cm-stopped-line" }).range(line.from)]);
+});
+
+class DotMarker extends GutterMarker {
+  constructor(cls, text, title) {
+    super();
+    this.cls = cls;
+    this.text = text;
+    this.title = title || "";
+  }
+  eq(other) {
+    return other instanceof DotMarker && other.cls === this.cls && other.text === this.text;
+  }
+  toDOM() {
+    const el = document.createElement("span");
+    el.className = this.cls;
+    el.textContent = this.text;
+    if (this.title) el.title = this.title;
+    return el;
+  }
+}
+
+const breakpointGutter = gutter({
+  class: "cm-bp-gutter",
+  // CodeMirror only redraws line markers when this returns true; our marks live
+  // in a StateField updated by an effect-only transaction.
+  lineMarkerChange: (update) => update.startState.field(debugMarksField) !== update.state.field(debugMarksField),
+  lineMarker(view, line) {
+    const { bps, stopped } = view.state.field(debugMarksField);
+    const no = view.state.doc.lineAt(line.from).number;
+    const bp = bps.find((b) => b.line === no);
+    if (stopped === no) {
+      return new DotMarker(`cm-bp-dot stopped${bp ? " has-bp" : ""}`, "▶", "Paused here");
+    }
+    if (bp) {
+      const cls = `cm-bp-dot${bp.verified === false ? " unverified" : ""}`;
+      const tip = bp.condition ? `Breakpoint (if ${bp.condition}) — click to remove` : "Breakpoint — click to remove";
+      return new DotMarker(cls, "●", tip);
+    }
+    return null;
+  },
+  initialSpacer: () => new DotMarker("cm-bp-dot", ""),
+  domEventHandlers: {
+    mousedown(_view, line) {
+      const no = _view.state.doc.lineAt(line.from).number;
+      if (typeof toggleBreakpointCb === "function") toggleBreakpointCb(no);
+      return true;
+    },
+  },
+});
 
 function destroy() {
   if (view) {
@@ -144,6 +233,7 @@ function mount(container, opts = {}) {
   if (!container) return false;
   const onChange = typeof opts.onChange === "function" ? opts.onChange : () => {};
   const onSave = typeof opts.onSave === "function" ? opts.onSave : () => {};
+  toggleBreakpointCb = typeof opts.onToggleBreakpoint === "function" ? opts.onToggleBreakpoint : null;
   const saveKey = {
     key: "Mod-s",
     preventDefault: true,
@@ -155,6 +245,9 @@ function mount(container, opts = {}) {
   const state = EditorState.create({
     doc: opts.doc || "",
     extensions: [
+      breakpointGutter,
+      debugMarksField,
+      stoppedLineDeco,
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightSpecialChars(),
@@ -232,6 +325,38 @@ function getCursor() {
   return { line: line.number, col: pos - line.from + 1 };
 }
 
+/**
+ * Update the debug decorations shown in the editor:
+ * `{ breakpoints: [{ line, verified, condition }] | number[], stoppedLine }`.
+ * Breakpoints render as gutter dots (click to toggle); `stoppedLine` gets an
+ * arrow marker in the gutter plus a highlighted background line.
+ */
+function setDebugMarks(input) {
+  const raw = input && Array.isArray(input.breakpoints) ? input.breakpoints : [];
+  const bps = raw
+    .map((b) => {
+      if (typeof b === "number") return { line: b, verified: null, condition: "" };
+      return {
+        line: Number(b && b.line) || 0,
+        verified: b && b.verified === true ? true : b && b.verified === false ? false : null,
+        condition: String((b && b.condition) || "").trim(),
+      };
+    })
+    .filter((b) => b.line > 0)
+    .sort((a, b) => a.line - b.line);
+  const stoppedNum = input && Number(input.stoppedLine);
+  const stopped = Number.isFinite(stoppedNum) && stoppedNum > 0 ? Math.floor(stoppedNum) : null;
+  marks = { bps, stopped };
+  if (view) {
+    try {
+      view.dispatch({ effects: setDebugMarksEffect.of({ bps: bps.map((b) => ({ ...b })), stopped }) });
+    } catch {
+      /* ignore dispatch errors */
+    }
+  }
+  return true;
+}
+
 function focus() {
   if (view) view.focus();
 }
@@ -240,4 +365,15 @@ function isMounted() {
   return !!view;
 }
 
-window.TesseraEditor = { mount, destroy, getValue, setValue, jumpTo, getCursor, focus, isMounted, langFor };
+window.TesseraEditor = {
+  mount,
+  destroy,
+  getValue,
+  setValue,
+  jumpTo,
+  getCursor,
+  setDebugMarks,
+  focus,
+  isMounted,
+  langFor,
+};

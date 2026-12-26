@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
-use tessera_dap::{adapter_command, debug_program, finish_launch, DapClient, DEFAULT_EVENT_TIMEOUT};
+use tessera_dap::{adapter_command, debug_program, finish_launch, BreakpointSpec, DapClient, DEFAULT_EVENT_TIMEOUT};
 
 fn fake_exe() -> String {
     env!("CARGO_BIN_EXE_tessera-fake-dap").to_string()
@@ -63,6 +63,50 @@ async fn fake_adapter_full_session_via_client() {
     client.wait_terminated(Duration::from_secs(5)).await.unwrap();
     assert_eq!(client.exit_code(), Some(0));
     client.disconnect(true).await;
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[tokio::test]
+async fn fake_adapter_set_breakpoints_specs_sends_conditions() {
+    let client = DapClient::spawn(&fake_exe(), &[]).unwrap();
+    client.initialize("tessera", "tessera-fake-dap", None).await.unwrap();
+    let cwd = temp_dir("fake_conditions");
+    let source = cwd.join("prog.py");
+    client.launch(&source, &[], &cwd, Some(false)).await.unwrap();
+
+    let specs = vec![
+        BreakpointSpec { line: 12, condition: Some(" x > 1 ".into()) },
+        BreakpointSpec::line(15),
+        BreakpointSpec { line: 20, condition: Some("   ".into()) },
+    ];
+    let res = client.set_breakpoints_specs(&source, &specs).await.unwrap();
+    assert_eq!(res.len(), 3);
+    let raw = client.evaluate("__tessera_last_set_breakpoints", None, None).await.unwrap();
+    let sent: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!([
+            {"line": 12, "condition": "x > 1"},
+            {"line": 15},
+            {"line": 20}
+        ])
+    );
+
+    // The legacy line-only API still sends plain `{line}` entries.
+    let old = client.set_breakpoints(&source, &[7]).await.unwrap();
+    assert_eq!(old.len(), 1);
+    let raw = client.evaluate("__tessera_last_set_breakpoints", None, None).await.unwrap();
+    let sent: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(sent, serde_json::json!([{"line": 7}]));
+
+    // Multi-line conditions collapse whitespace/newlines into one line.
+    let specs = vec![BreakpointSpec { line: 3, condition: Some("a > 0\n  and b < 9".into()) }];
+    client.set_breakpoints_specs(&source, &specs).await.unwrap();
+    let raw = client.evaluate("__tessera_last_set_breakpoints", None, None).await.unwrap();
+    let sent: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(sent, serde_json::json!([{"line": 3, "condition": "a > 0 and b < 9"}]));
+
+    client.disconnect(false).await;
     let _ = std::fs::remove_dir_all(&cwd);
 }
 

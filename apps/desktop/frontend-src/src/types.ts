@@ -242,8 +242,19 @@ export type SidebarPanel = 'chats' | 'search' | 'files' | 'changes' | 'debug' | 
 export interface DebugBreakpoint {
   path: string;
   line: number;
+  /** Optional conditional-breakpoint expression (DAP `condition`); empty/absent = unconditional. */
+  condition?: string;
   /** Set by the adapter after launch: true = bound, false = rejected, undefined = not launched yet. */
   verified?: boolean;
+}
+
+/** Summary of one host debug session (multi-session Debug panel). */
+export interface DebugSessionInfo {
+  session_id: string;
+  program: string;
+  adapter: string;
+  state: string;
+  running: boolean;
 }
 
 export interface DebugFrame {
@@ -326,6 +337,10 @@ export interface DebugState {
   log: DebugLogEntry[];
   /** Last program launched (prefills the form for a fresh workspace). */
   lastProgram: string;
+  /** All host debug sessions (most recent last); empty when none. */
+  sessions: DebugSessionInfo[];
+  /** Host id of the session the other fields describe (null when none). */
+  activeSessionId: string | null;
 }
 
 export interface DebugLaunchArgs {
@@ -333,7 +348,7 @@ export interface DebugLaunchArgs {
   args?: string[];
   cwd?: string;
   adapter?: string;
-  breakpoints?: { path: string; line: number }[];
+  breakpoints?: { path: string; line: number; condition?: string }[];
   stop_on_entry?: boolean;
 }
 
@@ -343,6 +358,27 @@ export interface DebugActionArgs {
   frame_id?: number;
   thread_id?: number;
   timeout_ms?: number;
+  session_id?: string;
+}
+
+// --- Terminal panel -------------------------------------------------------------
+
+/** UI state of the docked terminal panel (persistent host shell, piped stdio). */
+export interface TerminalState {
+  open: boolean;
+  running: boolean;
+  /** Host terminal instance id (increments on each start; 0 = never started). */
+  id: number;
+  shell: 'powershell' | 'cmd' | string;
+  cwd: string;
+  output: string;
+  seq: number;
+  exitCode: number | null;
+  starting: boolean;
+  error: string;
+  input: string;
+  history: string[];
+  histIndex: number | null;
 }
 
 export interface SkillResult {
@@ -447,6 +483,8 @@ export interface UIState {
   pendingJump: PendingJump | null;
   /** Debug panel state (DAP session, breakpoints, call stack, variables, eval). */
   debug: DebugState;
+  /** Docked terminal panel state. */
+  terminal: TerminalState;
   /** Bumped when the user sends a prompt or starts a session → chat scrolls to bottom. */
   scrollNonce: number;
 }
@@ -492,6 +530,14 @@ export interface HostBridge {
   debug_launch(args: DebugLaunchArgs): Promise<any>;
   debug_action(args: DebugActionArgs): Promise<any>;
   debug_state(): Promise<any>;
+  /** Push the current breakpoint list (with conditions) to the active session. */
+  debug_set_breakpoints(args: { breakpoints: { path: string; line: number; condition?: string }[]; session_id?: string }): Promise<any>;
+  // Terminal panel: persistent shell process hosted by the Tauri host (mock in host-browser.js).
+  terminal_start(args: { shell?: string; cwd?: string }): Promise<any>;
+  terminal_write(args: { data: string }): Promise<any>;
+  terminal_state(): Promise<any>;
+  terminal_stop(): Promise<any>;
+  terminal_clear(): Promise<any>;
 }
 
 export interface DiffLine {

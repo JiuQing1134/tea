@@ -22,6 +22,8 @@ export const StatusBar = memo(function StatusBar() {
   const outcome = useStore((s) => s.app.outcome);
   const usage = useStore((s) => s.app.usage);
   const rightOpen = useStore((s) => s.ui.rightOpen);
+  const terminalOpen = useStore((s) => s.ui.terminal.open);
+  const terminalRunning = useStore((s) => s.ui.terminal.running);
 
   const totalIn = usage.input + usage.cacheRead + usage.cacheWrite;
   const cachePct = totalIn > 0 ? Math.round((usage.cacheRead / totalIn) * 100) : 0;
@@ -68,6 +70,16 @@ export const StatusBar = memo(function StatusBar() {
             {usageText}
           </span>
         ) : null}
+        <button
+          className={`link sb-term${terminalOpen ? ' active' : ''}`}
+          data-action="toggle-terminal"
+          data-terminal-running={terminalRunning ? 'true' : 'false'}
+          title="Toggle terminal panel (Ctrl+`)"
+          onClick={() => controller.terminalToggle()}
+        >
+          {terminalRunning ? <span className="sb-term-dot" aria-hidden="true" /> : null}
+          terminal {terminalOpen ? '▾' : '▴'}
+        </button>
         <button className="link" data-action="toggle-bottom" title={rightOpen ? 'Collapse right panel' : 'Expand right panel'} onClick={() => controller.toggleBottom()}>
           {rightOpen ? 'panel ▾' : 'panel ▴'}
         </button>

@@ -15,6 +15,9 @@ import {
   splitArgs,
   basename,
   isOfficePath,
+  breakpointSpec,
+  toggleBreakpoint,
+  setBreakpointCondition,
 } from './logic';
 import type {
   ActivityTab,
@@ -28,6 +31,7 @@ import type {
   DebugLaunchArgs,
   DebugLocal,
   DebugLogEntry,
+  DebugSessionInfo,
   DebugState,
   DebugStatus,
   DebugStopped,
@@ -41,6 +45,7 @@ import type {
   StartOptions,
   Tab,
   Task,
+  TerminalState,
 } from './types';
 
 function errMsg(e: unknown): string {
@@ -799,17 +804,40 @@ function debugMergeBreakpoints(list: DebugBreakpoint[], resBp: any): DebugBreakp
   const items: any[] = resBp && Array.isArray(resBp.items) ? resBp.items : [];
   return list.map((b) => {
     const hit = items.find((it) => it && it.path === b.path && Number(it.line) === b.line);
-    return hit ? { ...b, verified: !!hit.verified } : b;
+    return hit ? { ...b, verified: !!hit.verified } : { ...b, verified: undefined };
   });
+}
+
+/** Parse a host `sessions` summary array (multi-session Debug panel). */
+function debugParseSessions(raw: any): DebugSessionInfo[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: DebugSessionInfo[] = [];
+  for (const s of raw) {
+    if (!s || typeof s !== 'object' || !s.session_id) continue;
+    out.push({
+      session_id: String(s.session_id),
+      program: String(s.program || ''),
+      adapter: String(s.adapter || ''),
+      state: String(s.state || 'idle'),
+      running: !!s.running,
+    });
+  }
+  return out;
 }
 
 /** Convert a host `debug_launch` / `debug_action` / `debug_state` payload into UI state. */
 function debugFromHost(res: any, cur: DebugState): Partial<DebugState> {
   const patch: Partial<DebugState> = {};
   if (!res || typeof res !== 'object') return patch;
+  const sessions = debugParseSessions(res.sessions);
+  if (sessions) patch.sessions = sessions;
+  const activeId = typeof res.active_id === 'string' ? res.active_id : null;
+  if (activeId !== null) patch.activeSessionId = activeId;
+  else if (sessions && sessions.length === 0) patch.activeSessionId = null;
   const state = typeof res.state === 'string' ? res.state : '';
   if (state === 'idle') {
     return {
+      ...patch,
       session: false,
       running: false,
       status: 'idle',
@@ -820,6 +848,8 @@ function debugFromHost(res: any, cur: DebugState): Partial<DebugState> {
       frames: [],
       locals: [],
       selectedFrameId: null,
+      sessions: sessions || [],
+      activeSessionId: null,
     };
   }
   if (state) {
@@ -829,9 +859,11 @@ function debugFromHost(res: any, cur: DebugState): Partial<DebugState> {
   if (typeof res.running === 'boolean') patch.running = res.running;
   if (typeof res.adapter === 'string') patch.adapter = res.adapter;
   if (typeof res.program === 'string') patch.program = res.program;
+  if (typeof res.session_id === 'string' && !res.active_id) patch.activeSessionId = res.session_id;
   if (res.breakpoints && Array.isArray(res.breakpoints.items)) {
     patch.breakpoints = debugMergeBreakpoints(cur.breakpoints, res.breakpoints);
   }
+  let stoppedApplied = false;
   if ('stopped' in res) {
     const st = res.stopped as DebugStopped | null;
     if (st && typeof st === 'object') {
@@ -843,8 +875,20 @@ function debugFromHost(res: any, cur: DebugState): Partial<DebugState> {
       patch.locals = locals;
       patch.selectedFrameId = topId;
       patch.exited = null;
+      stoppedApplied = true;
     } else if (st === null) {
       patch.stopped = null;
+    }
+  }
+  // `status` / `select` responses carry cached frames+locals at the top level
+  // (no `stopped` object since nothing changed): restore them for the UI.
+  if (!stoppedApplied && state === 'stopped' && patch.stopped === undefined) {
+    if (Array.isArray(res.frames)) {
+      const frames = res.frames as DebugFrame[];
+      const locals = Array.isArray(res.locals) ? (res.locals as DebugLocal[]) : [];
+      patch.frames = frames;
+      patch.locals = locals;
+      patch.selectedFrameId = frames[0] ? frames[0].id : null;
     }
   }
   if ('exited' in res) {
@@ -896,6 +940,25 @@ export function debugSetForm(patch: Partial<DebugForm>): void {
   store.patchUi((ui) => ({ debug: { ...ui.debug, form: { ...ui.debug.form, ...patch } } }));
 }
 
+/** Push the current breakpoint list (with conditions) to the active host session. */
+async function debugSyncBreakpoints(): Promise<void> {
+  const dbg = store.getState().ui.debug;
+  if (!dbg.session) return;
+  try {
+    const res = await host.debug_set_breakpoints({
+      breakpoints: dbg.breakpoints.map((b) => breakpointSpec(b)),
+      session_id: dbg.activeSessionId || undefined,
+    });
+    if (res && typeof res === 'object') {
+      const cur = store.getState().ui.debug;
+      const patch = debugFromHost(res, cur);
+      store.patchUi((ui) => ({ debug: { ...ui.debug, ...patch } }));
+    }
+  } catch (e) {
+    debugLog('warn', `Breakpoint sync failed: ${errMsg(e)}`);
+  }
+}
+
 export function debugAddBreakpoint(input: string): boolean {
   const bp = parseBreakpoint(input);
   if (!bp) {
@@ -905,7 +968,30 @@ export function debugAddBreakpoint(input: string): boolean {
   const dbg = store.getState().ui.debug;
   if (dbg.breakpoints.some((b) => b.path === bp.path && b.line === bp.line)) return true;
   debugPatch({ breakpoints: [...dbg.breakpoints, bp], error: '' });
+  void debugSyncBreakpoints();
   return true;
+}
+
+/** Toggle a breakpoint from the editor gutter (adds when absent, removes when present). */
+export function debugToggleBreakpointAtLine(path: string, line: number): boolean {
+  const n = Number(line) || 0;
+  if (!path || n <= 0) return false;
+  const dbg = store.getState().ui.debug;
+  const had = dbg.breakpoints.some((b) => b.path === path && b.line === n);
+  debugPatch({ breakpoints: toggleBreakpoint(dbg.breakpoints, path, n), error: '' });
+  debugLog('info', `${had ? 'Removed' : 'Added'} breakpoint ${path}:${n}`);
+  void debugSyncBreakpoints();
+  return !had;
+}
+
+/** Set (or clear, with an empty value) the condition of an existing breakpoint. */
+export function debugSetBreakpointCondition(path: string, line: number, condition: string): void {
+  const dbg = store.getState().ui.debug;
+  const next = setBreakpointCondition(dbg.breakpoints, path, line, condition);
+  debugPatch({ breakpoints: next, error: '' });
+  const bp = next.find((b) => b.path === path && b.line === line);
+  debugLog('info', bp && bp.condition ? `Breakpoint ${path}:${line} condition: ${bp.condition}` : `Breakpoint ${path}:${line} is unconditional`);
+  void debugSyncBreakpoints();
 }
 
 /** 1-based cursor line from the mounted CodeMirror editor (or the textarea fallback). */
@@ -956,10 +1042,12 @@ export function debugAddBreakpointAtCursor(): boolean {
 export function debugRemoveBreakpoint(path: string, line: number): void {
   const dbg = store.getState().ui.debug;
   debugPatch({ breakpoints: dbg.breakpoints.filter((b) => !(b.path === path && b.line === line)) });
+  void debugSyncBreakpoints();
 }
 
 export function debugClearBreakpoints(): void {
   debugPatch({ breakpoints: [] });
+  void debugSyncBreakpoints();
 }
 
 export function debugSetEvalInput(text: string): void {
@@ -976,7 +1064,7 @@ export async function debugLaunch(): Promise<void> {
   }
   const args = splitArgs(dbg.form.args);
   const adapter = dbg.form.adapter.trim();
-  const breakpoints = dbg.breakpoints.map((b) => ({ path: b.path, line: b.line }));
+  const breakpoints = dbg.breakpoints.map((b) => breakpointSpec(b));
   debugPatch({ busy: true, error: '', stopped: null, exited: null, frames: [], locals: [], selectedFrameId: null });
   debugLog(
     'info',
@@ -1061,33 +1149,77 @@ export const debugStepIn = (): Promise<void> => debugRunControl('step_in');
 export const debugStepOut = (): Promise<void> => debugRunControl('step_out');
 export const debugPause = (): Promise<void> => debugRunControl('pause');
 
-export async function debugStop(): Promise<void> {
+export async function debugStop(sessionId?: string): Promise<void> {
   const dbg = store.getState().ui.debug;
   if (dbg.busy || !dbg.session) return;
+  const target = sessionId || dbg.activeSessionId || undefined;
   debugPatch({ busy: true, error: '' });
   try {
-    await host.debug_action({ action: 'terminate' });
-    debugPatch({
-      session: false,
-      running: false,
-      status: 'idle',
-      adapter: '',
-      program: '',
-      stopped: null,
-      exited: null,
-      frames: [],
-      locals: [],
-      threads: [],
-      selectedFrameId: null,
-      busy: false,
-      error: '',
-    });
-    debugLog('info', 'Session terminated');
+    const req: DebugActionArgs = { action: 'terminate' };
+    if (target) req.session_id = target;
+    const res = await host.debug_action(req);
+    const cur = store.getState().ui.debug;
+    const terminated = res && typeof res.terminated === 'string' ? res.terminated : target || '';
+    const patch = debugFromHost(res, cur);
+    const next: Partial<DebugState> = { ...patch, busy: false, error: '' };
+    if (!res || res.state === 'idle' || !res.state) {
+      Object.assign(next, {
+        session: false,
+        running: false,
+        status: 'idle' as DebugStatus,
+        adapter: '',
+        program: '',
+        stopped: null,
+        exited: null,
+        frames: [],
+        locals: [],
+        threads: [],
+        selectedFrameId: null,
+        activeSessionId: null,
+        sessions: res && Array.isArray(res.sessions) ? debugParseSessions(res.sessions) || [] : [],
+      });
+    } else if (res.state === 'exited') {
+      Object.assign(next, {
+        session: true,
+        running: false,
+        status: 'exited' as DebugStatus,
+        stopped: null,
+        frames: [],
+        locals: [],
+        selectedFrameId: null,
+        exited: res.exited || { detail: 'program exited', code: null },
+      });
+    } else {
+      next.session = true;
+      next.status = res.state as DebugStatus;
+    }
+    store.patchUi((ui) => ({ debug: { ...ui.debug, ...next } }));
+    debugLog('info', `Session ${terminated || '?'} terminated`);
+    if (terminated) addToast('info', `Debug session ${terminated} terminated`);
   } catch (e) {
     const msg = errMsg(e);
     debugPatch({ busy: false, error: msg });
     debugLog('error', `Terminate failed: ${msg}`);
     addToast('error', `Debug terminate failed: ${msg}`);
+  }
+}
+
+/** Switch the active debug session (multi-session Debug panel). */
+export async function debugSelectSession(sessionId: string): Promise<void> {
+  const dbg = store.getState().ui.debug;
+  if (dbg.busy || !sessionId || sessionId === dbg.activeSessionId) return;
+  debugPatch({ busy: true, error: '' });
+  try {
+    const res = await host.debug_action({ action: 'select', session_id: sessionId });
+    const cur = store.getState().ui.debug;
+    const patch = debugFromHost(res, cur);
+    store.patchUi((ui) => ({ debug: { ...ui.debug, ...patch, busy: false, error: '' } }));
+    debugLog('info', `Switched to session ${sessionId}`);
+  } catch (e) {
+    const msg = errMsg(e);
+    debugPatch({ busy: false, error: msg });
+    debugLog('error', `select failed: ${msg}`);
+    addToast('error', `Debug session switch failed: ${msg}`);
   }
 }
 
@@ -1152,8 +1284,11 @@ export async function debugRefreshState(): Promise<void> {
     const cur = store.getState().ui.debug;
     const state = typeof res.state === 'string' ? res.state : '';
     if (state === 'idle' || (!state && !res.running)) {
-      if (cur.session) {
-        debugPatch({
+      const idlePatch = debugFromHost(res, cur);
+      store.patchUi((ui) => ({
+        debug: {
+          ...ui.debug,
+          ...idlePatch,
           session: false,
           running: false,
           status: 'idle',
@@ -1164,8 +1299,8 @@ export async function debugRefreshState(): Promise<void> {
           frames: [],
           locals: [],
           selectedFrameId: null,
-        });
-      }
+        },
+      }));
       return;
     }
     const patch = debugFromHost(res, cur);
@@ -1183,6 +1318,210 @@ export async function debugRefreshState(): Promise<void> {
   } catch {
     // Best-effort sync: keep local state when the host cannot answer.
   }
+}
+
+// --- terminal panel -------------------------------------------------------------
+
+let terminalPolling = false;
+let terminalPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+function terminalPatch(partial: Partial<TerminalState>): void {
+  store.patchUi((ui) => ({ terminal: { ...ui.terminal, ...partial } }));
+}
+
+/** Map a host terminal state payload (`{running,id,shell,cwd,output,seq,exit_code}`) onto UI state. */
+function terminalFromHost(res: any, cur: TerminalState): Partial<TerminalState> {
+  const patch: Partial<TerminalState> = { starting: false, error: '' };
+  if (!res || typeof res !== 'object') return patch;
+  const id = Number(res.id) || 0;
+  if (id !== cur.id) {
+    patch.id = id;
+    patch.output = typeof res.output === 'string' ? res.output : '';
+    patch.seq = Number(res.seq) || 0;
+    patch.exitCode = res.exit_code === null || res.exit_code === undefined ? null : Number(res.exit_code);
+  } else {
+    if (typeof res.output === 'string') {
+      patch.output = res.output;
+      patch.seq = Number(res.seq) || 0;
+    }
+    patch.exitCode = res.exit_code === null || res.exit_code === undefined ? null : Number(res.exit_code);
+  }
+  if (typeof res.running === 'boolean') patch.running = res.running;
+  if (typeof res.shell === 'string' && res.shell) patch.shell = res.shell;
+  if (typeof res.cwd === 'string') patch.cwd = res.cwd;
+  return patch;
+}
+
+function terminalApply(res: any): void {
+  const now = store.getState().ui.terminal;
+  const patch = terminalFromHost(res, now);
+  let changed = false;
+  for (const [k, v] of Object.entries(patch)) {
+    if ((now as any)[k] !== v) {
+      changed = true;
+      break;
+    }
+  }
+  if (changed) store.patchUi((ui) => ({ terminal: { ...ui.terminal, ...patch } }));
+}
+
+function scheduleTerminalPoll(): void {
+  if (typeof setTimeout !== 'function') return;
+  if (terminalPollTimer) clearTimeout(terminalPollTimer);
+  terminalPollTimer = setTimeout(() => {
+    terminalPollTimer = null;
+    void terminalPoll();
+  }, 120);
+}
+
+/** Poll the host terminal buffer (the panel polls every 250ms while open). */
+export async function terminalPoll(): Promise<void> {
+  const cur = store.getState().ui.terminal;
+  if (!cur.open || terminalPolling || cur.starting) return;
+  terminalPolling = true;
+  try {
+    const res = await host.terminal_state();
+    terminalApply(res);
+  } catch {
+    /* best-effort: keep the last known state */
+  } finally {
+    terminalPolling = false;
+  }
+}
+
+export async function terminalStart(shellOverride?: string): Promise<void> {
+  const term = store.getState().ui.terminal;
+  const shell = (shellOverride || term.shell || 'powershell').trim() || 'powershell';
+  terminalPatch({ starting: true, error: '', shell });
+  try {
+    const ws = store.getState().app.workspace || undefined;
+    const res = await host.terminal_start({ shell, cwd: ws });
+    const cur = store.getState().ui.terminal;
+    const patch = terminalFromHost(res, cur);
+    store.patchUi((ui) => ({
+      terminal: {
+        ...ui.terminal,
+        ...patch,
+        shell: (res && typeof res.shell === 'string' && res.shell) || shell,
+        output: typeof res.output === 'string' ? res.output : '',
+        seq: Number(res.seq) || 0,
+        exitCode: res.exit_code === null || res.exit_code === undefined ? null : Number(res.exit_code),
+        starting: false,
+        error: '',
+      },
+    }));
+  } catch (e) {
+    const msg = errMsg(e);
+    terminalPatch({ starting: false, running: false, error: msg });
+    addToast('error', `Terminal failed to start: ${msg}`);
+  }
+}
+
+export async function terminalOpen(): Promise<void> {
+  const term = store.getState().ui.terminal;
+  if (term.open) return;
+  terminalPatch({ open: true });
+  if (term.running) {
+    void terminalPoll();
+    return;
+  }
+  // Sync with the host before auto-starting: a shell may already be running
+  // (panel closed while the process stayed alive, or a reloaded webview).
+  try {
+    const res = await host.terminal_state();
+    terminalApply(res);
+    const now = store.getState().ui.terminal;
+    if (!now.running && !now.starting) await terminalStart(now.shell);
+  } catch {
+    if (!store.getState().ui.terminal.running) await terminalStart(term.shell);
+  }
+}
+
+export function terminalToggle(): void {
+  const term = store.getState().ui.terminal;
+  if (term.open) {
+    terminalPatch({ open: false });
+    return;
+  }
+  void terminalOpen();
+}
+
+export function terminalClose(): void {
+  terminalPatch({ open: false });
+}
+
+export async function terminalWriteLine(data: string): Promise<void> {
+  let term = store.getState().ui.terminal;
+  if (!term.running) {
+    await terminalStart(term.shell);
+    term = store.getState().ui.terminal;
+    if (!term.running) return;
+  }
+  try {
+    const res = await host.terminal_write({ data });
+    terminalApply(res);
+  } catch (e) {
+    terminalPatch({ error: errMsg(e) });
+  }
+  scheduleTerminalPoll();
+}
+
+export function terminalSetInput(text: string): void {
+  store.patchUi((ui) => ({ terminal: { ...ui.terminal, input: text, histIndex: null } }));
+}
+
+export function terminalHistory(step: number): void {
+  const term = store.getState().ui.terminal;
+  const h = term.history;
+  if (!h.length) return;
+  let idx: number | null;
+  if (term.histIndex === null) {
+    if (step > 0) return;
+    idx = h.length - 1;
+  } else {
+    idx = term.histIndex + step;
+  }
+  if (idx < 0) idx = 0;
+  if (idx >= h.length) {
+    store.patchUi((ui) => ({ terminal: { ...ui.terminal, histIndex: null, input: '' } }));
+    return;
+  }
+  store.patchUi((ui) => ({ terminal: { ...ui.terminal, histIndex: idx, input: h[idx] } }));
+}
+
+export async function terminalSubmit(): Promise<void> {
+  const term = store.getState().ui.terminal;
+  const line = term.input;
+  if (!line.trim()) return;
+  const history = term.history[term.history.length - 1] === line ? term.history : [...term.history, line].slice(-60);
+  terminalPatch({ input: '', history, histIndex: null });
+  await terminalWriteLine(`${line}\r\n`);
+}
+
+export async function terminalStop(): Promise<void> {
+  try {
+    const res = await host.terminal_stop();
+    terminalApply(res);
+  } catch (e) {
+    terminalPatch({ error: errMsg(e) });
+  }
+}
+
+export async function terminalClear(): Promise<void> {
+  try {
+    const res = await host.terminal_clear();
+    terminalApply(res);
+  } catch (e) {
+    terminalPatch({ error: errMsg(e) });
+  }
+}
+
+export async function terminalSetShell(shell: string): Promise<void> {
+  const next = shell === 'cmd' ? 'cmd' : 'powershell';
+  const term = store.getState().ui.terminal;
+  if (next === term.shell) return;
+  terminalPatch({ shell: next });
+  if (term.running) await terminalStart(next);
 }
 
 // --- sessions panel -----------------------------------------------------------
@@ -1541,6 +1880,8 @@ export const controller = {
   debugSetForm,
   debugAddBreakpoint,
   debugAddBreakpointAtCursor,
+  debugToggleBreakpointAtLine,
+  debugSetBreakpointCondition,
   debugRemoveBreakpoint,
   debugClearBreakpoints,
   debugSetEvalInput,
@@ -1551,9 +1892,22 @@ export const controller = {
   debugStepOut,
   debugPause,
   debugStop,
+  debugSelectSession,
   debugEvaluate,
   debugSelectFrame,
   debugRefreshState,
+  // terminal panel
+  terminalToggle,
+  terminalClose,
+  terminalStart,
+  terminalPoll,
+  terminalWriteLine,
+  terminalSubmit,
+  terminalStop,
+  terminalClear,
+  terminalSetShell,
+  terminalSetInput,
+  terminalHistory,
   refreshSessions,
   branchSession,
   refreshTrust,

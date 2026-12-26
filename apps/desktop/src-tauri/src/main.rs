@@ -17,7 +17,7 @@ mod sidecar;
 use fsops::{DirEntryInfo, ReadOut, WriteOut};
 use serde_json::{json, Value};
 use sidecar::RpcStartOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -37,9 +37,11 @@ struct RunningRpc {
 struct AppState {
     rpc: Mutex<Option<RunningRpc>>,
     workspace: Mutex<Option<PathBuf>>,
-    /// Single global DAP debug session (Debug panel). Async because debug
-    /// commands await adapter responses while holding the slot.
-    debug: tauri::async_runtime::Mutex<Option<HostDebugSession>>,
+    /// DAP debug sessions (Debug panel, multi-session registry). Async because
+    /// debug commands await adapter responses while holding the registry.
+    debug: tauri::async_runtime::Mutex<HostDebugRegistry>,
+    /// Integrated terminal (one persistent shell process owned by the host).
+    terminal: Arc<HostTerminal>,
 }
 
 impl Default for AppState {
@@ -47,7 +49,8 @@ impl Default for AppState {
         Self {
             rpc: Mutex::new(None),
             workspace: Mutex::new(None),
-            debug: tauri::async_runtime::Mutex::new(None),
+            debug: tauri::async_runtime::Mutex::new(HostDebugRegistry::default()),
+            terminal: Arc::new(HostTerminal::default()),
         }
     }
 }
@@ -1005,23 +1008,26 @@ fn sessions_search(state: State<'_, AppState>, query: String, limit: Option<usiz
 }
 
 // ---------------------------------------------------------------------------
-// Debug adapter (DAP) session — powers the desktop UI Debug panel.
+// Debug adapter (DAP) sessions — powers the desktop UI Debug panel.
 //
-// One global session lives in `AppState.debug`. The host owns the adapter child
-// process (via tessera-dap) and mirrors the CLI's `debug_program` flow:
-// spawn adapter -> initialize -> launch (pending) -> setBreakpoints ->
-// setExceptionBreakpoints -> configurationDone -> finish_launch -> waitStopped.
-// The frontend drives stepping / evaluation through `debug_action`.
+// The host owns a registry of live adapter child processes (multi-session):
+// each session gets an id (`dbg_1`, `dbg_2`, ...) and launch → initialize →
+// launch (pending) → setBreakpoints (with optional conditions) →
+// setExceptionBreakpoints → configurationDone → finish_launch → waitStopped.
+// The frontend drives stepping / evaluation / session switching / live
+// breakpoint updates through `debug_action` and `debug_set_breakpoints`.
 // ---------------------------------------------------------------------------
 
 const DEBUG_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEBUG_ACTION_TIMEOUT_MS: u64 = 15_000;
 const DEBUG_MAX_VARS: usize = 40;
 
-/// Active debug session (one at a time). `state` is "running" | "stopped" |
-/// "exited"; `last_stopped` is the most recent stop summary (null while
-/// running or after exit).
+/// One live debug session. `state` is "running" | "stopped" | "exited";
+/// `last_stopped` is the most recent stop summary (null while running/after
+/// exit); `frames`/`locals` are cached so switching back to this session from
+/// the UI restores its call stack and variables.
 struct HostDebugSession {
+    id: String,
     client: tessera_dap::DapClient,
     adapter: String,
     program: String,
@@ -1029,14 +1035,54 @@ struct HostDebugSession {
     thread_id: i64,
     frame_id: i64,
     last_stopped: Value,
+    frames: Vec<Value>,
+    locals: Vec<Value>,
     state: &'static str,
     exited: Option<Value>,
+    /// Absolute source paths that currently have breakpoints set on the adapter.
+    bp_paths: Vec<PathBuf>,
+}
+
+struct HostDebugRegistry {
+    sessions: Vec<HostDebugSession>,
+    active: Option<String>,
+    next_id: u64,
+}
+
+impl Default for HostDebugRegistry {
+    fn default() -> Self {
+        Self { sessions: Vec::new(), active: None, next_id: 0 }
+    }
+}
+
+impl HostDebugRegistry {
+    fn summaries(&self) -> Vec<Value> {
+        self.sessions.iter().map(debug_session_summary).collect()
+    }
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.sessions.iter().position(|s| s.id == id)
+    }
+    fn active_index(&self) -> Option<usize> {
+        self.active.as_deref().and_then(|id| self.index_of(id))
+    }
+}
+
+fn debug_session_summary(s: &HostDebugSession) -> Value {
+    json!({
+        "session_id": s.id,
+        "adapter": s.adapter,
+        "program": s.program,
+        "state": s.state,
+        "running": s.state != "exited",
+    })
 }
 
 #[derive(serde::Deserialize)]
 struct DebugBreakpointInput {
     path: String,
     line: u32,
+    #[serde(default)]
+    condition: Option<String>,
 }
 
 struct DebugLaunchParams {
@@ -1044,7 +1090,7 @@ struct DebugLaunchParams {
     args: Vec<String>,
     cwd: Option<String>,
     adapter: Option<String>,
-    breakpoints: Vec<(String, u32)>,
+    breakpoints: Vec<(String, u32, Option<String>)>,
     stop_on_entry: bool,
 }
 
@@ -1072,10 +1118,14 @@ fn debug_resolve_path(root: &Path, raw: &str) -> PathBuf {
 }
 
 fn debug_frame_json(frame: &Value) -> Value {
+    let raw_path = frame.pointer("/source/path").and_then(|v| v.as_str()).unwrap_or("");
+    // debugpy on Windows reports verbatim paths (`\\?\C:\...`); strip the
+    // prefix so pills, tabs and file lookups show the plain path.
+    let path = raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path);
     json!({
         "id": frame.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
         "name": frame.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-        "path": frame.pointer("/source/path").and_then(|v| v.as_str()).unwrap_or(""),
+        "path": path,
         "line": frame.get("line").and_then(|v| v.as_i64()).unwrap_or(0),
         "column": frame.get("column").and_then(|v| v.as_i64()).unwrap_or(0),
     })
@@ -1135,8 +1185,76 @@ async fn debug_locals(client: &tessera_dap::DapClient, frame_id: i64) -> Result<
         .collect())
 }
 
-fn debug_state_json(session: Option<&HostDebugSession>) -> Value {
-    match session {
+fn debug_normalize_condition(c: Option<&str>) -> Option<String> {
+    tessera_dap::normalize_breakpoint_condition(c)
+}
+
+fn debug_breakpoint_items(bps: &[(String, u32, Option<String>)]) -> Vec<Value> {
+    bps.iter()
+        .map(|(path, line, cond)| {
+            let mut item = json!({"path": path, "line": line, "verified": false});
+            if let Some(c) = debug_normalize_condition(cond.as_deref()) {
+                item["condition"] = json!(c);
+            }
+            item
+        })
+        .collect()
+}
+
+/// Push the full breakpoint set to `sess`'s adapter: clears files that no
+/// longer have breakpoints, groups the rest by resolved path, sends
+/// `setBreakpoints` with conditions, and records verified flags.
+async fn debug_apply_breakpoints(
+    sess: &mut HostDebugSession,
+    root: &Path,
+    bps: &[(String, u32, Option<String>)],
+) -> Result<Value, String> {
+    let total = bps.len();
+    let mut items = debug_breakpoint_items(bps);
+    let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    for (i, (raw, _, _)) in bps.iter().enumerate() {
+        let abs = debug_resolve_path(root, raw);
+        match groups.iter_mut().find(|(p, _)| *p == abs) {
+            Some((_, idxs)) => idxs.push(i),
+            None => groups.push((abs, vec![i])),
+        }
+    }
+    for old in &sess.bp_paths {
+        if !groups.iter().any(|(p, _)| p == old) {
+            sess.client.set_breakpoints_specs(old, &[]).await?;
+        }
+    }
+    let mut verified: u64 = 0;
+    for (abs, idxs) in &groups {
+        let specs: Vec<tessera_dap::BreakpointSpec> = idxs
+            .iter()
+            .map(|&i| tessera_dap::BreakpointSpec {
+                line: bps[i].1,
+                condition: debug_normalize_condition(bps[i].2.as_deref()),
+            })
+            .collect();
+        let res = sess.client.set_breakpoints_specs(abs, &specs).await?;
+        for (j, &i) in idxs.iter().enumerate() {
+            let ok = res
+                .get(j)
+                .and_then(|b| b.get("verified"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            items[i]["verified"] = json!(ok);
+            if ok {
+                verified += 1;
+            }
+        }
+    }
+    sess.bp_paths = groups.into_iter().map(|(p, _)| p).collect();
+    let breakpoints = json!({"verified": verified, "total": total, "items": items});
+    sess.breakpoints = breakpoints.clone();
+    Ok(breakpoints)
+}
+
+fn debug_state_json(reg: &HostDebugRegistry) -> Value {
+    let sessions = reg.summaries();
+    match reg.active_index().map(|i| &reg.sessions[i]) {
         None => json!({
             "running": false,
             "state": "idle",
@@ -1145,6 +1263,11 @@ fn debug_state_json(session: Option<&HostDebugSession>) -> Value {
             "breakpoints": {"verified": 0, "total": 0, "items": []},
             "stopped": Value::Null,
             "exited": Value::Null,
+            "session_id": Value::Null,
+            "active_id": reg.active.clone(),
+            "sessions": sessions,
+            "frames": [],
+            "locals": [],
         }),
         Some(s) => json!({
             "running": s.state != "exited",
@@ -1154,12 +1277,17 @@ fn debug_state_json(session: Option<&HostDebugSession>) -> Value {
             "breakpoints": s.breakpoints,
             "stopped": if s.last_stopped.is_null() { Value::Null } else { s.last_stopped.clone() },
             "exited": s.exited.clone().unwrap_or(Value::Null),
+            "session_id": s.id,
+            "active_id": reg.active.clone(),
+            "sessions": sessions,
+            "frames": s.frames,
+            "locals": s.locals,
         }),
     }
 }
 
 async fn debug_launch_impl(
-    slot: &tauri::async_runtime::Mutex<Option<HostDebugSession>>,
+    reg: &tauri::async_runtime::Mutex<HostDebugRegistry>,
     root: &Path,
     params: DebugLaunchParams,
 ) -> Result<Value, String> {
@@ -1187,18 +1315,16 @@ async fn debug_launch_impl(
     }
     let adapter_id = debug_adapter_id(&adapter_prog, &adapter_args);
 
-    let mut guard = slot.lock().await;
-    // Launching replaces any existing session.
-    if let Some(old) = guard.take() {
-        old.client.disconnect(true).await;
-    }
+    let mut guard = reg.lock().await;
+    // New sessions never replace existing ones; the id only advances on success.
+    let id = format!("dbg_{}", guard.next_id + 1);
 
     let client = tessera_dap::DapClient::spawn(&adapter_prog, &adapter_args)?;
     enum Launched {
-        Stopped { stopped: Value, thread_id: i64, frame_id: i64 },
+        Stopped { stopped: Value, thread_id: i64, frame_id: i64, frames: Vec<Value>, locals: Vec<Value> },
         Exited { exited: Value },
     }
-    let run: Result<(Value, Launched), String> = async {
+    let run: Result<(Value, Vec<PathBuf>, Launched), String> = async {
         client.initialize("tessera", &adapter_id, Some(&cwd_path)).await?;
         let pending = client
             .launch_begin(&program_path, &params.args, &cwd_path, Some(params.stop_on_entry))
@@ -1207,13 +1333,9 @@ async fn debug_launch_impl(
         // Group breakpoints by resolved file path; keep the caller's order and
         // raw path strings in the items list so the UI can match them.
         let total = params.breakpoints.len();
-        let mut items: Vec<Value> = params
-            .breakpoints
-            .iter()
-            .map(|(path, line)| json!({"path": path, "line": line, "verified": false}))
-            .collect();
+        let mut items = debug_breakpoint_items(&params.breakpoints);
         let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
-        for (i, (raw, _)) in params.breakpoints.iter().enumerate() {
+        for (i, (raw, _, _)) in params.breakpoints.iter().enumerate() {
             let abs = debug_resolve_path(root, raw);
             match groups.iter_mut().find(|(p, _)| *p == abs) {
                 Some((_, idxs)) => idxs.push(i),
@@ -1222,8 +1344,14 @@ async fn debug_launch_impl(
         }
         let mut verified: u64 = 0;
         for (abs, idxs) in &groups {
-            let lines: Vec<u32> = idxs.iter().map(|&i| params.breakpoints[i].1).collect();
-            let res = client.set_breakpoints(abs, &lines).await?;
+            let specs: Vec<tessera_dap::BreakpointSpec> = idxs
+                .iter()
+                .map(|&i| tessera_dap::BreakpointSpec {
+                    line: params.breakpoints[i].1,
+                    condition: debug_normalize_condition(params.breakpoints[i].2.as_deref()),
+                })
+                .collect();
+            let res = client.set_breakpoints_specs(abs, &specs).await?;
             for (j, &i) in idxs.iter().enumerate() {
                 let ok = res
                     .get(j)
@@ -1237,6 +1365,7 @@ async fn debug_launch_impl(
             }
         }
         let breakpoints = json!({"verified": verified, "total": total, "items": items});
+        let bp_paths: Vec<PathBuf> = groups.into_iter().map(|(p, _)| p).collect();
         let _ = client.set_exception_breakpoints(vec![]).await;
         client.configuration_done().await?;
         tessera_dap::finish_launch(pending, Duration::from_millis(1500)).await?;
@@ -1245,11 +1374,13 @@ async fn debug_launch_impl(
                 let thread_id = stop.thread_id.unwrap_or(1);
                 let info = debug_stop_info(&client, &stop, thread_id).await;
                 let frame_id = info.pointer("/frame/id").and_then(|v| v.as_i64()).unwrap_or(0);
-                Ok((breakpoints, Launched::Stopped { stopped: info, thread_id, frame_id }))
+                let frames = info.get("frames").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let locals = info.get("locals").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                Ok((breakpoints, bp_paths, Launched::Stopped { stopped: info, thread_id, frame_id, frames, locals }))
             }
             Err(e) if debug_is_exit_error(&e) => {
                 let exited = json!({"detail": e, "code": client.exit_code()});
-                Ok((breakpoints, Launched::Exited { exited }))
+                Ok((breakpoints, bp_paths, Launched::Exited { exited }))
             }
             Err(e) => Err(e),
         }
@@ -1257,17 +1388,10 @@ async fn debug_launch_impl(
     .await;
 
     match run {
-        Ok((breakpoints, Launched::Stopped { stopped, thread_id, frame_id })) => {
+        Ok((breakpoints, bp_paths, Launched::Stopped { stopped, thread_id, frame_id, frames, locals })) => {
             let program_display = display_path(&program_path);
-            let out = json!({
-                "running": true,
-                "state": "stopped",
-                "adapter": adapter_id,
-                "program": program_display,
-                "breakpoints": breakpoints,
-                "stopped": stopped.clone(),
-            });
-            *guard = Some(HostDebugSession {
+            guard.sessions.push(HostDebugSession {
+                id: id.clone(),
                 client,
                 adapter: adapter_id,
                 program: program_display,
@@ -1275,22 +1399,23 @@ async fn debug_launch_impl(
                 thread_id,
                 frame_id,
                 last_stopped: stopped,
+                frames,
+                locals,
                 state: "stopped",
                 exited: None,
+                bp_paths,
             });
+            guard.active = Some(id.clone());
+            guard.next_id += 1;
+            let mut out = debug_state_json(&guard);
+            out["session_id"] = json!(id);
+            out["active_id"] = json!(id);
             Ok(out)
         }
-        Ok((breakpoints, Launched::Exited { exited })) => {
+        Ok((breakpoints, bp_paths, Launched::Exited { exited })) => {
             let program_display = display_path(&program_path);
-            let out = json!({
-                "running": false,
-                "state": "exited",
-                "adapter": adapter_id,
-                "program": program_display,
-                "breakpoints": breakpoints,
-                "exited": exited.clone(),
-            });
-            *guard = Some(HostDebugSession {
+            guard.sessions.push(HostDebugSession {
+                id: id.clone(),
                 client,
                 adapter: adapter_id,
                 program: program_display,
@@ -1298,9 +1423,17 @@ async fn debug_launch_impl(
                 thread_id: 1,
                 frame_id: 0,
                 last_stopped: Value::Null,
+                frames: Vec::new(),
+                locals: Vec::new(),
                 state: "exited",
                 exited: Some(exited),
+                bp_paths,
             });
+            guard.active = Some(id.clone());
+            guard.next_id += 1;
+            let mut out = debug_state_json(&guard);
+            out["session_id"] = json!(id);
+            out["active_id"] = json!(id);
             Ok(out)
         }
         Err(e) => {
@@ -1311,7 +1444,8 @@ async fn debug_launch_impl(
 }
 
 async fn debug_action_impl(
-    slot: &tauri::async_runtime::Mutex<Option<HostDebugSession>>,
+    reg: &tauri::async_runtime::Mutex<HostDebugRegistry>,
+    target_session: Option<&str>,
     action: &str,
     expression: Option<&str>,
     frame_id: Option<i64>,
@@ -1319,140 +1453,264 @@ async fn debug_action_impl(
     timeout_ms: Option<u64>,
 ) -> Result<Value, String> {
     let action = action.trim();
-    let mut guard = slot.lock().await;
+    let mut guard = reg.lock().await;
     if action == "status" {
-        return Ok(debug_state_json(guard.as_ref()));
+        return Ok(debug_state_json(&guard));
+    }
+    if action == "select" {
+        let id = target_session.ok_or_else(|| "session_id is required".to_string())?;
+        if guard.index_of(id).is_none() {
+            return Err(format!("unknown debug session `{id}`"));
+        }
+        guard.active = Some(id.to_string());
+        return Ok(debug_state_json(&guard));
     }
     if action == "terminate" {
-        let Some(sess) = guard.take() else {
+        let target = match target_session {
+            Some(id) => Some(id.to_string()),
+            None => guard.active.clone(),
+        };
+        let Some(id) = target else {
             return Err("no active debug session".into());
         };
-        sess.client.disconnect(true).await;
-        return Ok(json!({"running": false}));
+        let Some(idx) = guard.index_of(&id) else {
+            return Err(format!("unknown debug session `{id}`"));
+        };
+        let removed = guard.sessions.remove(idx);
+        removed.client.disconnect(true).await;
+        if guard.active.as_deref() == Some(id.as_str()) {
+            guard.active = guard.sessions.last().map(|s| s.id.clone());
+        }
+        let mut out = debug_state_json(&guard);
+        out["terminated"] = json!(id);
+        return Ok(out);
     }
-    let Some(sess) = guard.as_mut() else {
-        return Err("no active debug session".into());
+
+    let target_id = match target_session {
+        Some(id) => id.to_string(),
+        None => guard.active.clone().ok_or_else(|| "no active debug session".to_string())?,
     };
-    match action {
-        "threads" => {
-            let threads = sess.client.threads().await?;
-            let list: Vec<Value> = threads
-                .iter()
-                .map(|t| {
-                    json!({
-                        "id": t.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-                        "name": t.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                    })
-                })
-                .collect();
-            Ok(json!({"threads": list}))
-        }
-        "stack" => {
-            if sess.state != "stopped" {
-                return Err(format!(
-                    "cannot read the call stack while the debuggee is {}; pause or stop it first",
-                    sess.state
-                ));
-            }
-            let tid = thread_id.unwrap_or(sess.thread_id);
-            let frames: Vec<Value> = sess
-                .client
-                .stack_trace(tid)
-                .await?
-                .iter()
-                .map(debug_frame_json)
-                .collect();
-            Ok(json!({"frames": frames, "thread_id": tid}))
-        }
-        "locals" => {
-            if sess.state != "stopped" {
-                return Err(format!(
-                    "cannot read variables while the debuggee is {}; pause or stop it first",
-                    sess.state
-                ));
-            }
-            let fid = frame_id.unwrap_or(sess.frame_id);
-            if fid <= 0 {
-                return Err("no stack frame selected".into());
-            }
-            let locals = debug_locals(&sess.client, fid).await?;
-            Ok(json!({"locals": locals, "frame_id": fid}))
-        }
-        "eval" => {
-            let expr = expression.unwrap_or("").trim().to_string();
-            if expr.is_empty() {
-                return Err("expression is required".into());
-            }
-            let fid = match frame_id {
-                Some(f) if f > 0 => Some(f),
-                _ if sess.state == "stopped" && sess.frame_id > 0 => Some(sess.frame_id),
-                _ => None,
-            };
-            // Adapter evaluation errors are returned inline (Ok + `error`) so the
-            // panel can show them next to the expression instead of as a toast.
-            match sess.client.evaluate(&expr, fid, Some("repl")).await {
-                Ok(result) => Ok(json!({"expression": expr, "result": result})),
-                Err(e) => Ok(json!({"expression": expr, "error": e})),
-            }
-        }
-        "continue" | "next" | "step_in" | "step_out" | "pause" => {
-            if sess.state == "exited" {
-                return Err("the debuggee has exited; launch the program again".into());
-            }
-            if action == "pause" {
-                if sess.state != "running" {
-                    return Err("cannot pause: the program is already stopped".into());
-                }
-            } else if sess.state != "stopped" {
-                return Err(format!("cannot {action}: the program is running"));
-            }
-            let tid = thread_id.unwrap_or(sess.thread_id);
-            match action {
-                "continue" => sess.client.continue_(tid).await?,
-                "next" => sess.client.next(tid).await?,
-                "step_in" => sess.client.step_in(tid).await?,
-                "step_out" => sess.client.step_out(tid).await?,
-                "pause" => sess.client.pause(tid).await?,
-                _ => unreachable!(),
-            }
-            let wait = Duration::from_millis(timeout_ms.unwrap_or(DEBUG_ACTION_TIMEOUT_MS).clamp(100, 120_000));
-            match sess.client.wait_stopped(wait).await {
-                Ok(stop) => {
-                    let st_tid = stop.thread_id.unwrap_or(tid);
-                    let info = debug_stop_info(&sess.client, &stop, st_tid).await;
-                    let fid = info.pointer("/frame/id").and_then(|v| v.as_i64()).unwrap_or(0);
-                    sess.state = "stopped";
-                    sess.thread_id = st_tid;
-                    sess.frame_id = fid;
-                    sess.last_stopped = info.clone();
-                    sess.exited = None;
-                    Ok(json!({"running": true, "state": "stopped", "stopped": info}))
-                }
-                Err(e) if debug_is_exit_error(&e) => {
-                    let exited = json!({"detail": e, "code": sess.client.exit_code()});
-                    sess.state = "exited";
-                    sess.last_stopped = Value::Null;
-                    sess.exited = Some(exited.clone());
-                    Ok(json!({"running": false, "state": "exited", "exited": exited}))
-                }
-                Err(e) if e.starts_with("timed out after") => {
-                    sess.state = "running";
-                    sess.last_stopped = Value::Null;
-                    Ok(json!({"running": true, "state": "running", "note": e}))
+    let idx = guard
+        .index_of(&target_id)
+        .ok_or_else(|| format!("unknown debug session `{target_id}`"))?;
+
+    let base: Result<Value, String> = {
+        let sess = &mut guard.sessions[idx];
+        match action {
+            "threads" => match sess.client.threads().await {
+                Ok(threads) => {
+                    let list: Vec<Value> = threads
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "id": t.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                                "name": t.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                            })
+                        })
+                        .collect();
+                    Ok(json!({"threads": list}))
                 }
                 Err(e) => Err(e),
+            },
+            "stack" => {
+                if sess.state != "stopped" {
+                    Err(format!(
+                        "cannot read the call stack while the debuggee is {}; pause or stop it first",
+                        sess.state
+                    ))
+                } else {
+                    let tid = thread_id.unwrap_or(sess.thread_id);
+                    match sess.client.stack_trace(tid).await {
+                        Ok(stack) => {
+                            let frames: Vec<Value> = stack.iter().map(debug_frame_json).collect();
+                            sess.frames = frames.clone();
+                            Ok(json!({"frames": frames, "thread_id": tid}))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
             }
+            "locals" => {
+                if sess.state != "stopped" {
+                    Err(format!(
+                        "cannot read variables while the debuggee is {}; pause or stop it first",
+                        sess.state
+                    ))
+                } else {
+                    let fid = frame_id.unwrap_or(sess.frame_id);
+                    if fid <= 0 {
+                        Err("no stack frame selected".into())
+                    } else {
+                        match debug_locals(&sess.client, fid).await {
+                            Ok(locals) => {
+                                sess.locals = locals.clone();
+                                Ok(json!({"locals": locals, "frame_id": fid}))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            }
+            "eval" => {
+                let expr = expression.unwrap_or("").trim().to_string();
+                if expr.is_empty() {
+                    Err("expression is required".into())
+                } else {
+                    let fid = match frame_id {
+                        Some(f) if f > 0 => Some(f),
+                        _ if sess.state == "stopped" && sess.frame_id > 0 => Some(sess.frame_id),
+                        _ => None,
+                    };
+                    // Adapter evaluation errors are returned inline (Ok + `error`) so the
+                    // panel can show them next to the expression instead of as a toast.
+                    match sess.client.evaluate(&expr, fid, Some("repl")).await {
+                        Ok(result) => Ok(json!({"expression": expr, "result": result})),
+                        Err(e) => Ok(json!({"expression": expr, "error": e})),
+                    }
+                }
+            }
+            "continue" | "next" | "step_in" | "step_out" | "pause" => {
+                if sess.state == "exited" {
+                    Err("the debuggee has exited; launch the program again".into())
+                } else if action == "pause" {
+                    if sess.state != "running" {
+                        Err("cannot pause: the program is already stopped".into())
+                    } else {
+                        let tid = thread_id.unwrap_or(sess.thread_id);
+                        match sess.client.pause(tid).await {
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                let wait = Duration::from_millis(timeout_ms.unwrap_or(DEBUG_ACTION_TIMEOUT_MS).clamp(100, 120_000));
+                                match sess.client.wait_stopped(wait).await {
+                                    Ok(stop) => {
+                                        let st_tid = stop.thread_id.unwrap_or(tid);
+                                        let info = debug_stop_info(&sess.client, &stop, st_tid).await;
+                                        let fid = info.pointer("/frame/id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                        sess.frames = info.get("frames").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                        sess.locals = info.get("locals").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                        sess.state = "stopped";
+                                        sess.thread_id = st_tid;
+                                        sess.frame_id = fid;
+                                        sess.last_stopped = info.clone();
+                                        sess.exited = None;
+                                        Ok(json!({"running": true, "state": "stopped", "stopped": info}))
+                                    }
+                                    Err(e) if debug_is_exit_error(&e) => {
+                                        let exited = json!({"detail": e, "code": sess.client.exit_code()});
+                                        sess.state = "exited";
+                                        sess.last_stopped = Value::Null;
+                                        sess.frames.clear();
+                                        sess.locals.clear();
+                                        sess.exited = Some(exited.clone());
+                                        Ok(json!({"running": false, "state": "exited", "exited": exited}))
+                                    }
+                                    Err(e) if e.starts_with("timed out after") => {
+                                        sess.state = "running";
+                                        sess.last_stopped = Value::Null;
+                                        sess.frames.clear();
+                                        sess.locals.clear();
+                                        Ok(json!({"running": true, "state": "running", "note": e}))
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if sess.state != "stopped" {
+                        Err(format!("cannot {action}: the program is running"))
+                    } else {
+                        let tid = thread_id.unwrap_or(sess.thread_id);
+                        let sent = match action {
+                            "continue" => sess.client.continue_(tid).await,
+                            "next" => sess.client.next(tid).await,
+                            "step_in" => sess.client.step_in(tid).await,
+                            "step_out" => sess.client.step_out(tid).await,
+                            _ => unreachable!(),
+                        };
+                        match sent {
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                let wait = Duration::from_millis(timeout_ms.unwrap_or(DEBUG_ACTION_TIMEOUT_MS).clamp(100, 120_000));
+                                match sess.client.wait_stopped(wait).await {
+                                    Ok(stop) => {
+                                        let st_tid = stop.thread_id.unwrap_or(tid);
+                                        let info = debug_stop_info(&sess.client, &stop, st_tid).await;
+                                        let fid = info.pointer("/frame/id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                        sess.frames = info.get("frames").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                        sess.locals = info.get("locals").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                        sess.state = "stopped";
+                                        sess.thread_id = st_tid;
+                                        sess.frame_id = fid;
+                                        sess.last_stopped = info.clone();
+                                        sess.exited = None;
+                                        Ok(json!({"running": true, "state": "stopped", "stopped": info}))
+                                    }
+                                    Err(e) if debug_is_exit_error(&e) => {
+                                        let exited = json!({"detail": e, "code": sess.client.exit_code()});
+                                        sess.state = "exited";
+                                        sess.last_stopped = Value::Null;
+                                        sess.frames.clear();
+                                        sess.locals.clear();
+                                        sess.exited = Some(exited.clone());
+                                        Ok(json!({"running": false, "state": "exited", "exited": exited}))
+                                    }
+                                    Err(e) if e.starts_with("timed out after") => {
+                                        sess.state = "running";
+                                        sess.last_stopped = Value::Null;
+                                        sess.frames.clear();
+                                        sess.locals.clear();
+                                        Ok(json!({"running": true, "state": "running", "note": e}))
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            other => Err(format!(
+                "unknown debug action `{other}` (expected continue|next|step_in|step_out|pause|stack|locals|eval|threads|terminate|status|select)"
+            )),
         }
-        other => Err(format!(
-            "unknown debug action `{other}` (expected continue|next|step_in|step_out|pause|stack|locals|eval|threads|terminate|status)"
-        )),
+    };
+    let mut out = base?;
+    let sid = guard.sessions[idx].id.clone();
+    let active_now = guard.active.clone();
+    let sessions_now = guard.summaries();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("session_id".into(), json!(sid));
+        obj.insert("active_id".into(), json!(active_now));
+        obj.insert("sessions".into(), json!(sessions_now));
     }
+    Ok(out)
 }
 
-/// Start a DAP debug session on `program` (resolved against the workspace
-/// root). `adapter` overrides TESSERA_DAP_ADAPTER / extension detection.
-/// Replaces any previous session. Returns
-/// `{running, state, adapter, program, breakpoints:{verified,total,items}, stopped?|exited?}`.
+async fn debug_set_breakpoints_impl(
+    reg: &tauri::async_runtime::Mutex<HostDebugRegistry>,
+    root: &Path,
+    target_session: Option<&str>,
+    bps: &[(String, u32, Option<String>)],
+) -> Result<Value, String> {
+    let mut guard = reg.lock().await;
+    let target = match target_session {
+        Some(id) => id.to_string(),
+        None => guard.active.clone().ok_or_else(|| "no active debug session".to_string())?,
+    };
+    let idx = guard
+        .index_of(&target)
+        .ok_or_else(|| format!("unknown debug session `{target}`"))?;
+    {
+        let sess = &mut guard.sessions[idx];
+        debug_apply_breakpoints(sess, root, bps).await?;
+    }
+    Ok(debug_state_json(&guard))
+}
+
+/// Start a NEW DAP debug session on `program` (resolved against the workspace
+/// root). Existing sessions stay alive; the new session becomes active.
+/// Returns `{running, state, adapter, program, breakpoints, stopped?|exited?,
+/// session_id, active_id, sessions:[...], frames, locals}`.
 #[tauri::command(rename_all = "snake_case")]
 async fn debug_launch(
     state: State<'_, AppState>,
@@ -1472,16 +1730,16 @@ async fn debug_launch(
         breakpoints: breakpoints
             .unwrap_or_default()
             .into_iter()
-            .map(|b| (b.path, b.line))
+            .map(|b| (b.path, b.line, b.condition))
             .collect(),
         stop_on_entry: stop_on_entry.unwrap_or(false),
     };
     debug_launch_impl(&state.debug, &root, params).await
 }
 
-/// Drive the active debug session. `action` is one of
-/// `continue | next | step_in | step_out | pause | stack | locals | eval |
-/// threads | terminate | status`.
+/// Drive a debug session (`session_id` defaults to the active one). `action`
+/// is one of `continue | next | step_in | step_out | pause | stack | locals |
+/// eval | threads | terminate | status | select`.
 #[tauri::command(rename_all = "snake_case")]
 async fn debug_action(
     state: State<'_, AppState>,
@@ -1490,9 +1748,11 @@ async fn debug_action(
     frame_id: Option<i64>,
     thread_id: Option<i64>,
     timeout_ms: Option<u64>,
+    session_id: Option<String>,
 ) -> Result<Value, String> {
     debug_action_impl(
         &state.debug,
+        session_id.as_deref(),
         &action,
         expression.as_deref(),
         frame_id,
@@ -1502,12 +1762,307 @@ async fn debug_action(
     .await
 }
 
-/// Snapshot of the current debug session (or `{running:false, state:"idle"}`
-/// when none exists): `{running, state, adapter, program, breakpoints, stopped, exited}`.
+/// Replace the breakpoint set of a live session (`session_id` defaults to the
+/// active one) — used when the user toggles a gutter breakpoint or edits a
+/// condition while a session exists. Returns the full debug state snapshot.
+#[tauri::command(rename_all = "snake_case")]
+async fn debug_set_breakpoints(
+    state: State<'_, AppState>,
+    breakpoints: Vec<DebugBreakpointInput>,
+    session_id: Option<String>,
+) -> Result<Value, String> {
+    let root = ws_root(&state)?;
+    let bps: Vec<(String, u32, Option<String>)> =
+        breakpoints.into_iter().map(|b| (b.path, b.line, b.condition)).collect();
+    debug_set_breakpoints_impl(&state.debug, &root, session_id.as_deref(), &bps).await
+}
+
+/// Snapshot of the debug registry (active session fields + the `sessions`
+/// summary list; `state: "idle"` when no session exists).
 #[tauri::command]
 async fn debug_state(state: State<'_, AppState>) -> Result<Value, String> {
     let guard = state.debug.lock().await;
-    Ok(debug_state_json(guard.as_ref()))
+    Ok(debug_state_json(&guard))
+}
+
+// ---------------------------------------------------------------------------
+// Integrated terminal (host-owned persistent shell; line-oriented, no PTY)
+//
+// A long-lived shell process (PowerShell by default, or cmd.exe) reads
+// newline-terminated commands from stdin and writes stdout/stderr to piped
+// reader threads that append into a bounded buffer. The frontend polls
+// `terminal_state` (id + seq + output) and sends input via `terminal_write`.
+// ---------------------------------------------------------------------------
+
+const TERMINAL_OUTPUT_CAP: usize = 200_000;
+const POWERSHELL_STDIN_LOOP: &str =
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $Input | ForEach-Object { Invoke-Expression $_ }";
+
+#[derive(Default)]
+struct HostTerminal {
+    inner: Arc<Mutex<TermState>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+}
+
+#[derive(Default)]
+struct TermState {
+    running: bool,
+    id: u64,
+    shell: String,
+    cwd: String,
+    output: String,
+    seq: u64,
+    exit_code: Option<i32>,
+}
+
+fn term_state_json(s: &TermState) -> Value {
+    json!({
+        "running": s.running,
+        "id": s.id,
+        "shell": s.shell,
+        "cwd": s.cwd,
+        "output": s.output,
+        "seq": s.seq,
+        "exit_code": s.exit_code,
+    })
+}
+
+fn terminal_state_impl(term: &HostTerminal) -> Value {
+    let s = term.inner.lock().unwrap();
+    term_state_json(&s)
+}
+
+/// Append one output chunk to the terminal buffer (keeps the last
+/// `TERMINAL_OUTPUT_CAP` chars) and bump `seq`.
+fn term_append(inner: &Arc<Mutex<TermState>>, gen_id: u64, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    let mut s = inner.lock().unwrap();
+    // Output from a previous shell generation must never land in a new session.
+    if s.id != gen_id {
+        return;
+    }
+    s.output.push_str(chunk);
+    if s.output.len() > TERMINAL_OUTPUT_CAP {
+        let chars = s.output.chars().count();
+        if chars > TERMINAL_OUTPUT_CAP {
+            let mut skip = chars - TERMINAL_OUTPUT_CAP;
+            let mut cut = 0usize;
+            for (i, _) in s.output.char_indices() {
+                if skip == 0 {
+                    cut = i;
+                    break;
+                }
+                skip -= 1;
+            }
+            s.output.drain(..cut);
+        }
+    }
+    s.seq += 1;
+}
+
+fn terminal_start_impl(
+    term: &HostTerminal,
+    root: &Path,
+    shell: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<Value, String> {
+    let shell_norm = match shell.map(|s| s.trim().to_ascii_lowercase()) {
+        None => "powershell".to_string(),
+        Some(s) if s.is_empty() || s == "powershell" || s == "powershell.exe" || s == "pwsh" => "powershell".to_string(),
+        Some(s) if s == "cmd" || s == "cmd.exe" => "cmd".to_string(),
+        Some(other) => return Err(format!("unsupported terminal shell `{other}` (expected powershell|cmd)")),
+    };
+    let cwd_path = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => debug_resolve_path(root, c),
+        None => root.to_path_buf(),
+    };
+    if !cwd_path.is_dir() {
+        return Err(format!("cwd does not exist: {}", cwd_path.display()));
+    }
+
+    // Stop any previous child first (best effort).
+    let _ = terminal_stop_impl(term);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new(if shell_norm == "cmd" { "cmd.exe" } else { "powershell.exe" });
+        if shell_norm == "cmd" {
+            cmd.args(["/D", "/Q"]);
+        } else {
+            cmd.args(["-NoLogo", "-NoProfile", "-Command", POWERSHELL_STDIN_LOOP]);
+        }
+        cmd.current_dir(&cwd_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().map_err(|e| format!("failed to start {shell_norm}: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| "shell has no stdin".to_string())?;
+        if shell_norm == "cmd" {
+            let _ = stdin.write_all(b"chcp 65001>nul\r\n");
+            let _ = stdin.flush();
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let gen_id = {
+            let mut s = term.inner.lock().unwrap();
+            s.running = true;
+            s.id += 1;
+            s.shell = shell_norm;
+            s.cwd = display_path(&cwd_path);
+            s.output.clear();
+            s.seq = 0;
+            s.exit_code = None;
+            s.id
+        };
+        *term.child.lock().unwrap() = Some(child);
+        *term.stdin.lock().unwrap() = Some(stdin);
+
+        if let Some(mut out) = stdout {
+            let inner = term.inner.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match out.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => term_append(&inner, gen_id, &String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+            });
+        }
+        if let Some(mut err) = stderr {
+            let inner = term.inner.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match err.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => term_append(&inner, gen_id, &String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+            });
+        }
+        // Waiter thread: poll `try_wait` (the child handle is shared with
+        // `terminal_stop`, which takes it before killing).
+        let child_slot = term.child.clone();
+        let stdin_slot = term.stdin.clone();
+        let inner = term.inner.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(60));
+            let mut slot = child_slot.lock().unwrap();
+            let done: Option<Option<i32>> = match slot.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => {
+                        let code = status.code();
+                        slot.take();
+                        Some(code)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        slot.take();
+                        Some(None)
+                    }
+                },
+                None => {
+                    // `terminal_stop` took the child and updates state itself.
+                    break;
+                }
+            };
+            drop(slot);
+            if let Some(code) = done {
+                if let Ok(mut s) = inner.lock() {
+                    if s.running && s.id == gen_id {
+                        s.running = false;
+                        s.exit_code = code;
+                    }
+                }
+                let _ = stdin_slot.lock().unwrap().take();
+                break;
+            }
+        });
+        Ok(terminal_state_impl(term))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, cwd_path);
+        Err("terminal is only supported on Windows".into())
+    }
+}
+
+fn terminal_write_impl(term: &HostTerminal, data: &str) -> Result<Value, String> {
+    {
+        let s = term.inner.lock().unwrap();
+        if !s.running {
+            return Err("terminal is not running".into());
+        }
+    }
+    let mut guard = term.stdin.lock().unwrap();
+    let Some(stdin) = guard.as_mut() else {
+        return Err("terminal is not running".into());
+    };
+    stdin.write_all(data.as_bytes()).map_err(|e| format!("terminal write failed: {e}"))?;
+    stdin.flush().map_err(|e| format!("terminal flush failed: {e}"))?;
+    drop(guard);
+    Ok(terminal_state_impl(term))
+}
+
+fn terminal_stop_impl(term: &HostTerminal) -> Value {
+    let taken = term.child.lock().unwrap().take();
+    let mut code: Option<i32> = None;
+    if let Some(mut child) = taken {
+        let _ = child.kill();
+        if let Ok(status) = child.wait() {
+            code = status.code();
+        }
+    }
+    let _ = term.stdin.lock().unwrap().take();
+    {
+        let mut s = term.inner.lock().unwrap();
+        if s.running {
+            s.running = false;
+            s.exit_code = code;
+        }
+    }
+    terminal_state_impl(term)
+}
+
+fn terminal_clear_impl(term: &HostTerminal) -> Value {
+    {
+        let mut s = term.inner.lock().unwrap();
+        s.output.clear();
+        s.seq += 1;
+    }
+    terminal_state_impl(term)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn terminal_start(state: State<'_, AppState>, shell: Option<String>, cwd: Option<String>) -> Result<Value, String> {
+    let root = ws_root(&state)?;
+    terminal_start_impl(&state.terminal, &root, shell.as_deref(), cwd.as_deref())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn terminal_write(state: State<'_, AppState>, data: String) -> Result<Value, String> {
+    terminal_write_impl(&state.terminal, &data)
+}
+
+#[tauri::command]
+fn terminal_state(state: State<'_, AppState>) -> Value {
+    terminal_state_impl(&state.terminal)
+}
+
+#[tauri::command]
+fn terminal_stop(state: State<'_, AppState>) -> Value {
+    terminal_stop_impl(&state.terminal)
+}
+
+#[tauri::command]
+fn terminal_clear(state: State<'_, AppState>) -> Value {
+    terminal_clear_impl(&state.terminal)
 }
 
 fn main() {
@@ -1564,7 +2119,13 @@ fn main() {
             sessions_search,
             debug_launch,
             debug_action,
-            debug_state
+            debug_set_breakpoints,
+            debug_state,
+            terminal_start,
+            terminal_write,
+            terminal_state,
+            terminal_stop,
+            terminal_clear
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
@@ -1572,6 +2133,7 @@ fn main() {
                 let taken = st.rpc.lock().unwrap().take();
                 // closing stdin lets `tessera rpc` exit cleanly
                 drop(taken);
+                let _ = terminal_stop_impl(&st.terminal);
             }
         })
         .run(tauri::generate_context!())
@@ -1841,22 +2403,24 @@ mod tests {
         let root = tmp_dir("debug");
         write(&root, "examples/demo.py", "def add(a, b):\n    total = a + b\n    return total\n\nprint(add(2, 3))\n");
         let adapter = format!("\"{}\"", fake.display());
-        let slot: tauri::async_runtime::Mutex<Option<HostDebugSession>> = tauri::async_runtime::Mutex::new(None);
+        let reg: tauri::async_runtime::Mutex<HostDebugRegistry> = tauri::async_runtime::Mutex::new(HostDebugRegistry::default());
 
         tauri::async_runtime::block_on(async {
             // No session yet: status/idle works, everything else errors.
-            assert_eq!(debug_state_json(None)["state"], "idle");
-            let st = debug_action_impl(&slot, "status", None, None, None, None).await.unwrap();
+            assert_eq!(debug_state_json(&HostDebugRegistry::default())["state"], "idle");
+            let st = debug_action_impl(&reg, None, "status", None, None, None, None).await.unwrap();
             assert_eq!(st["running"], false);
             assert_eq!(st["state"], "idle");
+            assert_eq!(st["sessions"].as_array().unwrap().len(), 0);
+            assert_eq!(st["frames"].as_array().unwrap().len(), 0);
             for action in ["continue", "stack", "locals", "eval", "threads", "terminate"] {
-                let err = debug_action_impl(&slot, action, Some("x"), None, None, None).await.unwrap_err();
+                let err = debug_action_impl(&reg, None, action, Some("x"), None, None, None).await.unwrap_err();
                 assert!(err.contains("no active debug session"), "{action}: {err}");
             }
 
             // Validation errors.
             let err = debug_launch_impl(
-                &slot,
+                &reg,
                 &root,
                 DebugLaunchParams {
                     program: "   ".into(),
@@ -1872,7 +2436,7 @@ mod tests {
             assert!(err.contains("program is required"), "{err}");
             if std::env::var("TESSERA_DAP_ADAPTER").map(|v| v.trim().is_empty()).unwrap_or(true) {
                 let err = debug_launch_impl(
-                    &slot,
+                    &reg,
                     &root,
                     DebugLaunchParams {
                         program: "notes.unknown".into(),
@@ -1890,14 +2454,14 @@ mod tests {
 
             // Launch with a breakpoint: stops at the breakpoint with full frames + locals.
             let launched = debug_launch_impl(
-                &slot,
+                &reg,
                 &root,
                 DebugLaunchParams {
                     program: "examples/demo.py".into(),
                     args: vec!["--flag".into()],
                     cwd: None,
                     adapter: Some(adapter.clone()),
-                    breakpoints: vec![("examples/demo.py".into(), 3)],
+                    breakpoints: vec![("examples/demo.py".into(), 3, None)],
                     stop_on_entry: false,
                 },
             )
@@ -1906,12 +2470,18 @@ mod tests {
             assert_eq!(launched["running"], true, "{launched}");
             assert_eq!(launched["state"], "stopped");
             assert_eq!(launched["adapter"], "tessera-fake-dap");
+            assert_eq!(launched["session_id"], "dbg_1");
+            assert_eq!(launched["active_id"], "dbg_1");
+            assert_eq!(launched["sessions"].as_array().unwrap().len(), 1);
+            assert_eq!(launched["sessions"][0]["session_id"], "dbg_1");
+            assert_eq!(launched["sessions"][0]["state"], "stopped");
             assert!(launched["program"].as_str().unwrap().ends_with("examples/demo.py"), "{launched}");
             assert_eq!(launched["breakpoints"]["verified"], 1);
             assert_eq!(launched["breakpoints"]["total"], 1);
             assert_eq!(launched["breakpoints"]["items"][0]["path"], "examples/demo.py");
             assert_eq!(launched["breakpoints"]["items"][0]["line"], 3);
             assert_eq!(launched["breakpoints"]["items"][0]["verified"], true);
+            assert!(launched["breakpoints"]["items"][0].get("condition").is_none(), "no condition key for unconditional bp");
             let stopped = &launched["stopped"];
             assert_eq!(stopped["reason"], "breakpoint");
             assert_eq!(stopped["thread_id"], 1);
@@ -1930,68 +2500,80 @@ mod tests {
             assert_eq!(locals[0]["type"], "int");
 
             // Evaluate: results and inline errors.
-            let ev = debug_action_impl(&slot, "eval", Some("x+1"), None, None, None).await.unwrap();
+            let ev = debug_action_impl(&reg, None, "eval", Some("x+1"), None, None, None).await.unwrap();
             assert_eq!(ev["expression"], "x+1");
             assert_eq!(ev["result"], "43");
-            let ev = debug_action_impl(&slot, "eval", Some("a*b"), None, None, None).await.unwrap();
+            assert_eq!(ev["session_id"], "dbg_1");
+            assert_eq!(ev["sessions"].as_array().unwrap().len(), 1);
+            let ev = debug_action_impl(&reg, None, "eval", Some("a*b"), None, None, None).await.unwrap();
             assert_eq!(ev["result"], "fake:a*b");
-            let ev = debug_action_impl(&slot, "eval", Some("  "), None, None, None).await.unwrap_err();
+            let ev = debug_action_impl(&reg, None, "eval", Some("  "), None, None, None).await.unwrap_err();
             assert!(ev.contains("expression is required"), "{ev}");
 
             // next -> line 4; stack / locals / threads actions.
-            let next = debug_action_impl(&slot, "next", None, None, None, None).await.unwrap();
+            let next = debug_action_impl(&reg, None, "next", None, None, None, None).await.unwrap();
             assert_eq!(next["running"], true);
             assert_eq!(next["state"], "stopped");
+            assert_eq!(next["session_id"], "dbg_1");
             assert_eq!(next["stopped"]["reason"], "step");
             assert_eq!(next["stopped"]["frame"]["line"], 4);
             assert_eq!(next["stopped"]["frames"][0]["line"], 4);
-            let stack = debug_action_impl(&slot, "stack", None, None, None, None).await.unwrap();
+            let stack = debug_action_impl(&reg, None, "stack", None, None, None, None).await.unwrap();
             assert_eq!(stack["frames"].as_array().unwrap().len(), 1);
             assert_eq!(stack["frames"][0]["line"], 4);
             assert_eq!(stack["thread_id"], 1);
-            let loc = debug_action_impl(&slot, "locals", None, Some(1), None, None).await.unwrap();
+            assert_eq!(stack["active_id"], "dbg_1");
+            let loc = debug_action_impl(&reg, None, "locals", None, Some(1), None, None).await.unwrap();
             assert_eq!(loc["locals"][0]["name"], "x");
             assert_eq!(loc["locals"][0]["value"], "42");
-            let threads = debug_action_impl(&slot, "threads", None, None, None, None).await.unwrap();
+            let threads = debug_action_impl(&reg, None, "threads", None, None, None, None).await.unwrap();
             assert_eq!(threads["threads"][0]["id"], 1);
             assert_eq!(threads["threads"][0]["name"], "main");
 
-            // debug_state reflects the stopped session.
-            let state = debug_action_impl(&slot, "status", None, None, None, None).await.unwrap();
+            // debug_state reflects the stopped session (and exposes cached frames/locals).
+            let state = debug_action_impl(&reg, None, "status", None, None, None, None).await.unwrap();
             assert_eq!(state["running"], true);
             assert_eq!(state["state"], "stopped");
             assert_eq!(state["adapter"], "tessera-fake-dap");
+            assert_eq!(state["session_id"], "dbg_1");
+            assert_eq!(state["frames"].as_array().unwrap().len(), 1);
+            assert_eq!(state["locals"][0]["name"], "x");
             assert!(state["program"].as_str().unwrap().ends_with("examples/demo.py"));
             assert_eq!(state["breakpoints"]["verified"], 1);
             assert_eq!(state["stopped"]["frame"]["line"], 4);
 
             // pause is rejected while already stopped; continue exits the program.
-            let err = debug_action_impl(&slot, "pause", None, None, None, None).await.unwrap_err();
+            let err = debug_action_impl(&reg, None, "pause", None, None, None, None).await.unwrap_err();
             assert!(err.contains("already stopped"), "{err}");
-            let cont = debug_action_impl(&slot, "continue", None, None, None, None).await.unwrap();
+            let cont = debug_action_impl(&reg, None, "continue", None, None, None, None).await.unwrap();
             assert_eq!(cont["running"], false, "{cont}");
             assert_eq!(cont["state"], "exited");
             assert_eq!(cont["exited"]["code"], 0);
             assert_eq!(cont["exited"]["detail"], "program exited with code 0");
-            let state = debug_action_impl(&slot, "status", None, None, None, None).await.unwrap();
+            assert_eq!(cont["session_id"], "dbg_1");
+            let state = debug_action_impl(&reg, None, "status", None, None, None, None).await.unwrap();
             assert_eq!(state["running"], false);
             assert_eq!(state["state"], "exited");
             assert!(state["stopped"].is_null());
             assert_eq!(state["exited"]["code"], 0);
-            let err = debug_action_impl(&slot, "next", None, None, None, None).await.unwrap_err();
+            assert_eq!(state["frames"].as_array().unwrap().len(), 0);
+            let err = debug_action_impl(&reg, None, "next", None, None, None, None).await.unwrap_err();
             assert!(err.contains("exited"), "{err}");
 
-            // terminate clears the slot.
-            let term = debug_action_impl(&slot, "terminate", None, None, None, None).await.unwrap();
-            assert_eq!(term, json!({"running": false}));
-            let state = debug_action_impl(&slot, "status", None, None, None, None).await.unwrap();
+            // terminate removes the session and returns the (now idle) state + terminated id.
+            let term = debug_action_impl(&reg, None, "terminate", None, None, None, None).await.unwrap();
+            assert_eq!(term["terminated"], "dbg_1");
+            assert_eq!(term["running"], false);
+            assert_eq!(term["state"], "idle");
+            assert!(term["sessions"].as_array().unwrap().is_empty());
+            let state = debug_action_impl(&reg, None, "status", None, None, None, None).await.unwrap();
             assert_eq!(state["state"], "idle");
-            let err = debug_action_impl(&slot, "continue", None, None, None, None).await.unwrap_err();
+            let err = debug_action_impl(&reg, None, "continue", None, None, None, None).await.unwrap_err();
             assert!(err.contains("no active debug session"), "{err}");
 
             // stop_on_entry with no breakpoints stops on entry (fake adapter line 10).
             let entry = debug_launch_impl(
-                &slot,
+                &reg,
                 &root,
                 DebugLaunchParams {
                     program: "examples/demo.py".into(),
@@ -2005,31 +2587,288 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(entry["state"], "stopped", "{entry}");
+            assert_eq!(entry["session_id"], "dbg_2");
             assert_eq!(entry["breakpoints"]["total"], 0);
             assert_eq!(entry["breakpoints"]["verified"], 0);
             assert_eq!(entry["stopped"]["reason"], "entry");
             assert_eq!(entry["stopped"]["frame"]["line"], 10);
 
-            // Relaunching replaces the existing session; terminate cleans up.
+            // Launching again ADDS a session (does not replace dbg_2); it becomes active.
             let again = debug_launch_impl(
-                &slot,
+                &reg,
                 &root,
                 DebugLaunchParams {
                     program: "examples/demo.py".into(),
                     args: vec![],
                     cwd: None,
                     adapter: Some(adapter.clone()),
-                    breakpoints: vec![("examples/demo.py".into(), 2), ("examples/demo.py".into(), 5)],
+                    breakpoints: vec![("examples/demo.py".into(), 2, None), ("examples/demo.py".into(), 5, None)],
                     stop_on_entry: false,
                 },
             )
             .await
             .unwrap();
+            assert_eq!(again["session_id"], "dbg_3");
+            assert_eq!(again["active_id"], "dbg_3");
+            assert_eq!(again["sessions"].as_array().unwrap().len(), 2);
             assert_eq!(again["breakpoints"]["verified"], 2);
             assert_eq!(again["stopped"]["frame"]["line"], 2);
-            debug_action_impl(&slot, "terminate", None, None, None, None).await.unwrap();
-            assert!(slot.lock().await.is_none());
+            // Terminating the active session falls back to the remaining one.
+            let t3 = debug_action_impl(&reg, None, "terminate", None, None, None, None).await.unwrap();
+            assert_eq!(t3["terminated"], "dbg_3");
+            assert_eq!(t3["active_id"], "dbg_2");
+            assert_eq!(t3["state"], "stopped");
+            assert_eq!(t3["stopped"]["frame"]["line"], 10);
+            assert_eq!(t3["sessions"].as_array().unwrap().len(), 1);
+            let t2 = debug_action_impl(&reg, None, "terminate", None, None, None, None).await.unwrap();
+            assert_eq!(t2["terminated"], "dbg_2");
+            assert_eq!(t2["state"], "idle");
+            assert!(t2["sessions"].as_array().unwrap().is_empty());
         });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn debug_multi_session_conditions_and_live_breakpoints() {
+        let Some(fake) = tessera_dap::fake_adapter_exe() else {
+            eprintln!("skipping debug test: tessera-fake-dap binary not found");
+            return;
+        };
+        let root = tmp_dir("debug_multi");
+        write(
+            &root,
+            "examples/demo.py",
+            "def add(a, b):\n    total = a + b\n    return total\n\nx = add(2, 3)\nprint(x)\n",
+        );
+        let adapter = format!("\"{}\"", fake.display());
+        let reg: tauri::async_runtime::Mutex<HostDebugRegistry> = tauri::async_runtime::Mutex::new(HostDebugRegistry::default());
+
+        tauri::async_runtime::block_on(async {
+            // Session 1 with a conditional breakpoint on line 3.
+            let s1 = debug_launch_impl(
+                &reg,
+                &root,
+                DebugLaunchParams {
+                    program: "examples/demo.py".into(),
+                    args: vec![],
+                    cwd: None,
+                    adapter: Some(adapter.clone()),
+                    breakpoints: vec![("examples/demo.py".into(), 3, Some(" x > 1 ".into()))],
+                    stop_on_entry: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(s1["session_id"], "dbg_1");
+            assert_eq!(s1["sessions"].as_array().unwrap().len(), 1);
+            let item = &s1["breakpoints"]["items"][0];
+            assert_eq!(item["line"], 3);
+            assert_eq!(item["condition"], "x > 1", "condition must be normalized: {item}");
+            assert_eq!(item["verified"], true);
+
+            // The condition actually reached the adapter's setBreakpoints request.
+            let ev = debug_action_impl(&reg, None, "eval", Some("__tessera_last_set_breakpoints"), None, None, None)
+                .await
+                .unwrap();
+            let sent: Value = serde_json::from_str(ev["result"].as_str().unwrap()).unwrap();
+            assert_eq!(sent, json!([{"line": 3, "condition": "x > 1"}]));
+
+            // Session 2 (unconditional, line 4) is added alongside session 1.
+            let s2 = debug_launch_impl(
+                &reg,
+                &root,
+                DebugLaunchParams {
+                    program: "examples/demo.py".into(),
+                    args: vec![],
+                    cwd: None,
+                    adapter: Some(adapter.clone()),
+                    breakpoints: vec![("examples/demo.py".into(), 4, None)],
+                    stop_on_entry: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(s2["session_id"], "dbg_2");
+            assert_eq!(s2["active_id"], "dbg_2");
+            assert_eq!(s2["stopped"]["frame"]["line"], 4);
+            let sessions = s2["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 2);
+            assert_eq!(sessions[0]["session_id"], "dbg_1");
+            assert_eq!(sessions[0]["state"], "stopped");
+            assert_eq!(sessions[1]["session_id"], "dbg_2");
+
+            // Select session 1: state restores its frames + locals + breakpoints.
+            let sel = debug_action_impl(&reg, Some("dbg_1"), "select", None, None, None, None).await.unwrap();
+            assert_eq!(sel["active_id"], "dbg_1");
+            assert_eq!(sel["session_id"], "dbg_1");
+            assert_eq!(sel["state"], "stopped");
+            assert_eq!(sel["stopped"]["frame"]["line"], 3);
+            assert_eq!(sel["frames"].as_array().unwrap().len(), 1);
+            assert_eq!(sel["frames"][0]["line"], 3);
+            assert_eq!(sel["locals"][0]["name"], "x");
+            assert_eq!(sel["breakpoints"]["items"][0]["condition"], "x > 1");
+            assert_eq!(sel["sessions"].as_array().unwrap().len(), 2);
+
+            // Live breakpoint sync on the active session (conditions kept, old paths cleared).
+            let updated = debug_set_breakpoints_impl(
+                &reg,
+                &root,
+                None,
+                &[("examples/demo.py".into(), 4, Some("y==2".into())), ("other.py".into(), 1, None)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(updated["active_id"], "dbg_1");
+            let items = updated["breakpoints"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["line"], 4);
+            assert_eq!(items[0]["condition"], "y==2");
+            assert!(items[0].get("verified").is_some());
+            assert_eq!(items[1]["path"], "other.py");
+            assert_eq!(items[1]["line"], 1);
+            assert!(items[1].get("condition").is_none());
+            assert_eq!(updated["breakpoints"]["total"], 2);
+            // Last adapter request for other.py carried no condition.
+            let ev = debug_action_impl(&reg, Some("dbg_1"), "eval", Some("__tessera_last_set_breakpoints"), None, None, None)
+                .await
+                .unwrap();
+            let sent: Value = serde_json::from_str(ev["result"].as_str().unwrap()).unwrap();
+            assert_eq!(sent, json!([{"line": 1}]));
+
+            // Clearing all breakpoints pushes empty lists and resets the summary.
+            let cleared = debug_set_breakpoints_impl(&reg, &root, Some("dbg_1"), &[]).await.unwrap();
+            assert_eq!(cleared["breakpoints"]["total"], 0);
+            assert_eq!(cleared["breakpoints"]["verified"], 0);
+            assert_eq!(cleared["breakpoints"]["items"].as_array().unwrap().len(), 0);
+            let ev = debug_action_impl(&reg, Some("dbg_1"), "eval", Some("__tessera_last_set_breakpoints"), None, None, None)
+                .await
+                .unwrap();
+            let sent: Value = serde_json::from_str(ev["result"].as_str().unwrap()).unwrap();
+            assert_eq!(sent, json!([]));
+
+            // Terminating the active session (explicit id) activates the remaining one.
+            let t1 = debug_action_impl(&reg, Some("dbg_1"), "terminate", None, None, None, None).await.unwrap();
+            assert_eq!(t1["terminated"], "dbg_1");
+            assert_eq!(t1["active_id"], "dbg_2");
+            assert_eq!(t1["session_id"], "dbg_2");
+            assert_eq!(t1["state"], "stopped");
+            assert_eq!(t1["stopped"]["frame"]["line"], 4);
+            assert_eq!(t1["frames"].as_array().unwrap().len(), 1);
+            assert_eq!(t1["sessions"].as_array().unwrap().len(), 1);
+
+            // Terminating the last session returns to idle.
+            let t2 = debug_action_impl(&reg, None, "terminate", None, None, None, None).await.unwrap();
+            assert_eq!(t2["terminated"], "dbg_2");
+            assert_eq!(t2["state"], "idle");
+            assert_eq!(t2["running"], false);
+            assert!(t2["sessions"].as_array().unwrap().is_empty());
+            let err = debug_action_impl(&reg, None, "terminate", None, None, None, None).await.unwrap_err();
+            assert!(err.contains("no active debug session"), "{err}");
+
+            // Unknown session ids and missing select targets are clear errors.
+            let err = debug_action_impl(&reg, Some("nope"), "select", None, None, None, None).await.unwrap_err();
+            assert!(err.contains("unknown debug session `nope`"), "{err}");
+            let err = debug_action_impl(&reg, None, "select", None, None, None, None).await.unwrap_err();
+            assert!(err.contains("session_id is required"), "{err}");
+            let err = debug_set_breakpoints_impl(&reg, &root, Some("nope"), &[]).await.unwrap_err();
+            assert!(err.contains("unknown debug session `nope`"), "{err}");
+            let err = debug_set_breakpoints_impl(&reg, &root, None, &[]).await.unwrap_err();
+            assert!(err.contains("no active debug session"), "{err}");
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_runs_commands_and_reports_state() {
+        let root = tmp_dir("terminal");
+        let term = HostTerminal::default();
+        let stopped = terminal_state_impl(&term);
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["id"], 0);
+        assert_eq!(stopped["exit_code"], Value::Null);
+
+        // cwd validation.
+        let err = terminal_start_impl(&term, &root, None, Some("no/such/dir")).unwrap_err();
+        assert!(err.contains("cwd does not exist"), "{err}");
+        let err = terminal_start_impl(&term, &root, Some("fish"), None).unwrap_err();
+        assert!(err.contains("unsupported terminal shell"), "{err}");
+
+        // cmd.exe: runs a command, then exits with code 7.
+        let cmd_start = match terminal_start_impl(&term, &root, Some("cmd"), None) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("skipping terminal cmd test: {e}");
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            }
+        };
+        assert_eq!(cmd_start["running"], true);
+        assert_eq!(cmd_start["id"], 1);
+        assert_eq!(cmd_start["shell"], "cmd");
+        assert_eq!(cmd_start["exit_code"], Value::Null);
+        assert!(
+            cmd_start["cwd"].as_str().unwrap().ends_with(&*root.file_name().unwrap().to_string_lossy()),
+            "{}",
+            cmd_start["cwd"]
+        );
+        terminal_write_impl(&term, "echo hello-r11\r\n").unwrap();
+        let mut saw = false;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = terminal_state_impl(&term);
+            if s["output"].as_str().unwrap_or("").contains("hello-r11") {
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "cmd output missing hello-r11: {}", terminal_state_impl(&term)["output"]);
+        terminal_write_impl(&term, "exit 7\r\n").unwrap();
+        let mut ended = None;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = terminal_state_impl(&term);
+            if s["running"] == false {
+                ended = Some(s);
+                break;
+            }
+        }
+        let ended = ended.expect("cmd did not exit after `exit 7`");
+        assert_eq!(ended["exit_code"], 7, "{ended}");
+        let err = terminal_write_impl(&term, "echo nope\r\n").unwrap_err();
+        assert!(err.contains("not running"), "{err}");
+
+        // PowerShell (default): persistent session scope across lines.
+        let ps_start = match terminal_start_impl(&term, &root, None, None) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("skipping terminal powershell test: {e}");
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            }
+        };
+        assert_eq!(ps_start["running"], true, "{ps_start}");
+        assert_eq!(ps_start["id"], 2, "{ps_start}");
+        assert_eq!(ps_start["shell"], "powershell");
+        assert_eq!(ps_start["output"], "");
+        terminal_write_impl(&term, "$x = 20 + 1\r\n").unwrap();
+        terminal_write_impl(&term, "Write-Output \"ps-$x\"\r\n").unwrap();
+        let mut saw = false;
+        for _ in 0..150 {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = terminal_state_impl(&term);
+            if s["output"].as_str().unwrap_or("").contains("ps-21") {
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "powershell output missing ps-21: {}", terminal_state_impl(&term)["output"]);
+        let cleared = terminal_clear_impl(&term);
+        assert_eq!(cleared["output"], "");
+        let stopped = terminal_stop_impl(&term);
+        assert_eq!(stopped["running"], false, "{stopped}");
+        let err = terminal_write_impl(&term, "echo nope\r\n").unwrap_err();
+        assert!(err.contains("not running"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

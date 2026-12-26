@@ -26,6 +26,38 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for waiting on a `stopped` / `terminated` event.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A source breakpoint: 1-based line plus an optional condition expression
+/// (e.g. `a > 2` for debugpy / `$x == 3` for lldb-dap).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakpointSpec {
+    pub line: u32,
+    pub condition: Option<String>,
+}
+
+impl BreakpointSpec {
+    /// Unconditional breakpoint.
+    pub fn line(line: u32) -> Self {
+        Self { line, condition: None }
+    }
+}
+
+/// Normalize a breakpoint condition: trim, collapse newlines to spaces, empty
+/// → `None`, cap at 500 chars.
+pub fn normalize_breakpoint_condition(cond: Option<&str>) -> Option<String> {
+    let raw = cond?;
+    let cleaned: String = raw
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.chars().take(500).collect())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StoppedEvent {
     pub reason: String,
@@ -321,8 +353,20 @@ impl DapClient {
         self.request("attach", config, DEFAULT_REQUEST_TIMEOUT).await
     }
 
-    pub async fn set_breakpoints(&self, path: &Path, lines: &[u32]) -> Result<Vec<Value>, String> {
-        let bps: Vec<Value> = lines.iter().map(|l| json!({"line": l})).collect();
+    /// Set source breakpoints with optional conditions (`condition` is sent
+    /// only when non-empty after trimming; newlines are collapsed to spaces
+    /// and the string is capped at 500 chars).
+    pub async fn set_breakpoints_specs(&self, path: &Path, specs: &[BreakpointSpec]) -> Result<Vec<Value>, String> {
+        let bps: Vec<Value> = specs
+            .iter()
+            .map(|s| {
+                let mut obj = json!({"line": s.line});
+                if let Some(cond) = normalize_breakpoint_condition(s.condition.as_deref()) {
+                    obj["condition"] = json!(cond);
+                }
+                obj
+            })
+            .collect();
         let body = self
             .request(
                 "setBreakpoints",
@@ -331,6 +375,11 @@ impl DapClient {
             )
             .await?;
         Ok(body.get("breakpoints").and_then(|b| b.as_array()).cloned().unwrap_or_default())
+    }
+
+    pub async fn set_breakpoints(&self, path: &Path, lines: &[u32]) -> Result<Vec<Value>, String> {
+        let specs: Vec<BreakpointSpec> = lines.iter().map(|l| BreakpointSpec::line(*l)).collect();
+        self.set_breakpoints_specs(path, &specs).await
     }
 
     pub async fn set_exception_breakpoints(&self, filters: Vec<String>) -> Result<(), String> {

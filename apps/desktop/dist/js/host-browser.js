@@ -351,11 +351,15 @@ export function createBrowserHost() {
   }
 
   // --- debug adapter mock (in-page DAP state machine keyed to examples/demo.py) --
-  // Mirrors the host `debug_launch` / `debug_action` / `debug_state` contract:
-  // launch stops at the first verified breakpoint on the program (else on entry
-  // when stop_on_entry, else runs to exit); next/step_in/step_out advance the
-  // current line; continue exits with code 0; eval returns `a*b` → "6".
-  let debugSession = null;
+  // Mirrors the host `debug_launch` / `debug_action` / `debug_set_breakpoints` /
+  // `debug_state` contract (multi-session + conditional breakpoints):
+  // launch adds a session (`dbg_N`) and makes it active; a session stops at its
+  // first verified breakpoint on the program (else on entry when stop_on_entry,
+  // else runs to exit); next/step_in/step_out advance the current line;
+  // continue exits with code 0; eval returns `a*b` → "6".
+  let debugSessions = [];
+  let debugActiveId = null;
+  let debugNextId = 0;
 
   function debugNormPath(p) {
     let s = String(p || '').trim().replace(/\\/g, '/');
@@ -363,6 +367,12 @@ export function createBrowserHost() {
     if (s.startsWith(`${root}/`)) s = s.slice(root.length + 1);
     if (s.startsWith(`${DEMO_ROOT}/`)) s = s.slice(DEMO_ROOT.length + 1);
     return s;
+  }
+  function debugNormCondition(c) {
+    return String(c ?? '')
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 500);
   }
   function debugFrames(s) {
     const path = s.program;
@@ -403,8 +413,61 @@ export function createBrowserHost() {
   function debugBpSummary(s) {
     return cloneJson({ verified: s.bpVerified, total: s.breakpoints.length, items: s.breakpoints });
   }
+  function debugSessionSummary(s) {
+    return {
+      session_id: s.id,
+      adapter: s.adapter,
+      program: s.program,
+      state: s.state,
+      running: s.state !== 'exited',
+    };
+  }
+  function debugSessionsSummary() {
+    return debugSessions.map(debugSessionSummary);
+  }
+  function debugFindSession(id) {
+    return debugSessions.find((x) => x.id === id) || null;
+  }
+  function debugActiveSession() {
+    return debugActiveId ? debugFindSession(debugActiveId) : null;
+  }
+  function debugTargetSession(targetId) {
+    const id = targetId || debugActiveId;
+    if (!id) throw new Error('no active debug session');
+    const s = debugFindSession(id);
+    if (!s) throw new Error(`unknown debug session \`${id}\``);
+    return s;
+  }
+  function debugSessionExtra(s) {
+    return { session_id: s.id, active_id: debugActiveId, sessions: debugSessionsSummary() };
+  }
+  function debugBuildBps(list, prog) {
+    return (Array.isArray(list) ? list : [])
+      .map((b) => ({
+        path: debugNormPath(b && b.path),
+        line: Number(b && b.line) || 0,
+        condition: debugNormCondition(b && b.condition),
+      }))
+      .filter((b) => b.path && b.line > 0)
+      .map((b) => {
+        const item = {
+          path: b.path,
+          line: b.line,
+          verified: b.path === prog || Object.prototype.hasOwnProperty.call(files, b.path),
+        };
+        if (b.condition) item.condition = b.condition;
+        return item;
+      });
+  }
+  function debugApplyBps(s, list) {
+    const bps = debugBuildBps(list, s.program);
+    s.breakpoints = bps;
+    s.bpVerified = bps.filter((b) => b.verified).length;
+  }
   function debugStateView() {
-    if (!debugSession) {
+    const summaries = debugSessionsSummary();
+    const s = debugActiveSession();
+    if (!s) {
       return {
         running: false,
         state: 'idle',
@@ -413,9 +476,13 @@ export function createBrowserHost() {
         breakpoints: { verified: 0, total: 0, items: [] },
         stopped: null,
         exited: null,
+        session_id: null,
+        active_id: null,
+        sessions: summaries,
+        frames: [],
+        locals: [],
       };
     }
-    const s = debugSession;
     return {
       running: s.state !== 'exited',
       state: s.state,
@@ -424,14 +491,30 @@ export function createBrowserHost() {
       breakpoints: debugBpSummary(s),
       stopped: s.stopped ? cloneJson(s.stopped) : null,
       exited: s.exited ? cloneJson(s.exited) : null,
+      session_id: s.id,
+      active_id: debugActiveId,
+      sessions: summaries,
+      frames: s.stopped ? cloneJson(s.stopped.frames || []) : [],
+      locals: s.stopped ? cloneJson(s.stopped.locals || []) : [],
     };
   }
-  function debugExit(code) {
-    const s = debugSession;
+  function debugExit(s, code) {
     s.state = 'exited';
     s.stopped = null;
+    s.line = 0;
     s.exited = { detail: `program exited with code ${code}`, code };
-    return { running: false, state: 'exited', exited: cloneJson(s.exited) };
+    return {
+      running: false,
+      state: 'exited',
+      exited: cloneJson(s.exited),
+      ...debugSessionExtra(s),
+    };
+  }
+
+  // --- terminal mock (persistent pseudo-shell; mirrors the host terminal_* contract) ---
+  let termMock = { running: false, id: 0, shell: 'powershell', cwd: '', output: '', seq: 0, exit_code: null };
+  function termView() {
+    return cloneJson(termMock);
   }
 
   return {
@@ -780,10 +863,7 @@ export function createBrowserHost() {
         : adapterText.includes('lldb-dap')
           ? 'lldb-dap'
           : 'mock-dap';
-      const bps = (Array.isArray(breakpoints) ? breakpoints : [])
-        .map((b) => ({ path: debugNormPath(b && b.path), line: Number(b && b.line) || 0 }))
-        .filter((b) => b.path && b.line > 0)
-        .map((b) => ({ path: b.path, line: b.line, verified: b.path === prog || Object.prototype.hasOwnProperty.call(files, b.path) }));
+      const bps = debugBuildBps(breakpoints, prog);
       const bpSummary = { verified: bps.filter((b) => b.verified).length, total: bps.length, items: bps };
       const firstBp = bps.find((b) => b.verified && b.path === prog);
       let line = 0;
@@ -795,7 +875,9 @@ export function createBrowserHost() {
         line = 1;
         reason = 'entry';
       }
-      debugSession = {
+      const id = `dbg_${++debugNextId}`;
+      const s = {
+        id,
         adapter: adapterId,
         program: prog,
         args: Array.isArray(args) ? args.map(String) : [],
@@ -807,37 +889,52 @@ export function createBrowserHost() {
         stopped: null,
         exited: null,
       };
+      debugSessions.push(s);
+      debugActiveId = id;
       if (!reason) {
         // No breakpoint and not stopping on entry: the program runs to completion.
-        debugSession.exited = { detail: 'program exited with code 0', code: 0 };
+        s.exited = { detail: 'program exited with code 0', code: 0 };
         return {
           running: false,
           state: 'exited',
           adapter: adapterId,
           program: prog,
           breakpoints: cloneJson(bpSummary),
-          exited: cloneJson(debugSession.exited),
+          exited: cloneJson(s.exited),
+          ...debugSessionExtra(s),
         };
       }
-      debugSession.stopped = debugStoppedPayload(debugSession, reason);
+      s.stopped = debugStoppedPayload(s, reason);
       return {
         running: true,
         state: 'stopped',
         adapter: adapterId,
         program: prog,
         breakpoints: cloneJson(bpSummary),
-        stopped: cloneJson(debugSession.stopped),
+        stopped: cloneJson(s.stopped),
+        ...debugSessionExtra(s),
       };
     },
-    async debug_action({ action, expression, frame_id, thread_id, timeout_ms } = {}) {
+    async debug_action({ action, expression, frame_id, thread_id, timeout_ms, session_id } = {}) {
       const act = String(action || '').trim();
       if (act === 'status') return debugStateView();
-      if (!debugSession) throw new Error('no active debug session');
-      const s = debugSession;
-      if (act === 'terminate') {
-        debugSession = null;
-        return { running: false };
+      if (act === 'select') {
+        const id = String(session_id || '').trim();
+        if (!id) throw new Error('session_id is required');
+        if (!debugFindSession(id)) throw new Error(`unknown debug session \`${id}\``);
+        debugActiveId = id;
+        return debugStateView();
       }
+      if (act === 'terminate') {
+        const id = session_id || debugActiveId;
+        if (!id) throw new Error('no active debug session');
+        const idx = debugSessions.findIndex((x) => x.id === id);
+        if (idx < 0) throw new Error(`unknown debug session \`${id}\``);
+        debugSessions.splice(idx, 1);
+        if (debugActiveId === id) debugActiveId = debugSessions.length ? debugSessions[debugSessions.length - 1].id : null;
+        return { ...debugStateView(), terminated: id };
+      }
+      const s = debugTargetSession(session_id);
       if (act === 'threads') return { threads: [{ id: 1, name: 'main' }] };
       if (act === 'stack') {
         if (s.state !== 'stopped') throw new Error(`cannot read the call stack while the debuggee is ${s.state}; pause or stop it first`);
@@ -861,19 +958,77 @@ export function createBrowserHost() {
         if (s.state === 'exited') throw new Error('the debuggee has exited; launch the program again');
         if (act === 'pause') throw new Error('cannot pause: the program is already stopped');
         if (s.state !== 'stopped') throw new Error(`cannot ${act}: the program is running`);
-        if (act === 'continue') return debugExit(0);
+        if (act === 'continue') return debugExit(s, 0);
         let next = s.line + 1;
         if (act === 'step_in' && s.line === 6) next = 1; // step into add(2, 3)
         else if (act === 'step_out') next = s.line <= 4 ? 6 : s.line + 1; // leave add -> main
-        if (next > 7) return debugExit(0);
+        if (next > 7) return debugExit(s, 0);
         s.line = next;
         s.stopped = debugStoppedPayload(s, 'step');
-        return { running: true, state: 'stopped', stopped: cloneJson(s.stopped) };
+        return { running: true, state: 'stopped', stopped: cloneJson(s.stopped), ...debugSessionExtra(s) };
       }
-      throw new Error(`unknown debug action \`${act}\` (expected continue|next|step_in|step_out|pause|stack|locals|eval|threads|terminate|status)`);
+      throw new Error(`unknown debug action \`${act}\` (expected continue|next|step_in|step_out|pause|stack|locals|eval|threads|terminate|select|status)`);
     },
     async debug_state() {
       return debugStateView();
+    },
+    async debug_set_breakpoints({ breakpoints = [], session_id } = {}) {
+      if (!debugSessions.length) throw new Error('no active debug session');
+      const s = debugTargetSession(session_id);
+      debugApplyBps(s, breakpoints);
+      return debugStateView();
+    },
+    // --- terminal mock (persistent pseudo-shell) --------------------------------
+    async terminal_start({ shell, cwd } = {}) {
+      const sh = String(shell || 'powershell').trim().toLowerCase() === 'cmd' ? 'cmd' : 'powershell';
+      termMock = {
+        running: true,
+        id: termMock.id + 1,
+        shell: sh,
+        cwd: String(cwd || root),
+        output: '',
+        seq: 0,
+        exit_code: null,
+      };
+      return termView();
+    },
+    async terminal_write({ data } = {}) {
+      if (!termMock.running) throw new Error('terminal is not running');
+      const lines = String(data ?? '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      for (const line of lines) {
+        termMock.output += `> ${line}\n`;
+        termMock.seq += 1;
+        const low = line.toLowerCase();
+        if (low === 'exit' || low.startsWith('exit ')) {
+          const code = Number(line.split(/\s+/)[1]);
+          termMock.running = false;
+          termMock.exit_code = Number.isFinite(code) ? code : 0;
+          break;
+        }
+        const m = /^echo\s+(.*)$/i.exec(line);
+        if (m) termMock.output += `${m[1]}\n`;
+        else if (low === 'pwd') termMock.output += `${termMock.cwd}\n`;
+        else if (low === 'clear' || low === 'cls') termMock.output = '';
+        else termMock.output += `mock-shell: ${line}: command not found\n`;
+        termMock.seq += 1;
+      }
+      return termView();
+    },
+    async terminal_state() {
+      return termView();
+    },
+    async terminal_stop() {
+      termMock.running = false;
+      termMock.seq += 1;
+      return termView();
+    },
+    async terminal_clear() {
+      termMock.output = '';
+      termMock.seq += 1;
+      return termView();
     },
   };
 }

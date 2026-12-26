@@ -40,7 +40,7 @@ apps/desktop/
     js/debug-util.js        Debug 面板纯函数（parseBreakpoint / formatBreakpoint / splitArgs / debugStatusLabel），供 node 测试直接导入
     js/format.js            Markdown/摘要/转义/格式化（纯函数）
   src-tauri/                Tauri 2 host（独立 workspace，不拖慢根 cargo test）
-    src/main.rs             33 个命令：RPC sidecar 管理、ws_set/get_root、fs_list/read/write、office_preview、sessions_list、session_branch、trust_status/set、provider_balance、app_info、search_files/search_content/skills_*/plugins_*（第六轮 11 个）、search_symbols/git_diff/sessions_search（第七轮 3 个）、debug_launch/debug_action/debug_state（第九轮 3 个，tessera-dap 会话，见下文 Debug 面板）
+    src/main.rs             39 个命令（第十一轮 +debug_set_breakpoints + terminal_start/write/state/stop/clear）：RPC sidecar 管理、ws_set/get_root、fs_list/read/write、office_preview、sessions_list、session_branch、trust_status/set、provider_balance、app_info、search_files/search_content/skills_*/plugins_*（第六轮 11 个）、search_symbols/git_diff/sessions_search（第七轮 3 个）、debug_launch/debug_action/debug_state（第九轮 3 个，tessera-dap 会话，见下文 Debug 面板）
     src/fsops.rs            工作区受限文件操作（拒绝绝对路径/../symlink 逃逸；读 512KB 截断、写 2MB 上限）
     src/office_view.rs      真实 tessera-office 结构预览（docx 段落/表格、pptx 幻灯片、xlsx 表格网格）
     src/sidecar.rs          tessera 二进制定位 + `rpc` 参数构建（argv 直传，不经 shell）
@@ -141,7 +141,7 @@ TESSERA_BIN="C:/tessera-target/debug/tessera.exe" "C:/tessera-target/debug/tesse
 说明：
 - `dist/` 在 host 编译时由 tauri-codegen **嵌入**（`frontendDist: "../dist"`，非 devUrl），改前端后需重新
   `cargo build`。
-- **NSIS 安装包（已产出，2026-12-26 13:33 用第十轮代码重建：sidecar 含确定性自动验证、taint 加深 + `tessera taint status|clear`、MCP 环境白名单（`pass_env`/`inherit_env`）、Windows lowbox 写沙箱（`__sandbox-exec`）、14 任务 A/B + 配对统计；Debug 面板 + tree-sitter + 可折叠 UI + Tea 图标不变）**：`release/Tessera_0.1.0_x64-setup.exe`（12,137,588 字节 / 11.58 MiB，SHA256 `6ccf05ba…` 见 `release/SHA256SUMS.txt`，
+- **NSIS 安装包（已产出，2026-12-26 14:03 用第十一轮代码重建：桌面终端面板（PowerShell/cmd 持久 shell）+ Debug 面板增强（多会话/条件断点/编辑器 gutter 断点/停止行高亮/F5·Shift+F5·F10·F11 快捷键/实时断点同步）+ sidecar 含确定性自动验证、taint 加深 + `tessera taint status|clear`、MCP 环境白名单（`pass_env`/`inherit_env`）、Windows lowbox 写沙箱（`__sandbox-exec`）、14 任务 A/B + 配对统计、tree-sitter + 可折叠 UI + Tea 图标）**：`release/Tessera_0.1.0_x64-setup.exe`（12,193,032 字节 / 11.63 MiB，SHA256 `80395dc5…` 见 `release/SHA256SUMS.txt`，
   正式产物未签名；`scripts/sign-installer.ps1` 支持 `-PfxPath/-Thumbprint/-SelfSigned` 签名+校验，自签管道已实测）。安装包通过 `bundle.externalBin = ["binaries/tessera"]` 内置 CLI sidecar（安装为 `%LOCALAPPDATA%\Tessera\tessera.exe`，
   host 在 exe 同目录自动发现）。一键重建（需网络拉取 `@tauri-apps/cli` 与 NSIS）：
   `bash scripts/package-installer.sh`（源码见脚本：release CLI → 复制 `src-tauri/binaries/tessera-x86_64-pc-windows-gnu.exe`
@@ -223,7 +223,7 @@ bash scripts/test-host.sh                                       # 14 个 host �
 - Office 为结构预览（段落/表格/幻灯片/网格 + 校验），无 LibreOffice 渲染；“渲染 PDF”未做。
 - LSP 诊断已接入 kernel `diagnostics/published` 并在 Problems 面板展示；Rust 侧真实 rust-analyzer/pyright
   端到端测试已通过（`crates/tessera-lsp/tests/real_servers.rs`），但**原生桌面窗口内**连接真实语言服务器的走查未做——
-  由 `tessera-fake-lsp` 端到端测试与浏览器 mock 的 `diagnostics/published` 覆盖；终端/后台任务面板未做。
+  由 `tessera-fake-lsp` 端到端测试与浏览器 mock 的 `diagnostics/published` 覆盖；底栏 Terminal 面板已做（第十一轮，PowerShell/cmd 持久 shell + 轮询显示）；独立后台任务面板未做。
 - 会话列表的“查看历史但不续跑”、多窗口、`set_policy_mode` 会话中切换未做（RPC v1 明确报错，UI 提示新建会话）。
 - 图标资产（`src-tauri/icons/*`、`dist/icon.png`、NSIS 安装器/卸载器图标）已按 "Tea" 品牌重生成（`scripts/make_icon.py`）。
 - Search / Skills / Plugins 的真实数据由 Tauri host 命令提供（`search_files/search_content/skills_*/plugins_*`、`search_symbols` 等）；安装版已通过 CDP 验证 `ws_set_root` + `search_symbols`（tree-sitter 精确符号），Skills/Plugins 安装/移除在真实安装版未逐一走查（浏览器 mock + fake-invoke 单测覆盖）；Skills/Plugins 的 Install 仅支持按名称（模态未提供 path/url 输入）；任务审批与 modal 并发多请求时仅显示队首（计数器提示 1 of N）；无终端面板。
@@ -253,9 +253,9 @@ bash scripts/test-host.sh                                       # 14 个 host �
 
 ## Debug 面板（DAP，2026-12-26）
 
-桌面端 Debug 面板：前端 `DebugView.tsx` + Tauri host 的 3 个异步命令（基于 `tessera-dap`，与 CLI `tessera debug` 同一套 DAP 客户端），浏览器 mock 模式由 `host-browser.js` 的页内 DAP 状态机模拟同一契约。
+桌面端 Debug 面板：前端 `DebugView.tsx` + Tauri host 的 4 个调试命令（基于 `tessera-dap`，与 CLI `tessera debug` 同一套 DAP 客户端；第十一轮起为**多会话 + 条件断点 + 实时断点同步**），浏览器 mock 模式由 `host-browser.js` 的页内 DAP 状态机模拟同一契约。
 
-### Host 命令（`src-tauri/src/main.rs`，`AppState.debug: tauri::async_runtime::Mutex<Option<HostDebugSession>>` 单会话）
+### Host 命令（`src-tauri/src/main.rs`，`AppState.debug: tauri::async_runtime::Mutex<HostDebugRegistry>`：`sessions: Vec<HostDebugSession>` + `active` + `next_id`；每个会话缓存 `frames`/`locals`/`bp_paths`）
 
 | 命令（`rename_all = "snake_case"`，`debug_state` 除外） | 参数 | 行为 / 返回 |
 |---|---|---|
@@ -263,7 +263,7 @@ bash scripts/test-host.sh                                       # 14 个 host �
 | `debug_action` | `action: String, expression?: Option<String>, frame_id?: Option<i64>, thread_id?: Option<i64>, timeout_ms?: Option<u64>` | `continue/next/step_in/step_out`（仅 stopped；向当前线程发 DAP 请求后 `wait_stopped(timeout_ms ?? 15000, clamp 100..120000)`）：停靠 → `{running: true, state: "stopped", stopped}` 并更新会话；退出 → `{running: false, state: "exited", exited: {detail, code}}`；超时 → `{running: true, state: "running", note}`；`pause` 仅 running 允许（否则 `already stopped`）；exited 后步进报错。`stack` → `{frames, thread_id}`；`locals` → `{locals, frame_id}`（Locals scope 或首个 scope，最多 200 项）；`eval` → `{expression, result}` 或 `{expression, error}`（adapter 求值错误内联返回）；`threads` → `{threads: [{id, name}]}`；`terminate` → `disconnect(true)` + 清空 slot → `{running: false}`；`status` → 同 `debug_state`。无会话（除 `status`）→ `Err("no active debug session")`。 |
 | `debug_state` | `{}` | `{running, state, adapter, program, breakpoints, stopped, exited}`；无会话 `{running: false, state: "idle", adapter: null, program: null, breakpoints: {verified: 0, total: 0, items: []}, stopped: null, exited: null}`。 |
 
-`src-tauri/Cargo.toml` 新增 `tessera-dap = { path = "../../../crates/tessera-dap" }`；`main.rs` 注册 3 个命令（共 33 个）。host 单测 `debug_session_commands_drive_fake_adapter` 用 `tessera_dap::fake_adapter_exe()`（找不到二进制时跳过并打印原因）：无会话错误、空 program / 未配置 adapter 校验、带断点 launch（adapter id、program、断点 verified、stopped frame/frames/locals）、eval `x+1`→`43` / `a*b`→`fake:a*b`、空表达式报错、`next`→line 4、`stack`/`locals`/`threads`、`status` 快照、stopped 时 `pause` 报错、`continue`→exited(code 0)、exited 后步进报错、`terminate` 清空 slot、`stop_on_entry` 无断点停在 entry（line 10）、重复 launch 替换旧会话。
+`src-tauri/Cargo.toml` 新增 `tessera-dap = { path = "../../../crates/tessera-dap" }`；`main.rs` 注册 4 个调试命令（`debug_launch`/`debug_action`/`debug_set_breakpoints`/`debug_state`；第十一轮共 39 个命令，含终端 5 个）。host 单测 `debug_session_commands_drive_fake_adapter` 用 `tessera_dap::fake_adapter_exe()`（找不到二进制时跳过并打印原因）：无会话错误、空 program / 未配置 adapter 校验、带断点 launch（adapter id、program、断点 verified、stopped frame/frames/locals）、eval `x+1`→`43` / `a*b`→`fake:a*b`、空表达式报错、`next`→line 4、`stack`/`locals`/`threads`、`status` 快照、stopped 时 `pause` 报错、`continue`→exited(code 0)、exited 后步进报错、`terminate` 清空 slot、`stop_on_entry` 无断点停在 entry（line 10）、重复 launch 替换旧会话。
 
 ### 前端（`DebugView.tsx` + `controller.ts` 的 debug 段 + `types.ts` / `store.ts` 的 `ui.debug`）
 
@@ -290,11 +290,29 @@ bash scripts/test-host.sh                                       # 14 个 host �
 ### 局限
 
 - 真实 Tauri 窗口走查：**安装版 CDP 已用真实 debugpy 走通 host 命令链**（`debug_launch(demo.py, break line 2)` → 断点 verified、locals a=2/b=3、`eval a+b=5`、`next`→line 3 total=5、`continue`→exited 0；点 rail Debug 面板渲染全部段，截图 `installed-debug-panel.png`），但面板按钮的**鼠标点击交互**只在浏览器 mock 走查；`lldb-dap` 在 WSL 经 `tessera-dap` 集成测试 + `debug_program` 实测，未在桌面端走查；真实 adapter 下 `pause`、超时转 `running` 未在桌面端实测。
-- 单会话（一个全局调试会话，launch 会替换旧会话）；断点行号未做列/条件/日志点；变量仅 Locals（或首个）scope 的平铺值，不展开结构化子变量（`variablesReference` 子级未递归）；`eval` 固定 `repl` 上下文。
-- 断点只在 launch 时下发给 adapter；会话运行中新增/删除的 UI 断点要等到下次 launch 才生效（mock 同）。`verified` 标记按 `path + line` 合并，切换文件相对/绝对写法可能匹配不上（UI 始终发送输入原文）。
+- 第十一轮起支持**多会话**（`dbg_1`、`dbg_2`…，Launch 追加新会话不替换旧会话；chip 切换/关闭；终止活动会话后自动切到最近剩余会话）；断点支持条件（DAP `condition`，最长 500 字符单行），未做列断点/hitCondition/logpoint；变量仅 Locals（或首个）scope 的平铺值，不展开结构化子变量（`variablesReference` 子级未递归）；`eval` 固定 `repl` 上下文。
+- 会话存在时 UI 断点的增删/条件修改会实时同步到活动会话（`debug_set_breakpoints`：按路径分组重发 `setBreakpoints`（含条件），不再使用的旧文件发送空列表清除）；运行/停止/已退出状态都可同步（adapter 是否立即生效取决于适配器）。`verified` 标记按 `path + line` 合并，切换文件相对/绝对写法可能匹配不上（UI 始终发送输入原文；选择会话时响应中不存在的断点显示为待定 ○）。
 - mock 的 DAP 只针对 `examples/demo.py` 的 7 行程序建模（其它程序路径仍可用，但步进行为相同）；mock 没有异步 `running` 状态（`pause` 在 stopped 时报错），`exited` 后需 Stop 或重新 Launch。
 - 调试会话是 host 进程内的全局状态，不随工作区切换自动清理；关闭窗口时会话随进程结束（`DapClient` Drop 会 kill adapter 子进程）。
-- 编辑器内未画断点 gutter 圆点/高亮行（断点仅在 Debug 面板列出）；未做快捷键（F5/F10/F11 等）。
+- 编辑器 gutter 断点（点击切换 ●；`verified === false` 橙色、停在行 ▶）、停靠行高亮（`.cm-stopped-line`）与 F5（继续/启动）/Shift+F5（停止）/F10（下一步）/F11（步入）/Shift+F11（步出）已做（CodeMirror 聚焦或输入框聚焦均生效；设置弹层打开时不触发）；`<textarea>` 回退无 gutter；未做监视表达式持久化/条件断点输入历史。
+
+## Terminal 面板（第十一轮，2026-12-26）
+
+- **形态**：`TerminalPanel.tsx` 停靠在中间列底部（`.main` 的 content 与 statusbar 之间，236px 高浅色卡片）；状态栏新增 `terminal ▾/▴` 开关（运行中带绿点），快捷键 **Ctrl+`** 开关；面板头部有 shell 选择（PowerShell / Command Prompt）、cwd、运行状态、清空、停止/重启、关闭按钮。
+- **Host（`src-tauri/src/main.rs`，`AppState.terminal: Arc<HostTerminal>`）**：持久 shell 子进程（stdin/stdout/stderr 管道；PowerShell 默认 `-NoLogo -NoProfile -Command "[Console]::OutputEncoding=UTF8; $Input | ForEach-Object { Invoke-Expression $_ }"`（变量跨行持久、UTF-8 输出），cmd 为 `cmd.exe /D /Q` 并自动写 `chcp 65001>nul`；`CREATE_NO_WINDOW`；cwd=工作区根或 `cwd` 参数解析后的目录）。命令：`terminal_start(shell?, cwd?) -> state`、`terminal_write(data) -> state`、`terminal_state() -> state`、`terminal_stop() -> state`、`terminal_clear() -> state`；状态 `{running, id, shell, cwd, output, seq, exit_code}`；输出缓存保留尾部 ≤200,000 字符；`id` 每次启动自增、`seq` 每输出 chunk 自增；读取线程 + `try_wait` 轮询 waiter + 代际守卫（防旧进程迟到输出混入新会话）；非 Windows 返回 `terminal is only supported on Windows`。
+- **前端**：`ui.terminal`（open/running/id/shell/cwd/output/seq/exitCode/starting/error/input/history/histIndex）；面板打开时每 250 ms 轮询 `terminal_state`（以 host 缓冲为准，重开面板/刷新 webview 不丢输出；打开前先同步 host 状态，已有运行中 shell 不会被重启）；输入框 Enter 发送 `line + "\r\n"`（shell 未运行时先自动 `terminal_start`），↑/↓ 历史（最多 60 条）；输出渲染前 `sanitizeTerminalText`（CRLF→LF、去孤立 CR）+ `tailTerminalOutput` 只渲染最后 60,000 字符；纯函数在 `dist/js/terminal-util.js`（`tests/terminal.test.mjs` 覆盖）。
+- **浏览器 mock**：`host-browser.js` 的 `terminal_*` 模拟持久 shell（`echo`/`pwd`/`clear`/`exit N` 等，回显 `> cmd`）。
+- **局限**：**不是 PTY**（无 xterm.js/ANSI 颜色、全屏 TUI、Ctrl+C 信号、resize）——行式 stdin/stdout 管道，交互式全屏程序不可用；终端以宿主用户身份直接运行（不经 harness 策略/沙箱，等同于用户自己的终端）；PowerShell 输出中文路径在个别情况下可能乱码（PowerShell 自身编码行为）；关闭面板不停止 shell（host 退出/窗口关闭时停止）；仅 Windows host 可用；轮询 250ms 而非流式事件。
+
+## Debug 面板增强（第十一轮，2026-12-26）
+
+- **多会话**：host `HostDebugRegistry`（`dbg_N` 会话列表 + active，每会话缓存 frames/locals/条件化 breakpoints/bp_paths）；Launch/F5 追加新会话并设为活动（不再替换旧会话）；DebugView 顶部会话 chip 行（`● demo.py stopped ×`；活动高亮，点击切换即 `debug_action{action:"select",session_id}`，× 或 `terminate` 终止；终止活动会话后客户端自动显示最近剩余会话，全部关闭回到 Idle）。
+- **条件断点**：`tessera-dap` 新增 `BreakpointSpec{line, condition}` + `DapClient::set_breakpoints_specs`（条件 trim/折行/≤500 字符，空条件不发 `condition` 键；旧 `set_breakpoints` 委托）；`debug_launch` 断点输入 `{path,line,condition?}`；Debug 面板断点行显示 `if <cond>` 徽标与编辑按钮（内联输入 + Save/Cancel，Esc 取消；清空即无条件），`debugSetBreakpointCondition` 立即同步。
+- **实时断点同步**：`debug_set_breakpoints({breakpoints, session_id?})` → `debug_set_breakpoints_impl` 对活动（或指定）会话先对不再使用的旧路径发空断点清除，再按路径分组重发（含条件）并更新 verified；UI 增删断点/清空/条件修改（以及 Add at cursor）后自动调用（失败只记日志 warn，不弹错）。
+- **编辑器 gutter 断点 + 停靠行**：`editor.js` 新增 `breakpointGutter`（CodeMirror gutter；`lineMarkerChange` 依赖 `debugMarksField`）+ `setDebugMarks({breakpoints:[{line,verified,condition}], stoppedLine})`；点击 gutter → `onToggleBreakpoint(line)` → `controller.debugToggleBreakpointAtLine(path,line)`（存在则移除，否则添加）；`FileTab.tsx` 监听 `ui.debug.breakpoints/stopped/status` 更新当前文件标记（`breakpointLinesForFile` + `sourcePathMatches` 兼容适配器绝对路径）；停靠行高亮 `.cm-stopped-line`，gutter 显示 ▶；断点 ● 红色（`verified === false` 橙色）。
+- **快捷键**（`App.tsx` 全局 keydown + 纯函数 `debugShortcutAction(evt, dbg)`）：**F5** 暂停时 Continue、否则 Launch（idle/exited/无会话）；**Shift+F5** 终止活动会话；**F10** Next；**F11** Step In；**Shift+F11** Step Out；**Ctrl+`** 开关终端。CodeMirror/输入框聚焦时同样生效（设置弹层打开时不触发）；未命中时也阻止 F5/F10/F11 的浏览器默认行为。
+- **帧路径清理**：`debug_frame_json` 剥离 debugpy 的 `\\?\` 前缀（pill/打开文件/停靠行匹配都受益）。
+- **测试**：`tests/debug.test.mjs` +3（条件/列表操作/路径匹配/快捷键、多会话 mock（条件下发/select 恢复 frames+locals/实时 set_breakpoints/terminate 回退）、tauri bridge 转发）；host 16/16（新增 `debug_multi_session_conditions_and_live_breakpoints`）；`tessera-dap` 3 lib + 7 集成（新增 `fake_adapter_set_breakpoints_specs_sends_conditions`，fake adapter `evaluate("__tessera_last_set_breakpoints")` 回显原始请求）。
 
 ### 安装版冒烟（第九轮安装包 `Tessera_0.1.0_x64-setup.exe`，2026-12-26）
 
@@ -308,3 +326,12 @@ bash scripts/test-host.sh                                       # 14 个 host �
 - CDP 启动：标题 `Tessera`、窗口 `1322×744`、237 DOM 节点、10 个 rail 按钮、0 console error（本轮 UI 无改动；Debug 面板/tree-sitter/debugpy 链路见第九轮冒烟）。
 - 安装版 sidecar 新能力：`tessera.exe taint --help`（`status`/`clear`）；`ab --provider mock --json` → 28 arms / `paired.pairs=14` / `both_fail=14`；`tessera.exe __sandbox-exec --workspace <ws> --tmp <dir> --cmdline-hex <hex>` 低完整性写沙箱实测（工作区内写成功、写工作区外被拒并 stderr `拒绝访问`，纯越界写 exit 1）。
 - 卸载：需先关闭桌面进程并确保没有其它同名 `tessera.exe` 进程在运行（例如正在跑的 A/B；否则卸载器报 `Insufficient permissions to close Tessera`，实测结束后重试成功）→ 安装目录与 `HKCU\...\Uninstall\Tessera` 清除，`uninstall.exe` 自身偶发残留需手动删。
+
+### 安装版冒烟（第十一轮安装包 `Tessera_0.1.0_x64-setup.exe`，2026-12-26 14:03）
+
+- 安装包 12,193,032 字节 / 11.63 MiB，SHA256 `80395dc52bd07728a5191770336f59531514587694d033dd369af0fcb17eebb5`（`release/SHA256SUMS.txt`）；静默安装 → `%LOCALAPPDATA%\Tessera`：`tessera-desktop.exe` 37,820,003 B、`tessera.exe`（sidecar）34,499,910 B、`WebView2Loader.dll` 160,880 B、`uninstall.exe` 94,310 B。
+- CDP 启动（1322×744 / 238 DOM 节点 / 0 console error）实测真实 host 与真实 debugpy：
+  - 终端：`ws_set_root` 临时工作区 → `terminal_start(powershell)` + `terminal_write("Write-Output installed-term-r11")` 输出到达 → 点状态栏 `terminal ▴` 打开底栏面板显示既有输出 → 在面板输入框经 UI 输入 `Write-Output typed-installed` 回车 → 输出出现 `typed-installed`（PowerShell 持久会话；`term-$x` 变量跨行已在 host 测试验证）。
+  - 调试：`debug_launch` 两次（`demo.py:2` 条件 `a > 1` → `dbg_1` stopped `add:2`；`demo.py:4` → `dbg_2` stopped `add:3`）→ Debug rail 显示两个会话 chip（`dbg_1:false` / `dbg_2:true`）与 Call Stack `add:3, main:7, <module>:10`；点 `dbg_1` chip 切回 → `add:2, main:7, <module>:10`，pill `Paused at add · C:\...\demo.py:2`（debugpy 的 `\\?\` 前缀已剥离）；关闭 `dbg_1` chip → `dbg_2` 成为活动并恢复 `add:3`；Stop → idle；终端 Stop → exited。
+- 截图：`d:\My agent\.playwright-mcp\round11\installed-terminal-debug.png`（浅色 Debug 面板 + 会话 chip + Call Stack + 底栏 Terminal PowerShell Running 输出 `installed-term-r11` / `typed-installed` + 状态栏 `● terminal ▾` + toast `Debug session dbg_1 terminated`）。
+- 卸载：关闭桌面进程后 `uninstall.exe /S` 成功（exit 0），安装目录与 `HKCU\...\Uninstall\Tessera` 清除（`uninstall.exe` 自身残留手动删除）。

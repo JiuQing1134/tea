@@ -45,6 +45,26 @@ function makeInitialDebug(): UIState['debug'] {
     evalInput: '',
     log: [],
     lastProgram: '',
+    sessions: [],
+    activeSessionId: null,
+  };
+}
+
+function makeInitialTerminal(): UIState['terminal'] {
+  return {
+    open: false,
+    running: false,
+    id: 0,
+    shell: 'powershell',
+    cwd: '',
+    output: '',
+    seq: 0,
+    exitCode: null,
+    starting: false,
+    error: '',
+    input: '',
+    history: [],
+    histIndex: null,
   };
 }
 
@@ -92,6 +112,7 @@ function makeInitialUi(mock: boolean): UIState {
     mock,
     pendingJump: null,
     debug: makeInitialDebug(),
+    terminal: makeInitialTerminal(),
     scrollNonce: 0,
   };
 }

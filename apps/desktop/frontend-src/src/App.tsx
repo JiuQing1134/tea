@@ -11,6 +11,8 @@ import { StatusBar } from './components/StatusBar';
 import { ApprovalModal, ItemModal, Toasts } from './components/Overlays';
 import { SettingsOverlay } from './components/Settings';
 import { QuickOpen } from './components/QuickOpen';
+import { TerminalPanel } from './components/TerminalPanel';
+import { debugShortcutAction } from './logic';
 
 function useGlobalShortcuts() {
   useEffect(() => {
@@ -20,6 +22,30 @@ function useGlobalShortcuts() {
       const mod = e.ctrlKey || e.metaKey;
       const target = e.target as HTMLElement | null;
       const inField = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      // Debug shortcuts (F5 / Shift+F5 / F10 / F11 / Shift+F11) + Ctrl+` terminal
+      // toggle work even while the editor or input has focus.
+      const dbgAction = debugShortcutAction(e, store.getState().ui.debug);
+      if (dbgAction === 'toggle_terminal') {
+        e.preventDefault();
+        controller.terminalToggle();
+        return;
+      }
+      if (dbgAction) {
+        if (store.getState().ui.settingsOpen) return;
+        e.preventDefault();
+        if (dbgAction === 'launch') void controller.debugLaunch();
+        else if (dbgAction === 'continue') void controller.debugContinue();
+        else if (dbgAction === 'stop') void controller.debugStop();
+        else if (dbgAction === 'next') void controller.debugNext();
+        else if (dbgAction === 'step_in') void controller.debugStepIn();
+        else if (dbgAction === 'step_out') void controller.debugStepOut();
+        return;
+      }
+      if ((e.key === 'F5' || e.key === 'F10' || e.key === 'F11') && !mod && !e.altKey) {
+        // Never let the webview reload/behave on debug function keys (e.g. F5 while running).
+        e.preventDefault();
+        return;
+      }
       if (mod && !e.shiftKey && !e.altKey && key === 's') {
         const ui = store.getState().ui;
         const active = ui.tabs.find((t) => t.id === ui.activeTab);
@@ -92,6 +118,7 @@ export function App() {
             {isFileView ? <FileTab /> : null}
           </div>
         </section>
+        <TerminalPanel />
         <footer className="statusbar" id="statusbar">
           <StatusBar />
         </footer>

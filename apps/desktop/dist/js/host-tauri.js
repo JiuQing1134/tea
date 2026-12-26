@@ -45,6 +45,13 @@ export function createTauriHost(tauri) {
     debug_launch: (args) => call('debug_launch', args),
     debug_action: (args) => call('debug_action', args),
     debug_state: () => invoke('debug_state', {}),
+    debug_set_breakpoints: (args) => call('debug_set_breakpoints', args),
+    // Terminal panel: persistent shell process hosted by the Rust host.
+    terminal_start: (args) => call('terminal_start', args),
+    terminal_write: (args) => call('terminal_write', args),
+    terminal_state: () => invoke('terminal_state', {}),
+    terminal_stop: () => invoke('terminal_stop', {}),
+    terminal_clear: () => invoke('terminal_clear', {}),
   };
 }
 

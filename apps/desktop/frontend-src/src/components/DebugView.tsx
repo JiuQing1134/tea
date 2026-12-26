@@ -14,6 +14,7 @@ import {
   StepOutIcon,
   RefreshIcon,
   CheckIcon,
+  EditIcon,
 } from '../icons';
 
 function clock(at: number): string {
@@ -33,6 +34,8 @@ export const DebugView = memo(function DebugView() {
   const tabs = useStore((s) => s.ui.tabs);
   const activeTab = useStore((s) => s.ui.activeTab);
   const [bpInput, setBpInput] = useState('');
+  const [editingBp, setEditingBp] = useState<string | null>(null);
+  const [condDraft, setCondDraft] = useState('');
 
   useEffect(() => {
     void controller.debugRefreshState();
@@ -76,6 +79,49 @@ export const DebugView = memo(function DebugView() {
         ) : null}
         {dbg.busy ? <span className="spinner small" data-debug-busy aria-label="debug adapter busy" /> : null}
       </div>
+
+      {dbg.sessions.length > 0 ? (
+        <div className="dbg-sessions" id="debug-sessions" role="tablist" aria-label="Debug sessions">
+          {dbg.sessions.map((s) => {
+            const active = s.session_id === dbg.activeSessionId;
+            const name = (s.program || s.session_id).split(/[\\/]/).pop() || s.session_id;
+            return (
+              <div
+                key={s.session_id}
+                className={`dbg-session${active ? ' active' : ''} state-${s.state}`}
+                data-debug-session={s.session_id}
+                data-debug-session-active={active ? 'true' : 'false'}
+                title={`${s.session_id} · ${s.program} · ${s.state}${s.adapter ? ` · ${s.adapter}` : ''}`}
+              >
+                <button
+                  type="button"
+                  className="dbg-session-main"
+                  role="tab"
+                  aria-selected={active}
+                  data-action="debug-select-session"
+                  onClick={() => void controller.debugSelectSession(s.session_id)}
+                >
+                  <span className={`dbg-session-dot ${s.state}`} aria-hidden="true" />
+                  <span className="dbg-session-name">{name}</span>
+                  <span className="dbg-session-state">{s.state}</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn dbg-session-close"
+                  data-action="debug-close-session"
+                  title={`Terminate session ${s.session_id} (${s.program})`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void controller.debugStop(s.session_id);
+                  }}
+                >
+                  <CloseIcon size={10} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
 
       <div className="debug-scroll">
         <CollapsibleSection id="debug-launch" title="Launch" className="debug-section" headClassName="debug-head">
@@ -141,7 +187,7 @@ export const DebugView = memo(function DebugView() {
                 className="btn small primary"
                 data-action="debug-launch"
                 disabled={dbg.busy || !dbg.form.program.trim()}
-                title="Launch the debug session (replaces any active session)"
+                title="Launch a new debug session (F5) — existing sessions stay open"
                 onClick={() => void controller.debugLaunch()}
               >
                 <PlayIcon size={12} /> Launch
@@ -151,7 +197,7 @@ export const DebugView = memo(function DebugView() {
                 className="btn small"
                 data-action="debug-stop"
                 disabled={dbg.busy || !dbg.session}
-                title="Disconnect the adapter and clear the debug session"
+                title="Terminate the active debug session (Shift+F5)"
                 onClick={() => void controller.debugStop()}
               >
                 <StopIcon size={11} /> Stop
@@ -230,30 +276,90 @@ export const DebugView = memo(function DebugView() {
           <div className="dbg-bp-list" id="debug-bp-list">
             {dbg.breakpoints.length === 0 ? (
               <div className="empty-note small">
-                No breakpoints. Open a file and use <b>Add at cursor</b>, or type <code>path:line</code>.
+                No breakpoints. Click the gutter dot column in the editor, use <b>Add at cursor</b>, or type <code>path:line</code>.
               </div>
             ) : (
               dbg.breakpoints.map((b) => {
                 const state = b.verified === true ? 'verified' : b.verified === false ? 'rejected' : 'pending';
                 const spec = formatBreakpoint(b);
+                const base = `${b.path}:${b.line}`;
+                const editing = editingBp === base;
                 return (
-                  <div className={`dbg-bp ${state}`} key={spec} data-debug-bp={spec} data-verified={state}>
-                    <span className="dbg-bp-mark" title={state === 'verified' ? 'Verified by adapter' : state === 'rejected' ? 'Rejected by adapter' : 'Not verified yet'}>
-                      {state === 'verified' ? '●' : state === 'rejected' ? '✕' : '○'}
-                    </span>
-                    <span className="dbg-bp-path" title={spec}>
-                      <span className="dbg-bp-file">{b.path.split('/').pop()}</span>
-                      <span className="dbg-bp-loc">:{b.line}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="icon-btn dbg-bp-remove"
-                      data-action="debug-remove-bp"
-                      title={`Remove breakpoint ${spec}`}
-                      onClick={() => controller.debugRemoveBreakpoint(b.path, b.line)}
-                    >
-                      <CloseIcon size={11} />
-                    </button>
+                  <div className="dbg-bp-item" key={base}>
+                    <div className={`dbg-bp ${state}`} data-debug-bp={base} data-verified={state}>
+                      <span className="dbg-bp-mark" title={state === 'verified' ? 'Verified by adapter' : state === 'rejected' ? 'Rejected by adapter' : 'Not verified yet'}>
+                        {state === 'verified' ? '●' : state === 'rejected' ? '✕' : '○'}
+                      </span>
+                      <span className="dbg-bp-path" title={spec}>
+                        <span className="dbg-bp-file">{b.path.split('/').pop()}</span>
+                        <span className="dbg-bp-loc">:{b.line}</span>
+                      </span>
+                      {b.condition ? (
+                        <span className="dbg-bp-cond" data-debug-bp-cond title={`Condition: ${b.condition}`}>
+                          if {b.condition}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        className={`icon-btn dbg-bp-cond-btn${b.condition ? ' active' : ''}`}
+                        data-action="debug-edit-bp-cond"
+                        title={b.condition ? `Edit condition (${b.condition})` : 'Add a condition to this breakpoint'}
+                        onClick={() => {
+                          setEditingBp(editing ? null : base);
+                          setCondDraft(b.condition || '');
+                        }}
+                      >
+                        <EditIcon size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn dbg-bp-remove"
+                        data-action="debug-remove-bp"
+                        title={`Remove breakpoint ${spec}`}
+                        onClick={() => controller.debugRemoveBreakpoint(b.path, b.line)}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    </div>
+                    {editing ? (
+                      <form
+                        className="dbg-bp-cond-form"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          controller.debugSetBreakpointCondition(b.path, b.line, condDraft);
+                          setEditingBp(null);
+                        }}
+                      >
+                        <input
+                          data-debug-bp-cond-input
+                          value={condDraft}
+                          autoFocus
+                          spellCheck={false}
+                          autoComplete="off"
+                          placeholder="condition, e.g. a > 2 (empty = unconditional)"
+                          aria-label={`Condition for breakpoint ${base}`}
+                          onChange={(e) => setCondDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setEditingBp(null);
+                            }
+                          }}
+                        />
+                        <button type="submit" className="btn small primary" data-action="debug-save-bp-cond" title="Save condition">
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small"
+                          data-action="debug-cancel-bp-cond"
+                          title="Cancel"
+                          onClick={() => setEditingBp(null)}
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    ) : null}
                   </div>
                 );
               })
@@ -278,7 +384,7 @@ export const DebugView = memo(function DebugView() {
               className="btn small dbg-ctl soft-blue"
               data-action="debug-continue"
               disabled={!canStep}
-              title="Continue (run to next breakpoint or exit)"
+              title="Continue (F5) — run to next breakpoint or exit"
               onClick={() => void controller.debugContinue()}
             >
               <PlayIcon size={12} /> Continue
@@ -288,7 +394,7 @@ export const DebugView = memo(function DebugView() {
               className="btn small dbg-ctl"
               data-action="debug-next"
               disabled={!canStep}
-              title="Step over the next line"
+              title="Step over the next line (F10)"
               onClick={() => void controller.debugNext()}
             >
               <StepOverIcon size={12} /> Next
@@ -298,7 +404,7 @@ export const DebugView = memo(function DebugView() {
               className="btn small dbg-ctl"
               data-action="debug-step-in"
               disabled={!canStep}
-              title="Step into a call on the current line"
+              title="Step into a call (F11)"
               onClick={() => void controller.debugStepIn()}
             >
               <StepIntoIcon size={12} /> Step In
@@ -308,7 +414,7 @@ export const DebugView = memo(function DebugView() {
               className="btn small dbg-ctl"
               data-action="debug-step-out"
               disabled={!canStep}
-              title="Step out of the current function"
+              title="Step out of the current function (Shift+F11)"
               onClick={() => void controller.debugStepOut()}
             >
               <StepOutIcon size={12} /> Step Out

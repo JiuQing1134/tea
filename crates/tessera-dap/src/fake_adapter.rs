@@ -60,6 +60,10 @@ struct Adapter {
     current_line: i64,
     stop_on_entry: bool,
     breakpoints: Vec<i64>,
+    /// Raw `breakpoints` array from the most recent `setBreakpoints` request
+    /// (including optional `condition` fields), exposed via `evaluate` with the
+    /// special expression `__tessera_last_set_breakpoints` for tests.
+    last_set_breakpoints: Value,
     configuration_done: bool,
     exited: bool,
 }
@@ -153,6 +157,12 @@ impl Adapter {
                     .and_then(|b| b.as_array())
                     .map(|arr| arr.iter().filter_map(|b| b.get("line").and_then(|l| l.as_i64())).collect())
                     .unwrap_or_default();
+                self.last_set_breakpoints = Value::Array(
+                    args.get("breakpoints")
+                        .and_then(|b| b.as_array())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
                 if let Some(first) = lines.first() {
                     self.current_line = *first;
                 }
@@ -216,7 +226,13 @@ impl Adapter {
             }
             "evaluate" => {
                 let expr = args.get("expression").and_then(|e| e.as_str()).unwrap_or("");
-                let result = if expr.trim() == "x+1" { "43".to_string() } else { format!("fake:{expr}") };
+                let result = if expr.trim() == "x+1" {
+                    "43".to_string()
+                } else if expr.trim() == "__tessera_last_set_breakpoints" {
+                    serde_json::to_string(&self.last_set_breakpoints).unwrap_or_else(|_| "[]".to_string())
+                } else {
+                    format!("fake:{expr}")
+                };
                 self.respond(out, req_seq, command, json!({"result": result, "variablesReference": 0}));
             }
             "next" | "stepIn" | "stepOut" => {
@@ -260,6 +276,7 @@ pub fn run_stdio() {
         current_line: 10,
         stop_on_entry: false,
         breakpoints: Vec::new(),
+        last_set_breakpoints: Value::Array(Vec::new()),
         configuration_done: false,
         exited: false,
     };

@@ -1,6 +1,7 @@
 // Pure helpers for the Debug panel (breakpoint specs, launch arguments, status
-// labels). Kept as plain ESM in dist/js so `node --test` can import them
-// directly, mirroring the other logic modules.
+// labels, breakpoint conditions, keyboard shortcuts). Kept as plain ESM in
+// dist/js so `node --test` can import them directly, mirroring the other
+// logic modules.
 
 /**
  * Parse a `path:line` breakpoint spec (Windows drive letters are fine because
@@ -20,12 +21,82 @@ export function parseBreakpoint(input) {
   return { path, line };
 }
 
+/** Normalize a breakpoint condition: single line, trimmed, ≤500 chars. */
+export function normalizeCondition(condition) {
+  return String(condition ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 500);
+}
+
+/** `{ path, line }` (plus `condition` when non-empty) sent to the host. */
+export function breakpointSpec(bp) {
+  const out = { path: bp.path, line: bp.line };
+  const cond = normalizeCondition(bp && bp.condition);
+  if (cond) out.condition = cond;
+  return out;
+}
+
+/** Human-readable breakpoint label: `path:line` or `path:line if <condition>`. */
 export function formatBreakpoint(bp) {
-  return `${bp.path}:${bp.line}`;
+  const base = `${bp.path}:${bp.line}`;
+  const cond = normalizeCondition(bp && bp.condition);
+  return cond ? `${base} if ${cond}` : base;
+}
+
+/** Toggle a breakpoint at `path:line` (returns a new list; keeps existing conditions). */
+export function toggleBreakpoint(list, path, line) {
+  const bps = Array.isArray(list) ? list : [];
+  if (bps.some((b) => b && b.path === path && b.line === line)) {
+    return bps.filter((b) => !(b && b.path === path && b.line === line));
+  }
+  return [...bps, { path, line }];
+}
+
+/** Set (or clear, when empty) the condition of an existing breakpoint. */
+export function setBreakpointCondition(list, path, line, condition) {
+  const cond = normalizeCondition(condition);
+  return (Array.isArray(list) ? list : []).map((b) => {
+    if (!b || b.path !== path || b.line !== line) return b;
+    const next = { ...b };
+    if (cond) next.condition = cond;
+    else delete next.condition;
+    return next;
+  });
+}
+
+/** Breakpoints of one file shaped for the editor gutter: `[{ line, verified, condition }]`. */
+/**
+ * True when a tab path and a stop-frame path refer to the same source file.
+ * Frames from adapters may be absolute (`C:/ws/examples/demo.py`) while tabs
+ * use workspace-relative paths (`examples/demo.py`); compares normalized
+ * suffixes.
+ */
+export function sourcePathMatches(tabPath, framePath) {
+  const norm = (p) =>
+    String(p ?? "")
+      .replace(/\\/g, "/")
+      .replace(/^\.\//, "");
+  const a = norm(tabPath);
+  const b = norm(framePath);
+  if (!a || !b) return false;
+  return a === b || b.endsWith(`/${a}`) || a.endsWith(`/${b}`);
+}
+
+export function breakpointLinesForFile(list, path) {
+  return (Array.isArray(list) ? list : [])
+    .filter((b) => b && b.path === path)
+    .map((b) => ({
+      line: Number(b.line) || 0,
+      verified: b.verified === true ? true : b.verified === false ? false : null,
+      condition: normalizeCondition(b.condition),
+    }))
+    .filter((b) => b.line > 0)
+    .sort((a, b) => a.line - b.line);
 }
 
 /**
- * Split a launch-arguments string into argv tokens: whitespace separated,
+ * Map a launch-arguments string into argv tokens: whitespace separated,
  * single or double quotes group tokens, an empty quoted token is preserved.
  */
 export function splitArgs(input) {
@@ -84,4 +155,45 @@ export function debugStatusLabel(dbg) {
   }
   if (dbg.status === 'terminated') return 'Terminated';
   return 'Idle';
+}
+
+/**
+ * VS Code-style debug keyboard shortcuts (pure, so node --test can cover it).
+ * `evt` is a KeyboardEvent-like object `{ key, code?, shiftKey?, ctrlKey?, metaKey?, altKey? }`
+ * and `dbg` the UI debug slice `{ session, status, busy }`.
+ * Returns one of: 'launch' | 'continue' | 'stop' | 'next' | 'step_in' |
+ * 'step_out' | 'toggle_terminal' | null.
+ *   F5            → continue when paused; launch otherwise (idle / exited / no session)
+ *   Shift+F5      → stop (terminate active session)
+ *   F10           → step over (next)
+ *   F11 / Shift+F11 → step in / step out
+ *   Ctrl+`        → toggle terminal panel
+ */
+export function debugShortcutAction(evt, dbg) {
+  if (!evt) return null;
+  const key = String(evt.key ?? '');
+  const mod = !!(evt.ctrlKey || evt.metaKey);
+  const shift = !!evt.shiftKey;
+  const alt = !!evt.altKey;
+  if (mod && !shift && !alt && (key === '`' || evt.code === 'Backquote')) return 'toggle_terminal';
+  if (mod || alt) return null;
+  const d = dbg || {};
+  if (d.busy) return null;
+  const active = !!d.session;
+  if (key === 'F5') {
+    if (!shift) {
+      if (active && d.status === 'stopped') return 'continue';
+      if (active && d.status === 'running') return null;
+      return 'launch';
+    }
+    return active ? 'stop' : null;
+  }
+  if (key === 'F10') {
+    return active && d.status === 'stopped' ? 'next' : null;
+  }
+  if (key === 'F11') {
+    if (!active || d.status !== 'stopped') return null;
+    return shift ? 'step_out' : 'step_in';
+  }
+  return null;
 }

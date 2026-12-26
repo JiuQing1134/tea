@@ -9,6 +9,7 @@ import { createBrowserHost as createBrowserHostJs } from '../../dist/js/host-bro
 import * as storeJs from '../../dist/js/store.js';
 import * as formatJs from '../../dist/js/format.js';
 import * as debugUtilJs from '../../dist/js/debug-util.js';
+import * as terminalUtilJs from '../../dist/js/terminal-util.js';
 import type { Action, AppState, RpcClientLike } from './types';
 
 export const initialState = (): AppState => storeJs.initialState() as unknown as AppState;
@@ -50,6 +51,27 @@ export const formatReviewNotes = (notes: any): string => formatJs.formatReviewNo
 // Debug panel helpers (pure, tested by tests/debug.test.mjs).
 export const parseBreakpoint = (s: string): { path: string; line: number } | null =>
   debugUtilJs.parseBreakpoint(s) as { path: string; line: number } | null;
-export const formatBreakpoint = (bp: { path: string; line: number }): string => debugUtilJs.formatBreakpoint(bp) as string;
+export const formatBreakpoint = (bp: { path: string; line: number; condition?: string }): string =>
+  debugUtilJs.formatBreakpoint(bp) as string;
 export const splitArgs = (s: string): string[] => debugUtilJs.splitArgs(s) as string[];
 export const debugStatusLabel = (dbg: any): string => debugUtilJs.debugStatusLabel(dbg) as string;
+export const normalizeCondition = (c: string | undefined | null): string => debugUtilJs.normalizeCondition(c) as string;
+export const breakpointSpec = (bp: any): { path: string; line: number; condition?: string } =>
+  debugUtilJs.breakpointSpec(bp) as { path: string; line: number; condition?: string };
+export const toggleBreakpoint = (list: any[], path: string, line: number): any[] =>
+  debugUtilJs.toggleBreakpoint(list, path, line) as any[];
+export const setBreakpointCondition = (list: any[], path: string, line: number, condition: string): any[] =>
+  debugUtilJs.setBreakpointCondition(list, path, line, condition) as any[];
+export const breakpointLinesForFile = (list: any[], path: string): any[] =>
+  debugUtilJs.breakpointLinesForFile(list, path) as any[];
+export const sourcePathMatches = (tabPath: string, framePath: string): boolean =>
+  debugUtilJs.sourcePathMatches(tabPath, framePath) as boolean;
+export const debugShortcutAction = (evt: any, dbg: any): string | null =>
+  debugUtilJs.debugShortcutAction(evt, dbg) as string | null;
+
+// Terminal panel helpers (pure, tested by tests/terminal.test.mjs).
+export const sanitizeTerminalText = (text: string): string => terminalUtilJs.sanitizeTerminalText(text) as string;
+export const tailTerminalOutput = (text: string, maxChars?: number): { text: string; truncated: boolean } =>
+  terminalUtilJs.tailTerminalOutput(text, maxChars) as { text: string; truncated: boolean };
+export const terminalStatusLabel = (term: any): string => terminalUtilJs.terminalStatusLabel(term) as string;
+export const shortCwd = (cwd: string, max?: number): string => terminalUtilJs.shortCwd(cwd, max) as string;
