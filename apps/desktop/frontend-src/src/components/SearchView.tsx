@@ -6,6 +6,7 @@ import { CollapsibleSection } from './Collapsible';
 import { SearchIcon, FileIcon, CloseIcon, RefreshIcon, SparkleIcon, SymbolIcon, HistoryIcon, ChevronDownIcon, ChevronRightIcon } from '../icons';
 import { symbolKindLabel } from './QuickOpen';
 import type { SessionHit, SymbolHit } from '../types';
+import { t, tp } from '../i18n';
 
 interface MatchRow {
   path: string;
@@ -124,7 +125,7 @@ const SymbolsPanel = memo(function SymbolsPanel({ active }: { active: boolean })
           ref={inputRef}
           data-symbol-search-input
           value={query}
-          placeholder="Search workspace symbols…"
+          placeholder={t("Search workspace symbols…")}
           spellCheck={false}
           autoComplete="off"
           onChange={(e) => setQuery(e.target.value)}
@@ -136,7 +137,7 @@ const SymbolsPanel = memo(function SymbolsPanel({ active }: { active: boolean })
           }}
         />
         {query ? (
-          <button className="icon-btn" data-action="clear-symbol-search" title="Clear" onClick={() => { setQuery(''); inputRef.current?.focus(); }}>
+          <button className="icon-btn" data-action="clear-symbol-search" title={t("Clear")} onClick={() => { setQuery(''); inputRef.current?.focus(); }}>
             <CloseIcon size={12} />
           </button>
         ) : null}
@@ -144,26 +145,25 @@ const SymbolsPanel = memo(function SymbolsPanel({ active }: { active: boolean })
       <div className="search-status" data-symbol-status>
         {status === 'loading' ? (
           <>
-            <span className="spinner small" /> searching symbols…
-          </>
+            <span className="spinner small" /> {t("searching symbols…")}</>
         ) : status === 'error' ? (
           <span className="error-text">{error}</span>
         ) : status === 'ready' ? (
-          <>{symbols.length} symbol{symbols.length === 1 ? '' : 's'}</>
+          <>{tp(symbols.length, '{n} symbol', '{n} symbols')}</>
         ) : (
-          <span className="muted">Type at least 2 characters · functions, classes, structs, consts…</span>
+          <span className="muted">{t("Type at least 2 characters · functions, classes, structs, consts…")}</span>
         )}
       </div>
-      <CollapsibleSection id="search-symbols-section" title="Symbols" badge={symbols.length} className="search-collapsible" headClassName="search-collapse-head">
+      <CollapsibleSection id="search-symbols-section" title={t("Symbols")} badge={symbols.length} className="search-collapsible" headClassName="search-collapse-head">
       <div className="search-results" id="symbol-results">
-        {status === 'ready' && symbols.length === 0 && !error ? <div className="empty-note">No symbols match “{query.trim()}”.</div> : null}
+        {status === 'ready' && symbols.length === 0 && !error ? <div className="empty-note">{t('No symbols match “{query}”.', { query: query.trim() })}</div> : null}
         {symbols.map((s) => (
           <button
             key={`${s.path}:${s.line}:${s.name}`}
             className="symbol-row"
             data-symbol-row={s.name}
             data-symbol-kind={s.kind}
-            title={`Go to ${s.kind} ${s.name} — ${s.path}:${s.line}:${s.col}`}
+            title={t('Go to {kind} {name} — {path}:{line}:{col}', { kind: s.kind, name: s.name, path: s.path, line: s.line, col: s.col })}
             onClick={() => void controller.openProblem(s.path, s.line, Math.max(0, s.col - 1))}
           >
             <span className={`sym-kind kind-${s.kind}`}>{symbolKindLabel(s.kind)}</span>
@@ -229,7 +229,7 @@ const SessionsSearchPanel = memo(function SessionsSearchPanel({ active }: { acti
     return () => clearTimeout(timer);
   }, [query]);
 
-  const kindLabel = (k: string) => (k === 'user' ? 'user' : k === 'assistant' ? 'reply' : k === 'tool' ? 'tool' : 'other');
+  const kindLabel = (k: string) => (k === 'user' ? t('user') : k === 'assistant' ? t('reply') : k === 'tool' ? t('tool') : t('other'));
 
   return (
     <div className="search-tab-body" data-search-panel="sessions">
@@ -240,13 +240,13 @@ const SessionsSearchPanel = memo(function SessionsSearchPanel({ active }: { acti
           ref={inputRef}
           data-session-search-input
           value={query}
-          placeholder="Search past sessions…"
+          placeholder={t("Search past sessions…")}
           spellCheck={false}
           autoComplete="off"
           onChange={(e) => setQuery(e.target.value)}
         />
         {query ? (
-          <button className="icon-btn" data-action="clear-session-search" title="Clear" onClick={() => { setQuery(''); inputRef.current?.focus(); }}>
+          <button className="icon-btn" data-action="clear-session-search" title={t("Clear")} onClick={() => { setQuery(''); inputRef.current?.focus(); }}>
             <CloseIcon size={12} />
           </button>
         ) : null}
@@ -254,21 +254,19 @@ const SessionsSearchPanel = memo(function SessionsSearchPanel({ active }: { acti
       <div className="search-status" data-session-status>
         {status === 'loading' ? (
           <>
-            <span className="spinner small" /> searching sessions…
-          </>
+            <span className="spinner small" /> {t("searching sessions…")}</>
         ) : status === 'error' ? (
           <span className="error-text">{error}</span>
         ) : status === 'ready' ? (
           <>
-            {hits.length} hit{hits.length === 1 ? '' : 's'} · click to resume that session
-          </>
+            {tp(hits.length, '{n} hit', '{n} hits')} {t("· click to resume that session")}</>
         ) : (
-          <span className="muted">Search prompts, replies and tool output in past sessions</span>
+          <span className="muted">{t("Search prompts, replies and tool output in past sessions")}</span>
         )}
       </div>
-      <CollapsibleSection id="search-sessions-section" title="Sessions" badge={hits.length} className="search-collapsible" headClassName="search-collapse-head">
+      <CollapsibleSection id="search-sessions-section" title={t("Sessions")} badge={hits.length} className="search-collapsible" headClassName="search-collapse-head">
       <div className="search-results" id="session-search-results">
-        {status === 'ready' && hits.length === 0 && !error ? <div className="empty-note">No session hits for “{query.trim()}”.</div> : null}
+        {status === 'ready' && hits.length === 0 && !error ? <div className="empty-note">{t('No session hits for “{query}”.', { query: query.trim() })}</div> : null}
         {hits.map((h, i) => (
           <button
             key={`${h.session_id}:${h.seq}:${i}`}
@@ -277,13 +275,13 @@ const SessionsSearchPanel = memo(function SessionsSearchPanel({ active }: { acti
             data-session-seq={h.seq}
             data-session-kind={h.kind}
             disabled={connecting}
-            title={`Resume session ${h.session_id} (event seq ${h.seq})`}
+            title={t('Resume session {session} (event seq {seq})', { session: h.session_id, seq: h.seq })}
             onClick={() => void controller.resumeSessionHit(h.session_id)}
           >
             <span className={`hit-kind kind-${h.kind}`}>{kindLabel(h.kind)}</span>
             <span className="hit-body">
               <span className="hit-meta">
-                <span className="mono">{h.session_id.slice(0, 16)}</span> · seq {h.seq}
+                <span className="mono">{h.session_id.slice(0, 16)}</span>  {t("· seq")} {h.seq}
               </span>
               <span className="hit-snippet">
                 <Highlight text={h.snippet} query={query} regex={false} caseSensitive={false} />
@@ -318,7 +316,7 @@ const SearchFileGroup = memo(function SearchFileGroup({
         className="search-file-head collapse-toggle-like"
         data-collapse-toggle={`search-file:${path}`}
         aria-expanded={open}
-        title={open ? `Collapse ${path}` : `Expand ${path}`}
+        title={open ? t('Collapse {path}', { path }) : t('Expand {path}', { path })}
         onClick={toggle}
       >
         <span className="collapse-chev" aria-hidden="true">
@@ -337,7 +335,7 @@ const SearchFileGroup = memo(function SearchFileGroup({
               data-search-row={path}
               data-search-line={m.line}
               data-search-col={m.col}
-              title={`Open ${path} at line ${m.line}, column ${m.col}`}
+              title={t('Open {path} at line {line}, column {col}', { path, line: m.line, col: m.col })}
               onClick={() => void controller.openProblem(m.path, m.line, Math.max(0, m.col - 1))}
             >
               <span className="search-loc">
@@ -426,7 +424,7 @@ export const SearchView = memo(function SearchView() {
 
   return (
     <div className="search-view" id="search-view">
-      <div className="search-tabs" role="tablist" aria-label="Search mode">
+      <div className="search-tabs" role="tablist" aria-label={t("Search mode")}>
         <button
           type="button"
           role="tab"
@@ -435,8 +433,7 @@ export const SearchView = memo(function SearchView() {
           data-search-tab="content"
           onClick={() => setTab('content')}
         >
-          Files
-        </button>
+          {t("Files")}</button>
         <button
           type="button"
           role="tab"
@@ -445,8 +442,7 @@ export const SearchView = memo(function SearchView() {
           data-search-tab="symbols"
           onClick={() => setTab('symbols')}
         >
-          Symbols
-        </button>
+          {t("Symbols")}</button>
         <button
           type="button"
           role="tab"
@@ -455,8 +451,7 @@ export const SearchView = memo(function SearchView() {
           data-search-tab="sessions"
           onClick={() => setTab('sessions')}
         >
-          Sessions
-        </button>
+          {t("Sessions")}</button>
       </div>
 
       {tab === 'symbols' ? <SymbolsPanel active={tab === 'symbols'} /> : null}
@@ -471,7 +466,7 @@ export const SearchView = memo(function SearchView() {
               ref={inputRef}
               data-search-input
               value={query}
-              placeholder="Find in files…"
+              placeholder={t("Find in files…")}
               spellCheck={false}
               autoComplete="off"
               onChange={(e) => setQuery(e.target.value)}
@@ -484,7 +479,7 @@ export const SearchView = memo(function SearchView() {
               }}
             />
             {query ? (
-              <button className="icon-btn" data-action="clear-search" title="Clear" onClick={() => { setQuery(''); inputRef.current?.focus(); }}>
+              <button className="icon-btn" data-action="clear-search" title={t("Clear")} onClick={() => { setQuery(''); inputRef.current?.focus(); }}>
                 <CloseIcon size={12} />
               </button>
             ) : null}
@@ -494,50 +489,48 @@ export const SearchView = memo(function SearchView() {
               className={`opt-toggle${caseSensitive ? ' on' : ''}`}
               data-toggle="case"
               aria-pressed={caseSensitive}
-              title="Match case"
+              title={t("Match case")}
               onClick={() => setCaseSensitive((v) => !v)}
             >
-              Aa
-            </button>
+              {t("Aa")}</button>
             <button
               className={`opt-toggle${regex ? ' on' : ''}`}
               data-toggle="regex"
               aria-pressed={regex}
-              title="Use regular expression"
+              title={t("Use regular expression")}
               onClick={() => setRegex((v) => !v)}
             >
               .*
             </button>
             <span className="spacer" />
-            <span className="index-status" data-index-status title="Workspace files in the fast search index">
-              {indexed == null ? 'indexing…' : `indexed ${indexed} files`}
+            <span className="index-status" data-index-status title={t("Workspace files in the fast search index")}>
+              {indexed == null ? t('indexing…') : tp(indexed, 'indexed {n} file', 'indexed {n} files')}
             </span>
           </div>
           <button className="quickopen-entry" data-action="quick-open" onClick={() => controller.openQuickOpen(true)}>
             <SparkleIcon size={14} />
-            <span>Quick Open files by name</span>
-            <kbd>Ctrl+P</kbd>
+            <span>{t("Quick Open files by name")}</span>
+            <kbd>{t("Ctrl+P")}</kbd>
           </button>
           <div className="search-status" data-search-status>
             {status === 'loading' ? (
               <>
-                <span className="spinner small" /> searching…
-              </>
+                <span className="spinner small" /> {t("searching…")}</>
             ) : status === 'error' ? (
               <span className="error-text">{error}</span>
             ) : status === 'ready' && query.trim() ? (
               <>
-                {matches.length} match{matches.length === 1 ? '' : 'es'} in {groups.length} file{groups.length === 1 ? '' : 's'}
-                {filesScanned ? ` · scanned ${filesScanned}` : ''}
-                {truncated ? ' · truncated (showing first 200)' : ''}
+                {tp(matches.length, '{n} match', '{n} matches')} {t("in")} {tp(groups.length, '{n} file', '{n} files')}
+                {filesScanned ? t(' · scanned {count}', { count: filesScanned }) : ''}
+                {truncated ? t(' · truncated (showing first 200)') : ''}
               </>
             ) : (
-              <span className="muted">Search across workspace text files</span>
+              <span className="muted">{t("Search across workspace text files")}</span>
             )}
           </div>
           <div className="search-results" id="search-results">
             {status === 'ready' && query.trim() && matches.length === 0 && !error ? (
-              <div className="empty-note">No matches for “{query.trim()}”.</div>
+              <div className="empty-note">{t('No matches for “{query}”.', { query: query.trim() })}</div>
             ) : null}
             {groups.map(([path, rows]) => (
               <SearchFileGroup key={path} path={path} rows={rows} query={query} regex={regex} caseSensitive={caseSensitive} />

@@ -30,6 +30,7 @@ import { fmtClock, fmtRelative, isActiveTaskStatus, taskStatusMeta } from '../ut
 import { ActivityPanel } from './BottomPanel';
 import { TerminalPanel } from './TerminalPanel';
 import type { Item, Task } from '../types';
+import { t, tp } from '../i18n';
 
 function StatusGlyph({ status }: { status: string }) {
   if (status === 'waiting_approval') return <span className="status-dot amber pulse" />;
@@ -66,19 +67,18 @@ const MaterialsBlock = memo(function MaterialsBlock({ itemId, files }: { itemId:
         className="materials-label collapse-inline-head"
         data-collapse-toggle={`materials:${itemId}`}
         aria-expanded={open}
-        title={open ? 'Collapse materials' : 'Expand materials'}
+        title={open ? t('Collapse materials') : t('Expand materials')}
         onClick={toggle}
       >
         <span className="collapse-chev" aria-hidden="true">
           {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
         </span>
-        Materials
-        <span className="collapse-badge">{files.length}</span>
+        {t("Materials")}<span className="collapse-badge">{files.length}</span>
       </button>
       {open ? (
         <div className="material-chips">
           {files.map((f) => (
-            <button key={f} className="material-chip" data-material-file={f} title={`Open ${f}`} onClick={() => void controller.openFile(f)}>
+            <button key={f} className="material-chip" data-material-file={f} title={t('Open {file}', { file: f })} onClick={() => void controller.openFile(f)}>
               <FileIcon size={12} />
               <span>{f}</span>
             </button>
@@ -108,7 +108,7 @@ const ItemCard = memo(function ItemCard({ item, tasks }: { item: Item; tasks: Ta
           className="item-head-toggle"
           data-item-toggle={item.id}
           aria-expanded={expanded}
-          title={expanded ? 'Collapse item' : 'Expand item'}
+          title={expanded ? t('Collapse item') : t('Expand item')}
           onClick={() => controller.toggleItemExpanded(item.id)}
         >
           <span className="item-chevron">{expanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}</span>
@@ -117,7 +117,7 @@ const ItemCard = memo(function ItemCard({ item, tasks }: { item: Item; tasks: Ta
               <span className="item-title" title={item.title}>
                 {item.title}
               </span>
-              <span className="item-count">· {tasks.length} task{tasks.length === 1 ? '' : 's'}</span>
+              <span className="item-count">· {tp(tasks.length, '{n} task', '{n} tasks')}</span>
             </span>
             {item.goal ? <span className="item-goal">{item.goal}</span> : null}
           </span>
@@ -125,18 +125,18 @@ const ItemCard = memo(function ItemCard({ item, tasks }: { item: Item; tasks: Ta
         {activeCount > 0 ? (
           <span className={`item-state ${waiting ? 'amber' : 'blue'}`}>
             {waiting ? <span className="status-dot amber pulse" /> : <span className="spinner small" />}
-            {waiting ? `${activeCount} to handle` : `${activeCount} running`}
+            {waiting ? t('{n} to handle', { n: activeCount }) : t('{n} running', { n: activeCount })}
           </span>
         ) : (
           <span className="item-state muted">{fmtRelative(item.updated_at)}</span>
         )}
-        <button className="icon-btn item-edit-btn" data-item-edit={item.id} title="Edit item" onClick={() => controller.openItemModal(item)}>
+        <button className="icon-btn item-edit-btn" data-item-edit={item.id} title={t("Edit item")} onClick={() => controller.openItemModal(item)}>
           <EditIcon size={13} />
         </button>
       </div>
       {expanded ? (
         <div className="item-body">
-          {tasks.length === 0 ? <div className="item-empty">No tasks yet — switch the composer to Task and send one.</div> : null}
+          {tasks.length === 0 ? <div className="item-empty">{t("No tasks yet — switch the composer to Task and send one.")}</div> : null}
           {tasks.map((t) => (
             <TaskRow key={t.id} task={t} />
           ))}
@@ -193,13 +193,13 @@ const ItemsTab = memo(function ItemsTab() {
           id="item-search-input"
           data-item-search
           value={search}
-          placeholder="Search items and tasks…"
+          placeholder={t("Search items and tasks…")}
           spellCheck={false}
           autoComplete="off"
           onChange={(e) => controller.setItemSearch(e.target.value)}
         />
         {search ? (
-          <button className="icon-btn" title="Clear search" onClick={() => controller.setItemSearch('')}>
+          <button className="icon-btn" title={t("Clear search")} onClick={() => controller.setItemSearch('')}>
             <CloseIcon size={12} />
           </button>
         ) : null}
@@ -209,14 +209,13 @@ const ItemsTab = memo(function ItemsTab() {
           <div className="rp-empty-ico">
             <FolderIcon size={20} />
           </div>
-          <div className="rp-empty-title">No items yet</div>
-          <div className="rp-empty-text">Items group related tasks and their delivered files. Create one, or dispatch a task — it is filed under Inbox.</div>
+          <div className="rp-empty-title">{t("No items yet")}</div>
+          <div className="rp-empty-text">{t("Items group related tasks and their delivered files. Create one, or dispatch a task — it is filed under Inbox.")}</div>
           <button className="btn small primary" data-action="new-item-empty" onClick={() => controller.openItemModal(null)}>
-            <PlusIcon size={13} /> New item
-          </button>
+            <PlusIcon size={13} /> {t("New item")}</button>
         </div>
       ) : null}
-      {filtered.length === 0 && items.length > 0 ? <div className="empty-note">No items match “{search.trim()}”.</div> : null}
+      {filtered.length === 0 && items.length > 0 ? <div className="empty-note">{t("No items match “")}{search.trim()}”.</div> : null}
       {groups.inProgress.length > 0 ? (
         <div className={`item-group${progressOpen ? '' : ' group-collapsed'}`}>
           <button
@@ -224,13 +223,13 @@ const ItemsTab = memo(function ItemsTab() {
             className="item-group-head item-group-toggle"
             data-collapse-toggle="rp-group:inprogress"
             aria-expanded={progressOpen}
-            title={progressOpen ? 'Collapse group' : 'Expand group'}
+            title={progressOpen ? t('Collapse group') : t('Expand group')}
             onClick={toggleProgress}
           >
             <span className="collapse-chev" aria-hidden="true">
               {progressOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
             </span>
-            <span>In progress</span>
+            <span>{t("In progress")}</span>
             <span className="group-badge">{totalActive}</span>
           </button>
           {progressOpen
@@ -245,13 +244,13 @@ const ItemsTab = memo(function ItemsTab() {
             className="item-group-head item-group-toggle"
             data-collapse-toggle="rp-group:idle"
             aria-expanded={idleOpen}
-            title={idleOpen ? 'Collapse group' : 'Expand group'}
+            title={idleOpen ? t('Collapse group') : t('Expand group')}
             onClick={toggleIdle}
           >
             <span className="collapse-chev" aria-hidden="true">
               {idleOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
             </span>
-            <span>{groups.inProgress.length ? 'Ended' : 'Items'}</span>
+            <span>{groups.inProgress.length ? t('Ended') : t('Items')}</span>
             <span className="group-count">{groups.idle.length}</span>
           </button>
           {idleOpen
@@ -278,14 +277,13 @@ const ReportBlock = memo(function ReportBlock({ task }: { task: Task }) {
         className="sub-head td-collapse-head report-toggle"
         data-collapse-toggle="td:report"
         aria-expanded={open}
-        title={open ? 'Collapse report' : 'Expand report'}
+        title={open ? t('Collapse report') : t('Expand report')}
         onClick={toggle}
       >
         <span className="collapse-chev" aria-hidden="true">
           {open ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
         </span>
-        Report
-      </button>
+        {t("Report")}</button>
       {open ? (
         <div className="collapse-body">
           {r.summary ? <p className="report-summary">{r.summary}</p> : null}
@@ -301,12 +299,12 @@ const ReportBlock = memo(function ReportBlock({ task }: { task: Task }) {
                 <span className="collapse-chev" aria-hidden="true">
                   {filesOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
                 </span>
-                Files <span className="collapse-badge">{r.files.length}</span>
+                {t("Files")}<span className="collapse-badge">{r.files.length}</span>
               </button>
               {filesOpen ? (
                 <div className="material-chips">
                   {r.files.map((f) => (
-                    <button key={f} className="material-chip" data-material-file={f} title={`Open ${f}`} onClick={() => void controller.openFile(f)}>
+                    <button key={f} className="material-chip" data-material-file={f} title={t('Open {file}', { file: f })} onClick={() => void controller.openFile(f)}>
                       <FileIcon size={12} />
                       <span>{f}</span>
                     </button>
@@ -327,7 +325,7 @@ const ReportBlock = memo(function ReportBlock({ task }: { task: Task }) {
                 <span className="collapse-chev" aria-hidden="true">
                   {verifyOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
                 </span>
-                Verification <span className="collapse-badge">{r.verification.length}</span>
+                {t("Verification")}<span className="collapse-badge">{r.verification.length}</span>
               </button>
               {verifyOpen ? (
                 <ul className="report-list verify-list">
@@ -352,7 +350,7 @@ const ReportBlock = memo(function ReportBlock({ task }: { task: Task }) {
                 <span className="collapse-chev" aria-hidden="true">
                   {risksOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
                 </span>
-                Risks <span className="collapse-badge">{r.risks.length}</span>
+                {t("Risks")}<span className="collapse-badge">{r.risks.length}</span>
               </button>
               {risksOpen ? (
                 <ul className="report-list risk-list">
@@ -395,17 +393,17 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
 
   const back = (
     <div className="td-head">
-      <button className="icon-btn td-back" data-action="task-back" title="Back to items" onClick={() => controller.closeTask()}>
+      <button className="icon-btn td-back" data-action="task-back" title={t("Back to items")} onClick={() => controller.closeTask()}>
         <BackIcon size={16} />
       </button>
-      <span className="td-head-title">Task details</span>
+      <span className="td-head-title">{t("Task details")}</span>
     </div>
   );
   if (!task) {
     return (
       <div className="task-detail" id="task-detail">
         {back}
-        <div className="empty-note">Task not found.</div>
+        <div className="empty-note">{t("Task not found.")}</div>
       </div>
     );
   }
@@ -434,7 +432,7 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
         {task.worktree ? (
           <div className="td-worktree" data-task-worktree={task.worktree.branch} title={task.worktree.path}>
             <span className="wt-chip">
-              <BranchIcon size={13} /> worktree: <b>{task.worktree.branch}</b>
+              <BranchIcon size={13} />  {t("worktree:")} <b>{task.worktree.branch}</b>
             </span>
             <span className="wt-path mono">{task.worktree.path}</span>
             <div className="wt-actions">
@@ -442,21 +440,20 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
                 type="button"
                 className="btn small"
                 data-task-action="view-diff"
-                title="Review this task worktree's diff in the Changes view"
+                title={t("Review this task worktree's diff in the Changes view")}
                 onClick={() => controller.openTaskWorktreeDiff(task)}
               >
-                <ChangesIcon size={12} /> View diff
-              </button>
+                <ChangesIcon size={12} /> {t("View diff")}</button>
               {!active ? (
                 <button
                   type="button"
                   className="btn small"
                   data-task-action="cleanup-worktree"
                   disabled={cleaning}
-                  title="Remove the task's git worktree (the branch is kept)"
+                  title={t("Remove the task's git worktree (the branch is kept)")}
                   onClick={() => void cleanup()}
                 >
-                  {cleaning ? 'Cleaning…' : 'Cleanup worktree'}
+                  {cleaning ? t('Cleaning…') : t('Cleanup worktree')}
                 </button>
               ) : null}
             </div>
@@ -467,42 +464,41 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
           className="td-prompt-label td-collapse-head"
           data-collapse-toggle="td:prompt"
           aria-expanded={promptOpen}
-          title={promptOpen ? 'Collapse prompt' : 'Expand prompt'}
+          title={promptOpen ? t('Collapse prompt') : t('Expand prompt')}
           onClick={togglePrompt}
         >
           <span className="collapse-chev" aria-hidden="true">
             {promptOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
           </span>
-          Prompt
-        </button>
+          {t("Prompt")}</button>
         {promptOpen ? <pre className="td-prompt">{task.prompt}</pre> : null}
         <div className="td-meta-grid">
           <div>
-            <span>Model</span>
+            <span>{t("Model")}</span>
             <b>{task.model || '—'}</b>
           </div>
           <div>
-            <span>Steps · tools</span>
+            <span>{t("Steps · tools")}</span>
             <b>
               {task.steps} · {task.tool_calls}
             </b>
           </div>
           <div>
-            <span>Tokens</span>
+            <span>{t("Tokens")}</span>
             <b>
-              in {fmtTokens(task.input_tokens + task.cache_read_tokens)} · out {fmtTokens(task.output_tokens)} · cache {cachePct}%
+              {t("in")}{fmtTokens(task.input_tokens + task.cache_read_tokens)}  {t("· out")} {fmtTokens(task.output_tokens)}  {t("· cache")} {cachePct}%
             </b>
           </div>
           <div>
-            <span>Duration</span>
-            <b>{task.duration_ms ? fmtDuration(task.duration_ms) : active ? 'running…' : '—'}</b>
+            <span>{t("Duration")}</span>
+            <b>{task.duration_ms ? fmtDuration(task.duration_ms) : active ? t('running…') : '—'}</b>
           </div>
           <div>
-            <span>Session</span>
+            <span>{t("Session")}</span>
             <b className="mono small">{task.session_id || '—'}</b>
           </div>
           <div>
-            <span>Created</span>
+            <span>{t("Created")}</span>
             <b>{fmtClock(task.created_at)}</b>
           </div>
         </div>
@@ -514,14 +510,14 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
               className="td-live-head td-collapse-head"
               data-collapse-toggle="td:live"
               aria-expanded={liveOpen}
-              title={liveOpen ? 'Collapse output' : 'Expand output'}
+              title={liveOpen ? t('Collapse output') : t('Expand output')}
               onClick={toggleLive}
             >
               <span className="collapse-chev" aria-hidden="true">
                 {liveOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </span>
               {active ? <span className="spinner small" /> : null}
-              <span>{active ? (task.status === 'waiting_approval' ? 'Waiting for approval' : 'Live output') : 'Last output'}</span>
+              <span>{active ? (task.status === 'waiting_approval' ? t('Waiting for approval') : t('Live output')) : t('Last output')}</span>
             </button>
             {liveOpen ? (
               stream ? (
@@ -530,7 +526,7 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
                   {active ? <span className="caret" /> : null}
                 </pre>
               ) : (
-                <div className="td-stream empty">{task.status === 'waiting_approval' ? 'A tool call is waiting for your approval — use the approval modal or the task bar above the composer.' : 'Waiting for the first output…'}</div>
+                <div className="td-stream empty">{task.status === 'waiting_approval' ? t('A tool call is waiting for your approval — use the approval modal or the task bar above the composer.') : t('Waiting for the first output…')}</div>
               )
             ) : null}
           </div>
@@ -543,14 +539,14 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
               className="td-error-head td-collapse-head"
               data-collapse-toggle="td:error"
               aria-expanded={errorOpen}
-              title={errorOpen ? 'Collapse error' : 'Expand error'}
+              title={errorOpen ? t('Collapse error') : t('Expand error')}
               onClick={toggleError}
             >
               <span className="collapse-chev" aria-hidden="true">
                 {errorOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </span>
               <WarnIcon size={14} />
-              <span>Error</span>
+              <span>{t("Error")}</span>
             </button>
             {errorOpen ? <span className="td-error-text">{task.error}</span> : null}
           </div>
@@ -563,14 +559,13 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
               className="sub-head td-collapse-head"
               data-collapse-toggle="td:summary"
               aria-expanded={summaryOpen}
-              title={summaryOpen ? 'Collapse summary' : 'Expand summary'}
+              title={summaryOpen ? t('Collapse summary') : t('Expand summary')}
               onClick={toggleSummary}
             >
               <span className="collapse-chev" aria-hidden="true">
                 {summaryOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </span>
-              Summary
-            </button>
+              {t("Summary")}</button>
             {summaryOpen ? <p className="td-summary">{task.summary}</p> : null}
           </>
         ) : null}
@@ -580,16 +575,14 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
         <div className="td-actions">
           {active ? (
             <>
-              <button className="btn small" data-task-action="pause" title="Pause this task (resume with a follow-up)" onClick={() => void controller.pauseTask(task.id)}>
-                <ClockIcon size={13} /> Pause
-              </button>
-              <button className="btn small danger-ghost" data-task-action="cancel" title="Cancel this task permanently" onClick={() => void controller.cancelTask(task.id)}>
-                <StopIcon size={11} /> Cancel
-              </button>
+              <button className="btn small" data-task-action="pause" title={t("Pause this task (resume with a follow-up)")} onClick={() => void controller.pauseTask(task.id)}>
+                <ClockIcon size={13} /> {t("Pause")}</button>
+              <button className="btn small danger-ghost" data-task-action="cancel" title={t("Cancel this task permanently")} onClick={() => void controller.cancelTask(task.id)}>
+                <StopIcon size={11} /> {t("Cancel")}</button>
             </>
           ) : (
             <span className={`tag tone-${meta.tone}`}>
-              {task.finished_at ? `finished ${fmtClock(task.finished_at)}` : meta.label}
+              {task.finished_at ? t('finished {time}', { time: fmtClock(task.finished_at) }) : meta.label}
             </span>
           )}
         </div>
@@ -599,13 +592,13 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
             className="sub-head td-collapse-head"
             data-collapse-toggle="td:steer"
             aria-expanded={steerOpen}
-            title={steerOpen ? 'Collapse follow-up' : 'Expand follow-up'}
+            title={steerOpen ? t('Collapse follow-up') : t('Expand follow-up')}
             onClick={toggleSteer}
           >
             <span className="collapse-chev" aria-hidden="true">
               {steerOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
             </span>
-            {task.status === 'paused' ? 'Resume with a follow-up' : task.status === 'done' || task.status === 'failed' ? 'Continue with a follow-up' : 'Steer this task'}
+            {task.status === 'paused' ? t('Resume with a follow-up') : task.status === 'done' || task.status === 'failed' ? t('Continue with a follow-up') : t('Steer this task')}
           </button>
           {canSteer ? (
             steerOpen ? (
@@ -614,7 +607,7 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
                 id="task-steer-input"
                 data-task-steer-input
                 value={steer}
-                placeholder={task.status === 'running' ? 'Queue a follow-up for this task…' : 'Send another turn to this task…'}
+                placeholder={task.status === 'running' ? t('Queue a follow-up for this task…') : t('Send another turn to this task…')}
                 spellCheck={false}
                 onChange={(e) => setSteer(e.target.value)}
                 onKeyDown={(e) => {
@@ -629,7 +622,7 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
               <button
                 className="btn small primary"
                 data-task-action="steer"
-                title="Send follow-up"
+                title={t("Send follow-up")}
                 disabled={!steer.trim()}
                 onClick={() => {
                   const text = steer.trim();
@@ -639,12 +632,11 @@ const TaskDetail = memo(function TaskDetail({ taskId }: { taskId: string }) {
                   });
                 }}
               >
-                <SendIcon size={13} /> Steer
-              </button>
+                <SendIcon size={13} /> {t("Steer")}</button>
             </div>
             ) : null
           ) : (
-            <div className="panel-note subtle">Cancelled tasks cannot be resumed.</div>
+            <div className="panel-note subtle">{t("Cancelled tasks cannot be resumed.")}</div>
           )}
         </div>
       </div>
@@ -671,13 +663,13 @@ export const RightPanel = memo(function RightPanel() {
               type="button"
               className="rp-title rp-title-toggle"
               data-action="collapse-right-title"
-              title="Click to collapse the panel"
-              aria-label="Collapse My items panel"
+              title={t("Click to collapse the panel")}
+              aria-label={t("Collapse My items panel")}
               aria-expanded={true}
               onClick={() => controller.toggleRight()}
             >
               <BrandMark size={22} />
-              <span>{tab === 'terminal' ? 'Terminal' : 'My items'}</span>
+              <span>{tab === 'terminal' ? t('Terminal') : t('My items')}</span>
               <span className="rp-title-chev" aria-hidden="true">
                 <ChevronRightIcon size={13} />
               </span>
@@ -685,37 +677,34 @@ export const RightPanel = memo(function RightPanel() {
             <div className="rp-head-actions">
               {tab !== 'terminal' ? (
                 <>
-                  <button className="icon-btn" data-action="refresh-orch" title="Refresh items and tasks" onClick={() => void controller.refreshOrch()}>
+                  <button className="icon-btn" data-action="refresh-orch" title={t("Refresh items and tasks")} onClick={() => void controller.refreshOrch()}>
                     <RefreshIcon size={15} />
                   </button>
-                  <button className="icon-btn" data-action="new-item" title="New item" onClick={() => controller.openItemModal(null)}>
+                  <button className="icon-btn" data-action="new-item" title={t("New item")} onClick={() => controller.openItemModal(null)}>
                     <PlusIcon size={16} />
                   </button>
                 </>
               ) : null}
-              <button className="icon-btn" data-action="collapse-right" title="Collapse panel" onClick={() => controller.toggleRight()}>
+              <button className="icon-btn" data-action="collapse-right" title={t("Collapse panel")} onClick={() => controller.toggleRight()}>
                 <PanelRightIcon size={16} />
               </button>
             </div>
           </div>
           <div className="rp-tabs">
             <button className={`rp-tab${tab === 'items' ? ' active' : ''}`} data-rp-tab="items" onClick={() => controller.setRightTab('items')}>
-              Items
-              {itemsCount > 0 ? <span className={`rp-count${activeCount ? ' active' : ''}`}>{itemsCount}</span> : null}
+              {t("Items")}{itemsCount > 0 ? <span className={`rp-count${activeCount ? ' active' : ''}`}>{itemsCount}</span> : null}
             </button>
             <button className={`rp-tab${tab === 'activity' ? ' active' : ''}`} data-rp-tab="activity" onClick={() => controller.setRightTab('activity')}>
-              Activity
-              {problemCount > 0 ? <span className="rp-count">{problemCount}</span> : null}
+              {t("Activity")}{problemCount > 0 ? <span className="rp-count">{problemCount}</span> : null}
             </button>
             <button
               className={`rp-tab${tab === 'terminal' ? ' active' : ''}`}
               data-rp-tab="terminal"
-              title="Terminal (Ctrl+`)"
+              title={t("Terminal (Ctrl+`)")}
               onClick={() => controller.setRightTab('terminal')}
             >
               {terminalRunning ? <span className="rp-term-dot" aria-hidden="true" /> : null}
-              Terminal
-            </button>
+              {t("Terminal")}</button>
           </div>
           {tab === 'items' ? <ItemsTab /> : tab === 'terminal' ? <TerminalPanel /> : <ActivityPanel />}
         </>

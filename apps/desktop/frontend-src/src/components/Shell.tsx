@@ -19,6 +19,7 @@ import {
 } from '../icons';
 import { defaultModelForProvider, policyLabel } from '../util';
 import type { Tab } from '../types';
+import { t } from '../i18n';
 
 /** Narrow VS Code-style activity rail with the "Tea" brand tile at the bottom. */
 export const ActivityBar = memo(function ActivityBar() {
@@ -30,7 +31,7 @@ export const ActivityBar = memo(function ActivityBar() {
 
   const item = (id: 'chats' | 'search' | 'changes' | 'files' | 'debug' | 'skills' | 'plugins', label: string, title: string, icon: ReactNode) => {
     const active = panel === id && !settingsOpen;
-    const tip = active ? `${title} — click again to ${sidebarOpen ? 'collapse' : 'expand'} the sidebar` : title;
+    const tip = active ? t('{title} — click again to {action} the sidebar', { title, action: sidebarOpen ? t('collapse') : t('expand') }) : title;
     return (
       <button
         className={`rail-btn${active ? ' active' : ''}${active && !sidebarOpen ? ' rail-collapsed' : ''}`}
@@ -47,24 +48,24 @@ export const ActivityBar = memo(function ActivityBar() {
     );
   };
 
-  const connLabel = mock ? 'Mock' : host && host !== 'tauri' ? 'Local' : 'Local';
-  const connTitle = mock ? 'browser mock — the sidecar is simulated in-page' : `Tauri host${host ? ` (${host})` : ''} — local`;
+  const connLabel = mock ? 'Mock' : t('Local');
+  const connTitle = mock ? t('browser mock — the sidecar is simulated in-page') : t('Tauri host{host} — local', { host: host ? ` (${host})` : '' });
 
   return (
-    <nav className="rail" id="activity" aria-label="Activity bar">
-      {item('chats', 'Chat', 'Chat', <ChatIcon size={19} />)}
-      {item('search', 'Search', 'Search (Ctrl+Shift+F) · Quick Open (Ctrl+P)', <SearchIcon size={19} />)}
-      {item('changes', 'Changes', 'Changes · diff review & notes', <ChangesIcon size={19} />)}
-      {item('files', 'Files', 'Files / Explorer', <FilesIcon size={19} />)}
-      {item('debug', 'Debug', 'Debug · DAP session, breakpoints, call stack & variables', <DebugIcon size={19} />)}
-      {item('skills', 'Skills', 'Skills · reusable instructions & prompts', <SkillsIcon size={19} />)}
-      {item('plugins', 'Plugins', 'Plugins', <PlugIcon size={19} />)}
+    <nav className="rail" id="activity" aria-label={t("Activity bar")}>
+      {item('chats', t('Chat'), t('Chat'), <ChatIcon size={19} />)}
+      {item('search', t('Search'), t('Search (Ctrl+Shift+F) · Quick Open (Ctrl+P)'), <SearchIcon size={19} />)}
+      {item('changes', t('Changes'), t('Changes · diff review & notes'), <ChangesIcon size={19} />)}
+      {item('files', t('Files'), t('Files / Explorer'), <FilesIcon size={19} />)}
+      {item('debug', t('Debug'), t('Debug · DAP session, breakpoints, call stack & variables'), <DebugIcon size={19} />)}
+      {item('skills', t('Skills'), t('Skills · reusable instructions & prompts'), <SkillsIcon size={19} />)}
+      {item('plugins', t('Plugins'), t('Plugins'), <PlugIcon size={19} />)}
       <button
         className={`rail-btn${settingsOpen ? ' active' : ''}`}
         data-rail="settings"
         data-panel="settings"
-        title="Settings & trust"
-        aria-label="Settings"
+        title={t("Settings & trust")}
+        aria-label={t("Settings")}
         onClick={() => (settingsOpen ? controller.closeSettings() : controller.openSettings())}
       >
         <SettingsIcon size={19} />
@@ -74,7 +75,7 @@ export const ActivityBar = memo(function ActivityBar() {
         <span className="rail-conn-dot" />
         {connLabel}
       </span>
-      <div className="rail-brand" title="Tessera — Tea">
+      <div className="rail-brand" title={t("Tessera — Tea")}>
         <BrandMark size={30} />
       </div>
     </nav>
@@ -86,14 +87,13 @@ const ConnPill = memo(function ConnPill() {
   const host = useStore((s) => (s.ui.hostInfo && s.ui.hostInfo.host) || '');
   if (mock) {
     return (
-      <span className="conn-pill mock" title="No Tauri host detected — the sidecar is simulated in-page">
-        browser mock
-      </span>
+      <span className="conn-pill mock" title={t("No Tauri host detected — the sidecar is simulated in-page")}>
+        {t("browser mock")}</span>
     );
   }
   return (
-    <span className="conn-pill local" title="Running inside the Tauri desktop host">
-      {host && host !== 'tauri' ? host : 'Local'}
+    <span className="conn-pill local" title={t("Running inside the Tauri desktop host")}>
+      {host && host !== 'tauri' ? host : t('Local')}
     </span>
   );
 });
@@ -120,12 +120,12 @@ const TabItem = memo(function TabItem({ tab, active, dirty }: { tab: Tab; active
       )}
       <span className="tab-title">{tab.title}</span>
       {tab.kind === 'file' && dirty ? (
-        <span className="dirty" title="Unsaved changes">
+        <span className="dirty" title={t("Unsaved changes")}>
           ●
         </span>
       ) : null}
       {tab.kind === 'file' ? (
-        <button className="tab-close" data-tab-close={tab.id} title="Close tab" onClick={onClose}>
+        <button className="tab-close" data-tab-close={tab.id} title={t("Close tab")} onClick={onClose}>
           <CloseIcon size={12} />
         </button>
       ) : null}
@@ -169,7 +169,7 @@ const ProblemChip = memo(function ProblemChip() {
     <button
       className={`chip${errN ? ' chip-danger' : warnN ? ' chip-warn' : ' chip-ok'}`}
       data-action="open-problems"
-      title="Open Problems"
+      title={t("Open Problems")}
       onClick={() => controller.toggleProblems()}
     >
       {errN ? <span className="chip-x">✕ {errN}</span> : null}
@@ -183,7 +183,7 @@ const ApprovalBell = memo(function ApprovalBell() {
   const count = useStore((s) => s.app.pendingApprovals.length);
   if (!count) return null;
   return (
-    <span className="chip chip-warn chip-bell" data-approval-bell title={`${count} pending approval(s)`}>
+    <span className="chip chip-warn chip-bell" data-approval-bell title={t('{count} pending approval(s)', { count })}>
       <BellIcon size={14} />
       {count}
     </span>
@@ -206,7 +206,7 @@ export const TopBar = memo(function TopBar() {
 
   const active = tabs.find((t) => t.id === activeTab);
   const isFile = !!(active && active.kind === 'file');
-  const title = isFile && active ? active.title : connection === 'connected' ? 'Chat' : 'New chat';
+  const title = isFile && active ? active.title : connection === 'connected' ? t('Chat') : t('New chat');
   const modelLabel = modelName || optModel || defaultModelForProvider(providerName || optProvider);
   const policy = policyMode || optPolicy || 'workspace-write';
   const shortSid = sessionId ? sessionId.slice(0, 16) : '';
@@ -218,7 +218,7 @@ export const TopBar = memo(function TopBar() {
           {title}
         </span>
         {!isFile && connection === 'connected' && shortSid ? (
-          <button className="sid-chip" data-action="copy" data-copy={sessionId || ''} title="Copy session id" onClick={() => controller.copyText(sessionId || '')}>
+          <button className="sid-chip" data-action="copy" data-copy={sessionId || ''} title={t("Copy session id")} onClick={() => controller.copyText(sessionId || '')}>
             {shortSid}
           </button>
         ) : null}
@@ -227,12 +227,12 @@ export const TopBar = memo(function TopBar() {
         </div>
       </div>
       <div className="top-right">
-        <button className="icon-btn top-icon" data-action="quick-open" title="Quick Open (Ctrl+P)" onClick={() => controller.openQuickOpen(true)}>
+        <button className="icon-btn top-icon" data-action="quick-open" title={t("Quick Open (Ctrl+P)")} onClick={() => controller.openQuickOpen(true)}>
           <SearchIcon size={16} />
         </button>
         <ApprovalBell />
         <ProblemChip />
-        <span className="chip chip-soft" data-policy-chip title={`Policy mode: ${policy}`}>
+        <span className="chip chip-soft" data-policy-chip title={t('Policy mode: {policy}', { policy })}>
           <ShieldIcon size={13} />
           {policyLabel(policy)}
         </span>
@@ -242,7 +242,7 @@ export const TopBar = memo(function TopBar() {
         <button
           className={`icon-btn top-icon${rightOpen ? ' active' : ''}`}
           data-action="toggle-right-panel"
-          title={rightOpen ? 'Hide items panel' : 'Show items panel'}
+          title={rightOpen ? t('Hide items panel') : t('Show items panel')}
           onClick={() => controller.toggleRight()}
         >
           <PanelRightIcon size={17} />

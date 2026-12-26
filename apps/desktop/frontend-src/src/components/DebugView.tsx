@@ -1,7 +1,8 @@
 import { memo, useEffect, useState } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
-import { debugStatusLabel, formatBreakpoint } from '../logic';
+import { formatBreakpoint } from '../logic';
+import { localizeDebugStatus } from '../util';
 import { CollapsibleSection } from './Collapsible';
 import {
   PlayIcon,
@@ -16,6 +17,7 @@ import {
   CheckIcon,
   EditIcon,
 } from '../icons';
+import { t } from '../i18n';
 
 function clock(at: number): string {
   const d = new Date(at);
@@ -44,7 +46,7 @@ export const DebugView = memo(function DebugView() {
 
   const activeFile = tabs.find((t) => t.id === activeTab && t.kind === 'file');
   const hasFileTab = !!(activeFile && activeFile.path);
-  const pill = debugStatusLabel(dbg);
+  const pill = localizeDebugStatus(dbg);
   const statusKey = dbg.session ? dbg.status : 'idle';
   const verifiedCount = dbg.breakpoints.filter((b) => b.verified === true).length;
   const stopped = dbg.status === 'stopped';
@@ -73,15 +75,15 @@ export const DebugView = memo(function DebugView() {
           <span className="dbg-pill-text">{pill}</span>
         </span>
         {dbg.session && dbg.adapter ? (
-          <span className="dbg-adapter" data-debug-adapter-label title={`Debug adapter: ${dbg.adapter}`}>
+          <span className="dbg-adapter" data-debug-adapter-label title={t('Debug adapter: {adapter}', { adapter: dbg.adapter })}>
             {dbg.adapter}
           </span>
         ) : null}
-        {dbg.busy ? <span className="spinner small" data-debug-busy aria-label="debug adapter busy" /> : null}
+        {dbg.busy ? <span className="spinner small" data-debug-busy aria-label={t("debug adapter busy")} /> : null}
       </div>
 
       {dbg.sessions.length > 0 ? (
-        <div className="dbg-sessions" id="debug-sessions" role="tablist" aria-label="Debug sessions">
+        <div className="dbg-sessions" id="debug-sessions" role="tablist" aria-label={t("Debug sessions")}>
           {dbg.sessions.map((s) => {
             const active = s.session_id === dbg.activeSessionId;
             const name = (s.program || s.session_id).split(/[\\/]/).pop() || s.session_id;
@@ -91,7 +93,7 @@ export const DebugView = memo(function DebugView() {
                 className={`dbg-session${active ? ' active' : ''} state-${s.state}`}
                 data-debug-session={s.session_id}
                 data-debug-session-active={active ? 'true' : 'false'}
-                title={`${s.session_id} · ${s.program} · ${s.state}${s.adapter ? ` · ${s.adapter}` : ''}`}
+                title={`${s.session_id} · ${s.program} · ${t(s.state)}${s.adapter ? ` · ${s.adapter}` : ''}`}
               >
                 <button
                   type="button"
@@ -103,13 +105,13 @@ export const DebugView = memo(function DebugView() {
                 >
                   <span className={`dbg-session-dot ${s.state}`} aria-hidden="true" />
                   <span className="dbg-session-name">{name}</span>
-                  <span className="dbg-session-state">{s.state}</span>
+                  <span className="dbg-session-state">{t(s.state)}</span>
                 </button>
                 <button
                   type="button"
                   className="icon-btn dbg-session-close"
                   data-action="debug-close-session"
-                  title={`Terminate session ${s.session_id} (${s.program})`}
+                  title={t('Terminate session {id} ({program})', { id: s.session_id, program: s.program })}
                   onClick={(e) => {
                     e.stopPropagation();
                     void controller.debugStop(s.session_id);
@@ -124,16 +126,16 @@ export const DebugView = memo(function DebugView() {
       ) : null}
 
       <div className="debug-scroll">
-        <CollapsibleSection id="debug-launch" title="Launch" className="debug-section" headClassName="debug-head">
+        <CollapsibleSection id="debug-launch" title={t("Launch")} className="debug-section" headClassName="debug-head">
           <div className="dbg-form">
             <div className="dbg-inline-row dbg-two">
               <label className="dbg-field dbg-grow">
-                <span>Program</span>
+                <span>{t("Program")}</span>
                 <input
                   id="debug-program"
                   data-debug-program
                   value={dbg.form.program}
-                  placeholder="examples/demo.py"
+                  placeholder={t("examples/demo.py")}
                   spellCheck={false}
                   autoComplete="off"
                   onChange={(e) => controller.debugSetForm({ program: e.target.value })}
@@ -146,12 +148,12 @@ export const DebugView = memo(function DebugView() {
                 />
               </label>
               <label className="dbg-field dbg-args-field">
-                <span>Arguments</span>
+                <span>{t("Arguments")}</span>
                 <input
                   id="debug-args"
                   data-debug-args
                   value={dbg.form.args}
-                  placeholder="--flag value"
+                  placeholder={t("--flag value")}
                   spellCheck={false}
                   autoComplete="off"
                   onChange={(e) => controller.debugSetForm({ args: e.target.value })}
@@ -160,25 +162,25 @@ export const DebugView = memo(function DebugView() {
             </div>
             <div className="dbg-inline-row">
               <label className="dbg-field dbg-grow">
-                <span>Adapter (optional)</span>
+                <span>{t("Adapter (optional)")}</span>
                 <input
                   id="debug-adapter"
                   data-debug-adapter
                   value={dbg.form.adapter}
-                  placeholder="auto: debugpy · lldb-dap"
+                  placeholder={t("auto: debugpy · lldb-dap")}
                   spellCheck={false}
                   autoComplete="off"
                   onChange={(e) => controller.debugSetForm({ adapter: e.target.value })}
                 />
               </label>
-              <label className="dbg-check dbg-check-inline" title="Stop at the first line before running">
+              <label className="dbg-check dbg-check-inline" title={t("Stop at the first line before running")}>
                 <input
                   type="checkbox"
                   data-debug-stop-entry
                   checked={dbg.form.stop_on_entry}
                   onChange={(e) => controller.debugSetForm({ stop_on_entry: e.target.checked })}
                 />
-                <span>Stop on entry</span>
+                <span>{t("Stop on entry")}</span>
               </label>
             </div>
             <div className="dbg-btn-row">
@@ -187,21 +189,19 @@ export const DebugView = memo(function DebugView() {
                 className="btn small primary"
                 data-action="debug-launch"
                 disabled={dbg.busy || !dbg.form.program.trim()}
-                title="Launch a new debug session (F5) — existing sessions stay open"
+                title={t("Launch a new debug session (F5) — existing sessions stay open")}
                 onClick={() => void controller.debugLaunch()}
               >
-                <PlayIcon size={12} /> Launch
-              </button>
+                <PlayIcon size={12} /> {t("Launch")}</button>
               <button
                 type="button"
                 className="btn small"
                 data-action="debug-stop"
                 disabled={dbg.busy || !dbg.session}
-                title="Terminate the active debug session (Shift+F5)"
+                title={t("Terminate the active debug session (Shift+F5)")}
                 onClick={() => void controller.debugStop()}
               >
-                <StopIcon size={11} /> Stop
-              </button>
+                <StopIcon size={11} /> {t("Stop")}</button>
             </div>
             {dbg.error ? (
               <div className="error-note dbg-error" data-debug-error>
@@ -213,7 +213,7 @@ export const DebugView = memo(function DebugView() {
 
         <CollapsibleSection
           id="debug-breakpoints"
-          title="Breakpoints"
+          title={t("Breakpoints")}
           badge={dbg.breakpoints.length ? `${verifiedCount}/${dbg.breakpoints.length}` : 0}
           className="debug-section"
           headClassName="debug-head"
@@ -223,7 +223,7 @@ export const DebugView = memo(function DebugView() {
                 type="button"
                 className="icon-btn"
                 data-action="debug-clear-bps"
-                title="Clear all breakpoints"
+                title={t("Clear all breakpoints")}
                 onClick={() => controller.debugClearBreakpoints()}
               >
                 <TrashIcon size={13} />
@@ -236,7 +236,7 @@ export const DebugView = memo(function DebugView() {
               id="debug-bp-input"
               data-debug-bp-input
               value={bpInput}
-              placeholder="path:line  e.g. examples/demo.py:3"
+              placeholder={t("path:line  e.g. examples/demo.py:3")}
               spellCheck={false}
               autoComplete="off"
               onChange={(e) => setBpInput(e.target.value)}
@@ -252,11 +252,10 @@ export const DebugView = memo(function DebugView() {
               className="btn small"
               data-action="debug-add-bp"
               disabled={!bpInput.trim()}
-              title="Add the breakpoint typed above"
+              title={t("Add the breakpoint typed above")}
               onClick={submitBreakpoint}
             >
-              Add
-            </button>
+              {t("Add")}</button>
           </div>
           <button
             type="button"
@@ -265,18 +264,17 @@ export const DebugView = memo(function DebugView() {
             disabled={!hasFileTab}
             title={
               hasFileTab && activeFile && activeFile.path
-                ? `Add a breakpoint at the editor cursor in ${activeFile.path}`
-                : 'Open a source file tab to add a breakpoint at the cursor'
+                ? t('Add a breakpoint at the editor cursor in {path}', { path: activeFile.path })
+                : t('Open a source file tab to add a breakpoint at the cursor')
             }
             onClick={() => controller.debugAddBreakpointAtCursor()}
           >
-            <CheckIcon size={12} /> Add at cursor
-            {hasFileTab && activeFile && activeFile.path ? <span className="dbg-cursor-file">{activeFile.title}</span> : null}
+            <CheckIcon size={12} /> {t("Add at cursor")}{hasFileTab && activeFile && activeFile.path ? <span className="dbg-cursor-file">{activeFile.title}</span> : null}
           </button>
           <div className="dbg-bp-list" id="debug-bp-list">
             {dbg.breakpoints.length === 0 ? (
               <div className="empty-note small">
-                No breakpoints. Click the gutter dot column in the editor, use <b>Add at cursor</b>, or type <code>path:line</code>.
+                {t("No breakpoints. Click the gutter dot column in the editor, use")}<b>{t("Add at cursor")}</b>{t(", or type")} <code>{t("path:line")}</code>.
               </div>
             ) : (
               dbg.breakpoints.map((b) => {
@@ -287,7 +285,7 @@ export const DebugView = memo(function DebugView() {
                 return (
                   <div className="dbg-bp-item" key={base}>
                     <div className={`dbg-bp ${state}`} data-debug-bp={base} data-verified={state}>
-                      <span className="dbg-bp-mark" title={state === 'verified' ? 'Verified by adapter' : state === 'rejected' ? 'Rejected by adapter' : 'Not verified yet'}>
+                      <span className="dbg-bp-mark" title={state === 'verified' ? t('Verified by adapter') : state === 'rejected' ? t('Rejected by adapter') : t('Not verified yet')}>
                         {state === 'verified' ? '●' : state === 'rejected' ? '✕' : '○'}
                       </span>
                       <span className="dbg-bp-path" title={spec}>
@@ -295,15 +293,15 @@ export const DebugView = memo(function DebugView() {
                         <span className="dbg-bp-loc">:{b.line}</span>
                       </span>
                       {b.condition ? (
-                        <span className="dbg-bp-cond" data-debug-bp-cond title={`Condition: ${b.condition}`}>
-                          if {b.condition}
+                        <span className="dbg-bp-cond" data-debug-bp-cond title={t('Condition: {condition}', { condition: b.condition })}>
+                          {t("if")}{b.condition}
                         </span>
                       ) : null}
                       <button
                         type="button"
                         className={`icon-btn dbg-bp-cond-btn${b.condition ? ' active' : ''}`}
                         data-action="debug-edit-bp-cond"
-                        title={b.condition ? `Edit condition (${b.condition})` : 'Add a condition to this breakpoint'}
+                        title={b.condition ? t('Edit condition ({condition})', { condition: b.condition }) : t('Add a condition to this breakpoint')}
                         onClick={() => {
                           setEditingBp(editing ? null : base);
                           setCondDraft(b.condition || '');
@@ -315,7 +313,7 @@ export const DebugView = memo(function DebugView() {
                         type="button"
                         className="icon-btn dbg-bp-remove"
                         data-action="debug-remove-bp"
-                        title={`Remove breakpoint ${spec}`}
+                        title={t('Remove breakpoint {spec}', { spec })}
                         onClick={() => controller.debugRemoveBreakpoint(b.path, b.line)}
                       >
                         <CloseIcon size={11} />
@@ -336,8 +334,8 @@ export const DebugView = memo(function DebugView() {
                           autoFocus
                           spellCheck={false}
                           autoComplete="off"
-                          placeholder="condition, e.g. a > 2 (empty = unconditional)"
-                          aria-label={`Condition for breakpoint ${base}`}
+                          placeholder={t("condition, e.g. a > 2 (empty = unconditional)")}
+                          aria-label={t('Condition for breakpoint {bp}', { bp: base })}
                           onChange={(e) => setCondDraft(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === 'Escape') {
@@ -346,18 +344,16 @@ export const DebugView = memo(function DebugView() {
                             }
                           }}
                         />
-                        <button type="submit" className="btn small primary" data-action="debug-save-bp-cond" title="Save condition">
-                          Save
-                        </button>
+                        <button type="submit" className="btn small primary" data-action="debug-save-bp-cond" title={t("Save condition")}>
+                          {t("Save")}</button>
                         <button
                           type="button"
                           className="btn small"
                           data-action="debug-cancel-bp-cond"
-                          title="Cancel"
+                          title={t("Cancel")}
                           onClick={() => setEditingBp(null)}
                         >
-                          Cancel
-                        </button>
+                          {t("Cancel")}</button>
                       </form>
                     ) : null}
                   </div>
@@ -369,7 +365,7 @@ export const DebugView = memo(function DebugView() {
 
         <CollapsibleSection
           id="debug-controls"
-          title="Debugger"
+          title={t("Debugger")}
           badge={
             stopped && dbg.stopped ? (
               <span title={dbg.stopped.description || dbg.stopped.reason}>{dbg.stopped.reason}</span>
@@ -378,77 +374,71 @@ export const DebugView = memo(function DebugView() {
           className="debug-section"
           headClassName="debug-head"
         >
-          <div className="dbg-controls" role="toolbar" aria-label="Debugger controls">
+          <div className="dbg-controls" role="toolbar" aria-label={t("Debugger controls")}>
             <button
               type="button"
               className="btn small dbg-ctl soft-blue"
               data-action="debug-continue"
               disabled={!canStep}
-              title="Continue (F5) — run to next breakpoint or exit"
+              title={t("Continue (F5) — run to next breakpoint or exit")}
               onClick={() => void controller.debugContinue()}
             >
-              <PlayIcon size={12} /> Continue
-            </button>
+              <PlayIcon size={12} /> {t("Continue")}</button>
             <button
               type="button"
               className="btn small dbg-ctl"
               data-action="debug-next"
               disabled={!canStep}
-              title="Step over the next line (F10)"
+              title={t("Step over the next line (F10)")}
               onClick={() => void controller.debugNext()}
             >
-              <StepOverIcon size={12} /> Next
-            </button>
+              <StepOverIcon size={12} /> {t("Next")}</button>
             <button
               type="button"
               className="btn small dbg-ctl"
               data-action="debug-step-in"
               disabled={!canStep}
-              title="Step into a call (F11)"
+              title={t("Step into a call (F11)")}
               onClick={() => void controller.debugStepIn()}
             >
-              <StepIntoIcon size={12} /> Step In
-            </button>
+              <StepIntoIcon size={12} /> {t("Step In")}</button>
             <button
               type="button"
               className="btn small dbg-ctl"
               data-action="debug-step-out"
               disabled={!canStep}
-              title="Step out of the current function (Shift+F11)"
+              title={t("Step out of the current function (Shift+F11)")}
               onClick={() => void controller.debugStepOut()}
             >
-              <StepOutIcon size={12} /> Step Out
-            </button>
+              <StepOutIcon size={12} /> {t("Step Out")}</button>
             <button
               type="button"
               className="btn small dbg-ctl"
               data-action="debug-pause"
               disabled={!canPause}
-              title="Pause a running program"
+              title={t("Pause a running program")}
               onClick={() => void controller.debugPause()}
             >
-              <PauseIcon size={12} /> Pause
-            </button>
+              <PauseIcon size={12} /> {t("Pause")}</button>
           </div>
           {dbg.status === 'exited' ? (
             <div className="dbg-exited" data-debug-exited>
-              Program exited{exitCode !== null && exitCode !== undefined ? ` (code ${exitCode})` : ''}
+              {t("Program exited")}{exitCode !== null && exitCode !== undefined ? t(' (code {code})', { code: exitCode }) : ''}
               {dbg.exited && dbg.exited.detail ? ` — ${dbg.exited.detail}` : ''}
             </div>
           ) : null}
           {live && dbg.status === 'running' ? (
             <div className="dbg-running-note" data-debug-running>
-              Running… press Pause to interrupt.
-            </div>
+              {t("Running… press Pause to interrupt.")}</div>
           ) : null}
           {!dbg.session ? (
-            <div className="empty-note small">No active session. Launch a program to start debugging.</div>
+            <div className="empty-note small">{t("No active session. Launch a program to start debugging.")}</div>
           ) : null}
         </CollapsibleSection>
 
         <CollapsibleSection
           id="debug-stack"
-          title="Call Stack"
+          title={t("Call Stack")}
           badge={dbg.frames.length}
           className="debug-section"
           headClassName="debug-head"
@@ -458,7 +448,7 @@ export const DebugView = memo(function DebugView() {
                 type="button"
                 className="icon-btn"
                 data-action="debug-refresh-stack"
-                title="Refresh frames + locals from the adapter"
+                title={t("Refresh frames + locals from the adapter")}
                 onClick={() => void controller.debugRefreshState()}
               >
                 <RefreshIcon size={13} />
@@ -469,7 +459,7 @@ export const DebugView = memo(function DebugView() {
           <div className="dbg-frames" id="debug-frames">
             {dbg.frames.length === 0 ? (
               <div className="empty-note small">
-                {stopped ? 'No frames reported.' : dbg.session ? 'Frames appear here when the program is paused.' : 'Paused frames will appear here.'}
+                {stopped ? t('No frames reported.') : dbg.session ? t('Frames appear here when the program is paused.') : t('Paused frames will appear here.')}
               </div>
             ) : (
               dbg.frames.map((f, i) => {
@@ -483,7 +473,7 @@ export const DebugView = memo(function DebugView() {
                     data-frame-line={f.line}
                     data-frame-path={f.path}
                     data-frame-name={f.name}
-                    title={`${f.path}:${f.line}:${f.column} — click to open and load its locals`}
+                    title={t('{path}:{line}:{column} — click to open and load its locals', { path: f.path, line: f.line, column: f.column })}
                     onClick={() => void controller.debugSelectFrame(f)}
                   >
                     <span className="dbg-frame-ix">{i + 1}</span>
@@ -500,10 +490,10 @@ export const DebugView = memo(function DebugView() {
           </div>
         </CollapsibleSection>
 
-        <CollapsibleSection id="debug-vars" title="Variables" badge={dbg.locals.length} className="debug-section" headClassName="debug-head">
+        <CollapsibleSection id="debug-vars" title={t("Variables")} badge={dbg.locals.length} className="debug-section" headClassName="debug-head">
           <div className="dbg-locals" id="debug-locals">
             {dbg.locals.length === 0 ? (
-              <div className="empty-note small">{stopped ? 'No locals in the selected scope.' : 'Locals appear here when the program is paused.'}</div>
+              <div className="empty-note small">{stopped ? t('No locals in the selected scope.') : t('Locals appear here when the program is paused.')}</div>
             ) : (
               dbg.locals.map((l, i) => (
                 <div className="dbg-local" key={`${l.name}:${i}`} data-debug-local={l.name}>
@@ -517,7 +507,7 @@ export const DebugView = memo(function DebugView() {
           </div>
         </CollapsibleSection>
 
-        <CollapsibleSection id="debug-eval" title="Evaluate / Watch" badge={dbg.watches.length} className="debug-section" headClassName="debug-head">
+        <CollapsibleSection id="debug-eval" title={t("Evaluate / Watch")} badge={dbg.watches.length} className="debug-section" headClassName="debug-head">
           <form
             className="dbg-eval-form"
             onSubmit={(e) => {
@@ -529,7 +519,7 @@ export const DebugView = memo(function DebugView() {
               id="debug-eval-input"
               data-debug-eval-input
               value={dbg.evalInput}
-              placeholder={stopped ? 'Expression, e.g. a*b' : 'Pause the program to evaluate'}
+              placeholder={stopped ? t('Expression, e.g. a*b') : t('Pause the program to evaluate')}
               spellCheck={false}
               autoComplete="off"
               onChange={(e) => controller.debugSetEvalInput(e.target.value)}
@@ -539,14 +529,13 @@ export const DebugView = memo(function DebugView() {
               className="btn small primary"
               data-action="debug-evaluate"
               disabled={!canEval || !dbg.evalInput.trim()}
-              title="Evaluate in the selected stack frame"
+              title={t("Evaluate in the selected stack frame")}
             >
-              Evaluate
-            </button>
+              {t("Evaluate")}</button>
           </form>
           <div className="dbg-watches" id="debug-watches">
             {dbg.watches.length === 0 ? (
-              <div className="empty-note small">No evaluated expressions yet.</div>
+              <div className="empty-note small">{t("No evaluated expressions yet.")}</div>
             ) : (
               dbg.watches.map((w, i) => (
                 <div
@@ -573,7 +562,7 @@ export const DebugView = memo(function DebugView() {
 
         <CollapsibleSection
           id="debug-output"
-          title="Output"
+          title={t("Output")}
           badge={dbg.log.length}
           defaultOpen={false}
           className="debug-section"
@@ -581,7 +570,7 @@ export const DebugView = memo(function DebugView() {
         >
           <div className="dbg-log" id="debug-log">
             {dbg.log.length === 0 ? (
-              <div className="empty-note small">Launch and step events are logged here.</div>
+              <div className="empty-note small">{t("Launch and step events are logged here.")}</div>
             ) : (
               dbg.log.map((e) => (
                 <div className={`dbg-log-row ${e.kind}`} key={e.id} data-debug-log-row={e.kind}>

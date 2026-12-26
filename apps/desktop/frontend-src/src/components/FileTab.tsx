@@ -4,6 +4,7 @@ import { useStore, store } from '../store';
 import { controller } from '../controller';
 import { fmtBytes, breakpointLinesForFile, sourcePathMatches } from '../logic';
 import type { FileState } from '../types';
+import { t } from '../i18n';
 
 function jumpTextarea(ta: HTMLTextAreaElement, line: number, col: number): void {
   const text = ta.value;
@@ -108,14 +109,14 @@ const FileEditor = memo(function FileEditor({ path, f }: { path: string; f: File
     <div className="editor-shell">
       <div className="editor-head">
         <span className="path">{path}</span>
-        <span className={`pill ${f.dirty ? 'warn' : ''}`}>{f.dirty ? 'modified' : 'saved'}</span>
+        <span className={`pill ${f.dirty ? 'warn' : ''}`}>{f.dirty ? t('modified') : t('saved')}</span>
         <span className="hint">
           {fmtBytes((f.content || '').length)}
-          {f.truncated ? ' · truncated read, editing disabled' : ''}
+          {f.truncated ? ' · ' + t('truncated read, editing disabled') : ''}
         </span>
         <span className="spacer" />
         <button className="btn small primary" data-action="save-file" disabled={!dirty} onClick={() => void controller.saveActiveFile()}>
-          Save <kbd>Ctrl+S</kbd>
+          {t("Save")}<kbd>{t("Ctrl+S")}</kbd>
         </button>
       </div>
       <textarea
@@ -161,10 +162,10 @@ export const OfficePreview = memo(function OfficePreview({ view }: { view: any }
   const checkBanner =
     placeholders.length || problems.length ? (
       <div className="office-check bad">
-        <b>Office check: issues found</b>
+        <b>{t("Office check: issues found")}</b>
         {placeholders.length ? (
           <div>
-            Unresolved placeholders:{' '}
+            {t("Unresolved placeholders:")}{' '}
             {placeholders.map((p, i) => (
               <code key={i}>{p}</code>
             ))}
@@ -180,9 +181,7 @@ export const OfficePreview = memo(function OfficePreview({ view }: { view: any }
       </div>
     ) : (
       <div className="office-check ok">
-        <b>Structure check passed</b> — ZIP safety, XML well-formedness and placeholder scan. (Structural preview; not a pixel-faithful
-        Office render.)
-      </div>
+        <b>{t("Structure check passed")}</b> {t("— ZIP safety, XML well-formedness and placeholder scan. (Structural preview; not a pixel-faithful Office render.)")}</div>
     );
   let body: ReactNode = null;
   if (view.kind === 'docx') {
@@ -207,7 +206,7 @@ export const OfficePreview = memo(function OfficePreview({ view }: { view: any }
             <div className="slide-card" key={i}>
               <div className="slide-no">{i + 1}</div>
               <div className="slide-canvas">
-                <div className="slide-title">{title || `Slide ${i + 1}`}</div>
+                <div className="slide-title">{title || t('Slide {n}', { n: i + 1 })}</div>
                 {rest.length ? (
                   <ul>
                     {rest.map((b, j) => (
@@ -224,7 +223,7 @@ export const OfficePreview = memo(function OfficePreview({ view }: { view: any }
   } else if (view.kind === 'xlsx') {
     body = (view.sheets || []).map((sh: any, i: number) => (
       <div className="sheet-card" key={i}>
-        <div className="sheet-name">{sh.name || 'Sheet'}</div>
+        <div className="sheet-name">{sh.name || t('Sheet')}</div>
         <Table rows={sh.cells || []} />
       </div>
     ));
@@ -249,7 +248,7 @@ export function FileTab() {
     return (
       <div className="editor-shell">
         <div className="editor-loading">
-          <span className="spinner" /> Loading {path}…
+          <span className="spinner" />  {t("Loading")} {path}…
         </div>
       </div>
     );
@@ -258,8 +257,8 @@ export function FileTab() {
     return (
       <div className="editor-shell">
         <div className="editor-error">
-          <b>Cannot open {path}</b>
-          <pre>{f.error || 'unknown error'}</pre>
+          <b>{t("Cannot open")} {path}</b>
+          <pre>{f.error || t('unknown error')}</pre>
         </div>
       </div>
     );
@@ -271,7 +270,7 @@ export function FileTab() {
           <span className="path">{path}</span>
           <span className="pill">{f.office.kind}</span>
           <span className="spacer" />
-          <span className="hint">structural preview from tessera-office</span>
+          <span className="hint">{t("structural preview from tessera-office")}</span>
         </div>
         <div className="office-scroll">
           <OfficePreview view={f.office} />

@@ -3,6 +3,7 @@ import { useStore, store } from '../store';
 import { controller } from '../controller';
 import { toolLabel } from '../logic';
 import { ShieldIcon, WarnIcon, CloseIcon, TrashIcon, PlusIcon } from '../icons';
+import { t } from '../i18n';
 
 export function ApprovalModal() {
   const req = useStore((s) => s.app.pendingApprovals[0]);
@@ -23,7 +24,7 @@ export function ApprovalModal() {
 
   useEffect(() => {
     if (req) {
-      document.title = `Approval required: ${req.tool} ${req.action} ${req.resource}`.slice(0, 120) + ' — Tessera';
+      document.title = t('Approval required: {tool} {action} {resource}', { tool: req.tool, action: req.action, resource: req.resource }).slice(0, 120) + ' — Tessera';
     } else {
       document.title = 'Tessera';
     }
@@ -38,107 +39,99 @@ export function ApprovalModal() {
   const hasFeedback = feedback.trim().length > 0;
   return (
     <div className="modal-backdrop approval-backdrop" id="approval-backdrop">
-      <div className="modal approval-modal" role="dialog" aria-modal="true" aria-label="Approval required">
+      <div className="modal approval-modal" role="dialog" aria-modal="true" aria-label={t("Approval required")}>
         <div className="modal-head">
           <span className="warn-ico">
             <WarnIcon size={18} />
           </span>
           <div className="modal-head-text">
-            <div className="modal-title">Approval required</div>
+            <div className="modal-title">{t("Approval required")}</div>
             <div className="modal-sub">
-              Tessera wants to use a tool that needs your permission{count > 1 ? ` · 1 of ${count} pending` : ''}
+              {t("Tessera wants to use a tool that needs your permission")}{count > 1 ? t(' · 1 of {count} pending', { count }) : ''}
             </div>
           </div>
         </div>
         {req.task_id ? (
           <div className="apr-context" data-approval-task={req.task_id}>
-            <span className="apr-context-label">Task</span>
+            <span className="apr-context-label">{t("Task")}</span>
             <span className="apr-context-title">{taskTitle || req.task_id}</span>
           </div>
         ) : null}
         <div className="apr-fields">
           <div>
-            <span className="k">Tool</span>
+            <span className="k">{t("Tool")}</span>
             <span className="v">
               <b>{toolLabel(req.tool)}</b> <span className="muted">({req.tool})</span>
             </span>
           </div>
           <div>
-            <span className="k">Action</span>
+            <span className="k">{t("Action")}</span>
             <span className="v mono">{req.action}</span>
           </div>
           <div>
-            <span className="k">Resource</span>
+            <span className="k">{t("Resource")}</span>
             <span className="v mono">{req.resource}</span>
           </div>
           <div>
-            <span className="k">Why</span>
-            <span className="v">{req.reason || 'policy requires confirmation'}</span>
+            <span className="k">{t("Why")}</span>
+            <span className="v">{req.reason || t('policy requires confirmation')}</span>
           </div>
         </div>
-        <pre className="apr-preview">{req.preview || '(no preview)'}</pre>
+        <pre className="apr-preview">{req.preview || t('(no preview)')}</pre>
         {!rememberable ? (
           <div className="apr-once-note">
-            This request is dynamic, unparseable or sensitive — it can only be <b>allowed once</b>; a session/always grant will not be
-            remembered.
-          </div>
+            {t("This request is dynamic, unparseable or sensitive — it can only be")}<b>{t("allowed once")}</b>{t("; a session/always grant will not be remembered.")}</div>
         ) : null}
         <label className="apr-feedback-label" htmlFor="apr-feedback">
-          Feedback (optional)
-        </label>
+          {t("Feedback (optional)")}</label>
         <textarea
           id="apr-feedback"
           rows={2}
-          placeholder="Tell Tessera what to do instead…"
+          placeholder={t("Tell Tessera what to do instead…")}
           disabled={busy}
           value={feedback}
           onChange={(e) => setFeedback(e.target.value)}
         />
         <div className="apr-actions">
           <button className="btn danger-ghost" data-apr="deny" data-apr-id={req.id} disabled={busy} onClick={() => respond('deny')}>
-            Deny
-          </button>
+            {t("Deny")}</button>
           <button
             className={`btn danger-ghost${hasFeedback ? ' strong' : ''}`}
             data-apr="deny_with_feedback"
             data-apr-id={req.id}
             disabled={busy}
-            title={hasFeedback ? 'Deny and send the feedback to Tessera' : 'Deny and send the (optional) feedback'}
+            title={hasFeedback ? t('Deny and send the feedback to Tessera') : t('Deny and send the (optional) feedback')}
             onClick={() => respond('deny_with_feedback')}
           >
-            {hasFeedback ? 'Deny with feedback' : 'Deny with feedback'}
+            {t('Deny with feedback')}
           </button>
           <span className="spacer" />
           <button className="btn ghost" data-apr="allow_once" data-apr-id={req.id} disabled={busy} onClick={() => respond('allow_once')}>
-            Allow once
-          </button>
+            {t("Allow once")}</button>
           <button
             className="btn soft-blue"
             data-apr="allow_session"
             data-apr-id={req.id}
             disabled={busy || !rememberable}
-            title={rememberable ? undefined : 'Not available for dynamic/sensitive requests'}
+            title={rememberable ? undefined : t('Not available for dynamic/sensitive requests')}
             onClick={() => respond('allow_session')}
           >
-            Allow for session
-          </button>
+            {t("Allow for session")}</button>
           <button
             className="btn primary"
             data-apr="allow_always"
             data-apr-id={req.id}
             disabled={busy || !rememberable}
-            title={rememberable ? undefined : 'Not available for dynamic/sensitive requests'}
+            title={rememberable ? undefined : t('Not available for dynamic/sensitive requests')}
             onClick={() => respond('allow_always')}
           >
-            Always allow
-          </button>
+            {t("Always allow")}</button>
         </div>
         <div className="apr-note">
           <span>
             <ShieldIcon size={13} />
           </span>{' '}
-          Nothing runs until you decide. Unanswered requests are denied after 300 s (fail-closed).
-        </div>
+          {t("Nothing runs until you decide. Unanswered requests are denied after 300 s (fail-closed).")}</div>
       </div>
     </div>
   );
@@ -178,27 +171,26 @@ export function ItemModal() {
   };
   return (
     <div className="modal-backdrop item-backdrop" onClick={() => controller.closeItemModal()}>
-      <div className="modal item-modal" role="dialog" aria-modal="true" aria-label={editing ? 'Edit item' : 'New item'} onClick={(e) => e.stopPropagation()}>
+      <div className="modal item-modal" role="dialog" aria-modal="true" aria-label={editing ? t('Edit item') : t('New item')} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <span className="catalog-ico skill">
             <PlusIcon size={17} />
           </span>
           <div className="modal-head-text">
-            <div className="modal-title">{editing ? 'Edit item' : 'New item'}</div>
-            <div className="modal-sub">An item groups related tasks, their progress and delivered files.</div>
+            <div className="modal-title">{editing ? t('Edit item') : t('New item')}</div>
+            <div className="modal-sub">{t("An item groups related tasks, their progress and delivered files.")}</div>
           </div>
-          <button className="icon-btn" data-action="close-item-modal" title="Close" onClick={() => controller.closeItemModal()}>
+          <button className="icon-btn" data-action="close-item-modal" title={t("Close")} onClick={() => controller.closeItemModal()}>
             <CloseIcon size={14} />
           </button>
         </div>
         <div className="item-form">
           <label>
-            Title
-            <input
+            {t("Title")}<input
               id="item-title"
               data-item-title
               value={title}
-              placeholder="e.g. Release notes brief"
+              placeholder={t("e.g. Release notes brief")}
               spellCheck={false}
               autoFocus
               onChange={(e) => setTitle(e.target.value)}
@@ -208,34 +200,33 @@ export function ItemModal() {
             />
           </label>
           <label>
-            Goal
-            <input
+            {t("Goal")}<input
               id="item-goal"
               data-item-goal
               value={goal}
-              placeholder="What should be true when this work is done?"
+              placeholder={t("What should be true when this work is done?")}
               spellCheck={false}
               onChange={(e) => setGoal(e.target.value)}
             />
           </label>
           <label>
-            Brief <span className="muted">(optional context, terminology, output format, constraints)</span>
+            {t("Brief")}<span className="muted">{t("(optional context, terminology, output format, constraints)")}</span>
             <textarea
               id="item-brief"
               data-item-brief
               rows={3}
               value={brief}
-              placeholder="Deliverables, constraints, links…"
+              placeholder={t("Deliverables, constraints, links…")}
               onChange={(e) => setBrief(e.target.value)}
             />
           </label>
           <label>
-            Project path <span className="muted">(optional · local folder bound to this item)</span>
+            {t("Project path")}<span className="muted">{t("(optional · local folder bound to this item)")}</span>
             <input
               id="item-project"
               data-item-project
               value={project}
-              placeholder="/path/to/project"
+              placeholder={t("/path/to/project")}
               spellCheck={false}
               onChange={(e) => setProject(e.target.value)}
             />
@@ -253,13 +244,11 @@ export function ItemModal() {
                 void controller.deleteItem(editing.id).finally(() => setBusy(false));
               }}
             >
-              <TrashIcon size={13} /> Delete
-            </button>
+              <TrashIcon size={13} /> {t("Delete")}</button>
           ) : null}
           <span className="spacer" />
           <button className="btn ghost" data-action="close-item-modal" disabled={busy} onClick={() => controller.closeItemModal()}>
-            Cancel
-          </button>
+            {t("Cancel")}</button>
           <button
             className="btn primary"
             data-action="save-item"
@@ -268,7 +257,7 @@ export function ItemModal() {
               void save();
             }}
           >
-            {editing ? 'Save changes' : 'Create item'}
+            {editing ? t('Save changes') : t('Create item')}
           </button>
         </div>
       </div>

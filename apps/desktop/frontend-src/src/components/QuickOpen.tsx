@@ -3,6 +3,7 @@ import { useStore, store } from '../store';
 import { controller } from '../controller';
 import { SearchIcon, FileIcon, CloseIcon, SymbolIcon } from '../icons';
 import type { SymbolHit } from '../types';
+import { t, tp } from '../i18n';
 
 interface FileHit {
   path: string;
@@ -228,10 +229,10 @@ const QuickOpenInner = memo(function QuickOpenInner() {
   const nothing = !loading && rows.length === 0;
   const placeholder =
     symbolsOnly
-      ? 'Search workspace symbols… (e.g. add, Login, parse)'
+      ? t('Search workspace symbols… (e.g. add, Login, parse)')
       : mode === 'symbols'
-        ? 'Search workspace symbols…'
-        : 'Search files by name…  (type @ to search symbols)';
+        ? t('Search workspace symbols…')
+        : t('Search files by name…  (type @ to search symbols)');
 
   const renderRow = (row: Row, i: number) => {
     if (row.kind === 'file') {
@@ -285,7 +286,7 @@ const QuickOpenInner = memo(function QuickOpenInner() {
         data-qo-mode={symbolsOnly ? 'symbols' : 'files'}
         role="dialog"
         aria-modal="true"
-        aria-label="Quick Open"
+        aria-label={t("Quick Open")}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="qo-input-row">
@@ -315,22 +316,22 @@ const QuickOpenInner = memo(function QuickOpenInner() {
               }
             }}
           />
-          <button className="icon-btn" title="Close" onClick={close}>
+          <button className="icon-btn" title={t("Close")} onClick={close}>
             <CloseIcon size={14} />
           </button>
         </div>
         <div className="qo-results" ref={listRef} id="quick-open-results">
           {error ? <div className="error-note">{error}</div> : null}
           {symbolsOnly && !wantsSymbols ? (
-            <div className="qo-empty">Type at least {minSymbolChars} character{minSymbolChars === 1 ? '' : 's'} to search workspace symbols.</div>
+            <div className="qo-empty">{tp(minSymbolChars, 'Type at least {n} character to search workspace symbols.', 'Type at least {n} characters to search workspace symbols.')}</div>
           ) : null}
           {symbolsOnly && wantsSymbols && nothing ? (
-            <div className="qo-empty">No symbols match “{stripped}”.</div>
+            <div className="qo-empty">{t('No symbols match “{q}”.', { q: stripped })}</div>
           ) : null}
-          {!symbolsOnly && nothing ? <div className="qo-empty">No files or symbols match “{q.trim()}”.</div> : null}
+          {!symbolsOnly && nothing ? <div className="qo-empty">{t('No files or symbols match “{q}”.', { q: q.trim() })}</div> : null}
           {showSectionHeads ? (
             <div className="qo-section-head">
-              Files <span className="qo-count">{filesRows.length}</span>
+              {t("Files")}<span className="qo-count">{filesRows.length}</span>
             </div>
           ) : null}
           {filesRows.map((r) => {
@@ -339,7 +340,7 @@ const QuickOpenInner = memo(function QuickOpenInner() {
           })}
           {showSectionHeads ? (
             <div className="qo-section-head">
-              <SymbolIcon size={12} /> Symbols <span className="qo-count">{symRows.length}</span>
+              <SymbolIcon size={12} />  {t("Symbols")} <span className="qo-count">{symRows.length}</span>
             </div>
           ) : null}
           {symRows.map((r) => {
@@ -350,15 +351,18 @@ const QuickOpenInner = memo(function QuickOpenInner() {
         <div className="qo-foot">
           <span data-qo-indexed>
             {loading && rows.length === 0
-              ? 'searching…'
+              ? t('searching…')
               : indexed == null
-                ? 'indexing…'
-                : `${symbolsOnly ? `${symRows.length} symbol${symRows.length === 1 ? '' : 's'}` : `indexed ${indexed} files${symRows.length ? ` · ${symRows.length} symbols` : ''}`}`}
+                ? t('indexing…')
+                : symbolsOnly
+                  ? tp(symRows.length, '{n} symbol', '{n} symbols')
+                  : symRows.length
+                    ? t('indexed {files} files · {symbols} symbols', { files: indexed, symbols: symRows.length })
+                    : t('indexed {files} files', { files: indexed })}
           </span>
           <span className="qo-hints">
             <kbd>↑</kbd>
-            <kbd>↓</kbd> navigate · <kbd>Enter</kbd> open · <kbd>Esc</kbd> close · <kbd>@</kbd> symbols
-          </span>
+            <kbd>↓</kbd>  {t("navigate ·")} <kbd>{t("Enter")}</kbd>  {t("open ·")} <kbd>{t("Esc")}</kbd>  {t("close ·")} <kbd>@</kbd> {t("symbols")}</span>
         </div>
       </div>
     </div>

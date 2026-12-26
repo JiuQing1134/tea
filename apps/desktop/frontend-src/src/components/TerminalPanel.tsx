@@ -1,8 +1,10 @@
 import { memo, useEffect, useRef } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
-import { sanitizeTerminalText, tailTerminalOutput, terminalStatusLabel, shortCwd } from '../logic';
+import { sanitizeTerminalText, tailTerminalOutput, shortCwd } from '../logic';
+import { localizeTerminalStatus } from '../util';
 import { CloseIcon, TrashIcon, StopIcon, PlayIcon } from '../icons';
+import { t } from '../i18n';
 
 /**
  * Docked terminal panel (VS Code-style bottom dock under the editor / chat).
@@ -19,7 +21,7 @@ export const TerminalPanel = memo(function TerminalPanel() {
   const open = term.open;
   const running = term.running;
   const starting = term.starting;
-  const status = terminalStatusLabel(term);
+  const status = localizeTerminalStatus(term);
   const view = tailTerminalOutput(sanitizeTerminalText(term.output), 60000);
 
   // Poll the host buffer while the panel is visible.
@@ -42,21 +44,21 @@ export const TerminalPanel = memo(function TerminalPanel() {
 
   const statusKey = starting ? 'starting' : running ? 'running' : term.id ? 'exited' : 'idle';
   return (
-    <section className="terminal-panel" id="terminal-panel" data-terminal-status={statusKey} aria-label="Terminal">
+    <section className="terminal-panel" id="terminal-panel" data-terminal-status={statusKey} aria-label={t("Terminal")}>
       <div className="term-head">
         <select
           className="term-shell"
           data-terminal-shell
           value={term.shell}
-          aria-label="Terminal shell"
-          title="Shell (switching restarts a running terminal)"
+          aria-label={t("Terminal shell")}
+          title={t("Shell (switching restarts a running terminal)")}
           onChange={(e) => void controller.terminalSetShell(e.target.value)}
         >
-          <option value="powershell">PowerShell</option>
-          <option value="cmd">Command Prompt</option>
+          <option value="powershell">{t("PowerShell")}</option>
+          <option value="cmd">{t("Command Prompt")}</option>
         </select>
-        <span className="term-cwd" title={term.cwd || 'no workspace'}>
-          {shortCwd(term.cwd || 'no workspace', 36)}
+        <span className="term-cwd" title={term.cwd || t('no workspace')}>
+          {shortCwd(term.cwd || t('no workspace'), 36)}
         </span>
         <span className={`term-status ${statusKey}`} data-terminal-status-label={statusKey}>
           <span className="term-dot" aria-hidden="true" />
@@ -67,7 +69,7 @@ export const TerminalPanel = memo(function TerminalPanel() {
           type="button"
           className="icon-btn"
           data-action="terminal-clear"
-          title="Clear output"
+          title={t("Clear output")}
           disabled={!term.id}
           onClick={() => void controller.terminalClear()}
         >
@@ -78,7 +80,7 @@ export const TerminalPanel = memo(function TerminalPanel() {
             type="button"
             className="icon-btn"
             data-action="terminal-stop"
-            title="Stop the shell process"
+            title={t("Stop the shell process")}
             onClick={() => void controller.terminalStop()}
           >
             <StopIcon size={12} />
@@ -88,7 +90,7 @@ export const TerminalPanel = memo(function TerminalPanel() {
             type="button"
             className="icon-btn"
             data-action="terminal-restart"
-            title="Start / restart the shell"
+            title={t("Start / restart the shell")}
             onClick={() => void controller.terminalStart()}
           >
             <PlayIcon size={13} />
@@ -98,7 +100,7 @@ export const TerminalPanel = memo(function TerminalPanel() {
           type="button"
           className="icon-btn"
           data-action="terminal-close"
-          title="Close terminal panel (Ctrl+`)"
+          title={t("Close terminal panel (Ctrl+`)")}
           onClick={() => controller.terminalClose()}
         >
           <CloseIcon size={12} />
@@ -116,19 +118,19 @@ export const TerminalPanel = memo(function TerminalPanel() {
         }}
       >
         {view.truncated ? (
-          <div className="term-truncated">… earlier output hidden (showing the last 60,000 characters)</div>
+          <div className="term-truncated">{t("… earlier output hidden (showing the last 60,000 characters)")}</div>
         ) : null}
         {view.text ? (
           <pre className="term-pre">{view.text}</pre>
         ) : (
           <div className="empty-note small">
             {starting
-              ? 'Starting shell…'
+              ? t('Starting shell…')
               : running
-                ? 'Type a command below and press Enter.'
+                ? t('Type a command below and press Enter.')
                 : term.id
-                  ? 'Shell exited. Press ▶ to restart.'
-                  : 'Terminal is not running — press ▶ to start.'}
+                  ? t('Shell exited. Press ▶ to restart.')
+                  : t('Terminal is not running — press ▶ to start.')}
           </div>
         )}
       </div>
@@ -153,7 +155,7 @@ export const TerminalPanel = memo(function TerminalPanel() {
           data-terminal-input
           className="term-input"
           value={term.input}
-          placeholder={running ? 'Type a command and press Enter (↑/↓ history)' : 'Shell is not running'}
+          placeholder={running ? t('Type a command and press Enter (↑/↓ history)') : t('Shell is not running')}
           spellCheck={false}
           autoComplete="off"
           disabled={starting}

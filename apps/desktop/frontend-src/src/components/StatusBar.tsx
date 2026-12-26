@@ -2,6 +2,7 @@ import { memo } from 'react';
 import { useStore } from '../store';
 import { controller } from '../controller';
 import { isBusy, fmtTokens, truncate } from '../logic';
+import { t, getLang, cycleLang, LANGS } from '../i18n';
 
 const CONN_LABELS: Record<string, string> = {
   disconnected: 'Disconnected',
@@ -29,24 +30,24 @@ export const StatusBar = memo(function StatusBar() {
 
   const totalIn = usage.input + usage.cacheRead + usage.cacheWrite;
   const cachePct = totalIn > 0 ? Math.round((usage.cacheRead / totalIn) * 100) : 0;
-  const usageText = usage.requests ? `in ${fmtTokens(totalIn)} · out ${fmtTokens(usage.output)} · cache ${cachePct}%` : '';
+  const usageText = usage.requests ? t('in {in} · out {out} · cache {cache}%', { in: fmtTokens(totalIn), out: fmtTokens(usage.output), cache: cachePct }) : '';
   const outcomeName = outcome ? outcome.outcome : '';
-  const verified = outcome && outcome.verified ? ` · verified ${outcome.verified}` : '';
+  const verified = outcome && outcome.verified ? ' · ' + t('verified {status}', { status: outcome.verified }) : '';
 
   return (
     <>
       <div className="sb-left">
         <span className={`conn ${connection}`} data-connection-status={connection}>
           <span className="dot" />
-          {CONN_LABELS[connection] || connection}
+          {t(CONN_LABELS[connection] || connection)}
         </span>
         {sessionId ? (
-          <button className="link sb-mono" data-action="copy" data-copy={sessionId} title="Copy session id" onClick={() => controller.copyText(sessionId)}>
+          <button className="link sb-mono" data-action="copy" data-copy={sessionId} title={t("Copy session id")} onClick={() => controller.copyText(sessionId)}>
             {sessionId}
           </button>
         ) : null}
         <span className="sb-ws" title={workspace}>
-          {truncate(workspace || 'no workspace', 44)}
+          {truncate(workspace || t('no workspace'), 44)}
         </span>
       </div>
       <div className="sb-right">
@@ -58,7 +59,7 @@ export const StatusBar = memo(function StatusBar() {
         {policyMode ? <span className="sb-chip">{policyMode}</span> : null}
         {busy ? (
           <span className="sb-busy">
-            <span className="spinner small" /> working{step ? ` step ${step}` : ''}
+            <span className="spinner small" />  {t("working")}{step ? ' ' + t('step {n}', { n: step }) : ''}
           </span>
         ) : null}
         {outcomeName ? (
@@ -68,22 +69,31 @@ export const StatusBar = memo(function StatusBar() {
           </span>
         ) : null}
         {usageText ? (
-          <span className="sb-chip" title="accumulated token usage for this session">
+          <span className="sb-chip" title={t("accumulated token usage for this session")}>
             {usageText}
           </span>
         ) : null}
         <button
+          className="link sb-lang"
+          data-action="toggle-lang"
+          data-lang={getLang()}
+          title="Language / 语言 (click to cycle · all 7 languages in Settings)"
+          onClick={() => cycleLang()}
+        >
+          {LANGS.find((l) => l.code === getLang())?.short || 'EN'}
+        </button>
+        <button
           className={`link sb-term${terminalActive ? ' active' : ''}`}
           data-action="toggle-terminal"
           data-terminal-running={terminalRunning ? 'true' : 'false'}
-          title="Toggle terminal panel (Ctrl+`)"
+          title={t("Toggle terminal panel (Ctrl+`)")}
           onClick={() => controller.terminalToggle()}
         >
           {terminalRunning ? <span className="sb-term-dot" aria-hidden="true" /> : null}
-          terminal {terminalActive ? '▾' : '▴'}
+          {t("terminal")} {terminalActive ? '▾' : '▴'}
         </button>
-        <button className="link" data-action="toggle-bottom" title={rightOpen ? 'Collapse right panel' : 'Expand right panel'} onClick={() => controller.toggleBottom()}>
-          {rightOpen ? 'panel ▾' : 'panel ▴'}
+        <button className="link" data-action="toggle-bottom" title={rightOpen ? t('Collapse right panel') : t('Expand right panel')} onClick={() => controller.toggleBottom()}>
+          {rightOpen ? t('panel ▾') : t('panel ▴')}
         </button>
       </div>
     </>

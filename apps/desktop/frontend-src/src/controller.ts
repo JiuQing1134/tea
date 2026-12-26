@@ -3,6 +3,7 @@
 // (never the DOM), so the React tree is driven purely by state changes.
 
 import { store, isMock } from './store';
+import { t } from './i18n';
 import { persistCollapsed } from './collapse';
 import {
   createRpcClient,
@@ -84,10 +85,10 @@ const client = createRpcClient(transport, {
     const waiters = exitWaiters.splice(0);
     for (const w of waiters) w();
     if (info && info.code !== 0 && info.code !== null && info.code !== undefined) {
-      addToast('warn', `Sidecar exited with code ${info.code}`);
+      addToast('warn', t('Sidecar exited with code {code}', { code: info.code }));
     }
   },
-  onProtocolError: (msg: string) => addToast('warn', `Malformed record from sidecar: ${msg}`),
+  onProtocolError: (msg: string) => addToast('warn', t('Malformed record from sidecar: {msg}', { msg })),
 });
 
 // --- UI state helpers ---------------------------------------------------------
@@ -186,7 +187,7 @@ export function openTaskWorktreeDiff(task: Task): void {
     changesBanner: { root: task.worktree!.path, branch: task.worktree!.branch, taskId: task.id },
     changesNonce: ui.changesNonce + 1,
   }));
-  addToast('info', `Showing worktree diff · ${task.worktree.branch}`);
+  addToast('info', t('Showing worktree diff · {branch}', { branch: task.worktree.branch }));
 }
 
 export function closeChangesBanner(): void {
@@ -202,12 +203,12 @@ export async function cleanupWorktree(taskId: string, opts: { force?: boolean; d
     const r = await client.send(cmd, { timeoutMs: 15000 });
     if (r && r.success && r.data && r.data.task) {
       store.dispatch({ type: 'orch/task', task: r.data.task });
-      addToast('success', `Worktree cleaned up · ${r.data.task.title || taskId}`);
+      addToast('success', t('Worktree cleaned up · {title}', { title: r.data.task.title || taskId }));
     } else {
-      addToast('error', `Cleanup failed: ${(r && r.error) || 'unknown error'}`);
+      addToast('error', t('Cleanup failed: {error}', { error: (r && r.error) || t('unknown error') }));
     }
   } catch (e) {
-    addToast('error', `Cleanup failed: ${errMsg(e)}`);
+    addToast('error', t('Cleanup failed: {error}', { error: errMsg(e) }));
   }
 }
 
@@ -215,7 +216,7 @@ export async function cleanupWorktree(taskId: string, opts: { force?: boolean; d
 export function sendReviewNotes(notes: ReviewNote[]): boolean {
   const md = formatReviewNotes(notes);
   if (!md) {
-    addToast('warn', 'Write at least one review note first');
+    addToast('warn', t('Write at least one review note first'));
     return false;
   }
   const count = (Array.isArray(notes) ? notes : []).filter((n) => n && String(n.body || '').trim()).length;
@@ -224,13 +225,13 @@ export function sendReviewNotes(notes: ReviewNote[]): boolean {
   setTimeout(() => {
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('tessera-focus-composer'));
   }, 0);
-  addToast('success', `Review notes added to composer (${count})`);
+  addToast('success', t('Review notes added to composer ({count})', { count }));
   return true;
 }
 
 /** Resume a session from a session-search hit. */
 export async function resumeSessionHit(sessionId: string): Promise<void> {
-  addToast('info', `Resuming session ${sessionId}…`);
+  addToast('info', t('Resuming session {session}…', { session: sessionId }));
   await startSession({ resume: sessionId });
 }
 
@@ -270,20 +271,20 @@ export async function installSkill(name: string): Promise<void> {
   try {
     const r = await host.skills_install({ name });
     const installed = (r && r.installed) || { name };
-    addToast('success', `Installed skill · ${installed.name || name}`);
+    addToast('success', t('Installed skill · {name}', { name: installed.name || name }));
     await searchSkills(store.getState().ui.skills.query);
   } catch (e) {
-    addToast('error', `Skill install failed: ${errMsg(e)}`);
+    addToast('error', t('Skill install failed: {error}', { error: errMsg(e) }));
   }
 }
 
 export async function removeSkill(name: string): Promise<void> {
   try {
     await host.skills_remove({ name });
-    addToast('success', `Removed skill · ${name}`);
+    addToast('success', t('Removed skill · {name}', { name }));
     await searchSkills(store.getState().ui.skills.query);
   } catch (e) {
-    addToast('error', `Skill remove failed: ${errMsg(e)}`);
+    addToast('error', t('Skill remove failed: {error}', { error: errMsg(e) }));
   }
 }
 
@@ -311,30 +312,30 @@ export async function installPlugin(name: string): Promise<void> {
   try {
     const r = await host.plugins_install({ name });
     const installed = (r && r.installed) || { name };
-    addToast('success', `Installed plugin · ${installed.name || name}`);
+    addToast('success', t('Installed plugin · {name}', { name: installed.name || name }));
     await searchPlugins(store.getState().ui.plugins.query);
   } catch (e) {
-    addToast('error', `Plugin install failed: ${errMsg(e)}`);
+    addToast('error', t('Plugin install failed: {error}', { error: errMsg(e) }));
   }
 }
 
 export async function removePlugin(name: string): Promise<void> {
   try {
     await host.plugins_remove({ name });
-    addToast('success', `Removed plugin · ${name}`);
+    addToast('success', t('Removed plugin · {name}', { name }));
     await searchPlugins(store.getState().ui.plugins.query);
   } catch (e) {
-    addToast('error', `Plugin remove failed: ${errMsg(e)}`);
+    addToast('error', t('Plugin remove failed: {error}', { error: errMsg(e) }));
   }
 }
 
 export async function setPluginEnabled(name: string, enabled: boolean): Promise<void> {
   try {
     await host.plugins_set_enabled({ name, enabled });
-    addToast('info', `${enabled ? 'Enabled' : 'Disabled'} plugin · ${name}`);
+    addToast('info', t('{state} plugin · {name}', { state: enabled ? t('Enabled') : t('Disabled'), name }));
     await searchPlugins(store.getState().ui.plugins.query);
   } catch (e) {
-    addToast('error', `Plugin update failed: ${errMsg(e)}`);
+    addToast('error', t('Plugin update failed: {error}', { error: errMsg(e) }));
   }
 }
 
@@ -468,8 +469,8 @@ export function copyText(text: string): void {
   if (!text) return;
   if (navigator.clipboard) {
     navigator.clipboard.writeText(text).then(
-      () => addToast('info', `Copied ${text}`),
-      () => addToast('warn', 'Clipboard unavailable'),
+      () => addToast('info', t('Copied {text}', { text })),
+      () => addToast('warn', t('Clipboard unavailable')),
     );
   }
 }
@@ -549,13 +550,13 @@ export async function startSession({ resume = null }: { resume?: string | null }
       store.dispatch({ type: 'events/hydrate', events: ev.data.events });
     }
     store.patchUi({ startError: '' });
-    addToast('success', `Session started${opts.resume ? ` (resumed ${opts.resume})` : ''}${info && info.pid ? ` — pid ${info.pid}` : ''}`);
+    addToast('success', t('Session started') + (opts.resume ? t(' (resumed {session})', { session: opts.resume }) : '') + (info && info.pid ? t(' — pid {pid}', { pid: info.pid }) : ''));
     void refreshOrch();
   } catch (e) {
     const msg = errMsg(e);
     store.patchUi({ startError: msg });
     store.dispatch({ type: 'connection', status: 'disconnected' });
-    addToast('error', `Failed to start session: ${msg}`);
+    addToast('error', t('Failed to start session: {error}', { error: msg }));
   } finally {
     store.patchUi({ connecting: false });
   }
@@ -563,24 +564,24 @@ export async function startSession({ resume = null }: { resume?: string | null }
 
 export async function sendPrompt(text: string): Promise<boolean> {
   const st = store.getState();
-  const t = text.trim();
-  if (!t || st.ui.connecting) return false;
+  const trimmed = text.trim();
+  if (!trimmed || st.ui.connecting) return false;
   // Not connected yet: start the sidecar automatically, then send.
   if (st.app.connection !== 'connected') {
     if (!st.app.workspace) {
-      addToast('warn', 'Open a workspace folder first');
+      addToast('warn', t('Open a workspace folder first'));
       return false;
     }
     await startSession({ resume: st.ui.options.resume || null });
     if (store.getState().app.connection !== 'connected') return false;
   }
   if (store.getState().app.busy) {
-    addToast('warn', 'Tessera is still working — wait or press Stop first');
+    addToast('warn', t('Tessera is still working — wait or press Stop first'));
     return false;
   }
   store.setUi((ui) => ({ ...ui, scrollNonce: ui.scrollNonce + 1 }));
-  const r = await client.prompt(t);
-  if (!(r && r.success)) addToast('error', `Prompt failed: ${(r && r.error) || 'unknown error'}`);
+  const r = await client.prompt(trimmed);
+  if (!(r && r.success)) addToast('error', t('Prompt failed: {error}', { error: (r && r.error) || t('unknown error') }));
   return !!(r && r.success);
 }
 
@@ -602,7 +603,7 @@ export async function respondApproval(id: string, decision: string, feedback: st
       feedback: fb || null,
     });
   } else {
-    addToast('error', `Approval not accepted: ${(r && r.error) || 'unknown error'}`);
+    addToast('error', t('Approval not accepted: {error}', { error: (r && r.error) || t('unknown error') }));
   }
 }
 
@@ -611,7 +612,7 @@ export async function respondApproval(id: string, decision: string, feedback: st
 export async function openWorkspace(path: string): Promise<void> {
   const p = String(path || '').trim();
   if (!p) {
-    addToast('warn', 'Enter a workspace folder path');
+    addToast('warn', t('Enter a workspace folder path'));
     return;
   }
   try {
@@ -628,7 +629,7 @@ export async function openWorkspace(path: string): Promise<void> {
     void refreshTrust();
     void refreshSessions();
   } catch (e) {
-    addToast('error', `Cannot open workspace: ${errMsg(e)}`);
+    addToast('error', t('Cannot open workspace: {error}', { error: errMsg(e) }));
   }
 }
 
@@ -638,7 +639,7 @@ async function loadTree(rel: string): Promise<void> {
     const res = await host.list(rel || null);
     entries = Array.isArray(res) ? res : [];
   } catch (e) {
-    addToast('error', `List failed: ${errMsg(e)}`);
+    addToast('error', t('List failed: {error}', { error: errMsg(e) }));
   }
   store.setUi((ui) => ({ ...ui, treeChildren: { ...ui.treeChildren, [rel]: entries } }));
 }
@@ -794,9 +795,9 @@ export async function saveActiveFile(): Promise<void> {
         files: { ...u.files, [path]: { ...cur, content, original: content, dirty: false, nonce: ++fileNonce } },
       };
     });
-    addToast('success', `Saved ${path}`);
+    addToast('success', t('Saved {path}', { path }));
   } catch (e) {
-    addToast('error', `Save failed: ${errMsg(e)}`);
+    addToast('error', t('Save failed: {error}', { error: errMsg(e) }));
   }
 }
 
@@ -977,7 +978,7 @@ async function debugSyncBreakpoints(): Promise<void> {
 export function debugAddBreakpoint(input: string): boolean {
   const bp = parseBreakpoint(input);
   if (!bp) {
-    addToast('warn', `Invalid breakpoint "${String(input || '').trim()}" — use path:line (e.g. examples/demo.py:3)`);
+    addToast('warn', t('Invalid breakpoint "{input}" — use path:line (e.g. examples/demo.py:3)', { input: String(input || '').trim() }));
     return false;
   }
   const dbg = store.getState().ui.debug;
@@ -1033,23 +1034,23 @@ export function debugAddBreakpointAtCursor(): boolean {
   const ui = store.getState().ui;
   const tab = ui.tabs.find((t) => t.id === ui.activeTab && t.kind === 'file');
   if (!tab || !tab.path) {
-    addToast('info', 'Open a source file tab first, then add a breakpoint at the cursor.');
+    addToast('info', t('Open a source file tab first, then add a breakpoint at the cursor.'));
     return false;
   }
   const f = ui.files[tab.path];
   if (f && f.office) {
-    addToast('info', 'Office previews cannot have breakpoints — open a source file tab.');
+    addToast('info', t('Office previews cannot have breakpoints — open a source file tab.'));
     return false;
   }
   const line = editorCursorLine();
   if (!line) {
-    addToast('warn', 'Could not read the editor cursor position.');
+    addToast('warn', t('Could not read the editor cursor position.'));
     return false;
   }
   const already = store.getState().ui.debug.breakpoints.some((b) => b.path === tab.path && b.line === line);
   const ok = debugAddBreakpoint(`${tab.path}:${line}`);
   if (ok) {
-    addToast('info', already ? `Breakpoint already set at ${tab.path}:${line}` : `Breakpoint added at ${tab.path}:${line}`);
+    addToast('info', already ? t('Breakpoint already set at {path}:{line}', { path: tab.path, line }) : t('Breakpoint added at {path}:{line}', { path: tab.path, line }));
   }
   return ok;
 }
@@ -1119,7 +1120,7 @@ export async function debugLaunch(): Promise<void> {
     const msg = errMsg(e);
     debugPatch({ busy: false, error: msg });
     debugLog('error', `Launch failed: ${msg}`);
-    addToast('error', `Debug launch failed: ${msg}`);
+    addToast('error', t('Debug launch failed: {error}', { error: msg }));
   }
 }
 
@@ -1154,7 +1155,7 @@ async function debugRunControl(action: 'continue' | 'next' | 'step_in' | 'step_o
     const msg = errMsg(e);
     debugPatch({ busy: false, error: msg });
     debugLog('error', `${action} failed: ${msg}`);
-    addToast('error', `Debug ${action} failed: ${msg}`);
+    addToast('error', t('Debug {action} failed: {error}', { action, error: msg }));
   }
 }
 
@@ -1210,12 +1211,12 @@ export async function debugStop(sessionId?: string): Promise<void> {
     }
     store.patchUi((ui) => ({ debug: { ...ui.debug, ...next } }));
     debugLog('info', `Session ${terminated || '?'} terminated`);
-    if (terminated) addToast('info', `Debug session ${terminated} terminated`);
+    if (terminated) addToast('info', t('Debug session {session} terminated', { session: terminated }));
   } catch (e) {
     const msg = errMsg(e);
     debugPatch({ busy: false, error: msg });
     debugLog('error', `Terminate failed: ${msg}`);
-    addToast('error', `Debug terminate failed: ${msg}`);
+    addToast('error', t('Debug terminate failed: {error}', { error: msg }));
   }
 }
 
@@ -1234,7 +1235,7 @@ export async function debugSelectSession(sessionId: string): Promise<void> {
     const msg = errMsg(e);
     debugPatch({ busy: false, error: msg });
     debugLog('error', `select failed: ${msg}`);
-    addToast('error', `Debug session switch failed: ${msg}`);
+    addToast('error', t('Debug session switch failed: {error}', { error: msg }));
   }
 }
 
@@ -1428,7 +1429,7 @@ export async function terminalStart(shellOverride?: string): Promise<void> {
   } catch (e) {
     const msg = errMsg(e);
     terminalPatch({ starting: false, running: false, error: msg });
-    addToast('error', `Terminal failed to start: ${msg}`);
+    addToast('error', t('Terminal failed to start: {error}', { error: msg }));
   }
 }
 
@@ -1572,10 +1573,10 @@ export async function branchSession(session: string, upto: number, mode: 'fork' 
   const seq = Math.max(1, Number(upto) || 1);
   try {
     const res = await host.sessionBranch(session, seq, mode);
-    addToast('success', `${mode === 'fork' ? 'Forked' : 'Rewound'} ${session} → ${res.session} (${res.events} events)`);
+    addToast('success', t('{action} {session} → {branch} ({count} events)', { action: mode === 'fork' ? t('Forked') : t('Rewound'), session, branch: res.session, count: res.events }));
     await refreshSessions();
   } catch (e) {
-    addToast('error', `${mode} failed: ${errMsg(e)}`);
+    addToast('error', t('{action} failed: {error}', { action: mode, error: errMsg(e) }));
   }
 }
 
@@ -1598,9 +1599,9 @@ export async function setTrust(trusted: boolean): Promise<void> {
   try {
     const trust = await host.trustSet(trusted);
     store.patchUi({ trust, trustError: '' });
-    addToast('success', trusted ? 'Workspace trusted — project config will load for new sessions' : 'Workspace trust revoked');
+    addToast('success', trusted ? t('Workspace trusted — project config will load for new sessions') : t('Workspace trust revoked'));
   } catch (e) {
-    addToast('error', `Trust update failed: ${errMsg(e)}`);
+    addToast('error', t('Trust update failed: {error}', { error: errMsg(e) }));
   }
 }
 
@@ -1658,7 +1659,7 @@ export function closeItemModal(): void {
 export async function saveItem(input: { title: string; goal: string; brief: string; projects: string[] }, editingId?: string | null): Promise<boolean> {
   const title = input.title.trim();
   if (!title) {
-    addToast('warn', 'Item title must not be empty');
+    addToast('warn', t('Item title must not be empty'));
     return false;
   }
   const cmd: any = editingId
@@ -1675,10 +1676,10 @@ export async function saveItem(input: { title: string; goal: string; brief: stri
       taskItemId: editingId ? ui.taskItemId : item.id,
       itemExpanded: { ...ui.itemExpanded, [item.id]: true },
     }));
-    addToast('success', `${editingId ? 'Item updated' : 'Item created'} · ${item.title}`);
+    addToast('success', t('{action} · {title}', { action: editingId ? t('Item updated') : t('Item created'), title: item.title }));
     return true;
   }
-  addToast('error', `Item save failed: ${(r && r.error) || 'unknown error'}`);
+  addToast('error', t('Item save failed: {error}', { error: (r && r.error) || t('unknown error') }));
   return false;
 }
 
@@ -1701,10 +1702,10 @@ export async function deleteItem(id: string): Promise<boolean> {
       taskDetailId: u.taskDetailId && !store.getState().app.orch.tasks.some((t) => t.id === u.taskDetailId) ? null : u.taskDetailId,
     }));
     void ui;
-    addToast('success', 'Item deleted');
+    addToast('success', t('Item deleted'));
     return true;
   }
-  addToast('error', `Item delete failed: ${(r && r.error) || 'unknown error'}`);
+  addToast('error', t('Item delete failed: {error}', { error: (r && r.error) || t('unknown error') }));
   return false;
 }
 
@@ -1747,7 +1748,7 @@ export async function dispatchTask(text: string, itemId?: string | null): Promis
   if (!prompt) return false;
   const st = store.getState();
   if (!st.app.workspace) {
-    addToast('warn', 'Open a workspace folder first');
+    addToast('warn', t('Open a workspace folder first'));
     return false;
   }
   // In the Tauri host the dispatcher lives inside the sidecar; start it first.
@@ -1763,10 +1764,10 @@ export async function dispatchTask(text: string, itemId?: string | null): Promis
     if (r.data.item) {
       store.dispatch({ type: 'orch/items', items: upsertItem(store.getState().app.orch.items, r.data.item) });
     }
-    addToast('success', `Task dispatched · ${r.data.task.title}`);
+    addToast('success', t('Task dispatched · {title}', { title: r.data.task.title }));
     return true;
   }
-  addToast('error', `Dispatch failed: ${(r && r.error) || 'unknown error'}`);
+  addToast('error', t('Dispatch failed: {error}', { error: (r && r.error) || t('unknown error') }));
   return false;
 }
 
@@ -1775,7 +1776,7 @@ export async function cancelTask(id: string): Promise<void> {
   if (r && r.success && r.data && r.data.task) {
     store.dispatch({ type: 'orch/task', task: r.data.task });
   } else {
-    addToast('error', `Cancel failed: ${(r && r.error) || 'unknown error'}`);
+    addToast('error', t('Cancel failed: {error}', { error: (r && r.error) || t('unknown error') }));
   }
 }
 
@@ -1783,22 +1784,22 @@ export async function pauseTask(id: string): Promise<void> {
   const r = await client.send({ type: 'task_pause', task_id: id }, { timeoutMs: 8000 });
   if (r && r.success && r.data && r.data.task) {
     store.dispatch({ type: 'orch/task', task: r.data.task });
-    addToast('info', `Task paused · ${r.data.task.title}`);
+    addToast('info', t('Task paused · {title}', { title: r.data.task.title }));
   } else {
-    addToast('error', `Pause failed: ${(r && r.error) || 'unknown error'}`);
+    addToast('error', t('Pause failed: {error}', { error: (r && r.error) || t('unknown error') }));
   }
 }
 
 export async function steerTask(id: string, text: string): Promise<boolean> {
-  const t = text.trim();
-  if (!t) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
   const r = await client.send({ type: 'task_steer', task_id: id, text: t }, { timeoutMs: 10000 });
   if (r && r.success && r.data && r.data.task) {
     store.dispatch({ type: 'orch/task', task: r.data.task });
-    addToast('success', 'Follow-up sent to task');
+    addToast('success', t('Follow-up sent to task'));
     return true;
   }
-  addToast('error', `Steer failed: ${(r && r.error) || 'unknown error'}`);
+  addToast('error', t('Steer failed: {error}', { error: (r && r.error) || t('unknown error') }));
   return false;
 }
 
@@ -1830,7 +1831,7 @@ export async function init(): Promise<void> {
     // starts, so populated Items/Tasks show up immediately.
     if (isMock) void refreshOrch();
   } catch (e) {
-    addToast('error', `Workspace init failed: ${errMsg(e)}`);
+    addToast('error', t('Workspace init failed: {error}', { error: errMsg(e) }));
   }
 }
 

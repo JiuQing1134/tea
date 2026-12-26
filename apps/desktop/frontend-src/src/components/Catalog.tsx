@@ -13,6 +13,7 @@ import {
   LayersIcon,
 } from '../icons';
 import type { PluginResult, SkillResult } from '../types';
+import { t } from '../i18n';
 
 function stop(e: MouseEvent) {
   e.stopPropagation();
@@ -21,13 +22,13 @@ function stop(e: MouseEvent) {
 function sourceLabel(source: string): string {
   switch (source) {
     case 'builtin':
-      return 'Bundled';
+      return t('Bundled');
     case 'installed':
-      return 'Installed';
+      return t('Installed');
     case 'project':
-      return 'Project';
+      return t('Project');
     default:
-      return source || 'Built-in';
+      return source || t('Built-in');
   }
 }
 
@@ -65,15 +66,13 @@ function FilterChips({
   return (
     <div className="filter-chips" role="tablist">
       <button className={`filter-chip${filter === 'all' ? ' active' : ''}`} data-filter="all" onClick={() => onChange('all')}>
-        All
-      </button>
+        {t("All")}</button>
       <button
         className={`filter-chip${filter === 'installed' ? ' active' : ''}`}
         data-filter="installed"
         onClick={() => onChange('installed')}
       >
-        Installed
-      </button>
+        {t("Installed")}</button>
     </div>
   );
 }
@@ -109,11 +108,11 @@ export const SkillsView = memo(function SkillsView() {
   return (
     <div className="catalog-view" id="skills-view">
       <div className="catalog-tools">
-        <CatalogSearch value={q} onChange={setQ} placeholder="Search skills…" />
+        <CatalogSearch value={q} onChange={setQ} placeholder={t("Search skills…")} />
         <div className="catalog-tools-row">
           <FilterChips filter={state.filter} onChange={(f) => controller.setSkillsFilter(f)} />
           <span className="spacer" />
-          <button className="icon-btn" data-action="refresh-skills" title="Refresh skills" onClick={() => void controller.searchSkills(state.query)}>
+          <button className="icon-btn" data-action="refresh-skills" title={t("Refresh skills")} onClick={() => void controller.searchSkills(state.query)}>
             <RefreshIcon size={14} />
           </button>
         </div>
@@ -121,13 +120,12 @@ export const SkillsView = memo(function SkillsView() {
       <div className="catalog-list">
         {state.status === 'loading' && visible.length === 0 ? (
           <div className="empty-note">
-            <span className="spinner small" /> Loading skills…
-          </div>
+            <span className="spinner small" /> {t("Loading skills…")}</div>
         ) : null}
         {state.status === 'error' ? <div className="error-note">{state.error}</div> : null}
         {state.status === 'ready' && visible.length === 0 ? (
           <div className="empty-note">
-            {state.filter === 'installed' ? 'No installed skills match this filter.' : `No skills match “${q.trim()}”.`}
+            {state.filter === 'installed' ? t('No installed skills match this filter.') : t('No skills match “{query}”.', { query: q.trim() })}
           </div>
         ) : null}
         {visible.map((r) => {
@@ -138,7 +136,7 @@ export const SkillsView = memo(function SkillsView() {
               className={`catalog-card skill-card${detailName === r.name ? ' active' : ''}`}
               data-skill={r.name}
               data-skill-installed={r.installed ? 'true' : 'false'}
-              title={`Open ${r.name}`}
+              title={t('Open {name}', { name: r.name })}
               onClick={() => setDetailName(r.name)}
             >
               <div className="catalog-ico skill">
@@ -154,8 +152,7 @@ export const SkillsView = memo(function SkillsView() {
                   {r.installed ? (
                     <>
                       <span className="installed-badge" data-skill-status={r.name}>
-                        <CheckIcon size={12} /> Installed
-                      </span>
+                        <CheckIcon size={12} /> {t("Installed")}</span>
                       <button
                         className="btn small ghost"
                         data-skill-remove={r.name}
@@ -165,8 +162,7 @@ export const SkillsView = memo(function SkillsView() {
                           void controller.removeSkill(r.name);
                         }}
                       >
-                        Remove
-                      </button>
+                        {t("Remove")}</button>
                     </>
                   ) : (
                     <button
@@ -178,8 +174,7 @@ export const SkillsView = memo(function SkillsView() {
                         void controller.installSkill(r.name);
                       }}
                     >
-                      Install
-                    </button>
+                      {t("Install")}</button>
                   )}
                 </div>
               </div>
@@ -189,7 +184,7 @@ export const SkillsView = memo(function SkillsView() {
       </div>
       {detail ? (
         <div className="modal-backdrop" onClick={() => setDetailName(null)}>
-          <div className="modal catalog-modal" role="dialog" aria-modal="true" aria-label={`Skill ${detail.name}`} onClick={stop}>
+          <div className="modal catalog-modal" role="dialog" aria-modal="true" aria-label={t('Skill {name}', { name: detail.name })} onClick={stop}>
             <div className="modal-head">
               <span className="catalog-ico skill big">
                 <SkillsIcon size={20} />
@@ -201,34 +196,31 @@ export const SkillsView = memo(function SkillsView() {
                   {detail.origin ? <span className="muted"> · {detail.origin}</span> : null}
                 </div>
               </div>
-              <button className="icon-btn" data-action="close-skill-detail" title="Close" onClick={() => setDetailName(null)}>
+              <button className="icon-btn" data-action="close-skill-detail" title={t("Close")} onClick={() => setDetailName(null)}>
                 <CloseIcon size={14} />
               </button>
             </div>
             <p className="catalog-detail-desc">{detail.description}</p>
-            <div className="sub-head">SKILL.md</div>
-            <pre className="catalog-content" data-skill-content>{detail.content || '(no SKILL.md content provided)'}</pre>
+            <div className="sub-head">{t("SKILL.md")}</div>
+            <pre className="catalog-content" data-skill-content>{detail.content || t('(no SKILL.md content provided)')}</pre>
             <div className="apr-actions">
               {detail.installed ? (
                 <>
                   <span className="installed-badge">
-                    <CheckIcon size={12} /> Installed
-                  </span>
+                    <CheckIcon size={12} /> {t("Installed")}</span>
                   <span className="spacer" />
                   <button
                     className="btn ghost"
                     data-skill-remove={detail.name}
                     onClick={() => void controller.removeSkill(detail.name)}
                   >
-                    Remove
-                  </button>
+                    {t("Remove")}</button>
                 </>
               ) : (
                 <>
                   <span className="spacer" />
                   <button className="btn primary" data-skill-install={detail.name} onClick={() => void controller.installSkill(detail.name)}>
-                    Install
-                  </button>
+                    {t("Install")}</button>
                 </>
               )}
             </div>
@@ -274,11 +266,11 @@ export const PluginsView = memo(function PluginsView() {
   return (
     <div className="catalog-view" id="plugins-view">
       <div className="catalog-tools">
-        <CatalogSearch value={q} onChange={setQ} placeholder="Search plugins…" />
+        <CatalogSearch value={q} onChange={setQ} placeholder={t("Search plugins…")} />
         <div className="catalog-tools-row">
           <FilterChips filter={state.filter} onChange={(f) => controller.setPluginsFilter(f)} />
           <span className="spacer" />
-          <button className="icon-btn" data-action="refresh-plugins" title="Refresh plugins" onClick={() => void controller.searchPlugins(state.query)}>
+          <button className="icon-btn" data-action="refresh-plugins" title={t("Refresh plugins")} onClick={() => void controller.searchPlugins(state.query)}>
             <RefreshIcon size={14} />
           </button>
         </div>
@@ -286,13 +278,12 @@ export const PluginsView = memo(function PluginsView() {
       <div className="catalog-list">
         {state.status === 'loading' && visible.length === 0 ? (
           <div className="empty-note">
-            <span className="spinner small" /> Loading plugins…
-          </div>
+            <span className="spinner small" /> {t("Loading plugins…")}</div>
         ) : null}
         {state.status === 'error' ? <div className="error-note">{state.error}</div> : null}
         {state.status === 'ready' && visible.length === 0 ? (
           <div className="empty-note">
-            {state.filter === 'installed' ? 'No installed plugins match this filter.' : `No plugins match “${q.trim()}”.`}
+            {state.filter === 'installed' ? t('No installed plugins match this filter.') : t('No plugins match “{query}”.', { query: q.trim() })}
           </div>
         ) : null}
         {visible.map((p) => {
@@ -304,7 +295,7 @@ export const PluginsView = memo(function PluginsView() {
               data-plugin={p.name}
               data-plugin-installed={p.installed ? 'true' : 'false'}
               data-plugin-enabled={p.enabled ? 'true' : 'false'}
-              title={`Open ${p.name}`}
+              title={t('Open {name}', { name: p.name })}
               onClick={() => setDetailName(p.name)}
             >
               <div className="catalog-ico plugin">
@@ -318,21 +309,21 @@ export const PluginsView = memo(function PluginsView() {
                 </div>
                 <div className="catalog-desc">{p.description}</div>
                 <div className="contributes">
-                  <span title="Contributed skills">
+                  <span title={t("Contributed skills")}>
                     <SkillsIcon size={12} /> {p.skills ?? 0}
                   </span>
-                  <span title="Contributed hooks">
+                  <span title={t("Contributed hooks")}>
                     <LayersIcon size={12} /> {p.hooks ?? 0}
                   </span>
-                  <span title="Contributed MCP servers">
+                  <span title={t("Contributed MCP servers")}>
                     <PlugIcon size={12} /> {p.mcp ?? 0}
                   </span>
-                  {p.author ? <span className="muted">by {p.author}</span> : null}
+                  {p.author ? <span className="muted">{t("by")} {p.author}</span> : null}
                 </div>
                 <div className="catalog-actions">
                   {p.installed ? (
                     <>
-                      <label className="switch" title={p.enabled ? 'Enabled — click to disable' : 'Disabled — click to enable'} onClick={stop}>
+                      <label className="switch" title={p.enabled ? t('Enabled — click to disable') : t('Disabled — click to enable')} onClick={stop}>
                         <input
                           type="checkbox"
                           data-plugin-toggle={p.name}
@@ -343,7 +334,7 @@ export const PluginsView = memo(function PluginsView() {
                         <span className="switch-slider" />
                       </label>
                       <span className="installed-badge" data-plugin-status={p.name}>
-                        <CheckIcon size={12} /> {p.enabled ? 'Enabled' : 'Disabled'}
+                        <CheckIcon size={12} /> {p.enabled ? t('Enabled') : t('Disabled')}
                       </span>
                       <button
                         className="btn small ghost"
@@ -354,8 +345,7 @@ export const PluginsView = memo(function PluginsView() {
                           void controller.removePlugin(p.name);
                         }}
                       >
-                        Remove
-                      </button>
+                        {t("Remove")}</button>
                     </>
                   ) : (
                     <button
@@ -367,8 +357,7 @@ export const PluginsView = memo(function PluginsView() {
                         void controller.installPlugin(p.name);
                       }}
                     >
-                      Install
-                    </button>
+                      {t("Install")}</button>
                   )}
                 </div>
               </div>
@@ -378,7 +367,7 @@ export const PluginsView = memo(function PluginsView() {
       </div>
       {detail ? (
         <div className="modal-backdrop" onClick={() => setDetailName(null)}>
-          <div className="modal catalog-modal" role="dialog" aria-modal="true" aria-label={`Plugin ${detail.name}`} onClick={stop}>
+          <div className="modal catalog-modal" role="dialog" aria-modal="true" aria-label={t('Plugin {name}', { name: detail.name })} onClick={stop}>
             <div className="modal-head">
               <span className="catalog-ico plugin big">
                 <PlugIcon size={20} />
@@ -389,27 +378,24 @@ export const PluginsView = memo(function PluginsView() {
                 </div>
                 <div className="modal-sub">
                   <span className={`src-badge src-${detail.source}`}>{sourceLabel(detail.source)}</span>
-                  {detail.author ? <span className="muted"> · by {detail.author}</span> : null}
+                  {detail.author ? <span className="muted">  {t("· by")} {detail.author}</span> : null}
                 </div>
               </div>
-              <button className="icon-btn" data-action="close-plugin-detail" title="Close" onClick={() => setDetailName(null)}>
+              <button className="icon-btn" data-action="close-plugin-detail" title={t("Close")} onClick={() => setDetailName(null)}>
                 <CloseIcon size={14} />
               </button>
             </div>
             <p className="catalog-detail-desc">{detail.description}</p>
             <div className="contributes big">
               <span>
-                <SkillsIcon size={13} /> {detail.skills ?? 0} skills
-              </span>
+                <SkillsIcon size={13} /> {detail.skills ?? 0} {t("skills")}</span>
               <span>
-                <LayersIcon size={13} /> {detail.hooks ?? 0} hooks
-              </span>
+                <LayersIcon size={13} /> {detail.hooks ?? 0} {t("hooks")}</span>
               <span>
-                <PlugIcon size={13} /> {detail.mcp ?? 0} MCP servers
-              </span>
+                <PlugIcon size={13} /> {detail.mcp ?? 0} {t("MCP servers")}</span>
             </div>
-            <div className="sub-head">Manifest</div>
-            <pre className="catalog-content" data-plugin-content>{detail.content || '(no manifest content provided)'}</pre>
+            <div className="sub-head">{t("Manifest")}</div>
+            <pre className="catalog-content" data-plugin-content>{detail.content || t('(no manifest content provided)')}</pre>
             <div className="apr-actions">
               {detail.installed ? (
                 <>
@@ -421,19 +407,17 @@ export const PluginsView = memo(function PluginsView() {
                       onChange={(e) => toggle(detail, e.target.checked)}
                     />
                     <span className="switch-slider" />
-                    <span className="switch-label">{detail.enabled ? 'Enabled' : 'Disabled'}</span>
+                    <span className="switch-label">{detail.enabled ? t('Enabled') : t('Disabled')}</span>
                   </label>
                   <span className="spacer" />
                   <button className="btn ghost" data-plugin-remove={detail.name} onClick={() => void controller.removePlugin(detail.name)}>
-                    Remove
-                  </button>
+                    {t("Remove")}</button>
                 </>
               ) : (
                 <>
                   <span className="spacer" />
                   <button className="btn primary" data-plugin-install={detail.name} onClick={() => void controller.installPlugin(detail.name)}>
-                    Install
-                  </button>
+                    {t("Install")}</button>
                 </>
               )}
             </div>

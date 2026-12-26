@@ -5,6 +5,7 @@ import { controller } from '../controller';
 import { CollapsibleSection } from './Collapsible';
 import { eventSummary, fmtTime, prettyJson } from '../logic';
 import type { LogEntry } from '../types';
+import { t } from '../i18n';
 
 function problemIcon(sev: string): string {
   return sev === 'error' ? '✕' : sev === 'warning' ? '▲' : sev === 'info' ? 'ℹ' : '·';
@@ -16,16 +17,16 @@ export const ProblemsPanel = memo(function ProblemsPanel() {
   const unavailable = useStore((s) => s.app.problemUnavailable);
   let head: ReactNode = null;
   if (info) {
-    const bits: string[] = [`${info.source} · round ${info.round ?? '?'} · ${(info.files || []).length} file(s)`];
+    const bits: string[] = [t('{source} · round {round} · {count} file(s)', { source: info.source, round: info.round ?? '?', count: (info.files || []).length })];
     if (info.note) bits.push(info.note);
     head = <div className="problems-info">{bits.join(' · ')}</div>;
   }
   if (!problems.length) {
     const msg = unavailable
-      ? `Language server unavailable: ${unavailable}`
+      ? t('Language server unavailable: {detail}', { detail: unavailable })
       : info
-        ? 'No problems detected in the last diagnostics pass.'
-        : 'No problems yet. Language-server diagnostics appear after the agent edits source files.';
+        ? t('No problems detected in the last diagnostics pass.')
+        : t('No problems yet. Language-server diagnostics appear after the agent edits source files.');
     return (
       <div className="problems-panel" id="problems-panel">
         {head}
@@ -46,7 +47,7 @@ export const ProblemsPanel = memo(function ProblemsPanel() {
               data-problem-file={p.file}
               data-problem-line={p.line}
               data-problem-col={p.character}
-              title={`Open ${p.file} at line ${p.line}`}
+              title={t('Open {file} at line {line}', { file: p.file, line: p.line })}
               onClick={() => void controller.openProblem(p.file, p.line, p.character)}
             >
               <span className="prob-ico">{problemIcon(p.severity)}</span>
@@ -104,7 +105,7 @@ const EventsList = memo(function EventsList({ events }: { events: any[] }) {
       {evs.length ? (
         evs.map((ev) => <EventRow key={ev.seq} ev={ev} />)
       ) : (
-        <div className="empty-note">No events yet. Start a session and send a prompt.</div>
+        <div className="empty-note">{t("No events yet. Start a session and send a prompt.")}</div>
       )}
     </div>
   );
@@ -121,7 +122,7 @@ const OutputList = memo(function OutputList({ log }: { log: LogEntry[] }) {
           </div>
         ))
       ) : (
-        <div className="empty-note">No sidecar output yet.</div>
+        <div className="empty-note">{t("No sidecar output yet.")}</div>
       )}
     </div>
   );
@@ -144,32 +145,32 @@ export function ActivityPanel() {
     <div className="activity-panel" id="activity-panel">
       <div className="activity-tabs">
         <button className={`atab${tab === 'problems' ? ' active' : ''}`} data-bottom-tab="problems" onClick={() => controller.setActivityTab('problems')}>
-          Problems <span className={`count${errCount ? ' bad' : ''}`}>{problemCount}</span>
+          {t("Problems")}<span className={`count${errCount ? ' bad' : ''}`}>{problemCount}</span>
         </button>
         <button className={`atab${tab === 'events' ? ' active' : ''}`} data-bottom-tab="events" onClick={() => controller.setActivityTab('events')}>
-          Events <span className="count">{eventCount}</span>
+          {t("Events")}<span className="count">{eventCount}</span>
         </button>
         <button className={`atab${tab === 'output' ? ' active' : ''}`} data-bottom-tab="output" onClick={() => controller.setActivityTab('output')}>
-          Output <span className="count">{logCount}</span>
+          {t("Output")}<span className="count">{logCount}</span>
         </button>
       </div>
       <div className="activity-meta">
-        session {sessionId || '—'} · last seq {lastSeq}
+        {t("session")}{sessionId || '—'}  {t("· last seq")} {lastSeq}
       </div>
       {tab === 'events' ? (
-        <CollapsibleSection id="activity-events" title="Events" badge={eventCount} className="activity-collapsible" headClassName="activity-collapse-head">
+        <CollapsibleSection id="activity-events" title={t("Events")} badge={eventCount} className="activity-collapsible" headClassName="activity-collapse-head">
           <EventsList events={events} />
         </CollapsibleSection>
       ) : null}
       {tab === 'problems' ? (
-        <CollapsibleSection id="activity-problems" title="Problems" badge={problemCount} className="activity-collapsible" headClassName="activity-collapse-head">
+        <CollapsibleSection id="activity-problems" title={t("Problems")} badge={problemCount} className="activity-collapsible" headClassName="activity-collapse-head">
           <div className="bottom-body" id="bottom-body">
             <ProblemsPanel />
           </div>
         </CollapsibleSection>
       ) : null}
       {tab === 'output' ? (
-        <CollapsibleSection id="activity-output" title="Output" badge={logCount} className="activity-collapsible" headClassName="activity-collapse-head">
+        <CollapsibleSection id="activity-output" title={t("Output")} badge={logCount} className="activity-collapsible" headClassName="activity-collapse-head">
           <OutputList log={log} />
         </CollapsibleSection>
       ) : null}

@@ -9,20 +9,21 @@ import {
   truncate,
   shortJson,
   toolLabel,
-  statusLabel,
   argsSummary,
 } from '../logic';
+import { localizeStatus } from '../util';
 import { BrandMark, SparkleIcon, CodeIcon, DocIcon, CheckCircleIcon, ShieldIcon, InfoIcon } from '../icons';
 import type { Outcome, Plan, StreamPart, TimelineItem, VerifyState } from '../types';
+import { t } from '../i18n';
 
 function usageLine(usage: any): string {
   if (!usage) return '';
   const parts: string[] = [];
   if (usage.input_tokens || usage.cache_read_tokens || usage.cache_creation_tokens) {
-    parts.push(`in ${fmtTokens((usage.input_tokens || 0) + (usage.cache_read_tokens || 0) + (usage.cache_creation_tokens || 0))}`);
+    parts.push(t('in {n}', { n: fmtTokens((usage.input_tokens || 0) + (usage.cache_read_tokens || 0) + (usage.cache_creation_tokens || 0)) }));
   }
-  if (usage.output_tokens) parts.push(`out ${fmtTokens(usage.output_tokens)}`);
-  if (usage.cache_read_tokens) parts.push(`cache ${fmtTokens(usage.cache_read_tokens)}`);
+  if (usage.output_tokens) parts.push(t('out {n}', { n: fmtTokens(usage.output_tokens) }));
+  if (usage.cache_read_tokens) parts.push(t('cache {n}', { n: fmtTokens(usage.cache_read_tokens) }));
   return parts.join(' · ');
 }
 
@@ -34,10 +35,10 @@ const Markdown = memo(function Markdown({ text }: { text: string }) {
 const ToolCard = memo(function ToolCard({ it }: { it: TimelineItem }) {
   const status = it.status || 'unknown';
   const metaBits: string[] = [];
-  if (it.exit_code !== null && it.exit_code !== undefined) metaBits.push(`exit ${it.exit_code}`);
+  if (it.exit_code !== null && it.exit_code !== undefined) metaBits.push(t('exit {code}', { code: it.exit_code }));
   if (it.duration_ms) metaBits.push(fmtDuration(it.duration_ms));
-  if (it.truncated) metaBits.push('output truncated');
-  if (it.artifact) metaBits.push(`pre-image ${it.artifact}`);
+  if (it.truncated) metaBits.push(t('output truncated'));
+  if (it.artifact) metaBits.push(t('pre-image {path}', { path: it.artifact }));
   const running = status === 'running';
   const tone = running ? 'blue' : status === 'ok' ? 'green' : status === 'denied' ? 'amber' : 'red';
   return (
@@ -49,7 +50,7 @@ const ToolCard = memo(function ToolCard({ it }: { it: TimelineItem }) {
           {argsSummary(it.name, it.args)}
         </span>
         <span className={`tag tone-${tone}`}>
-          {running ? 'running' : statusLabel(status)}
+          {running ? t('running') : localizeStatus(status)}
         </span>
       </div>
       {metaBits.length ? <div className="tool-meta">{metaBits.join(' · ')}</div> : null}
@@ -79,8 +80,7 @@ const TimelineRow = memo(function TimelineRow({ it }: { it: TimelineItem }) {
             {it.reasoning ? (
               <details className="reasoning-card">
                 <summary>
-                  <SparkleIcon size={13} /> Reasoning
-                </summary>
+                  <SparkleIcon size={13} /> {t("Reasoning")}</summary>
                 <div className="reasoning-body">{it.reasoning}</div>
               </details>
             ) : null}
@@ -122,24 +122,23 @@ const PlanCard = memo(function PlanCard({ plan }: { plan: Plan }) {
           <span className="card-ico violet">
             <SparkleIcon size={14} />
           </span>
-          Plan
-        </div>
+          {t("Plan")}</div>
         <div className="plan-goal">{plan.goal || ''}</div>
         <div className="plan-cols">
           <div>
-            <div className="sub">Done criteria</div>
+            <div className="sub">{t("Done criteria")}</div>
             <ul>
               {(plan.done_criteria || []).length ? (
                 (plan.done_criteria || []).map((c, i) => <li key={i}>{c}</li>)
               ) : (
-                <li className="muted">(none)</li>
+                <li className="muted">{t("(none)")}</li>
               )}
             </ul>
           </div>
           <div>
-            <div className="sub">Steps</div>
+            <div className="sub">{t("Steps")}</div>
             <ol>
-              {(plan.steps || []).length ? (plan.steps || []).map((c, i) => <li key={i}>{c}</li>) : <li className="muted">(none)</li>}
+              {(plan.steps || []).length ? (plan.steps || []).map((c, i) => <li key={i}>{c}</li>) : <li className="muted">{t("(none)")}</li>}
             </ol>
           </div>
         </div>
@@ -157,13 +156,13 @@ const VerifyCard = memo(function VerifyCard({ verify }: { verify: VerifyState | 
       <div className={`tint-card verify-card ${passed ? 'passed' : 'failed'}`}>
         <div className="verify-head">
           <span className="verify-ico">{passed ? '✓' : '✕'}</span>
-          <span>Verification {passed ? 'passed' : 'failed'}</span>
+          <span>{t("Verification")} {passed ? t('passed') : t('failed')}</span>
           <span className={`tag tone-${passed ? 'green' : 'red'}`}>{verify.kind || 'verify'}</span>
         </div>
         {verify.summary ? <pre className="verify-summary">{truncate(verify.summary, 1200)}</pre> : null}
         {v ? (
           <div className="verify-verifier">
-            Independent verifier: {v.pass ? 'pass' : `rejected — ${(v.failures || []).join('; ')}`}
+            {t("Independent verifier:")}{v.pass ? t('pass') : t('rejected — {failures}', { failures: (v.failures || []).join('; ') })}
           </div>
         ) : null}
       </div>
@@ -193,12 +192,12 @@ const OutcomeCard = memo(function OutcomeCard({ outcome }: { outcome: Outcome })
     <div className="msg-row">
       <div className={`tint-card outcome-card tone-${tone}`}>
         <span className="outcome-label">
-          <CheckCircleIcon size={15} /> {OUTCOME_LABELS[o] || o}
+          <CheckCircleIcon size={15} /> {t(OUTCOME_LABELS[o] || o)}
         </span>
-        {v ? <span className={`tag tone-${v[1]}`}>{v[0]}</span> : null}
-        {outcome.verifier === 'pass' ? <span className="tag tone-green">verifier pass</span> : null}
+        {v ? <span className={`tag tone-${v[1]}`}>{t(v[0])}</span> : null}
+        {outcome.verifier === 'pass' ? <span className="tag tone-green">{t("verifier pass")}</span> : null}
         {o === 'finished' && outcome.verified === 'failed' ? (
-          <span className="outcome-note">files changed but verification did not pass — treat as unverified</span>
+          <span className="outcome-note">{t("files changed but verification did not pass — treat as unverified")}</span>
         ) : null}
         {o !== 'finished' ? <div className="outcome-text">{outcome.message || outcome.text || ''}</div> : null}
       </div>
@@ -225,8 +224,7 @@ const StreamBubble = memo(function StreamBubble({ stream }: { stream: Record<str
         {reasoning ? (
           <details className="reasoning-card" open>
             <summary>
-              <SparkleIcon size={13} /> Reasoning (thinking…)
-            </summary>
+              <SparkleIcon size={13} /> {t("Reasoning (thinking…)")}</summary>
             <div className="reasoning-body">{reasoning}</div>
           </details>
         ) : null}
@@ -261,28 +259,24 @@ const Welcome = memo(function Welcome({ connected, workspace, mock }: { connecte
       <div className="welcome-mark">
         <BrandMark size={64} />
       </div>
-      <h1>Tessera makes work reliable.</h1>
+      <h1>{t("Tessera makes work reliable.")}</h1>
       <p>
-        A local coding-agent harness with explicit gates — planner, read-before-edit ledger, approval modal, verify-on-stop and an
-        independent verifier.
-      </p>
+        {t("A local coding-agent harness with explicit gates — planner, read-before-edit ledger, approval modal, verify-on-stop and an independent verifier.")}</p>
       <div className="suggestions" id="suggestions">
         {SUGGESTIONS.map((s) => (
-          <button key={s.text} className="suggestion-chip" data-suggestion={s.text} onClick={() => controller.fillComposer(s.text)}>
+          <button key={s.text} className="suggestion-chip" data-suggestion={s.text} onClick={() => controller.fillComposer(t(s.text))}>
             <SuggestionIcon kind={s.icon} />
-            <span>{s.text}</span>
+            <span>{t(s.text)}</span>
           </button>
         ))}
       </div>
       {mock ? (
         <div className="mock-note">
-          <ShieldIcon size={13} /> Browser mock mode — the sidecar is simulated in-page. Use a task in the right panel to try the
-          Items / Tasks flow.
-        </div>
+          <ShieldIcon size={13} /> {t("Browser mock mode — the sidecar is simulated in-page. Use a task in the right panel to try the Items / Tasks flow.")}</div>
       ) : null}
       {!connected ? (
         <div className="welcome-hint">
-          {workspace ? 'Send a message below to start a session — or switch the composer to Task to dispatch background work.' : 'Open a workspace folder in the left sidebar to begin.'}
+          {workspace ? t('Send a message below to start a session — or switch the composer to Task to dispatch background work.') : t('Open a workspace folder in the left sidebar to begin.')}
         </div>
       ) : null}
     </div>
@@ -333,7 +327,7 @@ export function ChatView() {
         {busy ? (
           <div className="working-row">
             <span className="spinner" />
-            <span>Tessera is working{step ? ` · step ${step}` : ''}…</span>
+            <span>{t("Tessera is working")}{step ? ' · ' + t('step {n}', { n: step }) : ''}…</span>
           </div>
         ) : null}
       </div>

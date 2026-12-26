@@ -19,6 +19,7 @@ import {
 } from '../icons';
 import { defaultModelForProvider, isActiveTaskStatus, policyLabel, providerDisplay, taskStatusMeta } from '../util';
 import type { ComposerMode, StartOptions, Task } from '../types';
+import { t } from '../i18n';
 
 const PROVIDERS: Array<[string, string]> = [
   ['mock', 'Mock (no key)'],
@@ -33,49 +34,45 @@ const StartOptionsPopover = memo(function StartOptionsPopover() {
   const connecting = useStore((s) => s.ui.connecting);
   const startError = useStore((s) => s.ui.startError);
   const workspace = useStore((s) => s.app.workspace);
-  const hint = connecting ? 'Starting sidecar…' : workspace ? `Workspace: ${workspace}` : 'Open a workspace folder first.';
+  const hint = connecting ? t('Starting sidecar…') : workspace ? t('Workspace: {path}', { path: workspace }) : t('Open a workspace folder first.');
   const needsBaseUrl = o.provider === 'openai-compatible' || o.provider === 'anthropic';
   return (
     <div id="composer-start" className="start-pop" data-popover="session-settings">
       <div className="start-pop-head">
-        <span>Session settings</span>
+        <span>{t("Session settings")}</span>
         <button className="icon-btn" data-action="close-session-settings" onClick={() => controller.toggleSessionSettings()}>
           <CloseIcon size={13} />
         </button>
       </div>
       {o.resume ? (
         <div className="resume-chip">
-          Resuming session <code>{o.resume}</code>{' '}
+          {t("Resuming session")}<code>{o.resume}</code>{' '}
           <button className="link" data-action="clear-resume" onClick={() => controller.setOption('resume', null)}>
-            start fresh instead
-          </button>
+            {t("start fresh instead")}</button>
         </div>
       ) : null}
       <div className="start-grid">
         <label>
-          Provider
-          <select id="opt-provider" data-opt="provider" value={o.provider} onChange={(e) => controller.setOption('provider', e.target.value)}>
+          {t("Provider")}<select id="opt-provider" data-opt="provider" value={o.provider} onChange={(e) => controller.setOption('provider', e.target.value)}>
             {PROVIDERS.map(([v, label]) => (
               <option key={v} value={v}>
-                {label}
+                {t(label)}
               </option>
             ))}
           </select>
         </label>
         <label>
-          Model
-          <input
+          {t("Model")}<input
             id="opt-model"
             data-opt="model"
             value={o.model}
-            placeholder="(provider default)"
+            placeholder={t("(provider default)")}
             spellCheck={false}
             onChange={(e) => controller.setOption('model', e.target.value)}
           />
         </label>
         <label>
-          Policy
-          <select id="opt-policy" data-opt="policy_mode" value={o.policy_mode} onChange={(e) => controller.setOption('policy_mode', e.target.value)}>
+          {t("Policy")}<select id="opt-policy" data-opt="policy_mode" value={o.policy_mode} onChange={(e) => controller.setOption('policy_mode', e.target.value)}>
             {POLICIES.map((v) => (
               <option key={v} value={v}>
                 {v}
@@ -84,12 +81,11 @@ const StartOptionsPopover = memo(function StartOptionsPopover() {
           </select>
         </label>
         <label>
-          Context window
-          <input
+          {t("Context window")}<input
             id="opt-context"
             data-opt="context_window"
             value={o.context_window}
-            placeholder="auto"
+            placeholder={t("auto")}
             inputMode="numeric"
             spellCheck={false}
             onChange={(e) => controller.setOption('context_window', e.target.value.replace(/[^0-9]/g, ''))}
@@ -97,12 +93,11 @@ const StartOptionsPopover = memo(function StartOptionsPopover() {
         </label>
         {needsBaseUrl ? (
           <label className="span-2">
-            Base URL
-            <input
+            {t("Base URL")}<input
               id="opt-base-url"
               data-opt="base_url"
               value={o.base_url}
-              placeholder="https://…/v1"
+              placeholder={t("https://…/v1")}
               spellCheck={false}
               onChange={(e) => controller.setOption('base_url', e.target.value)}
             />
@@ -118,8 +113,7 @@ const StartOptionsPopover = memo(function StartOptionsPopover() {
             checked={o.plan_first}
             onChange={(e) => controller.setOption('plan_first', e.target.checked)}
           />{' '}
-          Planner pre-pass
-        </label>
+          {t("Planner pre-pass")}</label>
         <label className="check">
           <input
             type="checkbox"
@@ -128,8 +122,7 @@ const StartOptionsPopover = memo(function StartOptionsPopover() {
             checked={o.verify_gate}
             onChange={(e) => controller.setOption('verify_gate', e.target.checked)}
           />{' '}
-          Verify-on-stop gate
-        </label>
+          {t("Verify-on-stop gate")}</label>
       </div>
       <div className="start-row">
         <button
@@ -141,7 +134,7 @@ const StartOptionsPopover = memo(function StartOptionsPopover() {
             void controller.startSession({ resume: o.resume || null });
           }}
         >
-          {connecting ? 'Starting…' : 'Start session'}
+          {connecting ? t('Starting…') : t('Start session')}
         </button>
         <span className="hint" id="start-hint">
           {hint}
@@ -169,7 +162,7 @@ export const TaskBar = memo(function TaskBar() {
   const active = useMemo(() => {
     const order: Record<string, number> = { waiting_approval: 0, running: 1, queued: 2 };
     return tasks
-      .filter((t) => isActiveTaskStatus(t.status))
+      .filter((task) => isActiveTaskStatus(task.status))
       .slice()
       .sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || (a.created_at || 0) - (b.created_at || 0));
   }, [tasks]);
@@ -179,68 +172,66 @@ export const TaskBar = memo(function TaskBar() {
     return m;
   }, [items]);
   if (active.length === 0) return null;
-  const waiting = active.filter((t) => t.status === 'waiting_approval');
-  const running = active.filter((t) => t.status === 'running' || t.status === 'queued');
+  const waiting = active.filter((task) => task.status === 'waiting_approval');
+  const running = active.filter((task) => task.status === 'running' || task.status === 'queued');
   return (
     <div className={`taskbar${open ? ' open' : ''}`} id="taskbar">
-      {waiting.slice(0, 1).map((t) => (
+      {waiting.slice(0, 1).map((task) => (
         <button
-          key={t.id}
+          key={task.id}
           className="task-chip amber"
-          data-task-chip={t.id}
-          title={`Open task: ${t.title}`}
-          onClick={() => controller.openTask(t.id)}
+          data-task-chip={task.id}
+          title={t('Open task: {title}', { title: task.title })}
+          onClick={() => controller.openTask(task.id)}
         >
           <span className="status-dot amber pulse" />
-          <span className="task-chip-label">Awaiting approval</span>
-          <span className="task-chip-title">· {t.title}</span>
+          <span className="task-chip-label">{t("Awaiting approval")}</span>
+          <span className="task-chip-title">· {task.title}</span>
         </button>
       ))}
       {waiting.length === 0
-        ? running.slice(0, 1).map((t) => (
+        ? running.slice(0, 1).map((task) => (
             <button
-              key={t.id}
+              key={task.id}
               className="task-chip blue"
-              data-task-chip={t.id}
-              title={`Open task: ${t.title}`}
-              onClick={() => controller.openTask(t.id)}
+              data-task-chip={task.id}
+              title={t('Open task: {title}', { title: task.title })}
+              onClick={() => controller.openTask(task.id)}
             >
               <span className="spinner small" />
-              <span className="task-chip-label">{t.status === 'queued' ? 'Queued' : 'Running'}</span>
-              <span className="task-chip-title">· {t.title}</span>
+              <span className="task-chip-label">{task.status === 'queued' ? t('Queued') : t('Running')}</span>
+              <span className="task-chip-title">· {task.title}</span>
             </button>
           ))
         : null}
       <button
         className="task-summary"
         data-action="toggle-task-popover"
-        title="Active tasks"
+        title={t("Active tasks")}
         onClick={() => controller.toggleTaskPopover()}
       >
         <span>
-          {running.length} running · {waiting.length} pending
-        </span>
+          {running.length}  {t("running ·")} {waiting.length} {t("pending")}</span>
         <ChevronDownIcon size={13} />
       </button>
       {open ? (
-        <div className="task-popover" role="dialog" aria-label="Active tasks">
-          <div className="task-popover-head">Active tasks</div>
-          {active.map((t) => {
-            const meta = taskStatusMeta(t.status);
+        <div className="task-popover" role="dialog" aria-label={t("Active tasks")}>
+          <div className="task-popover-head">{t("Active tasks")}</div>
+          {active.map((task) => {
+            const meta = taskStatusMeta(task.status);
             return (
-              <div key={t.id} className="task-pop-row">
+              <div key={task.id} className="task-pop-row">
                 <span className={`status-ico tone-${meta.tone}`}>
-                  {t.status === 'waiting_approval' ? <ClockIcon size={14} /> : t.status === 'running' ? <span className="spinner small" /> : <span className="status-dot gray" />}
+                  {task.status === 'waiting_approval' ? <ClockIcon size={14} /> : task.status === 'running' ? <span className="spinner small" /> : <span className="status-dot gray" />}
                 </span>
-                <button className="task-pop-main" data-task-pop={t.id} onClick={() => { controller.toggleTaskPopover(); controller.openTask(t.id); }}>
-                  <span className="task-pop-title">{t.title}</span>
+                <button className="task-pop-main" data-task-pop={task.id} onClick={() => { controller.toggleTaskPopover(); controller.openTask(task.id); }}>
+                  <span className="task-pop-title">{task.title}</span>
                   <span className="task-pop-meta">
-                    {meta.label} · {itemName[t.item_id] || 'Item'} {elapsedText(t) ? `· ${elapsedText(t)}` : ''}
+                    {meta.label} · {itemName[task.item_id] || 'Item'} {elapsedText(task) ? `· ${elapsedText(task)}` : ''}
                   </span>
                 </button>
-                <button className="btn tiny" onClick={() => { controller.toggleTaskPopover(); controller.selectTaskItem(t.item_id); controller.openItemsPanel(); }}>
-                  Open item
-                </button>
+                <button className="btn tiny" onClick={() => { controller.toggleTaskPopover(); controller.selectTaskItem(task.item_id); controller.openItemsPanel(); }}>
+                  {t("Open item")}</button>
               </div>
             );
           })}
@@ -256,12 +247,12 @@ const ItemSelector = memo(function ItemSelector() {
   const options = useMemo(() => items.filter((i) => i.title !== 'Inbox'), [items]);
   const selectedTitle = taskItemId ? items.find((i) => i.id === taskItemId)?.title || 'Inbox' : 'Inbox';
   return (
-    <span className="item-select-wrap" title="Item this task is filed under">
+    <span className="item-select-wrap" title={t("Item this task is filed under")}>
       <FolderIcon size={13} />
       <select
         id="task-item-select"
         className="item-select"
-        aria-label="Target item"
+        aria-label={t("Target item")}
         value={taskItemId || ''}
         onChange={(e) => {
           if (e.target.value === '__new__') {
@@ -271,13 +262,13 @@ const ItemSelector = memo(function ItemSelector() {
           controller.selectTaskItem(e.target.value || null);
         }}
       >
-        <option value="">Inbox</option>
+        <option value="">{t("Inbox")}</option>
         {options.map((i) => (
           <option key={i.id} value={i.id}>
             {i.title}
           </option>
         ))}
-        <option value="__new__">＋ New item…</option>
+        <option value="__new__">{t("＋ New item…")}</option>
       </select>
       <span className="item-select-arrow">
         <ChevronDownIcon size={12} />
@@ -465,7 +456,7 @@ export function Composer() {
     <div className="composer" id="composer">
       <div id="composer-input-wrap" className="composer-card">
         {mention ? (
-          <div className="mention-pop" id="mention-pop" data-mention-pop role="listbox" aria-label="File mentions">
+          <div className="mention-pop" id="mention-pop" data-mention-pop role="listbox" aria-label={t("File mentions")}>
             {mention.items.map((it, i) => (
               <button
                 type="button"
@@ -484,9 +475,9 @@ export function Composer() {
                 <span className="mention-path">{it.path}</span>
               </button>
             ))}
-            {mention.loading && mention.items.length === 0 ? <div className="mention-empty">searching files…</div> : null}
-            {!mention.loading && mention.items.length === 0 ? <div className="mention-empty">No files match “{mention.query}”.</div> : null}
-            <div className="mention-hint">↑↓ navigate · Enter/Tab insert · Esc close</div>
+            {mention.loading && mention.items.length === 0 ? <div className="mention-empty">{t("searching files…")}</div> : null}
+            {!mention.loading && mention.items.length === 0 ? <div className="mention-empty">{t("No files match “")}{mention.query}”.</div> : null}
+            <div className="mention-hint">{t("↑↓ navigate · Enter/Tab insert · Esc close")}</div>
           </div>
         ) : null}
         <textarea
@@ -495,8 +486,8 @@ export function Composer() {
           rows={1}
           placeholder={
             mode === 'task'
-              ? 'Describe a task to dispatch to an item…  (Enter to dispatch)'
-              : 'Message Tessera…  (Enter to send · Shift+Enter for a new line)'
+              ? t('Describe a task to dispatch to an item…  (Enter to dispatch)')
+              : t('Message Tessera…  (Enter to send · Shift+Enter for a new line)')
           }
           spellCheck={false}
           value={draft}
@@ -511,7 +502,7 @@ export function Composer() {
         />
         <div className="composer-actions">
           <div className="composer-left">
-            <div className="mode-toggle" role="tablist" aria-label="Send mode">
+            <div className="mode-toggle" role="tablist" aria-label={t("Send mode")}>
               <button
                 className={`mode-seg${mode === 'chat' ? ' active' : ''}`}
                 data-mode="chat"
@@ -519,8 +510,7 @@ export function Composer() {
                 aria-selected={mode === 'chat'}
                 onClick={() => setMode('chat')}
               >
-                Chat
-              </button>
+                {t("Chat")}</button>
               <button
                 className={`mode-seg${mode === 'task' ? ' active' : ''}`}
                 data-mode="task"
@@ -528,22 +518,21 @@ export function Composer() {
                 aria-selected={mode === 'task'}
                 onClick={() => setMode('task')}
               >
-                Task
-              </button>
+                {t("Task")}</button>
             </div>
             {mode === 'task' ? <ItemSelector /> : null}
             {!connected ? (
               <button
                 className={`pill-btn${settingsOpen ? ' active' : ''}`}
                 data-action="toggle-session-settings"
-                title="Session settings (provider, model, policy)"
+                title={t("Session settings (provider, model, policy)")}
                 onClick={() => controller.toggleSessionSettings()}
               >
                 <SlidersIcon size={14} />
-                <span>{connecting ? 'Starting…' : 'Session settings'}</span>
+                <span>{connecting ? t('Starting…') : t('Session settings')}</span>
               </button>
             ) : (
-              <span className="pill-btn static" data-policy-pill title={`Policy mode: ${policy} (fixed for this session)`}>
+              <span className="pill-btn static" data-policy-pill title={t('Policy mode: {policy} (fixed for this session)', { policy })}>
                 <ShieldIcon size={14} />
                 <span>{policyLabel(policy)}</span>
               </span>
@@ -554,7 +543,7 @@ export function Composer() {
               {model}
             </span>
             {mode === 'chat' && chatBusy ? (
-              <button id="btn-cancel" className="send-btn stop" data-action="cancel-turn" title="Stop (cancel the current turn)" onClick={() => void controller.cancelTurn()}>
+              <button id="btn-cancel" className="send-btn stop" data-action="cancel-turn" title={t("Stop (cancel the current turn)")} onClick={() => void controller.cancelTurn()}>
                 <StopIcon size={14} />
               </button>
             ) : (
@@ -563,7 +552,7 @@ export function Composer() {
                 className="send-btn"
                 data-action={mode === 'task' ? 'dispatch-task' : 'send-prompt'}
                 data-send-mode={mode}
-                title={mode === 'task' ? 'Dispatch task' : 'Send'}
+                title={mode === 'task' ? t('Dispatch task') : t('Send')}
                 disabled={!canSend}
                 onClick={() => void send()}
               >
@@ -576,10 +565,9 @@ export function Composer() {
       </div>
       <div className="composer-foot" id="composer-hint">
         {mode === 'task'
-          ? `Task mode · dispatches background work under an Item · ${providerDisplay(provider)}`
-          : `Enter send · Shift+Enter newline · 本机运行，密钥仅走环境变量${
-              connected && sessionId ? ` · session ${sessionId.slice(0, 12)}` : ''
-            }`}
+          ? t('Task mode · dispatches background work under an Item · {provider}', { provider: providerDisplay(provider) })
+          : t('Enter send · Shift+Enter newline · 本机运行，密钥仅走环境变量') +
+            (connected && sessionId ? ' · ' + t('session {id}', { id: sessionId.slice(0, 12) }) : '')}
       </div>
     </div>
   );

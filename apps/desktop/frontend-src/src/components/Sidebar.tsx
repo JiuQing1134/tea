@@ -19,6 +19,7 @@ import { ChangesView } from './ChangesView';
 import { DebugView } from './DebugView';
 import { SkillsView, PluginsView } from './Catalog';
 import type { TreeEntry } from '../types';
+import { t } from '../i18n';
 
 // --- explorer -----------------------------------------------------------------
 
@@ -40,7 +41,7 @@ export const ExplorerPanel = memo(function ExplorerPanel() {
             <span className="tw" />
             <FileIcon size={15} />
             <span className="name">{entry.name}</span>
-            {OFFICE_RE.test(entry.name) ? <span className="tag office">office</span> : null}
+            {OFFICE_RE.test(entry.name) ? <span className="tag office">{t("office")}</span> : null}
           </button>
         </div>
       );
@@ -52,8 +53,7 @@ export const ExplorerPanel = memo(function ExplorerPanel() {
         kids.map((k) => renderNode(k, depth + 1))
       ) : (
         <div className="tree-child empty-note" style={{ '--depth': depth + 1 } as CSSProperties}>
-          loading…
-        </div>
+          {t("loading…")}</div>
       );
     }
     return (
@@ -77,22 +77,22 @@ export const ExplorerPanel = memo(function ExplorerPanel() {
   const entries = treeChildren[''] ?? [];
   let body: ReactNode;
   if (!workspace) {
-    body = <div className="empty-note">Open a workspace folder to browse files.</div>;
+    body = <div className="empty-note">{t("Open a workspace folder to browse files.")}</div>;
   } else if (entries.length) {
     body = entries.map((e) => renderNode(e, 0));
   } else {
-    body = <div className="empty-note">Empty folder (or still loading…)</div>;
+    body = <div className="empty-note">{t("Empty folder (or still loading…)")}</div>;
   }
 
   return (
     <div className="files-view" id="files-view">
       <CollapsibleSection
         id="sidebar-files"
-        title="Files"
+        title={t("Files")}
         className="sidebar-collapsible"
         headClassName="section-head"
         actions={
-          <button className="icon-btn" data-action="refresh-explorer" title="Refresh files" onClick={() => controller.refreshExplorer()}>
+          <button className="icon-btn" data-action="refresh-explorer" title={t("Refresh files")} onClick={() => controller.refreshExplorer()}>
             <RefreshIcon size={14} />
           </button>
         }
@@ -120,7 +120,7 @@ export const SessionsPanel = memo(function SessionsPanel() {
   if (sessionsError) {
     list = <div className="error-note">{sessionsError}</div>;
   } else if (!sessions || sessions.length === 0) {
-    list = <div className="empty-note">No sessions yet in this workspace. Send a message or start a session to create one.</div>;
+    list = <div className="empty-note">{t("No sessions yet in this workspace. Send a message or start a session to create one.")}</div>;
   } else {
     list = sessions.map((s) => {
       const id = s.session || '';
@@ -133,11 +133,11 @@ export const SessionsPanel = memo(function SessionsPanel() {
             <span className="session-id" title={id}>
               {id}
             </span>
-            <span className={`tag ${ok ? 'tone-green' : 'tone-gray'}`}>{outcome}</span>
+            <span className={`tag ${ok ? 'tone-green' : 'tone-gray'}`}>{t(outcome)}</span>
           </div>
-          <div className="session-prompt">{s.first_prompt || '(no prompt recorded)'}</div>
+          <div className="session-prompt">{s.first_prompt || t('(no prompt recorded)')}</div>
           <div className="session-meta">
-            {s.events ?? 0} events · {s.provider || ''}/{s.model || ''}
+            {s.events ?? 0}  {t("events ·")} {s.provider || ''}/{s.model || ''}
             {s.created_at ? ` · ${fmtTime(s.created_at)}` : ''}
           </div>
           <div className="session-actions">
@@ -146,11 +146,10 @@ export const SessionsPanel = memo(function SessionsPanel() {
               data-session-action="resume"
               data-session={id}
               disabled={!canResume}
-              title="Start a new RPC process on this session (events append to the same file)"
+              title={t("Start a new RPC process on this session (events append to the same file)")}
               onClick={() => void controller.startSession({ resume: id })}
             >
-              <PlayIcon size={12} /> Resume
-            </button>
+              <PlayIcon size={12} /> {t("Resume")}</button>
             <span className="branch-box">
               <input
                 type="number"
@@ -158,7 +157,7 @@ export const SessionsPanel = memo(function SessionsPanel() {
                 max={s.last_seq ?? 1}
                 value={draft.seq}
                 data-branch-seq={id}
-                title="Sequence number to fork/rewind at"
+                title={t("Sequence number to fork/rewind at")}
                 onChange={(e) => controller.setBranchSeq(id, Number(e.target.value) || 1)}
               />
               <button
@@ -166,21 +165,19 @@ export const SessionsPanel = memo(function SessionsPanel() {
                 data-session-action="fork"
                 data-session={id}
                 disabled={connecting}
-                title="Create a new branch keeping events up to the given seq"
+                title={t("Create a new branch keeping events up to the given seq")}
                 onClick={() => void controller.branchSession(id, draft.seq, 'fork')}
               >
-                <ForkIcon size={12} /> Fork
-              </button>
+                <ForkIcon size={12} /> {t("Fork")}</button>
               <button
                 className="btn small"
                 data-session-action="rewind"
                 data-session={id}
                 disabled={connecting}
-                title="Create a new branch rewinding to the given seq"
+                title={t("Create a new branch rewinding to the given seq")}
                 onClick={() => void controller.branchSession(id, draft.seq, 'rewind')}
               >
-                <RewindIcon size={12} /> Rewind
-              </button>
+                <RewindIcon size={12} /> {t("Rewind")}</button>
             </span>
           </div>
         </div>
@@ -192,19 +189,19 @@ export const SessionsPanel = memo(function SessionsPanel() {
     <div className="sessions-view" id="sessions-view">
       <CollapsibleSection
         id="sidebar-chats"
-        title="Chats"
+        title={t("Chats")}
         badge={sessions ? sessions.length : 0}
         className="sidebar-collapsible"
         headClassName="section-head"
         actions={
-          <button className="icon-btn" data-action="refresh-sessions" title="Refresh sessions" onClick={() => void controller.refreshSessions()}>
+          <button className="icon-btn" data-action="refresh-sessions" title={t("Refresh sessions")} onClick={() => void controller.refreshSessions()}>
             <RefreshIcon size={14} />
           </button>
         }
       >
         <div className="panel-scroll">
           {busy && (connection === 'starting' || connecting) ? (
-            <div className="panel-note subtle">Starting/stopping a session replaces the current RPC process.</div>
+            <div className="panel-note subtle">{t("Starting/stopping a session replaces the current RPC process.")}</div>
           ) : null}
           {list}
         </div>
@@ -248,24 +245,23 @@ export const Sidebar = memo(function Sidebar() {
   return (
     <div className="sidebar-inner" id="sidebar-inner">
       <div className="side-head">
-        <span className="side-title">{VIEW_TITLES[panel] || 'Chats'}</span>
+        <span className="side-title">{t(VIEW_TITLES[panel] || 'Chats')}</span>
         <span className="side-head-right">
-          <span className="side-brand" title="Tessera">
-            Tessera
-          </span>
+          <span className="side-brand" title={t("Tessera")}>
+            {t("Tessera")}</span>
           <button
             type="button"
             className="icon-btn side-collapse-btn"
             data-action="collapse-sidebar"
-            title="Collapse sidebar (click the active rail icon again to bring it back)"
-            aria-label="Collapse sidebar"
+            title={t("Collapse sidebar (click the active rail icon again to bring it back)")}
+            aria-label={t("Collapse sidebar")}
             onClick={() => controller.toggleSidebar()}
           >
             <BackIcon size={15} />
           </button>
         </span>
       </div>
-      <CollapsibleSection id="sidebar-workspace" title="Workspace" className="sidebar-ws-collapsible" headClassName="ws-collapse-head">
+      <CollapsibleSection id="sidebar-workspace" title={t("Workspace")} className="sidebar-ws-collapsible" headClassName="ws-collapse-head">
         <form className="ws-form" data-form="open-workspace" onSubmit={onSubmit}>
           <div className="ws-line">
             <FolderIcon size={15} />
@@ -274,13 +270,13 @@ export const Sidebar = memo(function Sidebar() {
               name="path"
               value={pathInput}
               onChange={(e) => setPathInput(e.target.value)}
-              placeholder="Workspace folder path"
+              placeholder={t("Workspace folder path")}
               spellCheck={false}
               autoComplete="off"
             />
-            <button className="ws-open icon-btn" type="submit" title="Open workspace" data-action="open-workspace">
+            <button className="ws-open icon-btn" type="submit" title={t("Open workspace")} data-action="open-workspace">
               <OpenIcon size={14} />
-              <span className="sr-only">Open</span>
+              <span className="sr-only">{t("Open")}</span>
             </button>
           </div>
         </form>

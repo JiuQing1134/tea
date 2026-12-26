@@ -18,6 +18,7 @@ import {
   SendIcon,
 } from '../icons';
 import type { DiffFile, DiffHunk, DiffLine, GitDiff, ReviewNote } from '../types';
+import { t, tp } from '../i18n';
 
 type Scope = 'working' | 'staged' | 'branch';
 const SCOPES: Array<{ id: Scope; label: string }> = [
@@ -71,7 +72,7 @@ const DiffLineRow = memo(function DiffLineRow({
       data-diff-side={side}
       data-diff-line-no={lineNo}
       disabled={!clickable}
-      title={clickable ? `Click to add a review note on ${path}:${lineNo} (${side})` : undefined}
+      title={clickable ? t('Click to add a review note on {path}:{line} ({side})', { path, line: lineNo, side }) : undefined}
       onClick={() => clickable && onSelect(path, side, lineNo, line.text)}
     >
       <span className="diff-ln old">{line.old_line ?? ''}</span>
@@ -102,7 +103,7 @@ const HunkBlock = memo(function HunkBlock({
         className="diff-hunk-head td-collapse-head"
         data-collapse-toggle={hunkId}
         aria-expanded={open}
-        title={open ? 'Collapse hunk' : 'Expand hunk'}
+        title={open ? t('Collapse hunk') : t('Expand hunk')}
         onClick={toggle}
       >
         <span className="collapse-chev" aria-hidden="true">
@@ -164,7 +165,7 @@ const DiffFileCard = memo(function DiffFileCard({
           {file.path}
         </span>
         {fileNotes > 0 ? (
-          <span className="diff-note-count" title={`${fileNotes} review note(s) on this file`}>
+          <span className="diff-note-count" title={t('{n} review note(s) on this file', { n: fileNotes })}>
             <CommentIcon size={12} />
             {fileNotes}
           </span>
@@ -176,7 +177,7 @@ const DiffFileCard = memo(function DiffFileCard({
       </button>
       {collapsed ? null : (
         <div className="diff-file-body">
-          {hunks.length === 0 ? <div className="empty-note small">No textual hunks.</div> : null}
+          {hunks.length === 0 ? <div className="empty-note small">{t("No textual hunks.")}</div> : null}
           {hunks.map((h, hi) => (
             <HunkBlock key={`${file.path}:${hi}`} path={file.path} hunk={h} selected={selected} onSelect={onSelect} />
           ))}
@@ -298,14 +299,14 @@ export const ChangesView = memo(function ChangesView() {
         <div className="diff-banner" data-diff-banner title={banner.root}>
           <BranchIcon size={13} />
           <span className="diff-banner-label">
-            worktree · <b>{banner.branch}</b>
+            {t("worktree ·")}<b>{banner.branch}</b>
           </span>
           <span className="diff-banner-path">{banner.root}</span>
           <button
             type="button"
             className="icon-btn"
             data-action="close-diff-banner"
-            title="Back to workspace diff"
+            title={t("Back to workspace diff")}
             onClick={() => controller.closeChangesBanner()}
           >
             <CloseIcon size={12} />
@@ -313,7 +314,7 @@ export const ChangesView = memo(function ChangesView() {
         </div>
       ) : null}
       <div className="diff-toolbar">
-        <div className="search-tabs diff-scope" role="tablist" aria-label="Diff scope">
+        <div className="search-tabs diff-scope" role="tablist" aria-label={t("Diff scope")}>
           {SCOPES.map((s) => (
             <button
               key={s.id}
@@ -324,7 +325,7 @@ export const ChangesView = memo(function ChangesView() {
               data-diff-scope={s.id}
               onClick={() => setScope(s.id)}
             >
-              {s.label}
+              {t(s.label)}
             </button>
           ))}
         </div>
@@ -333,7 +334,7 @@ export const ChangesView = memo(function ChangesView() {
           type="button"
           className="icon-btn"
           data-action="refresh-diff"
-          title="Refresh diff"
+          title={t("Refresh diff")}
           onClick={() => {
             seqRef.current += 1;
             setStatus('loading');
@@ -357,18 +358,17 @@ export const ChangesView = memo(function ChangesView() {
       <div className="diff-summary" data-diff-summary>
         {status === 'loading' ? (
           <>
-            <span className="spinner small" /> loading diff…
-          </>
+            <span className="spinner small" /> {t("loading diff…")}</>
         ) : status === 'error' ? (
-          <span className="error-text">Diff failed: {error}</span>
+          <span className="error-text">{t("Diff failed:")} {error}</span>
         ) : (
           <>
             <ChangesIcon size={13} />
             <span>
-              {files.length} file{files.length === 1 ? '' : 's'} · <span className="diff-stat-add">+{totals.add}</span>{' '}
+              {files.length}  {tp(files.length, 'file', 'files')} · <span className="diff-stat-add">+{totals.add}</span>{' '}
               <span className="diff-stat-del">−{totals.del}</span>
             </span>
-            {diff?.truncated ? <span className="muted">· truncated</span> : null}
+            {diff?.truncated ? <span className="muted">{t("· truncated")}</span> : null}
           </>
         )}
       </div>
@@ -381,27 +381,25 @@ export const ChangesView = memo(function ChangesView() {
               className="review-notes-title td-collapse-head"
               data-collapse-toggle="changes:notes"
               aria-expanded={notesOpen}
-              title={notesOpen ? 'Collapse review notes' : 'Expand review notes'}
+              title={notesOpen ? t('Collapse review notes') : t('Expand review notes')}
               onClick={toggleNotes}
             >
               <span className="collapse-chev" aria-hidden="true">
                 {notesOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </span>
-              <CommentIcon size={14} /> Review notes ({notes.length})
+              <CommentIcon size={14} />  {t('Review notes ({n})', { n: notes.length })}
             </button>
             <div className="review-notes-actions">
               <button type="button" className="btn small" data-action="clear-notes" onClick={() => setNotes([])}>
-                Clear notes
-              </button>
+                {t("Clear notes")}</button>
               <button
                 type="button"
                 className="btn small primary"
                 data-action="send-review-notes"
-                title="Format the notes as Markdown and put them in the composer"
+                title={t("Format the notes as Markdown and put them in the composer")}
                 onClick={() => controller.sendReviewNotes(notes)}
               >
-                <SendIcon size={12} /> Send review notes to agent
-              </button>
+                <SendIcon size={12} /> {t("Send review notes to agent")}</button>
             </div>
           </div>
           {notesOpen ? (
@@ -414,7 +412,7 @@ export const ChangesView = memo(function ChangesView() {
                   </code>
                   <span className={`side-tag ${n.side}`}>({n.side})</span>
                   <span className="spacer" />
-                  <button type="button" className="icon-btn" data-note-remove={n.id} title="Remove note" onClick={() => removeNote(n.id)}>
+                  <button type="button" className="icon-btn" data-note-remove={n.id} title={t("Remove note")} onClick={() => removeNote(n.id)}>
                     <CloseIcon size={11} />
                   </button>
                 </div>
@@ -428,7 +426,7 @@ export const ChangesView = memo(function ChangesView() {
       ) : null}
 
       <div className="diff-files" id="diff-files">
-        {status === 'ready' && files.length === 0 ? <div className="empty-note">{emptyText}</div> : null}
+        {status === 'ready' && files.length === 0 ? <div className="empty-note">{t(emptyText)}</div> : null}
         {files.map((file) => (
           <DiffFileCard
             key={file.path}
@@ -445,8 +443,8 @@ export const ChangesView = memo(function ChangesView() {
             <div className="diff-note-target">
               <CommentIcon size={13} />
               <span>
-                Note on <code>{selected.path}:{selected.line}</code>{' '}
-                <span className="muted">({selected.side} side)</span>
+                {t("Note on")}<code>{selected.path}:{selected.line}</code>{' '}
+                <span className="muted">({selected.side}  {t('side')})</span>
               </span>
             </div>
             {selected.text ? <div className="review-note-quote">{selected.text}</div> : null}
@@ -455,7 +453,7 @@ export const ChangesView = memo(function ChangesView() {
               data-note-input
               rows={2}
               value={draft}
-              placeholder="What should the agent change here?  (Enter to add · Shift+Enter newline)"
+              placeholder={t("What should the agent change here?  (Enter to add · Shift+Enter newline)")}
               spellCheck={false}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -471,8 +469,7 @@ export const ChangesView = memo(function ChangesView() {
             />
             <div className="diff-note-actions">
               <button type="button" className="btn small primary" data-note-save disabled={!draft.trim()} onClick={saveNote}>
-                Add note
-              </button>
+                {t("Add note")}</button>
               <button
                 type="button"
                 className="btn small"
@@ -482,8 +479,7 @@ export const ChangesView = memo(function ChangesView() {
                   setDraft('');
                 }}
               >
-                Cancel
-              </button>
+                {t("Cancel")}</button>
             </div>
           </div>
         ) : null}
