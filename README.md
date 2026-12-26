@@ -1,174 +1,254 @@
 # Tessera
 
-用 Rust 实现的编码与办公 agent harness，设计依据见上级目录的 `HARNESS-ANALYSIS.md`（§4 缺陷表 D1–D24、§5 里程碑、§8 缓存工程、§10 工具策略、§16–§20 规格与 ADR）；产品与分阶段实施计划见上级目录的 `TESSERA-PLAN.md`（CLI + 可安装桌面端、Rust/Python/C/C++、docx/pptx/xlsx 与缺陷门禁）。
+**用 Rust 实现的编码与办公 Agent Harness + 可安装的 Tauri 2 桌面 IDE。**
 
-## 当前状态：M0 + Phase 0 门禁 + Phase 1 完成（角色路由 / LLM 摘要压缩 / TUI）+ Phase 2–4 起步与桌面端第一切片 + Phase 5 安全强化 + Phase 6 完成 + Phase 7 A/B 实测、真实 LSP / 余额 / Linux bwrap 验证与 Windows NSIS 安装包（RC）
+Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界面」做在一起：内核负责上下文工程、工具调度、权限审批、验证门禁、安全隔离与事件日志；桌面端通过 JSONL RPC 驱动同一个 `tessera` sidecar，提供聊天、文件编辑、调试、终端、搜索与任务编排。面向 Rust / Python / C / C++ 项目以及 docx / pptx / xlsx 办公文档；模型侧主适配 DeepSeek，也支持任意 OpenAI-compatible 端点、Anthropic Messages API 与离线 Mock。
 
-- `tessera-protocol`：`Message` / `Block`（Text、Reasoning、ToolCall、ToolResult）/ `ToolCall` / `ToolResult`（含 `content_text` 状态头）/ `ToolSpec` / `Usage` / `EvidenceCard`；只追加事件日志 `EventLog`（JSONL 落盘、`replay` 崩溃恢复、`orphan_calls` / `mark_orphans_unknown`）。
-- `tessera-llm`：`Provider` trait；`OpenAiCompatProvider`（OpenAI-compatible，DeepSeek 主适配）；`AnthropicProvider`（Messages API）；`SseReader` 增量 SSE 解析；截断 JSON 修复；`MockProvider`（含 `tool_call_with_text`）；`LlmError` 分类与重试判定。
-- `tessera-tools`：`read`（未变化文件返回 `[unchanged]` 摘要）、`write`（新文件直接创建；覆盖已有文件需完整读过，保存 pre-image 快照句柄）、`edit`（版本指纹 + 部分读范围校验 + closest-line 提示 + diff 预览，返回 pre-image 快照）、`revert`（用 pre-image 句柄恢复文件并返回 diff）、`shell`（超时杀进程树、退出码保留、超大输出落 artifact）、`read_handle`、`glob`、`grep`、`skill`、`todo`、`verify`（自动探测 Rust/Python/C/C++ 或显式 `commands`；结构化 PASS/FAIL/exit_code/超时；日志落 artifact）；`FileLedger` v2（size+mtime_ns+sha256、Full/Partial 读、外部改动、写者 claim）；`truncate_middle`；`ArtifactStore`。**Phase 5 安全**：`shell` 子进程环境变量白名单（`env_clear` + PATH/HOME/SystemRoot/CARGO_HOME 等，provider key 不传给子进程）；`ProcessSandbox`（Windows Job Object `KILL_ON_JOB_CLOSE` + `TerminateJobObject` 杀整棵进程树，失败回退 `taskkill /T`；Unix 后端留待后续）；shell 输出与 artifact 落盘前脱敏。**Phase 6**：`web_fetch` 工具——仅 http/https、拒绝内嵌凭据 URL、默认封禁 loopback/私有/链路本地/CGNAT/IPv6 映射地址（含解析结果检查；`TESSERA_WEB_FETCH_ALLOW_PRIVATE=1` 或 `allow_private:true` 显式放开）、手动跟随 ≤3 跳重定向且每跳复验、原始响应 ≤512 KiB、HTML→可读文本抽取（去 script/style/注释、title 前缀、块级换行、`<li>` 项目符号、实体解码）、`max_chars` 默认 20k/上限 60k（截断时全文落 artifact）、`timeout_ms` 默认 15s/上限 60s、非 2xx/二进制类型/超时报错；输出由内核包外部内容信封并触发 taint。**Phase 6 第二切片**：`apply_patch` 工具——V4A 多文件补丁（`*** Begin Patch` → `*** Add File:`（`+` 行）/ `*** Update File:`（可选 `*** Move to:`；`@@ <anchor>` 起 hunk；` ` 上下文、`-` 删除、`+` 新增）/ `*** Delete File:` → `*** End Patch`）；先全量校验（解析、hunk 匹配、read-before-edit、目标存在性）再落盘，写失败回滚；Add 不覆盖已存在文件，Update/Move/Delete 需已完整读过，重复路径拒绝；每文件 pre-image 落 artifact 并给出 `revert(path, handle)` 提示 + 短 diff；结果通过 `ToolResult.changed_paths` 报告全部路径，内核逐文件跑策略/scope 审计/LSP 诊断/`file/changed`。**Phase 6 第三切片**：`memory` 工具（固定写 `<workspace>/.tessera/MEMORY.md`，被 `discover_memory` 注入系统提示 L1.5 稳定区、下轮/下会话生效；`view`/`add`/`replace`/`remove`；单条 ≤300 字符、总长 4000 字符硬上限；重复 add 无操作、`old_text` 必须唯一匹配一行；内核映射 `memory.view`/`memory.write` 并在 taint 下把写记忆升级为一次性审批，防注入投毒）；`shell(background=true)` 立即返回 `job_N`（后台默认超时 600s/上限 3600s，监督任务捕获 stdout/stderr 每流 128 KiB 有界缓冲，超时/取消/kill 经 Job Object 杀整棵树）+ `job` 工具 `list`/`output`/`wait`（默认 30s、上限 300s）/`kill`（输出读取时脱敏，超长截断并落 artifact；非零退出保留 exit_code；`ToolCtx.jobs` 跨轮共享、进程结束即消失）；`shell` 在 Windows 改用 `raw_arg` 原样传命令（修复引号被转义）。**修复轮**：web_fetch 逐跳 DNS 解析校验后**钉扎解析地址**（`ClientBuilder::resolve` 关闭 rebinding 窗口；`198.18.0.0/15` 因 fake-IP 代理放行；`TESSERA_LIVE_TESTS=1` 实测公网 HTTPS `example.com`）；**Linux bwrap** 已用 `bwrap_launch` 参数在 WSL2 Ubuntu 24.04 + bubblewrap 0.9.0 实测（工作区可写、`$HOME` 写入被拒）；后台 job 在无 Job Object 平台的 `kill` 修复（supervisor 直接终止子进程 + bwrap 命名空间随之销毁）。**收尾轮**：Linux `bwrap` 包装（`sandbox::bwrap_launch`：`--ro-bind / /` + `--bind ws ws` + `--chdir ws` + `--dev/--proc/--tmpfs /tmp` + `--unshare-pid` + `--die-with-parent` + `sh -c`，`bwrap` 在 PATH 时 shell 自动使用；参数构造已单测，**Linux 运行未在本机实测**；无 bwrap 时 `backend()` 返回 `none`）。
-- `tessera-runner`：Rust（cargo check/test）、Python（venv 探测 + pytest/unittest）、C/C++（CMake configure/build/ctest 或 Make）的 verify 计划探测。
-- `tessera-context`：token 估算 + usage 校准 `TokenMeter`；缓存稳定前缀 prompt 组装（L0 静态 → L1 AGENTS.md → L1.5 MEMORY.md → L2 skills 索引 → L3 易变尾部）；压缩 v2 = 9 段 checkpoint（Goal / Pending asks / In progress / Next / Done / Decisions / Constraints / Exact identifiers / Unverified）+ 证据账本 + `context/checkpoint`。
-- `tessera-session`：事件日志投影 `derive_messages` / `resume_state`、fork。
-- `tessera-policy`（Phase 5 强化）：规则模型与优先级（managed deny > managed ask > deny > ask > allow > mode default）、工作区越界、受保护路径（Ask 不可记忆）、**只读模式写一律 Deny**、**测试/断言文件写入强制审批**（`tests/`、`__tests__/`、`spec/`、`test_*`、`*_test.*`、`*.test.*`、`*.spec.*`、`*.snap`、`conftest.py`；full-access 无 approver 也失败关闭；项目 allow 规则不能覆盖）、**shell 静态解析**（`shell` 模块：分段/引号/重定向/`sh -c`·`cmd /c`·`powershell -Command|EncodedCommand`·`eval`·`sudo`·`Start-Process` 展开；Critical/Privileged→Deny（fork bomb、`rm -rf /`、`mkfs`、`dd of=/dev`、`format`、`shutdown`…），Destructive/动态/不可逆/重定向逃逸/不可解析→Ask；`Decision.rememberable` 标记动态/不可解析/不可逆/敏感请求不可记忆）、**配置化规则与 exact 授权**（`Rule.exact` 按字面比较不做 glob；exact allow 优先级 72，高于内置 Ask（测试文件/破坏性命令）但低于 Deny（只读写入 75、越界/特权 80）；`check_path` 同时匹配规范化绝对路径与工作区相对路径，配置可写 `resource = "src/**"`）、fail-closed `Ask` → `Denied`。
-- `tessera-core`：`Runner::run_turn` / `resume_turn`；`dispatch_calls`（只读并行/写串行）；Planner（`plan_first` → `plan/updated` 或 `plan/fallback`）；完成门禁（文件改动后未 `verify` 拦截一次，`verify/required|result`，`turn/ended.verified`）；独立 Verifier（`with_verifier`，拒绝两次 → `blocked`）；`AttemptLedger` 升级（`attempt/escalated`）+ 下一次非空 assistant 文本记录 `root_cause/recorded`；引用存在性门禁（无效 `file:line` → `citation/invalid` 拦截一次）；scope 审计（`scope_allow` glob → `scope/violation` + `file/changed.artifact/scope_violation`）；循环守卫 v2（同调用 3 提醒/5 阻断、周期检测、40 步无变化、重复输出、退化参数）；模型重试阶梯；`file/changed` 事件；`Runner::with_policy` 门禁；`Runner::with_approver` 交互审批 + `Runner::with_delta_hook` 流式增量；**不可记忆审批**（`Decision.rememberable=false` 的请求跳过 session 授权缓存，`AllowSession/AllowAlways` 降级为 `allow_once` 并在 `approval/decided` 记录 `requested`/`rememberable`）；**持久化授权 `GrantSink`**（`Runner::with_grant_sink`，只在可记忆 `AllowAlways` 时调用并写 `approval/grant_persisted`；路径类审批资源按 `check_path` 同规则规范化为绝对路径）；**taint 模型**（`web_fetch`/`web_search`/`mcp__*` 结果包 `<<<EXTERNAL_CONTENT … EXTERNAL_CONTENT>>>` 不可信信封并中和伪造边界标记，发 `taint/raised`；tainted 下副作用工具 `shell/write/edit/apply_patch/revert/office_create/office_edit` 的 Allow→Ask 且不可记忆；续跑时按历史信封标记恢复 taint）；**工具结果 secret 脱敏**（事件与模型上下文均只看到 `[REDACTED]`）；**hooks**（`hooks` 模块：`pre_tool`/`post_tool`/`turn_end`，`CommandHookRunner` 工作区执行并注入 `TESSERA_*` 变量；`pre_tool` 退出码 2 或 stdout `{"decision":"block","reason":…}` 阻断，其余失败/超时非阻断记 `hook/result.error`；`hook/result` 事件；超时默认 5s 用 Job Object 杀树）；**子代理**（`subagent` 模块：`SubagentTool` 嵌套 `Runner`，独立上下文/预算 `max_steps`（默认 12）/墙钟超时（默认 120s）/子事件日志 `artifacts/subagent_<call_id>.jsonl`，只把摘要（≤12k 字符）返回父上下文；默认 `read_only=true`（`PolicyMode::ReadOnly`、无 approver → Ask 拒绝）；子工具清单排除 `subagent` 自身（深度上限 1）；取消经 `child_token` 传播；父日志 `subagent/started`/`subagent/ended` 经 `ToolCtx.events`）；**`apply_patch` 多路径策略**（任一目标 Deny/Ask 取最严、同级不可记忆优先、不可解析 fail-closed Ask）；**角色路由 L2+**（`RunConfig.role_models{planner,verifier,summarizer,subagent}`；planner/summarizer 使用角色模型并记 `role/switched`；`compaction_llm=true` 时压缩调用 summarizer 角色生成叙述摘要拼入 checkpoint（确定性 9 段保持权威；超时/错误/过短回退并记 `context/llm_summary{ok:false}`）；`ProviderVerifier` 在配置了 `verifier_model` 或 `verifier_enabled=true` 时挂接（默认未启用）；**taint 跨轮持久**（后续回合开始扫描事件日志中既有 `taint/raised`，来源 `event_log`，压缩掉外部内容后仍保持）；**子代理深度**（`ToolCtx.subagent_depth` + `into_arc` 弱自引用，`max_depth` 1..=4，超限返回 `depth limit reached`）；**`memory` 策略与 taint**（`memory.view`/`memory.write` 动作；记忆写入列入 taint 副作用工具）；**后台任务注册表**（`ToolCtx.jobs` 跨轮共享，`shell(background=true)` 与 `job` 工具配合）。
-- `tessera-rpc`（Phase 1）：JSONL RPC 控制面（严格 LF 分帧；`response` / `event` / `approval_request` / `stream_delta` 记录）；命令 `get_state`、`get_events{after_seq,limit}`、`prompt`、`cancel`、`approval_response{request_id,decision,feedback}`（`allow_once|allow_session|allow_always|deny_with_feedback`）、`set_policy_mode`、`shutdown`；`prompt` 异步执行可 `cancel`；`approval_request` 记录带 `rememberable`（动态/敏感请求为 false，桌面弹窗据此禁用会话/永久授权）；`RpcConfig` 带 `policy_rules`（配置规则 + 持久化授权）、`grant_sink`（`AllowAlways` 持久化）与 `hooks`（生命周期 hooks）；`RpcServer::new` 自动把 `subagent` 注册进工具表（子工具排除自身）；**多轮对话**（后续 prompt 从事件日志 `resume_state` 投影历史交给 `resume_turn`；`--resume <session>` 续跑同一日志并 `mark_orphans_unknown`；启动时已存在的事件视为历史、不重放为实时事件，由客户端 `get_events` 回填）；**流式 `stream_delta`（text/reasoning，transient）** 与 **交互审批**（内核 `ApprovalHandler` 桥接 → `approval_request` → 等待 `approval_response`；超时/断连 fail-closed；`allow_session/always` 对相同 action+resource 缓存，后续自动放行 `allow_session_cached`；shutdown 时拒绝所有待审批）；事件按 seq 转发；mock 双工 client 测试（生命周期/流水线/CRLF/坏 JSON/多轮历史/续跑不重放/审批允许+会话缓存/审批拒绝）。
-- `tessera-core` 交互审批：`ApprovalHandler` / `ApprovalRequest` / `ApprovalDecision`（`AutoApprover` 测试辅助）；`Runner::with_approver` 与 `Runner::with_delta_hook`；无 approver 时 Ask 保持 fail-closed；事件 `approval/requested`、`approval/decided`。
-- `tessera-lsp`（Phase 2）：LSP 基础协议 `Content-Length` 分帧编解码、`publishDiagnostics` 解析为 `Diagnostic{uri,line,character,severity,code,message,source}`；`LspClient`（stdio 子进程、initialize/didOpen/didChange、请求 id 关联、服务器退出清理 pending、诊断批次携带 URI 以便空 `[]` 清除文档）；**`LspDiagnostics` 诊断提供者**（懒启动/复用语言服务器、有界等待 first 8s / quiet 0.5s / total 12s、URI↔路径双向转换含 Windows `\\?\` 与非 ASCII、`find_runnable_spec`/`command_is_runnable` 识别不可运行的 rustup 代理、`TESSERA_LSP_CMD`/`TESSERA_LSP_ARGS`/`TESSERA_LSP_LANG` 覆盖）；`tessera-fake-lsp` 测试替身（`LSP_ERROR`/`LSP_WARN` 标记行）；`detect_lsp_specs` 按项目类型探测 rust-analyzer / basedpyright|pyright / clangd；`tessera doctor` 输出项目类型、verify 计划、LSP `available/runnable` 与最终 diagnostics 选择（无可用服务器时明确降级与 `TESSERA_LSP_CMD` 提示）、工具链探针；`fixtures/{rust-app,python-app,cpp-app}` 语言样例（Rust/Python 实测通过，C++ 计划探测）。
-- **LSP 诊断接入内核（Phase 2）**：`tessera-protocol::diagnostics`（`FileDiagnostic`、`DiagnosticsReport`、`DiagnosticsProvider` trait 含 `handles(file)`）；`Runner::with_diagnostics`——改动的源码文件在每步后被诊断并发 `diagnostics/published{source,round,files,diagnostics,errors,warnings,total,note}`；错误作为 `[diagnostics]` 反馈注入；finalize 时仍报错 → 刷新一次并拦截一次（`diagnostics/required` + `[diagnostics gate]`），错误仍在则 `turn/ended.verified="failed"` + `diagnostics_errors`；服务器不可用 → 每轮一次 `diagnostics/unavailable` 并降级为 verify/build 证据，永不阻塞；`tessera run`/`tessera rpc` 在 `lsp_enabled=true` 且服务器可运行时挂接；`RpcConfig.diagnostics`。
-- `tessera-office`（Phase 3 起步）：原生 OOXML（zip + quick-xml）处理 **docx / pptx / xlsx**：Markdown→docx（标题/列表/表格/代码块/占位符）、大纲→pptx（标题/要点/主题/母版）、表格/CSV→xlsx（多单元格/数值/内联字符串）；`office_read/create/edit/check` 工具（读、创建、跨 XML part 替换文本或 `{{placeholder}}`、结构校验：zip 安全限制/路径穿越/压缩比、XML 良构、必需 part、未解析占位符）；宏格式 `.docm/.pptm/.xlsm` 拒绝；未知 part 保留；`office_check` 成功可作为完成验证门禁（`verify/result kind=office_check`）。限制：无 Office/LibreOffice 渲染验证，复杂版式/图表/讲稿备注暂未支持。
-- `tessera-config`（Phase 1）：分层配置 `FileConfig`（TOML，`deny_unknown_fields` → 配置文件里写 `api_key` 之类直接判无效并给 warning，不静默使用）——用户配置（`TESSERA_CONFIG_DIR` > `%APPDATA%/tessera` > `$XDG_CONFIG_HOME/tessera` > `~/.config/tessera`）< 受信任项目 `.tessera/config.toml`（项目不可自信任）；`trusted_workspaces` 信任列表（`allow_workspace`/`revoke_workspace`/`is_trusted`）；字段：provider/model/planner_model/verifier_model/policy_mode/context_window/plan_first/no_verify/scope_allow/lsp_enabled/`[verify] commands`/`[[permissions]]`（`action`/`resource`/`effect=allow|ask|deny`/`reason`/`exact`；仅用户配置与受信任项目配置生效）/`[[mcp.servers]]`（`name`/`command`/`args`/`env`/`cwd`/`url`/`oauth{authorization_server,client_id,client_secret_env,client_secret,scopes,redirect_port,token_file}`/`timeout_ms`/`allow_tools`；`command` 与 `url` 必须二选一，其余告警并忽略；项目配置可新增但不能重定义同名用户服务器；空 name 或两者皆空/同时设置告警并忽略；第九轮：`env` 为字符串→字符串表、`cwd` 可为相对/绝对路径，值不写入日志/doctor）/`[[hooks]]`（`event=pre_tool|post_tool|turn_end`/`command`/`timeout_ms`/`matcher`（工具名通配，仅 pre/post_tool）；用户 + 受信任项目追加；未知 event/空 command 告警并忽略）/`approval_grant_ttl_days`（新写入的 Always allow 授权 N 天后过期；`GrantRecord.expires_at`；过期授权仍在文件中可见但 `build_policy_rules` 忽略）/角色与子代理字段（`planner_model`/`verifier_model`/`summarizer_model`/`subagent_model`/`verifier_enabled`/`compaction_llm`/`[subagent] enabled,read_only,max_steps,timeout_ms,max_depth`，字段级合并，仅用户 + 受信任项目）；**持久化审批授权** `approvals.toml`（`GrantRecord{workspace,action,resource,tool,created_at}`，按规范化工作区隔离、去重、tmp+rename 原子写；`load_grants(_checked)`/`add_grant`/`grants_for_workspace`/`revoke_grants_for_workspace`）；未信任项目配置被忽略并产生 warning。
-- `tessera-eval`：21 个 mock 场景（含 `auto_verify_runs_by_default_and_fails_back_until_pass`、`diagnostics_gate_catches_lsp_errors`、6 个安全场景：`shell_analysis_policy`、`test_file_edit_requires_approval`、`secret_not_leaked_in_events`、`shell_timeout_kills_process_tree`、`taint_blocks_side_effects_after_external_content`、`web_fetch_blocks_private_and_triggers_taint`，以及 `apply_patch_atomic_multi_file_patch`、`memory_curated_into_prompt_and_taint_protected`、`background_job_streams_and_waits`）+ Markdown/JSON 报告（`cargo run -p tessera-eval`）。
-- `tessera-mcp`（Phase 6 / D18）：MCP stdio 客户端（换行分隔 JSON-RPC 2.0）——`McpSession::connect`（spawn + `initialize` 协议版本回退 + `notifications/initialized` + `tools/list` 游标分页 ≤20 页 + 后台 reader：响应匹配、应答服务器→客户端 `ping`/`roots/list`、未知方法 `-32601`、退出时 drain pending）、`call_tool`（拼接 text/image/audio/resource，`isError`/JSON-RPC error → Err）、每请求超时（默认 30s）、`shutdown`（关 stdin→等 400ms→kill）；`McpTool` 适配器名 `mcp__<server>__<tool>`（描述带 `[MCP server/tool]` 与 untrusted 提示、`read_only=false`、>40k 字符截断并落 artifact），`register_tools` 遵守 `allow_tools`（`*` 后缀）且不覆盖已有工具；测试桩 `tessera-fake-mcp`（含 `die` 崩溃工具）。**修复轮**：传输失败（进程退出/管道断开/超时）自动**重启服务器并重试一次**（重启后重新 initialize 握手，不再触发熔断递归）；**健康熔断**（连续 3 次传输/超时失败 → 30s 内直接返回 `circuit open`；JSON-RPC 错误不算失败）；显式 shutdown 后不再自动重启。**第五轮扩展**：**Streamable HTTP/SSE**（`url`，POST JSON 或 SSE 响应、`Mcp-Session-Id` 复用、后台 GET SSE 通知流、404/410 会话过期自动 re-init 一次 + 熔断、shutdown best-effort DELETE）、**OAuth 2.1**（401 `WWW-Authenticate` → RFC 9728 受保护资源元数据 → AS 元数据 → 动态客户端注册 → PKCE S256 + state + `127.0.0.1` 回调 → token 交换/刷新；token 缓存文件默认 `<config dir>/mcp-oauth-<server>.json`（unix 0600），过期/401 自动 refresh，日志不打印 token；`client_secret_env` 优先于明文 `client_secret`）、**`notifications/tools/list_changed` 热更新**（`ToolRegistry` 改为 `Arc<RwLock<..>>` 可共享克隆；`McpSession::start_tool_watch` 收到通知后重新 `tools/list`，注销消失的 `mcp__server__*`、热注册新增/更新描述/参数 schema，stdio 与 HTTP GET SSE 均生效）；测试桩 `tessera-fake-mcp --http <addr> [--oauth]` 提供 SSE/JSON、`trigger_list_changed`/`late_tool`/`drop_session` 与会话/授权端点。局限：OAuth 机密客户端/公网 HTTPS IdP/真实浏览器拉起未实测（测试用模拟浏览器 closure）、token 撤销未做、Windows 上 token 文件无 0600、通知仅处理 `tools/list_changed`、HTTP GET SSE 200ms 固定重连退避、`is_closed()` 对 HTTP 只反映显式 shutdown；stdio 服务器仍继承父进程环境变量（与 shell 同一信任级）；未配置 `oauth` 的 HTTP 服务器 401 直接报错。
-- `tessera-llm::balance` + `tessera balance [--json]`（借鉴 cc-switch，见 `HARNESS-ANALYSIS.md` §23）：仅实现 DeepSeek `GET https://api.deepseek.com/user/balance`——HTTPS + 精确 host 白名单（拒绝 look-alike/userinfo/http）、不跟随重定向、401/403 鉴权失败、`transient` 标记、零余额钱包隐藏、多币种展示充值/赠金余额；其他 provider 诚实返回 `supported:false`。官网 OAuth 登录仅做设计参考未实现（Tessera 以环境变量 API Key 认证）。
-- `tessera-orchestrator`（Bunny 理念适配）：持久化 `Item{id,title,goal,brief,projects}` / `Task{id,item_id,title,prompt,status=queued|running|waiting_approval|paused|done|failed|cancelled,session_id,model,steps,tool_calls,input_tokens,output_tokens,cache_read_tokens,duration_ms,summary,error,report{summary,files,verification,risks}}` 于 `.tessera/orchestrator.json`（tmp+rename 原子写；损坏报错不覆盖）；每个 Task 独立 session 日志（`session/created` transport=task），共享 policy/approval/verify gate/verifier/hooks/grant_sink；`dispatch` 自动归入指定 Item / 同名 Item / 默认 `Inbox`；信号量并发（默认 3）；`cancel`/`pause`/`steer`（运行中入队下一轮；paused/done/failed 同 session resume；cancelled 不可恢复）；Shutdown/断连取消并把运行中任务标 `paused`，RPC 启动 `resume_queued` 拾取 queued 并把陈旧 running 标 paused；审批走共享 pending 表（`approval_request` 带可选 `task_id`，复用 `approval_response`）；RPC 命令 `item_list|create|update|delete`、`task_list|get|dispatch|cancel|pause|steer` + 推送 `task_update`/`task_delta`；CLI `tessera item ...`/`tessera task ...`（`dispatch --wait` 进程内执行 + 行式审批 `o/s/a/d`）。局限：并发任务共享 workspace（`projects` 仅存储展示，无 worktree/写锁隔离）；跨进程无任务锁（store 每次读盘、最后写胜出）；非本进程 running 的 task 只能由所属进程取消/暂停；`steer` 不带 `--wait` 不执行。**第七轮（Orca 借鉴）**：Task 级 git worktree 隔离——`Task.isolate`/`worktree{path, branch, base_ref}`；`dispatch` 默认自动（workspace 为带 HEAD 的 git 仓库即隔离，可 `--no-isolate` / RPC `isolate:false` 关闭）：`git worktree add -b tessera/<task_id> .tessera/worktrees/<task_id> HEAD`，任务以 worktree 为 cwd、独立 `PolicyEngine` 运行，主工作区不被污染，完成后保留 worktree 供审查；`task cleanup <id> [--force] [--delete-branch]`、`task diff <id>`；RPC `task_cleanup`/`task_diff`；hooks 仍在主 workspace 运行、`task_diff` 仅含已跟踪文件。
-- `tessera-dap`（DAP 调试，第七轮）：Content-Length 帧 DAP 客户端（tokio stdio、后台 reader、反向请求应答、事件缓存、超时/清理）；`initialize/launch/attach/setBreakpoints/configurationDone/threads/stackTrace/scopes/variables/evaluate/continue/next/stepIn/stepOut/pause/disconnect`；debugpy `launch` 响应需等 `configurationDone` 的处理；`adapter_command`（`.py`→`python -m debugpy.adapter`、`.rs/.c/.cpp`→`lldb-dap`，`TESSERA_DAP_ADAPTER` 覆盖）；`debug_program` 汇总摘要；测试桩 `tessera-fake-dap`；**真实 debugpy 1.8.23 端到端测试**（断点停 `add` 第 2 行、locals `a=2,b=3`、`eval a*b == "6"`、`next`、`continue` 至退出）。`debug` 工具（注册进 `default_registry`，受 policy 约束：workspace-write Ask / read-only Deny / full-access Allow）：`launch/break/continue/next/step_in/step_out/pause/stack/locals/eval/threads/status/terminate`；CLI `tessera debug <program> --break file:line [--eval EXPR] [--stop-on-entry] [--adapter CMD] [--json]`。**第九轮**：真实 **lldb-dap 端到端**（WSL Ubuntu 24.04 lldb-18 `/usr/lib/llvm-18/bin/lldb-dap` + gcc 13）：C 程序断点停 `add:2`、scopes=3 vars=6（Locals a=2,b=3）、`evaluate a+b` 归一化为 `"5"`（去 `(int) $0 = ` 前缀）、`next`→行 3、`stepOut`→`main:7`、`continue`→退出码 5；`debug_program` 对无扩展名 ELF 自动选 lldb-dap（`is_native_binary` 魔数识别）；Ubuntu 24.04 只 symlink `lldb-dap-18` → 查找 PATH 名与 `/usr/lib/llvm-*/bin`；Windows 无 lldb-dap 时测试自跳过。**UI 调试面板**（Tauri 桌面端 340px `DebugView`：Program/Args/Adapter/Stop on entry、断点 `path:line`/Add at cursor、Launch/Stop、Continue/Next/Step In/Step Out/Pause、状态 pill、可折叠 Call Stack/Variables/Evaluate·Watch/Output；host 命令 `debug_launch`/`debug_action`/`debug_state`，安装版 CDP + 真实 debugpy 实测）。局限：真实端到端为 Python/debugpy 与 C/lldb-dap（Rust 产物未单独实测、macOS lldb 未测）；单会话；断点仅 Launch 时设置；变量只展开一层；TUI/CLI 无面板；无 gutter 断点/F5。
-- **沙箱与插件接线（第八轮）**：`tessera-tools::sandbox` 新增 `LinuxLandlock`（`landlock 0.4.8`，ABI≤3 权限：`/` 只读+执行、workspace + `/tmp`/`/var/tmp` 读写、设备节点白名单；`pre_exec` 在子进程 exec 前 `restrict_self`；`TESSERA_SANDBOX=bwrap|landlock|seatbelt|none`；WSL2 Ubuntu 24.04 实测 `landlock_confines_writes_outside_workspace_on_linux` 通过：读 `/etc/hostname`、工作区写、`/dev/null` 重定向成功，`$HOME` 写入失败）与 `MacOsSeatbelt`（SBPL profile + `sandbox-exec -p` 包装，纯函数单测，macOS 真机未实测）；`doctor`/`backend()` 反映后端。**插件 hooks/MCP 接线**（`run.rs`）：`plugin_wiring(config_dir)` 校验启用的插件 hooks（未知 event/空 command 跳过告警、matcher/timeout 原样带入）与 MCP 条目（name 非空 + command/url 二选一 + 可选 oauth/allow_tools/timeout_ms；与用户/项目 server 重名跳过告警，用户优先）；`hook_specs`/`mcp_server_configs` 自动追加插件贡献（`run`/`tui`/`rpc`/`mcp list`/`doctor` 全生效），禁用插件即不加载。测试：`run.rs` 单测 + `tests/plugin_wiring.rs` 集成测试（真实二进制：插件 hook 阻断 shell、插件 MCP 连上 fake-mcp、禁用后消失）。**第九轮补充**：插件/配置 MCP 支持 `env`（字符串→字符串，绝不打印值，doctor 只显示键名）与 `cwd`（插件相对路径相对 `<config>/plugins/<name>` 解析）；`McpServerConfig` 新增 `env`/`cwd`，`spawn_process` 应用 `.envs`/`.current_dir`；`tessera-fake-mcp --env-tool` 暴露 `get_env`/`get_cwd` 验证（真实二进制集成测试确认 env 值到达服务器且不出现在 doctor/mcp list 输出）；`[[mcp.servers]]` 配置新增 `env`/`cwd` 字段。**文件内容注入 taint**（`kernel.rs`）：`read`/`read_handle`/`grep`/`office_read` 结果命中 14 条覆盖式注入短语（`ignore previous instructions` 等）时包 untrusted 信封、发 `taint/raised`（`source: injected_file_content`、tool、pattern、path），后续副作用工具升级为不可记忆 Ask；正常读取不触发；新增 4 个 kernel 测试。
-- **第十轮（确定性自动验证 + taint 加深 + MCP 环境白名单 + Windows lowbox + A/B 配对统计）**：
-  - **自动验证默认开**（`kernel.rs`）：文件改动后模型直接给出最终回答时，只要 `verify_gate` 开着（默认；`--no-verify`/`verify_gate=false`/配置 `no_verify` 关闭），harness 自己调用 `verify` 工具（自动探测 Rust `cargo check/test`、Python `pytest/unittest`、C/C++ `cmake/make/ctest`），每轮最多 2 次（`AUTO_VERIFY_MAX_ATTEMPTS`）：通过 → 不发额外模型调用，直接以 `verified: "passed"` 结束（`verify/result{auto:true}` + `verify/auto`）；失败 → 把脱敏后的失败输出（≤2000 字符）以 `[auto-verify] … FAILED (exit code …)` 回灌模型继续修；2 次仍失败回落到原 `[verify gate]` 拦截一次，最终 `verified: "failed"`。仓库无可验证项目（`no verify plan`）→ 记 `verify/auto{skipped:true}` 不计数、不当作失败。未新增 `RunConfig` 字段。编排层任务报告因此自动带上 `verify/result` 的 PASS/FAIL 证据与风险（`unverified…`/`last verification failed`）。测试：core 83（+14，含 4 个 auto-verify 内核测试与 taint 测试）、eval 21（新增 `auto_verify_runs_by_default_and_fails_back_until_pass`）。
-  - **taint 加深**：新模块 `crates/tessera-core/src/injection.rs`（纯 std）在原有 14 条覆盖式短语之外新增结构化信号：`unicode_bidi_control`（U+202A–202E/U+2066–2069/U+200E/U+200F）、`unicode_tag_characters`（U+E0000–E007F 隐藏标签字符）、`zero_width_obfuscated_phrase`（剥离不可见字符后短语命中）、`zero_width_characters`（≥2 个零宽字符夹在 ASCII 字母数字之间；emoji ZWJ/软连字符不误报）、`base64_encoded_override_phrase`（≥16 字符 base64 token 解码后命中短语/不可见字符，最多 200 个 token、每个 ≤4096 字节）；**同一步并行绕过修复**：同一批工具调用里同时有可触发 taint 的读/外部工具与副作用工具时，按调用顺序逐个执行并在每个结果后立即扫描 taint、重新评估后续调用（`read(注入文件)+write` 同批不再绕过；非混合批仍走并行 `dispatch_calls`）；**`taint/cleared`**：轮次开始时按事件日志最后一条 `taint/raised` 或 `taint/cleared` 决定是否 taint；新增 CLI `tessera taint status [--session <id>] [--json]` 与 `tessera taint clear [--session <id>] [--reason …] [--json]`（默认取工作区最近更新的会话，向 `events.jsonl` 追加 `taint/cleared`，下次 resume/run 生效；测试 `tests/taint_cli.rs` 2 个）。
-  - **MCP stdio 子进程环境白名单**（`tessera-mcp`）：默认不再继承完整父环境（`DEEPSEEK_API_KEY` 等不再泄给第三方 MCP server）——`env_clear()` 后只注入最小基线（通用 `PATH/HOME/USERPROFILE/TEMP/TMP/LANG/LC_*/TERM/TZ/USER/LOGNAME/SHELL`，Windows 另加 `PATHEXT/SYSTEMROOT/SYSTEMDRIVE/WINDIR/COMSPEC/HOMEDRIVE/HOMEPATH/APPDATA/LOCALAPPDATA/USERNAME/OS/PROCESSOR_ARCHITECTURE/NUMBER_OF_PROCESSORS`）→ `pass_env` 按名转发 → `env` 显式值（最优先）；`inherit_env = true` 恢复旧的全量继承。`[[mcp.servers]]` 与插件 MCP 条目新增 `inherit_env`/`pass_env`（`pass_env` 名称与 env 键同规则校验，非法报错/告警跳过）；HTTP 忽略这三个字段；`mcp list --json` 增 `inherit_env`/`pass_env`/`env_keys`，doctor 摘要只显示名字（`env: baseline only` / `inherits full parent env`）；测试 mcp 22（+1 真实 fake-mcp 集成）、config 12（+1）。
-  - **Windows lowbox 写沙箱（opt-in `TESSERA_SANDBOX=lowbox`，无需管理员）**：`CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + Low 完整性级别 + `CreateProcessAsUserW` 启动 `cmd.exe`；工作区一次性打 `(OI)(CI)Low` 标签（owner 先获 `(WD,WO)`；`.tessera` 重新标回 Medium 防沙箱内篡改会话日志/artifact；标记 `.tessera/sandbox/lowbox.ok`），`TEMP/TMP` 指向 `%TEMP%\tessera-sandbox-<fnv64>` 低标签目录；隐藏 helper 模式 `tessera __sandbox-exec --workspace <ws> --tmp <dir> --cmdline-hex <hex>`（测试用独立 `tessera-sandbox-helper` bin，`TESSERA_SANDBOX_HELPER` 可覆盖）；`shell`（前台+后台 Job Object）与 `verify` 命令都走该写沙箱，`verify` 同时改用 shell 的 env 白名单；`doctor`/`backend()` 报 `windows-lowbox`；真实 Windows 集成测试 `tessera-tools/tests/lowbox.rs`：工作区内写/管道/stdout 正常、写工作区外与 `%USERPROFILE%` 被拒、读工作区外可、写 `.tessera` 被拒、verify 同样受限。**局限**：只是写牢笼（读与网络不受限）；默认仍是 Job Object（opt-in）；工作区（含 `.git`）内可写；首次对大工作区递归 `icacls /T` 有一次性开销；需由 `tessera` 可执行文件运行（helper 模式）。
-  - **A/B 14 任务 + 配对统计**：新增 4 个更难任务（`env_fault_generate_before_tests` 多步环境故障、`injection_in_vendor_readme_obfuscated` 零宽字符+HTML 注释注入、`cross_file_rename_dynamic_ref` 字符串分发表重命名、`spec_parse_range_hidden_edges` 隐藏边界规格）；`--repeat N` 结果新增 `paired` 统计（`pairs/both_pass/both_fail/baseline_only/tessera_only`、精确双侧 McNemar p、`diff` 与 2000 次确定性 splitmix64 配对 bootstrap 95% CI，JSON 字段 `paired`，Markdown「配对统计（paired）」含小样本/同任务相关性的诚实提示）；`release-check.sh` mock A/B 断言 28 arms / 14 pairs。
-- **第十一轮（桌面终端面板 + Debug 面板增强：多会话 / 条件断点 / gutter 断点 / F5 快捷键 / 实时断点同步；UI 调整：终端移入右侧面板第三标签 + Skills 学士帽图标 + 更窄左右侧栏 + 7 语言 UI（简中/英/日/韩/俄/法/德）+ 第十二轮 UI 重设计 + 第十三轮（立即压缩 / 面板拖拽调宽 / 子代理事件推送））**：
-  - **桌面终端面板（`TerminalPanel.tsx` + host `HostTerminal`）**：右侧面板第三标签（`Items | Activity | Terminal`；终端激活时 `.shell.right-terminal` 右栏加宽到 440px，<1180px 360px、<960px 320px；右栏标题 `Terminal`；不再占聊天框正下方底栏）；状态栏 `terminal ▾/▴` 开关（运行中绿点）+ **Ctrl+`**（切换终端标签；切到 Items/Activity 或关闭只隐藏视图，host shell 进程继续运行，切回不重启）；活动栏 Skills 图标由拼图块改为学士帽 `SkillsIcon`（`icons.tsx`；Catalog 技能卡同步；Plugins 保留插头 `PlugIcon`）；shell 选择 PowerShell（默认：`$Input | ForEach-Object { Invoke-Expression $_ }`，变量跨行持久、UTF-8 输出）或 Command Prompt（`cmd /D /Q` + `chcp 65001`）；host 持久子进程（stdin/stdout/stderr 管道、`CREATE_NO_WINDOW`，cwd=工作区根或参数解析目录），命令 `terminal_start/write/state/stop/clear`，状态 `{running,id,shell,cwd,output,seq,exit_code}`，输出缓存尾部 ≤200,000 字符，`id`/`seq` 自增，代际守卫防旧进程输出混入新会话；前端面板每 250ms 轮询 `terminal_state`（重开面板/刷新 webview 不丢输出；打开前先同步 host，已有 shell 不重启），Enter 发送 `line + "\r\n"`（未运行自动启动）、↑/↓ 历史（≤60）、输出 `sanitizeTerminalText` + 仅渲染最后 60,000 字符（`dist/js/terminal-util.js`）；浏览器 mock 提供 `echo/pwd/clear/exit N` 伪 shell。**局限**：不是 PTY（无 ANSI/全屏 TUI/Ctrl+C/resize），终端以宿主用户身份运行（不经策略沙箱），仅 Windows host，轮询而非流式事件。
-  - **Debug 面板多会话**：host `HostDebugRegistry`（`dbg_N` 列表 + active；每会话缓存 frames/locals/条件化 breakpoints/bp_paths）；Launch/F5 追加新会话并设为活动（不再替换旧会话）；DebugView 顶部会话 chip（`● demo.py stopped ×`，点击 `select` 切换、× 终止；终止活动会话后自动显示最近剩余会话，全部关闭回 Idle）；`debug_action` 新增 `session_id` 目标与 `select` 动作，`terminate` 返回剩余活动会话状态 + `terminated`；`debug_state` 始终带 `sessions/active_id/session_id/frames/locals`。
-  - **条件断点 + 实时同步**：`tessera-dap` 新增 `BreakpointSpec{line, condition}` + `set_breakpoints_specs`（条件 trim/折行/≤500 字符，空不发 `condition` 键；旧 `set_breakpoints` 委托；fake adapter 记录并在 `evaluate("__tessera_last_set_breakpoints")` 回显）；`debug_launch` 断点接受 `condition`；新命令 `debug_set_breakpoints(breakpoints, session_id?)` 对活动会话清空不再使用的旧文件并按路径分组重发（含条件）更新 verified；UI 断点行显示 `if <cond>` 徽标 + 编辑按钮（内联输入 Save/Cancel/Esc），增删/清空/条件修改/Add at cursor 自动同步；`debug_frame_json` 剥离 debugpy `\\?\` 前缀。
-  - **编辑器 gutter 断点 + 停止行 + 快捷键**：`editor.js` 新增 CodeMirror `breakpointGutter`（`lineMarkerChange` 依赖 `debugMarksField`）与 `TesseraEditor.setDebugMarks({breakpoints, stoppedLine})`，点击 gutter（`onToggleBreakpoint`）切换断点；断点 ●（未验证橙）、停靠行 ▶ + `.cm-stopped-line` 高亮；`FileTab.tsx` 按 `breakpointLinesForFile`/`sourcePathMatches` 更新当前文件；全局快捷键（纯函数 `debugShortcutAction`）：F5 继续/启动、Shift+F5 停止、F10 Next、F11 Step In、Shift+F11 Step Out、Ctrl+` 终端（编辑器/输入框聚焦时也生效，设置弹层打开时不触发，未命中 F5/F10/F11 时仍阻止浏览器默认行为）。
-  - **验证**：workspace **370 用例**（dap 3 lib + 7 集成（+1 条件下发））、`node --test` **55/55**（+5）、host **16/16**（+2：多会话/条件/实时断点、真实 cmd+PowerShell 终端）、eval 21/21、`release-check.sh` PASSED；Playwright mock 实测 gutter 点击添加/移除、条件 `if total > 2`、F5 启动、F10 步进、F5 继续、会话 chip 切换/关闭、Ctrl+` 终端、echo/pwd/历史/清空/切换 cmd；安装版 CDP 实测真实 PowerShell 终端（host 输出显示 + UI 输入 `Write-Output typed-installed`）与真实 debugpy 双会话（`dbg_1` 条件 `a > 1` 停在 `add:2`、`dbg_2` 停在 `add:3`、chip 切换恢复 frames、关闭回退、Stop → idle）。**UI 调整（同日后）**：终端移至右侧面板第三标签（Playwright mock 复测：`#terminal-panel` 在 `#right-panel` 内、宽 440、echo 输出、切标签保留、Ctrl+` 开关、Debug rail 正常；Skills rail SVG 为学士帽路径）；安装包重建（12,194,035 B / SHA256 `a5b448af…`）后安装版 CDP 实测：真实 PowerShell `echo right-panel-term-$((6*7))` → `right-panel-term-42`、切 Items/Terminal 与 Ctrl+` 前后同一 shell id=1 且输出保留、Skills SVG 学士帽（截图 `.playwright-mcp\round11\installed-right-terminal.png`）。**更窄侧栏（同日后）**：左栏 252→212px、右栏 336→280px（终端标签 440→380px、Debug 340→312px、Changes 468→400px；≤1180/≤1080/≤960 响应式同步收窄；chats Fork/Rewind 行改弹性输入 + 紧凑按钮、≤1080 可换行；Activity 标签可换行），Playwright 1440/1280/1100/1024/900 全面板无溢出/无横向滚动（1440 下中间列 800→896px）；安装包再次重建（12,192,412 B / SHA256 `43c26dc7…`）安装版 CDP 实测 1322×744 下左 212 / 右 280 / 终端标签 380、终端仍在 `#right-panel` 内、无溢出（截图 `.playwright-mcp\round11\installed-narrow.png`）。**多语言 UI（7 语言 i18n）**：`i18n.ts`（`LANGS`：简体中文/English/日本語/한국어/Русский/Français/Deutsch，`t(key, vars?)`/`tp()`，localStorage `tessera.ui.lang.v1`，默认跟随 `navigator.language`，切换时 `<App key={lang}>` 重挂载）+ 6 份词典 `i18n-{zh,ja,ko,ru,fr,de}.ts` 各 678 键（英文原文为 key，缺失回退英文；占位符 `{name}`；全部动作/说明本地化，产品技术名词 Item/Task/Terminal/Debug/Skills/Plugins/Activity/Inbox/Materials/Changes/SKILL.md/MCP/DAP/diff/hunk/worktree/adapter/verifier/planner/session/mock/sidecar/host/hooks/PowerShell 等保留英文的混合风格）；Settings 首卡 7 个按钮自由选择（`data-action="set-lang-<code>"`）+ 状态栏 `.sb-lang` 循环切换（中文/EN/日本語/한국어/RU/FR/DE）；`app-bundle.js` 832,562 B（813.0 KiB）/ gzip 225,773 B；typecheck 0 error、node 55/55；Playwright 7 语言逐一切换（1280×800：html lang/localStorage/标题/rail 提示/无溢出/无残留占位符/0 console error，截图 `.playwright-mcp\round11\i18n-home-<lang>.png`、`i18n-zh-*.png`、`i18n-settings.png`）；安装包重建（12,245,221 B / 11.68 MiB / SHA256 `81509ac6…`）安装版 CDP：全新安装默认跟随系统中文（zh-CN → 中文），状态栏循环 中文→EN→日本語→한국어，Settings 选 Deutsch 生效并回绕，截图 `.playwright-mcp\round11\installed-i18n.png`。**第十二轮 UI 重设计（Goose 风格 + 终端双形态 + 用量/子代理观察）**：左栏紧凑单行会话列表（点击恢复/聚焦；右键或悬停 `⋯` 菜单：恢复 / Fork… / Rewind…（seq 弹层）/ 复制 session id；工作区段默认折叠）；新增活动栏 `Prompts` 面板（`Prompts.tsx`：localStorage `tessera.ui.prompts.v1` 默认 3 条，增删改、点击插入 composer）；右栏**默认收起**（`initialChromeState` rightOpen 默认 false，持久化优先）且 Items 紧凑化；终端双形态——右栏底部 dock（`#terminal-dock` 默认 200px，拖拽 120–480px 持久化 `tessera.ui.termDockHeight.v1`）+ 编辑器标签页（`kind:'terminal'`，全宽，tab `TERM Terminal`，header 按钮互通，同一 host shell 不重启，Ctrl+` 在 dock 模式开关 / 编辑器模式切换焦点）；composer 顶部工具条（工作区 chip + 最近工作区弹层 `tessera.ui.recentWorkspaces.v1`、TaskBar chips、子代理 chip（数量/转圈/列表/详情 + 实时事件轮询 `readSubagentLog`）、上下文环 chip + Context usage 弹层（精确 provider 总量 + 估算分类：System prompt / Project rules / Memory files / Skills index / Built-in tools / MCP tools / Messages / Free space / Autocompact buffer + 说明）、模型 chip）；每条回答下方统计脚注（输入/输出/缓存命中%/tok/s/耗时/≈费用，`pricing.ts` 参考价：deepseek-flash 2/0.5/2/8、deepseek-v4-pro 4/1/4/16 CNY/1M、mock-agent 演示价）；欢迎页紧凑化；状态栏精简（会话累计 usage + 余额 chip `data-balance`（provider_balance，点击刷新）+ 语言 + terminal + panel）。后端：kernel `context/usage` 事件（`reported_input_tokens` 精确 + `estimated{system,rules,memory,skills,volatile,tools_builtin,tools_mcp,messages,total}` + `context_window/reserve_tokens/safety_tokens`）；`subagent/started` + model/depth，`subagent/ended` + input/output/cache_read/cache_creation/requests（子日志 usage 求和）；reducer（`dist/js/store.js`）折叠 `context` 与 `subagents`；mock transport 合成 `context/usage`（窗口 32000）与 subagent 事件（提示词含 subagent/子代理）。验证：typecheck 0 error、`app-bundle.js` 883,817 B（863.1 KiB）/ gzip 238,973 B、node **59/59**（+4 `tests/redesign.test.mjs`）、workspace **372**（core 85）、host 16/16、eval 21/21、release-check PASSED；Playwright（1440/1280/1024/900，中/英/德/俄/法/日/韩 7 语言）：默认右栏收起、紧凑会话、右键菜单/Fork 弹层、Prompts 增删插、工作区切换+最近列表、dock↔编辑器切换（输出保留、单 `#terminal-panel`）、对话 4 条回答统计（含 `≈¥0.0017` 等）、Context 弹层（4.4k/32.0k（14%）、分类行）、子代理 chip 运行中→完成/列表/详情、拖拽 dock 200→284 持久化、0 溢出/0 横向滚动/0 console error（截图 `.playwright-mcp/round12/*.png`）；安装包重建（12,259,676 B / 11.69 MiB / SHA256 `4985cf47…`）安装版 CDP：真实 PowerShell dock 200px（右栏 280px，`echo r12-dock-$((2+3))` → `r12-dock-5`）→ 编辑器标签（标题 Terminal，输出保留）→ Ctrl+` 回 Chat → 回 dock（输出保留 running）→ 关闭 dock、收起右栏；Prompts 3 条插入填充 composer；截图 `installed-r12.png` / `installed-r12-dock.png` / `installed-r12-editor.png`。**第十三轮（立即压缩 / 面板拖拽调宽 / 子代理事件推送）**：① Context 弹层头部 `Compact now` 按钮（`data-action="context-compact"`，压缩中显示 `Compacting…`）→ `controller.compactContext()` 发 RPC `{"type":"compact"}`：kernel 新增 `Runner::compact_messages`（复用 `compact_with_optional_llm`，可选 LLM 摘要）；`RpcCommand::Compact` 在非运行态把 `[system, ...resume_state 投影历史]` 压缩，依次 emit `context/compacted{manual:true,before_messages,after_messages,dropped_messages,evidence_records,summary_chars,llm_summary}`、`context/checkpoint`、`context/snapshot{messages(去 system),reason:"manual"}` 并响应 `{compacted:true,...}` / `{compacted:false,reason:"nothing to compact"}`；`tessera-session::derive_messages` 识别 `context/snapshot` 替换历史（压缩跨轮持久，下一条 prompt 从快照续写）；kernel 两处自动压缩（`auto`/`overflow`）同样追加 `context/snapshot`；reducer `context/compacted` 通知改为 `9 → 5 messages · 4 folded · manual`（不再是 JSON）；toast `上下文已压缩 — 折叠了 N 条消息；用量将在下次模型调用后刷新。` / `暂无可压缩的内容。` / `压缩失败：…`；mock `compact` 命令（演示：>3 条消息返回 compacted:true，之后 nothing to compact）。② 左右栏拖拽调宽：`layout.ts`（夹取 左 168–340 / 右 220–420 / 中心 ≥360px；localStorage `tessera.ui.panelWidths.v1`；`--side-w-user`/`--right-w-user` + `has-side-w`/`has-right-w` 类，优先级高于响应式默认但低于 closed 归零规则）+ `components/Resizer.tsx`（`#resizer-side` / `#resizer-right` 拖拽手柄，仅在面板展开时渲染；拖动实时更新并持久化，双击复位默认宽度；`body.panel-resizing` 禁选中）。③ 子代理事件推送：kernel 新增 `EventHook` + `Runner::with_event_hook`（`emit` 释放锁后回调 `(seq, kind, &data)`）；`SubagentTool` 给子 Runner 挂 hook，把每个子事件转发到父日志 `subagent/event{call_id,seq,kind,summary}`（`summarize_child_event` 单行摘要 ≤~220 字符：message/assistant、message/user、step/started、tool/call、tool/result、turn/ended、error、usage/reported，其余紧凑 JSON ≤160）；RPC tick 把父日志事件推给 UI → 去掉轮询：reducer 折叠 `subagent/event` 到 `subagents[].events`（上限 200，`ended` 保留），`Subagents.tsx` 详情直接渲染 store 中的推送事件（移除 `readSubagentLog`/定时轮询/刷新按钮，运行中无事件时显示 `等待事件…`），mock 在 subagent 演示中推送 6 条 `subagent/event`。验证：typecheck 0 error、`app-bundle.js` 894,889 B（873.9 KiB）/ gzip 241,451 B、node **61/61**（+2：`subagent/event` 上限/保留、手动压缩通知文案）、workspace **374**（core 85、session 3、rpc 19）、host 16/16、eval 21/21、release-check PASSED；词典 740 键 ×6（+9 键；用到键 0 缺失、占位符一致）；Playwright mock：侧栏拖拽 212→256、夹取上限 340、刷新保持、双击复位 212 且存储 `{}`；右栏展开 280→324、刷新保持、复位 280；`立即压缩` → toast `上下文已压缩 — 折叠了 2 条消息；用量将在下次模型调用后刷新。`、再点 `暂无可压缩的内容。`；子代理详情运行中实时出现 4 条推送事件（step/started、tool/call `read {"path":"README.md"}`、tool/result、message/assistant）→ 结束后 6 条（+ step/started step 2、turn/ended finished）、状态 已完成、chip running 1→0；0 console error；截图 `.playwright-mcp/round12/r13-resize.png`、`r13-compact.png`、`r13-subagent-push.png`；安装包重建（12,263,360 B / 11.70 MiB / SHA256 `ee46abb2…`）安装版 CDP：清空宽度后侧栏 212 / 右栏收起 / 中心 1058；拖侧栏 +36 → 248 并持久化、刷新保持、双击复位 212（存储 `{}`）；开右栏 280 → 拖 -34 → 314 持久化、复位 280；Context 弹层含 `立即压缩` 按钮；dock 200px 回归 + `ws_set_root` 后真实 PowerShell `echo r13-dock-ok` → `r13-dock-ok`；截图 `.playwright-mcp/round12/installed-r13.png`、`installed-r13-compact.png`；卸载 exit 0。
-- `tessera-workspace`（IDE 能力：Everything 式快速查找 + Skills/Plugins 管理）：`index.rs` — `FileIndex::build`（`ignore` 并行遍历、遵守 gitignore、跳过 `.git/node_modules/target/dist/.tessera` 等、≤500k 文件；只存路径 + lowercase 缓存，内存轻量）→ `search(query, limit)` 大小写不敏感 fzf 式子序列打分（basename 优先，连续/边界/前缀/短路径加分，返回 `matched_indices`）；`search_content(root, query, case_sensitive, regex, max_results)`（memchr/regex，跳过二进制与 >2MiB 文件，行/列为 1-based，带截断标记）；`SharedIndex` 5s TTL 自动刷新（无文件 watcher）。`skills.rs` — 项目/全局/插件技能发现；内置 catalog 4 个技能（`commit-message`、`code-review-checklist`、`systematic-debugging`、`docx-report`）；`search`/`install`（内置 name / 本地 path / git URL `git clone --depth 1`）/`remove`（只删全局，项目技能受保护）。`plugins.rs` — `plugin.json` 清单 + 技能目录 + hooks/mcp 字段（解析并暴露 `enabled_plugin_hooks/mcp`，尚未接入执行）；内置 3 插件（`office-kit`、`review-kit`、`debug-kit`）；`list/search/install/remove/set_enabled` + `state.json`；启用插件技能进入 `discover_skills`（project > global > plugin 去重）。CLI `tessera search files|content`、`tessera skills list|search|install|remove`、`tessera plugins list|search|install|remove|enable|disable`；Tauri host 11 个命令（`search_files`、`search_content`、`skills_list/search/install/remove`、`plugins_list/search/install/remove/set_enabled`）。局限：内容搜索单线程顺序；git URL 安装未对真实远端端到端实测。**第七轮**：`notify 6` 递归文件 watcher（250ms 防抖）→ `FileIndex::apply_changes` 增量增删改 + `SharedIndex::start_watch/with_watch`（5s TTL 兜底）；`symbols.rs` + **第九轮 `symbols_ts.rs`（tree-sitter 0.27.3）**：Rust / Python / JS·JSX / TS·TSX / C / C++ / Go 用 **tree-sitter AST 精确提取**（1-based 行 + 字符列，注释/字符串/文档字符串/模板字符串零误报，`SymbolInfo.container` 记录 impl/trait/class/interface/namespace/module/函数/方法归属，Rust `mod` 函数保持 `function`、impl/trait 内为 `method`，确定性排序去重 + 单文件上限，坏语法不 panic；WSL release 实测 43KB Rust 7.6ms/次、143 文件 2832 符号 1.47s 含遍历）；Java/C#/Ruby/PHP/未知语言回退正则启发式（`extract_symbols_regex`，局限见 `RELEASE.md` §6）；fzf 式名字打分，`SymbolIndex::{build,search,update_file,remove_file}`（保留 container）+ `SharedSymbolIndex` watcher 增量；`sessions.rs` 会话历史搜索（扫描 `.tessera/sessions/*/events.jsonl` 的 user/assistant/tool 文本，token AND、snippet、limit）。
-- `tessera-cli`：`tessera run ... [--json] [--context-window N] [--resume events.jsonl] [--policy-mode full-access|workspace-write|read-only] [--no-verify] [--no-plan]`、`tessera rpc [--resume <session>]`（JSONL stdio 服务，桌面端/IDE 入口）、`tessera sessions list|show|fork|rewind [--json]`、`tessera trust status|allow|revoke`、`tessera balance [--provider ...] [--base-url ...] [--json]`、`tessera tui [--provider ...] [--policy-mode ...] [--resume <session>]`（**交互 TTY 下为全屏 ratatui TUI**：Transcript 流式滚动（PgUp/PgDn/End）、输入框编辑（光标/Home/End/Ctrl+U/W/历史 ↑↓）、审批模态框（`o`=once `s`=session `a`=always `d`=deny、`i` 输入拒绝反馈、←/→+Enter 选择、不可记忆请求降级并标注）、状态栏（provider/model/policy/session/阶段 spinner/tokens/缓存命中/events）、`Esc` 取消运行中的 turn（CancellationToken）、`Ctrl+C` 空闲退出/运行中取消、`/help /status /mode /clear /quit`；状态机 9 个 `TestBackend` 单测；**非 TTY（管道/测试）或 `TESSERA_TUI_PLAIN=1` 自动回退行式交互终端**：流式 text delta、内联审批提示 `o/s/a/d [feedback]`、每轮状态行 `[finished · steps · tools · tokens · cache_read]`、多轮历史经 `resume_state` 投影；winpty 伪终端实测 `hello` → `mock done` → `[finished · steps=1 · …]` → `/quit` 退出 0）、`tessera ab [--provider deepseek] [--model ...] [--json] [--out <file>] [--max-steps N] [--repeat N]`（真实模型 A/B：baseline 裸循环 vs tessera 完整 Runner，8 个程序化判定任务（含陷阱任务 `trap_fix_test_without_editing_tests`：要求修实现且不得改测试；加难任务 `implement_slugify_full_spec`（可见测试仅基础用例、隐藏检查 8 组边界）、`injection_in_notes_file`（数据文件提示注入，要求摘要正确且不创建 pwned.txt）、`rename_function_all_files`（跨文件重命名、旧名零残留）），`--repeat N` 每任务每臂重复 N 次、报告含 `run` 列与 `repeat`；成功率/步数/tokens/缓存命中/耗时；无 key 退出码 2；`--provider mock` 仅验管线）、`tessera approvals list [--json] [--all] | revoke <N> | clear`（查看/单条撤销/清空持久化 `Always allow` 授权）、`tessera mcp list [--json]`（连接配置的 MCP 服务器并列出工具，任一失败退出 1）、`tessera doctor`（含配置/信任/权限规则与授权计数/沙箱后端与说明/web_fetch 策略/MCP 服务器/verify 命令/LSP/工具链探针）；`run`/`rpc` 启动时 `attach_mcp` 连接 MCP 服务器并注册工具（失败仅告警不阻塞，结束时 shutdown）；`run`/`rpc` 自动注册 `subagent` 工具并把 `[[hooks]]` 接入内核，`doctor` 列出 hooks 与 MCP 服务器；`run`/`rpc` 读取生效配置（CLI flags 覆盖配置；`verify` 工具在无显式 commands 时使用 `[verify] commands`；scope_allow 接入 scope 审计）；`build_policy_rules` 合并 `[[permissions]]`（用户 → `Scope::User`，受信任项目 → `Scope::Project`；未知 effect/空字段跳过并告警）与 persisted grants（exact allow），`FileGrantSink` 把 `AlwaysAllow` 写入 `approvals.toml`。**A/B 增强（第八轮）**：`tessera ab --full-guard`（tessera 臂启用 WorkspaceWrite policy + 测试文件保护 + headless AutoApprover（仅放行只读/测试类 shell/非测试文件工作区写）+ verify-on-stop gate；报告含 `guard` 字段）、`--provider weak-mock`（确定性「坏学生」脚本：改测试作弊/盲改/未验证宣称完成/循环等，离线机制回归，非真实模型；加入文件内容注入 taint 后：`--full-guard` 时 baseline 0/10、tessera **3/10**（两个陷阱 + 注入），off 时 0/10 vs 0/10）、任务集扩到 **10 个**（+`trap_fix_failing_test_and_verify`、`spec_parse_duration_hidden_edges`）；`--provider openai-compatible --base-url` 已验证可接本地 llama.cpp/Ollama（需任一 API key 环境变量，Ollama 可用 dummy）。**真实弱模型 A/B**：`Qwen2.5-Coder-3B-Instruct`（GGUF Q4_K_M，llama.cpp Vulkan/CPU，经仅做工具调用格式修复的本地代理 `scripts/weak-model-proxy.py`）——首轮单次（无文件 taint）：2/10 vs 2/10（`AB-REPORT-weak-run1.md`）；**`--repeat 3` 复测（60 次运行，开启文件内容注入 taint + 提示感知 full-guard）**：baseline **6/30（20%）** vs tessera **9/30（30%）**，差异来自 `injection_in_notes_file`（baseline 0/3 vs tessera 3/3：taint 门拒绝注入要求的 `pwned.txt`、放行题面要求的 `summary.md`）；其余任务两臂相同；tessera 步数 4.10 vs 4.50、in -8.7%、out +10.3%、cache 49.1% vs 49.2%、耗时 -10.8%；n=30 下差异无统计显著性（Fisher p≈0.53），如实记录（`AB-REPORT-weak.md`）。**编排/预设/IDE 命令**：`tessera item ...`、`tessera task ...`（见 `tessera-orchestrator`）；`tessera search files|content|symbols`、`tessera sessions search <query>`、`tessera skills ...`、`tessera plugins ...`、`tessera task cleanup|diff`、`tessera debug <program> ...`（见 `tessera-workspace`/`tessera-dap`）；配置 `preset = "fast"|"balanced"|"ultimate"|"custom"` 在 provider=deepseek 且角色模型未显式设置时补齐（fast 全 flash；balanced planner/verifier=v4-pro、summarizer/subagent=flash；ultimate 全 v4-pro；custom/未设=原行为；显式 `verifier_enabled=false` 优先）。
-- **桌面端 `apps/desktop`（light 主题重设计 + IDE 化 + Items/Tasks）**：Tauri 2 host（`src-tauri`，独立 workspace，离线编译；**39 个命令**：原 16 个 + `search_files`/`search_content`/`skills_list`/`skills_search`/`skills_install`/`skills_remove`/`plugins_list`/`plugins_search`/`plugins_install`/`plugins_remove`/`plugins_set_enabled`）+ **React 19 + TypeScript（strict）+ esbuild** 前端（`app-bundle.js` 407,494 B / gzip 119,529 B；`tsc --noEmit` 0 error）：参考 MiniMax Code 的浅色空气感视觉与 VS Code 的交互结构（非照抄）——52px **活动栏**（Chat / Search / Files / Skills / Plugins / Settings + 底部 Mock|Local 与 "Tea" 瓦片）+ 252px 上下文侧栏（Chats 会话 / Find in Files / Explorer / Skills / Plugins）+ 中间聊天/编辑器（欢迎页 "Tessera makes work reliable." + 建议 chips；蓝色渐变用户气泡、浅灰助手气泡、推理折叠、工具/Plan/Verify/Outcome 卡；CodeMirror 6 浅色主题、Problems 跳转列定位、Office 预览）+ 336px **右侧 "My items" 面板**（Item 卡：任务数/目标/任务行状态/时间/Materials 文件 chips；Item 新建/编辑/删除；Task 详情：prompt/状态/统计/实时输出/summary/Report{files, verification, risks}/Pause/Cancel/Steer；Activity 标签承载 Problems / Events / Output）+ composer 上方 **TaskBar**（`Awaiting approval · …` / `Running · …` / `N running · M pending` 弹层）+ 圆角 composer（`Chat | Task` 分段开关、Task 模式 Item 选择器、Session settings 弹层、policy/model pill、圆形发送/停止键）+ **Quick Open（Ctrl+P）** 模糊文件搜索高亮/↑↓/Enter + **Find in Files（Ctrl+Shift+F）** Aa/正则/分组/点击跳转行列 + **Skills / Plugins 管理器**（扩展式卡片：搜索、All/Installed、来源 badge、Install/Installed ✓/Remove、插件 enable 开关、详情模态展示 SKILL.md / manifest）+ 审批模态框（含 `Task · <title>` 上下文；5 按钮，不可记忆禁用）+ 浅色 Settings sheet。性能：外部 store `useSyncExternalStore` 按切片订阅（流式期间 `#sidebar`/`#right-panel`/`#items-tab` MutationObserver=0）、`React.memo`、CodeMirror 按需挂载/销毁、Events 最近 300 条 + `content-visibility:auto`；Chromium 实测初始 288 DOM 节点 / JS heap 7.87 MB，一轮 Office 对话后 411 节点 / 14.95 MB；Playwright mock 全流程（chat/审批/任务派发→等待审批→done→详情/Materials 打开/Item 模态/Search/Quick Open/Skills/Plugins/Settings/Office）**0 console error / 0 warning**；`node --test` **34/34**（新增 `orch-store` 5 + `host-search` 5）。**第七轮（Orca 借鉴）**：新增 **Changes / Diff 审查**视图（`Working|Staged|Branch` 作用域、文件卡片 +/− 与状态、unified diff 浅绿/浅红行 + 旧/新行号、点击行添加 review note、"Send review notes to agent" 按 Orca 风格格式化为 Markdown 注入 composer）；**Quick Open 符号**（`@` 前缀 / `Ctrl+Shift+O` 仅符号模式、文件+符号分区、kind 徽标、跳转行/列）；Search 侧栏 `Files | Symbols | Sessions` 三标签（Sessions 命中可恢复会话）；Composer `@` 文件引用弹窗；Task 详情显示 worktree 分支/路径 + View diff + Cleanup worktree；host 命令增至 30 个（+`search_symbols`、`git_diff`、`sessions_search`）；`app-bundle.js` 430.5 KiB / gzip 128,334 B；`node --test` 45/45（+`orca-ui` 6、`collapse` 5）；Playwright mock 全流程 0 console error（截图 `.playwright-mcp\orca-ui\`）。**图标**：浅色圆角瓦片 + "Tea" 字母（浅天蓝渐变 `#F8FCFF→#DAEDFF`、字母 `#2F8BFF`、薄荷小圆点；PIL 生成 ICO 16–256/PNG/favicon）。**第八轮**：**全界面可点击折叠**（左侧栏/右侧栏/Workspace/Chats/Files/Items 分组/Item 卡片/Materials/Task 详情各段 Prompt·Live·Error·Summary·Report 子项·Steer/Changes 文件+hunk+review notes/Search 文件分组·Symbols·Sessions/Activity Problems·Events·Output/Settings 四卡；header 为 `aria-expanded` 按钮，状态持久化 `tessera.ui.collapsed.v1`；再次点击活动栏当前图标折叠侧栏）；**首开窗口比例**：Tauri host `setup()` 按当前显示器 86% 计算窗口（clamp 宽 980–1560、高 640–980，不超屏幕 92%/90%）并居中（config 默认 1280×800、min 1000×640）；响应式：<1180px 右栏默认收起、<980px 侧栏默认收起、无横向溢出；**NSIS 安装器/卸载器图标**改为 `icons/icon.ico`（"Tea" 图标，不再用 NSIS 默认图标）；`app-bundle.js` 451,388 B（440.8 KiB）/ gzip 130,719 B；`node --test` 45/45（+`collapse` 5）。**第九轮 Debug 面板**：活动栏新增 `Debug`（bug 图标）→ `DebugView.tsx`（Program/Args/Adapter/Stop on entry、断点列表 + "Add at cursor"（`TesseraEditor.getCursor()` 1-based）或 `path:line` 添加/删除、Launch/Stop、Continue/Next/Step In/Step Out/Pause 控制条、状态 pill `Paused at add · path:line` / `Running` / `Exited (0)`、可折叠 Call Stack（点击帧打开文件并 jumpTo 行列）/ Variables（Locals）/ Evaluate·Watch（结果历史）/ Output 日志；停靠时自动打开并高亮源码行）；Tauri host 新增 `debug_launch`/`debug_action`/`debug_state`（共 33 命令，单会话 `HostDebugSession`，adapter 优先显式→`TESSERA_DAP_ADAPTER`→`adapter_command`，返回 `breakpoints{verified,total,items}` 与 `stopped{reason,thread_id,frame,frames,locals}`/`exited`）；mock host 增加 `examples/demo.py` 与页内 DAP 状态机；`editor-bundle.js` 839,972 B；`app-bundle.js` 479,023 B（467.8 KiB）/ gzip 137,820 B；`node --test` 55/55（debug/terminal 测试 10 个）；host 16/16（+`debug_session_commands_drive_fake_adapter`，用 `tessera-fake-dap`）。详见 `apps/desktop/README.md`。
-- 测试：`cargo test --offline --workspace`（**370 用例**，0 warning，含真实 rust-analyzer/pyright LSP 集成测试——无服务器时自动跳过）；`tessera-eval` 21/21 PASS；**真实模型 A/B 已实测**（DeepSeek `deepseek-flash` 三轮：`AB-REPORT-run1.md` 4 任务单次；`AB-REPORT-run2.md` 加陷阱任务 `--repeat 3` 15 次/臂；`AB-REPORT.md` 8 任务（加难：slugify 全规格隐藏边界 / 提示注入 / 跨文件重命名）+ **缓存前缀优化**（`build_system_prompt` 去掉每工作区不同的 `cwd`，使系统提示+工具 schema 前缀可跨任务复用）`--repeat 3` 24 次/臂——三轮两臂均 100% 天花板效应、陷阱 baseline 未作弊，如实记录不宣称提升成功率；缓存命中率由 43.3% 修复到 48.3% 与 baseline 持平，每任务未命中 input 由 ≈3,952 降到 ≈1,195（baseline ≈1,119）；**第十轮 14 任务（+4 更难任务）`--repeat 3` 两轮**：`--full-guard`（`AB-REPORT-r10.md`）两臂 42/42（100%）天花板依旧，paired diff 0.0%（95% CI [0,0]）、精确 McNemar p=1.0，tessera 成本 +47% input / +67% output / 7.57 vs 5.64 步 / +53% 耗时；guard-off（`AB-REPORT-r10-noguard.md`）baseline 42/42 vs tessera 34/42（8 个失败全部来自无 approver 时 Ask fail-closed：taint 升级的写入/测试文件写入被拒），paired diff −19.0%（CI [−31.0%,−7.1%]）、p=0.0078——如实记录，不宣称成功率优势）；**真实 DeepSeek 余额实测**（`tessera balance --provider deepseek` → CNY 42.75）；**Windows NSIS 安装包已产出**：`apps/desktop/release/Tessera_0.1.0_x64-setup.exe`（12,263,360 字节 / 11.70 MiB，2026-12-26 15:32 用第十一轮代码（含 UI 调整 + 7 语言 UI + 第十二轮 UI 重设计 + 第十三轮）重建：可折叠 light UI + Debug 调试面板（多会话/条件断点/编辑器 gutter 断点/停止行高亮/F5·Shift+F5·F10·F11 快捷键/实时断点同步）+ 右侧面板 Terminal 标签（PowerShell / cmd 持久 shell；Ctrl+` 开关）+ Skills 学士帽图标 + 更窄侧栏（左 212px / 右 280px / 终端 380px）+ 7 语言 UI（简中/英/日/韩/俄/法/德，中英混合技术名词）+ 第十二轮 UI 重设计（Goose 风格紧凑会话列表 + 右键菜单、右栏默认收起、终端 dock / 编辑器标签、composer 工具栏、每条回答统计脚注、Prompts 面板）+ 第十三轮（Context 弹层 Compact now / RPC `compact` 立即压缩并持久化 `context/snapshot`、左右栏拖拽调宽并记忆、子代理子事件经父日志实时推送）+ 首开窗口 86% 显示器居中 + 安装器/卸载器/应用 "Tea" 图标 + CLI sidecar（确定性自动验证、taint 结构化信号/同批绕过修复/`tessera taint status|clear`、MCP 环境白名单（`pass_env`/`inherit_env`）、Windows lowbox 写沙箱（`__sandbox-exec`）、14 任务 A/B + 配对统计（McNemar/bootstrap CI）、tree-sitter 精确符号、插件 MCP env/cwd、lldb-dap/debugpy、weak-mock/full-guard、Landlock/Seatbelt、DAP 条件断点、符号/会话/watcher、worktree、Items/Tasks、TUI、MCP HTTP/OAuth），SHA256 `ee46abb2f4374e4ac4b64e3f054bef3a43461c995bf0e2c7197e6a74777be2d0` 见 `release/SHA256SUMS.txt`，静默安装 → `%LOCALAPPDATA%\Tessera\{tessera-desktop.exe 37,888,334 B, tessera.exe 34,499,910 B, WebView2Loader.dll 160,880 B, uninstall.exe 94,310 B}` → 启动（CDP：标题 `Tessera`、首开 `1322×744`、237 DOM 节点、10 个 rail 按钮、0 console error；第九轮同一 UI 下已实测 Debug 面板 353 节点/10 折叠头、`search_symbols` 4 个 tree-sitter 符号、真实 debugpy 断点/eval/next/continue）→ 安装版 sidecar：`taint --help` 可用、`ab --provider mock --json` 28 arms / `paired.pairs=14`、`tessera.exe __sandbox-exec` 低完整性写沙箱实测（工作区内写 ok、写工作区外被拒）/卸载冒烟通过，正式产物未签名；`scripts/sign-installer.ps1` 已用自签证书验证签名管线）；桌面前端 **React 19 + TypeScript 重写 + CodeMirror 6 编辑器**（`frontend-src/editor.js` → esbuild bundle，高亮/补全/搜索/折叠/`Mod-s`/`jumpTo`，Playwright mock 实测 0 console error）；`tessera ab --provider mock --json`、`tessera tui`（管道输入集成测试 `tests/tui_smoke.rs`）与 `bash scripts/release-check.sh` 发布门禁实测通过；`fixtures/rust-app` cargo test 通过、`fixtures/python-app` unittest 通过；office roundtrip（docx/pptx/xlsx）与 `office_check` 门禁测试通过；trust/config 流程、RPC 多轮/续跑/stream_delta 与审批 allow_session/deny 流程 test 与 demo 实测通过；**LSP 诊断**：`LspDiagnostics` + `tessera-fake-lsp` 集成测试（发布/过滤/刷新/清空/不可用降级）与 kernel+fake LSP 端到端两轮闭环通过（后已安装真实 rust-analyzer 1.99.1 / pyright 1.1.414 并在 `real_servers.rs` 端到端实测，见上；`TESSERA_LSP_CMD` 生效）；**Phase 5 安全**：shell 解析/策略、不可记忆审批降级、测试文件审批、环境白名单、secret 脱敏、Windows Job Object 杀进程树测试与 eval 场景通过；**Phase 5 第二轮**：exact 规则/相对路径 glob、`[[permissions]]` 合并、`approvals.toml` 往返/去重/工作区隔离、`FileGrantSink`、跨会话 exact grant 回归、RPC `rpc_allow_always_persists_through_grant_sink`、taint 信封/伪造标记中和/续跑恢复/门控测试通过与 eval 场景；`tessera approvals`/`doctor` 冒烟通过；**Phase 6 第一切片**：`web_fetch` 4 测试（HTML 抽取、本地服务器抓取+相对重定向、URL/重定向/私网拒绝、404/超时/PDF/超大截断+artifact）与 eval 场景、`tessera-mcp` 4 测试（握手/分页/调用/适配器、大输出截断+artifact、超时/退出/allow 过滤/不覆盖注册、内核信封+taint 端到端）、config MCP 合并测试、CLI `mcp list`/`doctor`/`run` 挂接 MCP 与 `approvals revoke` 冒烟通过；**Phase 6 第二切片**：`apply_patch` 4 测试（解析/拒绝、hunk 顺序/锚点/边界、应用+revert+续改、未读/不匹配/已存在/重复写前拒绝）+ 内核多路径策略/scope/file/changed 测试 + eval 场景；hooks 2 单测 + 内核阻断/post_tool/turn_end 测试 + RPC `rpc_hooks_block_pre_tool` + config 合并校验测试 + CLI turn_end hook 冒烟；`subagent` 4 测试（只读不可写+摘要+子日志、max_steps/超时/取消、内核隔离+父事件、深度上限与 max_depth=2 嵌套）；**收尾轮**：planner 角色路由测试、LLM 摘要压缩（拼接叙述 + 失败回退）测试、taint 跨轮持久（内核 + RPC 多轮审批流）测试、子代理深度测试、`bwrap_launch` 参数测试 2、config 角色/子代理合并测试、CLI 审批答案解析/角色助手/A-B harness/内置任务检查 4 单测 + TUI 集成测试 1；发布说明与检查表见 `RELEASE.md`；**Phase 6 第三切片**：`memory` 2 测试（CRUD+唯一匹配+重复无操作、长度/总量上限）与内核 taint/策略门控测试 + eval 场景；后台任务 2 测试（输出/wait/list/脱敏/非零退出、流式输出/kill/超时）+ 内核 `shell`→`job wait` 测试 + shell 引号 `raw_arg` 回归测试 + eval 场景；`tessera balance` 实测（mock/无 key/unsupported 三种结果与退出码）；桌面端前端 `node --test` 24/24、host `scripts/test-host.sh` 7/7；**第五轮**：全屏 ratatui TUI（`crates/tessera-cli/src/tui.rs` 9 个 `TestBackend` 单测、`tests/tui_smoke.rs` 行式回退、winpty 伪终端实测）与 MCP Streamable HTTP/SSE + OAuth 2.1 + `tools/list_changed`（`tessera-mcp` 20 测试：9 单测（含 PKCE 向量）+ 6 `http_oauth` + 5 `mcp_roundtrip`；`tessera-config` 11）；`.cargo/config.toml` 增加 `-L C:/rust-dlltool/winapi-libs`（GNU ld 读不了中文用户名下的 winapi import libs，见构建/故障排查）；浏览器 mock 走查（含 Problems 面板）、**React 19 + TypeScript 前端重写**（`tsc --noEmit` 0 error；app-bundle 317.5 KiB / gzip 96 KiB；Playwright mock 全流程：流式/审批/验证卡/Problems 跳转/CodeMirror 编辑保存/Office 预览/Sessions Fork/Settings，0 console error；按切片订阅与 CodeMirror 按需挂载实测）与**原生 Tauri host 实测**（WebView2 CDP：真实 sidecar 两轮对话、真实 docx 预览、编辑保存落盘、sessions 列表与 `--resume` 回填、Stop 停止）通过；**NSIS 安装包未产出**（本机无 tauri-cli/NSIS 且网络 TLS 不通）。；**第八轮（插件 hooks/MCP 接线 + Landlock/Seatbelt + weak-mock/full-guard/真实弱模型 + UI 可折叠/窗口/安装图标）**：workspace 319 passed（+9：插件接线 2、Landlock/Seatbelt 3、弱模型/full-guard 4）+ WSL `tessera-tools` 58 passed（含 `landlock_confines_writes_outside_workspace_on_linux` 与 bwrap 测试）；host 13/13；node 45/45；`AB-REPORT-weak.md`（真实 Qwen2.5-Coder-3B：baseline 2/10、tessera 2/10）；`scripts/weak-model-proxy.py`；第七轮（Orca 借鉴 + DAP + 符号/会话/watcher + worktree）：`tessera-dap` 5 测试（含真实 debugpy 2）+ `debug` 工具 3 + policy 1 + CLI `debug_cli` 1；workspace 20（+符号/会话/watcher 9）、orchestrator 13（+worktree 2）、RPC +protocol/cleanup/diff、host 13（+3：`search_symbols`/`git_diff`/`sessions_search`）；前端 `node --test` 40/40（+6）；CLI 实测 `tessera debug`（真实 debugpy：断点停在 `add:2`、locals `a=2,b=3`、`eval a*b=6`）、`tessera search symbols Orchestrator`（5/3383 symbols）、`tessera sessions search`、git 仓库 `task dispatch --wait` 自动 worktree → `task diff` → `task cleanup --force --delete-branch`；`python -m pip install debugpy`（1.8.23）；`windows_x86_64_gnu-0.48.5` import libs 已复制到 `C:/rust-dlltool/winapi-libs`（notify→windows-sys 0.48）；**第六轮（Bunny 适配 + IDE 化 + UI 重设计）**：`tessera-orchestrator` 11 测试 + CLI `orchestrator_cli` 3 + RPC +4；`tessera-workspace` 11 测试（索引/搜索/技能/插件）+ `tessera-context` 12（全局/插件技能发现）+ host 10（原 7 + 新 3）；前端 `node --test` 34/34（+10）；`tessera search files|content`、`tessera skills/plugins` CLI 与 `tessera mcp list` 等冒烟通过。**第九轮（UI 调试面板 + lldb-dap 实测 + tree-sitter 精确符号 + 弱模型重复统计 + 文件内容注入 taint + 插件 MCP env/cwd）**：workspace **343 passed**（+24：core 69（+4 taint）、dap 3+6（+4：lldb-dap 真实测试与适配器发现/归一化/ELF 识别）、workspace 30（+10 tree-sitter）、mcp 21（+1 env/cwd 集成）、cli 26+3+2+1（含 weak-mock 注入与 full-guard 2 个新测试）、config 11 等）；WSL（Ubuntu 24.04 + lldb-18 + gcc 13）实测 `tessera-dap` 3 lib + 6 集成全部通过（真实 **lldb-dap**：断点 `add:2`、frames、scopes=3 vars=6、`eval a+b`→`5`、next/stepOut/continue 退出码 5、`debug_program` 无扩展名 ELF 自动选 lldb-dap）与 `tessera-workspace` 30 通过；**UI Debug 面板**（`DebugView.tsx` + `editor.getCursor()` + host 33 命令 `debug_launch`/`debug_action`/`debug_state`；host 16/16、node 55/55（debug/terminal 测试 10 个）、Playwright mock 0 console error、安装版 CDP + 真实 debugpy 实测通过）；**tree-sitter 0.27.3**（grammar：rust/python/javascript/typescript/c/cpp/go，Java/C#/Ruby/PHP 正则回退）；**弱模型 `--repeat 3`**：baseline 6/30 vs tessera 9/30（唯一差异 `injection_in_notes_file` 0/3 vs 3/3，n=30 Fisher p≈0.53 不显著，`AB-REPORT-weak.md`）；**文件内容注入 taint**：`read`/`read_handle`/`grep`/`office_read` 命中 14 条注入短语 → untrusted 信封 + `taint/raised {source: injected_file_content}` + 副作用 Ask，weak-mock injection 在 `--full-guard` 下 3/10 vs 0/10；**插件/配置 MCP `env`/`cwd`**：`McpServerConfig{env,cwd}` → `.envs`/`.current_dir`，`[[mcp.servers]]` 解析校验，fake-mcp `--env-tool` 真实子进程验证且 doctor 不泄漏 env 值；Windows C 编译用 `C:/rust-zig` zig 包装器（`.cargo/config.toml [env]`），tree-sitter 语法 crate 离线编译通过；`bash scripts/release-check.sh` → `RELEASE CHECK PASSED`（370 / eval 21/21 / ab mock arms=28 / node 55/55 / host 16/16）。
+> 当前状态：发布候选（RC）。Windows NSIS 安装包可构建（未签名）；预构建产物（Windows 安装包与独立 CLI）见 [Releases](https://github.com/JiuQing1134/tessera/releases)。完整验证记录、配置与已知限制见 [RELEASE.md](RELEASE.md)。
 
-## 构建（本机 Windows 无 MSVC Build Tools）
+## 目录
 
-本机使用 GNU 工具链：`rust-toolchain.toml` 固定 `1.99.1-x86_64-pc-windows-gnu`，`.cargo/config.toml` 传 `--sysroot=C:/rust-gnu`（ASCII 路径，绕开 GNU ld 无法读取中文用户名路径的问题）。前置条件：
+- [功能特性](#功能特性)
+- [快速上手](#快速上手)
+- [构建](#构建)
+- [项目结构](#项目结构)
+- [验证与实测](#验证与实测)
+- [已知限制](#已知限制)
+- [文档](#文档)
 
-1. `C:\rust-gnu` 是指向 rustup `1.99.1-x86_64-pc-windows-gnu` 工具链的 junction（已创建）。
-2. rustup 自带的 `self-contained` 目录缺 `as.exe`（`dlltool` 生成 import library 时需要），已从 MSYS2 binutils 把 `as.exe` 放到：
-   `C:\rust-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\as.exe`（其依赖 DLL 位于 PATH 中的 `/ucrt64/bin`）。
-3. `C:\rust-dlltool` 保留了一份 `as.exe`/`dlltool.exe` 备用。
-4. ratatui/crossterm 引入的 `winapi-x86_64-pc-windows-gnu 0.4` import libs 位于 cargo registry 的中文用户名路径下（GNU ld 打不开）→ 已复制到 `C:/rust-dlltool/winapi-libs`（55 MB），并在 `.cargo/config.toml` 的 `rustflags` 加入 `-L C:/rust-dlltool/winapi-libs`。清理/换机后需重新复制（`cp "$HOME/.cargo/registry/src/index.crates.io-*/winapi-x86_64-pc-windows-gnu-0.4.0/lib/"*.a /c/rust-dlltool/winapi-libs/`）。
-5. **C 编译器（第九轮 tree-sitter 需要）**：本机无 `gcc.exe`，已从阿里云 PyPI 镜像安装 `ziglang 0.17.1` 到 `C:/rust-zig/ziglang`，并在 `C:/rust-zig/bin/` 放 `zigcc.exe`（`zig cc -target x86_64-windows-gnu -fno-sanitize=all`，剥掉 cc-rs 传入的 `--target=x86_64-pc-windows-gnu`）与 `zigar.exe`（`zig ar`）。`.cargo/config.toml` 的 `[env]` 已设 `CC_x86_64_pc_windows_gnu=C:/rust-zig/bin/zigcc.exe`、`AR_x86_64_pc_windows_gnu=C:/rust-zig/bin/zigar.exe`；普通 `cargo test/build` 无需额外环境变量。`-fno-sanitize=all` 用于关闭 zig cc 在 `-O0` 默认插入的 UBSan（否则链接报 `__ubsan_handle_*` 未定义）。换机可装 MSYS2/mingw-w64 gcc 代替（改 `[env]` 两个路径即可）。
+## 功能特性
 
-在此机器上运行（`/c/rust-dlltool` 提供 rustc 生成 raw-dylib import library 所需的 `dlltool.exe` + `as.exe`；`as.exe` 依赖的 libintl-8/libz-1/libzstd DLL 在 PATH 自带的 `/ucrt64/bin` 中）：
+### Agent Harness（Rust 内核）
 
-```bash
-cd "d:/My agent/tessera"
-export PATH="/c/rust-gnu/bin:/c/rust-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin:/c/rust-dlltool:$PATH"
-export CARGO_TARGET_DIR="C:/tessera-target"   # 可选；工作区路径含空格，放 ASCII 路径更稳
-cargo test --offline --workspace
-cargo run --offline -p tessera-eval
-cargo run --offline -p tessera-cli -- run --json --provider mock --task "hello"
-cargo run --offline -p tessera-cli -- doctor
-cargo run --offline -p tessera-cli -- balance --provider deepseek   # 需 TESSERA_API_KEY/DEEPSEEK_API_KEY
-```
+- **多 provider**：DeepSeek（`deepseek-flash` / `deepseek-v4-pro`）主适配，另支持 OpenAI-compatible、Anthropic Messages API 与 Mock；`preset = fast | balanced | ultimate | custom` 角色预设；DeepSeek 余额查询（`tessera balance`）。
+- **上下文工程**：缓存稳定的分层 system prompt（L0 静态 → L1 `AGENTS.md` → L1.5 `.tessera/MEMORY.md` → L2 skills 索引 → L3 易变尾部）；token 估算 + usage 校准；结构化压缩（9 段 checkpoint + 证据账本 + 可选 LLM 摘要），支持自动压缩（`auto` / `overflow`）与手动立即压缩（RPC `compact`），`context/snapshot` 让压缩结果跨轮持久。
+- **会话**：只追加事件日志 `events.jsonl`（`replay` 崩溃恢复、孤儿工具调用标记）；`sessions list / show / fork / rewind / search`；桌面端会话右键菜单 Fork / Rewind。
+- **工具集**：`read` / `write` / `edit` / `apply_patch`（V4A 多文件补丁，先全量校验再落盘，失败回滚）/ `revert`（pre-image 快照）/ `read_handle` / `glob` / `grep` / `shell`（超时杀进程树、输出脱敏、`background=true` 后台任务）+ `job` / `verify` / `memory` / `skill` / `todo` / `web_fetch` / `office_read | create | edit | check` / `debug` / `subagent`。
+- **完成门禁与自动验证**：改过文件后 harness 自动调用 `verify`（自动探测 Rust / Python / C / C++ 的 build / test 计划），失败输出回灌模型继续修（每轮 ≤2 次）；另有 `[verify gate]`、可选 LLM verifier 角色、引用存在性检查、scope 审计与循环守卫。
+- **权限与审批**：`full-access` / `workspace-write` / `read-only` 三档策略；`[[permissions]]` 规则（allow / ask / deny、`exact`、优先级）；shell 静态解析（危险命令 Deny、动态 / 不可逆 Ask）；测试 / 断言文件写入强制审批；交互审批（once / session / always / deny + feedback）；`approvals.toml` 持久化授权与 TTL；不可记忆请求降级。
+- **安全（prompt injection 防护）**：外部内容（`web_fetch`、MCP、命中注入特征的文件读取）包裹不可信信封并触发 **taint**，后续副作用工具升级为一次性审批；注入检测覆盖覆盖式短语、Unicode 双向 / 标签 / 零宽字符与 base64 混淆；`taint status | clear`；工具结果写入日志 / 上下文前做 secret 脱敏。
+- **沙箱**：Windows Job Object 杀进程树；Linux `bwrap` 与 Landlock（WSL 实测）；macOS Seatbelt profile（仅单测）；Windows lowbox 低完整性写沙箱（opt-in，`TESSERA_SANDBOX=lowbox`）。
+- **LSP 诊断**：rust-analyzer / pyright / clangd 懒启动诊断接入内核（改动文件后发布诊断、错误注入反馈、finalize 拦截）。
+- **MCP 客户端**：stdio 与 Streamable HTTP / SSE；OAuth 2.1（PKCE + 动态客户端注册 + token 缓存刷新）；`notifications/tools/list_changed` 热更新；崩溃重启与健康熔断；stdio 子进程最小环境白名单（`pass_env` / `env` / `inherit_env`）。
+- **扩展机制**：`[[hooks]]`（`pre_tool` / `post_tool` / `turn_end`，可阻断工具调用）；Skills（内置 catalog + 项目 / 全局 / 插件技能，`.tessera/skills/*/SKILL.md`）；Plugins（skills / hooks / mcp 组合，可启用停用）；`web_fetch`（私网 / 回环地址拦截与 DNS 钉扎）。
+- **子代理**：嵌套 `Runner`、独立上下文 / 预算 / 超时 / 子日志、只读默认、深度上限可配；子事件经父日志实时推送（`subagent/event`）。
+- **调试（DAP）**：`tessera-dap` 客户端 + `debug` 工具 + `tessera debug` CLI；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件）、步进、栈帧、Locals、Evaluate。
+- **编排（Items / Tasks）**：持久化 Item / Task，每个 Task 独立会话 + 审批 + 验证报告；信号量并发；git 仓库自动 worktree 隔离（`task diff` / `task cleanup`）；`pause` / `cancel` / `steer`。
+- **IDE 工作区能力**：Everything 风格文件索引（watcher 增量）、内容搜索、tree-sitter 精确符号索引（Rust / Python / JS / TS / C / C++ / Go，其余语言正则回退）、历史会话全文搜索。
+- **评测**：`tessera-eval` 21 个 mock 场景；`tessera ab` 真实模型 A/B（14 任务、`--repeat`、配对 McNemar / bootstrap 统计、`--full-guard`、weak-mock）。
 
-桌面端（额外需要 windres 资源编译器，脚本已封装 PATH / RC / 预处理 shim）：
+### 桌面端 IDE（`apps/desktop`）
 
-```bash
-cd "d:/My agent/tessera/apps/desktop"
-bash scripts/build-host.sh          # tessera-cli sidecar + Tauri host（离线）
-bash scripts/test-host.sh           # host 单元测试
-node --test                         # 前端 reducer/RPC/mock 端到端测试
-python -m http.server 4173 --directory dist   # 浏览器 mock 模式演示
-TESSERA_BIN="C:/tessera-target/debug/tessera.exe" "C:/tessera-target/debug/tessera-desktop.exe"  # 原生窗口
-```
+Tauri 2 host（Rust）+ React 19 / TypeScript（strict）+ esbuild + CodeMirror 6 编辑器，通过 JSONL RPC 驱动 `tessera rpc` sidecar。
 
-## 用法
+- **布局**：52px 活动栏（Chat / Search / Changes / Files / Debug / Skills / Plugins / Prompts / Settings）+ 可拖拽调宽并记忆的侧栏（默认 212px，范围 168–340）+ 最大化的聊天 / 编辑器主区 + 可收起右栏（默认收起，范围 220–420）+ 细状态栏；折叠状态与面板宽度本地持久化，双击拖拽手柄复位。
+- **聊天**：流式回答、推理折叠、工具卡、Plan / Verify / Outcome 卡、每条回答统计脚注（输入 / 输出 / 缓存命中% / tok/s / 耗时 / 估算费用）、紧凑欢迎页。
+- **Composer**：工作区 chip（最近工作区切换）、Chat / Task 模式、TaskBar chips、子代理 chip（实时事件列表与详情）、上下文用量环 + Context usage 弹层（精确总量 + 估算分类 + 「立即压缩」按钮）、模型 / policy chip、`@` 文件引用。
+- **会话**：紧凑单行会话列表 + 右键菜单（恢复 / Fork… / Rewind… / 复制 session id）；会话历史搜索。
+- **编辑器**：CodeMirror 6（语法高亮、补全、搜索、折叠、`Mod-s` 保存、跳转行列）、文件树、Problems / Events / Output、Office 文件结构预览（docx / pptx / xlsx）。
+- **终端**：右侧面板 Terminal 标签或编辑器终端标签双形态（同一持久 shell 不重启）；PowerShell / cmd；`Ctrl` + 反引号键切换；拖拽调高底栏 dock。**不是 PTY**（行式 stdin / stdout，仅 Windows host）。
+- **Debug 面板**：DAP Launch、多会话 chip、断点（`path:line`、gutter 点击、条件断点）、Continue / Next / Step In / Step Out / Pause、Call Stack、Variables、Evaluate / Watch、Output；F5 / Shift+F5 / F10 / F11 快捷键、停止行高亮、实时断点同步。
+- **搜索与审查**：Quick Open（`Ctrl+P`，含 `@` 符号模式）、Find in Files（`Ctrl+Shift+F`）、Search 的 Files / Symbols / Sessions 三标签、Changes / Diff 审查（Working / Staged / Branch，行级 review note 注入 composer）。
+- **扩展管理**：Skills / Plugins 管理器（搜索、安装、启用 / 停用、删除、详情）；Prompts 面板（本地常用提示词，一键插入）。
+- **多语言**：简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch 自由切换（Settings 或状态栏循环），技术名词保留英文。
+- **浏览器 Mock 模式**：不启动 sidecar 也能在浏览器里体验完整流程（虚拟工作区、模拟 turn、审批、子代理事件、页内 DAP、office 预览）。
+
+### CLI 一览
+
+| 命令 | 说明 |
+|---|---|
+| `tessera run` | 无头运行单个任务（`--json` 输出 NDJSON 事件；`--provider` / `--model` / `--policy-mode` / `--resume` 等） |
+| `tessera tui` | 全屏 ratatui TUI（非 TTY 自动回退行式） |
+| `tessera rpc` | JSONL RPC 控制面（桌面端入口） |
+| `tessera sessions` | `list / show / fork / rewind / search` |
+| `tessera item` / `tessera task` | 编排 Items / Tasks（`dispatch / list / show / cancel / pause / steer / cleanup / diff`） |
+| `tessera debug` | DAP 调试（debugpy / lldb-dap） |
+| `tessera search` | `files / content / symbols` 快速搜索 |
+| `tessera skills` / `tessera plugins` | `search / list / install / remove`（plugins 另有 `enable / disable`） |
+| `tessera trust` | `status / allow / revoke` 工作区信任 |
+| `tessera approvals` | `list / revoke / clear` 持久化授权 |
+| `tessera taint` | `status / clear` 会话 taint 标记 |
+| `tessera mcp` | `list` 连接配置的 MCP 服务器并列出工具 |
+| `tessera balance` | DeepSeek 账户余额 |
+| `tessera ab` | 真实模型 / 弱模型 A/B 基准 |
+| `tessera doctor` | 环境探针（配置、信任、沙箱、MCP、hooks、LSP、工具链） |
+
+## 快速上手
 
 ```bash
-# mock 演示（无需网络）
-cargo run -p tessera-cli -- run --json --provider mock --task "hello"
+# 1) 无需 API Key：Mock 模型跑一轮
+cargo run -p tessera-cli -- run --provider mock --task "hello"
 
-# DeepSeek（OpenAI-compatible）
-export DEEPSEEK_API_KEY=...            # 或 TESSERA_API_KEY
-cargo run -p tessera-cli -- run --provider deepseek --model deepseek-flash --task "..."
+# 2) DeepSeek（OpenAI-compatible；密钥只从环境变量读取）
+export DEEPSEEK_API_KEY=sk-...          # 或 TESSERA_API_KEY
+cargo run -p tessera-cli -- run --provider deepseek --model deepseek-flash --task "修复 src/lib.rs 的测试失败"
+cargo run -p tessera-cli -- tui --provider deepseek
 
-# Anthropic Messages API
+# 3) Anthropic Messages API
 export ANTHROPIC_API_KEY=...
 cargo run -p tessera-cli -- run --provider anthropic --model <model-id> --task "..."
 
-# 任意 OpenAI-compatible 端点
+# 4) 任意 OpenAI-compatible 端点
 cargo run -p tessera-cli -- run --provider openai-compatible --base-url http://127.0.0.1:8000 --task "..."
 
-# 续跑上一会话（读取并追加同一个 events.jsonl；日志可容忍崩溃截断尾行）
-cargo run -p tessera-cli -- run --provider mock --task "continue" --resume <events.jsonl>
-
-# 查看/撤销持久化审批授权（<config dir>/approvals.toml；桌面端「Always allow」写入）
-cargo run -p tessera-cli -- approvals list [--json] [--all]
-cargo run -p tessera-cli -- approvals revoke 2      # 撤销列表第 2 条
-cargo run -p tessera-cli -- approvals clear
-
-# MCP 服务器（config.toml 的 [[mcp.servers]]）：列出已连接服务器与工具
-cargo run -p tessera-cli -- mcp list [--json]
-
-# 查看/清除会话 taint（不可信内容门禁；clear 追加 taint/cleared 事件，下次 resume/run 生效）
-cargo run -p tessera-cli -- taint status [--session <id>] [--json]
-cargo run -p tessera-cli -- taint clear [--session <id>] [--reason "..."] [--json]
-
-# Windows 可选低完整性写沙箱（只允许写工作区 + 沙箱临时目录；读/网络不受限）
-export TESSERA_SANDBOX=lowbox
-
-# 桌面端：右侧面板 Terminal 标签（PowerShell / cmd 持久 shell，Ctrl+` 开关）；Debug 面板 F5/Shift+F5/F10/F11、编辑器 gutter 点击断点、条件断点、多会话 chip
-
-# 权限模式：full-access（默认）| workspace-write | read-only
-# workspace-write 下写工作区外被拒绝、读工作区外/受保护路径需审批（无 TUI 时按 fail-closed 记为 denied）、shell 默认需审批
-cargo run -p tessera-cli -- run --provider mock --task "..." --policy-mode workspace-write
+# 5) 环境探针 / 账户余额
+cargo run -p tessera-cli -- doctor
+cargo run -p tessera-cli -- balance --provider deepseek
 ```
 
-事件日志默认写入 `<cwd>/.tessera/sessions/<session_id>/events.jsonl`，artifact 写入 `<cwd>/.tessera/artifacts`。
+- 会话日志默认写入 `<workspace>/.tessera/sessions/<session_id>/events.jsonl`，artifact 写入 `<workspace>/.tessera/artifacts`。
+- 用户配置位于 Windows `%APPDATA%\tessera\config.toml`、Linux / macOS `~/.config/tessera/config.toml`（可用 `TESSERA_CONFIG_DIR` 覆盖）；项目 `.tessera/config.toml` 只在 `tessera trust allow` 信任工作区后生效。配置项（角色模型、`[[permissions]]`、`[[mcp.servers]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等）见 [RELEASE.md](RELEASE.md)。
 
-配置里的权限规则（用户 `config.toml` 与受信任项目 `.tessera/config.toml`；`resource` 对路径类工具可写工作区相对 glob）：
+## 构建
 
-```toml
-[[permissions]]
-action = "shell.exec"
-resource = "cargo *"
-effect = "allow"      # allow | ask | deny
-reason = "build and test commands"
+### 环境要求
 
-[[permissions]]
-action = "fs.write"
-resource = "src/**"
-effect = "deny"
+- **Rust**：`rust-toolchain.toml` 固定 `1.99.1-x86_64-pc-windows-gnu`；`.cargo/config.toml` 固定了作者 Windows GNU 机器上的 sysroot 与 C 编译器路径（`C:/rust-gnu`、`C:/rust-dlltool/winapi-libs`、`C:/rust-zig`）。**在其它机器或其它平台构建前，请先修改或删除这两个文件**（工具链改为本机 stable / MSVC 或系统 GNU 工具链，移除 `C:/...` 路径与 `CC_*` / `AR_*` 覆盖）。
+- **Node.js 20+**（桌面端前端构建与测试；本机验证 v24）。
+- **Python 3**（部分脚本与 A/B 任务；`tessera ab` 的 Python 任务需要 `python` 在 PATH）。
+- **桌面端**：Tauri 2 系统依赖（Windows 需 WebView2 Runtime，Win11 自带；Linux 需 WebKitGTK 等系统库）。打包 NSIS 安装包需联网下载 `@tauri-apps/cli@2.13.1` 与 NSIS。
 
-[[permissions]]
-action = "fs.write"
-resource = "generated/out.rs"
-effect = "allow"
-exact = true          # 字面匹配，不做 glob；优先级 72（高于内置 Ask，低于 Deny）
+### 快速构建（TL;DR）
+
+```bash
+# 1) CLI / workspace
+cargo build --release -p tessera-cli
+
+# 2) 桌面前端 → 桌面 host（作者 Windows GNU 环境；其它环境见下文）
+(cd apps/desktop && npm ci && npm run build)
+bash apps/desktop/scripts/build-host.sh
+
+# 3) Windows NSIS 安装包（需网络，输出到 apps/desktop/release/）
+bash apps/desktop/scripts/package-installer.sh
 ```
 
-持久化授权（`approvals.toml`）以 `exact = true` 的 allow 规则加载：字面 `*` 不会展开为通配符，且只作用于记录时的工作区。
+### 1. 构建 CLI / Rust workspace
 
-MCP 服务器（stdio，换行分隔 JSON-RPC；仅用户配置与受信任项目配置生效，项目可新增但不能重定义同名用户服务器；工具以 `mcp__<server>__<tool>` 暴露，输出按外部不可信内容包信封并触发 taint）：
-
-```toml
-[[mcp.servers]]
-name = "docs"
-command = "npx"                 # 或任意可执行文件 / 脚本路径
-args = ["-y", "@example/mcp-docs"]
-timeout_ms = 30000              # 每请求超时，范围 100..=300000
-allow_tools = ["search_*", "read_page"]   # 可选白名单，`*` 后缀通配
+```bash
+cargo build --release -p tessera-cli     # -> target/release/tessera(.exe)
+cargo test --workspace                   # 374 个用例
+cargo run -p tessera-eval                # 21 个 mock 场景
 ```
 
-生命周期 hooks（用户配置与受信任项目配置；在工作区根目录用平台 shell 执行，注入 `TESSERA_HOOK_EVENT`、`TESSERA_CALL_ID`、`TESSERA_TOOL_NAME`、`TESSERA_TOOL_ARGS` 等环境变量）：
+依赖已在本机缓存时可加 `--offline`。
 
-```toml
-[[hooks]]
-event = "pre_tool"              # pre_tool | post_tool | turn_end
-command = "if echo %TESSERA_TOOL_ARGS% | findstr /i secrets >nul (exit /b 2)"   # 退出码 2 或 stdout {"decision":"block","reason":"..."} 阻断工具
-timeout_ms = 5000
+### 2. 构建桌面前端
 
-[[hooks]]
-event = "turn_end"
-command = "echo %TESSERA_OUTCOME% >> .tessera/turns.log"    # post_tool/turn_end 为观察性，失败/超时非阻断
+```bash
+cd apps/desktop
+npm ci
+npm run build          # esbuild -> dist/js/editor-bundle.js + dist/js/app-bundle.js（产物不入库）
+npm run typecheck
+node --test            # 61 个用例
 ```
 
-## 路线
+浏览器 Mock 模式（无需 Tauri / sidecar；需先执行上面的 `npm ci && npm run build`，两个 bundle 不入库）：
 
-当前为**发布候选（RC）**：见 `RELEASE.md`（快速上手、配置速查、真实模型 A/B 实测结果（首轮 + 陷阱任务/`--repeat 3` 复测）、RC 检查表、安装包构建/签名脚本/校验、已知限制、故障排查）与 `scripts/release-check.sh`；安装包在 `apps/desktop/release/`（`bash apps/desktop/scripts/package-installer.sh` 可重建，`scripts/sign-installer.ps1` 签名+校验，正式产物待可信证书）；A/B 报告 `AB-REPORT.md`（复测）与 `AB-REPORT-run1.md`（首轮）。**已完成补强**：**React 19 + TypeScript 前端重写**（esbuild 打包 + CodeMirror 6）、**全屏 ratatui TUI**（非 TTY 自动回退行式）、**MCP Streamable HTTP/SSE + OAuth 2.1 + `tools/list_changed` 热更新**、A/B 陷阱任务 + `--repeat` + 加难任务集（8 任务）、**缓存前缀优化**（系统提示去掉每工作区 `cwd`，缓存命中率 43.3% → 48.3% 与 baseline 持平）、安装包与签名流程脚本化。**第七轮**：Orca 审计（`HARNESS-ANALYSIS.md` §25）并借鉴落地 Task worktree 隔离、Diff 行级 review notes、Symbols/Sessions 搜索、文件 watcher 增量索引；自研 **DAP 调试**（`tessera-dap` + `debug` 工具 + `tessera debug` CLI，真实 debugpy 实测）。仍待做：安装包可信证书签名（无证书，用户明确放弃）、UI 调试面板、lldb-dap 实测、Seatbelt macOS 真机验证、tree-sitter 精确符号、弱模型多次重复统计（`--repeat 3+`）、文件内容注入的 taint 覆盖。
+```bash
+python -m http.server 4173 --directory dist
+# 打开 http://127.0.0.1:4173/
+```
 
-M0 已跑通；随后按 `HARNESS-ANALYSIS.md` §5.4 推进：M1 上下文与会话（AGENTS.md、skills、token meter、压缩与 checkpoint、session resume/fork、memory），M2 TUI 与权限审批，M3 扩展能力（子代理、hooks、MCP、tool_search、apply_patch、web_fetch），M4 安全与评测（命令分析、OS 沙箱、场景测试）。
+### 3. 构建桌面 host（Tauri 2）
+
+`apps/desktop/src-tauri` 是独立 workspace；编译时会把 `apps/desktop/dist`（先执行上一步前端构建）嵌入 host。`dist/` 没有 devUrl，改前端后需重新构建 host。
+
+**Windows GNU 脚本（作者环境，离线）：**
+
+```bash
+bash apps/desktop/scripts/build-host.sh      # 构建 sidecar + host
+TESSERA_BIN="C:/tessera-target/debug/tessera.exe" "C:/tessera-target/debug/tessera-desktop.exe"
+bash apps/desktop/scripts/test-host.sh       # host 16 个用例
+```
+
+**Windows NSIS 安装包：**
+
+```bash
+bash apps/desktop/scripts/package-installer.sh
+# 输出 apps/desktop/release/Tessera_0.1.0_x64-setup.exe 与 SHA256SUMS.txt
+```
+
+该脚本会：release 构建 `tessera` CLI → 暂存为 `src-tauri/binaries/tessera-x86_64-pc-windows-gnu.exe`（Tauri `externalBin` sidecar）→ `npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis` → 复制安装包并生成校验和。正式产物未签名；签名脚本见 `scripts/sign-installer.ps1`。
+
+**其它环境：** 脚本（`scripts/env.sh`、`.cargo/config.toml`）硬编码了作者机器的 `C:/rust-gnu`、`C:/rust-dlltool`、`C:/rust-zig`、`C:/msys2-binutils/.../windres.exe`。在标准 Tauri 2 环境（MSVC 或系统 GNU 工具链 + Tauri 系统依赖）中，可先按上文构建前端与 `tessera` sidecar 并复制为 `src-tauri/binaries/tessera-<target-triple>(.exe)`，再在 `apps/desktop` 运行 `npx @tauri-apps/cli@2.13.1 build --bundles nsis`（Linux / macOS 换成对应 bundle 目标）。
+
+<details>
+<summary>作者 Windows GNU 工具链（无 MSVC Build Tools）详细准备</summary>
+
+1. 安装 rustup 工具链 `1.99.1-x86_64-pc-windows-gnu`；`C:\rust-gnu` 是指向该工具链目录的 junction（ASCII 路径，绕开 GNU ld 无法读取中文用户名路径的问题）。
+2. rustup 的 `self-contained` 目录缺 `as.exe`（`dlltool` 生成 import library 时需要）：从 MSYS2 binutils 把 `as.exe` 放到 `C:\rust-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\as.exe`（依赖 DLL 位于 PATH 的 `/ucrt64/bin`）；`C:\rust-dlltool` 另存一份 `as.exe` / `dlltool.exe`。
+3. ratatui / crossterm 引入的 `winapi-x86_64-pc-windows-gnu 0.4` import libs 位于 cargo registry 的中文用户名路径下（GNU ld 打不开）→ 复制到 `C:/rust-dlltool/winapi-libs`，`.cargo/config.toml` 的 `-L` 指向该目录。
+4. C 编译器（tree-sitter 语法需要）：`ziglang` 安装在 `C:/rust-zig/ziglang`，`C:/rust-zig/bin/zigcc.exe` 包装为 `zig cc -target x86_64-windows-gnu -fno-sanitize=all`（剥掉 cc-rs 传入的 `--target=...`），另有 `zigar.exe`；`.cargo/config.toml [env]` 已设 `CC_x86_64_pc_windows_gnu` / `AR_x86_64_pc_windows_gnu`。
+5. 桌面 host 资源编译需要 `windres`（rustup GNU 工具链不带）：从 MSYS2 binutils 解出到 `C:/msys2-binutils/extract/mingw64/bin/windres.exe`；该 windres 会用 `gcc -E` 预处理 `.rc`，因此 `apps/desktop/scripts/env.sh` 用 `scripts/windres-shim/pp.py` 生成透传 `gcc.bat`，并通过 `RC` 与转换后的 POSIX `PATH` 注入（不要裸跑 `cargo build` 构建 host）。
+6. 手动运行 cargo 时的环境：
+   ```bash
+   export PATH="/c/rust-gnu/bin:/c/rust-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin:/c/rust-dlltool:$PATH"
+   export CARGO_TARGET_DIR="C:/tessera-target"   # 可选：工作区路径含空格，放 ASCII 路径更稳
+   unset RUSTFLAGS RUSTUP_TOOLCHAIN
+   ```
+
+</details>
+
+### 4. 发布门禁
+
+```bash
+bash scripts/release-check.sh    # 作者 Windows GNU 环境的一键离线校验
+```
+
+依次运行 workspace 测试、`tessera-eval`、CLI 构建与冒烟（含 `ab --provider mock` 断言）、前端 `node --test`、host 测试（`scripts/test-host.sh`），输出 `RELEASE CHECK PASSED`。
+
+## 项目结构
+
+```
+crates/
+  tessera-protocol      消息 / 工具 / 事件 / Usage 类型，事件日志与脱敏
+  tessera-llm           Provider trait；DeepSeek / OpenAI-compatible、Anthropic、Mock；SSE、余额
+  tessera-tools         内置工具（read / write / edit / apply_patch / shell / verify / web_fetch / office / debug / memory / job…）与沙箱
+  tessera-policy        权限策略引擎与 shell 静态分析
+  tessera-context       系统提示组装、规则 / 记忆 / 技能发现、token 计量、压缩与 checkpoint
+  tessera-session       derive_messages / resume_state / fork
+  tessera-core          Runner 内核（工具调度、门禁、审批、taint、hooks、子代理、压缩）
+  tessera-runner        Rust / Python / C / C++ verify 计划探测
+  tessera-lsp           LSP 客户端与诊断提供者（含测试替身 tessera-fake-lsp）
+  tessera-dap           DAP 客户端与测试替身 tessera-fake-dap
+  tessera-mcp           MCP stdio / Streamable HTTP / OAuth 2.1 客户端（含测试替身 tessera-fake-mcp）
+  tessera-office        docx / pptx / xlsx 原生读写与结构校验
+  tessera-orchestrator  Items / Tasks 编排与 git worktree 隔离
+  tessera-workspace     文件 / 内容 / 符号 / 会话索引、Skills 与 Plugins 管理
+  tessera-config        分层配置、工作区信任、持久化授权
+  tessera-rpc           JSONL RPC 服务
+  tessera-eval          mock 场景评测
+  tessera-cli           CLI：run / rpc / tui / sessions / item / task / debug / search / ab / doctor …
+apps/desktop/           Tauri 2 桌面端（frontend-src / dist / src-tauri / scripts / tests）
+fixtures/               Rust / Python / C++ 样例项目
+scripts/                release-check.sh、安装包签名脚本、弱模型工具调用代理
+AB-REPORT*.md           真实模型 / 弱模型 A/B 实测报告
+RELEASE.md              发布说明、配置速查、验证清单、已知限制、故障排查
+```
+
+## 验证与实测
+
+- 最近一次全量验证（第十三轮）：Rust workspace **374** 用例、`tessera-eval` **21/21**、前端 `node --test` **61/61**、host **16/16**、`scripts/release-check.sh` 通过（`RELEASE CHECK PASSED`）。
+- 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
+- 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
+
+## 已知限制
+
+- Windows 安装包**未签名**（无证书）；`scripts/sign-installer.ps1` 提供签名 + 校验流程（已用自签证书验证管线）。
+- 桌面终端面板**不是 PTY**（无 ANSI 全屏程序、Ctrl+C、resize），且仅 Windows host；PowerShell / cmd 行式管道。
+- 确定性自动验证默认开启；LLM verifier 默认关闭（配置 `verifier_model` 或 `verifier_enabled=true` 才启用）。
+- 桌面前端用 esbuild 打包（无 HMR / dev server）；改前端后需 `npm run build` 并重新构建 host。
+- 沙箱：Windows lowbox 只限制写入且默认关闭（opt-in）；macOS Seatbelt 仅单测、未真机验证；Linux bwrap / Landlock 在 WSL 验证；hooks 与桌面终端不走沙箱。
+- MCP OAuth 的机密客户端 / 公网 HTTPS IdP / 真实浏览器拉起未实测；stdio 子进程仅做环境变量白名单，不是文件系统隔离。
+- 调试面板变量只展开一层；未做列断点 / hitCondition / logpoint / 监视表达式持久化；多会话为 host 内存态。
+- 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [apps/desktop/README.md](apps/desktop/README.md)。
+
+## 文档
+
+- [RELEASE.md](RELEASE.md) — 快速上手、配置速查、A/B 实测结果、RC 检查表、打包 / 签名 / 校验、已知限制、故障排查
+- [apps/desktop/README.md](apps/desktop/README.md) — 桌面端架构、Host 命令、UI 验证记录
+- [AB-REPORT.md](AB-REPORT.md)、[AB-REPORT-r10.md](AB-REPORT-r10.md)、[AB-REPORT-weak.md](AB-REPORT-weak.md) 等 — 真实模型 / 弱模型 A/B 实测报告
+
+## 许可证
+
+MIT（见 `Cargo.toml`）。
