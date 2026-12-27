@@ -298,11 +298,22 @@ struct AbCli {
     #[arg(long, default_value_t = 1)]
     repeat: u32,
     /// Run the tessera arm with the full guard stack (WorkspaceWrite policy +
-    /// test-file protection + headless approver + verify-on-stop gate).
+    /// test-file protection + headless approver). Planner and verify gate
+    /// follow the product defaults (on) unless --no-plan / --no-verify.
     /// `--provider weak-mock` runs deterministic scripted weak-model behaviours
     /// (not a real model) for offline mechanism regression.
     #[arg(long)]
     full_guard: bool,
+    /// Disable the planner pre-pass on the tessera arm (product default: on)
+    #[arg(long)]
+    no_plan: bool,
+    /// Disable the verify-on-stop gate on the tessera arm (product default: on)
+    #[arg(long)]
+    no_verify: bool,
+    /// Use the legacy bare 2-sentence baseline prompt instead of tessera's
+    /// SYSTEM_PROMPT (default: prompt-matched baseline)
+    #[arg(long)]
+    plain_baseline_prompt: bool,
 }
 
 #[derive(clap::Args)]
@@ -691,6 +702,9 @@ async fn main() {
                 max_steps: a.max_steps,
                 repeat: a.repeat,
                 full_guard: a.full_guard,
+                no_plan: a.no_plan,
+                no_verify: a.no_verify,
+                plain_baseline_prompt: a.plain_baseline_prompt,
             })
             .await
         }

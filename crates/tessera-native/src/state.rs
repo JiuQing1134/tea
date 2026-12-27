@@ -178,6 +178,10 @@ pub struct ChatState {
     pub events: Vec<Value>,
     pub event_seqs: HashSet<u64>,
     pub last_seq: u64,
+    /// True when the hydrated timeline is only the newest window of a longer
+    /// session (older events exist on the sidecar and can be paged in with
+    /// `get_events` + `before_seq`). Drives the "older events omitted" strip.
+    pub has_older: bool,
     pub stream: HashMap<String, StreamBuf>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub approval_history: Vec<Value>,
@@ -221,6 +225,7 @@ impl ChatState {
             events: Vec::new(),
             event_seqs: HashSet::new(),
             last_seq: 0,
+            has_older: false,
             stream: HashMap::new(),
             pending_approvals: Vec::new(),
             approval_history: Vec::new(),
@@ -842,7 +847,14 @@ impl ChatState {
         }
     }
 
-    /// Rebuild the timeline from the full historical event log (resume / reconnect).
+    /// Rebuild the timeline from a historical event window (resume / reconnect),
+    /// remembering whether the sidecar reported older events before this window.
+    pub fn hydrate_window(&mut self, events: &[Value], has_older: bool) {
+        self.hydrate(events);
+        self.has_older = has_older;
+    }
+
+    /// Rebuild the timeline from a historical event log window (resume / reconnect).
     pub fn hydrate(&mut self, events: &[Value]) {
         let saved_conn = self.connection;
         let saved_session = self.session.clone();
@@ -851,6 +863,7 @@ impl ChatState {
         let saved_provider = self.provider_name.clone();
         let saved_model = self.model_name.clone();
         let saved_policy = self.policy_mode.clone();
+        let saved_has_older = self.has_older;
         let log = std::mem::take(&mut self.log);
         let toasts = std::mem::take(&mut self.toasts);
         let ts = self.toast_seq;
@@ -882,6 +895,7 @@ impl ChatState {
         if !saved_policy.is_empty() {
             self.policy_mode = saved_policy;
         }
+        self.has_older = saved_has_older;
     }
 }
 
@@ -955,5 +969,36 @@ mod tests {
         assert_eq!(s.workspace, "/w");
         assert_eq!(s.provider_name, "mock");
         assert_eq!(s.last_seq, 3);
+    }
+
+    #[test]
+    fn hydrate_window_tracks_omitted_older_events() {
+        let mut s = ChatState::new();
+        // Only the newest window of a long session was fetched: seq 8..=9 of 9,
+        // so the UI must show the "older events omitted" marker.
+        s.hydrate_window(
+            &[
+                ev(8, "turn/started", json!({"input": "newest"})),
+                ev(9, "turn/ended", json!({"outcome": "finished"})),
+            ],
+            true,
+        );
+        assert!(s.has_older, "has_more from the sidecar sets the omitted marker");
+        assert_eq!(s.last_seq, 9);
+        assert_eq!(s.items.len(), 1, "the newest user turn is visible");
+
+        // Re-hydrating with the marker preserved keeps it until the page load
+        // reports there is nothing older left.
+        s.hydrate(&[ev(8, "turn/started", json!({"input": "newest"}))]);
+        assert!(s.has_older);
+        s.hydrate_window(&[ev(1, "turn/started", json!({"input": "oldest"}))], false);
+        assert!(!s.has_older);
+        assert!(matches!(&s.items[0], Item::User { text, .. } if text == "oldest"));
+
+        // A new session resets the marker.
+        s.hydrate_window(&[ev(5, "turn/started", json!({"input": "x"}))], true);
+        assert!(s.has_older);
+        s.reset_timeline();
+        assert!(!s.has_older, "reset_timeline clears the omitted marker");
     }
 }

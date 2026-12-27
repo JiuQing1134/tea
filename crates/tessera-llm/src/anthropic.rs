@@ -192,6 +192,13 @@ impl AnthropicStreamState {
                             }
                         }
                     }
+                    Some("signature_delta") => {
+                        if let Some(sig) = d.get("signature").and_then(|x| x.as_str()) {
+                            if !sig.is_empty() {
+                                out.push(StreamEvent::ReasoningSignature { signature: sig.to_string() });
+                            }
+                        }
+                    }
                     Some("input_json_delta") => {
                         if let Some(ent) = self.pending.get_mut(&idx) {
                             if let Some(p) = d.get("partial_json").and_then(|x| x.as_str()) {
@@ -327,28 +334,41 @@ impl Provider for AnthropicProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
         let url = self.messages_url();
         let body = build_request_with_cache(&req, self.prompt_cache);
+        if cancel.is_cancelled() {
+            return Err(crate::cancelled_error());
+        }
         let mut http = self.client.post(&url);
         http = if self.auth_bearer {
             http.header("Authorization", format!("Bearer {}", self.api_key))
         } else {
             http.header("x-api-key", &self.api_key)
         };
-        let resp = http
+        let send = http
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
             .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
+            .send();
+        // Race the HTTP connect/response wait against cancellation so Stop
+        // takes effect immediately instead of waiting for the response or the
+        // client timeout.
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(crate::cancelled_error()),
+            r = send => r.map_err(|e| {
                 if e.is_timeout() {
                     LlmError::Timeout(e.to_string())
                 } else {
                     LlmError::Transport(e.to_string())
                 }
-            })?;
+            })?,
+        };
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(crate::cancelled_error()),
+                t = resp.text() => t.unwrap_or_default(),
+            };
             return Err(classify_http_status(status.as_u16(), &text));
         }
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, LlmError>>(256);
@@ -359,8 +379,9 @@ impl Provider for AnthropicProvider {
             let mut utf8 = Utf8Stream::new();
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => {
-                        let _ = tx.send(Err(LlmError::Unknown("cancelled".into()))).await;
+                        let _ = tx.send(Err(crate::cancelled_error())).await;
                         return;
                     }
                     chunk = stream.next() => {
@@ -528,6 +549,55 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 12 && usage.cache_read_tokens == 8 && usage.cache_creation_tokens == 2)));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::ToolCalls, .. })));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.output_tokens == 7)));
+    }
+
+    #[test]
+    fn thinking_block_streams_reasoning_and_signature() {
+        let mut st = AnthropicStreamState::new();
+        let mut evs = Vec::new();
+        evs.extend(st.feed_event(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        ));
+        evs.extend(st.feed_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep thought"}}"#,
+        ));
+        evs.extend(st.feed_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}"#,
+        ));
+        evs.extend(st.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#));
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::ReasoningDelta { text } if text == "deep thought")));
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::ReasoningSignature { signature } if signature == "sig123")));
+    }
+
+    #[test]
+    fn request_builder_roundtrips_thinking_signature() {
+        let req = ModelRequest {
+            model: "claude-test".into(),
+            messages: vec![
+                Message::system("sys"),
+                Message::user("hi"),
+                Message::assistant(vec![
+                    Block::Reasoning { text: "why".into(), signature: Some("sig123".into()) },
+                    Block::ToolCall {
+                        id: "tu_1".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "a"}),
+                    },
+                ]),
+            ],
+            tools: vec![],
+            max_output_tokens: Some(64),
+            temperature: None,
+        };
+        let body = build_request(&req);
+        let blocks = body["messages"][1]["content"].as_array().expect("assistant content blocks");
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["thinking"], "why");
+        assert_eq!(blocks[0]["signature"], "sig123");
+        assert_eq!(blocks[1]["type"], "tool_use");
     }
 
     /// One-shot local server that records the request head and answers 401.

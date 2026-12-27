@@ -14,6 +14,9 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> 
 pub enum StreamEvent {
     TextDelta { text: String },
     ReasoningDelta { text: String },
+    /// Opaque provider signature for the current reasoning/thinking block
+    /// (Anthropic `signature_delta`); replayed on the next request.
+    ReasoningSignature { signature: String },
     ToolCallStart { id: String, name: String },
     ToolCallArgsDelta { id: String, delta: String },
     ToolCallDone { id: String, name: String, arguments: serde_json::Value },
@@ -160,5 +163,10 @@ mod tests {
         let s = serde_json::to_string(&ev).unwrap();
         let back: StreamEvent = serde_json::from_str(&s).unwrap();
         assert_eq!(ev, back);
+        let sig = StreamEvent::ReasoningSignature { signature: "sig123".into() };
+        let s = serde_json::to_string(&sig).unwrap();
+        assert!(s.contains("\"reasoning_signature\""), "{s}");
+        let back: StreamEvent = serde_json::from_str(&s).unwrap();
+        assert_eq!(sig, back);
     }
 }

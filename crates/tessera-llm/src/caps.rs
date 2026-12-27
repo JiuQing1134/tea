@@ -53,6 +53,25 @@ pub fn openai_compat_caps(model: &str) -> ModelCaps {
     }
 }
 
+/// Default context window known from the model id alone (no provider call):
+/// DeepSeek models share the DeepSeek profile's 128k window; the scripted
+/// mock models use a small synthetic 32k window so proactive compaction can
+/// be exercised; unknown models return `None` (caller falls back to provider
+/// capabilities, then to no proactive budget).
+pub fn context_window_for_model(model: &str) -> Option<u64> {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    if m == "mock" || m.starts_with("mock-") {
+        return Some(32_000);
+    }
+    if m.starts_with("deepseek") {
+        return openai_compat_caps(&m).context_window;
+    }
+    None
+}
+
 /// Scripted mock provider used by tests: no vendor tuning.
 pub fn mock_caps() -> ModelCaps {
     ModelCaps {
@@ -79,6 +98,18 @@ mod tests {
         assert!(!openai_compat_caps("gpt-4o").reasoning_replay);
         assert!(!mock_caps().reasoning_replay);
         assert!(anthropic_caps().cache_breakpoints);
+    }
+
+    #[test]
+    fn model_default_context_windows() {
+        assert_eq!(context_window_for_model("deepseek-flash"), Some(128_000));
+        assert_eq!(context_window_for_model("deepseek-v4-pro"), Some(128_000));
+        assert_eq!(context_window_for_model("deepseek-v4.1-flash"), Some(128_000));
+        assert_eq!(context_window_for_model("deepseek-v4.1-flash-thinking"), Some(128_000));
+        assert_eq!(context_window_for_model("mock"), Some(32_000));
+        assert_eq!(context_window_for_model("mock-agent"), Some(32_000));
+        assert_eq!(context_window_for_model("mystery-model"), None);
+        assert_eq!(context_window_for_model(""), None);
     }
 }
 

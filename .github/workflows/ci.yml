@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, fmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@v2
+
+      # The repository carries no machine-specific toolchain config (no rust-toolchain.toml,
+      # portable .cargo/config.toml), so a stock stable toolchain builds it directly.
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      # Clippy runs as an advisory signal only: the existing codebase has pre-existing
+      # warnings, so it must not fail the build until the baseline is cleaned up.
+      - name: Clippy (advisory, non-blocking)
+        if: matrix.os == 'ubuntu-latest'
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked

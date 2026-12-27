@@ -334,24 +334,37 @@ impl Provider for OpenAiCompatProvider {
         let url = format!("{}/chat/completions", self.base_url);
         let caps = self.capabilities(&req.model);
         let body = build_request_with_caps(&req, &caps);
-        let resp = self
+        if cancel.is_cancelled() {
+            return Err(crate::cancelled_error());
+        }
+        // Race the HTTP connect/response wait against cancellation so Stop
+        // takes effect immediately instead of waiting for the response or the
+        // client timeout.
+        let send = self
             .client
             .post(&url)
             .bearer_auth(&self.api_key)
             .header("content-type", "application/json")
             .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
+            .send();
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(crate::cancelled_error()),
+            r = send => r.map_err(|e| {
                 if e.is_timeout() {
                     LlmError::Timeout(e.to_string())
                 } else {
                     LlmError::Transport(e.to_string())
                 }
-            })?;
+            })?,
+        };
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(crate::cancelled_error()),
+                t = resp.text() => t.unwrap_or_default(),
+            };
             return Err(classify_http_status(status.as_u16(), &text));
         }
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, LlmError>>(256);
@@ -363,8 +376,9 @@ impl Provider for OpenAiCompatProvider {
             let mut done = false;
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => {
-                        let _ = tx.send(Err(LlmError::Unknown("cancelled".into()))).await;
+                        let _ = tx.send(Err(crate::cancelled_error())).await;
                         return;
                     }
                     chunk = stream.next() => {

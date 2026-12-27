@@ -3,6 +3,8 @@
 Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL）原生渲染，没有 WebView、HTML、CSS、JavaScript、TypeScript 或 React。
 应用本体是一个 Rust 二进制，通过 JSONL RPC 驱动 `tessera rpc` sidecar（与 CLI / TUI 共用同一内核）。
 
+> **UI 布局总览以 [README.md](../../README.md) 的「桌面端 IDE」一节为准（单一来源）**；本文件只记录 crate 结构、跨平台窗口行为、构建测试与实测数据，避免重复维护 UI 描述。
+
 ## 模块
 
 | 文件 | 作用 |
@@ -11,7 +13,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 | `src/app.rs` | 应用状态与动作：会话启动、RPC 请求 / 响应、工作区、文件、标题栏统一搜索（四路并发 + 分层排序）、终端、服务商档案、审批、任务编排、Debug 动作；`LeftView` / `RightTab` / `SettingsPage` 枚举 |
 | `src/state.rs` | 聊天状态机（RPC 记录 / 会话事件 → 时间线条目，含用量 / 子代理 tokens / `read_only` / 回答耗时）；单元测试 |
 | `src/theme.rs` | 4 套配色（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）、绿色系品牌令牌、语法高亮色 `syn_*`、egui `Visuals`、圆角、间距 |
-| `src/i18n.rs` + `i18n/*.json` | 7 种语言（zh 为源字典，另含 ja / ko / ru / fr / de，同为 932 键）；首次启动跟随系统语言（Windows `GetUserDefaultUILanguage`，其它平台 `LANG`） |
+| `src/i18n.rs` + `i18n/*.json` | 7 种语言（zh 为源字典，另含 ja / ko / ru / fr / de，同为 938 键）；首次启动跟随系统语言（Windows `GetUserDefaultUILanguage`，其它平台 `LANG`） |
 | `src/icons.rs` | 用 egui `Painter` 直接绘制的矢量图标（学士帽 `Skills` 图标、`Plugins` 插头、`Files` 文件夹、`Changes` 差异、`Sparkle` 星光、`ChatNew` 新对话、手写体 "Tea" 品牌瓦片） |
 | `src/fonts.rs` | 启动时探测系统字体（CJK / 韩文 / 等宽 / 手写体品牌字族），不内嵌字体文件 |
 | `src/folder_picker.rs` | 系统原生文件夹选择对话框（Windows `IFileOpenDialog`，raw-dylib FFI 无新依赖；后台线程调用；非 Windows 返回 `None`）与 5 个不弹窗单测 |
@@ -47,14 +49,14 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 
 ```bash
 cargo build --release -p tessera-native     # 产物在 C:/tessera-target/release/tessera-native.exe（约 25 MB）
-cargo test -p tessera-native                # 29 个用例
+cargo test -p tessera-native                # 31 个用例
 cargo xtask make-icon                       # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 cargo xtask release-check                   # 全量门禁（含本 crate 测试）
 ```
 
-`Cargo.toml` 中 `[profile.release.package.tessera-native]` 开启 `opt-level=3`、`codegen-units=1`、`strip=true`（只影响本 crate）。Windows GNU 工具链需要 `windres`（默认 `C:/msys2-binutils/extract/mingw64/bin/windres.exe`，可用 `$WINDRES` 覆盖）来嵌入 exe 图标；没有它也能编译，只是 exe 没有资源图标。
+`Cargo.toml` 中 `[profile.release.package.tessera-native]` 开启 `opt-level=3`、`codegen-units=1`、`strip=true`（只影响本 crate）。Windows 下 `build.rs` 用 `windres` 把 `icons/icon.ico` 编进 exe 资源：查找顺序为 `$WINDRES` → `PATH` 里的 `windres`/`windres.exe` → 常见 MinGW/MSYS2 安装目录（`C:/msys2/mingw64/bin`、`C:/msys64/mingw64/bin`、`C:/mingw64/bin` 等），都找不到也能编译，只是 exe 没有资源图标。
 
-**Windows GNU 工具链注意事项**：egui/winit 依赖的 `windows-sys` 0.52/0.48 import 库（`libwindows.0.52.0.a` / `libwindows.0.48.5.a`）需要放在 `C:/rust-dlltool/winapi-libs`（ASCII 路径），否则 GNU ld 无法从含中文的用户目录读取。
+**Windows GNU 工具链注意事项**：本仓库的 `.cargo/config.toml` 不含机器相关路径——需要 `--sysroot` / `-L C:/rust-dlltool/winapi-libs` / 自定义 `CC_*` 的机器请把这些写进用户级 `$CARGO_HOME/config.toml`（见主 README「构建 → 环境要求」）。egui/winit 依赖的 `windows-sys` 0.52/0.48 import 库（`libwindows.0.52.0.a` / `libwindows.0.48.5.a`）需放在 ASCII 路径（如 `C:/rust-dlltool/winapi-libs`），否则 GNU ld 无法从含中文的用户目录读取。
 
 ## 测试覆盖
 

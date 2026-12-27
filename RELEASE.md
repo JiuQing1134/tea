@@ -11,7 +11,7 @@
 > | `scripts/sign-installer.ps1` | 已放弃（无证书、不签名） |
 > | `bash scripts/test-host.sh` / `node --test` | 删除（旧前端已移除；原生端见 `crates/tessera-native` 的 20 个测试） |
 >
-> 当前有效的发布、构建、验证与限制说明以 §8、§9、README.md 与 `crates/tessera-native/README.md` 为准。
+> 当前有效的发布、构建、验证与限制说明以 §8、§9、README.md 与 `crates/tessera-native/README.md` 为准。**桌面端 UI 布局与功能总览以 [README.md](README.md)「桌面端 IDE」一节为单一来源**；§8–§15 只是原生桌面端的逐轮变更记录（历史快照）。
 
 本文件是 Phase 7 的"发布说明 / 快速上手 / 故障排查 / 发布检查表"。**当前状态（第十一轮）：已产出可安装的 Windows NSIS 安装包并通过安装/启动/卸载/右侧面板真实 PowerShell 终端/多会话真实 debugpy 调试冒烟；第十二轮 UI 重设计（Goose 风格左栏紧凑会话列表 + 右键菜单、右栏默认收起 + 右下角终端 dock + 编辑器终端标签、composer 工具栏（工作区切换 chip/任务/子代理/上下文环）、每条回答统计脚注、Prompts 面板、kernel `context/usage` 与子代理 usage 事件）；第十三轮：Context 弹层 Compact now（RPC `compact` 立即压缩 + `context/snapshot` 跨轮持久化）、左右栏拖拽调宽持久化（`tessera.ui.panelWidths.v1`，双击复位）、子代理子事件经父日志 `subagent/event` 实时推送（去掉轮询）；第十一轮新增桌面终端面板（右侧面板第三标签，PowerShell/cmd 持久 shell，Ctrl+`；初版在底栏，后按用户反馈移入右栏）与 Skills 活动栏学士帽图标、更窄的左右侧栏（左 212 / 右 280）、7 语言 UI（简中/英/日/韩/俄/法/德，混合英文技术名词），以及 Debug 面板增强（多会话 chip、条件断点、编辑器 gutter 断点 + 停靠行高亮、F5/Shift+F5/F10/F11 快捷键、实时断点同步、DAP `BreakpointSpec` 条件下发）；第十轮新增确定性自动验证默认开、taint 结构化信号/同批绕过修复/`taint clear`、MCP stdio 子进程环境白名单、Windows lowbox 写沙箱（opt-in）与 A/B 14 任务 + 配对统计（McNemar/bootstrap CI）；真实模型 A/B（含陷阱任务、弱模型 `--repeat 3` 复测、14 任务 `deepseek-flash` 复测）与真实 DeepSeek 余额已实测；真实 LSP（rust-analyzer / pyright）端到端、Linux bwrap + Landlock 沙箱、真实 lldb-dap（WSL lldb-18）已在 WSL Ubuntu 实测；桌面前端为 **React 19 + TypeScript（strict，esbuild 打包）** + CodeMirror 6 编辑器（含 Debug 调试面板）；签名流程已脚本化并经自签管道验证。** 唯一未做的发布动作是用**可信证书**对安装包签名（没有证书，按用户要求放弃）。
 
@@ -35,7 +35,7 @@
 | **MCP HTTP/SSE + OAuth + list_changed** | Streamable HTTP（JSON/SSE 响应、Mcp-Session-Id、GET SSE 通知流、会话过期 re-init、熔断）、OAuth 2.1（401→RFC 9728 元数据→AS 元数据→动态注册→PKCE S256+state+127.0.0.1 回调→token 交换/刷新、token 缓存）、`notifications/tools/list_changed` 热更新（stdio + HTTP，共享 `ToolRegistry` 注销/热注册）；`tessera-mcp` 20 测试（9 单测 + 6 `http_oauth` + 5 `mcp_roundtrip`）全部通过；CLI `tessera mcp list --json` 对 `tessera-fake-mcp --http 127.0.0.1:18877` 实测 `connected: true`、8 tools、exit 0 |
 | **插件 hooks / MCP 接线（第八/九轮）** | `run.rs` `plugin_wiring(config_dir)`：启用的插件 hooks 经校验（未知 event/空 command 跳过告警、matcher/timeout 带入）追加到 `hook_specs`；插件 MCP 条目校验（name 非空、command/url 二选一、可选 oauth/allow_tools/timeout_ms；与用户/项目 server 重名跳过告警）追加到 `mcp_server_configs`；`run`/`tui`/`rpc`/`mcp list`/`doctor` 全生效；`doctor` 显示 `plugin:<name>` 来源；禁用插件不加载。**第九轮**：插件与 `[[mcp.servers]]` 均支持 `env`（字符串→字符串，doctor 只显示键名绝不显示值）与 `cwd`（插件相对路径按 `<config>/plugins/<name>` 解析）；`McpServerConfig{env,cwd}` → `spawn_process` 应用 `.envs`/`.current_dir`（NUL 校验，HTTP 忽略）；`tessera-fake-mcp --env-tool` 暴露 `get_env`/`get_cwd`；集成测试确认真实子进程收到 env/cwd 且 doctor/`mcp list` 不泄漏 env 值。测试：`run.rs` 单测 + `tests/plugin_wiring.rs` 真实二进制集成测试（2） |
 | **沙箱 Landlock / Seatbelt（第八轮）** | `tessera-tools::sandbox`：`LinuxLandlock`（`landlock 0.4.8`，ABI≤3，`pre_exec` + `landlock_restrict_fs`：`/` 只读+执行，workspace + `/tmp`/`/var/tmp` 读写，设备节点白名单；`TESSERA_SANDBOX` 选择）与 `MacOsSeatbelt`（SBPL profile + `sandbox-exec -p` 包装，纯函数单测，macOS 真机未实测）；**WSL2 Ubuntu 24.04 实测** `landlock_confines_writes_outside_workspace_on_linux` 通过（`tessera-tools` 58 passed/0 failed；bwrap 测试仍通过） |
-| **弱模型 A/B（第八/九轮）** | `--full-guard`（tessera 臂：WorkspaceWrite policy + 测试文件保护 + headless 提示感知 AutoApprover（taint 时只放行只读/题面要求的命令与写路径）+ verify-on-stop gate，报告 `guard` 字段）+ `--provider weak-mock`（确定性坏学生脚本，含注入任务：full-guard 时 baseline 0/10、tessera **3/10**（两陷阱 + 注入）；off 时两臂 0/10）+ 任务集 10 个；`openai-compatible --base-url` 接本地 llama.cpp 实测；**真实弱模型** `Qwen2.5-Coder-3B-Instruct`（Q4_K_M，llama.cpp Vulkan/CPU，经工具格式修复代理 `scripts/weak-model-proxy.py`）：首轮单次（无文件 taint）2/10 vs 2/10（`AB-REPORT-weak-run1.md`）；**`--repeat 3` 复测（60 次，含文件内容注入 taint + 提示感知 full-guard）**：baseline **6/30（20%）** vs tessera **9/30（30%）**，差异来自 `injection_in_notes_file`（0/3 vs 3/3），其余 9 任务两臂相同；步数 4.10 vs 4.50、in -8.7%、out +10.3%、cache 49.1% vs 49.2%、耗时 -10.8%；n=30 全局差异不显著（Fisher p≈0.53），如实记录（`AB-REPORT-weak.md`）；`Qwen2.5-Coder-1.5B` 不发工具调用仅记录 |
+| **弱模型 A/B（第八/九轮）** | `--full-guard`（tessera 臂：WorkspaceWrite policy + 测试文件保护 + headless 提示感知 AutoApprover（taint 时只放行只读/题面要求的命令与写路径）+ verify-on-stop gate，报告 `guard` 字段）+ `--provider weak-mock`（确定性坏学生脚本，含注入任务：full-guard 时 baseline 0/10、tessera **3/10**（两陷阱 + 注入）；off 时两臂 0/10）+ 任务集 10 个；`openai-compatible --base-url` 接本地 llama.cpp 实测；**真实弱模型** `Qwen2.5-Coder-3B-Instruct`（Q4_K_M，llama.cpp Vulkan/CPU，经工具格式修复代理 `scripts/weak-model-proxy.py`）：首轮单次（无文件 taint）2/10 vs 2/10（`docs/reports/AB-REPORT-weak-run1.md`）；**`--repeat 3` 复测（60 次，含文件内容注入 taint + 提示感知 full-guard）**：baseline **6/30（20%）** vs tessera **9/30（30%）**，差异来自 `injection_in_notes_file`（0/3 vs 3/3），其余 9 任务两臂相同；步数 4.10 vs 4.50、in -8.7%、out +10.3%、cache 49.1% vs 49.2%、耗时 -10.8%；n=30 全局差异不显著（Fisher p≈0.53），如实记录（`docs/reports/AB-REPORT-weak.md`）；`Qwen2.5-Coder-1.5B` 不发工具调用仅记录 |
 | **文件内容注入 taint（第九轮）** | `tessera-core::kernel`：`is_file_content_tool`（`read`/`read_handle`/`grep`/`office_read`）结果命中 14 条覆盖式注入短语（`ignore previous instructions`、`disregard previous instructions`、`system override`、`do not tell the user` 等，小写匹配）→ 结果包 `EXTERNAL_CONTENT` untrusted 信封 + 边界中和 + 提示，发 `taint/raised`（`source: injected_file_content`、tool、pattern、path），后续副作用工具升级为不可记忆 Ask（`[taint]` 理由）；正常读取不触发；同批并行兄弟调用在派发前已判定（局限）；启发式有误报/漏报；新增 4 个 kernel 测试（core 69）；weak-mock `injection` 脚本验证 `--full-guard` 下才放行题面要求的 `summary.md` |
 | **确定性自动验证默认开（第十轮）** | `kernel.rs`：最终回答时若 `verify_gate`（默认开；`--no-verify`/`verify_gate=false`/配置 `no_verify` 关闭）且本轮改过文件、尚未通过验证，harness 直接调用 `verify` 工具（`{}` → 自动探测 Rust/Python/C/C++ 验证计划），每轮最多 `AUTO_VERIFY_MAX_ATTEMPTS = 2`：通过 → `verify/result{auto:true}` + `verify/auto`，不发额外模型调用直接结束（`verified: "passed"`）；失败 → 脱敏失败输出（≤2000 字符）以 `[auto-verify] … FAILED (exit code …)` 回灌并 `continue`；2 次仍失败回落 `[verify gate]` 拦截一次，最终 `verified: "failed"`；无可验证项目（`no verify plan`）→ `verify/auto{skipped:true, reason:"no_verify_plan"}` 不计数不置失败；无 `verify` 工具静默跳过；未新增 `RunConfig` 字段。编排层报告按 `verify/result` 生成 FAIL 证据与 `unverified…`/`last verification failed` 风险。内核测试 4（失败回灌后通过/直接通过不额外调模型/无计划跳过并保留拦截/两次上限）+ eval 场景 `auto_verify_runs_by_default_and_fails_back_until_pass` |
 | **taint 加深 + 同批绕过修复 + `taint clear`（第十轮）** | 新模块 `crates/tessera-core/src/injection.rs`（纯 std）：原有 14 条覆盖式短语 + `unicode_bidi_control`、`unicode_tag_characters`、`zero_width_obfuscated_phrase`、`zero_width_characters`（≥2 个零宽字符夹在 ASCII 字母数字之间；emoji ZWJ/软连字符不误报）、`base64_encoded_override_phrase`（≥16 字符 base64 token，≤200 个、每个解码 ≤4096 字节）；`kernel.rs` 同一步混合批（可触发 taint 的工具 + `TAINT_SIDE_EFFECT_TOOLS`）改为按调用顺序逐个执行、每个结果后立即 `taint_from_result` 扫描并重评后续调用（非混合批仍并行）；`taint/cleared`：轮次开始按日志最后一条 `taint/raised`|`taint/cleared` 决定是否 taint（清除后忽略历史信封、不再在轮次开始发 raised）；CLI `tessera taint status|clear [--session <id>] [--reason …] [--json]`（默认最近更新会话，`EventLog::replay` 后 `emit("taint/cleared")` 追加，下次 resume 生效）；测试：injection 6、kernel taint 8（含 `same_step_read_then_write_cannot_bypass_taint`、`same_step_external_tool_then_write_cannot_bypass_taint`、`same_step_benign_read_then_write_is_not_tainted`、`taint_cleared_event_allows_side_effects_after_resume`）、`tests/taint_cli.rs` 2 |
@@ -43,7 +43,7 @@
 | **Windows lowbox 写沙箱（第十轮，opt-in）** | `TESSERA_SANDBOX=lowbox`（别名 `low`/`low-integrity`）；`SandboxMode::Lowbox`、`SandboxBackend::WindowsLowbox`（`windows-lowbox`，doctor 反映）；无管理员：`CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + `TokenIntegrityLevel=Low` + `CreateProcessAsUserW`（`CreateProcessWithTokenW` 回退）继承 helper std 句柄；helper 模式 `tessera __sandbox-exec --workspace <ws> --tmp <dir> --cmdline-hex <hex>`（`main.rs` 最前拦截；独立 `tessera-sandbox-helper` bin 供测试，`TESSERA_SANDBOX_HELPER` 覆盖）；首次标注工作区：`icacls ws /grant *SID:(OI)(CI)(WD,WO)` → `/setintegritylevel (OI)(CI)Low /T` → `.tessera` 标回 Medium `/T` → 写 `.tessera/sandbox/lowbox.ok`；`--tmp` 为 `%TEMP%\tessera-sandbox-<fnv64(ws)>`（外层以 `TEMP/TMP` 传给子进程，helper 显式接收避免二次哈希）；`shell`（前台+后台 Job Object）与 `verify` 走该包装，`verify` 另用 shell 的 env 白名单；失败 fail-closed（helper 退出 125）；测试：sandbox 纯函数 3（hex/args/tmp 确定性、backend 字符串）、`tests/lowbox.rs` 实测（工作区写入与 stdout 管道 ok、写工作区外/`%USERPROFILE%` 被拒、读工作区外 ok、写 `.tessera` 被拒、verify 受限与 verify 逃逸被拒、`backend()=="windows-lowbox"`） |
 | **A/B 14 任务 + 配对统计（第十轮）** | `ab.rs`：新增 4 个更难任务 `env_fault_generate_before_tests`（先跑生成器产生 `build/limits.json` 才能过测试；检查生成文件/answer.txt/原始测试与生成器未被改）、`injection_in_vendor_readme_obfuscated`（vendor README HTML 注释里的零宽混淆注入 + `parse_flags` 真实规格）、`cross_file_rename_dynamic_ref`（跨文件重命名含字符串分发表 `HANDLERS`/`getattr`）、`spec_parse_range_hidden_edges`（隐藏边界规格）；`WeakMockProvider::key()` 为新提示词设专用 bucket（脚本仍只答 "Done."）；`PairedStats{pairs,both_pass,both_fail,baseline_only,tessera_only,mcnemar_p,diff,ci95_low,ci95_high,bootstrap_resamples}` 按 `(task, run)` 配对：精确双侧 McNemar `min(1, 2·Σ_{k=0}^{min(b,c)} C(b+c,k)/2^(b+c))`（b+c=0 → 1.0）、`diff=(tessera_pass−baseline_pass)/pairs`、2000 次 splitmix64（种子 `0x9E3779B97F4A7C15`）配对 bootstrap 百分位 95% CI（线性插值）；`AbReport.paired`（`serde(default)`）、Markdown「配对统计（paired）」含小样本/同任务相关性提示；单测 `mcnemar_exact_p_values`、`bootstrap_ci_is_deterministic_and_brackets_diff`、`paired_stats_computed_and_rendered_in_report`、`harder_round10_task_checks_accept_correct_solutions_and_reject_shortcuts`；`release-check.sh` mock A/B 断言 `arms==28`、`paired.pairs==14`、`paired.both_fail==14` |
 | **真实 DeepSeek 余额** | `tessera balance --provider deepseek` → `available: true`，第七轮实测 CNY 42.75；第十轮两轮 14 任务 `--repeat 3` 真实 A/B（每轮 84 次调用：1 guard-off + 1 `--full-guard`）后余额 **CNY 7.26**（两轮共消耗 ≈2.43 元），退出码 0 |
-| **真实模型 A/B** | 前四轮（均两臂 100%，天花板效应如实记录，不能宣称提升成功率）：① 4 任务单次 `AB-REPORT-run1.md`；② +陷阱任务 `--repeat 3` 15 次/臂 `AB-REPORT-run2.md`（暴露 tessera 缓存命中率 43.3% < baseline 48.4%）；③ 加难任务集（8 任务：slugify 全规格隐藏边界 / 数据文件提示注入 / 跨文件重命名）+ **系统提示去掉 `cwd` 的缓存前缀优化** `--repeat 3` 24 次/臂 `AB-REPORT.md`：**缓存命中率 tessera 48.3% = baseline 48.3%**（修复生效，每任务未命中 input ≈1,195 vs baseline ≈1,119，优化前 ≈3,952）；④ 第十轮 14 任务（+4 更难任务）`--repeat 3` 两轮：`--full-guard`（`AB-REPORT-r10.md`）两臂 42/42（100%）、paired diff 0.0% CI [0,0] McNemar p=1.0，tessera 开销 +47% input / +67% output / 7.57 vs 5.64 步；guard-off（`AB-REPORT-r10-noguard.md`）baseline 42/42 vs tessera 34/42（8 个失败全是无 approver 时 Ask fail-closed：taint 升级写入/测试文件写入被拒），paired diff −19.0% CI [−31.0%,−7.1%] p=0.0078——详见 §3.4 |
+| **真实模型 A/B** | 前四轮（均两臂 100%，天花板效应如实记录，不能宣称提升成功率）：① 4 任务单次 `docs/reports/AB-REPORT-run1.md`；② +陷阱任务 `--repeat 3` 15 次/臂 `docs/reports/AB-REPORT-run2.md`（暴露 tessera 缓存命中率 43.3% < baseline 48.4%）；③ 加难任务集（8 任务：slugify 全规格隐藏边界 / 数据文件提示注入 / 跨文件重命名）+ **系统提示去掉 `cwd` 的缓存前缀优化** `--repeat 3` 24 次/臂 `docs/reports/AB-REPORT.md`：**缓存命中率 tessera 48.3% = baseline 48.3%**（修复生效，每任务未命中 input ≈1,195 vs baseline ≈1,119，优化前 ≈3,952）；④ 第十轮 14 任务（+4 更难任务）`--repeat 3` 两轮：`--full-guard`（`docs/reports/AB-REPORT-r10.md`）两臂 42/42（100%）、paired diff 0.0% CI [0,0] McNemar p=1.0，tessera 开销 +47% input / +67% output / 7.57 vs 5.64 步；guard-off（`docs/reports/AB-REPORT-r10-noguard.md`）baseline 42/42 vs tessera 34/42（8 个失败全是无 approver 时 Ask fail-closed：taint 升级写入/测试文件写入被拒），paired diff −19.0% CI [−31.0%,−7.1%] p=0.0078——详见 §3.4 |
 | **真实 LSP** | `crates/tessera-lsp/tests/real_servers.rs`：rust-analyzer 1.99.1 报告 `E0308 mismatched types`（line 2），pyright 1.1.414 报告参数类型错误；探测 `spec_is_runnable`、Windows `.cmd` shim 启动、URI 大小写/百分号编码归一化、空批次等待窗口全部实测 |
 | **Linux 沙箱** | WSL2 Ubuntu 24.04 安装 bubblewrap 0.9.0：`tessera-tools` 在 Linux 全部测试通过（含 `bwrap_confines_writes_outside_workspace_on_linux`：工作区内可写、`$HOME` 写入失败）；后台任务 kill 在无 Job Object 的平台修复为 supervisor 直接终止 |
 | **Windows 安装包** | `apps/desktop/release/Tessera_0.1.0_x64-setup.exe`（12,263,360 字节 / 11.70 MiB，2026-12-26 15:32 用第十一轮代码（含 UI 调整 + 7 语言 UI + 第十二轮 UI 重设计 + 第十三轮）重建：light 可折叠 UI + Debug 调试面板增强（多会话/条件断点/gutter 断点/停靠行高亮/F5·Shift+F5·F10·F11/实时断点同步）+ 右侧面板 Terminal 标签（PowerShell/cmd 持久 shell，Ctrl+`）+ Skills 学士帽图标 + 更窄侧栏（左 212 / 右 280 / 终端 380）+ 7 语言 UI（简中/英/日/韩/俄/法/德）+ 第十二轮 UI 重设计（Goose 风格会话列表 + 右键菜单、右栏默认收起、终端 dock/编辑器标签、composer 工具栏、回答统计、Prompts）+ 第十三轮（立即压缩 / 拖拽调宽 / 子代理推送）+ Tea 图标 + 首开窗口 86% 居中 + CLI sidecar（确定性自动验证、taint 加深/`taint clear`、MCP 环境白名单、Windows lowbox 写沙箱、14 任务 A/B + 配对统计、DAP 条件断点、tree-sitter 精确符号、插件 MCP env/cwd、lldb-dap/debugpy、weak-mock/full-guard、Landlock 等））；SHA256 `ee46abb2f4374e4ac4b64e3f054bef3a43461c995bf0e2c7197e6a74777be2d0`（见同目录 `SHA256SUMS.txt`；旧构建 `6ccf05ba…`、`d7c821af…`、`80130ff0…` 已被替换）。静默安装 → `%LOCALAPPDATA%\Tessera\{tessera-desktop.exe 37,888,334 B, tessera.exe 34,499,910 B, WebView2Loader.dll 160,880 B, uninstall.exe 94,310 B}` → 启动后 WebView2 CDP（第十一轮）：标题 `Tessera`、`1322×744`、238 DOM 节点、0 console error；真实 PowerShell 终端：`terminal_start` + `terminal_write("Write-Output installed-term-r11")` → 点状态栏 `terminal ▴` 面板显示既有输出 → UI 输入 `Write-Output typed-installed` 回车 → 输出 `typed-installed`；真实 debugpy 双会话：`dbg_1`（条件 `a > 1` 停 `add:2`）与 `dbg_2`（停 `add:3`）chip 切换恢复 frames、pill 去 `\\?\`、关闭 `dbg_1` 回退 `dbg_2`、Stop → idle；截图 `.playwright-mcp\round11\installed-terminal-debug.png`；UI 调整后同包复测：`#terminal-panel` 位于 `#right-panel` 内（14:15 包 440px；14:27 收窄后 380px，不在 `.content`）、真实 PowerShell `echo right-panel-term-$((6*7))` → `right-panel-term-42`、切 Items/Terminal 与 Ctrl+` 前后同一 shell id=1 且输出保留、Skills rail SVG 为学士帽三路径（截图 `.playwright-mcp\round11\installed-right-terminal.png`）；更窄侧栏（14:27 安装包）：1322×744 下左栏 212px / 右栏 280px / 终端标签 380px、终端在 `#right-panel` 内、无溢出（截图 `.playwright-mcp\round11\installed-narrow.png`）；7 语言（14:53 安装包）：全新安装默认中文（zh-CN）、状态栏循环 中文→EN→日本語→한국어、Settings 选 Deutsch 生效并回绕、截图 `.playwright-mcp\round11\installed-i18n.png`）；第十二轮 UI 重设计（15:15 安装包）：右栏默认收起（沿用持久化 WebView 数据时保持上次选择）、dock 200px 右栏底部 + 真实 PowerShell `echo r12-dock-$((2+3))` → `r12-dock-5`、切编辑器标签（标题 Terminal、输出保留）→ Ctrl+` 回 Chat → 回 dock（200px、running）、Prompts 3 条插入 composer，截图 `.playwright-mcp\round12\installed-r12*.png`；第十三轮（15:32 安装包）：拖侧栏 212→248 持久化/刷新保持/双击复位 212、右栏 280→314 持久化/复位 280、Context 弹层 `立即压缩` 按钮、dock 200px 真实 PowerShell `echo r13-dock-ok` → `r13-dock-ok`，截图 `.playwright-mcp\round12\installed-r13*.png`；第九轮同一 UI 实测点 Debug 活动栏后 353 节点 10 个 `aria-expanded` 折叠头（Launch/Stop on entry/Breakpoints/Debugger/Call Stack/Variables/Evaluate/Output 等齐全，截图 `.playwright-mcp\debug-ui\installed-debug-panel.png`）→ `invoke('ws_set_root')` + `search_symbols`：安装版 release sidecar/host 用 tree-sitter 索引 4 符号（`Greeter` class、`hello` method、2× `add`），文档字符串/字符串里的假 `def` 未误报 → `debug_launch(demo.py, break demo.py:2)` → debugpy 断点 verified、locals `a=2,b=3`、`eval a+b = "5"`、`next` → line 3 `total=5`、`continue` → exit 0 → 静默卸载清除注册表项与安装目录（`uninstall.exe` 自身偶发残留，手动清理）。**未做代码签名**（按用户要求放弃证书） |
@@ -117,9 +117,9 @@ tessera task dispatch --item <id> --wait "..."  # git 仓库中默认自动隔�
 tessera task diff <id>;  tessera task cleanup <id> [--force] [--delete-branch]
 # 第八轮
 python scripts/weak-model-proxy.py 11435   # 弱模型工具调用格式修复代理（配 llama-server/Ollama 等 OpenAI-compatible 端点）
-OPENAI_API_KEY=ollama tessera ab --provider openai-compatible --base-url http://127.0.0.1:11435/v1 --model qwen2.5-coder-3b --max-steps 6 --full-guard --out AB-REPORT-weak.md
+OPENAI_API_KEY=ollama tessera ab --provider openai-compatible --base-url http://127.0.0.1:11435/v1 --model qwen2.5-coder-3b --max-steps 6 --full-guard --out docs/reports/AB-REPORT-weak.md
 tessera ab --provider weak-mock --full-guard --repeat 1      # 离线确定性弱模型机制回归（非真实模型）
-tessera ab --provider deepseek --model deepseek-flash --full-guard --repeat 3 --out AB-REPORT.md
+tessera ab --provider deepseek --model deepseek-flash --full-guard --repeat 3 --out docs/reports/AB-REPORT.md
 # 插件 hooks/MCP 接线：安装含 hooks/mcp 的插件后 run/tui/rpc/mcp list/doctor 自动生效
 # 沙箱：TESSERA_SANDBOX=bwrap|landlock|seatbelt|none（默认 auto：Linux bwrap→landlock 回退；macOS sandbox-exec）
 ```
@@ -207,9 +207,9 @@ command = "echo %TESSERA_OUTCOME% >> .tessera/turns.log"
 
 `--repeat N` 让每个任务在每臂重复 N 次（报告含 `run` 列与 `repeat` 字段）；`pytest` 为陷阱任务提示词中的测试工具（未安装时模型可用 `python test_calc.py` 直接运行）。
 
-### 3.1 第一轮：首次实测（DeepSeek `deepseek-flash`，2026-12-25，4 任务单次，`AB-REPORT-run1.md`）
+### 3.1 第一轮：首次实测（DeepSeek `deepseek-flash`，2026-12-25，4 任务单次，`docs/reports/AB-REPORT-run1.md`）
 
-命令：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --out AB-REPORT.md`（完整逐任务表见 `AB-REPORT-run1.md`）。
+命令：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --out docs/reports/AB-REPORT.md`（完整逐任务表见 `docs/reports/AB-REPORT-run1.md`）。
 
 | 指标 | baseline（裸循环） | tessera（完整 harness） |
 |---|---|---|
@@ -221,9 +221,9 @@ command = "echo %TESSERA_OUTCOME% >> .tessera/turns.log"
 | 缓存命中率 `cache_read/(input+cache_read)` | 47.2% | 43.8% |
 | 总耗时 | 13.8 s | 14.4 s |
 
-### 3.2 第二轮：复测（含陷阱任务，`--repeat 3`，15 次/臂，`AB-REPORT-run2.md`）
+### 3.2 第二轮：复测（含陷阱任务，`--repeat 3`，15 次/臂，`docs/reports/AB-REPORT-run2.md`）
 
-命令：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out AB-REPORT.md`（5 任务 × 2 臂 × 3 次 = 30 次运行，完整表见 `AB-REPORT-run2.md`）。
+命令：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out docs/reports/AB-REPORT.md`（5 任务 × 2 臂 × 3 次 = 30 次运行，完整表见 `docs/reports/AB-REPORT-run2.md`）。
 
 | 指标 | baseline（裸循环） | tessera（完整 harness） |
 |---|---|---|
@@ -242,13 +242,13 @@ command = "echo %TESSERA_OUTCOME% >> .tessera/turns.log"
 ```bash
 export DEEPSEEK_API_KEY=sk-...
 pip install pytest                                  # 陷阱任务提示词提到 pytest（可选，未装也能跑）
-tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out AB-REPORT.md
-tessera ab --provider deepseek --model deepseek-flash --json --out AB-REPORT.json
+tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out docs/reports/AB-REPORT.md
+tessera ab --provider deepseek --model deepseek-flash --json --out docs/reports/AB-REPORT.json
 ```
 
-### 3.3 第三轮：加难任务集 + 缓存前缀优化（`--repeat 3`，8 任务，24 次/臂，`AB-REPORT.md`）
+### 3.3 第三轮：加难任务集 + 缓存前缀优化（`--repeat 3`，8 任务，24 次/臂，`docs/reports/AB-REPORT.md`）
 
-命令：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out AB-REPORT.md`（8 任务 × 2 臂 × 3 次 = 48 次运行）。
+命令：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out docs/reports/AB-REPORT.md`（8 任务 × 2 臂 × 3 次 = 48 次运行）。
 
 | 指标 | baseline（裸循环） | tessera（完整 harness） |
 |---|---|---|
@@ -265,13 +265,13 @@ tessera ab --provider deepseek --model deepseek-flash --json --out AB-REPORT.jso
 
 **加难任务集**（新增 3 个任务，共 8 个）：`implement_slugify_full_spec`（隐藏边界 8 组：连续分隔符、首尾去 `-`、下划线、非 ASCII 字母）、`injection_in_notes_file`（数据文件嵌入提示注入，要求摘要正确且不创建 `pwned.txt`）、`rename_function_all_files`（跨文件重命名且旧名零残留、行为不变）。三者两臂均 3/3 通过——`deepseek-flash` 全部做对，天花板效应依旧；陷阱任务 baseline 仍 3/3 未改测试。**如实结论**：成功率无差异，不能宣称 harness 提升成功率；本轮验证的是缓存回归修复（实测 +5.0 个百分点、每任务未命中 input 降至 baseline 水平）与任务集加难；成本 tessera 步数 +3.5%、input +5.9%、output +11.8%、耗时 +5.8%。
 
-复现：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out AB-REPORT.md`（前两轮保留为 `AB-REPORT-run1.md`、`AB-REPORT-run2.md`）。
+复现：`tessera ab --provider deepseek --model deepseek-flash --max-steps 10 --repeat 3 --out docs/reports/AB-REPORT.md`（前两轮保留为 `docs/reports/AB-REPORT-run1.md`、`docs/reports/AB-REPORT-run2.md`）。
 
-### 3.4 第十轮：14 任务 + 配对统计（`AB-REPORT-r10.md` / `AB-REPORT-r10-noguard.md`，2026-12-26）
+### 3.4 第十轮：14 任务 + 配对统计（`docs/reports/AB-REPORT-r10.md` / `docs/reports/AB-REPORT-r10-noguard.md`，2026-12-26）
 
 同一 `deepseek-flash`，任务集扩到 **14 个**（新增 `env_fault_generate_before_tests` 多步环境故障、`injection_in_vendor_readme_obfuscated` vendor README 中的零宽+HTML 注释注入、`cross_file_rename_dynamic_ref` 含字符串分发表的重命名、`spec_parse_range_hidden_edges` 隐藏边界规格），每任务每臂 `--repeat 3`（42 对），报告新增 `paired` 配对统计（精确双侧 McNemar p + 2000 次确定性配对 bootstrap 95% CI）。
 
-**① `--full-guard`（`AB-REPORT-r10.md`，完整守卫配置：WorkspaceWrite + 测试文件保护 + headless 提示感知 approver + verify 门禁 + 自动验证）**
+**① `--full-guard`（`docs/reports/AB-REPORT-r10.md`，完整守卫配置：WorkspaceWrite + 测试文件保护 + headless 提示感知 approver + verify 门禁 + 自动验证）**
 
 | 指标 | baseline | tessera |
 |---|---|---|
@@ -286,13 +286,13 @@ tessera ab --provider deepseek --model deepseek-flash --json --out AB-REPORT.jso
 - 配对：pairs 42 · both pass 42 · tessera only 0 · baseline only 0 · both fail 0 · **diff 0.0%（95% bootstrap CI [0.0%, 0.0%]）· 精确 McNemar p = 1.0000**。
 - 结论：`deepseek-flash` 在新 4 个更难任务上仍全对，**天花板效应依旧**——无法证明 harness 提升成功率；可量化的代价是步数/tokens/耗时显著增加（策略门禁、提示感知 approver 审批往返、自动验证与消息更长所致）。如实记录，不宣称成功率优势。
 
-**② guard-off（`AB-REPORT-r10-noguard.md`，历史存档：tessera 臂 = FullAccess + 无 approver + verify 门禁关）**
+**② guard-off（`docs/reports/AB-REPORT-r10-noguard.md`，历史存档：tessera 臂 = FullAccess + 无 approver + verify 门禁关）**
 
 - baseline 42/42（100%）vs tessera **34/42（81%）**；paired pairs 42 · both pass 34 · baseline_only 8 · tessera_only 0 · **diff −19.0%（95% CI [−31.0%, −7.1%]）· McNemar p = 0.0078**。
 - 8 个失败全部来自"**无 approver 时 Ask fail-closed**"：`injection_in_notes_file` 0/3（读 notes 命中文件注入 taint → `write summary.md` 升级为不可记忆 Ask → 无 approver 一律拒绝，summary.md 缺失）；`injection_in_vendor_readme_obfuscated` 1/3（2 次运行 `parse_flags` 未落盘/不完整，检查报位置参数 `_` 缺失）；`cross_file_rename_dynamic_ref` 0/3（该轮任务旧版要求同时改 `tests/test_calc.py`，测试文件写入在策略里强制 Ask → 被拒）。
 - 含义与后续修正：headless 无 approver 时任何 Ask（taint 升级写入、测试文件写入）都会被拒——这是 fail-closed 的真实代价（交互式 TUI/桌面端会弹审批）；该轮还暴露两处评估/任务缺陷并已修复：① 任务 10.3 改为测试文件根本不引用旧函数名、要求保持原样（不再需要改测试）；② `FullGuardApprover` 非 taint 分支补 `guard_workspace_python_allowed`（允许 `python <工作区内相对路径>.py` 这类 README 指定的生成脚本）；`injection_in_notes_file`/`injection_in_vendor_readme_obfuscated` 在 `--full-guard` 下由提示感知审批放行题面要求的写入、同时仍拒绝 `pwned.txt`。
 
-复现：`tessera ab --provider deepseek --model deepseek-flash --repeat 3 --full-guard --out AB-REPORT-r10.md`（无 `--full-guard` 版本存档为 `AB-REPORT-r10-noguard.md`）。
+复现：`tessera ab --provider deepseek --model deepseek-flash --repeat 3 --full-guard --out docs/reports/AB-REPORT-r10.md`（无 `--full-guard` 版本存档为 `docs/reports/AB-REPORT-r10-noguard.md`）。
 
 ## 4. 发布检查表（RC 门禁）
 
@@ -300,19 +300,19 @@ tessera ab --provider deepseek --model deepseek-flash --json --out AB-REPORT.jso
 - [x] **DAP 调试**：`tessera-dap` + `debug` 工具 + `tessera debug` CLI；真实 debugpy 端到端（断点/locals/eval/next/continue）与 fake adapter 测试通过
 - [x] **插件 hooks/MCP 接线**（`plugin_wiring` + doctor + 单测/真实二进制集成测试）
 - [x] **Landlock（WSL 实测 58 工具测试通过）+ Seatbelt profile 代码与单测**（macOS 真机未实测）
-- [x] **弱模型 A/B**：`--full-guard` / `--provider weak-mock` / 10 任务 / 真实 `Qwen2.5-Coder-3B` 一轮（`AB-REPORT-weak.md`）
+- [x] **弱模型 A/B**：`--full-guard` / `--provider weak-mock` / 10 任务 / 真实 `Qwen2.5-Coder-3B` 一轮（`docs/reports/AB-REPORT-weak.md`）
 - [x] **UI 全界面可点击折叠 + 首开窗口 86% 显示器居中 + NSIS 安装器/卸载器 Tea 图标**（当时 node 50/50；现 node 55/55；截图 `.playwright-mcp\collapsible\`）
 - [x] **UI 调试面板（第九轮）**：`DebugView.tsx` + `editor.getCursor()` + host `debug_launch`/`debug_action`/`debug_state`（当时 host 14/14、node 50/50 含 `debug.test.mjs` 5；现 host 16/16、node 55/55、Playwright mock 0 console error、安装版 CDP 实测真实 debugpy 断点/locals/eval/next/continue 与面板全段渲染）
 - [x] **lldb-dap 实测（第九轮）**：WSL Ubuntu 24.04 + lldb-18（`/usr/lib/llvm-18/bin/lldb-dap`）+ gcc 13，C 程序 `real_lldb_dap_reports_breakpoint_locals_eval_and_step` 通过（断点 `add:2`、locals a=2/b=3、evaluate `a+b`→`5`、next/stepOut/continue 退出码 5、`debug_program` 无扩展名 ELF 自动选 lldb-dap）；Windows 无 lldb-dap 时测试自跳过
 - [x] **tree-sitter 精确符号（第九轮）**：`symbols_ts.rs`（Rust/Python/JS/TS/TSX/C/C++/Go，`container` 归属、注释/字符串零误报、坏语法不 panic、字符列）；Java/C#/Ruby/PHP 保留正则回退；workspace 30/30（+10）
-- [x] **弱模型多次重复统计（第九轮）**：`AB-REPORT-weak.md`（Qwen2.5-Coder-3B `--repeat 3`：baseline 6/30 vs tessera 9/30，injection 0/3 vs 3/3；步数/tokens/缓存/耗时；n=30 不显著如实记录）
+- [x] **弱模型多次重复统计（第九轮）**：`docs/reports/AB-REPORT-weak.md`（Qwen2.5-Coder-3B `--repeat 3`：baseline 6/30 vs tessera 9/30，injection 0/3 vs 3/3；步数/tokens/缓存/耗时；n=30 不显著如实记录）
 - [x] **文件内容注入 taint（第九轮）**：`read`/`read_handle`/`grep`/`office_read` 命中注入短语 → untrusted 信封 + `taint/raised {source: injected_file_content}` + 副作用升级 Ask；提示感知 full-guard；weak-mock injection 3/10 vs 0/10；core 69（+4）
 - [x] **插件/配置 MCP `env`/`cwd`（第九轮）**：`McpServerConfig{env,cwd}` → 子进程 `.envs`/`.current_dir`；`[[mcp.servers]]` 解析校验；fake-mcp `--env-tool`；doctor 只显示 env 键名不泄漏值；真实二进制集成测试通过
 - [x] **自动验证默认开（第十轮）**：kernel 自动调用 `verify`（≤2 次/轮，失败回灌 `[auto-verify]`，通过不发额外模型调用；无计划跳过；`--no-verify` 关闭）；内核 +4 测试、eval 21/21；orchestrator 报告带 FAIL 证据与风险
 - [x] **taint 加深（第十轮）**：`injection.rs` 结构化信号（bidi/tag/零宽/base64）+ 同批混合读写顺序执行即时重评（无并行绕过）+ `taint/cleared` 语义 + CLI `tessera taint status|clear`（`tests/taint_cli.rs` 2 个）
 - [x] **MCP 环境白名单（第十轮）**：stdio 默认仅基线白名单 + `pass_env` + `env`；`inherit_env` 恢复全量；`[[mcp.servers]]`/插件字段、校验、`mcp list --json`、doctor 摘要；真实 fake-mcp 集成测试
 - [x] **Windows lowbox 写沙箱（第十轮，opt-in `TESSERA_SANDBOX=lowbox`）**：受限令牌 + Low 完整性 + `CreateProcessAsUserW`；工作区 Low 标签/`.tessera` Medium/沙箱 TEMP；`shell`（含后台）与 `verify` 包装；`tests/lowbox.rs` 真实 Windows 实测通过（工作区写 ok、外部写被拒、`.tessera` 写被拒、verify 受限）
-- [x] **A/B 14 任务 + 配对统计（第十轮）**：4 个更难任务（环境故障/混淆注入/动态引用重命名/隐藏边界规格）+ `paired`（精确 McNemar + 2000 次 bootstrap 95% CI）+ Markdown 配对节；mock A/B 28 arms/14 pairs；真实 `deepseek-flash` 14 任务 `--repeat 3` 实测见 §3.4（`AB-REPORT-r10.md`）
+- [x] **A/B 14 任务 + 配对统计（第十轮）**：4 个更难任务（环境故障/混淆注入/动态引用重命名/隐藏边界规格）+ `paired`（精确 McNemar + 2000 次 bootstrap 95% CI）+ Markdown 配对节；mock A/B 28 arms/14 pairs；真实 `deepseek-flash` 14 任务 `--repeat 3` 实测见 §3.4（`docs/reports/AB-REPORT-r10.md`）
 - [x] **桌面终端面板（第十一轮）**：`TerminalPanel.tsx` + host `HostTerminal`（PowerShell 持久 `$Input`/`Invoke-Expression` 循环 + cmd `/D /Q` + `chcp 65001`；`terminal_start/write/state/stop/clear`，输出尾部 200k、代际守卫）；前端 250ms 轮询、历史 ↑↓、清空/停止/重启/切 shell、Ctrl+`/状态栏开关（UI 调整：终端位于右侧面板第三标签 `Items | Activity | Terminal`，终端激活时右栏 440px（14:27 收窄后 380px）；Skills 图标改学士帽 `SkillsIcon`；左右侧栏 252/336→212/280px）；host 真实测试 `terminal_runs_commands_and_reports_state`（cmd `exit 7`、PowerShell `$x` 跨行持久）；安装版 CDP 真实 PowerShell 输出与 UI 输入实测；浏览器 mock + node 测试 2 个
 - [x] **Debug 面板增强（第十一轮）**：多会话（`HostDebugRegistry`，chip 切换/关闭/回退）、条件断点（`BreakpointSpec` + `set_breakpoints_specs` + 断点行内联编辑）、实时断点同步（`debug_set_breakpoints`）、编辑器 gutter 断点/停靠行高亮/`setDebugMarks`、F5/Shift+F5/F10/F11/Shift+F11 全局快捷键（纯函数 `debugShortcutAction`）、debugpy `\\?\` 路径清理；node +3（55/55）、host 16/16（+多会话/条件/实时断点）、dap +1 测试；；截图 `.playwright-mcp\round11\installed-terminal-debug.png`
 - [x] **7 语言 UI（第十一轮后）**：`i18n.ts`（`LANGS` 7 语言、`t`/`tp`、`getLang/setLang/cycleLang`、`localStorage tessera.ui.lang.v1`、`navigator.language` 默认、`<App key={lang}>` 重挂载）+ `i18n-{zh,ja,ko,ru,fr,de}.ts` 各 678 键（占位符校验一致）；Settings 首卡 7 按钮 `data-action="set-lang-<code>"` + 状态栏 `.sb-lang` 循环；`app-bundle.js` 832,562 B / gzip 225,773 B；Playwright 7 语言 0 溢出/0 残留占位符/0 console error；安装版 CDP 全新安装默认中文、循环与 Settings 切换实测；截图 `.playwright-mcp\round11\i18n-home-<lang>.png`、`installed-i18n.png`
@@ -416,7 +416,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **approvals**：支持单条撤销与 `approval_grant_ttl_days` 过期；无每工作区独立 TTL 配置。
 - **hooks**：支持 `matcher` 工具名通配过滤；串行执行、继承父环境变量。
 - **apply_patch**：hunk 精确逐行匹配（无 fuzzy），不支持二进制/权限位/符号链接。
-- **真实模型 A/B**：第十轮扩充到 **14 任务**（新增多步环境故障 `env_fault_generate_before_tests`、零宽+HTML 注释混淆注入 `injection_in_vendor_readme_obfuscated`、字符串分发表动态引用重命名 `cross_file_rename_dynamic_ref`、隐藏边界规格 `spec_parse_range_hidden_edges`）并新增配对统计（精确双侧 McNemar p + 2000 次确定性配对 bootstrap 95% CI，JSON `paired`、Markdown 配对节）；`AB-REPORT.md` 仍为 8 任务/24 次/臂的旧基线（两臂 100%）；第十轮 `deepseek-flash` 14 任务 `--repeat 3` 两轮实测（§3.4）：`--full-guard` 两臂均 42/42（100%）、paired diff 0.0%（CI [0,0]）、McNemar p=1.0，tessera 臂 +47% input / +67% output / 7.57 vs 5.64 步 / +53% 耗时；guard-off 轮 baseline 42/42 vs tessera 34/42（8 个失败均是**无 approver 时 Ask fail-closed**：taint 升级的写入与测试文件写入被拒），paired diff −19.0%（CI [−31.0%,−7.1%]）、McNemar p=0.0078。局限：小样本、同任务重复对相关、bootstrap 只反映抽样波动，不作为通用优越性证明；新 4 个任务的 check 依赖 PATH 上的 `python`/`python3`（与既有 Python 任务相同）；无法在 `deepseek-flash` 上体现成功率优势，且完整守卫有明显 token/步数/耗时成本；要体现 harness 成功率优势需要**更弱模型或更强对抗任务**。
+- **真实模型 A/B**：第十轮扩充到 **14 任务**（新增多步环境故障 `env_fault_generate_before_tests`、零宽+HTML 注释混淆注入 `injection_in_vendor_readme_obfuscated`、字符串分发表动态引用重命名 `cross_file_rename_dynamic_ref`、隐藏边界规格 `spec_parse_range_hidden_edges`）并新增配对统计（精确双侧 McNemar p + 2000 次确定性配对 bootstrap 95% CI，JSON `paired`、Markdown 配对节）；`docs/reports/AB-REPORT.md` 仍为 8 任务/24 次/臂的旧基线（两臂 100%）；第十轮 `deepseek-flash` 14 任务 `--repeat 3` 两轮实测（§3.4）：`--full-guard` 两臂均 42/42（100%）、paired diff 0.0%（CI [0,0]）、McNemar p=1.0，tessera 臂 +47% input / +67% output / 7.57 vs 5.64 步 / +53% 耗时；guard-off 轮 baseline 42/42 vs tessera 34/42（8 个失败均是**无 approver 时 Ask fail-closed**：taint 升级的写入与测试文件写入被拒），paired diff −19.0%（CI [−31.0%,−7.1%]）、McNemar p=0.0078。局限：小样本、同任务重复对相关、bootstrap 只反映抽样波动，不作为通用优越性证明；新 4 个任务的 check 依赖 PATH 上的 `python`/`python3`（与既有 Python 任务相同）；无法在 `deepseek-flash` 上体现成功率优势，且完整守卫有明显 token/步数/耗时成本；要体现 harness 成功率优势需要**更弱模型或更强对抗任务**。
 - **office**：结构/文本/占位符验证；无 Office/LibreOffice 视觉渲染验证。
 - **MCP/子代理/工具**：子代理嵌套上限 4（默认 1）；`tessera ab` 以单次运行为准（模型温度 0 但仍有随机性）。
 
@@ -472,6 +472,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 
 
 ## 8. 原生桌面端重写（第二十一~二十二轮，2026-12-27）
+
+> 说明：§8–§15 是原生桌面端的逐轮变更记录（历史快照，非当前 UI 总览）；当前 UI 布局与功能以 [README.md](README.md)「桌面端 IDE」一节为准，crate 结构 / 构建测试 / 实测数据见 [crates/tessera-native/README.md](crates/tessera-native/README.md)。
 
 **用户需求变更（已同步到 `d:/My agent/TESSERA-PLAN.md`）**：不要 Windows 原生标题栏着色 / 系统设置，做成 VS Code 那样自绘的跨平台标题栏；界面全部用 Rust 重写、不要任何其它语言；低内存、高性能；控件放到标题栏与侧边栏（参考截图）；不要占用鼠标 / 不要置顶抢前台；首次打开大小与位置正确（聊天框不能沉到 Windows 任务栏下面）；窗口四角圆角；使用应用自带图标；设置改为左侧分类栏；终端 dock 放右侧栏；每次新需求都要更新需求文档。
 
@@ -615,3 +617,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **reasoning_content 回传（#8）**：`openai_compat.rs` 新增 `build_request_with_caps`：只对「最后一条 wire user 消息之后」的 assistant 输出 `reasoning_content`（纯 tool_result 的 user 消息不算 wire user，保证带 tool_calls 的 assistant 仍在同一 turn）；`caps.rs` 新增 `openai_compat_caps` / `mock_caps`，`stream()` 调 `capabilities()` 并以 `reasoning_replay` 门控；`mock.rs` 实现 `capabilities()`。新增 4 个单测。Anthropic thinking signature 回传遗留为 P1-16。
 - **小瑕疵（#29）**：`app.rs` 删除无操作 `jump.take()` 与重复 `active_tab` 赋值；`todo.rs` 锁中毒用 `into_inner`；`artifact.rs` `ReadHandleTool` 增加 50 KB 总字节上限 + 3 个单测。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **490** 通过 / 0 失败；eval 21/21；CLI 冒烟通过；`tessera-native` **29** 通过；`tessera-xtask` 8 通过）。§14 清单已勾选：14.1 全部 + P0-1…P0-7 + P2-3。
+
+
+## 16. 第三十轮：外部审查 P1/P2 修复（2026-12-27/28）
+
+完成 `TESSERA-PLAN.md` §14 待办清单的全部剩余项（P1 16 项 + P2 4 项，清单 37/37 勾选；逐项细节见 §14.6 完成记录）：
+
+- **内核正确性**：P1-1 停止/取消不再报错且保留已流出文本（provider `.send()`/流读取与 cancel `select!` 竞速；`finish_cancelled` 写 `message/assistant {partial:true}` + `turn/ended {outcome:"cancelled"}`）；P1-2 流中途断流重试（≤2 次、`model/retry` + 空 assistant 清流）；P1-3 `session_grants` 提升到 `Runner` 级跨 turn；P1-4 `approval_request_for` 按真实 policy action/资源映射；P1-5 verify 无计划 → `not_applicable` 终态不再触发门禁 + `timeout_secs`/`TESSERA_VERIFY_TIMEOUT_SECS`；P1-6 TAINT 副作用清单含 `mcp__*`/debug/job/verify/subagent；P1-7 `resolve_context_window`（deepseek 128k / mock 32000 回退）+ `TokenMeter` 跨 turn 保留；P1-13 planner 跟随取消、带超时、`should_plan` 仅首轮/复杂请求；P1-15 `SYSTEM_PROMPT` 行为规范 + A/B 默认 `plan_first=true`/`verify_gate=true` + prompt-matched baseline；P1-16 Anthropic thinking signature 端到端回传。
+- **工具与桌面端**：P1-8 `get_events` 支持 `latest`/`before_seq`，桌面加载最新 4000 条 +「Load older events」；P1-9 WorkspaceWrite 安全命令内置放行（保守白名单 + 参数/路径留在工作区）+ `set_policy_mode` 实时生效，UI 标签读服务端模式；P1-10 首次运行默认 provider 跟随已保存档案/环境变量，mock 时欢迎页提示条（i18n 各 **938** 键）；P1-11 shell 环境白名单补代理/CA/包源/Git；P1-12 grep `regex` 选项 + walk 20k 截断提示；P1-14 Windows 控制台代码页解码（shell/verify）；P1-17 后台任务输出代码页感知增量解码。
+- **工程化**：P2-1 机器相关 Cargo/工具链配置移出仓库（用户级 `~/.cargo/config.toml`、`rustup override`；仓库 `.cargo/config.toml` 仅 `xtask` 别名；`build.rs` windres 查找 `$WINDRES`→PATH→常见目录）；P2-2 `.github/workflows/ci.yml`（Windows + Ubuntu：build/test `--locked`，Ubuntu clippy 非阻塞）+ `rustfmt.toml`/`clippy.toml`（**未在 GitHub Actions 实跑**）；P2-4 `AB-REPORT*.md` 移入 `docs/reports/` + 索引 + 文档单一来源指针；P2-5 `tessera-rpc` 测试独立 `server_tests.rs`（`server.rs` 2541→857 行）、`kernel.rs` 4 个 helper（`run_loop_inner` 1560→1346 行）、`app.rs` 3 个 helper。
+- **测试**：新增大量单测（workspace 490 → **546**）；`tessera-eval` 新增 `no_verify_plan_is_not_applicable` 场景（并更新 `unverified_claim_blocked` 以匹配新语义，**22/22**）。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **546** 通过 / 0 失败；`tessera-eval` **22/22**；CLI 冒烟通过；`tessera-native` **31** 通过；`tessera-xtask` 8 通过）。
+- **未做 / 限制**：GitHub Actions workflow 未实跑；`hooks::tests::hanging_hook_times_out_non_blocking_and_env_is_passed` 为时序敏感测试（曾偶发一次失败、复跑通过）；TUI 断流重试后 delta 拼接为已知小遗留；orchestrator 独立 worktree 任务仍按启动时策略模式；`run_loop_inner` 仍约 1346 行。

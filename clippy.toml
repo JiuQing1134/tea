@@ -1,0 +1,3 @@
+# Clippy reference config for contributors/CI advisory runs.
+too-many-arguments-threshold = 10
+type-complexity-threshold = 300

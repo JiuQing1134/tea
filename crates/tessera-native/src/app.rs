@@ -319,8 +319,12 @@ pub enum Split {
 pub enum Pending {
     GetState,
     GetEvents,
+    /// Page in the window of events older than the currently loaded history.
+    GetEventsOlder,
     Prompt,
     Approval { id: String, decision: String, feedback: Option<String> },
+    /// Live policy mode switch sent to the running sidecar.
+    SetPolicyMode { mode: String },
     Compact,
     ItemList,
     TaskList,
@@ -346,6 +350,10 @@ pub struct NativeApp {
     pub start_in_flight: u8,
     pub pending_prompt: Option<String>,
     pub pending_dispatch: Option<(String, Option<String>)>,
+    /// Session history events loaded for this session (the newest window plus
+    /// any older pages paged in). Kept separate from `state.events`, which is
+    /// capped at `MAX_EVENTS` and also holds live events.
+    pub history_events: Vec<Value>,
     pub started_resumed: bool,
     pub connecting: bool,
     pub start_error: String,
@@ -586,6 +594,7 @@ impl NativeApp {
             start_in_flight: 0,
             pending_prompt: None,
             pending_dispatch: None,
+            history_events: Vec::new(),
             started_resumed: false,
             connecting: false,
             start_error: String::new(),
@@ -1136,6 +1145,10 @@ impl NativeApp {
             self.shutdown_rpc();
         }
         self.state.reset_timeline();
+        // The sidecar's `get_state` response is the source of truth for the
+        // policy label; until it arrives, fall back to the saved setting.
+        self.state.policy_mode.clear();
+        self.history_events.clear();
         self.state.connection = Connection::Starting;
 
         self.started_resumed = resume.is_some();
@@ -1191,7 +1204,14 @@ impl NativeApp {
                 self.state.connection = Connection::Connected;
                 self.start_in_flight = 2;
                 self.rpc_request(json!({"type": "get_state"}), Pending::GetState);
-                self.rpc_request(json!({"type": "get_events", "after_seq": 0, "limit": 4000}), Pending::GetEvents);
+                // Load the NEWEST window of the session history (`latest: true`):
+                // long sessions can have far more than 4000 events, and the
+                // legacy get_events returns the oldest slice first. Older pages
+                // are paged in on demand from the "older events omitted" strip.
+                self.rpc_request(
+                    json!({"type": "get_events", "after_seq": 0, "limit": 4000, "latest": true}),
+                    Pending::GetEvents,
+                );
                 self.refresh_orch();
                 self.refresh_sessions(ctx);
             }
@@ -1227,6 +1247,7 @@ impl NativeApp {
         }
         self.stop_session();
         self.state.reset_timeline();
+        self.history_events.clear();
         self.state.session_id = None;
         self.state.session = None;
         self.state.connection = Connection::Disconnected;
@@ -1300,6 +1321,57 @@ impl NativeApp {
 
     pub fn compact_context(&mut self) {
         self.rpc_request(json!({"type": "compact"}), Pending::Compact);
+    }
+
+    /// Policy mode actually enforced by the running sidecar (server state from
+    /// `get_state` / the `set_policy_mode` response). Falls back to the saved
+    /// setting when no session is connected.
+    pub fn active_policy_mode(&self) -> &str {
+        if self.state.connection == Connection::Connected && !self.state.policy_mode.is_empty() {
+            &self.state.policy_mode
+        } else {
+            &self.settings.policy_mode
+        }
+    }
+
+    /// Change the permission policy: persists it as the new session default and,
+    /// when a session is running, asks the sidecar to switch the live policy for
+    /// subsequent turns (`set_policy_mode`). The UI keeps showing the confirmed
+    /// server mode (`state.policy_mode`) until the sidecar answers.
+    pub fn set_policy_mode(&mut self, mode: &str) {
+        if self.settings.policy_mode == mode {
+            return;
+        }
+        self.settings.policy_mode = mode.to_string();
+        let _ = self.settings.save(&self.cfg_dir);
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(
+                json!({"type": "set_policy_mode", "mode": mode}),
+                Pending::SetPolicyMode { mode: mode.to_string() },
+            );
+        }
+    }
+
+    /// Lowest event seq among the loaded history and live events (for paging
+    /// older events with `get_events` + `before_seq`).
+    fn oldest_loaded_seq(&self) -> Option<u64> {
+        self.history_events
+            .iter()
+            .chain(self.state.events.iter())
+            .filter_map(|e| e.get("seq").and_then(|v| v.as_u64()))
+            .min()
+    }
+
+    /// Ask the sidecar for the page of events just older than the loaded window.
+    pub fn request_older_events(&mut self) {
+        if self.state.connection != Connection::Connected || !self.state.has_older {
+            return;
+        }
+        let Some(first) = self.oldest_loaded_seq() else { return };
+        self.rpc_request(
+            json!({"type": "get_events", "limit": 4000, "before_seq": first}),
+            Pending::GetEventsOlder,
+        );
     }
 
     pub fn refresh_orch(&mut self) {
@@ -1397,6 +1469,80 @@ impl NativeApp {
         }
     }
 
+    /// Insert or replace an orchestration task by id in `state.orch.tasks`.
+    fn upsert_orch_task(&mut self, task: &Value) {
+        let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !id.is_empty() {
+            if let Some(slot) = self.state.orch.tasks.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                *slot = task.clone();
+            } else {
+                self.state.orch.tasks.push(task.clone());
+            }
+        }
+    }
+
+    /// Insert or replace an orchestration item by id in `state.orch.items`.
+    fn upsert_orch_item(&mut self, item: &Value) {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !id.is_empty() {
+            if let Some(slot) = self.state.orch.items.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                *slot = item.clone();
+            } else {
+                self.state.orch.items.push(item.clone());
+            }
+        }
+    }
+
+    /// Apply a `FetchModels` CLI result to the profile draft when it is still
+    /// the latest request (`seq` matches).
+    fn apply_fetch_models(&mut self, seq: u64, result: Result<Value, String>) {
+        if let Some(d) = self.profile_draft.as_mut() {
+            if d.models_seq == seq {
+                d.models_loading = false;
+                match result {
+                    Ok(v) => {
+                        let models: Vec<String> = v
+                            .get("models")
+                            .and_then(|m| m.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| {
+                                        m.get("id")
+                                            .and_then(|x| x.as_str())
+                                            .or_else(|| m.as_str())
+                                            .map(str::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let n = models.len();
+                        d.models = models;
+                        // Pick everything the provider offers by default; keep an explicit
+                        // earlier selection if any of it still exists in the new list.
+                        let keep: Vec<String> = d.picked.iter().filter(|m| d.models.contains(m)).cloned().collect();
+                        d.picked = if keep.is_empty() { d.models.clone() } else { keep };
+                        d.error = if n == 0 { Some(t("Fetch failed")) } else { None };
+                        if n > 0 {
+                            self.state.toast("success", tv("{n} model(s) fetched", &[("n", &n.to_string())]));
+                        }
+                    }
+                    Err(e) => d.error = Some(e),
+                }
+            }
+        }
+    }
+
+    /// Shared stale-response guard for the four search-panel result arms:
+    /// returns false when a newer query has superseded `seq` (caller drops the
+    /// response completely), otherwise marks this search part finished.
+    fn accept_search_response(&mut self, seq: u64) -> bool {
+        if self.search.seq != seq {
+            return false;
+        }
+        self.finish_search_part();
+        true
+    }
+
     fn handle_response(&mut self, pending: Pending, resp: &Value, ctx: &egui::Context) {
         let ok = resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
         let data = resp.get("data").cloned().unwrap_or(Value::Null);
@@ -1410,12 +1556,61 @@ impl NativeApp {
             Pending::GetEvents => {
                 if ok {
                     if let Some(events) = data.get("events").and_then(|v| v.as_array()) {
+                        let has_older = data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+                        self.history_events = events.clone();
                         if !events.is_empty() {
-                            self.state.hydrate(events);
+                            // Only the newest window was fetched; `has_older` drives the
+                            // "older events omitted" strip above the timeline.
+                            self.state.hydrate_window(events, has_older);
+                        } else {
+                            self.state.has_older = false;
                         }
                     }
                 }
                 self.finish_start_step();
+            }
+            Pending::GetEventsOlder => {
+                if ok {
+                    let older: Vec<Value> = data.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let more = data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !older.is_empty() {
+                        // Prepend the older page to the loaded history and re-fold
+                        // history + live events so the timeline stays chronological.
+                        let mut all: Vec<Value> = Vec::with_capacity(older.len() + self.history_events.len() + self.state.events.len());
+                        all.extend(older);
+                        all.extend(self.history_events.drain(..));
+                        self.history_events = all.clone();
+                        all.extend(self.state.events.iter().cloned());
+                        self.state.hydrate_window(&all, more);
+                    } else if !more {
+                        self.state.has_older = false;
+                    }
+                } else if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
+                    self.state.toast("error", err.to_string());
+                }
+            }
+            Pending::SetPolicyMode { mode } => {
+                if ok {
+                    if let Some(pm) = data.get("policy_mode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        self.state.policy_mode = pm.to_string();
+                    }
+                    self.state.toast("success", tv("Policy mode: {mode}", &[("mode", &mode)]));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error").to_string();
+                    // Sidecars that cannot switch the policy mid-session: restart the
+                    // session with the same id so the new mode takes effect (the same
+                    // path as "Apply to this session").
+                    let sid = self.state.session_id.clone();
+                    if !self.connecting && !self.state.is_busy() {
+                        if let Some(sid) = sid {
+                            self.start_session(Some(sid), ctx);
+                        } else {
+                            self.state.toast("error", tv("Policy mode change failed: {error}", &[("error", &err)]));
+                        }
+                    } else {
+                        self.state.toast("error", tv("Policy mode change failed: {error}", &[("error", &err)]));
+                    }
+                }
             }
             Pending::Prompt => {}
             Pending::Approval { id, decision, feedback } => {
@@ -1459,38 +1654,17 @@ impl NativeApp {
             Pending::Dispatch => {
                 if ok {
                     if let Some(task) = data.get("task") {
-                        let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        if !id.is_empty() {
-                            if let Some(slot) = self.state.orch.tasks.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
-                                *slot = task.clone();
-                            } else {
-                                self.state.orch.tasks.push(task.clone());
-                            }
-                        }
+                        self.upsert_orch_task(task);
                     }
                     if let Some(item) = data.get("item") {
-                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        if !id.is_empty() {
-                            if let Some(slot) = self.state.orch.items.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
-                                *slot = item.clone();
-                            } else {
-                                self.state.orch.items.push(item.clone());
-                            }
-                        }
+                        self.upsert_orch_item(item);
                     }
                 }
             }
             Pending::TaskAction { verb } => {
                 if ok {
                     if let Some(task) = data.get("task") {
-                        let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        if !id.is_empty() {
-                            if let Some(slot) = self.state.orch.tasks.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
-                                *slot = task.clone();
-                            } else {
-                                self.state.orch.tasks.push(task.clone());
-                            }
-                        }
+                        self.upsert_orch_task(task);
                     }
                     let _ = verb;
                 }
@@ -1498,14 +1672,7 @@ impl NativeApp {
             Pending::ItemSave { editing_id } => {
                 if ok {
                     if let Some(item) = data.get("item") {
-                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        if !id.is_empty() {
-                            if let Some(slot) = self.state.orch.items.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
-                                *slot = item.clone();
-                            } else {
-                                self.state.orch.items.push(item.clone());
-                            }
-                        }
+                        self.upsert_orch_item(item);
                     }
                     self.item_modal = None;
                     self.state.toast("success", t(if editing_id.is_some() { "Item saved" } else { "Item created" }));
@@ -1662,48 +1829,14 @@ impl NativeApp {
                 }
             }
             CliResult::FetchModels { seq, result } => {
-                if let Some(d) = self.profile_draft.as_mut() {
-                    if d.models_seq == seq {
-                        d.models_loading = false;
-                        match result {
-                            Ok(v) => {
-                                let models: Vec<String> = v
-                                    .get("models")
-                                    .and_then(|m| m.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|m| {
-                                                m.get("id")
-                                                    .and_then(|x| x.as_str())
-                                                    .or_else(|| m.as_str())
-                                                    .map(str::to_string)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let n = models.len();
-                                d.models = models;
-                                // Pick everything the provider offers by default; keep an explicit
-                                // earlier selection if any of it still exists in the new list.
-                                let keep: Vec<String> = d.picked.iter().filter(|m| d.models.contains(m)).cloned().collect();
-                                d.picked = if keep.is_empty() { d.models.clone() } else { keep };
-                                d.error = if n == 0 { Some(t("Fetch failed")) } else { None };
-                                if n > 0 {
-                                    self.state.toast("success", tv("{n} model(s) fetched", &[("n", &n.to_string())]));
-                                }
-                            }
-                            Err(e) => d.error = Some(e),
-                        }
-                    }
-                }
+                self.apply_fetch_models(seq, result);
             }
             CliResult::FileSearch { seq, query, result } => {
                 // Part of the unified Search panel (Quick Open uses `QuickSearch`).
                 // Stale responses (a newer query was typed) are dropped completely.
-                if self.search.seq != seq {
+                if !self.accept_search_response(seq) {
                     return;
                 }
-                self.finish_search_part();
                 match result {
                     Ok(v) => {
                         let files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
@@ -1720,10 +1853,9 @@ impl NativeApp {
                 }
             }
             CliResult::SymbolSearch { seq, query, result } => {
-                if self.search.seq != seq {
+                if !self.accept_search_response(seq) {
                     return;
                 }
-                self.finish_search_part();
                 match result {
                     Ok(v) => {
                         let syms = v.get("symbols").and_then(|x| x.as_array()).cloned().unwrap_or_default();
@@ -1742,10 +1874,9 @@ impl NativeApp {
                 }
             }
             CliResult::ContentSearch { seq, query, result } => {
-                if self.search.seq != seq {
+                if !self.accept_search_response(seq) {
                     return;
                 }
-                self.finish_search_part();
                 let _ = query;
                 match result {
                     Ok(v) => {
@@ -1762,10 +1893,9 @@ impl NativeApp {
                 }
             }
             CliResult::SessionSearch { seq, query, result } => {
-                if self.search.seq != seq {
+                if !self.accept_search_response(seq) {
                     return;
                 }
-                self.finish_search_part();
                 let _ = query;
                 match result {
                     Ok(v) => {

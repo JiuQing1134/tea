@@ -39,6 +39,8 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 
 ### 桌面端 IDE（`crates/tessera-native`，纯 Rust 原生界面）
 
+> 本节是桌面端 UI 布局与功能的**单一来源**：[RELEASE.md](RELEASE.md) §8–§15 只保留逐轮变更记录，[crates/tessera-native/README.md](crates/tessera-native/README.md) 只保留 crate 结构、构建测试与实测数据。
+
 **全部用 Rust 重写**：eframe / egui + glow（OpenGL）原生渲染。没有 WebView、HTML、CSS、JavaScript、TypeScript 或 React——应用本体只有一个 Rust 二进制（`tessera-native`），通过 JSONL RPC 驱动 `tessera rpc` sidecar。
 
 - **自绘标题栏（跨平台，按 Tessera 自身功能取舍）**：Windows / Linux 使用无边框窗口，标题栏完全由应用自己绘制——左侧绿色 Tea 品牌图标、居中的**内嵌全局搜索框**（放大镜 + 占位「搜索文件、符号、内容…」；输入后 100ms 防抖，同时搜索 文件 / 符号 / 文本内容 / 历史会话，下拉按 **文件 → 符号 → 内容 → 会话** 分组并带数量，`↑/↓` 选择、Enter 打开、Esc 清空、点击外部关闭；`Ctrl+P` / `Ctrl+Shift+F` / `Ctrl+Shift+O` 聚焦）、右侧**布局开关**（主侧栏 / 终端 / 右侧栏）与最小化 / 最大化 / 关闭按钮。不设照抄 VS Code 的菜单栏，也不再放新建对话胶囊或命令中心（新建对话在左侧对话历史标题旁的 `+`）。拖拽移动、双击最大化、窗口边缘缩放全部通过 egui / winit 的跨平台视口命令实现。**不使用 Windows 原生标题栏着色（DWM caption / text / border 等系统设置）**——第二十轮的 `window_theme.rs`、`set_window_theme` 命令与前端调用已全部删除。macOS 保留系统红绿灯（透明覆盖式标题栏）。四套主题（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）同时作用于标题栏与全部界面。
@@ -106,7 +108,8 @@ cargo run -p tessera-cli -- balance --provider deepseek
 
 ### 环境要求
 
-- **Rust**：`rust-toolchain.toml` 固定 `1.99.1-x86_64-pc-windows-gnu`；`.cargo/config.toml` 固定了作者 Windows GNU 机器上的 sysroot、C 编译器与 target 目录（`C:/rust-gnu`、`C:/rust-dlltool/winapi-libs`、`C:/rust-zig`、`target-dir = "C:/tessera-target"`）。**在其它机器或其它平台构建前，请先修改或删除这两个文件**（工具链改为本机 stable / MSVC 或系统 GNU 工具链，移除 `C:/...` 路径与 `CC_*` / `AR_*` 覆盖）。
+- **Rust**：仓库不再内置任何机器相关的工具链/路径配置——`.cargo/config.toml` 只保留可移植的 `xtask` 别名，仓库也没有 `rust-toolchain.toml` 钉死版本；任何装了 stable Rust（MSVC 或 GNU 工具链）的机器都可直接 `cargo build` / `cargo test` / `cargo xtask`。
+  - **Windows GNU 逃生门（作者本机，不在仓库里）**：没有 MSVC Build Tools 的 Windows 机器把机器相关设置放进用户级 `$CARGO_HOME/config.toml`（例如 `[build] target-dir = "C:/tessera-target"`、`rustflags = ["--sysroot=C:/rust-gnu", "-L", "C:/rust-dlltool/winapi-libs"]`、`[env] CC_x86_64_pc_windows_gnu` / `AR_x86_64_pc_windows_gnu` 指向 zig 包装器），并用 `rustup override set 1.99.1-x86_64-pc-windows-gnu` 为仓库目录指定 GNU 工具链、把 `C:/rust-dlltool` 与 `C:/rust-gnu/bin` 加入 `PATH`（`dlltool.exe` 链接时需要用）。这些改动只影响本机用户配置，不影响仓库可移植性。
 - **Python 3**（仅 `tessera ab` 的 Python 任务目标需要 `python` 在 PATH；构建、测试、打包、发布工具全部是 Rust）。
 - **不再需要 Node.js / WebView2**：桌面端是纯 Rust 原生应用（eframe / egui + glow / OpenGL）。运行需要可用的 OpenGL 驱动与系统字体（Windows 微软雅黑 + Malgun Gothic + Segoe Script；macOS PingFang + AppleSDGothicNeo；Linux Noto CJK —— 启动时探测系统字体文件，缺失时退回 egui 内置字体）。
 - 仓库里**没有 shell / PowerShell / Python 脚本**：开发者与 CI 任务全部由 `cargo xtask`（`crates/tessera-xtask`）提供（`.cargo/config.toml` 已配置 `xtask` 别名）。Windows GNU 工具链需要的 `dlltool` 等目录由 xtask 自动加入子进程 PATH。
@@ -128,7 +131,7 @@ TESSERA_BIN=C:/tessera-target/release/tessera.exe C:/tessera-target/release/tess
 
 ```bash
 cargo build --release -p tessera-cli
-cargo test --workspace          # 440 个用例（含 tessera-host 11、tessera-native 22、tessera-xtask 8）
+cargo test --workspace          # 546 个用例（含 tessera-host 12、tessera-native 31、tessera-xtask 8）
 cargo run -p tessera-eval       # 21 个 mock 场景
 ```
 
@@ -138,7 +141,7 @@ cargo run -p tessera-eval       # 21 个 mock 场景
 
 ```bash
 cargo build --release -p tessera-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
-cargo test -p tessera-native                 # 29 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 统一搜索排序 / 无头 UI 流程
+cargo test -p tessera-native                 # 31 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 统一搜索排序 / 无头 UI 流程
 cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```
 
@@ -173,16 +176,16 @@ crates/tessera-host    桌面宿主共享模块（工作区 fs、sidecar 参数�
 crates/tessera-native  纯 Rust 原生桌面 UI（eframe/egui，自绘标题栏，无 WebView/JS）
 crates/tessera-xtask   Rust 开发/CI 任务：release-check / package-installer / weak-proxy / make-icon
 fixtures/rust-app       Rust 样例项目（LSP 测试）
-AB-REPORT*.md           真实模型 / 弱模型 A/B 实测报告
+docs/reports/           A/B 实测报告归档与索引（docs/reports/README.md）
 RELEASE.md              发布说明、配置速查、验证清单、已知限制、故障排查
 ```
 
 ## 验证与实测
 
-- 最近一次全量验证（第二十九轮）：Rust workspace **490** 用例（tessera-native 29：统一搜索排序 2 项 + 无头 UI 流程覆盖标题栏内嵌搜索（聚焦 / 输入 / 下拉分组 / Enter 打开）、左侧活动栏图标切换 / 折叠侧边栏 / 窄窗浮层、对话历史 `+` 新建对话、右侧默认调试标签、设置 → 提示词、终端本地化错误、Enter 发送与 ↑↓ 历史、服务商多模型与聊天模型下拉、系统文件夹选择模块 5 项；tessera-xtask 8：含安装器位图渲染 2 项；含 tessera-host 12）、`tessera-eval` **21/21**、`cargo xtask release-check` 通过（`RELEASE CHECK PASSED`）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
+- 最近一次全量验证（第三十轮）：Rust workspace **546** 用例（tessera-native 31、tessera-xtask 8、tessera-host 12）、`tessera-eval` **22/22**（新增 `no_verify_plan_is_not_applicable`）、`cargo xtask release-check` 通过（`RELEASE CHECK PASSED`）。第三十轮覆盖外部审查 P1/P2 修复（见 [RELEASE.md](RELEASE.md) §16 与 `TESSERA-PLAN.md` §14 清单）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
 - 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
-- 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
+- 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 [docs/reports/README.md](docs/reports/README.md) 与 [RELEASE.md](RELEASE.md)。
 
 ## 已知限制
 
@@ -203,7 +206,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 - [RELEASE.md](RELEASE.md) — 快速上手、配置速查、A/B 实测结果、RC 检查表、打包 / 签名 / 校验、已知限制、故障排查
 - [crates/tessera-native/README.md](crates/tessera-native/README.md) — 原生桌面端架构、模块、验证记录
-- [AB-REPORT.md](AB-REPORT.md)、[AB-REPORT-r10.md](AB-REPORT-r10.md)、[AB-REPORT-weak.md](AB-REPORT-weak.md) 等 — 真实模型 / 弱模型 A/B 实测报告
+- [docs/reports/README.md](docs/reports/README.md) — 真实模型 / 弱模型 A/B 实测报告索引（7 份报告归档于 `docs/reports/`：`AB-REPORT-run1.md`、`AB-REPORT-run2.md`、`AB-REPORT.md`、`AB-REPORT-weak-run1.md`、`AB-REPORT-weak.md`、`AB-REPORT-r10.md`、`AB-REPORT-r10-noguard.md`）
 
 ## 许可证
 

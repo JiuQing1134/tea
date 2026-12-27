@@ -337,6 +337,324 @@ impl IncrementalUtf8 {
     }
 }
 
+/// Length in bytes of the UTF-8 sequence starting with `lead`, if `lead` can
+/// start one (0x80..=0xC1 and 0xF5..=0xFF never do).
+#[cfg(windows)]
+fn utf8_seq_len(lead: u8) -> Option<usize> {
+    match lead {
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+enum Probe {
+    /// Not enough bytes yet; a continuation byte could still complete a valid
+    /// UTF-8 sequence.
+    Incomplete,
+    /// The stream starts with a valid, unambiguous UTF-8 sequence.
+    Utf8,
+    /// The stream should be decoded with the legacy console code page.
+    Legacy,
+}
+
+/// Classify the first non-ASCII bytes of a stream when the active console code
+/// page is a legacy Windows code page.
+///
+/// A 3- or 4-byte UTF-8 sequence is accepted as UTF-8: GBK/CP936 text (lead
+/// 0x81–0xFE, trail 0x40–0xFE) practically never lines up as a valid 3/4-byte
+/// UTF-8 sequence because the next GBK lead byte is not a UTF-8 continuation
+/// byte. A 2-byte UTF-8 sequence is ambiguous — GBK `一` (D2 BB) is also valid
+/// UTF-8 (U+04BB) — so the legacy console code page wins there, matching what
+/// `cmd.exe` built-ins emit. Invalid UTF-8 also selects the legacy code page.
+#[cfg(windows)]
+fn probe_utf8(bytes: &[u8]) -> Probe {
+    debug_assert!(!bytes.is_empty() && bytes[0] >= 0x80);
+    let Some(len) = utf8_seq_len(bytes[0]) else {
+        return Probe::Legacy;
+    };
+    let avail = bytes.len().min(len);
+    for idx in 1..avail {
+        let b = bytes[idx];
+        let ok = if idx == 1 {
+            match bytes[0] {
+                0xE0 => (0xA0..=0xBF).contains(&b),
+                0xED => (0x80..=0x9F).contains(&b),
+                0xF0 => (0x90..=0xBF).contains(&b),
+                0xF4 => (0x80..=0x8F).contains(&b),
+                _ => (0x80..=0xBF).contains(&b),
+            }
+        } else {
+            (0x80..=0xBF).contains(&b)
+        };
+        if !ok {
+            return Probe::Legacy;
+        }
+    }
+    if bytes.len() < len {
+        Probe::Incomplete
+    } else if len == 2 {
+        // Ambiguous with a legacy DBCS character; the caller only probes when
+        // the active code page is not 65001, so prefer the legacy code page.
+        Probe::Legacy
+    } else {
+        Probe::Utf8
+    }
+}
+
+/// DBCS code pages whose double-byte characters can straddle two pipe reads
+/// (CP932 Shift-JIS, CP936 GBK, CP949, CP950, CP1361 Johab).
+#[cfg(windows)]
+const DBCS_CODEPAGES: &[u32] = &[932, 936, 949, 950, 1361];
+
+/// Lead-byte range for the DBCS code pages above (a superset for CP932/CP1361;
+/// over-buffering an undefined byte until the next read is harmless).
+#[cfg(windows)]
+fn is_dbcs_lead(b: u8) -> bool {
+    (0x81..=0xFE).contains(&b)
+}
+
+/// Index of a trailing unpaired DBCS lead byte in `buf`, if any.
+#[cfg(windows)]
+fn trailing_lead_index(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < buf.len() {
+        if is_dbcs_lead(buf[i]) {
+            if i + 1 >= buf.len() {
+                return Some(i);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Incremental decoder for Windows legacy (OEM/console) code pages.
+///
+/// For DBCS code pages (CP936/GBK, CP932, CP949, CP950, …) a trailing lead
+/// byte is held back until the next chunk arrives so a double-byte character
+/// split across reads is not mangled. Complete bytes are converted with
+/// `MultiByteToWideChar`; when the API fails or yields replacement / Private
+/// Use Area code points (see [`crate::shell::looks_misdecoded`]) the affected
+/// bytes fall back to lossy UTF-8, matching `decode_console_output`.
+#[cfg(windows)]
+struct IncrementalDbcs {
+    codepage: u32,
+    dbcs: bool,
+    pending: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl IncrementalDbcs {
+    fn new(codepage: u32) -> Self {
+        Self {
+            codepage,
+            dbcs: DBCS_CODEPAGES.contains(&codepage),
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(chunk);
+        if self.dbcs {
+            if let Some(cut) = trailing_lead_index(&buf) {
+                self.pending = buf[cut..].to_vec();
+                buf.truncate(cut);
+            }
+        }
+        self.decode_complete(&buf)
+    }
+
+    fn decode_complete(&self, buf: &[u8]) -> String {
+        if buf.is_empty() {
+            return String::new();
+        }
+        if let Some(text) = crate::shell::decode_with_codepage(buf, self.codepage) {
+            if !crate::shell::looks_misdecoded(&text) {
+                return text;
+            }
+        }
+        self.decode_units_lossy(buf)
+    }
+
+    /// Fallback for a buffer the code page could not cleanly decode: decode one
+    /// character at a time so valid neighbours survive and bad bytes become
+    /// U+FFFD (never Private Use Area code points).
+    fn decode_units_lossy(&self, buf: &[u8]) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        while i < buf.len() {
+            let width = if self.dbcs && is_dbcs_lead(buf[i]) && i + 1 < buf.len() { 2 } else { 1 };
+            let unit = &buf[i..i + width];
+            match crate::shell::decode_with_codepage(unit, self.codepage) {
+                Some(text) if !crate::shell::looks_misdecoded(&text) => out.push_str(&text),
+                _ => out.push_str(&String::from_utf8_lossy(unit)),
+            }
+            i += width;
+        }
+        out
+    }
+
+    fn finish(self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        // A lone trailing lead byte at end of stream is incomplete; keep the
+        // existing lossy fallback.
+        String::from_utf8_lossy(&self.pending).into_owned()
+    }
+}
+
+/// Active code page for child console output: the console output code page
+/// when attached to a console, else the OEM code page (e.g. 936 on Chinese
+/// Windows). 65001 means UTF-8.
+#[cfg(windows)]
+fn active_console_codepage() -> u32 {
+    crate::shell::windows_console_codepages()
+        .into_iter()
+        .find(|&cp| cp != 0)
+        .unwrap_or(65001)
+}
+
+/// Incremental decoder for a background job's stdout/stderr pipe.
+///
+/// Non-Windows (and Windows consoles already on code page 65001) decode UTF-8
+/// incrementally, exactly as before. On Windows with a legacy console/OEM code
+/// page (e.g. CP936 / GBK on Chinese systems) `cmd.exe` built-ins and console
+/// programs keep writing that code page when stdout is a pipe, so the stream is
+/// decoded incrementally in that code page while still accepting streams whose
+/// first non-ASCII bytes are clearly UTF-8 (see [`probe_utf8`]).
+///
+/// Note: prefixing the shell command with `chcp 65001` does not help here —
+/// `cmd.exe` snapshots the console code page at startup, so built-ins such as
+/// `echo` keep emitting the original code page (and `chcp` would also mutate
+/// the shared console code page for every other process).
+struct IncrementalConsoleDecoder {
+    #[cfg(windows)]
+    codepage: u32,
+    mode: DecoderMode,
+}
+
+enum DecoderMode {
+    Utf8(IncrementalUtf8),
+    #[cfg(windows)]
+    Undecided { pending: Vec<u8> },
+    #[cfg(windows)]
+    Legacy(IncrementalDbcs),
+}
+
+#[cfg(windows)]
+impl IncrementalConsoleDecoder {
+    fn new() -> Self {
+        let codepage = active_console_codepage();
+        let mode = if codepage == 65001 {
+            DecoderMode::Utf8(IncrementalUtf8::default())
+        } else {
+            DecoderMode::Undecided { pending: Vec::new() }
+        };
+        Self { codepage, mode }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        match &mut self.mode {
+            DecoderMode::Utf8(d) => return d.push(chunk),
+            DecoderMode::Legacy(d) => return d.push(chunk),
+            DecoderMode::Undecided { pending } => pending.extend_from_slice(chunk),
+        }
+        self.resolve_undecided(false)
+    }
+
+    /// Decide between UTF-8 and the console code page once the first non-ASCII
+    /// bytes are known, then replay the buffered bytes through that decoder.
+    /// ASCII prefixes are emitted immediately because they mean the same in
+    /// every code page.
+    fn resolve_undecided(&mut self, eof: bool) -> String {
+        let mut pending = match std::mem::replace(&mut self.mode, DecoderMode::Utf8(IncrementalUtf8::default())) {
+            DecoderMode::Undecided { pending } => pending,
+            other => {
+                self.mode = other;
+                return String::new();
+            }
+        };
+        let mut out = String::new();
+        let ascii_end = pending.iter().position(|&b| b >= 0x80).unwrap_or(pending.len());
+        if ascii_end > 0 {
+            out.push_str(&String::from_utf8_lossy(&pending[..ascii_end]));
+            pending.drain(..ascii_end);
+        }
+        if pending.is_empty() {
+            self.mode = DecoderMode::Undecided { pending };
+            return out;
+        }
+        let probe = match probe_utf8(&pending) {
+            // A truncated UTF-8 sequence at end of stream keeps the old lossy
+            // U+FFFD behaviour.
+            Probe::Incomplete if eof => Probe::Utf8,
+            other => other,
+        };
+        match probe {
+            Probe::Incomplete => {
+                self.mode = DecoderMode::Undecided { pending };
+            }
+            Probe::Utf8 => {
+                let mut d = IncrementalUtf8::default();
+                out.push_str(&d.push(&pending));
+                self.mode = DecoderMode::Utf8(d);
+            }
+            Probe::Legacy => {
+                let mut d = IncrementalDbcs::new(self.codepage);
+                out.push_str(&d.push(&pending));
+                self.mode = DecoderMode::Legacy(d);
+            }
+        }
+        out
+    }
+
+    fn finish(mut self) -> String {
+        let mut out = String::new();
+        if matches!(self.mode, DecoderMode::Undecided { .. }) {
+            out.push_str(&self.resolve_undecided(true));
+        }
+        let tail = match self.mode {
+            DecoderMode::Utf8(d) => d.finish(),
+            DecoderMode::Legacy(d) => d.finish(),
+            DecoderMode::Undecided { .. } => String::new(),
+        };
+        out.push_str(&tail);
+        out
+    }
+}
+
+#[cfg(not(windows))]
+impl IncrementalConsoleDecoder {
+    fn new() -> Self {
+        Self { mode: DecoderMode::Utf8(IncrementalUtf8::default()) }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> String {
+        match &mut self.mode {
+            DecoderMode::Utf8(d) => d.push(chunk),
+        }
+    }
+
+    fn finish(self) -> String {
+        match self.mode {
+            DecoderMode::Utf8(d) => d.finish(),
+        }
+    }
+}
+
 /// Append decoded text to the bounded per-stream capture buffer, counting
 /// `raw_bytes` new bytes against the total even when the capture is full.
 fn append_captured(output: &Mutex<JobOutput>, is_stdout: bool, chunk: &str, raw_bytes: usize) {
@@ -369,19 +687,19 @@ async fn read_loop<R: AsyncRead + Unpin>(reader: Option<R>, output: Arc<Mutex<Jo
         return;
     };
     let mut buf = [0u8; 8192];
-    let mut utf8 = IncrementalUtf8::default();
+    let mut decoder = IncrementalConsoleDecoder::new();
     loop {
         match r.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let chunk = utf8.push(&buf[..n]);
+                let chunk = decoder.push(&buf[..n]);
                 append_captured(&output, is_stdout, &chunk, n);
             }
         }
     }
     // Flush a truncated trailing sequence lossily at end-of-stream; its raw
     // bytes were already counted when they were read.
-    let tail = utf8.finish();
+    let tail = decoder.finish();
     if !tail.is_empty() {
         append_captured(&output, is_stdout, &tail, 0);
     }
@@ -645,6 +963,71 @@ mod tests {
         let o = output.lock().unwrap();
         assert_eq!(o.stdout, "标准输出");
         assert_eq!(o.stderr, "错误输出");
+    }
+
+    async fn read_stdout_chunks(chunks: Vec<Vec<u8>>) -> (String, usize, bool) {
+        let output = Arc::new(Mutex::new(JobOutput::default()));
+        read_loop(Some(ChunkedReader::new(chunks)), output.clone(), true).await;
+        let o = output.lock().unwrap();
+        (o.stdout.clone(), o.stdout_bytes, o.truncated)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn read_loop_decodes_gbk_console_bytes_across_chunk_boundaries() {
+        if super::active_console_codepage() != 936 {
+            eprintln!("skipping: active console code page is not CP936 (GBK)");
+            return;
+        }
+        // "中文测试" in GBK / CP936 — what `cmd.exe` built-ins write to a pipe.
+        let gbk = vec![0xD6u8, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4];
+        for size in [1usize, 2, 3, 5, 8] {
+            let chunks: Vec<Vec<u8>> = gbk.chunks(size).map(|c| c.to_vec()).collect();
+            let (text, bytes, truncated) = read_stdout_chunks(chunks).await;
+            assert_eq!(text, "中文测试", "chunk size {size}");
+            assert!(!text.contains('\u{FFFD}'), "chunk size {size}");
+            assert_eq!(bytes, gbk.len(), "raw byte accounting, chunk size {size}");
+            assert!(!truncated);
+        }
+        // Mixed ASCII + GBK, starting with the ambiguous pair "一" (D2 BB),
+        // which is also valid 2-byte UTF-8 but must decode with the console
+        // code page. One byte per read splits every double-byte character.
+        let mut mixed = b"echo: ".to_vec();
+        mixed.extend_from_slice(&[0xD2, 0xBB]); // 一
+        mixed.extend_from_slice(&gbk);
+        mixed.extend_from_slice(b" ok\r\n");
+        let chunks: Vec<Vec<u8>> = mixed.iter().map(|b| vec![*b]).collect();
+        let (text, bytes, truncated) = read_stdout_chunks(chunks).await;
+        assert_eq!(text, "echo: 一中文测试 ok\r\n");
+        assert_eq!(bytes, mixed.len());
+        assert!(!truncated);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn read_loop_gbk_fallback_never_emits_pua_on_invalid_bytes() {
+        if super::active_console_codepage() != 936 {
+            eprintln!("skipping: active console code page is not CP936 (GBK)");
+            return;
+        }
+        // "中" is valid GBK; the two 0xFF bytes are undefined in CP936 and
+        // would map to U+F8F5 without the fallback.
+        let chunks = vec![vec![0xD6, 0xD0, 0xFF, 0xFF]];
+        let (text, bytes, _) = read_stdout_chunks(chunks).await;
+        assert_eq!(text, "中\u{FFFD}\u{FFFD}");
+        assert!(!text.contains('\u{F8F5}'));
+        assert!(!text.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)));
+        assert_eq!(bytes, 4);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn read_loop_utf8_only_on_unix() {
+        let chunks: Vec<Vec<u8>> = "后台任务：中文测试".as_bytes().chunks(3).map(|c| c.to_vec()).collect();
+        let (text, bytes, truncated) = read_stdout_chunks(chunks).await;
+        assert_eq!(text, "后台任务：中文测试");
+        assert_eq!(bytes, "后台任务：中文测试".len());
+        assert!(!truncated);
     }
 }
 

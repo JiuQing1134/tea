@@ -1,24 +1,9 @@
-# Local build workaround for this machine (no MSVC Build Tools installed):
-# use the GNU toolchain installed at C:\rust-gnu (ASCII path) together with the
-# rustup 1.99.1-x86_64-pc-windows-gnu toolchain, and pass an explicit ASCII
-# sysroot so GNU ld can read the bundled MinGW libs.
-[build]
-# ASCII target dir (the repo path contains a space, which GNU ld handles less reliably).
-target-dir = "C:/tessera-target"
-# ASCII -L for winapi-x86_64-pc-windows-gnu import libs (the crate path contains a
-# non-ASCII username, which GNU ld cannot open); libs copied to C:/rust-dlltool/winapi-libs.
-rustflags = ["--sysroot=C:/rust-gnu", "-L", "C:/rust-dlltool/winapi-libs"]
+# Portable repository Cargo config (no machine-specific paths — those live in the developer's
+# own `$CARGO_HOME/config.toml`; see README "Windows GNU toolchain notes"). Keeping only
+# repo-wide aliases here means the repository builds on any machine with a normal Rust setup.
 
 # Developer/CI tasks in Rust (no shell / PowerShell / Python scripts in this repo):
-#   cargo xtask release-check | package-installer | weak-proxy [port] | help
+#   cargo xtask release-check | package-installer | weak-proxy [port] | make-icon |
+#   make-installer-art [dir] | help
 [alias]
 xtask = "run --quiet --offline --package tessera-xtask --"
-
-# C compiler for build scripts (tree-sitter grammars compile C through cc-rs).
-# This machine has no gcc.exe; zig 0.17.1 lives at C:/rust-zig/ziglang and the
-# wrappers in C:/rust-zig/bin translate cc-rs's `--target=x86_64-pc-windows-gnu`
-# (rejected by zig) into `-target x86_64-windows-gnu`. Only used for C objects
-# linked by the GNU Rust toolchain, so nothing else on the machine depends on it.
-[env]
-CC_x86_64_pc_windows_gnu = "C:/rust-zig/bin/zigcc.exe"
-AR_x86_64_pc_windows_gnu = "C:/rust-zig/bin/zigar.exe"

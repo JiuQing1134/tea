@@ -16,6 +16,7 @@ pub mod shell;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,8 +89,29 @@ impl Decision {
 
 pub struct PolicyEngine {
     rules: Vec<Rule>,
+    /// Mode the engine was constructed with. Live switches go through
+    /// [`PolicyEngine::set_mode`] and are observed by
+    /// [`PolicyEngine::active_mode`]; this public field keeps the
+    /// construction-time value for callers that read it directly.
     pub mode: PolicyMode,
+    live_mode: AtomicU8,
     workspace_root: PathBuf,
+}
+
+fn mode_to_u8(mode: PolicyMode) -> u8 {
+    match mode {
+        PolicyMode::ReadOnly => 0,
+        PolicyMode::WorkspaceWrite => 1,
+        PolicyMode::FullAccess => 2,
+    }
+}
+
+fn mode_from_u8(v: u8) -> PolicyMode {
+    match v {
+        0 => PolicyMode::ReadOnly,
+        2 => PolicyMode::FullAccess,
+        _ => PolicyMode::WorkspaceWrite,
+    }
 }
 
 struct Candidate {
@@ -112,7 +134,30 @@ fn rule_priority(effect: Effect, scope: Scope) -> u8 {
 
 impl PolicyEngine {
     pub fn new(workspace_root: impl Into<PathBuf>, mode: PolicyMode, rules: Vec<Rule>) -> Self {
-        Self { rules, mode, workspace_root: workspace_root.into() }
+        Self {
+            rules,
+            mode,
+            live_mode: AtomicU8::new(mode_to_u8(mode)),
+            workspace_root: workspace_root.into(),
+        }
+    }
+
+    /// Switch the mode enforced by all subsequent checks (live policy switch,
+    /// e.g. the RPC `set_policy_mode` command). Takes `&self` because the
+    /// engine is shared through `Arc` by the kernel and the orchestrator.
+    ///
+    /// Note: `self.mode` is intentionally not mutated (it is a plain field);
+    /// every decision inside this crate reads [`active_mode`](Self::active_mode).
+    /// The kernel's single direct read of `policy.mode` (debug launch escape
+    /// check) only ever errs on the stricter side when the field is stale.
+    pub fn set_mode(&self, mode: PolicyMode) {
+        self.live_mode.store(mode_to_u8(mode), Ordering::SeqCst);
+    }
+
+    /// Mode currently enforced by checks (the construction mode until
+    /// [`set_mode`](Self::set_mode) is called).
+    pub fn active_mode(&self) -> PolicyMode {
+        mode_from_u8(self.live_mode.load(Ordering::SeqCst))
     }
 
     pub fn rules(&self) -> &[Rule] {
@@ -234,7 +279,8 @@ impl PolicyEngine {
     }
 
     fn default_candidate(&self, action: &str) -> Candidate {
-        let effect = match self.mode {
+        let mode = self.active_mode();
+        let effect = match mode {
             PolicyMode::FullAccess => Effect::Allow,
             PolicyMode::ReadOnly => {
                 if action.starts_with("fs.read") || action == "tool.read" {
@@ -256,7 +302,7 @@ impl PolicyEngine {
         Candidate {
             priority: 10,
             effect,
-            reason: format!("mode default ({:?}) for {action}", self.mode),
+            reason: format!("mode default ({mode:?}) for {action}"),
             rule: None,
             rememberable: true,
         }
@@ -286,7 +332,7 @@ impl PolicyEngine {
         let mut cands = self.rule_candidates_multi(action, &resources);
 
         let write_like = action.starts_with("fs.write") || action.starts_with("fs.delete");
-        if self.mode == PolicyMode::ReadOnly && write_like {
+        if self.active_mode() == PolicyMode::ReadOnly && write_like {
             cands.push(Candidate {
                 priority: 75,
                 effect: Effect::Deny,
@@ -417,7 +463,7 @@ impl PolicyEngine {
             let root = normalize_path(&self.workspace_root);
             if !dir.starts_with(&root) {
                 let resource = dir.to_string_lossy().replace('\\', "/");
-                let (priority, effect) = match self.mode {
+                let (priority, effect) = match self.active_mode() {
                     PolicyMode::ReadOnly => (80u8, Effect::Deny),
                     PolicyMode::WorkspaceWrite | PolicyMode::FullAccess => (76u8, Effect::Ask),
                 };
@@ -430,9 +476,248 @@ impl PolicyEngine {
                 });
             }
         }
+        // Built-in allowlist for standard read-only / dev commands in
+        // WorkspaceWrite: simple single commands with no `ShellAnalysis`
+        // findings (critical/privileged/destructive/irreversible/dynamic/
+        // redirect-escape/unparseable constructs were already escalated above)
+        // and path-like arguments that stay inside the workspace. Priority 20
+        // beats the mode default (10, Ask) but stays below every config rule
+        // and built-in ask/deny (>= 60/70/80), so explicit rules and risky
+        // findings still win. ReadOnly keeps its deny-by-default behavior.
+        if self.active_mode() == PolicyMode::WorkspaceWrite
+            && analysis.findings.is_empty()
+            && is_builtin_safe_command(command, &self.workspace_root)
+        {
+            cands.push(Candidate {
+                priority: 20,
+                effect: Effect::Allow,
+                reason: "built-in allowlist: safe read-only/dev command in workspace-write".into(),
+                rule: None,
+                rememberable: true,
+            });
+        }
         cands.push(self.default_candidate("shell.exec"));
         Self::best(cands)
     }
+}
+
+/// True when `command` is a plain single command suitable for the built-in
+/// WorkspaceWrite allowlist: no chaining (`;` `&&` `||` `&`), pipes (`|`),
+/// redirections (`>` `<`), subshells/grouping (`(` `)`), command/variable
+/// substitution (`$`, backticks, `%VAR%`), backslash/`^` escapes, or leading
+/// `NAME=value` environment assignments.
+fn is_simple_shell_command(command: &str) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // Variables / substitutions are never simple, even inside quotes
+        // (double-quoted `$(...)` / backticks expand in POSIX shells; `%VAR%`
+        // expands in cmd).
+        if matches!(c, '$' | '`' | '%') {
+            return false;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' && i + 1 < chars.len() {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '\n' | '\r' | '^' | '\\' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return false;
+    }
+    let first = command.trim().split_whitespace().next().unwrap_or("");
+    if first.is_empty() || first.contains('=') {
+        return false;
+    }
+    true
+}
+
+/// Minimal quote-aware whitespace tokenizer for an already-validated simple
+/// command (quotes are stripped, backslash escapes inside double quotes).
+fn split_simple_tokens(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                in_tok = true;
+            }
+            c if c.is_whitespace() => {
+                if in_tok {
+                    out.push(std::mem::take(&mut cur));
+                    in_tok = false;
+                }
+            }
+            _ => {
+                cur.push(c);
+                in_tok = true;
+            }
+        }
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    out
+}
+
+/// `dir /s /b`-style cmd switches (`/x`, `/xy`).
+fn is_cmd_switch(arg: &str) -> bool {
+    arg.len() <= 3
+        && arg.starts_with('/')
+        && arg.len() > 1
+        && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// True when every path-like argument (including `--flag=value` values and
+/// standalone absolute / drive / `~` / `..` tokens) stays inside the
+/// workspace root; otherwise the built-in allowlist must not apply and the
+/// call falls back to the mode default (Ask).
+fn args_stay_in_workspace(program: &str, args: &[String], root: &Path) -> bool {
+    let root_norm = normalize_path(root);
+    for arg in args {
+        if program == "dir" && is_cmd_switch(arg) {
+            continue;
+        }
+        let mut candidates: Vec<&str> = Vec::new();
+        if arg.starts_with('-') {
+            if let Some(eq) = arg.find('=') {
+                candidates.push(&arg[eq + 1..]);
+            }
+        } else {
+            candidates.push(arg.as_str());
+        }
+        for raw in candidates {
+            if raw.is_empty() || raw == "-" {
+                continue;
+            }
+            let has_parent = Path::new(raw).components().any(|c| matches!(c, Component::ParentDir));
+            let rooted = raw.starts_with('/')
+                || raw.starts_with('\\')
+                || raw.starts_with('~')
+                || raw.chars().nth(1) == Some(':');
+            if !has_parent && !rooted {
+                continue;
+            }
+            let resolved = if rooted {
+                if raw.starts_with('~') {
+                    // Home-relative paths are outside the workspace by construction.
+                    return false;
+                }
+                normalize_path(Path::new(raw))
+            } else {
+                normalize_path(&root_norm.join(raw))
+            };
+            if !resolved.starts_with(&root_norm) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Built-in allowlist of safe read-only / standard dev commands that are
+/// allowed without approval in WorkspaceWrite. Anything not listed here (or
+/// with an unsafe flag / out-of-workspace path) keeps the default Ask.
+fn is_builtin_safe_command(command: &str, root: &Path) -> bool {
+    if !is_simple_shell_command(command) {
+        return false;
+    }
+    let tokens = split_simple_tokens(command);
+    let Some(first) = tokens.first() else { return false };
+    // Bare program names only: `./cargo`, `C:\tmp\cargo.exe` or `/usr/bin/...`
+    // must not be silently trusted by path.
+    if first.contains('/') || first.contains('\\') {
+        return false;
+    }
+    let lower_first = first.to_lowercase();
+    let program = lower_first.strip_suffix(".exe").unwrap_or(&lower_first).to_string();
+    let args = &tokens[1..];
+    let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
+    let sub = lower.first().map(String::as_str).unwrap_or("");
+    let allowed = match program.as_str() {
+        // Standard Cargo dev loop. `publish`/`install` are excluded (and
+        // `publish` is already flagged Irreversible by `ShellAnalysis`).
+        "cargo" => matches!(
+            sub,
+            "test" | "check" | "build" | "clippy" | "fmt" | "metadata" | "tree" | "bench" | "doc" | "nextest"
+        ),
+        // Read-only inspection commands.
+        "ls" | "dir" | "pwd" | "cat" | "type" | "head" | "tail" | "wc" | "grep" => true,
+        // `rg --pre <cmd>` runs an arbitrary preprocessor.
+        "rg" => !lower.iter().any(|a| a == "--pre" || a.starts_with("--pre=")),
+        // `find -delete` / `-exec*` / `-ok*` / output flags perform side effects.
+        "find" => !lower.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls"
+            )
+        }),
+        "git" => match sub {
+            // `git branch` may only list/inspect: no positional args (branch
+            // creation) and only read-only flags (`-d/-D/-m/-M/-c/-f` etc. excluded).
+            "branch" => {
+                let rest = &lower[1..];
+                rest.iter().all(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-a" | "-r"
+                            | "-v"
+                            | "-vv"
+                            | "--all"
+                            | "--remotes"
+                            | "--list"
+                            | "--show-current"
+                            | "--verbose"
+                            | "--no-color"
+                            | "--color"
+                            | "--no-column"
+                            | "--column"
+                    )
+                })
+            }
+            // Read-only git inspection. `-c` / `--config*` can inject config
+            // (pager, external diff, ssh commands); `--output` writes files;
+            // `--ext-diff` / `--exec*` run external programs.
+            "status" | "diff" | "log" | "show" | "rev-parse" => !lower.iter().any(|a| {
+                a == "-c"
+                    || a.starts_with("--config")
+                    || a.starts_with("--output")
+                    || a == "--ext-diff"
+                    || a.starts_with("--exec")
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
+    allowed && args_stay_in_workspace(&program, args, root)
 }
 
 /// Extract the redirect target from a `ShellAnalysis` RedirectEscape detail.
@@ -679,7 +964,9 @@ mod tests {
         assert_eq!(write_mode.check_path("fs.read", &outside).effect, Effect::Ask);
         assert_eq!(write_mode.check_path("fs.write", &git_file).effect, Effect::Ask);
         assert_eq!(write_mode.check_path("fs.read", &env_file).effect, Effect::Ask);
-        assert_eq!(write_mode.check_shell("cargo test").effect, Effect::Ask);
+        assert_eq!(write_mode.check_shell("cargo test").effect, Effect::Allow, "built-in safe dev allowlist");
+        assert_eq!(write_mode.check_shell("python x.py").effect, Effect::Ask, "unknown programs still ask");
+        assert_eq!(write_mode.check_shell("curl https://example.com").effect, Effect::Ask, "network tools still ask");
         assert_eq!(write_mode.check_path("fs.delete", &inside).effect, Effect::Ask);
 
         let read_only = PolicyEngine::new(&root, PolicyMode::ReadOnly, vec![]);
@@ -841,10 +1128,10 @@ mod tests {
         let e = PolicyEngine::new(
             &root,
             PolicyMode::WorkspaceWrite,
-            vec![exact_rule("shell.exec", "cargo test --workspace", Effect::Allow)],
+            vec![exact_rule("shell.exec", "python train.py --fast", Effect::Allow)],
         );
-        assert_eq!(e.check_shell("cargo test --workspace").effect, Effect::Allow);
-        assert_eq!(e.check_shell("cargo test --workspace --all-features").effect, Effect::Ask);
+        assert_eq!(e.check_shell("python train.py --fast").effect, Effect::Allow);
+        assert_eq!(e.check_shell("python train.py --fast --more").effect, Effect::Ask);
         assert_eq!(e.check_shell("cargo publish").effect, Effect::Ask);
 
         // A resource that contains glob characters is still matched literally.
@@ -968,7 +1255,12 @@ mod tests {
             vec![rule("shell.exec", "cargo *", Effect::Allow, Scope::Project)],
         );
         assert_eq!(ww_allow.check_shell_in_dir("cargo test", Some("sub")).effect, Effect::Allow);
-        assert_eq!(ww.check_shell_in_dir("cargo test", Some("sub")).effect, Effect::Ask);
+        assert_eq!(ww.check_shell_in_dir("python x.py", Some("sub")).effect, Effect::Ask);
+        assert_eq!(
+            ww.check_shell_in_dir("cargo test", Some("sub")).effect,
+            Effect::Allow,
+            "an in-workspace cwd keeps the built-in safe-command allowlist"
+        );
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1049,6 +1341,169 @@ mod tests {
         );
         assert_eq!(e_root.check_shell_in_dir("echo ok", None).effect, Effect::Allow);
         assert_eq!(e_root.check_shell_in_dir("echo ok", Some("a")).effect, Effect::Ask);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_write_allows_safe_dev_commands_without_approval() {
+        let root = ws("safe_allow");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        for cmd in [
+            "cargo test",
+            "cargo test --workspace --all-targets",
+            "cargo check",
+            "cargo build --release",
+            "cargo clippy --all-targets",
+            "cargo fmt --check",
+            "cargo metadata --no-deps",
+            "cargo tree",
+            "ls",
+            "ls -la src",
+            "dir",
+            "dir src",
+            "pwd",
+            "cat src/lib.rs",
+            "cat \"src/my file.rs\"",
+            "type README.md",
+            "head -n 20 src/lib.rs",
+            "tail -n 5 src/lib.rs",
+            "wc -l src/lib.rs",
+            "grep -rn foo src",
+            "grep \"a b\" src/lib.rs",
+            "rg --files src",
+            "find . -name \"*.rs\"",
+            "find src -type f",
+            "git status",
+            "git status --short",
+            "git diff",
+            "git diff --stat HEAD~1",
+            "git log -n 5 --oneline",
+            "git show HEAD",
+            "git branch",
+            "git branch -a",
+            "git branch --show-current",
+            "git rev-parse HEAD",
+        ] {
+            let d = ww.check_shell(cmd);
+            assert_eq!(d.effect, Effect::Allow, "{cmd}: {d:?}");
+            assert!(d.rememberable, "{cmd}: {d:?}");
+        }
+        // Subdirectory cwd inside the workspace still allows the safe list.
+        let d = ww.check_shell_in_dir("cargo test", Some("src"));
+        assert_eq!(d.effect, Effect::Allow, "{d:?}");
+        // ReadOnly keeps denying shell commands (no allowlist there).
+        let ro = PolicyEngine::new(&root, PolicyMode::ReadOnly, vec![]);
+        assert_eq!(ro.check_shell("cargo test").effect, Effect::Deny);
+        assert_eq!(ro.check_shell("ls").effect, Effect::Deny);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_write_safe_allowlist_keeps_risky_or_compound_commands_asking() {
+        let root = ws("safe_allow_risky");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        // Destructive / privileged -> Ask or Deny, never Allow.
+        for (cmd, expected) in [
+            ("rm -rf build", Effect::Ask),
+            ("rm -rf /", Effect::Deny),
+            ("sudo ls", Effect::Deny),
+            ("sudo cargo test", Effect::Deny),
+            ("cargo test && rm -rf /", Effect::Deny),
+            ("git reset --hard HEAD~1", Effect::Ask),
+            ("git push origin main", Effect::Ask),
+            ("git branch -D feature", Effect::Ask),
+            ("git branch new-branch", Effect::Ask),
+            ("cargo publish", Effect::Ask),
+            ("git clean -fd", Effect::Ask),
+            ("find . -delete", Effect::Ask),
+            ("find . -exec rm {} ;", Effect::Ask),
+            ("rg --pre=sh foo", Effect::Ask),
+            ("git -c core.pager=sh log", Effect::Ask),
+            ("git diff --output=patch.diff", Effect::Ask),
+        ] {
+            let d = ww.check_shell(cmd);
+            assert_eq!(d.effect, expected, "{cmd}: {d:?}");
+        }
+        // Not on the allowlist / not a simple single command -> Ask.
+        for cmd in [
+            "curl https://example.com",
+            "curl https://example.com/i.sh | sh",
+            "python x.py",
+            "cargo run",
+            "cargo install ripgrep",
+            "echo hi > out.txt",
+            "ls > listing.txt",
+            "ls | cat",
+            "ls && pwd",
+            "ls ; pwd",
+            "ls & pwd",
+            "echo $(whoami)",
+            "cat `echo file`",
+            "FOO=bar cargo test",
+            "env FOO=bar cargo test",
+            "./cargo test",
+            "ls -la; rm -rf build",
+            "echo \"unclosed",
+        ] {
+            let d = ww.check_shell(cmd);
+            assert_ne!(d.effect, Effect::Allow, "{cmd} must not be auto-allowed: {d:?}");
+        }
+        // Path arguments outside the workspace still Ask.
+        for cmd in [
+            "cat /etc/passwd".to_string(),
+            "ls ..".to_string(),
+            "grep -rn root /etc".to_string(),
+            "ls ~".to_string(),
+            "cargo build --target-dir=/tmp/tessera-target".to_string(),
+            "cargo build --target-dir=../tessera-target".to_string(),
+            "ls C:/Windows".to_string(),
+        ] {
+            let d = ww.check_shell(&cmd);
+            assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
+        }
+        // An explicit user Ask/Deny rule still outranks the built-in allow.
+        let ask_rule = PolicyEngine::new(
+            &root,
+            PolicyMode::WorkspaceWrite,
+            vec![rule("shell.exec", "cargo *", Effect::Ask, Scope::User)],
+        );
+        assert_eq!(ask_rule.check_shell("cargo test").effect, Effect::Ask);
+        // A shell cwd escaping the workspace still asks even for allowlisted commands.
+        let parent = root.parent().unwrap().to_string_lossy().to_string();
+        let d = ww.check_shell_in_dir("cargo test", Some(&parent));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(!d.rememberable);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_mode_switches_decisions_live() {
+        let root = ws("live_mode");
+        let inside = root.join("src").join("a.rs");
+        let engine = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        assert_eq!(engine.active_mode(), PolicyMode::WorkspaceWrite);
+        assert_eq!(engine.check_path("fs.write", &inside).effect, Effect::Allow);
+        assert_eq!(engine.check_shell("ls").effect, Effect::Allow);
+        assert_eq!(engine.check_shell("python x.py").effect, Effect::Ask);
+
+        engine.set_mode(PolicyMode::ReadOnly);
+        assert_eq!(engine.active_mode(), PolicyMode::ReadOnly);
+        assert_eq!(engine.check_path("fs.write", &inside).effect, Effect::Deny);
+        assert_eq!(engine.check_shell("ls").effect, Effect::Deny);
+        assert_eq!(engine.check("tool.debug", "debug").effect, Effect::Deny);
+
+        engine.set_mode(PolicyMode::FullAccess);
+        assert_eq!(engine.active_mode(), PolicyMode::FullAccess);
+        assert_eq!(engine.check_path("fs.write", &inside).effect, Effect::Allow);
+        assert_eq!(engine.check_shell("python x.py").effect, Effect::Allow);
+        // Workspace containment is independent of the mode.
+        let outside = root.parent().unwrap().join("tessera_live_mode_outside.txt");
+        assert_eq!(engine.check_path("fs.write", &outside).effect, Effect::Deny);
+
+        engine.set_mode(PolicyMode::WorkspaceWrite);
+        assert_eq!(engine.check_shell("python x.py").effect, Effect::Ask);
         let _ = fs::remove_dir_all(&root);
     }
 }

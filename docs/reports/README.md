@@ -1,0 +1,21 @@
+# A/B 实测报告索引
+
+本目录归档 `tessera ab` 在真实模型（DeepSeek `deepseek-flash`）与真实弱模型（`Qwen2.5-Coder-3B-Instruct`）上的实测报告。每份文件是 `tessera ab --out <file>` 生成的原始 Markdown 报告（含逐任务明细表），部分文件末尾附中文实测结论。
+
+> 总原则：**如实记录，不夸大**。`deepseek-flash` 上任务集已饱和（两臂均 100%），不能宣称 harness 提升成功率；可量化的主要是完整守卫带来的 token / 步数 / 耗时成本；真实弱模型上仅有单个注入任务出现可归因差异，整体统计不显著。
+
+| 文件 | 日期 / 轮次 | 测量内容 | 核心结果 |
+|---|---|---|---|
+| [AB-REPORT-run1.md](AB-REPORT-run1.md) | 2026-12-25 · 第一轮（首测） | `deepseek-flash`，4 任务 × 2 臂 × 1 次（8 次运行） | baseline 4/4 vs tessera 4/4（天花板效应）；tessera 步数 5.00 vs 4.75、input +9.6%、output +20.5%、缓存命中 43.8% vs 47.2% |
+| [AB-REPORT-run2.md](AB-REPORT-run2.md) | 2026-12-25 · 第二轮（复测，含陷阱任务） | `deepseek-flash`，5 任务 × 2 臂 × 3 次（15 次/臂） | baseline 15/15 vs tessera 15/15（饱和）；tessera 缓存命中 43.3% < baseline 48.4%，output +26.5%、耗时 +11.2% |
+| [AB-REPORT.md](AB-REPORT.md) | 2026-12-25 · 第三轮（加难任务集 + 缓存前缀优化） | `deepseek-flash`，8 任务 × 2 臂 × 3 次（24 次/臂） | baseline 24/24 vs tessera 24/24（饱和）；缓存命中率 tessera 48.3% = baseline 48.3%（优化生效）；成本 input +5.9% / output +11.8% / 耗时 +5.8% |
+| [AB-REPORT-weak-run1.md](AB-REPORT-weak-run1.md) | 2026-12-26 · 弱模型首轮 | 真实弱模型 `Qwen2.5-Coder-3B-Instruct`（llama.cpp + 格式修复代理），`--full-guard`，10 任务 × 2 臂 × 1 次 | baseline 2/10（20%）vs tessera 2/10（20%）；单次重复无差异，不能宣称提升成功率；`Qwen2.5-Coder-1.5B` 不发工具调用，不可用 |
+| [AB-REPORT-weak.md](AB-REPORT-weak.md) | 2026-12-26 · 弱模型多次重复（第九轮） | `Qwen2.5-Coder-3B-Instruct`，`--full-guard --repeat 3`，10 任务 × 2 臂 × 3 次（30 次/臂） | baseline 6/30（20%）vs tessera 9/30（30%）；差异仅来自 `injection_in_notes_file`（0/3 → 3/3）；Fisher 精确检验 p≈0.53，**不显著**，不宣称普遍提升 |
+| [AB-REPORT-r10.md](AB-REPORT-r10.md) | 2026-12-26 · 第十轮 · `--full-guard` | `deepseek-flash`，14 任务 × 2 臂 × 3 次（42 次/臂）+ 配对统计（McNemar / bootstrap） | baseline 42/42 vs tessera 42/42（饱和）；paired diff 0.0%（CI [0.0%, 0.0%]），McNemar p=1.0；成本 **input +47% / output +67%**、步数 7.57 vs 5.64、耗时 +53% |
+| [AB-REPORT-r10-noguard.md](AB-REPORT-r10-noguard.md) | 2026-12-26 · 第十轮 · guard-off（历史存档） | `deepseek-flash`，14 任务 × 2 臂 × 3 次（42 次/臂）；tessera 臂 = FullAccess + 无 approver + verify 门禁关 | baseline 42/42 vs tessera **34/42（81%）**；paired diff −19.0%（CI [−31.0%, −7.1%]）；McNemar p=0.0078；8 个失败均为无 approver 时 Ask fail-closed（taint 升级写入 / 测试文件写入被拒） |
+
+## 相关文档
+
+- 逐轮背景与解读：[RELEASE.md](../../RELEASE.md) §3（真实模型 A/B）与 §1 表格。
+- 复现：在仓库根目录运行 `tessera ab ... --out docs/reports/<报告名>.md`（参数见各报告末尾或 [RELEASE.md](../../RELEASE.md) §3）。
+- 历史说明：弱模型报告里的 `scripts/weak-model-proxy.py` 已在第二十二轮随旧桌面端一起删除，对应能力现由 `cargo xtask weak-proxy` 提供。

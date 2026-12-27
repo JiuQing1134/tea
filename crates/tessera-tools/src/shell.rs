@@ -13,6 +13,13 @@ const MAX_INLINE_CHARS: usize = 12_000;
 /// Environment variables passed through to shell commands (allowlist). Anything
 /// else — API keys, tokens, credentials, custom secrets — is dropped so a shell
 /// command cannot read provider keys from the harness environment.
+///
+/// Besides the basic process/locale variables this deliberately carries the
+/// non-secret network plumbing needed behind corporate proxies and private
+/// package indexes: proxy URLs (both cases — tools disagree on spelling and
+/// Unix env vars are case-sensitive), CA-bundle paths, and index URLs.
+/// Credential-bearing names (`*_API_KEY`, `*_TOKEN`, `*_AUTH_TOKEN`,
+/// `*_SECRET`, `*_PASSWORD`, …) must never be added here.
 const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "PATHEXT",
@@ -45,22 +52,166 @@ const ENV_ALLOWLIST: &[&str] = &[
     "CARGO_HOME",
     "RUSTUP_HOME",
     "CARGO_TARGET_DIR",
+    // Corporate proxy configuration (upper- and lowercase spellings).
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    // Custom / corporate CA bundles.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    // Private package indexes / trusted hosts (URLs and host names only).
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "PIP_TRUSTED_HOST",
+    "PIP_CERT",
+    "UV_INDEX_URL",
+    // Git transport and commit identity. These point at programs or plain
+    // identity strings; never GIT_ASKPASS-style secrets (tokens live in
+    // credential helpers, which are not passed through).
+    "GIT_SSL_CAINFO",
+    "GIT_PROXY_COMMAND",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
 ];
+
+/// Whether `key` is on the shell environment allowlist. Windows environment
+/// variable names are case-insensitive, POSIX ones are not.
+fn env_is_allowed(key: &str) -> bool {
+    ENV_ALLOWLIST.iter().any(|a| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(key)
+        } else {
+            *a == key
+        }
+    })
+}
+
+/// Keep only allowlisted variables from `vars`. Split out from
+/// [`apply_restricted_env`] so the filtering rules can be unit-tested without
+/// mutating the process environment.
+fn filtered_env<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter().filter(|(k, _)| env_is_allowed(k)).collect()
+}
 
 pub(crate) fn apply_restricted_env(cmd: &mut tokio::process::Command) {
     cmd.env_clear();
-    for (k, v) in std::env::vars() {
-        let keep = ENV_ALLOWLIST.iter().any(|a| {
-            if cfg!(windows) {
-                a.eq_ignore_ascii_case(&k)
-            } else {
-                *a == k
+    for (k, v) in filtered_env(std::env::vars()) {
+        cmd.env(&k, &v);
+    }
+}
+
+/// Decode a captured child-process output buffer into text.
+///
+/// Valid UTF-8 is returned unchanged. On Windows, non-UTF-8 output from
+/// `cmd.exe` and native console tools is normally encoded in the active
+/// console/OEM code page (e.g. GBK / CP936 on Chinese systems) because piped
+/// stdout keeps that code page. We retry with the console output code page,
+/// then the OEM and ANSI code pages; if the result looks mis-decoded (see
+/// [`looks_misdecoded`]) or the API fails, we fall back to lossy UTF-8.
+/// Non-Windows platforms always use lossy UTF-8.
+pub(crate) fn decode_console_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        let mut tried: Vec<u32> = Vec::new();
+        for cp in windows_console_codepages() {
+            // 0 = no console attached; 65001 = UTF-8, already ruled out above.
+            if cp == 0 || cp == 65001 || tried.contains(&cp) {
+                continue;
             }
-        });
-        if keep {
-            cmd.env(&k, &v);
+            tried.push(cp);
+            if let Some(text) = decode_with_codepage(bytes, cp) {
+                if !looks_misdecoded(&text) {
+                    return text;
+                }
+            }
         }
     }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Heuristic for a failed legacy-code-page decode: the text contains Unicode
+/// replacement characters (`U+FFFD`) or Private Use Area code points. Windows
+/// legacy code pages never emit `U+FFFD`; they map bytes that are undefined in
+/// the code page into the PUA instead (e.g. CP936 maps a stray `0xFF` to
+/// `U+F8F5`, undefined GBK pairs to `U+E000..`). Such a buffer was not really
+/// encoded in that code page, so the caller should try the next candidate.
+pub(crate) fn looks_misdecoded(text: &str) -> bool {
+    text.chars().any(|c| c == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&c))
+}
+
+/// Code pages to try for non-UTF-8 Windows console output, in preference order:
+/// the console output code page, the OEM code page, then the ANSI code page.
+#[cfg(windows)]
+pub(crate) fn windows_console_codepages() -> Vec<u32> {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn GetOEMCP() -> u32;
+        fn GetACP() -> u32;
+    }
+    // SAFETY: argument-free queries of the calling process's code page
+    // configuration; no preconditions, 0 means "not available".
+    unsafe { vec![GetConsoleOutputCP(), GetOEMCP(), GetACP()] }
+}
+
+/// Decode `bytes` with an explicit Windows code page via `MultiByteToWideChar`.
+/// Returns `None` when the API fails or the result is not valid UTF-16.
+#[cfg(windows)]
+pub(crate) fn decode_with_codepage(bytes: &[u8], codepage: u32) -> Option<String> {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    if len == 0 {
+        return Some(String::new());
+    }
+    // Flags must be 0 for legacy (non-UTF-8) code pages: MB_ERR_INVALID_CHARS
+    // is rejected with ERROR_INVALID_FLAGS there. Invalid sequences are mapped
+    // to U+FFFD by the API, which the caller detects and treats as a miss.
+    let flags = 0u32;
+    // SAFETY: a null output buffer with cch=0 asks for the required length.
+    let needed = unsafe { MultiByteToWideChar(codepage, flags, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has room for exactly `needed` UTF-16 code units as
+    // reported by the sizing call above; `bytes` is read for `len` bytes.
+    let written = unsafe { MultiByteToWideChar(codepage, flags, bytes.as_ptr(), len, wide.as_mut_ptr(), needed) };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    String::from_utf16(&wide).ok()
 }
 
 /// Build the platform shell invocation. On Windows the command is appended
@@ -310,8 +461,8 @@ impl Tool for ShellTool {
                 let exit_code = output.status.code();
                 // Redact secrets before the output is shown, spilled to an
                 // artifact, or written to events.
-                let stdout = redact_secrets(&collapse_carriage_returns(&String::from_utf8_lossy(&output.stdout)));
-                let stderr = redact_secrets(&collapse_carriage_returns(&String::from_utf8_lossy(&output.stderr)));
+                let stdout = redact_secrets(&collapse_carriage_returns(&decode_console_output(&output.stdout)));
+                let stderr = redact_secrets(&collapse_carriage_returns(&decode_console_output(&output.stderr)));
                 let stderr_head = stderr
                     .lines()
                     .find(|l| !l.trim().is_empty())
@@ -459,6 +610,183 @@ mod tests {
         assert!(r2.preview.contains("still-works"), "{}", r2.preview);
     }
 
+    #[test]
+    fn env_allowlist_passes_proxy_ca_and_index_vars_but_not_secrets() {
+        let allowed = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NODE_EXTRA_CA_CERTS",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "PIP_INDEX_URL",
+            "PIP_EXTRA_INDEX_URL",
+            "PIP_TRUSTED_HOST",
+            "PIP_CERT",
+            "UV_INDEX_URL",
+            "GIT_SSL_CAINFO",
+            "GIT_PROXY_COMMAND",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ];
+        for k in allowed {
+            assert!(env_is_allowed(k), "{k} must pass through the shell env allowlist");
+        }
+        let denied = [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "TESSERA_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "NPM_TOKEN",
+            "HF_TOKEN",
+            "SSH_AUTH_SOCK",
+            "TESSERA_SHELL_ENV_TEST_SECRET",
+            "TESSERA_PROXY_TEST_SECRET",
+        ];
+        for k in denied {
+            assert!(!env_is_allowed(k), "{k} must stay out of the shell env allowlist");
+        }
+        // Guard rail: no credential-looking name may ever be added to the list.
+        for name in ENV_ALLOWLIST {
+            let up = name.to_ascii_uppercase();
+            for banned in ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD"] {
+                assert!(!up.contains(banned), "credential-like allowlist entry {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_env_keeps_proxy_vars_and_drops_secrets() {
+        let vars = vec![
+            ("HTTPS_PROXY".to_string(), "http://proxy.corp.example:8080".to_string()),
+            ("https_proxy".to_string(), "http://proxy.corp.example:8080".to_string()),
+            ("http_proxy".to_string(), "http://proxy.corp.example:8080".to_string()),
+            ("no_proxy".to_string(), "localhost,127.0.0.1,.corp.example".to_string()),
+            ("SSL_CERT_FILE".to_string(), "/etc/ssl/corp-ca.pem".to_string()),
+            ("PIP_INDEX_URL".to_string(), "https://pypi.corp.example/simple".to_string()),
+            ("GIT_SSH_COMMAND".to_string(), "ssh -i ~/.ssh/corp".to_string()),
+            ("OPENAI_API_KEY".to_string(), "sk-secret".to_string()),
+            ("ANTHROPIC_AUTH_TOKEN".to_string(), "tok-secret".to_string()),
+            ("TESSERA_API_KEY".to_string(), "tk-secret".to_string()),
+            ("AWS_SECRET_ACCESS_KEY".to_string(), "aws-secret".to_string()),
+        ];
+        let kept = filtered_env(vars);
+        let keys: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
+        for expected in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "PIP_INDEX_URL",
+            "GIT_SSH_COMMAND",
+        ] {
+            assert!(keys.contains(&expected), "{expected} missing from filtered env: {keys:?}");
+        }
+        for secret in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "TESSERA_API_KEY", "AWS_SECRET_ACCESS_KEY"] {
+            assert!(!keys.contains(&secret), "secret {secret} leaked into filtered env: {keys:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_and_index_env_pass_through_to_shell() {
+        let key = "PIP_INDEX_URL";
+        let prev = std::env::var_os(key);
+        let value = "https://pypi.corp.example/simple";
+        let secret_key = "TESSERA_PROXY_TEST_SECRET";
+        let secret_value = "TopSecretEnvValue-9001";
+        std::env::set_var(key, value);
+        std::env::set_var(secret_key, secret_value);
+        let cmd = if cfg!(windows) {
+            "echo [%PIP_INDEX_URL%][%TESSERA_PROXY_TEST_SECRET%]"
+        } else {
+            "echo [$PIP_INDEX_URL][$TESSERA_PROXY_TEST_SECRET]"
+        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd}) };
+        let r = ShellTool::default().execute(&call, &ctx()).await;
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        std::env::remove_var(secret_key);
+        assert_eq!(r.status, ToolStatus::Ok, "{:?}", r.preview);
+        assert!(r.preview.contains(value), "PIP_INDEX_URL should pass through: {}", r.preview);
+        assert!(!r.preview.contains(secret_value), "secret env var leaked into shell: {}", r.preview);
+    }
+
+    #[test]
+    fn decode_console_output_keeps_valid_utf8_and_never_panics() {
+        assert_eq!(decode_console_output(b""), "");
+        assert_eq!(decode_console_output("中文 ok".as_bytes()), "中文 ok");
+        assert_eq!(decode_console_output("plain ascii\n".as_bytes()), "plain ascii\n");
+        // Invalid bytes must be handled without panicking and stay non-empty.
+        let garbage = [0xFFu8, 0xFE, 0x80, 0x00, b'a'];
+        let out = decode_console_output(&garbage);
+        assert!(out.contains('a'), "{out:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_console_output_decodes_gbk_and_falls_back() {
+        // "中文" in GBK / CP936, the console code page on Chinese Windows.
+        let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
+        assert_eq!(decode_with_codepage(&gbk, 936).as_deref(), Some("中文"));
+        let cps = windows_console_codepages();
+        if cps.contains(&936) {
+            assert_eq!(decode_console_output(&gbk), "中文");
+            let mut mixed = b"echo: ".to_vec();
+            mixed.extend_from_slice(&gbk);
+            mixed.extend_from_slice(b" ok");
+            assert_eq!(decode_console_output(&mixed), "echo: 中文 ok");
+        }
+        // Bytes that are undefined in the console code page decode to Private
+        // Use Area code points (CP936 maps 0xFF to U+F8F5), which
+        // `looks_misdecoded` rejects so the buffer falls back to lossy UTF-8.
+        let invalid = [0xFFu8, 0xFF, 0xFF];
+        assert_eq!(decode_with_codepage(&invalid, 936).as_deref(), Some("\u{F8F5}\u{F8F5}\u{F8F5}"));
+        assert!(looks_misdecoded("\u{F8F5}"));
+        assert!(looks_misdecoded("\u{FFFD}"));
+        assert!(!looks_misdecoded("中文 ok"));
+        let out = decode_console_output(&invalid);
+        if cps.contains(&936) {
+            assert_eq!(out, String::from_utf8_lossy(&invalid));
+            assert!(!out.contains('\u{F8F5}'));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shell_output_decodes_gbk_console_text_on_windows() {
+        // cmd.exe built-ins write piped stdout in the console code page (GBK /
+        // CP936 on a Chinese system); the tool must surface readable text, not
+        // U+FFFD garbage.
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            arguments: json!({"command": "echo 中文测试"}),
+        };
+        let r = ShellTool::default().execute(&call, &ctx()).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{:?}", r.preview);
+        assert!(r.preview.contains("中文测试"), "console text was not decoded: {:?}", r.preview);
+        assert!(!r.preview.contains('\u{FFFD}'), "unexpected replacement chars: {:?}", r.preview);
+    }
+
     #[tokio::test]
     async fn secret_output_is_redacted_in_preview() {
         let call = ToolCall {
@@ -531,6 +859,48 @@ mod tests {
         assert_eq!(r2.status, ToolStatus::Error, "{}", r2.preview);
         assert_eq!(r2.exit_code, Some(3), "{}", r2.preview);
         assert!(r2.preview.contains("status=exited"), "{}", r2.preview);
+        let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn background_job_output_decodes_gbk_console_text_on_windows() {
+        let ctx = bg_dir("gbk_console");
+        // cmd.exe built-ins write piped stdout in the console code page (GBK /
+        // CP936 on a Chinese system); background job output must be readable
+        // text, not U+FFFD garbage.
+        let jid = bg(&ctx, "s1", "echo 中文测试", json!({})).await;
+        let r = job(&ctx, "j1", json!({"action": "wait", "id": jid, "timeout_ms": 15000})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("status=exited"), "{}", r.preview);
+        assert!(r.preview.contains("中文测试"), "background console text was not decoded: {:?}", r.preview);
+        assert!(!r.preview.contains('\u{FFFD}'), "unexpected replacement chars: {:?}", r.preview);
+        let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn background_job_output_decodes_powershell_console_text_on_windows() {
+        // PowerShell writes its output in the active console code page (GBK on
+        // a Chinese system); its background job output must decode too.
+        if std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: powershell.exe not available");
+            return;
+        }
+        let ctx = bg_dir("ps_console");
+        let cmd = "powershell -NoProfile -Command \"Write-Output 中文测试\"";
+        let jid = bg(&ctx, "s1", cmd, json!({})).await;
+        let r = job(&ctx, "j1", json!({"action": "wait", "id": jid, "timeout_ms": 30000})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("中文测试"), "PowerShell background output was not decoded: {:?}", r.preview);
+        assert!(!r.preview.contains('\u{FFFD}'), "unexpected replacement chars: {:?}", r.preview);
         let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
     }
 

@@ -182,7 +182,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
             ui.add_space(8.0);
             let theme_label = t(app.theme.label_key());
             let lang_label = i18n::lang().label();
-            let policy_label = match app.settings.policy_mode.as_str() {
+            let policy_label = match app.active_policy_mode() {
                 "read-only" => t("Read only"),
                 "full-access" => t("Full access"),
                 _ => t("Smart authorization"),
@@ -653,9 +653,11 @@ fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     if section(pal, ui, "Policy", collapsed_4, |ui| {
         ui.horizontal(|ui| {
             for (mode, label) in [("workspace-write", "Smart authorization"), ("read-only", "Read only"), ("full-access", "Full access")] {
-                let active = app.settings.policy_mode == mode;
+                // Highlight what the running sidecar actually enforces (server state),
+                // falling back to the saved setting when disconnected.
+                let active = app.active_policy_mode() == mode;
                 if crate::ui::text_button(ui, pal, &t(label), if active { Btn::Soft } else { Btn::Ghost }, true).clicked() && !active {
-                    app.settings.policy_mode = mode.into();
+                    app.set_policy_mode(mode);
                 }
             }
         });

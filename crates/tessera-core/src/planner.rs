@@ -7,6 +7,7 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use tessera_llm::provider::{ModelRequest, Provider, StreamEvent};
 use tessera_protocol::Message;
 use tokio_util::sync::CancellationToken;
@@ -15,6 +16,51 @@ pub const PLANNER_SYSTEM_PROMPT: &str = "You are the planner role of a coding/of
 Do NOT solve the task yet. Turn it into a short plan with verifiable Done criteria. \
 Return ONLY strict JSON: {\"goal\": string, \"done_criteria\": [string], \"steps\": [string]}. \
 Each done criterion must be something the harness can check (a command, test, file content, slide count, etc.).";
+
+/// Default wall-clock budget for one planner call (connect + stream). Mirrors
+/// the summarizer's 20s timeout: a slow/stuck planner must never hold up the
+/// turn — on timeout the kernel emits `plan/fallback` and proceeds.
+pub const PLANNER_TIMEOUT_SECS: u64 = 25;
+
+/// Request length (in chars) above which a follow-up request is treated as
+/// complex enough to justify an extra planner model call.
+pub const PLANNER_COMPLEX_MIN_CHARS: usize = 160;
+
+/// Heuristic: does a follow-up user request look complex enough that a plan
+/// is worth an extra model call? Long requests, multi-line requests, several
+/// questions, or an enumerated list count as complex; short single-line
+/// commands ("fix it", "run the tests") do not.
+pub fn request_is_complex(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.chars().count() >= PLANNER_COMPLEX_MIN_CHARS {
+        return true;
+    }
+    let non_empty_lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+    if non_empty_lines >= 3 {
+        return true;
+    }
+    let questions = trimmed.matches('?').count() + trimmed.matches('？').count();
+    if questions >= 2 {
+        return true;
+    }
+    let list_items = trimmed
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("- ")
+                || t.starts_with("* ")
+                || (t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && t.contains(". "))
+        })
+        .count();
+    list_items >= 2
+}
+
+/// On-demand planner gating: run the planner on the first turn of a session
+/// (no prior assistant messages) or when a follow-up request is complex.
+/// Simple follow-ups skip the extra model call.
+pub fn should_plan(has_prior_assistant: bool, input: &str) -> bool {
+    !has_prior_assistant || request_is_complex(input)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
@@ -67,7 +113,28 @@ impl Planner {
         Self { provider, model: model.into() }
     }
 
+    /// Plan with a fresh (never-cancelled) token and the default timeout.
     pub async fn plan(&self, task: &str) -> Result<Plan, String> {
+        self.plan_with_timeout(task, CancellationToken::new(), Duration::from_secs(PLANNER_TIMEOUT_SECS))
+            .await
+    }
+
+    /// Plan with the caller's cancellation token and the default timeout.
+    pub async fn plan_with_cancel(&self, task: &str, cancel: CancellationToken) -> Result<Plan, String> {
+        self.plan_with_timeout(task, cancel, Duration::from_secs(PLANNER_TIMEOUT_SECS))
+            .await
+    }
+
+    /// Plan with the caller's cancellation token and an explicit timeout.
+    /// Cancellation and timeout both return `Err` promptly (the kernel then
+    /// emits `plan/fallback` — or, for cancellation, ends the turn as
+    /// cancelled — and never fails the turn because of the planner).
+    pub async fn plan_with_timeout(
+        &self,
+        task: &str,
+        cancel: CancellationToken,
+        timeout: Duration,
+    ) -> Result<Plan, String> {
         let req = ModelRequest {
             model: self.model.clone(),
             messages: vec![
@@ -78,20 +145,36 @@ impl Planner {
             max_output_tokens: Some(700),
             temperature: Some(0.0),
         };
-        let mut stream = self
-            .provider
-            .stream(req, CancellationToken::new())
-            .await
-            .map_err(|e| format!("planner model call failed: {e}"))?;
-        let mut text = String::new();
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
-                Ok(_) => {}
-                Err(e) => return Err(format!("planner stream failed: {e}")),
+        let stream_cancel = cancel.clone();
+        let work = async move {
+            let mut stream = self
+                .provider
+                .stream(req, stream_cancel.clone())
+                .await
+                .map_err(|e| format!("planner model call failed: {e}"))?;
+            let mut text = String::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stream_cancel.cancelled() => return Err("planner cancelled".to_string()),
+                    item = stream.next() => match item {
+                        Some(Ok(StreamEvent::TextDelta { text: t })) => text.push_str(&t),
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => return Err(format!("planner stream failed: {e}")),
+                        None => break,
+                    },
+                }
             }
+            parse_plan(&text)
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("planner cancelled".to_string()),
+            res = tokio::time::timeout(timeout, work) => match res {
+                Ok(r) => r,
+                Err(_) => Err(format!("planner timed out after {:.1}s", timeout.as_secs_f32())),
+            },
         }
-        parse_plan(&text)
     }
 }
 
@@ -118,5 +201,69 @@ mod tests {
         let planner = Planner::new(provider, "mock");
         let plan = planner.plan("do it").await.unwrap();
         assert_eq!(plan.goal, "g");
+    }
+
+    /// Provider whose stream never yields anything (simulates a stalled model).
+    struct HangingProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for HangingProvider {
+        async fn stream(
+            &self,
+            _req: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<tessera_llm::provider::EventStream, tessera_llm::provider::LlmError> {
+            Ok(Box::pin(futures_util::stream::pending()))
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_times_out_and_returns_error() {
+        let provider: Arc<dyn Provider> = Arc::new(HangingProvider);
+        let planner = Planner::new(provider, "mock");
+        let started = std::time::Instant::now();
+        let err = planner
+            .plan_with_timeout("do it", CancellationToken::new(), Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "timeout must fire promptly");
+    }
+
+    #[tokio::test]
+    async fn planner_cancel_stops_promptly() {
+        let provider: Arc<dyn Provider> = Arc::new(HangingProvider);
+        let planner = Planner::new(provider, "mock");
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = planner
+            .plan_with_timeout("do it", cancel, Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel must stop the planner promptly");
+    }
+
+    #[test]
+    fn should_plan_first_turn_or_complex_follow_up_only() {
+        // First turn (no prior assistant messages): always plan.
+        assert!(should_plan(false, "fix it"));
+        // Simple follow-ups: skip the extra model call.
+        assert!(!should_plan(true, "fix it"));
+        assert!(!should_plan(true, "run the tests"));
+        assert!(!should_plan(true, "ok"));
+        // Complex follow-ups: long, multi-line, multiple questions, or a list.
+        let long = "x".repeat(PLANNER_COMPLEX_MIN_CHARS + 1);
+        assert!(should_plan(true, &long));
+        assert!(should_plan(true, "line one\nline two\nline three"));
+        assert!(should_plan(true, "why does this fail? and how should I fix it?"));
+        assert!(should_plan(true, "- first item\n- second item"));
+        assert!(request_is_complex("1. first\n2. second"));
+        assert!(!request_is_complex("   "));
     }
 }

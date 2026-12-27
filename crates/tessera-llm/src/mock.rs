@@ -53,7 +53,7 @@ impl MockProvider {
 impl Provider for MockProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
         if cancel.is_cancelled() {
-            return Err(LlmError::Unknown("cancelled".into()));
+            return Err(crate::cancelled_error());
         }
         self.requests.lock().unwrap().push(req);
         let events = self

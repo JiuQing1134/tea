@@ -9,6 +9,70 @@ use tessera_protocol::{ToolCall, ToolResult, ToolSpec};
 const MAX_PREVIEW_CHARS: usize = 12_000;
 const PER_COMMAND_PREVIEW_CHARS: usize = 2_500;
 
+/// Default per-command timeout (ms) for non-cargo verify commands.
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Default per-command timeout (ms) for the auto-detected Rust plan
+/// (`cargo check --workspace --all-targets` / `cargo test --workspace`):
+/// compiling a workspace's tests from cold can exceed 120s.
+const RUST_PLAN_TIMEOUT_MS: u64 = 300_000;
+/// Maximum timeout accepted via `timeout_ms` (kept for schema compatibility).
+const MAX_TIMEOUT_MS: u64 = 600_000;
+/// Maximum timeout accepted via `timeout_secs` or the env override.
+const MAX_TIMEOUT_SECS: u64 = 3_600;
+/// Environment override: per-command timeout in whole seconds
+/// (`TESSERA_VERIFY_TIMEOUT_SECS=600`). Explicit tool arguments win over it.
+pub const ENV_VERIFY_TIMEOUT_SECS: &str = "TESSERA_VERIFY_TIMEOUT_SECS";
+
+/// Parse a `TESSERA_VERIFY_TIMEOUT_SECS` value (or `timeout_secs` argument):
+/// whole seconds clamped to `1..=MAX_TIMEOUT_SECS`, returned as milliseconds.
+/// Empty / non-numeric / zero values return `None` so the default applies.
+fn parse_timeout_secs(raw: &str) -> Option<u64> {
+    let secs: u64 = raw.trim().parse().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(secs.min(MAX_TIMEOUT_SECS) * 1000)
+}
+
+/// Read the `TESSERA_VERIFY_TIMEOUT_SECS` override, if set and valid.
+fn env_timeout_override() -> Option<u64> {
+    std::env::var(ENV_VERIFY_TIMEOUT_SECS).ok().and_then(|v| parse_timeout_secs(&v))
+}
+
+/// Per-command default timeout (ms) before explicit/env overrides: cargo
+/// commands (Rust auto plan) get 300s, everything else 120s.
+fn default_timeout_ms(spec: &CmdSpec) -> u64 {
+    let prog = spec.program.replace('\\', "/");
+    let base = prog.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    if base == "cargo" || base == "cargo.exe" {
+        RUST_PLAN_TIMEOUT_MS
+    } else {
+        DEFAULT_TIMEOUT_MS
+    }
+}
+
+/// Resolve the timeout (ms) for one command. Precedence:
+/// 1. explicit `timeout_secs` tool argument (1..=3600s),
+/// 2. explicit `timeout_ms` tool argument (1..=600000ms, legacy),
+/// 3. `TESSERA_VERIFY_TIMEOUT_SECS` environment override,
+/// 4. per-command default (300s cargo / 120s other).
+fn resolve_timeout_ms(
+    args: &serde_json::Value,
+    spec: &CmdSpec,
+    env_override_ms: Option<u64>,
+) -> u64 {
+    if let Some(ms) = args.get("timeout_secs").and_then(|v| v.as_u64()) {
+        return ms.clamp(1, MAX_TIMEOUT_SECS) * 1000;
+    }
+    if let Some(ms) = args.get("timeout_ms").and_then(|v| v.as_u64()) {
+        return ms.clamp(1, MAX_TIMEOUT_MS);
+    }
+    if let Some(ms) = env_override_ms {
+        return ms;
+    }
+    default_timeout_ms(spec)
+}
+
 /// `verify`: runs the project's build/test suite (auto-detected or explicit
 /// shell commands) and returns a compact structured summary. A successful
 /// `verify` is what the completion gate looks for after file edits.
@@ -183,8 +247,10 @@ async fn run_one(
             false,
         ),
         Ok(Ok(out)) => {
-            let stdout = collapse_carriage_returns(&String::from_utf8_lossy(&out.stdout));
-            let stderr = collapse_carriage_returns(&String::from_utf8_lossy(&out.stderr));
+            // Same console-code-page aware decoding as the shell tool (GBK/OEM
+            // output from `cmd /C` built-ins and native test runners on Windows).
+            let stdout = collapse_carriage_returns(&crate::shell::decode_console_output(&out.stdout));
+            let stderr = collapse_carriage_returns(&crate::shell::decode_console_output(&out.stderr));
             let mut combined = stdout;
             if !stderr.trim().is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
@@ -216,7 +282,8 @@ impl Tool for VerifyTool {
                         "items": {"type": "string"},
                         "description": "optional explicit shell commands; when present, auto-detection is skipped"
                     },
-                    "timeout_ms": {"type": "integer", "description": "per-command timeout in ms (default 120000, max 600000)"}
+                    "timeout_secs": {"type": "integer", "description": "per-command timeout in seconds (overrides timeout_ms and TESSERA_VERIFY_TIMEOUT_SECS; default 120, 300 for cargo check/test; max 3600)"},
+                    "timeout_ms": {"type": "integer", "description": "per-command timeout in ms (default 120000, 300000 for cargo check/test; max 600000)"}
                 }),
                 &[],
             ),
@@ -227,12 +294,7 @@ impl Tool for VerifyTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
-        let timeout_ms = call
-            .arguments
-            .get("timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(120_000)
-            .clamp(1, 600_000);
+        let env_timeout = env_timeout_override();
         let mut specs: Vec<CmdSpec> = Vec::new();
         let mut header_note: Option<String> = None;
         if let Some(arr) = call.arguments.get("commands") {
@@ -303,6 +365,7 @@ impl Tool for VerifyTool {
         let mut any_timeout = false;
 
         for (i, spec) in specs.iter().enumerate() {
+            let timeout_ms = resolve_timeout_ms(&call.arguments, spec, env_timeout);
             let (code, output, ms, timed_out) = run_one(spec, &ctx.cwd, &ctx.cwd, timeout_ms).await;
             let ok = code == Some(0) && !timed_out;
             if ok {
@@ -438,6 +501,63 @@ mod tests {
         assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
         assert!(r.preview.contains("no verify plan"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spec(program: &str) -> CmdSpec {
+        CmdSpec { name: "cmd".into(), program: program.into(), args: vec![], shell: false }
+    }
+
+    #[test]
+    fn parses_timeout_seconds_override() {
+        assert_eq!(parse_timeout_secs("45"), Some(45_000));
+        assert_eq!(parse_timeout_secs("  300 "), Some(300_000));
+        assert_eq!(parse_timeout_secs("0"), None);
+        assert_eq!(parse_timeout_secs("-5"), None);
+        assert_eq!(parse_timeout_secs("abc"), None);
+        assert_eq!(parse_timeout_secs(""), None);
+        // Clamped to the 1-hour maximum.
+        assert_eq!(parse_timeout_secs("999999"), Some(3_600_000));
+    }
+
+    #[test]
+    fn resolve_timeout_precedence_and_cargo_default() {
+        let cargo = spec("cargo");
+        let cargo_exe = spec("C:\\rust\\bin\\cargo.exe");
+        let python = spec("python");
+        let shell = CmdSpec {
+            name: "cmd1".into(),
+            program: String::new(),
+            args: vec!["echo ok".into()],
+            shell: true,
+        };
+        // Defaults: 300s for cargo (Rust plan: cargo check / cargo test), 120s otherwise.
+        assert_eq!(resolve_timeout_ms(&json!({}), &cargo, None), 300_000);
+        assert_eq!(resolve_timeout_ms(&json!({}), &cargo_exe, None), 300_000);
+        assert_eq!(resolve_timeout_ms(&json!({}), &python, None), 120_000);
+        assert_eq!(resolve_timeout_ms(&json!({}), &shell, None), 120_000);
+        // Env override (already parsed to ms) applies when no explicit arg is given.
+        assert_eq!(resolve_timeout_ms(&json!({}), &cargo, Some(600_000)), 600_000);
+        assert_eq!(resolve_timeout_ms(&json!({}), &python, Some(45_000)), 45_000);
+        // timeout_ms argument beats the env override.
+        assert_eq!(resolve_timeout_ms(&json!({"timeout_ms": 250}), &cargo, Some(600_000)), 250);
+        // timeout_secs argument beats timeout_ms and the env override.
+        assert_eq!(
+            resolve_timeout_ms(&json!({"timeout_secs": 2, "timeout_ms": 250}), &cargo, Some(600_000)),
+            2_000
+        );
+        // Clamps: timeout_secs >= 1s, timeout_ms <= 600000.
+        assert_eq!(resolve_timeout_ms(&json!({"timeout_secs": 0}), &cargo, None), 1_000);
+        assert_eq!(resolve_timeout_ms(&json!({"timeout_ms": 999_999_999}), &cargo, None), 600_000);
+    }
+
+    #[test]
+    fn schema_advertises_timeout_overrides() {
+        let s = VerifyTool.spec();
+        let props = s.schema["properties"].as_object().expect("schema properties");
+        assert!(props.contains_key("timeout_secs"), "{:?}", s.schema);
+        assert!(props.contains_key("timeout_ms"), "{:?}", s.schema);
+        let desc = props["timeout_secs"]["description"].as_str().unwrap_or("");
+        assert!(desc.contains("TESSERA_VERIFY_TIMEOUT_SECS"), "{desc}");
     }
 
     #[tokio::test]

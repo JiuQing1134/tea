@@ -9,27 +9,10 @@ const MAX_WALK_FILES: usize = 20_000;
 
 pub struct GlobTool;
 
-#[async_trait]
-impl Tool for GlobTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "glob".into(),
-            description: "List files under the workspace matching a glob pattern (*, **, ?). Skips .git/target/node_modules/.tessera. Prefer this over shell find/ls for locating files.".into(),
-            schema: schema_object(
-                json!({
-                    "pattern": {"type": "string", "description": "glob pattern, e.g. **/*.rs or src/*.toml"},
-                    "path": {"type": "string", "description": "base directory relative to workspace (default .)"},
-                    "max_results": {"type": "integer", "description": "default 200, max 5000"}
-                }),
-                &["pattern"],
-            ),
-            read_only: true,
-            parallel_safe: true,
-            irreversible: false,
-        }
-    }
-
-    async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+impl GlobTool {
+    /// Implementation of the tool with an injectable walk cap (the public
+    /// `execute` uses [`MAX_WALK_FILES`]; tests use a small cap).
+    async fn run(&self, call: &ToolCall, ctx: &ToolCtx, max_walk_files: usize) -> ToolResult {
         let Some(pattern) = arg_str(&call.arguments, "pattern") else {
             return missing_arg_error(&call.id, "glob", "pattern");
         };
@@ -50,7 +33,7 @@ impl Tool for GlobTool {
         if !base_canon.starts_with(&cwd_canon) {
             return ToolResult::error(&call.id, format!("path escapes workspace: {base}"));
         }
-        let files = walk_files(&base_canon, MAX_WALK_FILES);
+        let (files, walk_truncated) = walk_files(&base_canon, max_walk_files);
         let mut matches: Vec<String> = Vec::new();
         for f in files {
             let rel = relative_display(&cwd_canon, &f);
@@ -73,16 +56,51 @@ impl Tool for GlobTool {
                 "\n[truncated: showing {max_results} of {total} matches; narrow the pattern or path]"
             ));
         }
+        if walk_truncated {
+            out.push_str(&format!(
+                "\n[walk truncated at {max_walk_files} files; results may be incomplete — narrow the path]"
+            ));
+        }
         let mut r = ToolResult::ok(&call.id, out);
-        r.truncated = truncated;
+        r.truncated = truncated || walk_truncated;
         r
     }
 }
 
+#[async_trait]
+impl Tool for GlobTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "glob".into(),
+            description: "List files under the workspace matching a glob pattern (*, **, ?). Skips .git/target/node_modules/.tessera. Prefer this over shell find/ls for locating files.".into(),
+            schema: schema_object(
+                json!({
+                    "pattern": {"type": "string", "description": "glob pattern, e.g. **/*.rs or src/*.toml"},
+                    "path": {"type": "string", "description": "base directory relative to workspace (default .)"},
+                    "max_results": {"type": "integer", "description": "default 200, max 5000"}
+                }),
+                &["pattern"],
+            ),
+            read_only: true,
+            parallel_safe: true,
+            irreversible: false,
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        self.run(call, ctx, MAX_WALK_FILES).await
+    }
+}
+
 /// Deterministically walk files under `root`, skipping vendored/VCS dirs.
-pub fn walk_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
+///
+/// Returns `(files, truncated)`: `files` holds at most `max_files` paths in
+/// sorted order, and `truncated` is `true` only when the tree contains at
+/// least one more file beyond the cap (i.e. the listing is incomplete).
+pub fn walk_files(root: &Path, max_files: usize) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
+    let mut truncated = false;
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
@@ -90,9 +108,6 @@ pub fn walk_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
         let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
         entries.sort();
         for p in entries {
-            if out.len() >= max_files {
-                return out;
-            }
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if p.is_dir() {
                 if WALK_SKIP_DIRS.contains(&name) {
@@ -100,12 +115,19 @@ pub fn walk_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
                 }
                 stack.push(p);
             } else if p.is_file() {
+                if out.len() >= max_files {
+                    truncated = true;
+                    break;
+                }
                 out.push(p);
             }
         }
+        if truncated {
+            break;
+        }
     }
     out.sort();
-    out
+    (out, truncated)
 }
 
 /// Path relative to the workspace root with forward slashes.
@@ -211,6 +233,92 @@ mod tests {
         };
         let r = GlobTool.execute(&escape, &ctx).await;
         assert!(r.preview.contains("escapes workspace") || r.preview.contains("path not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_files_reports_truncation_only_when_more_files_exist() {
+        let dir = std::env::temp_dir().join(format!("tessera_glob_walk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        std::fs::write(dir.join("b.txt"), "").unwrap();
+        std::fs::write(dir.join("sub/c.txt"), "").unwrap();
+
+        // Cap above the file count: everything returned, not truncated.
+        let (all, truncated) = walk_files(&dir, 10);
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(!truncated);
+
+        // Cap equal to the file count: still complete, so not truncated.
+        let (exact, truncated) = walk_files(&dir, 3);
+        assert_eq!(exact.len(), 3, "{exact:?}");
+        assert!(!truncated, "exactly max_files files is not a truncated walk");
+        let names: Vec<String> = exact
+            .iter()
+            .map(|p| relative_display(&dir, p))
+            .collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "sub/c.txt"]);
+
+        // Cap below the file count: capped, flagged, and still sorted.
+        let (capped, truncated) = walk_files(&dir, 2);
+        assert_eq!(capped.len(), 2, "{capped:?}");
+        assert!(truncated);
+        let names: Vec<String> = capped
+            .iter()
+            .map(|p| relative_display(&dir, p))
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "capped results must still be deterministic");
+
+        // Degenerate cap 0 with files present.
+        let (none, truncated) = walk_files(&dir, 0);
+        assert!(none.is_empty());
+        assert!(truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn glob_reports_walk_truncation_and_match_cap() {
+        let dir = std::env::temp_dir().join(format!("tessera_glob_tool_walk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "").unwrap();
+        std::fs::write(dir.join("src/c.rs"), "").unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "glob".into(),
+            arguments: json!({"pattern": "**/*.rs"}),
+        };
+
+        // Generous walk cap: 3 files found, no truncation.
+        let full = GlobTool.run(&call, &ctx, 100).await;
+        assert_eq!(full.status, tessera_protocol::ToolStatus::Ok, "{}", full.preview);
+        assert!(!full.truncated, "{}", full.preview);
+        assert!(!full.preview.contains("walk truncated"), "{}", full.preview);
+        assert!(full.preview.contains("src/a.rs") && full.preview.contains("src/c.rs"), "{}", full.preview);
+
+        // Walk cap below the file count: flagged even though the pattern
+        // itself was not capped.
+        let capped = GlobTool.run(&call, &ctx, 2).await;
+        assert_eq!(capped.status, tessera_protocol::ToolStatus::Ok, "{}", capped.preview);
+        assert!(capped.truncated, "walk truncation must set ToolResult.truncated: {}", capped.preview);
+        assert!(capped.preview.contains("walk truncated at 2 files"), "{}", capped.preview);
+        assert!(capped.preview.contains("src/"), "files found before the cap are still listed: {}", capped.preview);
+
+        // Pattern match cap still reported as before (independent of walk cap).
+        let cap1 = ToolCall {
+            id: "c2".into(),
+            name: "glob".into(),
+            arguments: json!({"pattern": "**/*.rs", "max_results": 1}),
+        };
+        let r = GlobTool.run(&cap1, &ctx, 100).await;
+        assert!(r.truncated, "{}", r.preview);
+        assert!(r.preview.contains("showing 1 of 3 matches"), "{}", r.preview);
+        assert!(!r.preview.contains("walk truncated"), "{}", r.preview);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

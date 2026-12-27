@@ -112,13 +112,19 @@ impl Default for UiSettings {
 }
 
 impl UiSettings {
-    /// Load settings; a missing or corrupt file yields defaults.
+    /// Load settings; a missing file on first run picks a usable default
+    /// provider (see [`first_run_provider`]); a corrupt file yields defaults.
     pub fn load(config_dir: &Path) -> UiSettings {
-        std::fs::read_to_string(settings_path(config_dir))
-            .ok()
-            .and_then(|s| serde_json::from_str::<UiSettings>(&s).ok())
-            .map(UiSettings::sanitized)
-            .unwrap_or_default()
+        match std::fs::read_to_string(settings_path(config_dir)) {
+            Ok(raw) => serde_json::from_str::<UiSettings>(&raw)
+                .map(UiSettings::sanitized)
+                .unwrap_or_default(),
+            Err(_) => {
+                let mut settings = UiSettings::default();
+                settings.provider = first_run_provider(config_dir, |k| std::env::var(k).ok());
+                settings
+            }
+        }
     }
 
     fn sanitized(mut self) -> Self {
@@ -138,6 +144,52 @@ impl UiSettings {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
+}
+
+/// Default provider for a fresh install (no `native-ui.json` yet), instead of
+/// always starting on `mock`. Precedence:
+///   1. the first saved provider profile that has an API key (`profile:<id>`);
+///   2. the `provider` from the user's tessera `config.toml`, when the matching
+///      API-key environment variable is present;
+///   3. `DEEPSEEK_API_KEY` / `TESSERA_API_KEY` in the environment → `deepseek`;
+///   4. `ANTHROPIC_API_KEY` in the environment → `anthropic`;
+///   5. otherwise `mock` (the welcome screen then shows a "Mock replies —
+///      configure a provider in Settings → Models & API" hint with a button).
+///
+/// `env` is injected so the logic is testable without touching process env.
+pub fn first_run_provider(config_dir: &Path, env: impl Fn(&str) -> Option<String>) -> String {
+    let has_env = |keys: &[&str]| {
+        keys.iter()
+            .any(|k| env(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+    };
+    // 1. Saved provider profile with a key.
+    if let Some(p) = tessera_host::providers::load_profiles(config_dir)
+        .into_iter()
+        .find(|p| !p.api_key.trim().is_empty())
+    {
+        return format!("profile:{}", p.id);
+    }
+    // 2. `provider` in the user config, when its key is available.
+    let (cfg, _) = tessera_config::load_user_config(config_dir);
+    if let Some(provider) = cfg.provider.as_deref() {
+        let ready = match provider {
+            "deepseek" | "mock" => has_env(&["TESSERA_API_KEY", "DEEPSEEK_API_KEY"]) || provider == "mock",
+            "anthropic" => has_env(&["TESSERA_API_KEY", "ANTHROPIC_API_KEY"]),
+            "openai-compatible" => has_env(&["TESSERA_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"]),
+            _ => false,
+        };
+        if ready {
+            return provider.to_string();
+        }
+    }
+    // 3. Built-in providers keyed from the environment.
+    if has_env(&["TESSERA_API_KEY", "DEEPSEEK_API_KEY"]) {
+        return "deepseek".to_string();
+    }
+    if has_env(&["ANTHROPIC_API_KEY"]) {
+        return "anthropic".to_string();
+    }
+    "mock".to_string()
 }
 
 /// Choosing a provider resets the model so the provider's own default applies.
@@ -168,6 +220,7 @@ mod tests {
     fn round_trips_and_tolerates_corruption() {
         let d = tmp("rt");
         let mut s = UiSettings::default();
+        assert_eq!(s.provider, "mock", "the struct default stays mock; first-run selection happens in load()");
         s.theme = "green".into();
         s.side_w = Some(240.0);
         s.recent_workspaces = vec!["C:/a".into()];
@@ -175,6 +228,66 @@ mod tests {
         assert_eq!(UiSettings::load(&d), s);
         std::fs::write(settings_path(&d), "{broken").unwrap();
         assert_eq!(UiSettings::load(&d), UiSettings::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn first_run_provider_follows_profiles_config_and_env() {
+        let d = tmp("first_run");
+        let no_env = |_: &str| None::<String>;
+        // Fresh config dir, no keys anywhere → mock (UI shows the configure hint).
+        assert_eq!(first_run_provider(&d, no_env), "mock");
+        // DeepSeek / generic key in the environment → deepseek.
+        assert_eq!(
+            first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())),
+            "deepseek"
+        );
+        assert_eq!(
+            first_run_provider(&d, |k| (k == "TESSERA_API_KEY").then(|| "sk-test".to_string())),
+            "deepseek"
+        );
+        // Blank env values are ignored.
+        assert_eq!(
+            first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "  ".to_string())),
+            "mock"
+        );
+        // Anthropic-only key → anthropic.
+        assert_eq!(
+            first_run_provider(&d, |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".to_string())),
+            "anthropic"
+        );
+        // config.toml provider is followed only when its key env is present.
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(tessera_config::user_config_path(&d), "provider = \"anthropic\"\n").unwrap();
+        assert_eq!(first_run_provider(&d, no_env), "mock", "no key for config provider → mock");
+        assert_eq!(
+            first_run_provider(&d, |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".to_string())),
+            "anthropic"
+        );
+        assert_eq!(
+            first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())),
+            "deepseek",
+            "a configured provider without its key falls through to the env-keyed default"
+        );
+        // A saved provider profile with a key wins over env defaults.
+        let profile = tessera_host::providers::ProviderProfile {
+            id: "prv_x".into(),
+            name: "Relay".into(),
+            kind: "openai".into(),
+            base_url: "https://relay.example/v1".into(),
+            api_key: "sk-relay".into(),
+            ..Default::default()
+        };
+        tessera_host::providers::save_profiles(&d, &[profile]).unwrap();
+        assert_eq!(
+            first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())),
+            "profile:prv_x"
+        );
+        // Fresh load() with an existing settings file keeps the saved provider.
+        let mut s = UiSettings::default();
+        s.provider = "mock".into();
+        s.save(&d).unwrap();
+        assert_eq!(UiSettings::load(&d).provider, "mock");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -224,14 +224,27 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     if rect.width() < 140.0 || rect.height() < 90.0 {
         return; // too small to lay out (e.g. while the window is being minimized/resized)
     }
-    let _pal = app.theme.palette();
+    let pal = app.theme.palette();
     let composer_h = 134.0_f32.min((rect.height() * 0.55).max(0.0));
     let msgs_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - composer_h));
     let empty = app.state.items.is_empty() && app.state.stream.is_empty() && app.state.plan.is_none();
     if empty {
         draw_welcome(app, ui, msgs_rect, ctx);
     } else {
-        let inner = Rect::from_min_max(pos2(msgs_rect.left() + 22.0, msgs_rect.top() + 8.0), pos2(msgs_rect.right() - 22.0, msgs_rect.bottom() - 4.0));
+        let mut top = msgs_rect.top() + 8.0;
+        if app.state.has_older {
+            // Only the newest window of a long session was loaded: offer to page
+            // in the events before it instead of silently hiding them.
+            let strip = Rect::from_min_max(pos2(msgs_rect.left() + 22.0, top), pos2(msgs_rect.right() - 22.0, top + 26.0));
+            let mut sui = ui.new_child(UiBuilder::new().max_rect(strip).layout(Layout::left_to_right(Align::Center)));
+            sui.spacing_mut().item_spacing.x = 8.0;
+            sui.label(RichText::new(format!("… {}", t("Older events omitted"))).size(11.5).color(pal.muted));
+            if crate::ui::text_button(&mut sui, pal, &t("Load older events"), Btn::Soft, true).clicked() {
+                app.request_older_events();
+            }
+            top += 30.0;
+        }
+        let inner = Rect::from_min_max(pos2(msgs_rect.left() + 22.0, top), pos2(msgs_rect.right() - 22.0, msgs_rect.bottom() - 4.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -268,6 +281,34 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
         };
         if !hint.is_empty() {
             ui.label(RichText::new(hint).size(12.0).color(pal.muted));
+        }
+        if app.settings.provider == "mock" {
+            // A fresh user lands on the mock provider when no key/profile is
+            // configured: make that obvious and offer a one-click path to the
+            // Models & API settings page.
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(pal.warning_soft)
+                .stroke(Stroke::new(1.0_f32, alpha(pal.warning, 90)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t("Mock replies — configure a provider in Settings → Models & API"))
+                                .size(12.0)
+                                .color(pal.text),
+                        );
+                        if crate::ui::text_button(ui, pal, &t("Configure provider…"), Btn::Soft, true).clicked() {
+                            app.model_popup = false;
+                            app.ws_popup = false;
+                            app.ctx_popup = false;
+                            app.settings_open = true;
+                            app.settings_page = SettingsPage::Providers;
+                            app.refresh_profiles();
+                        }
+                    });
+                });
         }
         let _ = ctx;
     });
@@ -1090,7 +1131,7 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             }
         });
     });
-    ui.label(RichText::new(format!("{} · {}", t("Policy"), app.settings.policy_mode)).size(10.5).color(pal.muted));
+    ui.label(RichText::new(format!("{} · {}", t("Policy"), app.active_policy_mode())).size(10.5).color(pal.muted));
     app.save_settings();
 }
 

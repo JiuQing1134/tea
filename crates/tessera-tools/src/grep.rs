@@ -10,28 +10,33 @@ const MAX_WALK_FILES: usize = 20_000;
 
 pub struct GrepTool;
 
-#[async_trait]
-impl Tool for GrepTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "grep".into(),
-            description: "Search file contents for a literal string (not regex). Returns path:line: text, capped at 100 matches by default; lines truncated to 500 chars. Skips binary files and .git/target/node_modules/.tessera.".into(),
-            schema: schema_object(
-                json!({
-                    "query": {"type": "string"},
-                    "path": {"type": "string", "description": "file or directory relative to workspace (default .)"},
-                    "case_sensitive": {"type": "boolean", "description": "default true"},
-                    "max_matches": {"type": "integer", "description": "default 100, max 1000"}
-                }),
-                &["query"],
-            ),
-            read_only: true,
-            parallel_safe: true,
-            irreversible: false,
+/// How a grep query is matched against each line.
+enum Matcher {
+    /// Literal substring. Case-insensitive mode lowercases both sides.
+    Literal { needle: String, case_sensitive: bool },
+    /// Regular expression in Rust `regex` syntax (linear-time engine).
+    Regex(regex::Regex),
+}
+
+impl Matcher {
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Matcher::Literal { needle, case_sensitive } => {
+                if *case_sensitive {
+                    line.contains(needle)
+                } else {
+                    line.to_lowercase().contains(needle)
+                }
+            }
+            Matcher::Regex(re) => re.is_match(line),
         }
     }
+}
 
-    async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+impl GrepTool {
+    /// Implementation of the tool with an injectable walk cap (the public
+    /// `execute` uses [`MAX_WALK_FILES`]; tests use a small cap).
+    fn run(&self, call: &ToolCall, ctx: &ToolCtx, max_walk_files: usize) -> ToolResult {
         let Some(query) = arg_str(&call.arguments, "query") else {
             return missing_arg_error(&call.id, "grep", "query");
         };
@@ -43,6 +48,19 @@ impl Tool for GrepTool {
             .get("case_sensitive")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let regex_mode = call.arguments.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+        let matcher = if regex_mode {
+            match regex::RegexBuilder::new(&query).case_insensitive(!case_sensitive).build() {
+                Ok(re) => Matcher::Regex(re),
+                Err(e) => {
+                    return ToolResult::error(&call.id, format!("invalid regex `{query}`: {e}"));
+                }
+            }
+        } else if case_sensitive {
+            Matcher::Literal { needle: query.clone(), case_sensitive: true }
+        } else {
+            Matcher::Literal { needle: query.to_lowercase(), case_sensitive: false }
+        };
         let max_matches = call
             .arguments
             .get("max_matches")
@@ -61,12 +79,11 @@ impl Tool for GrepTool {
             return ToolResult::error(&call.id, format!("path escapes workspace: {base}"));
         }
 
-        let files: Vec<std::path::PathBuf> = if base_canon.is_file() {
-            vec![base_canon.clone()]
+        let (files, walk_truncated): (Vec<std::path::PathBuf>, bool) = if base_canon.is_file() {
+            (vec![base_canon.clone()], false)
         } else {
-            walk_files(&base_canon, MAX_WALK_FILES)
+            walk_files(&base_canon, max_walk_files)
         };
-        let needle = if case_sensitive { query.clone() } else { query.to_lowercase() };
         let mut matches: Vec<String> = Vec::new();
         let mut hit_cap = false;
         'files: for f in files {
@@ -81,8 +98,7 @@ impl Tool for GrepTool {
             };
             let rel = relative_display(&cwd_canon, &f);
             for (i, line) in content.lines().enumerate() {
-                let hay = if case_sensitive { line.to_string() } else { line.to_lowercase() };
-                if hay.contains(&needle) {
+                if matcher.is_match(line) {
                     if matches.len() >= max_matches {
                         hit_cap = true;
                         break 'files;
@@ -102,9 +118,41 @@ impl Tool for GrepTool {
                 "\n[truncated: stopped at {max_matches} matches; narrow path or query]"
             ));
         }
+        if walk_truncated {
+            out.push_str(&format!(
+                "\n[walk truncated at {max_walk_files} files; results may be incomplete — narrow path]"
+            ));
+        }
         let mut r = ToolResult::ok(&call.id, out);
-        r.truncated = hit_cap;
+        r.truncated = hit_cap || walk_truncated;
         r
+    }
+}
+
+#[async_trait]
+impl Tool for GrepTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "grep".into(),
+            description: "Search file contents line by line. By default `query` is a literal string; pass `regex: true` to treat `query` as a regular expression (Rust regex syntax: \\d, \\w, (a|b), [..], ^, $, etc.; `case_sensitive` applies to both modes). Returns path:line: text, capped at 100 matches by default; lines truncated to 500 chars. Skips binary files and .git/target/node_modules/.tessera.".into(),
+            schema: schema_object(
+                json!({
+                    "query": {"type": "string", "description": "literal substring, or a regular expression when `regex` is true"},
+                    "path": {"type": "string", "description": "file or directory relative to workspace (default .)"},
+                    "case_sensitive": {"type": "boolean", "description": "default true"},
+                    "regex": {"type": "boolean", "description": "treat `query` as a regular expression (default false: literal substring search)"},
+                    "max_matches": {"type": "integer", "description": "default 100, max 1000"}
+                }),
+                &["query"],
+            ),
+            read_only: true,
+            parallel_safe: true,
+            irreversible: false,
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        self.run(call, ctx, MAX_WALK_FILES)
     }
 }
 
@@ -144,6 +192,96 @@ mod tests {
         let r = GrepTool.execute(&capped, &ctx).await;
         assert!(r.truncated);
         assert!(r.preview.contains("stopped at 1 matches"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_regex_mode_and_invalid_regex() {
+        let dir = std::env::temp_dir().join(format!("tessera_grep_regex_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn Needle() {}\nlet x = 1;\nfoo123bar\n").unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+
+        // Default (literal) mode: regex metacharacters are plain text, no match.
+        let lit = ToolCall {
+            id: "c1".into(),
+            name: "grep".into(),
+            arguments: json!({"query": "foo\\d+bar"}),
+        };
+        let r = GrepTool.execute(&lit, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("no matches"), "{}", r.preview);
+        assert!(!r.truncated);
+
+        // Regex mode: \d+ matches the digits.
+        let rx = ToolCall {
+            id: "c2".into(),
+            name: "grep".into(),
+            arguments: json!({"query": "foo\\d+bar", "regex": true}),
+        };
+        let r = GrepTool.execute(&rx, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("src/a.rs:3"), "{}", r.preview);
+        assert!(!r.preview.contains("src/a.rs:2"), "{}", r.preview);
+
+        // case_sensitive=false applies to regex mode too.
+        let rx_ci = ToolCall {
+            id: "c3".into(),
+            name: "grep".into(),
+            arguments: json!({"query": "^FN\\s+needle", "regex": true, "case_sensitive": false}),
+        };
+        let r = GrepTool.execute(&rx_ci, &ctx).await;
+        assert!(r.preview.contains("src/a.rs:1"), "{}", r.preview);
+
+        // Regex mode respects max_matches.
+        let rx_cap = ToolCall {
+            id: "c4".into(),
+            name: "grep".into(),
+            arguments: json!({"query": "^(fn|let|foo)", "regex": true, "max_matches": 2}),
+        };
+        let r = GrepTool.execute(&rx_cap, &ctx).await;
+        assert!(r.truncated, "{}", r.preview);
+        assert!(r.preview.contains("stopped at 2 matches"), "{}", r.preview);
+
+        // Invalid regex is a clear error, not a panic or a silent literal fallback.
+        let bad = ToolCall {
+            id: "c5".into(),
+            name: "grep".into(),
+            arguments: json!({"query": "foo(", "regex": true}),
+        };
+        let r = GrepTool.execute(&bad, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
+        assert!(r.preview.contains("invalid regex"), "{}", r.preview);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_reports_walk_truncation() {
+        let dir = std::env::temp_dir().join(format!("tessera_grep_walk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), format!("needle in {name}\n")).unwrap();
+        }
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "grep".into(),
+            arguments: json!({"query": "needle"}),
+        };
+        // Generous walk cap: all three files are searched, nothing truncated.
+        let full = GrepTool.run(&call, &ctx, 100);
+        assert_eq!(full.status, tessera_protocol::ToolStatus::Ok, "{}", full.preview);
+        assert!(!full.truncated, "{}", full.preview);
+        assert!(!full.preview.contains("walk truncated"), "{}", full.preview);
+        assert!(full.preview.contains("a.txt:1") && full.preview.contains("c.txt:1"), "{}", full.preview);
+
+        // Walk cap below the file count: flag + notice surface the partial scan.
+        let capped = GrepTool.run(&call, &ctx, 2);
+        assert_eq!(capped.status, tessera_protocol::ToolStatus::Ok, "{}", capped.preview);
+        assert!(capped.truncated, "walk truncation must set ToolResult.truncated: {}", capped.preview);
+        assert!(capped.preview.contains("walk truncated at 2 files"), "{}", capped.preview);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

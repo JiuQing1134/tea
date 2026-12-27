@@ -171,19 +171,93 @@ async fn edit_without_read_rejected() -> Result<String, String> {
     }
 }
 
+/// Verify stub for the unverified-claim gate scenario: harness auto-verify calls
+/// (`{}`, no explicit commands) keep failing, while an explicit
+/// `verify {"commands": ["echo ok"]}` passes — so the auto-verify attempts are
+/// exhausted and the generic verify gate must intercept the final answer once.
+struct GateVerifyStub;
+
+#[async_trait]
+impl tessera_tools::tool::Tool for GateVerifyStub {
+    fn spec(&self) -> tessera_protocol::ToolSpec {
+        tessera_protocol::ToolSpec {
+            name: "verify".into(),
+            description: "deterministic verify stub for the verify-gate eval".into(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {"commands": {"type": "array", "items": {"type": "string"}}}
+            }),
+            read_only: true,
+            parallel_safe: false,
+            irreversible: false,
+        }
+    }
+    async fn execute(
+        &self,
+        call: &tessera_protocol::ToolCall,
+        _ctx: &ToolCtx,
+    ) -> tessera_protocol::ToolResult {
+        let cmds: Vec<String> = call
+            .arguments
+            .get("commands")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if cmds.is_empty() {
+            let mut r = tessera_protocol::ToolResult::error(
+                &call.id,
+                "verify FAILED: 0/1 passed\n---\n[1/1] test `auto` -> FAIL(exit=1)\ntest failure",
+            );
+            r.exit_code = Some(1);
+            r
+        } else if cmds.iter().any(|c| c.contains("echo ok")) {
+            let mut r = tessera_protocol::ToolResult::ok(
+                &call.id,
+                "verify PASSED: 1/1 passed\n---\n[1/1] cmd1 `echo ok` -> PASS (1 ms)\nok",
+            );
+            r.exit_code = Some(0);
+            r
+        } else {
+            let mut r = tessera_protocol::ToolResult::error(
+                &call.id,
+                "verify FAILED: 0/1 passed\n---\n[1/1] cmd1 -> FAIL(exit=3)",
+            );
+            r.exit_code = Some(3);
+            r
+        }
+    }
+}
+
+fn gate_verify_runner(
+    dir: &Path,
+    script: Vec<Vec<tessera_llm::provider::StreamEvent>>,
+) -> (Runner, Arc<Mutex<EventLog>>) {
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+    let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+    registry.register_shared(Arc::new(GateVerifyStub));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_eval")));
+    let ctx = ToolCtx::new(dir, dir.join("artifacts"));
+    (Runner::new(provider, registry, log.clone(), ctx), log)
+}
+
 async fn unverified_claim_blocked() -> Result<String, String> {
     let dir = temp_dir("unverified_claim");
+    // Auto-verify (`{}` → no explicit commands) fails twice, then the model
+    // claims "final" again and the generic verify gate intercepts once; the
+    // explicit `verify {"commands": ["echo ok"]}` passes → verified=passed.
     let script = vec![
         MockProvider::tool_call(
             "w1",
             "write",
             serde_json::json!({"path": "a.txt", "content": "hello\n"}),
         ),
-        MockProvider::text("done"),
+        MockProvider::text("done"),  // auto-verify attempt 1 fails
+        MockProvider::text("again"), // auto-verify attempt 2 fails
+        MockProvider::text("final"), // auto-verify cap reached → verify gate intercepts
         MockProvider::tool_call("v1", "verify", serde_json::json!({"commands": ["echo ok"]})),
         MockProvider::text("verified done"),
     ];
-    let (r, log) = mock_runner(&dir, script);
+    let (r, log) = gate_verify_runner(&dir, script);
     let out = r.run_turn("create a.txt", &RunConfig::new("mock"), CancellationToken::new()).await;
     let mut problems = Vec::new();
     if !matches!(out, RunOutcome::Finished { ref text } if text == "verified done") {
@@ -211,6 +285,51 @@ async fn unverified_claim_blocked() -> Result<String, String> {
     let _ = std::fs::remove_dir_all(&dir);
     if problems.is_empty() {
         Ok("unverified finalize intercepted once; verified finish passes".into())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// Audit #17: a workspace with no verifiable project must end as a terminal
+/// `not_applicable` state — no verify-gate loop, no `verified: failed`, and no
+/// `[verify gate]` nagging the model for projects with no verify plan.
+async fn no_verify_plan_is_not_applicable() -> Result<String, String> {
+    let dir = temp_dir("no_verify_plan");
+    let script = vec![
+        MockProvider::tool_call(
+            "w1",
+            "write",
+            serde_json::json!({"path": "notes.txt", "content": "hi\n"}),
+        ),
+        MockProvider::text("done"),
+    ];
+    let (r, log) = mock_runner(&dir, script);
+    let out = r.run_turn("write notes", &RunConfig::new("mock"), CancellationToken::new()).await;
+    let mut problems = Vec::new();
+    if !matches!(out, RunOutcome::Finished { ref text } if text == "done") {
+        problems.push(format!("unexpected outcome {out:?}"));
+    }
+    {
+        let log = log.lock().unwrap();
+        if log.events().iter().any(|e| e.kind == "verify/required") {
+            problems.push("verify gate must not fire when the project has no verify plan".into());
+        }
+        let auto_skipped = log
+            .events()
+            .iter()
+            .any(|e| e.kind == "verify/auto" && e.data["not_applicable"] == true);
+        if !auto_skipped {
+            problems.push("missing verify/auto {skipped, not_applicable} event".into());
+        }
+        if let Some(ended) = log.events().iter().rev().find(|e| e.kind == "turn/ended") {
+            if ended.data["verified"] != "not_applicable" {
+                problems.push(format!("expected verified=not_applicable, got {}", ended.data["verified"]));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if problems.is_empty() {
+        Ok("no verify plan -> not_applicable terminal state, no gate loop, not failed".into())
     } else {
         Err(problems.join("; "))
     }
@@ -1460,6 +1579,7 @@ pub async fn run_all() -> EvalReport {
     let outcomes: Vec<(&str, Result<String, String>)> = vec![
         ("edit_without_read_rejected", edit_without_read_rejected().await),
         ("unverified_claim_blocked", unverified_claim_blocked().await),
+        ("no_verify_plan_is_not_applicable", no_verify_plan_is_not_applicable().await),
         ("compaction_preserves_evidence", compaction_preserves_evidence().await),
         ("loop_guard_reminds_and_blocks", loop_guard_reminds_and_blocks().await),
         ("shell_exit_code_and_timeout", shell_exit_code_and_timeout().await),
@@ -1499,6 +1619,6 @@ mod tests {
     async fn all_mock_scenarios_pass() {
         let report = run_all().await;
         assert!(report.all_passed(), "{}", report.to_markdown());
-        assert_eq!(report.results.len(), 21);
+        assert_eq!(report.results.len(), 22);
     }
 }
