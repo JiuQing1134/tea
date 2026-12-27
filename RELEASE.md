@@ -539,3 +539,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **修复**：Search 面板的 `FileSearch` / `SymbolSearch` 迟到响应不再覆盖 Quick Open 状态；`Problems` / `Events` / `Output` / `Changes` / `Skills` / `Plugins` / `Debug` / `Terminal` / `Content` 及侧栏提示等词典补齐（6 份词典各 916 键；单元测试校验键集合完全一致）。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **438** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过）；新安装包静默安装 / 卸载冒烟（桌面快捷方式目标 `tessera-native.exe`、图标 `tessera.ico`；旧开始菜单快捷方式被清理；备份还原）。
 - **未做 / 限制**：菜单无键盘方向键导航 / Alt 助记键；Linux / macOS 未真机验证。
+
+
+## 11. 第二十五轮：UI 打磨 + 安装器美化（2026-12-27）
+
+**用户反馈（附 7 张截图）**：安装界面也美化一下；工具面板展开太小、对话收起应收到最底部；搜索只要一个「搜索」框并返回全部内容且有优先级；标题栏不要照抄 VS Code、按 Tessera 功能判断取舍；主题直接纯色显示不要外面的圈；侧栏功能直接打开新界面；标题栏与侧栏功能不重合（常用放侧栏、不常用放标题栏）；终端界面与主界面的关系、为何占一整页；所有代码只用 Rust；Task 只有一个 Inbox 为何单独放下拉；工作区与上下文用量弹层位置不对；控件大小和字体不匹配；排查同类问题并写入需求文档。
+
+- **标题栏重做**：移除第 24 轮照抄 VS Code 的菜单栏（删除 `ui/menu.rs` 与相关状态 / 延迟按键注入）；标题栏 = Tea 品牌 +「新建对话」胶囊主按钮 + 命令中心（剩余空间居中）+ 布局开关 + 窗口控制；`Ctrl+,` 仍可打开设置。
+- **左侧栏**：工具视图占满导航下方全部高度；`对话` 固定在内容区最底部（收起只剩底部栏 `› 对话 · N` + 刷新，展开从底部向上占 ~32%、100–200px）；打开工具视图时自动收起对话；切回对话视图 / 新建对话时重新展开并铺满；默认宽度 240（184–360，双击复位 240）。
+- **统一搜索**：单一带放大镜的「搜索」框；一次输入并发搜索文件 / 符号 / 文本内容 / 历史会话并按优先级分组展示（文件：名称精确 > 前缀 > 包含 > 路径包含 > 模糊，再按相关度；符号按分层 + 名称长度）；各段显示数量，超出折叠为 `… 还有 N 条`；`Ctrl+Shift+F` 直接打开搜索并聚焦。
+- **弹层定位**：模型 / 工作区 / 上下文用量 / 子代理弹层改为 `pivot(Bottom)` 底边锚定触发控件正上方 8px，并按窗口边界钳制水平位置。
+- **终端重做**：同一常驻 shell 的两种形态 —— 编辑器标签页为全宽控制台页（工具栏：终端 + shell 标签 + 工作目录（去 `\\?\`）+ 状态点 + 清空/启动·停止；大输出区；圆角命令输入框；空状态含图标 / 说明 / 「启动终端」主按钮，无工作区时「前往对话」）；dock 为紧凑工具栏 + 单行本地化空状态；错误移入正文顶部提示条并截断，不再压住按钮；无工作区提示本地化；终端 tab 标题本地化。
+- **主题 / 设置 / 控件一致性**：主题选项改为各主题画布色的纯色圆角卡片（无圆圈 / 色环，选中主色 2px 描边 + 矢量对勾）；修正「上下文窗口」提示文案；设置输入框统一 `text_field`（28px 高、12.5 / 12px 等宽、8px 内边距），下拉 28px、12.5px；对话底栏控件统一 24px 高 / 11.5px 字；`truncate_width` 按像素截断修复会话标题、导航行、Changes 行、文件树、Problems 行、工作区最近列表、子代理标题等重叠；会话行不再压到时间与 `⋯`。
+- **Task 的 Item 选择**：进入 Task 模式自动加载 Items；无自建 Item 时只显示静态 `Inbox` 胶囊（悬停说明可在右侧 Items 新建）；有 Item 时下拉列出 Inbox + 各 Item + `＋ 新建 Item…`。
+- **安装器美化**（`crates/tessera-xtask/src/installer_art.rs` + NSIS 模板）：Rust 用 `ab_glyph` + 手写 24 位 BMP 生成 2x HiDPI `installer-header.bmp`（300×114：mint 背景 + Tea 瓦片 + Tessera 字标 + Coding agent harness + 淡色茶叶）与 `installer-welcome.bmp`（328×628：绿色渐变侧栏 + 大号 Tea 瓦片 + Tessera + 标语 + 版本 + 仓库地址 + 茶叶装饰）；NSIS 模板：`ManifestDPIAware true` / `PerMonitorV2`、`MUI_BGCOLOR=EAF8ED`、`MUI_TEXTCOLOR=14532D`、头部 / 欢迎位图、中英 `LangString` 欢迎与完成页文案、`MUI_FINISHPAGE_RUN`（立即运行 Tessera）+ 仓库链接（主色）+ `NOAUTOCLOSE`、`BrandingText`、`VIProductVersion`/`VIAddVersionKey`。新增 `cargo xtask make-installer-art [dir]` 与 xtask 测试 2 项。
+- **i18n**：新增 12 条搜索 / 任务 / 终端 / 上下文提示词条（6 份词典各 928 键，键集合一致由测试校验）。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **440** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过、xtask 8 通过）；安装器位图肉眼检查 + 安装器可见页面截图核对（欢迎页 / 目录页 / 完成页）+ 静默安装冒烟；新界面截图核对（主界面 / 调试全高 / 统一搜索 / 主题纯色卡片 / Task 静态 Inbox / 工作区与上下文弹层 / 终端标签页与 dock）。
+- **未做 / 限制**：被移除菜单栏的专用 i18n 词条保留在词典中（未删除）；Linux / macOS 未真机验证。

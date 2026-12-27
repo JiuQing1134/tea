@@ -5,7 +5,7 @@
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{ComposerMode, NativeApp, SettingsPage, TabKind};
+use crate::app::{ComposerMode, ItemDraft, NativeApp, SettingsPage, TabKind};
 use crate::icons::{self, Icon};
 use crate::i18n::{t, tv};
 use crate::state::{ChatState, Item, NoticeLevel};
@@ -43,7 +43,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let is_file = active_tab.as_ref().map(|t| t.kind == TabKind::File).unwrap_or(false);
     let title = match &active_tab {
         Some(t) if t.kind == TabKind::File => t.title.clone(),
-        Some(t) if t.kind == TabKind::Terminal => "Terminal".to_string(),
+        Some(t) if t.kind == TabKind::Terminal => crate::i18n::t("Terminal"),
         _ => {
             if app.state.connection == crate::state::Connection::Connected {
                 t("Chat")
@@ -83,7 +83,13 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let mut close_id: Option<String> = None;
     let tab_font = FontId::proportional(12.5);
     for tab in &tabs {
-        let label = if tab.kind == TabKind::Agent { t("Chat") } else { tab.title.clone() };
+        let label = if tab.kind == TabKind::Agent {
+            t("Chat")
+        } else if tab.kind == TabKind::Terminal {
+            t("Terminal")
+        } else {
+            tab.title.clone()
+        };
         let marker_w = match tab.kind {
             TabKind::Agent => 8.0,
             TabKind::Terminal => 14.0,
@@ -526,12 +532,17 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         let b = egui::Button::new(RichText::new(t(key)).size(11.5).color(fg)).fill(fill).stroke(Stroke::NONE).corner_radius(CornerRadius::same(7)).min_size(vec2(40.0, 24.0));
         if bui.add(b).clicked() {
             app.composer_mode = mode;
+            if mode == ComposerMode::Task {
+                // Load the user's Items so the item picker lists every real option (not just Inbox).
+                app.refresh_orch();
+            }
         }
     }
 
     // Workspace chip
     let ws_name = app.workspace_name();
     let ws_label = if ws_name.is_empty() { t("Open workspace…") } else { ws_name };
+    let ws_label = crate::ui::truncate_width(bui.painter(), &ws_label, FontId::proportional(11.5), 150.0);
     let (wfill, wfg, wb) = btn_colors(pal, Btn::Subtle);
     let ws_btn = egui::Button::new(RichText::new(format!("▸ {ws_label}")).size(11.5).color(wfg)).fill(wfill).stroke(Stroke::new(1.0_f32, wb)).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
     let ws_resp = bui.add(ws_btn).on_hover_text(if app.state.workspace.is_empty() { t("Workspace folder path").to_string() } else { app.state.workspace.clone() });
@@ -543,29 +554,45 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     }
     app.ws_anchor = Some(ws_resp.rect);
 
-    // Task-mode item selector
+    // Task-mode item picker: Inbox (default) + the user's Items. When no custom Item
+    // exists yet a one-option dropdown would be noise, so just show the Inbox chip.
     if app.composer_mode == ComposerMode::Task {
-        let current = app
-            .task_item_id
-            .as_ref()
-            .and_then(|id| app.state.orch.items.iter().find(|i| i.get("id").and_then(|v| v.as_str()) == Some(id.as_str())))
-            .and_then(|i| i.get("title").and_then(|v| v.as_str()).map(str::to_string));
-        let label = current.unwrap_or_else(|| t("Inbox"));
-        egui::ComboBox::from_id_salt("task-item-combo")
-            .selected_text(RichText::new(crate::ui::truncate(&label, 16)).size(11.0).color(pal.text_2))
-            .width(120.0)
-            .show_ui(&mut bui, |ui| {
-                if ui.selectable_label(app.task_item_id.is_none(), t("Inbox")).clicked() {
-                    app.task_item_id = None;
-                }
-                for it in app.state.orch.items.clone() {
-                    let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if ui.selectable_label(app.task_item_id.as_deref() == Some(id.as_str()), title).clicked() {
-                        app.task_item_id = Some(id);
+        let items = app.state.orch.items.clone();
+        if items.is_empty() {
+            let resp = crate::ui::pill(&mut bui, pal, &t("Inbox"), pal.text_2, pal.surface_2, pal.border);
+            let _ = resp.on_hover_text(t("Tasks are filed under Inbox. Create Items in the right-hand Items panel to group related work."));
+        } else {
+            let current = app
+                .task_item_id
+                .as_ref()
+                .and_then(|id| items.iter().find(|i| i.get("id").and_then(|v| v.as_str()) == Some(id.as_str())))
+                .and_then(|i| i.get("title").and_then(|v| v.as_str()).map(str::to_string));
+            let label = current.unwrap_or_else(|| t("Inbox"));
+            let mut new_item = false;
+            egui::ComboBox::from_id_salt("task-item-combo")
+                .selected_text(RichText::new(crate::ui::truncate(&label, 16)).size(11.5).color(pal.text_2))
+                .width(120.0)
+                .height(24.0)
+                .show_ui(&mut bui, |ui| {
+                    if ui.selectable_label(app.task_item_id.is_none(), t("Inbox")).clicked() {
+                        app.task_item_id = None;
                     }
-                }
-            });
+                    for it in &items {
+                        let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if ui.selectable_label(app.task_item_id.as_deref() == Some(id.as_str()), title).clicked() {
+                            app.task_item_id = Some(id);
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(false, format!("＋ {}", t("New item"))).clicked() {
+                        new_item = true;
+                    }
+                });
+            if new_item {
+                app.item_modal = Some(ItemDraft { editing_id: None, title: String::new(), goal: String::new(), brief: String::new(), project: String::new() });
+            }
+        }
     }
 
     // Context usage ring
@@ -660,7 +687,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
         // Model button: provider · model
         let model_label = model_button_label(app);
-        let mb = egui::Button::new(RichText::new(model_label).size(11.0).color(pal.text_2)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT)).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
+        let mb = egui::Button::new(RichText::new(model_label).size(11.5).color(pal.text_2)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT)).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
         let mresp = ui.add(mb).on_hover_text(t("Provider, model and Base URL are set from the model button at the bottom-right of the composer."));
         if mresp.clicked() {
             app.model_popup = !app.model_popup;
@@ -757,9 +784,20 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
         app.subagent_popup = false;
     }
 
+    // Every composer popover is anchored by its *bottom* edge to the top of the control
+    // that opened it (egui pivot), so it always sits directly above that control no matter
+    // how tall its content is — never floating in the middle of the screen.
+    const POPUP_GAP: f32 = 8.0;
+    const POPUP_PAD: f32 = 24.0; // popup_frame inner margin × 2
+    let screen = ctx.content_rect();
     if app.model_popup {
         if let Some(anchor) = app.model_anchor {
-            let area = egui::Area::new(egui::Id::new("model-popup")).order(egui::Order::Foreground).fixed_pos(pos2((anchor.right() - 344.0).max(8.0), anchor.top() - 8.0 - 330.0));
+            let total_w = 340.0 + POPUP_PAD;
+            let right = anchor.right().min(screen.right() - 8.0).max(8.0 + total_w);
+            let area = egui::Area::new(egui::Id::new("model-popup"))
+                .order(egui::Order::Foreground)
+                .pivot(Align2::RIGHT_BOTTOM)
+                .fixed_pos(pos2(right, anchor.top() - POPUP_GAP));
             let inner = area.show(ctx, |ui| {
                 popup_frame(pal).show(ui, |ui| {
                     ui.set_width(340.0);
@@ -773,7 +811,12 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
     }
     if app.ws_popup {
         if let Some(anchor) = app.ws_anchor {
-            let area = egui::Area::new(egui::Id::new("ws-popup")).order(egui::Order::Foreground).fixed_pos(pos2(anchor.left().max(8.0), (anchor.top() - 6.0 - 250.0).max(44.0)));
+            let total_w = 300.0 + POPUP_PAD;
+            let x = anchor.left().min(screen.right() - total_w - 8.0).max(8.0);
+            let area = egui::Area::new(egui::Id::new("ws-popup"))
+                .order(egui::Order::Foreground)
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(pos2(x, anchor.top() - POPUP_GAP));
             let inner = area.show(ctx, |ui| {
                 popup_frame(pal).show(ui, |ui| {
                     ui.set_width(300.0);
@@ -787,7 +830,12 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
     }
     if app.subagent_popup {
         if let Some(anchor) = app.subagent_anchor {
-            let area = egui::Area::new(egui::Id::new("subagent-popup")).order(egui::Order::Foreground).fixed_pos(pos2(anchor.left().max(8.0), (anchor.top() - 6.0 - 320.0).max(44.0)));
+            let total_w = 380.0 + POPUP_PAD;
+            let x = anchor.left().min(screen.right() - total_w - 8.0).max(8.0);
+            let area = egui::Area::new(egui::Id::new("subagent-popup"))
+                .order(egui::Order::Foreground)
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(pos2(x, anchor.top() - POPUP_GAP));
             let inner = area.show(ctx, |ui| {
                 popup_frame(pal).show(ui, |ui| {
                     ui.set_width(380.0);
@@ -801,7 +849,12 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
     }
     if app.ctx_popup {
         if let Some(anchor) = app.ctx_anchor {
-            let area = egui::Area::new(egui::Id::new("ctx-popup")).order(egui::Order::Foreground).fixed_pos(pos2(anchor.left().max(8.0), (anchor.top() - 6.0 - 240.0).max(44.0)));
+            let total_w = 312.0 + POPUP_PAD;
+            let x = anchor.left().min(screen.right() - total_w - 8.0).max(8.0);
+            let area = egui::Area::new(egui::Id::new("ctx-popup"))
+                .order(egui::Order::Foreground)
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(pos2(x, anchor.top() - POPUP_GAP));
             let inner = area.show(ctx, |ui| {
                 popup_frame(pal).show(ui, |ui| {
                     ui.set_width(312.0);
@@ -958,8 +1011,9 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         for r in recent {
             let active = r == app.state.workspace;
             let name = r.replace('\\', "/").rsplit('/').next().unwrap_or(&r).to_string();
-            let label = format!("{name}    {r}");
-            if ui.add(egui::Button::new(RichText::new(crate::ui::truncate(&label, 50)).size(11.5).color(if active { pal.primary_ink } else { pal.text })).fill(if active { pal.selected } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(vec2(ui.available_width(), 22.0))).clicked() {
+            let label_raw = format!("{name}    {r}");
+            let label = crate::ui::truncate_width(ui.painter(), &label_raw, FontId::proportional(11.5), (ui.available_width() - 16.0).max(40.0));
+            if ui.add(egui::Button::new(RichText::new(label).size(11.5).color(if active { pal.primary_ink } else { pal.text })).fill(if active { pal.selected } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(vec2(ui.available_width(), 22.0))).clicked() {
                 if !active {
                     app.open_workspace(&r, ctx);
                 }
@@ -1099,7 +1153,8 @@ fn draw_subagent_popup(app: &mut NativeApp, ui: &mut Ui) {
                 ui.set_width(ui.available_width());
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&s.task, 34)).size(12.0).color(pal.text).strong()).wrap());
+                        let task_show = crate::ui::truncate_width(ui.painter(), &s.task, FontId::proportional(12.0), (ui.available_width() - 96.0).max(60.0));
+                        ui.add(egui::Label::new(RichText::new(task_show).size(12.0).color(pal.text).strong()).selectable(false));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             crate::ui::pill(ui, pal, &t(&s.status), col, bg, alpha(col, 60));
                         });

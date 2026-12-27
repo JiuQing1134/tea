@@ -1,11 +1,11 @@
-//! UI rendering for the native Tessera app: custom VS Code-style title bar, activity
-//! rail, sidebar (sessions + tool views), chat / editor / terminal main area, right
-//! panel, settings hub, Quick Open palette and modals.
+//! UI rendering for the native Tessera app: self-drawn title bar (brand, New chat pill,
+//! command center, layout toggles, window controls), Goose-style single-column sidebar
+//! (navigation + bottom-anchored Chats section), chat / editor / terminal main area,
+//! right panel, settings hub, Quick Open palette and modals.
 
 pub mod chat;
 pub mod debug;
 pub mod editor;
-pub mod menu;
 pub mod overlays;
 pub mod quick;
 pub mod right;
@@ -128,6 +128,33 @@ pub fn danger_soft(pal: &Palette) -> Color32 {
     pal.danger_soft
 }
 
+/// Truncate a single-line string so its rendered width fits `max_w` pixels (adds `…`),
+/// measured with the same font the caller paints with — prevents text running under
+/// neighbouring right-aligned controls.
+pub fn truncate_width(painter: &egui::Painter, s: &str, font: FontId, max_w: f32) -> String {
+    let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(flat.clone(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_w {
+        return flat;
+    }
+    let ell_w = painter.layout_no_wrap("…".to_string(), font.clone(), Color32::WHITE).size().x;
+    let mut out = String::new();
+    let mut w = 0.0_f32;
+    for ch in flat.chars() {
+        let cw = painter.layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE).size().x;
+        if w + cw + ell_w > max_w {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
 /// Truncate a single-line string to at most `max_chars` characters (adds …).
 pub fn truncate(s: &str, max_chars: usize) -> String {
     let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
@@ -149,23 +176,6 @@ pub fn short_id(id: &str, n: usize) -> String {
 // ------------------------------------------------------------------ top-level frame
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
-    // Used to decide whether a click this frame lands outside an already-open title-bar menu.
-    let menu_was_open = app.menu_open.is_some();
-    // Menus must not steal keyboard focus from the editor: egui surrenders TextEdit focus
-    // on any outside click, so while a menu is open restore the last focused widget
-    // (Edit → Undo / Cut / Copy / Paste / Select all rely on it).
-    if app.menu_open.is_some() || app.focus_restore {
-        if let Some(id) = app.last_text_focus {
-            if ctx.memory(|m| m.focused()).is_none() {
-                ctx.memory_mut(|m| m.request_focus(id));
-            }
-        }
-        app.focus_restore = false;
-    }
-    if !app.pending_edit_keys.is_empty() {
-        let events = std::mem::take(&mut app.pending_edit_keys);
-        ctx.input_mut(|i| i.events.extend(events));
-    }
     if app.theme_applied != Some(app.theme) {
         app.theme.palette().install(ctx);
         app.theme_applied = Some(app.theme);
@@ -229,24 +239,6 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     overlays::draw_approval_modal(app, ctx);
     window_edges(ctx);
 
-    // Remember the focused widget so menu commands can restore it after egui's
-    // click-outside focus surrender.
-    if let Some(id) = ctx.memory(|m| m.focused()) {
-        app.last_text_focus = Some(id);
-    }
-
-    // Click outside an open title-bar menu closes it (clicks on the menu titles or the
-    // popup are handled by the title bar / popup itself).
-    if menu_was_open && app.menu_open.is_some() {
-        let click = ctx.input(|i| i.pointer.any_click().then(|| i.pointer.latest_pos()).flatten());
-        if let Some(p) = click {
-            let on_title = app.menu_title_rects.iter().any(|(_, r)| r.contains(p));
-            let on_popup = app.menu_popup_rect.map(|r| r.contains(p)).unwrap_or(false);
-            if !on_title && !on_popup {
-                app.menu_open = None;
-            }
-        }
-    }
 }
 
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
@@ -276,8 +268,6 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     if escape {
         if app.quick.open {
             app.quick.open = false;
-        } else if app.menu_open.is_some() {
-            app.menu_open = None;
         } else {
             app.model_popup = false;
             app.ws_popup = false;
@@ -306,11 +296,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         app.open_quick(true, true);
     }
     if find_files {
-        app.sidebar_open = true;
-        app.panel = SidePanel::Search;
-        app.search.tab = 3;
-        app.search.pending = true;
-        app.search.last_change = Some(Instant::now());
+        sidebar::open_panel(app, SidePanel::Search, ctx);
     }
     if problems {
         toggle_problems(app);
@@ -335,7 +321,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
 
 /// F5 / Shift+F5 / F10 / F11 / Shift+F11 — start/continue, stop, next, step
 /// in, step out. Keyed off the active debug session state.
-pub(crate) fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
+fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
     let state = app.debug_state.get("state").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
     let has = app.debug_state.get("active_id").and_then(|v| v.as_str()).is_some();
     if f5 {
@@ -379,7 +365,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     let pal = app.theme.palette();
     let narrow = body.width() < 860.0;
     let avail = body.width();
-    let side_w = if app.sidebar_open { app.side_w.clamp(168.0, 340.0).min((avail - 380.0).max(168.0)) } else { 0.0 };
+    let side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - 380.0).max(184.0)) } else { 0.0 };
     let right_w = if app.right_open { app.right_w.clamp(220.0, 420.0).min((avail - side_w - 380.0).max(220.0)) } else { 0.0 };
     let mut main_left = body.min.x;
     let mut main_right = body.max.x;
@@ -397,10 +383,10 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
                 ui.painter().rect_filled(Rect::from_min_max(pos2(rz.center().x - 0.5, rz.top()), pos2(rz.center().x + 0.5, rz.bottom())), 0, pal.primary);
             }
             if resp.dragged() {
-                app.side_w = (app.side_w + resp.drag_delta().x).clamp(168.0, 340.0);
+                app.side_w = (app.side_w + resp.drag_delta().x).clamp(184.0, 360.0);
             }
             if resp.double_clicked() {
-                app.side_w = 212.0;
+                app.side_w = 240.0;
             }
             if resp.drag_stopped() {
                 app.save_settings();

@@ -350,7 +350,9 @@ impl Terminal {
             s.running = true;
             s.id += 1;
             s.shell = shell_norm;
-            s.cwd = cwd_path.display().to_string();
+            // `canonicalize` yields verbatim paths on Windows (\\?\C:\...) — strip the prefix for display.
+            let shown = cwd_path.display().to_string();
+            s.cwd = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_string();
             s.output.clear();
             s.seq = 0;
             s.exit_code = None;

@@ -259,8 +259,11 @@ fn draw_activity(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
                 }
-                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 10.0), Align2::LEFT_CENTER, crate::ui::truncate(&format!("{}:{}:{}", p.file, p.line, p.character), 36), FontId::proportional(11.0), col);
-                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 25.0), Align2::LEFT_CENTER, crate::ui::truncate(&p.message, 44), FontId::proportional(11.0), pal.text_2);
+                let loc = format!("{}:{}:{}", p.file, p.line, p.character);
+                let loc_show = crate::ui::truncate_width(ui.painter(), &loc, FontId::proportional(11.0), (rect.width() - 8.0).max(30.0));
+                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 10.0), Align2::LEFT_CENTER, loc_show, FontId::proportional(11.0), col);
+                let msg_show = crate::ui::truncate_width(ui.painter(), &p.message, FontId::proportional(11.0), (rect.width() - 8.0).max(30.0));
+                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 25.0), Align2::LEFT_CENTER, msg_show, FontId::proportional(11.0), pal.text_2);
                 if resp.on_hover_text(format!("{}\n{}", p.message, p.code.clone().unwrap_or_default())).clicked() {
                     open = Some((p.file.clone(), p.line as usize, p.character.max(1) as usize));
                 }
@@ -305,83 +308,199 @@ pub fn draw_terminal_dock(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &eg
     draw_terminal(app, ui, card, ctx, true);
 }
 
+/// The terminal opened as a full main-area tab: a proper console page with a toolbar,
+/// the working directory, a large output area and a command field.
 pub fn draw_terminal_tab(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let card = rect.shrink2(vec2(14.0, 8.0));
+    let card = rect.shrink2(vec2(14.0, 10.0));
     ui.painter().rect_filled(card, CornerRadius::same(crate::ui::R_XL), pal.surface_2);
     ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     draw_terminal(app, ui, card, ctx, false);
 }
 
+fn shell_label(shell: &str) -> String {
+    match shell {
+        "powershell" => "PowerShell".into(),
+        "cmd" => "cmd".into(),
+        "sh" => "sh".into(),
+        "" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Shared terminal renderer for the right-panel dock (`dock = true`, compact) and the
+/// editor tab (`dock = false`, full page). Both show the same persistent shell session.
 fn draw_terminal(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context, dock: bool) {
-    if rect.width() < 120.0 || rect.height() < 56.0 {
+    if rect.width() < 160.0 || rect.height() < 72.0 {
         return;
     }
     let pal = app.theme.palette();
-    let head_h = 26.0;
-    let head = Rect::from_min_size(rect.min, vec2(rect.width(), head_h));
-    let (running, shell) = {
+    let (running, shell, cwd) = {
         let s = app.terminal.shared.lock().unwrap();
-        (s.running, s.shell.clone())
+        (s.running, s.shell.clone(), s.cwd.clone())
     };
-    ui.painter().text(pos2(head.left() + 10.0, head.center().y), Align2::LEFT_CENTER, format!("{} · {}", t("Terminal"), if shell.is_empty() { "shell".to_string() } else { shell }), FontId::proportional(11.5), pal.text_2);
-    if let Some(err) = &app.terminal_error {
-        ui.painter().text(pos2(head.left() + 120.0, head.center().y), Align2::LEFT_CENTER, crate::ui::truncate(err, 60), FontId::proportional(10.5), pal.danger);
-    }
-    // Header buttons at the right
-    let mut bx = head.right() - 6.0;
-    let btn = |ui: &mut Ui, bx: &mut f32, icon: crate::icons::Icon, tip: &str| -> bool {
-        let r = Rect::from_center_size(pos2(*bx - 11.0, head.center().y), vec2(22.0, 20.0));
+    let head_h = if dock { 28.0 } else { 42.0 };
+    let head = Rect::from_min_size(rect.min, vec2(rect.width(), head_h));
+    let pad_x = if dock { 8.0 } else { 14.0 };
+    // Toolbar: title + shell chip (+ working directory in the tab form). Buttons are laid
+    // out from the right edge; text is clipped so it can never run under the buttons.
+    let title_font = FontId::proportional(if dock { 12.0 } else { 13.5 });
+    let title = t("Terminal");
+    let title_w = ui.painter().layout_no_wrap(title.clone(), title_font.clone(), pal.text).size().x;
+    ui.painter().text(pos2(head.left() + pad_x, head.center().y), Align2::LEFT_CENTER, title, title_font, pal.text);
+    let mut text_right = head.right() - pad_x;
+    // Buttons (right → left)
+    let btn_size = if dock { vec2(22.0, 20.0) } else { vec2(26.0, 24.0) };
+    let mut bx = head.right() - if dock { 4.0 } else { 8.0 };
+    let mut btn = |ui: &mut Ui, bx: &mut f32, icon: crate::icons::Icon, tip: &str, active: bool| -> bool {
+        let r = Rect::from_center_size(pos2(*bx - btn_size.x / 2.0, head.center().y), btn_size);
         let resp = ui.interact(r, ui.id().with(("term-btn", tip)), Sense::click());
-        crate::ui::paint_icon_button(ui, pal, r, &resp, icon, false);
-        *bx -= 24.0;
+        crate::ui::paint_icon_button(ui, pal, r, &resp, icon, active);
+        *bx -= btn_size.x + 2.0;
         resp.on_hover_text(tip).clicked()
     };
     if dock {
         let open_tip = t("Open in editor tab");
-        if btn(ui, &mut bx, crate::icons::Icon::PanelRight, &open_tip) {
+        if btn(ui, &mut bx, crate::icons::Icon::PanelRight, &open_tip, false) {
             app.open_terminal_tab();
         }
-        if btn(ui, &mut bx, crate::icons::Icon::Close, "Close") {
+        if btn(ui, &mut bx, crate::icons::Icon::Close, &t("Close"), false) {
             app.terminal_open = false;
         }
     }
     if running {
-        if btn(ui, &mut bx, crate::icons::Icon::Stop, "Stop") {
+        if btn(ui, &mut bx, crate::icons::Icon::Stop, &t("Stop"), false) {
             app.terminal.stop();
         }
-    } else if btn(ui, &mut bx, crate::icons::Icon::Play, "Start") {
+    } else if btn(ui, &mut bx, crate::icons::Icon::Play, &t("Start"), false) {
         app.terminal_start();
     }
-    if btn(ui, &mut bx, crate::icons::Icon::Trash, "Clear") {
+    if btn(ui, &mut bx, crate::icons::Icon::Trash, &t("Clear"), false) {
         app.terminal.clear();
     }
+    text_right = bx - 6.0;
 
-    // Output + input
-    let input_h = 30.0;
-    let body = Rect::from_min_max(pos2(rect.left() + 6.0, head.bottom()), pos2(rect.right() - 6.0, rect.bottom() - 4.0));
-    let out_rect = Rect::from_min_max(body.min, pos2(body.right(), (body.bottom() - input_h).max(body.top())));
-    ui.scope_builder(UiBuilder::new().max_rect(out_rect), |ui| {
-        egui::ScrollArea::vertical().id_salt("term-out").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            if app.terminal_output.is_empty() {
-                if !running {
-                    ui.label(RichText::new(t("Terminal is not running — press ▶ to start.")).size(11.5).color(pal.muted));
-                }
+    // Shell chip + status dot after the title.
+    let shell_txt = shell_label(&shell);
+    let mut cx = head.left() + pad_x + title_w + 8.0;
+    if !shell_txt.is_empty() {
+        let sw = ui.painter().layout_no_wrap(shell_txt.clone(), FontId::proportional(10.5), pal.text_2).size().x + 14.0;
+        if cx + sw < text_right {
+            let chip = Rect::from_min_size(pos2(cx, head.center().y - 9.0), vec2(sw, 18.0));
+            ui.painter().rect_filled(chip, CornerRadius::same(9), pal.surface_3);
+            ui.painter().text(chip.center(), Align2::CENTER_CENTER, shell_txt, FontId::proportional(10.5), pal.text_2);
+            cx = chip.right() + 8.0;
+        }
+    }
+    // Working directory (tab form only; truncated to the free space before the buttons).
+    if !dock && !cwd.is_empty() && text_right - cx > 40.0 {
+        let shown = crate::ui::truncate_width(ui.painter(), &cwd, FontId::monospace(10.5), text_right - cx - 22.0);
+        let gal = ui.painter().layout_no_wrap(shown, FontId::monospace(10.5), pal.muted);
+        let w = gal.size().x;
+        let x = text_right - w - 4.0;
+        if x > cx {
+            ui.painter().galley(pos2(x, head.center().y - gal.size().y / 2.0), gal, pal.muted);
+            let dot = pos2(x - 10.0, head.center().y);
+            ui.painter().circle_filled(dot, 3.0, if running { pal.success } else { pal.muted });
+        }
+    }
+
+    // Body: [error banner] [output / empty state] [input row].
+    let body = Rect::from_min_max(
+        pos2(rect.left() + if dock { 4.0 } else { 10.0 }, head.bottom()),
+        pos2(rect.right() - if dock { 4.0 } else { 10.0 }, rect.bottom() - if dock { 4.0 } else { 10.0 }),
+    );
+    if body.height() < 24.0 {
+        return;
+    }
+    let mut top = body.top();
+    // Error banner (localized, wrapped inside the body — never painted over the toolbar).
+    if let Some(err) = app.terminal_error.clone() {
+        if !err.is_empty() && body.height() > 70.0 {
+            let er = Rect::from_min_size(pos2(body.left(), top), vec2(body.width(), 24.0));
+            ui.painter().rect_filled(er, CornerRadius::same(6), pal.danger_soft);
+            let shown = crate::ui::truncate_width(ui.painter(), &err, FontId::proportional(11.0), er.width() - 14.0);
+            ui.painter().text(pos2(er.left() + 8.0, er.center().y), Align2::LEFT_CENTER, shown, FontId::proportional(11.0), pal.danger);
+            top = er.bottom() + 4.0;
+        }
+    }
+    let input_h = if dock { 28.0 } else { 36.0 };
+    let in_rect = Rect::from_min_max(pos2(body.left(), body.bottom() - input_h), body.max);
+    let out_rect = Rect::from_min_max(pos2(body.left(), top), pos2(body.right(), (in_rect.top() - 4.0).max(top)));
+    let has_ws = app.root_path.is_some();
+
+    if out_rect.height() > 10.0 {
+        if app.terminal_output.is_empty() && !running {
+            // Friendly empty state instead of a blank void. The compact dock gets a single
+            // line (its toolbar already has the ▶ button); the full tab gets an icon,
+            // explanation and a primary action.
+            if dock {
+                ui.scope_builder(UiBuilder::new().max_rect(out_rect).layout(Layout::top_down(Align::Center)), |ui| {
+                    ui.add_space((out_rect.height() * 0.5 - 10.0).max(2.0));
+                    let msg = if has_ws {
+                        t("Terminal is not running — press ▶ to start.")
+                    } else {
+                        t("Open a workspace first")
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(pal.muted)).wrap());
+                });
             } else {
-                ui.add(egui::Label::new(RichText::new(&app.terminal_output).font(FontId::monospace(11.5)).color(pal.text)).wrap());
+                let mut go_chat = false;
+                let mut start = false;
+                ui.scope_builder(UiBuilder::new().max_rect(out_rect).layout(Layout::top_down(Align::Center)), |ui| {
+                    ui.add_space((out_rect.height() * 0.5 - 78.0).max(8.0));
+                    let (ir, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                    crate::icons::draw(ui.painter(), Rect::from_center_size(ir.center(), vec2(30.0, 30.0)), crate::icons::Icon::Terminal, pal.muted);
+                    ui.add_space(6.0);
+                    let (msg, sub) = if has_ws {
+                        (t("Terminal is not running"), t("Commands are typed below and run in the workspace folder."))
+                    } else {
+                        (t("Open a workspace first"), t("The terminal starts in the workspace folder."))
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(pal.text).strong()).wrap());
+                    ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(pal.muted)).wrap());
+                    ui.add_space(8.0);
+                    if has_ws {
+                        if crate::ui::text_button(ui, pal, &t("Start terminal"), crate::ui::Btn::Primary, true).clicked() {
+                            start = true;
+                        }
+                    } else if crate::ui::text_button(ui, pal, &t("Go to chat"), crate::ui::Btn::Soft, true).clicked() {
+                        go_chat = true;
+                    }
+                });
+                if start {
+                    app.terminal_start();
+                }
+                if go_chat {
+                    app.set_active_tab("agent");
+                    app.ws_popup = true;
+                    app.ws_path_input = app.state.workspace.clone();
+                    app.model_popup = false;
+                    app.ctx_popup = false;
+                }
             }
-        });
-    });
-    let in_top = (body.bottom() - input_h + 2.0).max(body.top());
-    let in_rect = Rect::from_min_max(pos2(body.left(), in_top), body.max);
-    let mut child = ui.new_child(UiBuilder::new().max_rect(in_rect).layout(Layout::left_to_right(Align::Center)));
-    child.label(RichText::new(">").size(12.0).color(pal.primary).strong());
+        } else {
+            ui.scope_builder(UiBuilder::new().max_rect(out_rect), |ui| {
+                egui::ScrollArea::vertical().id_salt("term-out").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                    if !app.terminal_output.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&app.terminal_output).font(FontId::monospace(if dock { 11.5 } else { 12.5 })).color(pal.text)).wrap());
+                    }
+                });
+            });
+        }
+    }
+
+    // Input row inside a rounded field.
+    ui.painter().rect_filled(in_rect, CornerRadius::same(8), pal.surface);
+    ui.painter().rect_stroke(in_rect, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(in_rect.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+    child.label(RichText::new(">").size(12.5).color(pal.primary).strong());
     let resp = child.add(
         egui::TextEdit::singleline(&mut app.terminal_input)
             .frame(false)
-            .font(FontId::monospace(12.0))
+            .font(FontId::monospace(if dock { 12.0 } else { 12.5 }))
             .hint_text(RichText::new(t("Type a command and press Enter (↑/↓ history)")).size(11.5).color(pal.placeholder))
-            .desired_width(in_rect.width() - 24.0),
+            .desired_width(in_rect.width() - 36.0),
     );
     // History navigation
     if resp.has_focus() {

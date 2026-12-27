@@ -102,7 +102,7 @@ fn draw_tile(buf: &mut [u8]) {
     }
 }
 
-fn load_font() -> Result<FontVec, String> {
+pub(crate) fn load_font() -> Result<FontVec, String> {
     for p in FONT_CANDIDATES {
         if let Ok(bytes) = std::fs::read(p) {
             if let Ok(f) = FontVec::try_from_vec(bytes) {

@@ -25,13 +25,30 @@ const NAV_ITEMS: [(SidePanel, Icon, &str, &str); 7] = [
 /// Open a sidebar view (from the nav list or the View menu). Always keeps the
 /// sidebar open (unlike the old activity-rail toggle).
 pub fn open_panel(app: &mut NativeApp, panel: SidePanel, ctx: &egui::Context) {
+    let prev_panel = app.panel;
+    let was_open = app.sidebar_open;
     app.panel = panel;
     app.sidebar_open = true;
     app.settings_open = false;
+    // A tool view gets the whole sidebar: opening one from the Chats view (or from a
+    // collapsed/closed sidebar) folds the Chats list into its bottom bar. Switching between
+    // tool views keeps whatever the user chose; the Chats view expands the list again.
+    if panel == SidePanel::Chats {
+        app.settings.sessions_collapsed = false;
+    } else if !was_open || prev_panel == SidePanel::Chats {
+        app.settings.sessions_collapsed = true;
+    }
     match panel {
         SidePanel::Search => {
-            app.search.pending = true;
-            app.search.last_change = Some(std::time::Instant::now());
+            app.search.focus = true;
+            let empty = app.search.file_results.is_empty()
+                && app.search.symbol_results.is_empty()
+                && app.search.content_results.is_empty()
+                && app.search.session_results.is_empty();
+            if !app.search.query.trim().is_empty() && empty {
+                app.search.pending = true;
+                app.search.last_change = Some(std::time::Instant::now());
+            }
         }
         SidePanel::Changes => {
             app.changes.pending = true;
@@ -73,7 +90,8 @@ fn nav_row(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, active: bool, pr
     let col = if emphasized { pal.primary_ink } else if resp.hovered() { pal.text } else { pal.text_2 };
     icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(18.0, 18.0)), icon, col);
     let text_col = if emphasized { pal.primary_ink } else { pal.text };
-    ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, crate::ui::truncate(label, 24), FontId::proportional(13.5), text_col);
+    let shown = crate::ui::truncate_width(ui.painter(), label, FontId::proportional(13.5), (w - 36.0 - 8.0).max(20.0));
+    ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, shown, FontId::proportional(13.5), text_col);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -116,6 +134,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
             app.panel = SidePanel::Chats;
             app.sidebar_open = true;
             app.settings_open = false;
+            app.settings.sessions_collapsed = false;
             app.save_settings();
         }
         y += 34.0 + 4.0;
@@ -137,31 +156,40 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let footer_h = 28.0_f32;
     let footer_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
 
-    // ---- content: the chats list, or the active tool view above the chats list ----
+    // ---- content (between the nav list and the footer) ----
+    // The Chats section is anchored to the bottom of the content area:
+    //  - collapsed → only its header bar sits at the very bottom, the tool view gets the rest;
+    //  - expanded  → the sessions list grows upward from the bottom;
+    //  - Chats view → the list fills the whole content area (collapsing puts the bar at the bottom).
     let content_rect = Rect::from_min_max(pos2(inner.left(), y + 4.0), pos2(inner.right(), footer_rect.top() - 4.0));
     if content_rect.height() >= 44.0 {
+        let collapsed = app.settings.sessions_collapsed;
+        let bar_h = 30.0_f32;
         if app.panel == SidePanel::Chats {
-            ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
-                draw_sessions(app, ui, content_rect, ctx, true);
+            let chats_rect = if collapsed {
+                Rect::from_min_max(pos2(content_rect.left(), content_rect.bottom() - bar_h), content_rect.max)
+            } else {
+                content_rect
+            };
+            ui.scope_builder(UiBuilder::new().max_rect(chats_rect), |ui| {
+                draw_sessions(app, ui, chats_rect, ctx, true);
             });
         } else {
             let h = content_rect.height();
-            let tool_h = ((h * 0.55).max(120.0)).min((h - 110.0).max(120.0)).min(h - 28.0);
-            let tool_rect = Rect::from_min_max(content_rect.min, pos2(content_rect.right(), content_rect.top() + tool_h.max(24.0)));
-            let sess_rect = Rect::from_min_max(pos2(content_rect.left(), tool_rect.bottom() + 1.0), content_rect.max);
-            ui.painter().rect_filled(
-                Rect::from_min_max(pos2(content_rect.left() + 4.0, tool_rect.bottom()), pos2(content_rect.right() - 4.0, tool_rect.bottom() + 1.0)),
-                0.0,
-                pal.border,
-            );
+            let chats_h = if collapsed { bar_h } else { (h * 0.32).clamp(100.0, 200.0).min((h - 120.0).max(bar_h)) };
+            let chats_rect = Rect::from_min_max(pos2(content_rect.left(), content_rect.bottom() - chats_h), content_rect.max);
+            let tool_rect = Rect::from_min_max(content_rect.min, pos2(content_rect.right(), chats_rect.top() - 1.0));
             ui.scope_builder(UiBuilder::new().max_rect(tool_rect), |ui| {
                 draw_tool(app, ui, tool_rect, ctx);
             });
-            if sess_rect.height() > 24.0 {
-                ui.scope_builder(UiBuilder::new().max_rect(sess_rect), |ui| {
-                    draw_sessions(app, ui, sess_rect, ctx, false);
-                });
-            }
+            ui.painter().rect_filled(
+                Rect::from_min_max(pos2(content_rect.left() + 4.0, chats_rect.top() - 1.0), pos2(content_rect.right() - 4.0, chats_rect.top())),
+                0.0,
+                pal.border,
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(chats_rect), |ui| {
+                draw_sessions(app, ui, chats_rect, ctx, false);
+            });
         }
     }
 
@@ -233,162 +261,198 @@ fn hint_box(pal: &Palette) -> egui::Frame {
     egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(egui::Margin::symmetric(10, 6))
 }
 
-fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> bool {
-    let resp = hint_box(pal).show(ui, |ui| {
-        ui.add(egui::TextEdit::singleline(value).frame(false).hint_text(RichText::new(hint).color(pal.placeholder)).desired_width(f32::INFINITY).font(FontId::proportional(12.0)).text_color(pal.text))
+fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str, focus: &mut bool) -> bool {
+    // Magnifier icon + text field inside one rounded box, like a search field.
+    let mut changed = false;
+    hint_box(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
+            icons::draw(ui.painter(), Rect::from_center_size(ir.center(), vec2(13.0, 13.0)), Icon::Search, pal.muted);
+            let resp = ui.add(
+                egui::TextEdit::singleline(value)
+                    .frame(false)
+                    .hint_text(RichText::new(hint).color(pal.placeholder).size(12.5))
+                    .desired_width(ui.available_width() - 2.0)
+                    .font(FontId::proportional(12.5))
+                    .text_color(pal.text),
+            );
+            if *focus {
+                resp.request_focus();
+                *focus = false;
+            }
+            changed = resp.changed();
+        });
     });
-    resp.inner.changed()
+    changed
 }
 
 fn draw_search(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let tabs = ["Files", "Symbols", "Sessions", "Content"];
-    ui.horizontal_wrapped(|ui| {
-        for (i, label) in tabs.iter().enumerate() {
-            let active = app.search.tab == i;
-            let (rect, resp) = ui.allocate_exact_size(vec2(58.0, 24.0), Sense::click());
-            let bg = if active { pal.selected } else if resp.hovered() { pal.surface_3 } else { Color32::TRANSPARENT };
-            if bg != Color32::TRANSPARENT {
-                ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-            }
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t(label), FontId::proportional(11.5), if active { pal.primary_ink } else { pal.text_2 });
-            if resp.clicked() && app.search.tab != i {
-                app.search.tab = i;
-                app.search.loading = true;
-                app.search.pending = true;
-                app.search.last_change = Some(std::time::Instant::now());
-            }
-        }
-    });
-    ui.add_space(4.0);
-    let hint = match app.search.tab {
-        0 => t("Search files by name…"),
-        1 => t("Search workspace symbols…"),
-        2 => t("Search past sessions…"),
-        _ => t("Search across workspace text files"),
-    };
-    let mut changed = if app.search.tab == 3 {
-        let c = search_input(ui, pal, &mut app.search.content_query, &hint);
-        ui.horizontal(|ui| {
-            let a = ui.checkbox(&mut app.search.case_sensitive, RichText::new("Aa").size(11.0).color(pal.text_2)).changed();
-            let b = ui.checkbox(&mut app.search.regex, RichText::new(".*").size(11.0).color(pal.text_2)).changed();
-            let submit = crate::ui::text_button(ui, pal, &t("Search"), BtnStyle::Soft, true).clicked();
-            c || a || b || submit
-        });
-        c || app.search.case_sensitive || app.search.regex
-    } else {
-        let c = search_input(ui, pal, &mut app.search.query, &hint);
-        if app.search.tab == 2 {
-            ui.horizontal(|ui| {
-                if crate::ui::text_button(ui, pal, &t("Search"), BtnStyle::Soft, true).clicked() {
-                    app.search.pending = true;
-                    app.search.last_change = Some(std::time::Instant::now());
-                }
-            });
-        }
-        c
-    };
-    if app.search.tab == 3 {
-        changed = true; // content search always re-runs when flags change
-    }
+    // One search box for everything: type a keyword, get files, symbols, text content and
+    // past sessions back in priority order (no tabs, no "what do you want to search").
+    let changed = search_input(ui, pal, &mut app.search.query, &t("Search"), &mut app.search.focus);
     if changed {
         app.search.pending = true;
         app.search.last_change = Some(std::time::Instant::now());
     }
-    ui.add_space(4.0);
+    let q = app.search.query.trim().to_string();
+    if q.is_empty() {
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(t("Type to search files, symbols, content and past sessions")).size(11.5).color(pal.muted),
+            )
+            .wrap(),
+        );
+        return;
+    }
+    if app.search.loading {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(t("Searching…")).size(11.5).color(pal.muted));
+        });
+    }
     if let Some(e) = &app.search.error {
-        if !e.is_empty() && (app.search.loading || !app.search.content_results.is_empty() || !app.search.file_results.is_empty() || !app.search.symbol_results.is_empty() || !app.search.session_results.is_empty() || e != "search query must not be empty") {
-            if app.search.tab == 3 && e.contains("must not be empty") {
-                // ignore empty-query message
-            } else {
-                ui.label(RichText::new(e).size(11.5).color(pal.danger));
+        if !e.is_empty() {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(e).size(11.5).color(pal.danger)).wrap());
+        }
+    }
+    let files = app.search.file_results.clone();
+    let symbols = app.search.symbol_results.clone();
+    let contents = app.search.content_results.clone();
+    let sessions = app.search.session_results.clone();
+    let total = files.len() + symbols.len() + contents.len() + sessions.len();
+    if total == 0 {
+        if !app.search.loading {
+            ui.add_space(8.0);
+            ui.label(RichText::new(t("No matches")).size(11.5).color(pal.muted));
+        }
+        return;
+    }
+    ui.add_space(4.0);
+
+    // ---- 1. Files (best-ranked first: exact name, prefix, contains, path, fuzzy) ----
+    if !files.is_empty() {
+        search_section(ui, pal, &t("Files"), files.len());
+        for (i, f) in files.iter().enumerate() {
+            if i >= 20 {
+                search_more(ui, pal, files.len() - 20);
+                break;
+            }
+            let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
+            }
+            icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(13.0, 13.0)), Icon::File, pal.muted);
+            let shown = crate::ui::truncate_width(ui.painter(), &path, FontId::proportional(11.5), rect.width() - 30.0);
+            ui.painter().text(pos2(rect.left() + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, FontId::proportional(11.5), pal.text);
+            if resp.on_hover_text(path.clone()).clicked() {
+                app.open_file(&path);
             }
         }
     }
-    match app.search.tab {
-        0 => {
-            let items = app.search.file_results.clone();
-            if items.is_empty() && !app.search.loading {
-                ui.label(RichText::new(t("No matching files")).size(11.5).color(pal.muted));
+
+    // ---- 2. Symbols ----
+    if !symbols.is_empty() {
+        search_section(ui, pal, &t("Symbols"), symbols.len());
+        for (i, sym) in symbols.iter().enumerate() {
+            if i >= 15 {
+                search_more(ui, pal, symbols.len() - 15);
+                break;
             }
-            for f in items {
-                let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
-                }
-                icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(13.0, 13.0)), Icon::File, pal.muted);
-                ui.painter().text(pos2(rect.left() + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::ui::truncate(&path, 34), FontId::proportional(11.5), pal.text);
-                if resp.on_hover_text(path.clone()).clicked() {
-                    app.open_file(&path);
-                }
+            let name = sym.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let kind = sym.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let path = sym.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let line = sym.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let col = sym.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
             }
-        }
-        1 => {
-            let items = app.search.symbol_results.clone();
-            if items.is_empty() && !app.search.loading {
-                ui.label(RichText::new(crate::i18n::tv("Type at least {n} character to search workspace symbols.", &[("n", "2")])).size(11.5).color(pal.muted));
-            }
-            for s in items {
-                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let kind = s.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let path = s.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let line = s.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                let col = s.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
-                }
-                let kchip = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(26.0, 16.0));
-                ui.painter().rect_filled(kchip, CornerRadius::same(4), pal.primary_soft);
-                ui.painter().text(kchip.center(), egui::Align2::CENTER_CENTER, kind.chars().take(3).collect::<String>(), FontId::proportional(9.0), pal.primary_ink);
-                ui.painter().text(pos2(rect.left() + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::ui::truncate(&name, 18), FontId::proportional(11.5), pal.text);
-                ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, truncate_right(&format!("{path}:{line}"), 22), FontId::proportional(10.0), pal.muted);
-                if resp.on_hover_text(format!("{path}:{line}:{col}")).clicked() {
-                    app.open_file_at(&path, line, col);
-                }
-            }
-        }
-        2 => {
-            let items = app.search.session_results.clone();
-            if items.is_empty() && !app.search.loading {
-                ui.label(RichText::new(t("Search past sessions…")).size(11.5).color(pal.muted));
-            }
-            for h in items {
-                let sid = h.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let snippet = h.get("snippet").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let kind = h.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let resp = ui.add(egui::Button::new(RichText::new(format!("{} · {}", crate::ui::short_id(&sid, 8), crate::ui::truncate(&snippet, 48))).size(11.5).color(pal.text)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(vec2(ui.available_width(), 24.0)));
-                if resp.on_hover_text(format!("{kind} · {sid}")).clicked() {
-                    app.start_session(Some(sid), ctx);
-                }
-            }
-        }
-        _ => {
-            let items = app.search.content_results.clone();
-            if items.is_empty() && !app.search.loading {
-                ui.label(RichText::new(t("No matches")).size(11.5).color(pal.muted));
-            }
-            if app.search.content_truncated {
-                ui.label(RichText::new(format!("… {} · {}", t("truncated"), app.search.content_files_scanned)).size(10.5).color(pal.muted));
-            }
-            for m in items {
-                let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                let col = m.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                let preview = m.get("preview").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
-                }
-                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 10.0), egui::Align2::LEFT_CENTER, crate::ui::truncate(&format!("{path}:{line}:{col}"), 38), FontId::proportional(11.0), pal.primary_ink);
-                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 25.0), egui::Align2::LEFT_CENTER, crate::ui::truncate(&preview, 46), FontId::monospace(10.5), pal.text_2);
-                if resp.on_hover_text(preview).clicked() {
-                    app.open_file_at(&path, line, col);
-                }
+            let kchip = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(26.0, 16.0));
+            ui.painter().rect_filled(kchip, CornerRadius::same(4), pal.primary_soft);
+            ui.painter().text(kchip.center(), egui::Align2::CENTER_CENTER, kind.chars().take(3).collect::<String>(), FontId::proportional(9.0), pal.primary_ink);
+            let loc = format!("{path}:{line}");
+            let loc_w = ui.painter().layout_no_wrap(loc.clone(), FontId::proportional(10.0), pal.muted).size().x;
+            let loc_show = crate::ui::truncate_width(ui.painter(), &loc, FontId::proportional(10.0), (rect.width() * 0.45).max(40.0));
+            let loc_shown_w = ui.painter().layout_no_wrap(loc_show.clone(), FontId::proportional(10.0), pal.muted).size().x;
+            let _ = loc_w;
+            ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, loc_show, FontId::proportional(10.0), pal.muted);
+            let name_max = (rect.width() - 40.0 - loc_shown_w - 14.0).max(24.0);
+            let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(11.5), name_max);
+            ui.painter().text(pos2(rect.left() + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, name_show, FontId::proportional(11.5), pal.text);
+            if resp.on_hover_text(format!("{path}:{line}:{col}")).clicked() {
+                app.open_file_at(&path, line, col);
             }
         }
     }
+
+    // ---- 3. Text content matches ----
+    if !contents.is_empty() {
+        search_section(ui, pal, &t("Content"), contents.len());
+        if app.search.content_truncated {
+            ui.label(RichText::new(format!("… {} · {}", t("truncated"), app.search.content_files_scanned)).size(10.5).color(pal.muted));
+        }
+        for (i, m) in contents.iter().enumerate() {
+            if i >= 40 {
+                search_more(ui, pal, contents.len() - 40);
+                break;
+            }
+            let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let col = m.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let preview = m.get("preview").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
+            }
+            let loc = format!("{path}:{line}:{col}");
+            let loc_show = crate::ui::truncate_width(ui.painter(), &loc, FontId::proportional(11.0), rect.width() - 8.0);
+            ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 10.0), egui::Align2::LEFT_CENTER, loc_show, FontId::proportional(11.0), pal.primary_ink);
+            let prev_show = crate::ui::truncate_width(ui.painter(), &preview, FontId::monospace(10.5), rect.width() - 8.0);
+            ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 25.0), egui::Align2::LEFT_CENTER, prev_show, FontId::monospace(10.5), pal.text_2);
+            if resp.on_hover_text(preview).clicked() {
+                app.open_file_at(&path, line, col);
+            }
+        }
+    }
+
+    // ---- 4. Past sessions ----
+    if !sessions.is_empty() {
+        search_section(ui, pal, &t("Sessions"), sessions.len());
+        for (i, h) in sessions.iter().enumerate() {
+            if i >= 8 {
+                search_more(ui, pal, sessions.len() - 8);
+                break;
+            }
+            let sid = h.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let snippet = h.get("snippet").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let kind = h.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let text = format!("{} · {}", crate::ui::short_id(&sid, 8), crate::ui::truncate(&snippet, 48));
+            let resp = ui.add(egui::Button::new(RichText::new(text).size(11.5).color(pal.text)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(vec2(ui.available_width(), 24.0)));
+            if resp.on_hover_text(format!("{kind} · {sid}")).clicked() {
+                app.start_session(Some(sid), ctx);
+            }
+        }
+    }
+}
+
+/// Section header of the unified search results (label + count).
+fn search_section(ui: &mut Ui, pal: &Palette, label: &str, count: usize) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.5).color(pal.text_2).strong());
+        ui.label(RichText::new(count.to_string()).size(10.5).color(pal.muted));
+    });
+    ui.add_space(2.0);
+}
+
+fn search_more(ui: &mut Ui, pal: &Palette, more: usize) {
+    ui.label(RichText::new(crate::i18n::tv("… {n} more", &[("n", &more.to_string())])).size(10.5).color(pal.muted));
 }
 
 fn truncate_right(s: &str, max_chars: usize) -> String {
@@ -441,7 +505,9 @@ fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         if resp.hovered() {
             ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
         }
-        ui.painter().text(pos2(rect.left() + 4.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::ui::truncate(&path, 26), FontId::proportional(11.5), pal.text);
+        let path_max = (rect.right() - 48.0 - 8.0 - (rect.left() + 4.0)).max(30.0);
+        let path_show = crate::ui::truncate_width(ui.painter(), &path, FontId::proportional(11.5), path_max);
+        ui.painter().text(pos2(rect.left() + 4.0, rect.center().y), egui::Align2::LEFT_CENTER, path_show, FontId::proportional(11.5), pal.text);
         ui.painter().text(pos2(rect.right() - 48.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("+{add}"), FontId::monospace(10.0), pal.success);
         ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("-{del}"), FontId::monospace(10.0), pal.danger);
         let _ = status;
@@ -466,7 +532,9 @@ fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                             ui.painter().rect_filled(r, 0.0, bg);
                         }
                         let sign = match kind { "add" => "+", "del" => "-", _ => " " };
-                        ui.painter().text(pos2(r.left() + 4.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{sign}{}", crate::ui::truncate(text, 56)), FontId::monospace(10.0), fg);
+                        let hunk = format!("{sign}{text}");
+                        let hunk_show = crate::ui::truncate_width(ui.painter(), &hunk, FontId::monospace(10.0), (r.width() - 8.0).max(20.0));
+                        ui.painter().text(pos2(r.left() + 4.0, r.center().y), egui::Align2::LEFT_CENTER, hunk_show, FontId::monospace(10.0), fg);
                     }
                 }
             }
@@ -513,7 +581,9 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
         }
         icons::draw(ui.painter(), Rect::from_center_size(pos2(x + 20.0, rect.center().y), vec2(14.0, 14.0)), if e.is_dir { Icon::Folder } else { Icon::File }, if e.is_dir { pal.primary_ink } else { pal.muted });
         let col = if e.is_dir { pal.text } else { pal.text_2 };
-        ui.painter().text(pos2(x + 31.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::ui::truncate(&e.name, 26), FontId::proportional(12.0), col);
+        let name_max = (rect.right() - 4.0 - (x + 31.0)).max(24.0);
+        let name_show = crate::ui::truncate_width(ui.painter(), &e.name, FontId::proportional(12.0), name_max);
+        ui.painter().text(pos2(x + 31.0, rect.center().y), egui::Align2::LEFT_CENTER, name_show, FontId::proportional(12.0), col);
         let r = resp.on_hover_text(e.path.clone());
         if r.clicked() {
             if e.is_dir {
@@ -530,7 +600,7 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
 
 fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let changed = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"));
+    let changed = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"), &mut false);
     if changed {
         app.search_skills(ctx);
     }
@@ -573,7 +643,7 @@ fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 
 fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let changed = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"));
+    let changed = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"), &mut false);
     if changed {
         app.search_plugins(ctx);
     }
@@ -687,8 +757,8 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 app.settings.sessions_collapsed = !app.settings.sessions_collapsed;
                 app.save_settings();
             }
-            let title = t("Chats");
-            ui.label(RichText::new(title).size(11.0).color(pal.muted).strong());
+            let title = if app.sessions.is_empty() { t("Chats") } else { format!("{} · {}", t("Chats"), app.sessions.len()) };
+            ui.label(RichText::new(title).size(12.0).color(pal.text_2).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::ui::icon_button(ui, pal, Icon::Refresh, 22.0, false, t("Refresh sessions")).clicked() {
                     app.refresh_sessions(ctx);
@@ -726,12 +796,16 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 let dot_col = if active { pal.primary } else if ok { pal.success } else { pal.muted };
                 ui.painter().circle_filled(pos2(rect.left() + 8.0, rect.center().y), 3.0, dot_col);
                 let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
-                ui.painter().text(pos2(rect.left() + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::ui::truncate(&title, 24), FontId::proportional(12.0), if active { pal.text } else { pal.text_2 });
                 let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
-                // Reserve the right edge for the "..." actions button; the
-                // timestamp sits just to its left.
+                // Reserve the right edge for the "..." actions button; the timestamp sits
+                // just to its left and the title is truncated to the pixels that remain
+                // (so long CJK titles never run under the time / button).
                 let more_rect = Rect::from_min_size(pos2(rect.right() - 26.0, rect.center().y - 10.0), vec2(20.0, 20.0));
-                ui.painter().text(pos2(more_rect.left() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, time, FontId::proportional(10.0), pal.muted);
+                ui.painter().text(pos2(more_rect.left() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, time.clone(), FontId::proportional(10.0), pal.muted);
+                let time_w = ui.painter().layout_no_wrap(time, FontId::proportional(10.0), pal.muted).size().x;
+                let title_max = (more_rect.left() - 4.0 - time_w - 6.0 - (rect.left() + 18.0)).max(16.0);
+                let shown = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(12.0), title_max);
+                ui.painter().text(pos2(rect.left() + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, FontId::proportional(12.0), if active { pal.text } else { pal.text_2 });
                 let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
                 crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false);
                 let more = more.on_hover_text(t("Session actions"));

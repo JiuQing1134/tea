@@ -107,13 +107,13 @@ pub struct FileBuf {
     pub jump: Option<(usize, usize)>,
 }
 
+/// Unified sidebar search: one query, four background parts (files, symbols, text
+/// content, past sessions) merged in the UI in priority order.
 #[derive(Default)]
 pub struct SearchState {
-    pub tab: usize,
     pub query: String,
-    pub content_query: String,
-    pub case_sensitive: bool,
-    pub regex: bool,
+    /// Request keyboard focus for the search box on the next frame (used when the panel opens).
+    pub focus: bool,
     pub file_results: Vec<Value>,
     pub symbol_results: Vec<Value>,
     pub session_results: Vec<Value>,
@@ -123,6 +123,8 @@ pub struct SearchState {
     pub indexed: Option<u64>,
     pub error: Option<String>,
     pub loading: bool,
+    /// Background parts still in flight for the current query (0..=4).
+    pub pending_parts: u8,
     pub seq: u64,
     pub last_change: Option<Instant>,
     pub pending: bool,
@@ -396,22 +398,8 @@ pub struct NativeApp {
     pub debug_expr: String,
     pub debug_watch_input: String,
     pub debug_frame: i64,
-    // title-bar menu bar: open menu, per-frame screen rects (title buttons, popup, items)
-    pub menu_open: Option<crate::ui::menu::MenuId>,
-    pub menu_title_rects: Vec<(crate::ui::menu::MenuId, egui::Rect)>,
-    pub menu_popup_rect: Option<egui::Rect>,
-    pub menu_item_hits: Vec<(Option<crate::ui::menu::MenuAction>, egui::Rect)>,
-    /// Last focused widget (a text editor), restored while a menu is open so Edit-menu
-    /// commands (Undo / Cut / Copy / Paste / Select all) act on the editor the user was in.
-    pub last_text_focus: Option<egui::Id>,
-    /// One-shot: restore `last_text_focus` at the start of the next frame (after a menu
-    /// command closed the menu and egui surrendered the editor focus on that click).
-    pub focus_restore: bool,
-    /// Key events queued by Edit-menu commands, injected at the start of the next frame
-    /// (the click that chose the menu item would otherwise clear focus first).
-    pub pending_edit_keys: Vec<egui::Event>,
-    /// Cursor for Go → Next/Previous Problem.
-    pub problem_cursor: usize,
+    /// Screen rect of the title-bar "New chat" pill (for tests / hit checks).
+    pub new_chat_rect: Option<egui::Rect>,
     // popup anchors (per-frame screen rects)
     pub model_anchor: Option<egui::Rect>,
     pub model_popup_rect: Option<egui::Rect>,
@@ -446,7 +434,7 @@ impl NativeApp {
         i18n::set_lang(i18n::detect_lang(&settings.lang));
         theme.palette().install(ctx);
         let (tx, rx) = channel();
-        let side_w = settings.side_w.unwrap_or(212.0).clamp(168.0, 340.0);
+        let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 360.0);
         let right_w = settings.right_w.unwrap_or(280.0).clamp(220.0, 420.0);
         let mut app = Self {
             theme,
@@ -523,14 +511,7 @@ impl NativeApp {
             debug_expr: String::new(),
             debug_watch_input: String::new(),
             debug_frame: 0,
-            menu_open: None,
-            menu_title_rects: Vec::new(),
-            menu_popup_rect: None,
-            menu_item_hits: Vec::new(),
-            last_text_focus: None,
-            focus_restore: false,
-            pending_edit_keys: Vec::new(),
-            problem_cursor: 0,
+            new_chat_rect: None,
             model_anchor: None,
             model_popup_rect: None,
             ws_anchor: None,
@@ -1637,79 +1618,85 @@ impl NativeApp {
                 }
             }
             CliResult::FileSearch { seq, query, result } => {
-                // Search-panel results (Quick Open uses `QuickSearch`). A stale response
-                // must never touch Quick Open state: an in-flight Search-panel request
-                // finishing after Ctrl+P would otherwise overwrite the palette list.
+                // Part of the unified Search panel (Quick Open uses `QuickSearch`).
+                // Stale responses (a newer query was typed) are dropped completely.
                 if self.search.seq != seq {
                     return;
                 }
-                self.search.loading = false;
+                self.finish_search_part();
                 match result {
                     Ok(v) => {
                         let files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         self.search.indexed = v.get("indexed").and_then(|x| x.as_u64());
-                        self.search.error = None;
-                        if self.search.query == query {
+                        if self.search.query.trim() == query {
                             self.search.file_results = files;
                         }
                     }
                     Err(e) => {
-                        self.search.error = Some(e);
+                        if self.search.error.is_none() {
+                            self.search.error = Some(e);
+                        }
                     }
                 }
             }
             CliResult::SymbolSearch { seq, query, result } => {
-                // Search-panel symbol results (Quick Open uses `QuickSearch`).
                 if self.search.seq != seq {
                     return;
                 }
-                self.search.loading = false;
+                self.finish_search_part();
                 match result {
                     Ok(v) => {
                         let syms = v.get("symbols").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                        self.search.indexed = v.get("indexed").and_then(|x| x.as_u64());
-                        self.search.error = None;
-                        if self.search.query == query {
+                        if self.search.indexed.is_none() {
+                            self.search.indexed = v.get("indexed").and_then(|x| x.as_u64());
+                        }
+                        if self.search.query.trim() == query {
                             self.search.symbol_results = syms;
                         }
                     }
                     Err(e) => {
-                        self.search.error = Some(e);
+                        if self.search.error.is_none() {
+                            self.search.error = Some(e);
+                        }
                     }
                 }
             }
             CliResult::ContentSearch { seq, query, result } => {
-                self.search.loading = false;
-                if self.search.seq == seq {
-                    match result {
-                        Ok(v) => {
-                            self.search.content_results = v.get("matches").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                            self.search.content_truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
-                            self.search.content_files_scanned = v.get("files_scanned").and_then(|x| x.as_u64()).unwrap_or(0);
-                            self.search.error = None;
-                        }
-                        Err(e) => {
-                            self.search.content_results.clear();
+                if self.search.seq != seq {
+                    return;
+                }
+                self.finish_search_part();
+                let _ = query;
+                match result {
+                    Ok(v) => {
+                        self.search.content_results = v.get("matches").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.search.content_truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+                        self.search.content_files_scanned = v.get("files_scanned").and_then(|x| x.as_u64()).unwrap_or(0);
+                    }
+                    Err(e) => {
+                        self.search.content_results.clear();
+                        if self.search.error.is_none() {
                             self.search.error = Some(e);
                         }
                     }
-                    let _ = query;
                 }
             }
             CliResult::SessionSearch { seq, query, result } => {
-                self.search.loading = false;
-                if self.search.seq == seq {
-                    match result {
-                        Ok(v) => {
-                            self.search.session_results = v.get("hits").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                            self.search.error = None;
-                        }
-                        Err(e) => {
-                            self.search.session_results.clear();
+                if self.search.seq != seq {
+                    return;
+                }
+                self.finish_search_part();
+                let _ = query;
+                match result {
+                    Ok(v) => {
+                        self.search.session_results = v.get("hits").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    }
+                    Err(e) => {
+                        self.search.session_results.clear();
+                        if self.search.error.is_none() {
                             self.search.error = Some(e);
                         }
                     }
-                    let _ = query;
                 }
             }
             CliResult::GitDiff { scope, result } => {
@@ -1804,61 +1791,84 @@ impl NativeApp {
         }
     }
 
+    /// One background part of the unified search finished: clear `loading` once all
+    /// four parts for the current query have reported.
+    fn finish_search_part(&mut self) {
+        self.search.pending_parts = self.search.pending_parts.saturating_sub(1);
+        self.search.loading = self.search.pending_parts > 0;
+    }
+
     pub fn run_search(&mut self, ctx: &egui::Context) {
         let Some(root) = self.root_path.clone() else { return };
-        let tab = self.search.tab;
         let query = self.search.query.trim().to_string();
-        let cquery = self.search.content_query.trim().to_string();
         self.search.seq += 1;
         let seq = self.search.seq;
-        self.search.loading = true;
+        if query.is_empty() {
+            self.search.file_results.clear();
+            self.search.symbol_results.clear();
+            self.search.content_results.clear();
+            self.search.session_results.clear();
+            self.search.error = None;
+            self.search.pending_parts = 0;
+            self.search.loading = false;
+            return;
+        }
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        match tab {
-            0 => {
-                let idx = self.ensure_file_index(&root);
-                let q = query.clone();
-                rpc::spawn_work(&ctx, tx, move || {
-                    let (files, indexed) = idx.search(&q, 80);
-                    let list: Vec<Value> = files.iter().map(|m| json!({"path": m.path, "score": m.score, "indices": m.matched_indices})).collect();
-                    CliResult::FileSearch { seq, query: q, result: Ok(json!({"files": list, "indexed": indexed})) }
+        // Kick off all four parts with the same sequence number; each result is merged
+        // into its own list and the UI renders them in priority order
+        // (files → symbols → text content → past sessions).
+        self.search.pending_parts = 4;
+        self.search.loading = true;
+        self.search.error = None;
+        self.search.file_results.clear();
+        self.search.symbol_results.clear();
+        self.search.content_results.clear();
+        self.search.session_results.clear();
+        // 1) files: index fuzzy search, re-ranked (exact name > prefix > contains > path > fuzzy)
+        {
+            let idx = self.ensure_file_index(&root);
+            let q = query.clone();
+            rpc::spawn_work(&ctx, tx.clone(), move || {
+                let (files, indexed) = idx.search(&q, 80);
+                let mut list: Vec<Value> = files.iter().map(|m| json!({"path": m.path, "score": m.score, "indices": m.matched_indices})).collect();
+                rank_file_hits(&mut list, &q);
+                CliResult::FileSearch { seq, query: q, result: Ok(json!({"files": list, "indexed": indexed})) }
+            });
+        }
+        // 2) symbols
+        {
+            let sidx = self.ensure_symbol_index(&root);
+            let q = query.clone();
+            rpc::spawn_work(&ctx, tx.clone(), move || {
+                let (syms, indexed) = sidx.search(&q, 40);
+                let mut list: Vec<Value> = syms
+                    .iter()
+                    .map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col}))
+                    .collect();
+                rank_symbol_hits(&mut list, &q);
+                CliResult::SymbolSearch { seq, query: q, result: Ok(json!({"symbols": list, "indexed": indexed})) }
+            });
+        }
+        // 3) text content (case-insensitive literal search across workspace files)
+        {
+            let q = query.clone();
+            let root_c = root.clone();
+            rpc::spawn_work(&ctx, tx.clone(), move || {
+                let res = tessera_workspace::index::search_content(&root_c, &q, false, false, 120).map(|r| {
+                    let matches: Vec<Value> = r.matches.iter().map(|m| json!({"path": m.path, "line": m.line, "col": m.col, "preview": m.preview})).collect();
+                    json!({"matches": matches, "truncated": r.truncated, "files_scanned": r.files_scanned})
                 });
-            }
-            1 => {
-                let sidx = self.ensure_symbol_index(&root);
-                let q = query.clone();
-                rpc::spawn_work(&ctx, tx, move || {
-                    let (syms, indexed) = sidx.search(&q, 50);
-                    let list: Vec<Value> = syms
-                        .iter()
-                        .map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col}))
-                        .collect();
-                    CliResult::SymbolSearch { seq, query: q, result: Ok(json!({"symbols": list, "indexed": indexed})) }
-                });
-            }
-            2 => {
-                let q = query.clone();
-                rpc::spawn_work(&ctx, tx, move || {
-                    let hits = tessera_workspace::sessions::search_sessions(&root, &q, 50);
-                    CliResult::SessionSearch { seq, query: q, result: Ok(json!({"hits": hits})) }
-                });
-            }
-            _ => {
-                let q = cquery.clone();
-                let cs = self.search.case_sensitive;
-                let regex = self.search.regex;
-                rpc::spawn_work(&ctx, tx, move || {
-                    if q.is_empty() {
-                        let r: Result<Value, String> = Ok(json!({"matches": [], "truncated": false, "files_scanned": 0}));
-                        return CliResult::ContentSearch { seq, query: q, result: r };
-                    }
-                    let res = tessera_workspace::index::search_content(&root, &q, cs, regex, 200).map(|r| {
-                        let matches: Vec<Value> = r.matches.iter().map(|m| json!({"path": m.path, "line": m.line, "col": m.col, "preview": m.preview})).collect();
-                        json!({"matches": matches, "truncated": r.truncated, "files_scanned": r.files_scanned})
-                    });
-                    CliResult::ContentSearch { seq, query: q, result: res }
-                });
-            }
+                CliResult::ContentSearch { seq, query: q, result: res }
+            });
+        }
+        // 4) past sessions
+        {
+            let q = query.clone();
+            rpc::spawn_work(&ctx, tx, move || {
+                let hits = tessera_workspace::sessions::search_sessions(&root, &q, 30);
+                CliResult::SessionSearch { seq, query: q, result: Ok(json!({"hits": hits})) }
+            });
         }
     }
 
@@ -2152,7 +2162,7 @@ impl NativeApp {
 
     pub fn terminal_start(&mut self) {
         let Some(root) = self.root_path.clone() else {
-            self.terminal_error = Some("no workspace is open".into());
+            self.terminal_error = Some(t("Open a workspace first — the terminal starts in the workspace folder."));
             return;
         };
         self.terminal_error = None;
@@ -2170,6 +2180,9 @@ impl NativeApp {
         let running = self.terminal.shared.lock().unwrap().running;
         if !running {
             self.terminal_start();
+            if self.terminal_error.is_some() {
+                return;
+            }
         }
         if let Err(e) = self.terminal.write(&format!("{line}\n")) {
             self.terminal_error = Some(e);
@@ -2237,4 +2250,79 @@ pub fn trust_view(root: &Path) -> Value {
             "lsp_enabled": eff.config.lsp_enabled,
         },
     })
+}
+
+// ------------------------------------------------------------------ unified search ranking
+
+/// Relevance tier of a search hit: exact name (0) > name prefix (1) > name contains (2)
+/// > path contains (3) > other fuzzy match (4).
+fn hit_tier(query: &str, name: &str, path: &str) -> u8 {
+    let q = query.to_lowercase();
+    let n = name.to_lowercase();
+    if q.is_empty() {
+        4
+    } else if n == q {
+        0
+    } else if n.starts_with(&q) {
+        1
+    } else if n.contains(&q) {
+        2
+    } else if path.to_lowercase().contains(&q) {
+        3
+    } else {
+        4
+    }
+}
+
+/// Re-rank file hits by [`hit_tier`] (file name, then stem, then path), tie-broken by
+/// the index score (higher first) and then by path length (shorter first).
+fn rank_file_hits(hits: &mut [Value], query: &str) {
+    hits.sort_by_key(|v| {
+        let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        let score = v.get("score").and_then(|x| x.as_i64()).unwrap_or(0);
+        let tier = hit_tier(query, name, path).min(hit_tier(query, stem, path));
+        (tier, -score, path.len())
+    });
+}
+
+/// Re-rank symbol hits by [`hit_tier`] on the symbol name, then by name length.
+fn rank_symbol_hits(hits: &mut [Value], query: &str) {
+    hits.sort_by_key(|v| {
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        (hit_tier(query, name, path), name.chars().count())
+    });
+}
+
+#[cfg(test)]
+mod search_rank_tests {
+    use super::*;
+
+    #[test]
+    fn file_hits_ranked_by_name_then_score() {
+        let mut hits = vec![
+            json!({"path": "src/other.rs", "score": 40}),
+            json!({"path": "src/mailer.rs", "score": 5}),
+            json!({"path": "src/email_list.rs", "score": 30}),
+            json!({"path": "docs/mail.txt", "score": 10}),
+        ];
+        rank_file_hits(&mut hits, "mail");
+        let order: Vec<&str> = hits.iter().map(|v| v["path"].as_str().unwrap()).collect();
+        // exact stem "mail" > stem prefix ("mailer") > name contains ("email_list") > fuzzy-only
+        assert_eq!(order, vec!["docs/mail.txt", "src/mailer.rs", "src/email_list.rs", "src/other.rs"]);
+    }
+
+    #[test]
+    fn symbol_hits_ranked_by_tier_then_length() {
+        let mut hits = vec![
+            json!({"name": "handle_mail", "kind": "fn", "path": "a.rs", "line": 1, "col": 1}),
+            json!({"name": "mailer", "kind": "fn", "path": "a.rs", "line": 2, "col": 1}),
+            json!({"name": "mail", "kind": "fn", "path": "a.rs", "line": 3, "col": 1}),
+        ];
+        rank_symbol_hits(&mut hits, "mail");
+        let order: Vec<&str> = hits.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(order, vec!["mail", "mailer", "handle_mail"]);
+    }
 }

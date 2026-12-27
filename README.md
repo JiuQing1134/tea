@@ -41,16 +41,16 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 
 **全部用 Rust 重写**：eframe / egui + glow（OpenGL）原生渲染。没有 WebView、HTML、CSS、JavaScript、TypeScript 或 React——应用本体只有一个 Rust 二进制（`tessera-native`），通过 JSONL RPC 驱动 `tessera rpc` sidecar。
 
-- **自绘标题栏（跨平台，VS Code 风格）**：Windows / Linux 使用无边框窗口，标题栏完全由应用自己绘制——绿色 Tea 品牌图标、**Tessera 自适应菜单栏**（文件(F) / 编辑(E) / 查看(V) / 转到(G) / 运行(R) / 终端(T) / 帮助(H)，参考 VS Code 顶部但菜单项按 Tessera 功能设计：新建对话 / 打开工作区 / 保存 / 设置 / 退出、撤销 / 重做 / 剪切 / 复制 / 粘贴 / 全选 / 在文件中查找、对话与 7 个侧栏视图、问题 / 终端 / 快速打开、转到文件 / 符号 / 上一·下一个问题、调试命令、关于；窄窗时末尾菜单收进 `…`；打开菜单不抢编辑器焦点）、居中的「命令中心」（显示当前工作区名，点击打开 Quick Open）、右侧布局开关（主侧栏 / 终端 / 右侧栏）与最小化 / 最大化 / 关闭按钮；拖拽移动、双击最大化、窗口边缘缩放全部通过 egui / winit 的跨平台视口命令实现。**不使用 Windows 原生标题栏着色（DWM caption / text / border 等系统设置）**——第二十轮的 `window_theme.rs`、`set_window_theme` 命令与前端调用已全部删除。macOS 保留系统红绿灯（透明覆盖式标题栏）。四套主题（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）同时作用于标题栏与全部界面。
+- **自绘标题栏（跨平台，按 Tessera 自身功能取舍）**：Windows / Linux 使用无边框窗口，标题栏完全由应用自己绘制——左侧绿色 Tea 品牌图标与**「新建对话」主按钮**（侧栏收起或在编辑器标签页时也能一键新建对话）、居中的**「命令中心」**（显示当前工作区名，点击打开 Quick Open，在剩余空间居中）、右侧**布局开关**（右侧栏 / 终端 / 主侧栏）与最小化 / 最大化 / 关闭按钮。不设照抄 VS Code 的菜单栏：功能视图与设置入口留在侧栏，模型 / 工作区 / 上下文留在输入框，编辑与调试用快捷键和各自控件。拖拽移动、双击最大化、窗口边缘缩放全部通过 egui / winit 的跨平台视口命令实现。**不使用 Windows 原生标题栏着色（DWM caption / text / border 等系统设置）**——第二十轮的 `window_theme.rs`、`set_window_theme` 命令与前端调用已全部删除。macOS 保留系统红绿灯（透明覆盖式标题栏）。四套主题（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）同时作用于标题栏与全部界面。
 - **窗口行为**：首次打开按所在显示器**工作区**（扣除任务栏 / Dock）的约 86% 尺寸并居中（Windows 用 `SystemParametersInfo(SPI_GETWORKAREA)` + DPI 换算；其它平台回退到后端居中），聊天输入框不会沉到 Windows 任务栏下面；窗口图标使用应用自带图标；Windows 11 通过 DWM 圆角偏好请求圆角窗口（其它系统由窗口管理器决定）；普通 Z 序（不置顶、不抢前台、不锁定鼠标）。
-- **布局**：**Goose 式单列左侧栏**（不再有窄活动栏）：顶部折叠按钮（◧）→ 导航列表（`新对话` 高亮胶囊 + 搜索 / 更改 / 文件 / 调试 / 技能 / 提示词 / 插件，图标 + 文字，当前视图高亮）→ 下方 `⌄ 对话` 常驻会话列表（打开工具视图时工具视图在导航下方、会话列表仍在其下；标题可折叠 / 展开并记忆状态；侧栏可收起 / 拖拽调宽并记忆宽度）→ 底部 `⚙ 设置` 行与 `● 本地` 连接指示；主列 = 顶栏（标题、会话 chip、标签页）+ 聊天 / 编辑器 / 终端标签页；**终端 dock 位于右侧栏底部**（可拖拽调高，也可作为编辑器标签打开）；右侧栏（Items / Activity：Problems · Events · Output，Problems 点击跳到文件:行）。面板、卡片、输入框、弹窗统一使用圆角与留白；设置卡片标题可点击折叠并记忆折叠状态。
+- **布局**：**Goose 式单列左侧栏**（不再有窄活动栏，默认宽 240px，可拖 184–360）：顶部折叠按钮（◧）→ 导航列表（`新对话` 高亮胶囊 + 搜索 / 更改 / 文件 / 调试 / 技能 / 提示词 / 插件，图标 + 文字，当前视图高亮）→ 工具视图 / 对话区 → 底部 `⚙ 设置` 行与 `● 本地` 连接指示。**工具视图占满**导航下方全部高度；`对话` 固定在内容区最底部（收起只剩底部栏 `› 对话 · N`，展开从底部向上占约 32%；打开工具视图时自动收起到最底部，点底部栏可临时展开，回到对话视图/新建对话时重新展开）。主列 = 顶栏（标题、会话 chip、标签页）+ 聊天 / 编辑器 / 终端标签页；**终端 dock 位于右侧栏底部**（可拖拽调高，也可作为编辑器标签打开）；右侧栏（Items / Activity：Problems · Events · Output，Problems 点击跳到文件:行）。面板、卡片、输入框、弹窗统一使用圆角与留白；设置卡片标题可点击折叠并记忆折叠状态；设置中主题以各主题画布色的**纯色卡片**显示（无圆圈/色环，选中主色描边 + 对勾）。
 - **聊天与 Composer**：流式回答、思考折叠、工具卡（名称 / 状态 / 摘要 / 预览）、Plan 卡、通知、Outcome；每条回答下方用量脚注（输入 / 输出 / 缓存命中% / tok/s / 耗时 / ≈费用 ¥，模型参考价在 `pricing.rs` 维护）；底部一行输入栏：Chat / Task 模式、工作区选择（最近工作区）、上下文用量环 + 弹层（精确总量 / 估算分类：System、Tools、MCP、Skills、Memory、Messages、剩余空间、自动压缩预留 / 「立即压缩」）、子代理 chip（点开列表：任务、状态、模型、步数、耗时、tokens、只读、最近事件）、活动任务 chip（点开 Items）、模型按钮（`厂商 · 模型`，弹层内切换厂商 / 模型 / 请求地址、列已保存服务商、参考价与上下文窗口、应用到此会话、新建对话、管理服务商…）、发送 / 停止。
 - **设置（左侧分类栏 + 右侧内容页）**：外观与语言（四套主题 + 简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch）、模型与 API（服务商档案：名称 / 备注 / 官网 / 接口格式 / 认证方式 / 请求地址 / API Key（掩码显示）/ 默认模型 / 获取模型列表 / 快速填入）、新会话设置（策略、plan_first、verify_gate、上下文窗口、默认厂商 / 模型）、工作区信任与生效配置、Host / 余额 / 当前会话。API Key 只保存在本机 `<配置目录>/providers.json`，通过 sidecar 子进程环境变量传递，不进命令行参数。
 - **编辑器**：Rust 原生文本编辑器（行号、跳转行、`Ctrl+S` 保存、只读截断保护、轻量词法语法高亮：Rust / Python / JS / TS / C / C++ / JSON / Markdown / Office）；行号槽显示断点并支持点击切换（条件断点显示为琥珀色），对应 Debug 面板与 F5 / Shift+F5 / F10 / F11 / Shift+F11 快捷键；Office 结构预览（docx 段落与表格、pptx 幻灯片、xlsx 表格 + 结构校验横幅）。
 - **Debug 面板（DAP）**：Program / Args / Adapter（留空自动推断 debugpy / lldb-dap）与「启动时暂停」；启动 / 停止、暂停 / 继续 / 单步跳过 / 单步进入 / 单步跳出；断点列表（条件编辑、删除、按路径:行:条件添加）；调用栈（点击切换帧并跳到源码，同时刷新 Locals）；Variables；Evaluate；Watch 监视表达式（随 `native-ui.json` 持久化，每次停下自动求值）；多会话切换；断点修改实时同步到活动会话。DAP 会话在独立的调试工作线程中运行（tokio + `tessera-dap`），不阻塞界面。
 - **Quick Open（`Ctrl+P`，`@` 或 `Ctrl+Shift+O` 符号）**：后台线程模糊文件名 + 工作区符号搜索，`↑↓` 选择、Enter 打开、Esc 关闭。
-- **搜索 / Changes / 扩展**：Find in Files（`Ctrl+Shift+F`，Files / Symbols / Sessions / Content 四标签）、Changes 视图（Working / Staged / Branch 的 git diff）、Skills / Plugins 目录（安装 / 移除 / 启用 / 停用）、Prompts（保存提示词一键填入输入框）。
-- **终端**：宿主持有的持久 shell（Windows PowerShell / cmd，Unix sh），行式输入输出，历史 `↑/↓`，清空 / 停止 / 关闭（非 PTY）。
+- **搜索 / Changes / 扩展**：**统一搜索**（`Ctrl+Shift+F` 打开侧栏「搜索」）——只有一个搜索框，输入关键词同时搜索并返回全部结果，按优先级分组：文件（名称精确 > 前缀 > 包含 > 路径包含 > 模糊，再按相关度）→ 符号 → 文本内容（文件:行:列 + 预览）→ 历史会话；各段带数量，过长折叠为 `… 还有 N 条`。Changes 视图（Working / Staged / Branch 的 git diff）、Skills / Plugins 目录（安装 / 移除 / 启用 / 停用）、Prompts（保存提示词一键填入输入框）。
+- **终端**：同一份常驻 shell（Windows PowerShell / cmd，Unix sh，行式输入输出、历史 `↑/↓`，非 PTY）的两种形态，共用输出与历史：**编辑器「终端」标签页**是全宽控制台页（工具栏：终端标题 + shell 标签 + 工作目录 + 状态点 + 清空 / 启动·停止；大输出区；底部圆角命令输入框；未启动时有空状态与「启动终端」按钮，无工作区时引导「前往对话」选工作区）；**右侧栏底部 dock** 是紧凑形态（同一工具栏 + 单行空状态提示）。错误显示在正文顶部提示条（按宽度截断）不会压住按钮；无工作区提示已本地化。
 - **审批**：收到 `approval_request` 弹出模态框（工具、动作、资源、原因、预览），Deny / Deny with feedback / Allow once / Allow for session / Always allow，fail-closed。
 - **性能（本机 release 构建实测）**：启动到窗口可见 **~0.5 s**（旧 Tauri 版 ~1.8 s）；**单进程约 190 MB 工作集**（旧 Tauri 版：主进程 + 6 个 WebView2 进程合计 ~392 MB）；可执行文件 25 MB（旧版 38 MB + WebView2 运行时）；事件驱动重绘（终端运行时仅 160ms 轻量轮询）。
 - **已知局限**：编辑器有轻量词法语法高亮与断点 gutter，但无 LSP 补全 / 跳转；Debug 面板的条件编辑覆盖 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `tessera debug --break PATH:LINE[,hit=…|log=…]` 中可用）；变量只展开一层；Linux 与 macOS 尚未真机验证（仅在 Windows 11 上测试过）。
@@ -128,7 +128,7 @@ TESSERA_BIN=C:/tessera-target/release/tessera.exe C:/tessera-target/release/tess
 
 ```bash
 cargo build --release -p tessera-cli
-cargo test --workspace          # 438 个用例（含 tessera-host 11、tessera-native 22、tessera-xtask 6）
+cargo test --workspace          # 440 个用例（含 tessera-host 11、tessera-native 22、tessera-xtask 8）
 cargo run -p tessera-eval       # 21 个 mock 场景
 ```
 
@@ -138,14 +138,14 @@ cargo run -p tessera-eval       # 21 个 mock 场景
 
 ```bash
 cargo build --release -p tessera-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
-cargo test -p tessera-native                 # 22 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 菜单栏 / 无头 UI 流程
+cargo test -p tessera-native                 # 22 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 统一搜索排序 / 无头 UI 流程
 cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```
 
 - `tessera-native` 通过 `tessera-host` 复用桌面宿主能力（工作区文件读写、`tessera rpc` 参数构建、服务商档案、Office 预览）。
 - 无头 UI 测试（`ui_tests.rs`）用合成的 egui 事件驱动真实 `ui::draw`（标题栏开关、菜单栏打开 / 悬停切换 / Esc / 外部点击 / 文件→设置 / 查看→视图 / 编辑→撤销、Goose 侧栏的导航行与底部设置行、Quick Open、编辑器打开 / 保存、Composer 输入、Debug 面板绘制、断点增删改、会话列表折叠、设置卡片折叠、窄窗 `…` 溢出菜单），**不移动系统鼠标、不抢焦点**；`debug.rs` 单元测试用 `tessera-fake-dap` 跑通启动 → 命中断点 → 帧 / Locals / Watch → Evaluate → 单步 → 实时断点同步 → 终止。
 - 运行数据：主题 / 语言 / 面板宽度 / 最近工作区 / 服务商状态保存在 `<配置目录>/native-ui.json`；服务商档案在 `<配置目录>/providers.json`（与 CLI 共用配置目录，可用 `TESSERA_CONFIG_DIR` 覆盖）。
-- 图标：绿色圆角瓦片 + 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成，exe 资源 / 窗口 / 安装器 / 界面品牌瓦片共用。安装器升级时会清理旧 Tauri 版留下的 `tessera-desktop.exe` / `WebView2Loader.dll` / 旧开始菜单快捷方式，并（重新）创建指向 `tessera-native.exe` 与 `tessera.ico` 的桌面与开始菜单快捷方式——从旧版升级后桌面图标即变为绿色 Tea。
+- 图标：绿色圆角瓦片 + 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成，exe 资源 / 窗口 / 安装器 / 界面品牌瓦片共用。安装器升级时会清理旧 Tauri 版留下的 `tessera-desktop.exe` / `WebView2Loader.dll` / 旧开始菜单快捷方式，并（重新）创建指向 `tessera-native.exe` 与 `tessera.ico` 的桌面与开始菜单快捷方式——从旧版升级后桌面图标即变为绿色 Tea。安装器界面本身也做了绿色主题美化（mint 头部条 + 手写 Tea 品牌位图、渐变欢迎/完成侧栏、本地化欢迎/完成文案、完成页「立即运行 Tessera」+ 仓库链接、HiDPI 清单）；位图由 `cargo xtask make-installer-art` 用 Rust 生成。
 
 ## 项目结构
 
@@ -179,7 +179,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第二十四轮）：Rust workspace **438** 用例（tessera-native 22：新增菜单栏单元测试 2 项 + 无头 UI 流程扩展；含 tessera-host 11、tessera-xtask 6）、`tessera-eval` **21/21**、`cargo xtask release-check` 通过（`RELEASE CHECK PASSED`）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
+- 最近一次全量验证（第二十五轮）：Rust workspace **440** 用例（tessera-native 22：统一搜索排序 2 项 + 无头 UI 流程覆盖标题栏新建对话、工具视图全高/对话底部收起、统一搜索、终端本地化错误；tessera-xtask 8：含安装器位图渲染 2 项；含 tessera-host 11）、`tessera-eval` **21/21**、`cargo xtask release-check` 通过（`RELEASE CHECK PASSED`）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
 - 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。
@@ -188,7 +188,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 - Windows 安装包**未签名**（无证书；可信代码签名按用户要求放弃，不再提供签名脚本）。
 - 桌面终端面板**不是 PTY**（无 ANSI 全屏程序、Ctrl+C、resize）；PowerShell / cmd（Windows）或 sh（Unix）行式管道；终端位于右侧栏底部 dock 或编辑器标签。
-- 原生桌面端 Debug 面板已实现（Program/Args/Adapter、gutter 断点、条件断点、F5/Shift+F5/F10/F11/Shift+F11、调用栈、变量、求值、监视持久化、多会话、断点实时同步）；界面条件编辑只覆盖 `condition`（hitCondition / logMessage 见 `debug` 工具与 CLI）；变量只展开一层；编辑器有轻量词法语法高亮、无 LSP 补全；标题栏菜单支持鼠标操作与快捷键提示，不含键盘方向键导航 / Alt 助记键；Linux 与 macOS 未经真机验证。
+- 原生桌面端 Debug 面板已实现（Program/Args/Adapter、gutter 断点、条件断点、F5/Shift+F5/F10/F11/Shift+F11、调用栈、变量、求值、监视持久化、多会话、断点实时同步）；界面条件编辑只覆盖 `condition`（hitCondition / logMessage 见 `debug` 工具与 CLI）；变量只展开一层；编辑器有轻量词法语法高亮、无 LSP 补全；Linux 与 macOS 未经真机验证。
 - 窄窗口（< 860px）下左右面板以浮层抽屉打开，聊天与输入框保持全宽；最小窗口 1000×640。
 - 确定性自动验证默认开启；LLM verifier 默认关闭（配置 `verifier_model` 或 `verifier_enabled=true` 才启用）。
 - 沙箱：Windows lowbox 只限制写入且默认关闭（opt-in）；macOS Seatbelt 仅单测、未真机验证；Linux bwrap / Landlock 在 WSL 验证；hooks 与桌面终端不走沙箱。

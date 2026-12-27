@@ -204,6 +204,20 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
 /// A settings card with a clickable header that collapses/expands the section.
 /// Returns `true` when the header was clicked (the caller flips the persisted
 /// `collapsed_sections` entry), so the collapse state survives restarts.
+/// Single-line form field with one consistent height (28px, like buttons / combo boxes)
+/// and font across all Settings pages.
+fn text_field(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str, width: f32, mono: bool) -> egui::Response {
+    let font = if mono { FontId::monospace(12.0) } else { FontId::proportional(12.5) };
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(RichText::new(hint).size(12.0).color(pal.placeholder))
+            .desired_width(width)
+            .font(font)
+            .text_color(pal.text)
+            .margin(Margin::symmetric(8, 5)),
+    )
+}
+
 fn section(pal: &Palette, ui: &mut Ui, title: &str, collapsed: bool, add: impl FnOnce(&mut Ui)) -> bool {
     let mut toggled = false;
     egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_XL)).inner_margin(Margin::same(14)).show(ui, |ui| {
@@ -236,21 +250,26 @@ fn appearance(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let mut pick: Option<ThemeId> = None;
     let collapsed_0 = app.settings.collapsed_sections.iter().any(|s| s == "Theme");
     if section(pal, ui, "Theme", collapsed_0, |ui| {
+        // Solid colour chips: each option is filled with that theme's own canvas colour
+        // and text colour (no ring/circle swatch). The active theme gets a primary border
+        // and a small vector check mark.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
             for th in ThemeId::ALL {
                 let p = th.palette();
                 let active = current == th;
-                let (fill, fg, border) = if active { (pal.primary_soft, pal.primary_ink, pal.primary_soft_2) } else { (pal.surface_2, pal.text_2, pal.border) };
-                let btn = egui::Button::new(RichText::new(format!("{}  {}", if active { "●" } else { "○" }, t(th.label_key()))).size(12.5).color(fg))
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(vec2(0.0, 28.0));
+                let border = if active { Stroke::new(2.0_f32, pal.primary) } else { Stroke::new(1.0_f32, pal.border) };
+                let btn = egui::Button::new(RichText::new(t(th.label_key())).size(12.5).color(p.text))
+                    .fill(p.canvas)
+                    .stroke(border)
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(vec2(120.0, 38.0));
                 let resp = ui.add(btn);
-                // colour swatch next to the label
-                let sw = Rect::from_center_size(pos2(resp.rect.left() + 14.0, resp.rect.center().y), vec2(10.0, 10.0));
-                ui.painter().circle_filled(sw.center(), 5.0, p.canvas);
-                ui.painter().circle_stroke(sw.center(), 5.0, Stroke::new(1.5_f32, p.primary));
+                if active {
+                    let c = pos2(resp.rect.right() - 15.0, resp.rect.center().y);
+                    let pts = vec![pos2(c.x - 4.0, c.y), pos2(c.x - 1.0, c.y + 3.0), pos2(c.x + 4.5, c.y - 3.5)];
+                    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8_f32, p.primary)));
+                }
                 if resp.clicked() && !active {
                     pick = Some(th);
                 }
@@ -362,13 +381,13 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let mut copy_requested = false;
     egui::Grid::new("prov-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
         ui.label(RichText::new(t("Name")).size(12.0).color(pal.text_2));
-        ui.add(egui::TextEdit::singleline(&mut draft.name).hint_text(t("e.g. company account")).desired_width(360.0));
+        text_field(ui, pal, &mut draft.name, &t("e.g. company account"), 360.0, false);
         ui.end_row();
         ui.label(RichText::new(t("Note")).size(12.0).color(pal.text_2));
-        ui.add(egui::TextEdit::singleline(&mut draft.note).desired_width(360.0));
+        text_field(ui, pal, &mut draft.note, "", 360.0, false);
         ui.end_row();
         ui.label(RichText::new(t("Website")).size(12.0).color(pal.text_2));
-        ui.add(egui::TextEdit::singleline(&mut draft.website).hint_text("https://…").desired_width(360.0));
+        text_field(ui, pal, &mut draft.website, "https://…", 360.0, false);
         ui.end_row();
         ui.label(RichText::new(t("Upstream format")).size(12.0).color(pal.text_2));
         ui.horizontal(|ui| {
@@ -396,7 +415,7 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             ui.end_row();
         }
         ui.label(RichText::new(t("Request URL")).size(12.0).color(pal.text_2));
-        ui.add(egui::TextEdit::singleline(&mut draft.base_url).hint_text("https://api.example.com/v1").desired_width(360.0).font(FontId::monospace(12.0)));
+        text_field(ui, pal, &mut draft.base_url, "https://api.example.com/v1", 360.0, true);
         ui.end_row();
         ui.label(RichText::new("API Key").size(12.0).color(pal.text_2));
         ui.horizontal(|ui| {
@@ -406,7 +425,13 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             } else {
                 t("sk-…")
             };
-            let te = egui::TextEdit::singleline(&mut draft.api_key).password(!draft.show_key).hint_text(hint).desired_width(250.0).font(FontId::monospace(12.0));
+            let te = egui::TextEdit::singleline(&mut draft.api_key)
+                .password(!draft.show_key)
+                .hint_text(RichText::new(hint).size(12.0).color(pal.placeholder))
+                .desired_width(250.0)
+                .font(FontId::monospace(12.0))
+                .text_color(pal.text)
+                .margin(Margin::symmetric(8, 5));
             ui.add(te);
             if crate::ui::text_button(ui, pal, &t(if draft.show_key { "Hide key" } else { "Show key" }), Btn::Ghost, true).clicked() {
                 draft.show_key = !draft.show_key;
@@ -421,7 +446,7 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.end_row();
         ui.label(RichText::new(t("Default model")).size(12.0).color(pal.text_2));
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut draft.model).desired_width(240.0).font(FontId::monospace(12.0)));
+            text_field(ui, pal, &mut draft.model, "", 240.0, true);
             if crate::ui::text_button(ui, pal, &t("Fetch model list"), Btn::Soft, !draft.models_loading).clicked() {
                 fetch = true;
             }
@@ -542,8 +567,12 @@ fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     };
     let collapsed_6 = app.settings.collapsed_sections.iter().any(|s| s == "Context window");
     if section(pal, ui, "Context window", collapsed_6, |ui| {
-        ui.add(egui::TextEdit::singleline(&mut app.settings.context_window).hint_text(t("auto")).desired_width(160.0).font(FontId::monospace(12.0)));
-        ui.label(RichText::new(t("Optional — used when the composer model field is left empty.")).size(11.0).color(pal.muted));
+        text_field(ui, pal, &mut app.settings.context_window, &t("auto"), 160.0, true);
+        ui.label(
+            RichText::new(t("Optional — override the model's context window in tokens. Leave empty to use the model default."))
+                .size(11.0)
+                .color(pal.muted),
+        );
     }) {
         app.toggle_section("Context window");
     };
@@ -555,7 +584,7 @@ fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
         }
         let cur = app.settings.provider.clone();
         let mut next: Option<String> = None;
-        egui::ComboBox::from_id_salt("sd-provider").selected_text(RichText::new(options.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.clone()).unwrap_or_else(|| cur.clone())).size(12.0).color(pal.text)).width(300.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("sd-provider").selected_text(RichText::new(options.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.clone()).unwrap_or_else(|| cur.clone())).size(12.5).color(pal.text)).height(28.0).width(300.0).show_ui(ui, |ui| {
             for (v, l) in &options {
                 if ui.selectable_label(*v == cur, l).clicked() && *v != cur {
                     next = Some(v.clone());
@@ -567,7 +596,7 @@ fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
         }
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Model")).size(12.0).color(pal.text_2));
-            ui.add(egui::TextEdit::singleline(&mut app.settings.model).desired_width(220.0).font(FontId::monospace(12.0)));
+            text_field(ui, pal, &mut app.settings.model, "", 220.0, true);
         });
         let _ = (pal.surface, Btn::Primary);
     }) {
