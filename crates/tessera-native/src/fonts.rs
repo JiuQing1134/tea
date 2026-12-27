@@ -9,12 +9,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
-const CJK_CANDIDATES: &[(&str, u32)] = &[
-    ("C:/Windows/Fonts/msyh.ttc", 0),
-    ("C:/Windows/Fonts/simhei.ttf", 0),
-    ("C:/Windows/Fonts/Deng.ttf", 0),
-    ("C:/Windows/Fonts/simsun.ttc", 0),
-];
+const CJK_CANDIDATES: &[(&str, u32)] =
+    &[("C:/Windows/Fonts/msyh.ttc", 0), ("C:/Windows/Fonts/simhei.ttf", 0), ("C:/Windows/Fonts/Deng.ttf", 0), ("C:/Windows/Fonts/simsun.ttc", 0)];
 #[cfg(target_os = "macos")]
 const CJK_CANDIDATES: &[(&str, u32)] = &[
     ("/System/Library/Fonts/PingFang.ttc", 0),
@@ -35,11 +31,8 @@ const CJK_CANDIDATES: &[(&str, u32)] = &[
 ];
 
 #[cfg(target_os = "windows")]
-const MONO_CANDIDATES: &[(&str, u32)] = &[
-    ("C:/Windows/Fonts/CascadiaCode.ttf", 0),
-    ("C:/Windows/Fonts/CascadiaMono.ttf", 0),
-    ("C:/Windows/Fonts/consola.ttf", 0),
-];
+const MONO_CANDIDATES: &[(&str, u32)] =
+    &[("C:/Windows/Fonts/CascadiaCode.ttf", 0), ("C:/Windows/Fonts/CascadiaMono.ttf", 0), ("C:/Windows/Fonts/consola.ttf", 0)];
 #[cfg(target_os = "macos")]
 const MONO_CANDIDATES: &[(&str, u32)] = &[("/System/Library/Fonts/Menlo.ttc", 0), ("/System/Library/Fonts/SFNSMono.ttf", 0)];
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -65,20 +58,13 @@ const HANGUL_CANDIDATES: &[(&str, u32)] = &[("C:/Windows/Fonts/malgun.ttf", 0), 
 #[cfg(target_os = "macos")]
 const HANGUL_CANDIDATES: &[(&str, u32)] = &[("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0)];
 #[cfg(all(unix, not(target_os = "macos")))]
-const HANGUL_CANDIDATES: &[(&str, u32)] = &[
-    ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2),
-    ("/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf", 0),
-];
-
+const HANGUL_CANDIDATES: &[(&str, u32)] =
+    &[("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2), ("/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf", 0)];
 
 /// Script / calligraphic fonts for the "Tea" wordmark (artistic English lettering).
 #[cfg(target_os = "windows")]
-const BRAND_CANDIDATES: &[(&str, u32)] = &[
-    ("C:/Windows/Fonts/segoescb.ttf", 0),
-    ("C:/Windows/Fonts/segoesc.ttf", 0),
-    ("C:/Windows/Fonts/Inkfree.ttf", 0),
-    ("C:/Windows/Fonts/georgiai.ttf", 0),
-];
+const BRAND_CANDIDATES: &[(&str, u32)] =
+    &[("C:/Windows/Fonts/segoescb.ttf", 0), ("C:/Windows/Fonts/segoesc.ttf", 0), ("C:/Windows/Fonts/Inkfree.ttf", 0), ("C:/Windows/Fonts/georgiai.ttf", 0)];
 #[cfg(target_os = "macos")]
 const BRAND_CANDIDATES: &[(&str, u32)] = &[
     ("/System/Library/Fonts/Supplemental/Brush Script.ttf", 0),

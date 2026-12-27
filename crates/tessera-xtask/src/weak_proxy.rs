@@ -221,8 +221,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = find_subslice(data, b"\r\n") else { break };
+    while let Some(pos) = find_subslice(data, b"\r\n") {
         let line = String::from_utf8_lossy(&data[..pos]);
         let size_str = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
@@ -298,10 +297,7 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &str) {
         405 => "Method Not Allowed",
         _ => "Error",
     };
-    let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body.as_bytes());
     let _ = stream.flush();
@@ -440,13 +436,13 @@ fn handle_client(mut stream: TcpStream) {
         json!({"id": "chatcmpl-proxy", "object": "chat.completion.chunk", "model": model,
                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
         json!({"id": "chatcmpl-proxy", "object": "chat.completion.chunk", "model": model,
-               "choices": [],
-               "usage": {
-                   "prompt_tokens": usage.get("prompt_tokens").cloned().unwrap_or(json!(0)),
-                   "completion_tokens": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
-                   "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0)),
-                   "prompt_cache_hit_tokens": cached
-               }}),
+        "choices": [],
+        "usage": {
+            "prompt_tokens": usage.get("prompt_tokens").cloned().unwrap_or(json!(0)),
+            "completion_tokens": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
+            "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0)),
+            "prompt_cache_hit_tokens": cached
+        }}),
     ];
     let mut sse = String::new();
     for c in &chunks {

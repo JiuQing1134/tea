@@ -51,13 +51,8 @@ fn parse_breakpoint(spec: &str, base: &Path) -> Result<(PathBuf, tessera_dap::Br
         Some((l, e)) => (l, Some(e.trim()).filter(|e| !e.is_empty())),
         None => (spec, None),
     };
-    let (path, line) = loc
-        .rsplit_once(':')
-        .ok_or_else(|| format!("invalid breakpoint `{spec}` (expected PATH:LINE)"))?;
-    let line: u32 = line
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid line in breakpoint `{spec}` (expected a positive integer)"))?;
+    let (path, line) = loc.rsplit_once(':').ok_or_else(|| format!("invalid breakpoint `{spec}` (expected PATH:LINE)"))?;
+    let line: u32 = line.trim().parse().map_err(|_| format!("invalid line in breakpoint `{spec}` (expected a positive integer)"))?;
     if line == 0 {
         return Err(format!("invalid line 0 in breakpoint `{spec}`"));
     }
@@ -91,7 +86,11 @@ pub async fn run(a: DebugCli) -> anyhow::Result<i32> {
     };
     let program = {
         let p = PathBuf::from(&a.program);
-        if p.is_absolute() { p } else { cwd.join(p) }
+        if p.is_absolute() {
+            p
+        } else {
+            cwd.join(p)
+        }
     };
     if !program.is_file() {
         eprintln!("debug error: program not found: {}", program.display());
@@ -108,24 +107,16 @@ pub async fn run(a: DebugCli) -> anyhow::Result<i32> {
         }
     }
     let timeout = Duration::from_secs(a.timeout_secs.max(1));
-    let summary = match tessera_dap::debug_program_specs(
-        &program,
-        &a.program_args,
-        &breakpoints,
-        a.stop_on_entry,
-        a.adapter.as_deref(),
-        Some(&cwd),
-        &a.evals,
-        timeout,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("debug error: {e}");
-            return Ok(1);
-        }
-    };
+    let summary =
+        match tessera_dap::debug_program_specs(&program, &a.program_args, &breakpoints, a.stop_on_entry, a.adapter.as_deref(), Some(&cwd), &a.evals, timeout)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("debug error: {e}");
+                return Ok(1);
+            }
+        };
     if a.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
@@ -181,10 +172,7 @@ pub async fn run(a: DebugCli) -> anyhow::Result<i32> {
                 }
             }
             _ => {
-                let detail = summary
-                    .pointer("/exited/detail")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("program exited before stopping");
+                let detail = summary.pointer("/exited/detail").and_then(|d| d.as_str()).unwrap_or("program exited before stopping");
                 println!("{detail}");
             }
         }

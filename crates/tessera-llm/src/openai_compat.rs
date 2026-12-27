@@ -1,5 +1,5 @@
 use crate::provider::*;
-use crate::sse::{close_truncated_json, SseReader};
+use crate::sse::{strict_tool_arguments, SseReader};
 use crate::utf8::Utf8Stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -37,32 +37,17 @@ fn emits_wire_user(m: &Message) -> bool {
 /// their reasoning text as `reasoning_content`. Reasoning from earlier turns
 /// (assistant messages before the last user message) is omitted.
 pub fn build_request_with_caps(req: &ModelRequest, caps: &ModelCaps) -> Value {
-    let replay_from = req
-        .messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, m)| emits_wire_user(m))
-        .map(|(i, _)| i + 1)
-        .unwrap_or(0);
+    let replay_from = req.messages.iter().enumerate().rev().find(|(_, m)| emits_wire_user(m)).map(|(i, _)| i + 1).unwrap_or(0);
     let mut messages = Vec::new();
     for (idx, m) in req.messages.iter().enumerate() {
         match m.role {
             Role::System => messages.push(json!({"role": "system", "content": m.text()})),
             Role::User => {
-                let tool_results: Vec<&Block> = m
-                    .content
-                    .iter()
-                    .filter(|b| matches!(b, Block::ToolResult { .. }))
-                    .collect();
+                let tool_results: Vec<&Block> = m.content.iter().filter(|b| matches!(b, Block::ToolResult { .. })).collect();
                 if !tool_results.is_empty() {
                     for b in tool_results {
                         if let Block::ToolResult { call_id, content, .. } = b {
-                            let c = content
-                                .iter()
-                                .filter_map(|x| x.as_text())
-                                .collect::<Vec<_>>()
-                                .join("");
+                            let c = content.iter().filter_map(|x| x.as_text()).collect::<Vec<_>>().join("");
                             messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": c}));
                         }
                     }
@@ -175,7 +160,7 @@ impl OpenAiStreamState {
             if self.finished {
                 return out;
             }
-            out.extend(self.flush_calls());
+            out.extend(self.flush_calls(true));
             out.push(StreamEvent::Finish { reason: FinishReason::Stop, raw: Some("[DONE]".into()) });
             self.finished = true;
             return out;
@@ -192,11 +177,7 @@ impl OpenAiStreamState {
                             out.push(StreamEvent::text(s));
                         }
                     }
-                    if let Some(s) = d
-                        .get("reasoning_content")
-                        .and_then(|x| x.as_str())
-                        .or_else(|| d.get("reasoning").and_then(|x| x.as_str()))
-                    {
+                    if let Some(s) = d.get("reasoning_content").and_then(|x| x.as_str()).or_else(|| d.get("reasoning").and_then(|x| x.as_str())) {
                         if !s.is_empty() {
                             out.push(StreamEvent::ReasoningDelta { text: s.to_string() });
                         }
@@ -227,21 +208,18 @@ impl OpenAiStreamState {
                             }
                             if !entry.started && !entry.name.is_empty() {
                                 entry.started = true;
-                                out.push(StreamEvent::ToolCallStart {
-                                    id: entry.id.clone(),
-                                    name: entry.name.clone(),
-                                });
+                                out.push(StreamEvent::ToolCallStart { id: entry.id.clone(), name: entry.name.clone() });
                             }
                         }
                     }
                 }
                 if let Some(fr) = ch.get("finish_reason").and_then(|x| x.as_str()) {
                     if !fr.is_empty() {
-                        out.extend(self.flush_calls());
-                        out.push(StreamEvent::Finish {
-                            reason: map_finish(fr),
-                            raw: Some(fr.to_string()),
-                        });
+                        // A `length`/filter termination is not permission to
+                        // execute a partially generated tool call.
+                        let allow_calls = !matches!(fr, "length" | "content_filter");
+                        out.extend(self.flush_calls(allow_calls));
+                        out.push(StreamEvent::Finish { reason: map_finish(fr), raw: Some(fr.to_string()) });
                         self.finished = true;
                     }
                 }
@@ -255,20 +233,22 @@ impl OpenAiStreamState {
         if self.finished {
             return Vec::new();
         }
-        let mut out = self.flush_calls();
+        let mut out = self.flush_calls(true);
         out.push(StreamEvent::Finish { reason: FinishReason::Stop, raw: None });
         self.finished = true;
         out
     }
 
-    fn flush_calls(&mut self) -> Vec<StreamEvent> {
+    fn flush_calls(&mut self, allow_calls: bool) -> Vec<StreamEvent> {
         let mut keys: Vec<u64> = self.pending.keys().copied().collect();
         keys.sort_unstable();
         let mut out = Vec::new();
         for k in keys {
             if let Some(p) = self.pending.remove(&k) {
-                let arguments = close_truncated_json(&p.args).unwrap_or_else(|| json!({}));
-                out.push(StreamEvent::tool_call_done(p.id, p.name, arguments));
+                if allow_calls {
+                    let arguments = strict_tool_arguments(&p.args);
+                    out.push(StreamEvent::tool_call_done(p.id, p.name, arguments));
+                }
             }
         }
         out
@@ -286,19 +266,27 @@ fn map_finish(raw: &str) -> FinishReason {
 }
 
 fn parse_usage(u: &Value) -> Usage {
+    let prompt_total = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    let reported_hit =
+        u.get("prompt_cache_hit_tokens").and_then(|x| x.as_u64()).or_else(|| u.pointer("/prompt_tokens_details/cached_tokens").and_then(|x| x.as_u64()));
+    let reported_miss = u.get("prompt_cache_miss_tokens").and_then(|x| x.as_u64());
+
+    // OpenAI/DeepSeek `prompt_tokens` already includes cached and uncached
+    // input. Normalize the canonical Usage fields to be disjoint:
+    //   prompt_total == input_tokens + cache_read_tokens + cache_creation_tokens
+    // OpenAI-compatible cache misses are ordinary uncached input, not cache
+    // creation, so `cache_creation_tokens` stays zero here.
+    let cache_read = match (reported_hit, reported_miss) {
+        (Some(hit), _) => hit.min(prompt_total),
+        (None, Some(miss)) => prompt_total.saturating_sub(miss.min(prompt_total)),
+        (None, None) => 0,
+    };
+    let input_tokens = prompt_total.saturating_sub(cache_read);
     Usage {
-        input_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        input_tokens,
         output_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-        cache_read_tokens: u
-            .get("prompt_cache_hit_tokens")
-            .and_then(|x| x.as_u64())
-            .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens").and_then(|x| x.as_u64()))
-            .unwrap_or(0),
-        cache_creation_tokens: u
-            .get("prompt_cache_miss_tokens")
-            .and_then(|x| x.as_u64())
-            .or_else(|| u.pointer("/prompt_tokens_details/cache_creation_tokens").and_then(|x| x.as_u64()))
-            .unwrap_or(0),
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: 0,
     }
 }
 
@@ -314,6 +302,9 @@ impl OpenAiCompatProvider {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
+            // Never let a redirect downgrade HTTPS to plaintext or move the
+            // bearer credential to another origin implicitly.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self { base_url, api_key: api_key.into(), client }
@@ -321,9 +312,7 @@ impl OpenAiCompatProvider {
 
     pub fn from_env() -> Self {
         let base_url = std::env::var("TESSERA_BASE_URL").unwrap_or_else(|_| "https://api.deepseek.com".into());
-        let api_key = std::env::var("TESSERA_API_KEY")
-            .or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
-            .unwrap_or_default();
+        let api_key = std::env::var("TESSERA_API_KEY").or_else(|_| std::env::var("DEEPSEEK_API_KEY")).unwrap_or_default();
         Self::new(base_url, api_key)
     }
 }
@@ -331,6 +320,7 @@ impl OpenAiCompatProvider {
 #[async_trait]
 impl Provider for OpenAiCompatProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
+        crate::models::validate_base_url(&self.base_url).map_err(LlmError::BadRequest)?;
         let url = format!("{}/chat/completions", self.base_url);
         let caps = self.capabilities(&req.model);
         let body = build_request_with_caps(&req, &caps);
@@ -340,13 +330,7 @@ impl Provider for OpenAiCompatProvider {
         // Race the HTTP connect/response wait against cancellation so Stop
         // takes effect immediately instead of waiting for the response or the
         // client timeout.
-        let send = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .header("content-type", "application/json")
-            .json(&body)
-            .send();
+        let send = self.client.post(&url).bearer_auth(&self.api_key).header("content-type", "application/json").json(&body).send();
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(crate::cancelled_error()),
@@ -424,10 +408,14 @@ impl Provider for OpenAiCompatProvider {
                     done = true;
                 }
             }
-            if !done {
-                for ev in state.finish() {
-                    let _ = tx.send(Ok(ev)).await;
-                }
+            if !done && !state.is_finished() {
+                let _ = tx.send(Err(LlmError::Transport("provider stream ended before finish_reason or [DONE]".into()))).await;
+                return;
+            }
+            if !done && state.is_finished() {
+                // Some OpenAI-compatible relays omit [DONE] after a complete
+                // finish_reason. In that case state.feed_chunk already flushed
+                // the calls and emitted Finish; nothing else is synthesized.
             }
         });
         Ok(stream_from_receiver(rx))
@@ -450,16 +438,8 @@ mod tests {
             messages: vec![
                 Message::system("sys"),
                 Message::user("hi"),
-                Message::assistant(vec![Block::ToolCall {
-                    id: "c1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path": "a"}),
-                }]),
-                Message::user_blocks(vec![Block::ToolResult {
-                    call_id: "c1".into(),
-                    content: vec![Block::text("ok")],
-                    is_error: false,
-                }]),
+                Message::assistant(vec![Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({"path": "a"}) }]),
+                Message::user_blocks(vec![Block::ToolResult { call_id: "c1".into(), content: vec![Block::text("ok")], is_error: false }]),
             ],
             tools: vec![ToolSpec {
                 name: "read".into(),
@@ -489,10 +469,14 @@ mod tests {
         let mut evs = Vec::new();
         evs.extend(st.feed_chunk(r#"{"choices":[{"delta":{"content":"Hel"}}]}"#));
         evs.extend(st.feed_chunk(r#"{"choices":[{"delta":{"content":"lo"}}]}"#));
-        evs.extend(st.feed_chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#));
+        evs.extend(st.feed_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#,
+        ));
         evs.extend(st.feed_chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.txt\"}"}}]}}]}"#));
         evs.extend(st.feed_chunk(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#));
-        evs.extend(st.feed_chunk(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":4}}"#));
+        evs.extend(
+            st.feed_chunk(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":4}}"#),
+        );
         evs.extend(st.feed_chunk("[DONE]"));
 
         let text: String = evs
@@ -504,8 +488,99 @@ mod tests {
             .collect();
         assert_eq!(text, "Hello");
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::ToolCallDone { name, arguments, .. } if name == "read" && arguments["path"] == "a.txt")));
-        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 10 && usage.cache_read_tokens == 6 && usage.cache_creation_tokens == 4)));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            StreamEvent::Usage { usage }
+                if usage.input_tokens == 4
+                    && usage.cache_read_tokens == 6
+                    && usage.cache_creation_tokens == 0
+                    && usage.total_input() == 10
+        )));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::ToolCalls, .. })));
+    }
+
+    #[test]
+    fn malformed_tool_json_is_marked_and_length_drops_partial_calls() {
+        let mut st = OpenAiStreamState::new();
+        let mut evs = Vec::new();
+        evs.extend(st.feed_chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_bad","function":{"name":"write","arguments":"{\"path\":\"a.txt\",\"content\":\"half"}}]}}]}"#));
+        evs.extend(st.feed_chunk(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#));
+        let done = evs
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallDone { arguments, .. } => Some(arguments),
+                _ => None,
+            })
+            .expect("call event");
+        assert!(done.get(crate::sse::INVALID_TOOL_ARGUMENTS_KEY).and_then(Value::as_str).is_some());
+        assert!(done.get("content").is_none(), "partial content must never be executable");
+
+        let mut length = OpenAiStreamState::new();
+        let mut out = Vec::new();
+        out.extend(length.feed_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_cut","function":{"name":"shell","arguments":"{\"command\":\"echo hi"}}]}}]}"#,
+        ));
+        out.extend(length.feed_chunk(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#));
+        assert!(!out.iter().any(|e| matches!(e, StreamEvent::ToolCallDone { .. })));
+        assert!(out.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::Length, .. })));
+    }
+
+    #[tokio::test]
+    async fn unexpected_clean_eof_is_a_retryable_transport_error() {
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}"), "test");
+        let req =
+            ModelRequest { model: "deepseek-flash".into(), messages: vec![Message::user("hi")], tools: vec![], max_output_tokens: None, temperature: None };
+        let mut stream = provider.stream(req, tokio_util::sync::CancellationToken::new()).await.unwrap();
+        assert!(matches!(stream.next().await, Some(Ok(StreamEvent::TextDelta { .. }))));
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, LlmError::Transport(_)), "{err:?}");
+        assert!(err.retryable());
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn openai_usage_fields_are_disjoint_and_sum_to_prompt_tokens() {
+        let deepseek = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 7,
+            "prompt_cache_hit_tokens": 80,
+            "prompt_cache_miss_tokens": 20
+        }));
+        assert_eq!(deepseek.input_tokens, 20);
+        assert_eq!(deepseek.cache_read_tokens, 80);
+        assert_eq!(deepseek.cache_creation_tokens, 0);
+        assert_eq!(deepseek.total_input(), 100);
+
+        let openai = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 65}
+        }));
+        assert_eq!(openai.input_tokens, 35);
+        assert_eq!(openai.cache_read_tokens, 65);
+        assert_eq!(openai.total_input(), 100);
+
+        let only_miss = parse_usage(&json!({
+            "prompt_tokens": 50,
+            "prompt_cache_miss_tokens": 15
+        }));
+        assert_eq!(only_miss.input_tokens, 15);
+        assert_eq!(only_miss.cache_read_tokens, 35);
+        assert_eq!(only_miss.total_input(), 50);
     }
 
     fn reasoning_req(model: &str) -> ModelRequest {
@@ -514,10 +589,7 @@ mod tests {
             messages: vec![
                 Message::system("sys"),
                 Message::user("turn one"),
-                Message::assistant(vec![
-                    Block::Reasoning { text: "old thought".into(), signature: None },
-                    Block::text("old answer"),
-                ]),
+                Message::assistant(vec![Block::Reasoning { text: "old thought".into(), signature: None }, Block::text("old answer")]),
                 Message::user("turn two"),
                 // Intermediate tool-call round within the current turn: the
                 // tool result is a Role::User message carrying only ToolResult
@@ -527,15 +599,8 @@ mod tests {
                     Block::Reasoning { text: " more".into(), signature: None },
                     Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({"path": "a"}) },
                 ]),
-                Message::user_blocks(vec![Block::ToolResult {
-                    call_id: "c1".into(),
-                    content: vec![Block::text("ok")],
-                    is_error: false,
-                }]),
-                Message::assistant(vec![
-                    Block::Reasoning { text: "think 2".into(), signature: None },
-                    Block::text("final"),
-                ]),
+                Message::user_blocks(vec![Block::ToolResult { call_id: "c1".into(), content: vec![Block::text("ok")], is_error: false }]),
+                Message::assistant(vec![Block::Reasoning { text: "think 2".into(), signature: None }, Block::text("final")]),
             ],
             tools: vec![],
             max_output_tokens: Some(256),
@@ -568,17 +633,9 @@ mod tests {
         // Non-DeepSeek OpenAI-compatible models use generic caps (replay off).
         let req = reasoning_req("gpt-4o");
         let body = build_request(&req);
-        assert!(body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m.get("reasoning_content").is_none()));
+        assert!(body["messages"].as_array().unwrap().iter().all(|m| m.get("reasoning_content").is_none()));
         let generic = build_request_with_caps(&reasoning_req("deepseek-reasoner"), &crate::caps::generic_openai_caps());
-        assert!(generic["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m.get("reasoning_content").is_none()));
+        assert!(generic["messages"].as_array().unwrap().iter().all(|m| m.get("reasoning_content").is_none()));
         // DeepSeek caps replay reasoning in the current turn.
         let ds = build_request_with_caps(&reasoning_req("deepseek-chat"), &crate::caps::deepseek_caps());
         assert_eq!(ds["messages"][4]["reasoning_content"], "think 1 more");

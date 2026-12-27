@@ -17,12 +17,7 @@ impl GlobTool {
             return missing_arg_error(&call.id, "glob", "pattern");
         };
         let base = arg_str(&call.arguments, "path").unwrap_or_else(|| ".".to_string());
-        let max_results = call
-            .arguments
-            .get("max_results")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(200)
-            .clamp(1, 5000) as usize;
+        let max_results = call.arguments.get("max_results").and_then(|v| v.as_u64()).unwrap_or(200).clamp(1, 5000) as usize;
         let base_path = ctx.resolve(&base);
         let Ok(cwd_canon) = std::fs::canonicalize(ctx.cwd.as_path()) else {
             return ToolResult::error(&call.id, "workspace root is not accessible");
@@ -46,20 +41,12 @@ impl GlobTool {
         let total = matches.len();
         let truncated = total > max_results;
         matches.truncate(max_results);
-        let mut out = if matches.is_empty() {
-            format!("no files matched pattern `{pattern}` under {base}")
-        } else {
-            matches.join("\n")
-        };
+        let mut out = if matches.is_empty() { format!("no files matched pattern `{pattern}` under {base}") } else { matches.join("\n") };
         if truncated {
-            out.push_str(&format!(
-                "\n[truncated: showing {max_results} of {total} matches; narrow the pattern or path]"
-            ));
+            out.push_str(&format!("\n[truncated: showing {max_results} of {total} matches; narrow the pattern or path]"));
         }
         if walk_truncated {
-            out.push_str(&format!(
-                "\n[walk truncated at {max_walk_files} files; results may be incomplete — narrow the path]"
-            ));
+            out.push_str(&format!("\n[walk truncated at {max_walk_files} files; results may be incomplete — narrow the path]"));
         }
         let mut r = ToolResult::ok(&call.id, out);
         r.truncated = truncated || walk_truncated;
@@ -159,10 +146,7 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 fn match_segments(pat: &[&str], seg: &[&str]) -> bool {
     match (pat.first(), seg.first()) {
         (None, None) => true,
-        (Some(&"**"), _) => {
-            match_segments(&pat[1..], seg)
-                || (!seg.is_empty() && match_segments(pat, &seg[1..]))
-        }
+        (Some(&"**"), _) => match_segments(&pat[1..], seg) || (!seg.is_empty() && match_segments(pat, &seg[1..])),
         (Some(p), Some(s)) => match_segment(p, s) && match_segments(&pat[1..], &seg[1..]),
         _ => false,
     }
@@ -216,21 +200,13 @@ mod tests {
         std::fs::write(dir.join("README.md"), "hi").unwrap();
         std::fs::write(dir.join(".git/config"), "x").unwrap();
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "glob".into(),
-            arguments: json!({"pattern": "**/*.rs"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "glob".into(), arguments: json!({"pattern": "**/*.rs"}) };
         let r = GlobTool.execute(&call, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok);
         assert!(r.preview.contains("src/main.rs"));
         assert!(r.preview.contains("src/lib.rs"));
         assert!(!r.preview.contains("README.md"));
-        let escape = ToolCall {
-            id: "c2".into(),
-            name: "glob".into(),
-            arguments: json!({"pattern": "*.rs", "path": "../../"}),
-        };
+        let escape = ToolCall { id: "c2".into(), name: "glob".into(), arguments: json!({"pattern": "*.rs", "path": "../../"}) };
         let r = GlobTool.execute(&escape, &ctx).await;
         assert!(r.preview.contains("escapes workspace") || r.preview.contains("path not found"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -254,20 +230,14 @@ mod tests {
         let (exact, truncated) = walk_files(&dir, 3);
         assert_eq!(exact.len(), 3, "{exact:?}");
         assert!(!truncated, "exactly max_files files is not a truncated walk");
-        let names: Vec<String> = exact
-            .iter()
-            .map(|p| relative_display(&dir, p))
-            .collect();
+        let names: Vec<String> = exact.iter().map(|p| relative_display(&dir, p)).collect();
         assert_eq!(names, vec!["a.txt", "b.txt", "sub/c.txt"]);
 
         // Cap below the file count: capped, flagged, and still sorted.
         let (capped, truncated) = walk_files(&dir, 2);
         assert_eq!(capped.len(), 2, "{capped:?}");
         assert!(truncated);
-        let names: Vec<String> = capped
-            .iter()
-            .map(|p| relative_display(&dir, p))
-            .collect();
+        let names: Vec<String> = capped.iter().map(|p| relative_display(&dir, p)).collect();
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted, "capped results must still be deterministic");
@@ -288,11 +258,7 @@ mod tests {
         std::fs::write(dir.join("src/b.rs"), "").unwrap();
         std::fs::write(dir.join("src/c.rs"), "").unwrap();
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "glob".into(),
-            arguments: json!({"pattern": "**/*.rs"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "glob".into(), arguments: json!({"pattern": "**/*.rs"}) };
 
         // Generous walk cap: 3 files found, no truncation.
         let full = GlobTool.run(&call, &ctx, 100).await;
@@ -310,11 +276,7 @@ mod tests {
         assert!(capped.preview.contains("src/"), "files found before the cap are still listed: {}", capped.preview);
 
         // Pattern match cap still reported as before (independent of walk cap).
-        let cap1 = ToolCall {
-            id: "c2".into(),
-            name: "glob".into(),
-            arguments: json!({"pattern": "**/*.rs", "max_results": 1}),
-        };
+        let cap1 = ToolCall { id: "c2".into(), name: "glob".into(), arguments: json!({"pattern": "**/*.rs", "max_results": 1}) };
         let r = GlobTool.run(&cap1, &ctx, 100).await;
         assert!(r.truncated, "{}", r.preview);
         assert!(r.preview.contains("showing 1 of 3 matches"), "{}", r.preview);

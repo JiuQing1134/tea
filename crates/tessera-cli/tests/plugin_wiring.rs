@@ -26,10 +26,7 @@ fn temp_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "tessera_cli_it_{name}_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("ws")).unwrap();
@@ -38,17 +35,8 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn run_cli(cwd: &Path, cfg: &Path, args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(bin())
-        .args(args)
-        .current_dir(cwd)
-        .env("TESSERA_CONFIG_DIR", cfg)
-        .output()
-        .expect("run tessera");
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-    )
+    let out = Command::new(bin()).args(args).current_dir(cwd).env("TESSERA_CONFIG_DIR", cfg).output().expect("run tessera");
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
 }
 
 #[test]
@@ -58,7 +46,9 @@ fn plugin_hooks_and_mcp_are_visible_in_doctor_and_mcp_list() {
     let cfg = root.join("cfg");
     let fake = fake_mcp_bin();
     let mcp_entry = match &fake {
-        Some(p) => serde_json::json!({"name": "pfake", "command": p.display().to_string(), "args": [], "timeout_ms": 5000, "pass_env": ["TESSERA_PLUGIN_PASS_ENV_TEST"]}),
+        Some(p) => {
+            serde_json::json!({"name": "pfake", "command": p.display().to_string(), "args": [], "timeout_ms": 5000, "pass_env": ["TESSERA_PLUGIN_PASS_ENV_TEST"]})
+        }
         // Still a structurally valid MCP entry when the fake server binary is
         // not built; `mcp list` would only report it unavailable.
         None => serde_json::json!({"name": "pfake", "command": "tessera-fake-mcp-not-built", "args": []}),
@@ -73,27 +63,14 @@ fn plugin_hooks_and_mcp_are_visible_in_doctor_and_mcp_list() {
         ],
         "mcp": [mcp_entry]
     });
-    std::fs::write(
-        cfg.join("plugins").join("wired").join("plugin.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(cfg.join("plugins").join("wired").join("plugin.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 
     // (1) doctor lists the plugin hook and MCP server with their source.
     let (ok, stdout, stderr) = run_cli(&ws, &cfg, &["doctor"]);
     assert!(ok, "doctor failed: {stderr}");
-    assert!(
-        stdout.contains("plugin hook `pre_tool` (plugin:wired, matcher=shell): exit 2"),
-        "doctor stdout missing plugin hook line:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("plugin hook `turn_end` (plugin:wired): echo done"),
-        "doctor stdout missing plugin turn_end hook:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("plugin mcp server `pfake` (plugin:wired):"),
-        "doctor stdout missing plugin mcp line:\n{stdout}"
-    );
+    assert!(stdout.contains("plugin hook `pre_tool` (plugin:wired, matcher=shell): exit 2"), "doctor stdout missing plugin hook line:\n{stdout}");
+    assert!(stdout.contains("plugin hook `turn_end` (plugin:wired): echo done"), "doctor stdout missing plugin turn_end hook:\n{stdout}");
+    assert!(stdout.contains("plugin mcp server `pfake` (plugin:wired):"), "doctor stdout missing plugin mcp line:\n{stdout}");
     if fake.is_some() {
         assert!(
             stdout.contains("env: baseline only") && stdout.contains("pass_env: TESSERA_PLUGIN_PASS_ENV_TEST"),
@@ -113,11 +90,7 @@ fn plugin_hooks_and_mcp_are_visible_in_doctor_and_mcp_list() {
             .unwrap_or_else(|| panic!("plugin MCP server `pfake` missing from mcp list: {stdout}"));
         assert_eq!(row.get("connected").and_then(|c| c.as_bool()), Some(true), "row: {row}");
         assert_eq!(row.get("inherit_env").and_then(|v| v.as_bool()), Some(false), "row: {row}");
-        assert_eq!(
-            row.get("pass_env").and_then(|v| v.as_array()).map(|a| a.len()),
-            Some(1),
-            "mcp list --json must expose pass_env names: {row}"
-        );
+        assert_eq!(row.get("pass_env").and_then(|v| v.as_array()).map(|a| a.len()), Some(1), "mcp list --json must expose pass_env names: {row}");
         assert!(row.get("env_keys").map(|v| v.is_array()).unwrap_or(false), "row: {row}");
         let tools = row.get("tools").and_then(|t| t.as_array()).expect("tools array");
         assert!(tools.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some("echo")), "tools: {tools:?}");
@@ -135,10 +108,7 @@ fn plugin_hooks_and_mcp_are_visible_in_doctor_and_mcp_list() {
         let (ok, stdout, stderr) = run_cli(&ws, &cfg, &["mcp", "list", "--json"]);
         assert!(ok, "mcp list failed: {stderr}");
         let rows: serde_json::Value = serde_json::from_str(stdout.trim()).expect("mcp list JSON");
-        assert!(
-            rows.as_array().map(|a| a.is_empty()).unwrap_or(true),
-            "disabled plugin MCP server still connected: {stdout}"
-        );
+        assert!(rows.as_array().map(|a| a.is_empty()).unwrap_or(true), "disabled plugin MCP server still connected: {stdout}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -170,19 +140,12 @@ fn plugin_mcp_env_and_cwd_reach_the_server_and_never_leak_values() {
         "description": "plugin env/cwd integration test",
         "mcp": [mcp_entry]
     });
-    std::fs::write(
-        cfg.join("plugins").join("wired").join("plugin.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(cfg.join("plugins").join("wired").join("plugin.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 
     // doctor prints env KEY NAMES and cwd, never the env values.
     let (ok, stdout, stderr) = run_cli(&ws, &cfg, &["doctor"]);
     assert!(ok, "doctor failed: {stderr}");
-    assert!(
-        stdout.contains("plugin mcp server `penv` (plugin:wired):"),
-        "doctor stdout missing plugin mcp line:\n{stdout}"
-    );
+    assert!(stdout.contains("plugin mcp server `penv` (plugin:wired):"), "doctor stdout missing plugin mcp line:\n{stdout}");
     assert!(stdout.contains("env keys: TESSERA_PLUGIN_MODE, TESSERA_PLUGIN_TEST"), "doctor stdout:\n{stdout}");
     assert!(stdout.contains("cwd:"), "doctor stdout:\n{stdout}");
     assert!(!stdout.contains("s3cret-value"), "doctor leaked env value:\n{stdout}");

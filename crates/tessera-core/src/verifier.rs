@@ -48,22 +48,10 @@ pub fn parse_verdict(text: &str) -> Result<VerifyVerdict, String> {
     if end < start {
         return Err("invalid JSON boundaries in verifier response".into());
     }
-    let value: serde_json::Value = serde_json::from_str(&text[start..=end])
-        .map_err(|e| format!("invalid verifier JSON: {e}"))?;
-    let pass = value
-        .get("pass")
-        .and_then(|v| v.as_bool())
-        .ok_or_else(|| "verifier JSON missing boolean `pass`".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text[start..=end]).map_err(|e| format!("invalid verifier JSON: {e}"))?;
+    let pass = value.get("pass").and_then(|v| v.as_bool()).ok_or_else(|| "verifier JSON missing boolean `pass`".to_string())?;
     let strings = |key: &str| -> Vec<String> {
-        value
-            .get(key)
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
+        value.get(key).and_then(|v| v.as_array()).map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
     Ok(VerifyVerdict { pass, failures: strings("failures"), evidence: strings("evidence") })
 }
@@ -83,11 +71,7 @@ impl ProviderVerifier {
 #[async_trait]
 impl Verifier for ProviderVerifier {
     async fn verify(&self, task: &str, final_text: &str, evidence: &[String]) -> VerifyVerdict {
-        let evidence_text = if evidence.is_empty() {
-            "(no harness verify evidence recorded)".to_string()
-        } else {
-            evidence.join("\n")
-        };
+        let evidence_text = if evidence.is_empty() { "(no harness verify evidence recorded)".to_string() } else { evidence.join("\n") };
         let req = ModelRequest {
             model: self.model.clone(),
             messages: vec![
@@ -141,9 +125,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_verifier_parses_verdict() {
-        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockProvider::text(
-            r#"{"pass": true, "failures": [], "evidence": ["verify PASSED"]}"#,
-        )]));
+        let provider: Arc<dyn Provider> =
+            Arc::new(MockProvider::new(vec![MockProvider::text(r#"{"pass": true, "failures": [], "evidence": ["verify PASSED"]}"#)]));
         let verifier = ProviderVerifier::new(provider, "mock-verifier");
         let verdict = verifier.verify("fix bug", "done", &["verify PASSED: 2/2".into()]).await;
         assert!(verdict.pass, "{verdict:?}");
@@ -151,8 +134,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_verifier_fails_closed_on_garbage() {
-        let provider: Arc<dyn Provider> =
-            Arc::new(MockProvider::new(vec![MockProvider::text("looks fine to me")]));
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockProvider::text("looks fine to me")]));
         let verifier = ProviderVerifier::new(provider, "mock-verifier");
         let verdict = verifier.verify("fix bug", "done", &[]).await;
         assert!(!verdict.pass);

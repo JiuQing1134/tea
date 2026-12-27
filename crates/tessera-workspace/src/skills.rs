@@ -159,10 +159,7 @@ fn list_dir_sorted(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     dirs.sort();
     dirs
 }
@@ -171,10 +168,8 @@ fn list_dir_sorted(dir: &Path) -> Vec<PathBuf> {
 /// enabled flag (missing manifest / state entry = enabled).
 fn installed_plugin_dirs(config_dir: &Path) -> Vec<(PathBuf, String, bool)> {
     let plugins_root = config_dir.join("plugins");
-    let state: std::collections::BTreeMap<String, bool> = std::fs::read_to_string(plugins_root.join("state.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let state: std::collections::BTreeMap<String, bool> =
+        std::fs::read_to_string(plugins_root.join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let mut out = Vec::new();
     for dir in list_dir_sorted(&plugins_root) {
         let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
@@ -189,12 +184,7 @@ fn installed_plugin_dirs(config_dir: &Path) -> Vec<(PathBuf, String, bool)> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
-        let name = v
-            .get("name")
-            .and_then(|n| n.as_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or(&dir_name)
-            .to_string();
+        let name = v.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).unwrap_or(&dir_name).to_string();
         let enabled = state.get(&name).copied().unwrap_or(true);
         out.push((dir, name, enabled));
     }
@@ -209,10 +199,7 @@ pub(crate) fn plugin_skill_dirs(plugin_dir: &Path, manifest_skills: &[String]) -
             .iter()
             .filter_map(|rel| {
                 let rel_path = Path::new(rel);
-                let safe = !rel_path.is_absolute()
-                    && rel_path
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)));
+                let safe = !rel_path.is_absolute() && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
                 if !safe {
                     return None;
                 }
@@ -225,10 +212,7 @@ pub(crate) fn plugin_skill_dirs(plugin_dir: &Path, manifest_skills: &[String]) -
             })
             .collect()
     } else {
-        list_dir_sorted(&plugin_dir.join("skills"))
-            .into_iter()
-            .filter(|d| d.join("SKILL.md").is_file())
-            .collect()
+        list_dir_sorted(&plugin_dir.join("skills")).into_iter().filter(|d| d.join("SKILL.md").is_file()).collect()
     }
 }
 
@@ -242,31 +226,17 @@ pub fn list_installed(cwd: &Path, config_dir: &Path) -> Vec<SkillInfo> {
             out.push(info);
         }
     };
-    for (root, origin) in [
-        (cwd.join(".tessera/skills"), ".tessera/skills"),
-        (cwd.join(".claude/skills"), ".claude/skills"),
-    ] {
+    for (root, origin) in [(cwd.join(".tessera/skills"), ".tessera/skills"), (cwd.join(".claude/skills"), ".claude/skills")] {
         for dir in list_dir_sorted(&root) {
             let skill_file = dir.join("SKILL.md");
             let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
             if let Some((name, description)) = read_skill_file(&skill_file, fallback) {
-                push(SkillInfo {
-                    name,
-                    description,
-                    source: "project".into(),
-                    path: Some(skill_file.display().to_string()),
-                    origin: Some(origin.to_string()),
-                });
+                push(SkillInfo { name, description, source: "project".into(), path: Some(skill_file.display().to_string()), origin: Some(origin.to_string()) });
             }
         }
     }
     for dir in list_dir_sorted(&config_dir.join("skills")) {
-        if dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with('.'))
-            .unwrap_or(false)
-        {
+        if dir.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false) {
             continue;
         }
         let skill_file = dir.join("SKILL.md");
@@ -294,13 +264,7 @@ pub fn list_installed(cwd: &Path, config_dir: &Path) -> Vec<SkillInfo> {
             let skill_file = dir.join("SKILL.md");
             let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
             if let Some((name, description)) = read_skill_file(&skill_file, fallback) {
-                push(SkillInfo {
-                    name,
-                    description,
-                    source: "plugin".into(),
-                    path: Some(skill_file.display().to_string()),
-                    origin: Some(plugin_name.clone()),
-                });
+                push(SkillInfo { name, description, source: "plugin".into(), path: Some(skill_file.display().to_string()), origin: Some(plugin_name.clone()) });
             }
         }
     }
@@ -314,11 +278,7 @@ pub fn list_installed(cwd: &Path, config_dir: &Path) -> Vec<SkillInfo> {
 /// bundled catalog (each group sorted by name).
 pub fn search(cwd: &Path, config_dir: &Path, query: &str) -> Vec<CatalogEntry> {
     let installed = list_installed(cwd, config_dir);
-    let tokens: Vec<String> = query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let tokens: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut entries: Vec<(i64, CatalogEntry)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for b in BUNDLED_SKILLS {
@@ -352,11 +312,7 @@ pub fn search(cwd: &Path, config_dir: &Path, query: &str) -> Vec<CatalogEntry> {
             continue;
         }
         let score = score_skill(&tokens, &s.name, &s.description, "");
-        let content = s
-            .path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|c| c.chars().take(32_000).collect());
+        let content = s.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|c| c.chars().take(32_000).collect());
         entries.push((
             score,
             CatalogEntry {
@@ -371,11 +327,7 @@ pub fn search(cwd: &Path, config_dir: &Path, query: &str) -> Vec<CatalogEntry> {
         ));
     }
     if tokens.is_empty() {
-        entries.sort_by(|a, b| {
-            b.1.installed
-                .cmp(&a.1.installed)
-                .then_with(|| a.1.name.cmp(&b.1.name))
-        });
+        entries.sort_by(|a, b| b.1.installed.cmp(&a.1.installed).then_with(|| a.1.name.cmp(&b.1.name)));
     } else {
         entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     }
@@ -423,13 +375,7 @@ fn skill_info_for(config_dir: &Path, name: &str, description: &str, path: &Path)
 ///
 /// Global installed skills live in `<config_dir>/skills/<name>/SKILL.md` and
 /// never overwrite project skills.
-pub fn install(
-    _cwd: &Path,
-    config_dir: &Path,
-    name: Option<&str>,
-    path: Option<&str>,
-    url: Option<&str>,
-) -> Result<SkillInfo, String> {
+pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<&str>, url: Option<&str>) -> Result<SkillInfo, String> {
     let name = name.map(str::trim).filter(|s| !s.is_empty());
     let path = path.map(str::trim).filter(|s| !s.is_empty());
     let url = url.map(str::trim).filter(|s| !s.is_empty());
@@ -443,10 +389,7 @@ pub fn install(
             return Err(format!("invalid skill name `{name}` (use [a-z0-9][a-z0-9_-]*)"));
         }
         let Some(bundled) = BUNDLED_SKILLS.iter().find(|s| s.name == name) else {
-            return Err(format!(
-                "no bundled skill named `{name}` (available: {})",
-                BUNDLED_SKILLS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
-            ));
+            return Err(format!("no bundled skill named `{name}` (available: {})", BUNDLED_SKILLS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")));
         };
         let dir = skills_root.join(name);
         let file = dir.join("SKILL.md");
@@ -483,16 +426,12 @@ pub fn install(
     let tmp = skills_root.join(format!(
         ".tmp-clone-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
     let clone_res = run_git_clone(url, &tmp);
     let result = (|| -> Result<SkillInfo, String> {
         clone_res?;
-        let (skill_file, dir_fallback) = find_skill_md(&tmp)
-            .ok_or_else(|| "repository does not contain a SKILL.md (root or one level deep)".to_string())?;
+        let (skill_file, dir_fallback) = find_skill_md(&tmp).ok_or_else(|| "repository does not contain a SKILL.md (root or one level deep)".to_string())?;
         let content = std::fs::read_to_string(&skill_file).map_err(|e| format!("read SKILL.md: {e}"))?;
         let (skill_name, description) = tessera_context::prompt::parse_skill_md(&content, &dir_fallback);
         if !is_valid_name(&skill_name) {
@@ -515,9 +454,7 @@ pub fn remove(cwd: &Path, config_dir: &Path, name: &str) -> Result<bool, String>
     }
     let dir = config_dir.join("skills").join(name);
     if !dir.is_dir() {
-        let project_only = list_installed(cwd, config_dir)
-            .iter()
-            .any(|s| s.name == name && s.source != "global");
+        let project_only = list_installed(cwd, config_dir).iter().any(|s| s.name == name && s.source != "global");
         if project_only {
             return Err("project skill cannot be removed here".into());
         }
@@ -553,12 +490,7 @@ pub(crate) fn find_skill_md(root: &Path) -> Option<(PathBuf, String)> {
         return Some((direct, fallback));
     }
     for dir in list_dir_sorted(root) {
-        if dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with('.'))
-            .unwrap_or(false)
-        {
+        if dir.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false) {
             continue;
         }
         let file = dir.join("SKILL.md");
@@ -578,10 +510,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tessera_workspace_skills_{name}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -649,11 +578,7 @@ mod tests {
         let cfg = root.join("cfg");
         let src = root.join("my-skill-dir");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(
-            src.join("SKILL.md"),
-            "---\nname: local-skill\ndescription: installed from a folder\n---\n# body\n",
-        )
-        .unwrap();
+        std::fs::write(src.join("SKILL.md"), "---\nname: local-skill\ndescription: installed from a folder\n---\n# body\n").unwrap();
         let info = install(&cwd, &cfg, None, Some(src.to_str().unwrap()), None).unwrap();
         assert_eq!(info.name, "local-skill");
         assert_eq!(info.description, "installed from a folder");
@@ -675,11 +600,7 @@ mod tests {
 
         // Project skill cannot be removed via global remove.
         std::fs::create_dir_all(cwd.join(".tessera/skills/proj")).unwrap();
-        std::fs::write(
-            cwd.join(".tessera/skills/proj/SKILL.md"),
-            "---\nname: proj-skill\ndescription: project skill\n---\n",
-        )
-        .unwrap();
+        std::fs::write(cwd.join(".tessera/skills/proj/SKILL.md"), "---\nname: proj-skill\ndescription: project skill\n---\n").unwrap();
         let err = remove(&cwd, &cfg, "proj-skill").unwrap_err();
         assert!(err.contains("project skill cannot be removed here"), "{err}");
         let list = list_installed(&cwd, &cfg);

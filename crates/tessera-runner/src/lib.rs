@@ -55,42 +55,24 @@ impl VerifyPlan {
 }
 
 fn cmd(name: &str, kind: VerifyKind, program: &str, args: &[&str]) -> VerifyCommand {
-    VerifyCommand {
-        name: name.to_string(),
-        kind,
-        program: program.to_string(),
-        args: args.iter().map(|s| s.to_string()).collect(),
-    }
+    VerifyCommand { name: name.to_string(), kind, program: program.to_string(), args: args.iter().map(|s| s.to_string()).collect() }
 }
 
 pub fn detect_project(root: &Path) -> ProjectKind {
     if root.join("Cargo.toml").is_file() {
         return ProjectKind::Rust;
     }
-    if ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini"]
-        .iter()
-        .any(|f| root.join(f).is_file())
-    {
+    if ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini"].iter().any(|f| root.join(f).is_file()) {
         return ProjectKind::Python;
     }
-    if ["CMakeLists.txt", "Makefile", "makefile", "compile_commands.json", "meson.build"]
-        .iter()
-        .any(|f| root.join(f).is_file())
-    {
+    if ["CMakeLists.txt", "Makefile", "makefile", "compile_commands.json", "meson.build"].iter().any(|f| root.join(f).is_file()) {
         return ProjectKind::Cpp;
     }
     ProjectKind::Unknown
 }
 
 fn python_executable(root: &Path) -> String {
-    let candidates = [
-        ".venv/Scripts/python.exe",
-        ".venv/bin/python",
-        ".venv/bin/python3",
-        "venv/Scripts/python.exe",
-        "venv/bin/python",
-        "venv/bin/python3",
-    ];
+    let candidates = [".venv/Scripts/python.exe", ".venv/bin/python", ".venv/bin/python3", "venv/Scripts/python.exe", "venv/bin/python", "venv/bin/python3"];
     for rel in candidates {
         let p = root.join(rel);
         if p.is_file() {
@@ -129,30 +111,13 @@ fn cpp_plan(root: &Path) -> VerifyPlan {
         let build_dir = "build";
         let cache = root.join(build_dir).join("CMakeCache.txt");
         if !cache.is_file() {
-            commands.push(cmd(
-                "configure",
-                VerifyKind::Build,
-                "cmake",
-                &["-S", ".", "-B", build_dir],
-            ));
+            commands.push(cmd("configure", VerifyKind::Build, "cmake", &["-S", ".", "-B", build_dir]));
         }
-        commands.push(cmd(
-            "build",
-            VerifyKind::Build,
-            "cmake",
-            &["--build", build_dir],
-        ));
+        commands.push(cmd("build", VerifyKind::Build, "cmake", &["--build", build_dir]));
         let ctest_file = root.join(build_dir).join("CTestTestfile.cmake");
-        let enable_testing = std::fs::read_to_string(root.join("CMakeLists.txt"))
-            .map(|s| s.contains("enable_testing") || s.contains("CTest"))
-            .unwrap_or(false);
+        let enable_testing = std::fs::read_to_string(root.join("CMakeLists.txt")).map(|s| s.contains("enable_testing") || s.contains("CTest")).unwrap_or(false);
         if ctest_file.is_file() || enable_testing {
-            commands.push(cmd(
-                "test",
-                VerifyKind::Test,
-                "ctest",
-                &["--test-dir", build_dir, "--output-on-failure"],
-            ));
+            commands.push(cmd("test", VerifyKind::Test, "ctest", &["--test-dir", build_dir, "--output-on-failure"]));
         } else {
             notes.push("CMake project has no tests configured (ctest skipped)".into());
         }
@@ -172,12 +137,7 @@ pub fn detect_verify_plan(root: &Path) -> VerifyPlan {
     match detect_project(root) {
         ProjectKind::Rust => {
             let commands = vec![
-                cmd(
-                    "check",
-                    VerifyKind::Build,
-                    "cargo",
-                    &["check", "--workspace", "--all-targets"],
-                ),
+                cmd("check", VerifyKind::Build, "cargo", &["check", "--workspace", "--all-targets"]),
                 cmd("test", VerifyKind::Test, "cargo", &["test", "--workspace"]),
             ];
             let mut notes = Vec::new();
@@ -193,12 +153,7 @@ pub fn detect_verify_plan(root: &Path) -> VerifyPlan {
             if py_uses_pytest(root) {
                 commands.push(cmd("pytest", VerifyKind::Test, &py, &["-m", "pytest", "-q"]));
             } else {
-                commands.push(cmd(
-                    "unittest",
-                    VerifyKind::Test,
-                    &py,
-                    &["-m", "unittest", "discover", "-v"],
-                ));
+                commands.push(cmd("unittest", VerifyKind::Test, &py, &["-m", "unittest", "discover", "-v"]));
                 notes.push("no pytest config detected; using unittest discover".into());
             }
             if py == "python" || py == "python3" {
@@ -210,9 +165,7 @@ pub fn detect_verify_plan(root: &Path) -> VerifyPlan {
         ProjectKind::Unknown => VerifyPlan {
             language: "unknown".into(),
             commands: Vec::new(),
-            notes: vec![
-                "no project detected (Cargo.toml / pyproject.toml / CMakeLists.txt / Makefile)".into(),
-            ],
+            notes: vec!["no project detected (Cargo.toml / pyproject.toml / CMakeLists.txt / Makefile)".into()],
         },
     }
 }
@@ -227,10 +180,7 @@ pub fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let mut names = Vec::new();
     let lower = bin.to_ascii_lowercase();
-    let has_ext = lower.ends_with(".exe")
-        || lower.ends_with(".cmd")
-        || lower.ends_with(".bat")
-        || lower.ends_with(".com");
+    let has_ext = lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".com");
     if cfg!(windows) {
         if has_ext {
             names.push(bin.to_string());

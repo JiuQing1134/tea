@@ -36,11 +36,7 @@ impl FakeHttp {
             .expect("fake server startup timeout")
             .expect("read startup line")
             .expect("startup line present");
-        let addr = line
-            .strip_prefix("LISTENING ")
-            .unwrap_or_else(|| panic!("unexpected startup line: {line:?}"))
-            .trim()
-            .to_string();
+        let addr = line.strip_prefix("LISTENING ").unwrap_or_else(|| panic!("unexpected startup line: {line:?}")).trim().to_string();
         FakeHttp { child, url: format!("http://{addr}/mcp") }
     }
 
@@ -73,16 +69,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-const PRE_TRIGGER_TOOLS: [&str; 8] = [
-    "echo",
-    "fail",
-    "slow",
-    "was_ping_answered",
-    "die",
-    "trigger_list_changed",
-    "drop_session",
-    "big",
-];
+const PRE_TRIGGER_TOOLS: [&str; 8] = ["echo", "fail", "slow", "was_ping_answered", "die", "trigger_list_changed", "drop_session", "big"];
 
 async fn wait_until<F: FnMut() -> bool>(mut cond: F, timeout: Duration, label: &str) {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -105,14 +92,8 @@ async fn http_connect_json_sse_calls_and_shutdown() {
     let tools = session.tools();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, PRE_TRIGGER_TOOLS, "paginated tools/list over HTTP");
-    assert_eq!(
-        session.server_info.as_ref().and_then(|v| v.get("name")).and_then(|v| v.as_str()),
-        Some("fake-mcp")
-    );
-    assert!(
-        session.client.restart_count() == 0,
-        "no re-init should be needed for a healthy HTTP session"
-    );
+    assert_eq!(session.server_info.as_ref().and_then(|v| v.get("name")).and_then(|v| v.as_str()), Some("fake-mcp"));
+    assert!(session.client.restart_count() == 0, "no re-init should be needed for a healthy HTTP session");
 
     // `echo` is answered as application/json; the other calls as SSE streams.
     assert_eq!(session.client.call_tool("echo", json!({"text": "hi"})).await.unwrap(), "echo: hi");
@@ -157,10 +138,7 @@ async fn http_connect_json_sse_calls_and_shutdown() {
 #[tokio::test]
 async fn http_without_oauth_config_reports_401_clearly() {
     let server = FakeHttp::start(true).await;
-    let err = McpSession::connect(&server.cfg("locked", 1500, None))
-        .await
-        .err()
-        .expect("401 without oauth config must fail");
+    let err = McpSession::connect(&server.cfg("locked", 1500, None)).await.err().expect("401 without oauth config must fail");
     assert!(err.contains("requires authorization") && err.contains("HTTP 401"), "{err}");
     assert!(err.contains("WWW-Authenticate") && err.contains("resource_metadata"), "{err}");
     server.stop().await;
@@ -215,12 +193,7 @@ async fn http_tools_list_changed_hot_updates_shared_registry() {
     assert!(msg.contains("list_changed triggered"), "{msg}");
 
     let reg_probe = reg.clone();
-    wait_until(
-        move || reg_probe.get("mcp__web__late_tool").is_some(),
-        Duration::from_secs(3),
-        "late_tool to be hot-registered",
-    )
-    .await;
+    wait_until(move || reg_probe.get("mcp__web__late_tool").is_some(), Duration::from_secs(3), "late_tool to be hot-registered").await;
     let names = session.tools();
     assert!(names.iter().any(|t| t.name == "late_tool"), "{names:?}");
     assert!(names.iter().any(|t| t.name == "echo"), "existing tools remain");
@@ -268,12 +241,7 @@ async fn stdio_tools_list_changed_hot_updates_shared_registry() {
     let msg = session.client.call_tool("trigger_list_changed", json!({})).await.unwrap();
     assert_eq!(msg, "list_changed sent");
     let reg_probe = reg.clone();
-    wait_until(
-        move || reg_probe.get("mcp__sfa__late_tool").is_some(),
-        Duration::from_secs(3),
-        "late_tool to be hot-registered (stdio)",
-    )
-    .await;
+    wait_until(move || reg_probe.get("mcp__sfa__late_tool").is_some(), Duration::from_secs(3), "late_tool to be hot-registered (stdio)").await;
     assert!(session.tools().iter().any(|t| t.name == "late_tool"));
     session.shutdown().await;
     drop(session);
@@ -290,10 +258,7 @@ fn simulated_browser(counter: Arc<AtomicUsize>) -> Opener {
         let url = url.to_string();
         // Simulated browser: follow the 302 from /authorize to the localhost callback.
         tokio::spawn(async move {
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .build()
-                .expect("browser http client");
+            let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(5)).build().expect("browser http client");
             let _ = client.get(&url).send().await;
         });
     })
@@ -319,18 +284,12 @@ async fn oauth_http_connect_caches_token_and_refreshes_without_browser() {
 
     // 1) First connect: 401 → metadata discovery → dynamic registration →
     //    PKCE authorize (simulated browser) → token exchange → cached.
-    let session = McpSession::connect_with_opener(&cfg, opener.clone())
-        .await
-        .expect("oauth connect must succeed");
+    let session = McpSession::connect_with_opener(&cfg, opener.clone()).await.expect("oauth connect must succeed");
     assert_eq!(opens.load(Ordering::SeqCst), 1, "interactive authorization must run exactly once");
     let tools = session.tools();
     assert_eq!(tools.len(), PRE_TRIGGER_TOOLS.len());
-    assert_eq!(
-        session.client.call_tool("echo", json!({"text": "oauth"})).await.unwrap(),
-        "echo: oauth"
-    );
-    let token_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&token_file).expect("token file written")).unwrap();
+    assert_eq!(session.client.call_tool("echo", json!({"text": "oauth"})).await.unwrap(), "echo: oauth");
+    let token_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&token_file).expect("token file written")).unwrap();
     let first_access = token_json["access_token"].as_str().expect("access_token").to_string();
     assert!(token_json["refresh_token"].as_str().is_some(), "refresh_token cached: {token_json}");
     assert!(token_json["expires_at"].as_u64().unwrap_or(0) > unix_now() + 60, "{token_json}");
@@ -338,28 +297,18 @@ async fn oauth_http_connect_caches_token_and_refreshes_without_browser() {
     session.shutdown().await;
 
     // 2) Second connect: cached valid token reused — the browser is NOT opened.
-    let session2 = McpSession::connect_with_opener(&cfg, opener.clone())
-        .await
-        .expect("second oauth connect (cached token)");
+    let session2 = McpSession::connect_with_opener(&cfg, opener.clone()).await.expect("second oauth connect (cached token)");
     assert_eq!(opens.load(Ordering::SeqCst), 1, "cached token must not trigger the browser flow");
-    assert_eq!(
-        session2.client.call_tool("echo", json!({"text": "cached"})).await.unwrap(),
-        "echo: cached"
-    );
+    assert_eq!(session2.client.call_tool("echo", json!({"text": "cached"})).await.unwrap(), "echo: cached");
     session2.shutdown().await;
 
     // 3) Expired token: refreshed with the cached refresh_token — still no browser.
     let mut expired: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&token_file).unwrap()).unwrap();
     expired["expires_at"] = json!(1);
     std::fs::write(&token_file, serde_json::to_string_pretty(&expired).unwrap()).unwrap();
-    let session3 = McpSession::connect_with_opener(&cfg, opener.clone())
-        .await
-        .expect("oauth connect after token expiry (refresh)");
+    let session3 = McpSession::connect_with_opener(&cfg, opener.clone()).await.expect("oauth connect after token expiry (refresh)");
     assert_eq!(opens.load(Ordering::SeqCst), 1, "refresh must not open the browser");
-    assert_eq!(
-        session3.client.call_tool("echo", json!({"text": "refreshed"})).await.unwrap(),
-        "echo: refreshed"
-    );
+    assert_eq!(session3.client.call_tool("echo", json!({"text": "refreshed"})).await.unwrap(), "echo: refreshed");
     let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&token_file).unwrap()).unwrap();
     let new_access = after["access_token"].as_str().expect("new access_token").to_string();
     assert_ne!(new_access, first_access, "refresh must rotate the access token");

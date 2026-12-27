@@ -146,8 +146,14 @@ pub enum LaunchPlan {
 /// `--die-with-parent`. Pure function (unit-testable on any host); the shell
 /// tool uses it on Linux when `bwrap` is on PATH.
 pub fn bwrap_launch(command: &str, workspace: &std::path::Path) -> LaunchPlan {
+    bwrap_launch_argv("sh", &["-c".to_string(), command.to_string()], workspace)
+}
+
+/// Build a bubblewrap launch plan for an already-tokenized program and args.
+/// `verify` uses this path so its commands never need an extra shell round-trip.
+pub fn bwrap_launch_argv(program: &str, program_args: &[String], workspace: &std::path::Path) -> LaunchPlan {
     let ws = workspace.to_string_lossy().to_string();
-    let args = vec![
+    let mut args = vec![
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
         "--unshare-pid".to_string(),
@@ -166,10 +172,9 @@ pub fn bwrap_launch(command: &str, workspace: &std::path::Path) -> LaunchPlan {
         "--chdir".to_string(),
         ws,
         "--".to_string(),
-        "sh".to_string(),
-        "-c".to_string(),
-        command.to_string(),
+        program.to_string(),
     ];
+    args.extend(program_args.iter().cloned());
     LaunchPlan::Wrapped { program: "bwrap".to_string(), args }
 }
 
@@ -179,11 +184,7 @@ pub fn bwrap_launch(command: &str, workspace: &std::path::Path) -> LaunchPlan {
 #[cfg(target_os = "linux")]
 pub fn landlock_supported() -> bool {
     use landlock::{AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, ABI};
-    Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::from_read(ABI::V1))
-        .and_then(|r| r.create())
-        .is_ok()
+    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_read(ABI::V1)).and_then(|r| r.create()).is_ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -216,14 +217,7 @@ pub fn landlock_restrict_fs(workspace: &std::path::Path) -> std::io::Result<()> 
             rw_paths.push(pb);
         }
     }
-    let dev_paths: Vec<&str> = vec![
-        "/dev/null",
-        "/dev/zero",
-        "/dev/full",
-        "/dev/urandom",
-        "/dev/random",
-        "/dev/tty",
-    ];
+    let dev_paths: Vec<&str> = vec!["/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random", "/dev/tty"];
 
     let ruleset = Ruleset::default()
         .handle_access(all)
@@ -247,10 +241,7 @@ pub fn landlock_restrict_fs(workspace: &std::path::Path) -> std::io::Result<()> 
 
 #[cfg(not(target_os = "linux"))]
 pub fn landlock_restrict_fs(_workspace: &std::path::Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "Landlock is only available on Linux",
-    ))
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Landlock is only available on Linux"))
 }
 
 /// Escape a path for embedding inside an SBPL double-quoted string literal.
@@ -317,7 +308,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Decode hex produced by [`hex_encode`] (either case).
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let nib = |c: u8| -> Option<u8> {
@@ -329,7 +320,7 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((nib(pair[0])? << 4) | nib(pair[1])?);
     }
     Some(out)
@@ -388,7 +379,7 @@ where
     I: IntoIterator<Item = std::ffi::OsString>,
 {
     let args: Vec<std::ffi::OsString> = args.into_iter().collect();
-    if args.first().map(|a| a == "__sandbox-exec").unwrap_or(false) == false {
+    if !args.first().is_some_and(|a| a == "__sandbox-exec") {
         return None;
     }
     #[cfg(windows)]
@@ -408,25 +399,18 @@ mod win_lowbox {
     use super::{hex_decode, lowbox_tmp_dir};
     use std::ffi::{c_void, OsString};
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-        INVALID_HANDLE_VALUE,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
-        AllocateAndInitializeSid, CreateRestrictedToken, DuplicateTokenEx, FreeSid, GetLengthSid,
-        GetTokenInformation, SetTokenInformation, SecurityImpersonation, TokenIntegrityLevel,
-        TokenPrimary, TokenUser, DISABLE_MAX_PRIVILEGE, SECURITY_MANDATORY_LABEL_AUTHORITY,
-        SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL, TOKEN_USER,
+        AllocateAndInitializeSid, CreateRestrictedToken, DuplicateTokenEx, FreeSid, GetLengthSid, GetTokenInformation, SecurityImpersonation,
+        SetTokenInformation, TokenIntegrityLevel, TokenPrimary, TokenUser, DISABLE_MAX_PRIVILEGE, SECURITY_MANDATORY_LABEL_AUTHORITY, SID_AND_ATTRIBUTES,
+        TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL, TOKEN_USER,
     };
-    use windows_sys::Win32::System::Console::{
-        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-    };
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::SystemServices::{SECURITY_MANDATORY_LOW_RID, SE_GROUP_INTEGRITY};
     use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess,
-        OpenProcessToken, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateProcessAsUserW, CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject, CREATE_NO_WINDOW,
+        INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -473,17 +457,9 @@ mod win_lowbox {
             .map(|r| PathBuf::from(r).join("System32").join("icacls.exe"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("icacls.exe"));
-        let out = std::process::Command::new(&exe)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run icacls: {e}"))?;
+        let out = std::process::Command::new(&exe).args(args).output().map_err(|e| format!("failed to run icacls: {e}"))?;
         if !out.status.success() {
-            return Err(format!(
-                "icacls {:?} failed ({}): {}",
-                args,
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            return Err(format!("icacls {:?} failed ({}): {}", args, out.status, String::from_utf8_lossy(&out.stderr).trim()));
         }
         Ok(())
     }
@@ -495,47 +471,22 @@ mod win_lowbox {
         if marker.is_file() {
             return Ok(());
         }
-        std::fs::create_dir_all(&sandbox_dir)
-            .map_err(|e| format!("create {}: {e}", sandbox_dir.display()))?;
+        std::fs::create_dir_all(&sandbox_dir).map_err(|e| format!("create {}: {e}", sandbox_dir.display()))?;
         // The owner has implicit WRITE_DAC, so granting WRITE_OWNER to self is
         // allowed and is required before changing the mandatory label.
-        icacls(&[
-            os(ws),
-            os("/grant"),
-            os(format!("*{sid}:(OI)(CI)(WD,WO)")),
-        ])?;
-        icacls(&[
-            os(ws),
-            os("/setintegritylevel"),
-            os("(OI)(CI)Low"),
-            os("/T"),
-        ])?;
+        icacls(&[os(ws), os("/grant"), os(format!("*{sid}:(OI)(CI)(WD,WO)"))])?;
+        icacls(&[os(ws), os("/setintegritylevel"), os("(OI)(CI)Low"), os("/T")])?;
         // Keep harness state (.tessera: session logs, artifacts) out of reach of
         // the Low-integrity child.
-        icacls(&[
-            os(&tessera_dir),
-            os("/setintegritylevel"),
-            os("(OI)(CI)Medium"),
-            os("/T"),
-        ])?;
-        std::fs::write(&marker, "lowbox workspace labeled\r\n")
-            .map_err(|e| format!("write marker {}: {e}", marker.display()))?;
+        icacls(&[os(&tessera_dir), os("/setintegritylevel"), os("(OI)(CI)Medium"), os("/T")])?;
+        std::fs::write(&marker, "lowbox workspace labeled\r\n").map_err(|e| format!("write marker {}: {e}", marker.display()))?;
         Ok(())
     }
 
     fn ensure_sandbox_tmp(tmp: &Path, sid: &str) -> Result<(), String> {
         std::fs::create_dir_all(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        icacls(&[
-            os(tmp),
-            os("/grant"),
-            os(format!("*{sid}:(OI)(CI)(WD,WO)")),
-        ])?;
-        icacls(&[
-            os(tmp),
-            os("/setintegritylevel"),
-            os("(OI)(CI)Low"),
-            os("/T"),
-        ])?;
+        icacls(&[os(tmp), os("/grant"), os(format!("*{sid}:(OI)(CI)(WD,WO)"))])?;
+        icacls(&[os(tmp), os("/setintegritylevel"), os("(OI)(CI)Low"), os("/T")])?;
         Ok(())
     }
 
@@ -547,31 +498,12 @@ mod win_lowbox {
                 return Err(last_err("OpenProcessToken"));
             }
             let mut restricted: HANDLE = std::ptr::null_mut();
-            if CreateRestrictedToken(
-                base,
-                DISABLE_MAX_PRIVILEGE,
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                &mut restricted,
-            ) == 0
-            {
+            if CreateRestrictedToken(base, DISABLE_MAX_PRIVILEGE, 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), &mut restricted) == 0 {
                 CloseHandle(base);
                 return Err(last_err("CreateRestrictedToken"));
             }
             let mut low: HANDLE = std::ptr::null_mut();
-            if DuplicateTokenEx(
-                restricted,
-                TOKEN_ALL_ACCESS,
-                std::ptr::null(),
-                SecurityImpersonation,
-                TokenPrimary,
-                &mut low,
-            ) == 0
-            {
+            if DuplicateTokenEx(restricted, TOKEN_ALL_ACCESS, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut low) == 0 {
                 CloseHandle(restricted);
                 CloseHandle(base);
                 return Err(last_err("DuplicateTokenEx"));
@@ -579,33 +511,13 @@ mod win_lowbox {
             CloseHandle(restricted);
             CloseHandle(base);
             let mut sid: *mut c_void = std::ptr::null_mut();
-            if AllocateAndInitializeSid(
-                &SECURITY_MANDATORY_LABEL_AUTHORITY,
-                1,
-                SECURITY_MANDATORY_LOW_RID as u32,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                &mut sid,
-            ) == 0
-            {
+            if AllocateAndInitializeSid(&SECURITY_MANDATORY_LABEL_AUTHORITY, 1, SECURITY_MANDATORY_LOW_RID as u32, 0, 0, 0, 0, 0, 0, 0, &mut sid) == 0 {
                 CloseHandle(low);
                 return Err(last_err("AllocateAndInitializeSid"));
             }
-            let mut tml = TOKEN_MANDATORY_LABEL {
-                Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY as u32 },
-            };
+            let mut tml = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY as u32 } };
             let size = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(sid);
-            let ok = SetTokenInformation(
-                low,
-                TokenIntegrityLevel,
-                &tml as *const _ as *const c_void,
-                size,
-            );
+            let ok = SetTokenInformation(low, TokenIntegrityLevel, &tml as *const _ as *const c_void, size);
             let _ = &mut tml;
             FreeSid(sid);
             if ok == 0 {
@@ -853,9 +765,8 @@ mod win {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     pub struct JobHandle(pub HANDLE);
@@ -904,7 +815,6 @@ mod win {
             TerminateJobObject(job.0, 1);
         }
     }
-
 }
 
 #[cfg(test)]
@@ -933,10 +843,7 @@ mod lowbox_tests {
         assert_eq!(args[3], "--tmp");
         assert_eq!(args[4], lowbox_tmp_dir(ws).to_string_lossy());
         assert_eq!(args[5], "--cmdline-hex");
-        assert_eq!(
-            String::from_utf8(hex_decode(&args[6]).unwrap()).unwrap(),
-            "cmd.exe /C echo hi"
-        );
+        assert_eq!(String::from_utf8(hex_decode(&args[6]).unwrap()).unwrap(), "cmd.exe /C echo hi");
         let a = lowbox_tmp_dir(ws);
         let b = lowbox_tmp_dir(ws);
         assert_eq!(a, b);

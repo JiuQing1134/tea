@@ -5,10 +5,15 @@
 use eframe::egui::{emath::Rect, Color32, Painter, Pos2, Stroke};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // complete vector icon catalog; not every glyph is on a live surface
 pub enum Icon {
     Search,
     Changes,
     Files,
+    /// Git branch glyph — activity rail "Source Control" view.
+    GitBranch,
+    /// Bookmark/notebook glyph — activity rail "Memory" view.
+    Memory,
     Debug,
     Skills,
     Prompts,
@@ -115,6 +120,20 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Files | Icon::Folder => {
             seg(painter, r, &[(3.5, 7.0), (3.5, 19.0), (20.5, 19.0), (20.5, 10.0), (11.5, 10.0), (9.5, 7.0)], color, w, true);
         }
+        Icon::GitBranch => {
+            // Three-node branch graph: a trunk (top-left → bottom-left) and a side branch
+            // curving up to the top-right node.
+            circle(painter, r, 7.0, 5.5, 2.2, None, Some((color, w)));
+            circle(painter, r, 7.0, 18.5, 2.2, None, Some((color, w)));
+            circle(painter, r, 17.0, 7.5, 2.2, None, Some((color, w)));
+            seg(painter, r, &[(7.0, 7.7), (7.0, 16.3)], color, w, false);
+            seg(painter, r, &[(7.0, 12.0), (10.5, 12.0), (14.0, 10.5), (17.0, 9.7)], color, w, false);
+        }
+        Icon::Memory => {
+            // Bookmark / notebook: a closed ribbon with a notch and a short text line.
+            seg(painter, r, &[(7.0, 4.0), (17.0, 4.0), (17.0, 21.0), (12.0, 17.8), (7.0, 21.0)], color, w, true);
+            seg(painter, r, &[(10.0, 8.0), (14.0, 8.0)], color, w, false);
+        }
         Icon::Debug => {
             circle(painter, r, 12.0, 13.5, 4.8, None, Some((color, w)));
             seg(painter, r, &[(12.0, 8.5), (12.0, 6.0)], color, w, false);
@@ -178,14 +197,19 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             seg(painter, r, &[(5.0, 12.0), (19.0, 12.0)], color, w, false);
         }
         Icon::Refresh => {
-            let pts: Vec<(f32, f32)> = (0..=22)
-                .map(|i| {
-                    let a = -0.35 + i as f32 / 22.0 * 5.2;
-                    (12.0 + a.cos() * 7.5, 12.0 + a.sin() * 7.5)
-                })
-                .collect();
+            // Counterclockwise single-arrow refresh: an arc around (12,12) radius 7.4
+            // from -135° (top-left) sweeping 300° counterclockwise (decreasing angle) to
+            // -75° (top-right), ending in a filled triangular arrowhead pointing left.
+            let mut pts: Vec<(f32, f32)> = Vec::with_capacity(26);
+            let start = -135.0_f32.to_radians();
+            let sweep = 300.0_f32.to_radians();
+            for i in 0..=24 {
+                let a = start - (i as f32 / 24.0) * sweep;
+                pts.push((12.0 + a.cos() * 7.4, 12.0 + a.sin() * 7.4));
+            }
             seg(painter, r, &pts, color, w, false);
-            seg(painter, r, &[(19.0, 6.0), (19.5, 11.0), (14.6, 10.2)], color, w, false);
+            let head = vec![at(r, 9.66, 3.71), at(r, 13.81, 2.13), at(r, 12.47, 7.15)];
+            painter.add(eframe::egui::Shape::convex_polygon(head, color, Stroke::NONE));
         }
         Icon::Close => {
             seg(painter, r, &[(6.0, 6.0), (18.0, 18.0)], color, w, false);
@@ -220,7 +244,14 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             seg(painter, r, &[(4.0, 16.5), (12.0, 21.0), (20.0, 16.5)], color, w, false);
         }
         Icon::Bell => {
-            seg(painter, r, &[(6.0, 16.5), (6.0, 11.0), (7.5, 7.5), (12.0, 5.5), (16.5, 7.5), (18.0, 11.0), (18.0, 16.5), (19.5, 18.5), (4.5, 18.5)], color, w, true);
+            seg(
+                painter,
+                r,
+                &[(6.0, 16.5), (6.0, 11.0), (7.5, 7.5), (12.0, 5.5), (16.5, 7.5), (18.0, 11.0), (18.0, 16.5), (19.5, 18.5), (4.5, 18.5)],
+                color,
+                w,
+                true,
+            );
             seg(painter, r, &[(10.0, 21.0), (14.0, 21.0)], color, w, false);
         }
         Icon::Trash => {

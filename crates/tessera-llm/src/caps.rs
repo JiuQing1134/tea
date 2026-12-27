@@ -112,4 +112,3 @@ mod tests {
         assert_eq!(context_window_for_model(""), None);
     }
 }
-

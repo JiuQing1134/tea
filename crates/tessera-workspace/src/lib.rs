@@ -30,9 +30,7 @@ pub fn config_dir() -> PathBuf {
             return PathBuf::from(xdg).join("tessera");
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".config").join("tessera")
 }
 
@@ -46,9 +44,7 @@ pub fn is_valid_name(name: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
 /// Atomically write a small text file (tmp file in the same directory + rename).
@@ -56,17 +52,11 @@ pub(crate) fn write_atomic(path: &std::path::Path, content: &[u8]) -> Result<(),
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("invalid path: {}", path.display()))?;
+    let file_name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| format!("invalid path: {}", path.display()))?;
     let tmp = path.with_file_name(format!(
         ".{file_name}.tmp-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
     std::fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, path) {

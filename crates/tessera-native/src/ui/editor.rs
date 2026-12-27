@@ -26,10 +26,19 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let truncated = app.files.get(&path).map(|b| b.truncated).unwrap_or(false);
     let size = app.files.get(&path).map(|b| b.size).unwrap_or(0);
     ui.painter().text(pos2(head.left() + 14.0, head.center().y), Align2::LEFT_CENTER, crate::ui::truncate(&path, 70), FontId::proportional(12.5), pal.text);
-    let status = if is_office { "preview".to_string() } else if dirty { t("modified") } else { t("saved") };
+    let status = if is_office {
+        "preview".to_string()
+    } else if dirty {
+        t("modified")
+    } else {
+        t("saved")
+    };
     let sgal = ui.painter().layout_no_wrap(status.clone(), FontId::proportional(10.5), if dirty { pal.warning } else { pal.success });
     let sw = sgal.size().x;
-    let pill_rect = Rect::from_min_size(pos2(head.left() + 24.0 + (path.chars().count().min(70) as f32 * 7.2).min(head.width() - 260.0), head.center().y - 10.0), vec2(sw + 16.0, 20.0));
+    let pill_rect = Rect::from_min_size(
+        pos2(head.left() + 24.0 + (path.chars().count().min(70) as f32 * 7.2).min(head.width() - 260.0), head.center().y - 10.0),
+        vec2(sw + 16.0, 20.0),
+    );
     ui.painter().rect_filled(pill_rect, CornerRadius::same(255), if dirty { pal.warning_soft } else { pal.success_soft });
     ui.painter().text(pill_rect.center(), Align2::CENTER_CENTER, status, FontId::proportional(10.5), if dirty { pal.warning } else { pal.success });
     if !is_office {
@@ -43,7 +52,13 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let enabled = dirty && !truncated && !is_office;
     let sfill = if enabled { pal.primary } else { pal.surface_3 };
     ui.painter().rect_filled(save_rect, CornerRadius::same(8), sfill);
-    ui.painter().text(save_rect.center(), Align2::CENTER_CENTER, format!("{}  Ctrl+S", t("Save")), FontId::proportional(11.5), if enabled { Color32::WHITE } else { pal.muted });
+    ui.painter().text(
+        save_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{}  Ctrl+S", t("Save")),
+        FontId::proportional(11.5),
+        if enabled { Color32::WHITE } else { pal.muted },
+    );
     if sresp.clicked() && enabled {
         app.save_active_file();
     }
@@ -110,7 +125,13 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             let first = ((ui.clip_rect().top() - grect.top()) / row_h).floor().max(0.0) as usize;
             let last = (((ui.clip_rect().bottom() - grect.top()) / row_h).ceil() as usize).min(line_count);
             for i in first..last {
-                gp.text(pos2(grect.right() - 8.0, grect.top() + i as f32 * row_h + row_h * 0.5), Align2::RIGHT_CENTER, (i + 1).to_string(), FontId::monospace(11.0), pal.muted);
+                gp.text(
+                    pos2(grect.right() - 8.0, grect.top() + i as f32 * row_h + row_h * 0.5),
+                    Align2::RIGHT_CENTER,
+                    (i + 1).to_string(),
+                    FontId::monospace(11.0),
+                    pal.muted,
+                );
             }
             // Breakpoint dots (red = plain, amber = conditional).
             for (bp_line, has_cond) in &bp_lines {
@@ -163,6 +184,15 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         if let Some(b) = app.files.get_mut(&path) {
             b.dirty = b.content != b.original;
         }
+        if let (Some(root), Some(buf)) = (app.root_path.as_ref(), app.files.get(&path)) {
+            if buf.dirty {
+                if let Err(e) = crate::settings::save_editor_draft(&app.cfg_dir, root, &path, &buf.content, &buf.original) {
+                    app.state.toast("warn", format!("Could not save crash-recovery draft: {e}"));
+                }
+            } else {
+                crate::settings::clear_editor_draft(&app.cfg_dir, root, &path);
+            }
+        }
     }
     if let Some(line) = toggle_bp {
         app.debug_toggle_bp(&path, line);
@@ -193,41 +223,65 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
                 // check banner
                 if let Some(check) = view.get("check") {
                     let ok = check.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let placeholders: Vec<String> = check.get("unresolved_placeholders").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                    let problems: Vec<String> = check.get("problems").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                    egui::Frame::new().fill(if ok { pal.success_soft } else { pal.danger_soft }).stroke(Stroke::new(1.0_f32, if ok { pal.success } else { pal.danger })).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if ok {
-                            ui.label(RichText::new(t("Structure check passed")).size(12.0).color(pal.success).strong());
-                        } else {
-                            ui.label(RichText::new(t("Office check: issues found")).size(12.0).color(pal.danger).strong());
-                            if !placeholders.is_empty() {
-                                ui.label(RichText::new(format!("{} {}", t("Unresolved placeholders:"), placeholders.join(", "))).size(11.5).color(pal.text));
+                    let placeholders: Vec<String> = check
+                        .get("unresolved_placeholders")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let problems: Vec<String> = check
+                        .get("problems")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    egui::Frame::new()
+                        .fill(if ok { pal.success_soft } else { pal.danger_soft })
+                        .stroke(Stroke::new(1.0_f32, if ok { pal.success } else { pal.danger }))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if ok {
+                                ui.label(RichText::new(t("Structure check passed")).size(12.0).color(pal.success).strong());
+                            } else {
+                                ui.label(RichText::new(t("Office check: issues found")).size(12.0).color(pal.danger).strong());
+                                if !placeholders.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("{} {}", t("Unresolved placeholders:"), placeholders.join(", "))).size(11.5).color(pal.text),
+                                    );
+                                }
+                                for p in problems.iter().take(12) {
+                                    ui.label(RichText::new(format!("• {p}")).size(11.5).color(pal.text));
+                                }
                             }
-                            for p in problems.iter().take(12) {
-                                ui.label(RichText::new(format!("• {p}")).size(11.5).color(pal.text));
-                            }
-                        }
-                    });
+                        });
                     ui.add_space(10.0);
                 }
                 let kind = view.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                 match kind {
                     "docx" => {
-                        let paras: Vec<String> = view.get("paragraphs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                        egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(22)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                for (i, p) in paras.iter().enumerate() {
-                                    if i == 0 {
-                                        ui.label(RichText::new(p).size(18.0).color(pal.text).strong());
-                                    } else {
-                                        ui.add(egui::Label::new(RichText::new(p).size(13.0).color(pal.text)).wrap());
+                        let paras: Vec<String> = view
+                            .get("paragraphs")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        egui::Frame::new()
+                            .fill(pal.surface)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(22))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    for (i, p) in paras.iter().enumerate() {
+                                        if i == 0 {
+                                            ui.label(RichText::new(p).size(18.0).color(pal.text).strong());
+                                        } else {
+                                            ui.add(egui::Label::new(RichText::new(p).size(13.0).color(pal.text)).wrap());
+                                        }
+                                        ui.add_space(3.0);
                                     }
-                                    ui.add_space(3.0);
-                                }
+                                });
                             });
-                        });
                         if let Some(tables) = view.get("tables").and_then(|v| v.as_array()) {
                             for (ti, tbl) in tables.iter().enumerate() {
                                 ui.add_space(8.0);
@@ -237,7 +291,7 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
                                         if let Some(cells) = row.as_array() {
                                             for c in cells {
                                                 let txt = c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string());
-                                                ui.label(RichText::new(txt).size(12.0).color(pal.text).strong() );
+                                                ui.label(RichText::new(txt).size(12.0).color(pal.text).strong());
                                             }
                                             ui.end_row();
                                         }
@@ -250,19 +304,25 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
                     "pptx" => {
                         let slides = view.get("slides").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                         for (i, slide) in slides.iter().enumerate() {
-                            let items: Vec<String> = slide.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                            egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(16)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                    ui.label(RichText::new(format!("{} {}", t("Slide"), i + 1)).size(10.5).color(pal.muted));
-                                    if let Some(first) = items.first() {
-                                        ui.label(RichText::new(first).size(16.0).color(pal.text).strong());
-                                    }
-                                    for b in items.iter().skip(1) {
-                                        ui.add(egui::Label::new(RichText::new(format!("• {b}")).size(12.5).color(pal.text_2)).wrap());
-                                    }
+                            let items: Vec<String> =
+                                slide.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                            egui::Frame::new()
+                                .fill(pal.surface)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(16))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.label(RichText::new(format!("{} {}", t("Slide"), i + 1)).size(11.0).color(pal.muted));
+                                        if let Some(first) = items.first() {
+                                            ui.label(RichText::new(first).size(16.0).color(pal.text).strong());
+                                        }
+                                        for b in items.iter().skip(1) {
+                                            ui.add(egui::Label::new(RichText::new(format!("• {b}")).size(12.5).color(pal.text_2)).wrap());
+                                        }
+                                    });
                                 });
-                            });
                             ui.add_space(8.0);
                         }
                     }
@@ -271,25 +331,30 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
                         for (si, sh) in sheets.iter().enumerate() {
                             let name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("Sheet");
                             let rows = sh.get("cells").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                            egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(12)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                    ui.label(RichText::new(name).size(13.0).color(pal.text).strong());
-                                    egui::ScrollArea::horizontal().id_salt(("xlsx-h", si)).show(ui, |ui| {
-                                        egui::Grid::new(("xlsx-grid", si)).striped(true).show(ui, |ui| {
-                                            for row in &rows {
-                                                if let Some(cells) = row.as_array() {
-                                                    for c in cells {
-                                                        let txt = c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string());
-                                                        ui.label(RichText::new(crate::ui::truncate(&txt, 32)).size(11.5).color(pal.text));
+                            egui::Frame::new()
+                                .fill(pal.surface)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.label(RichText::new(name).size(13.0).color(pal.text).strong());
+                                        egui::ScrollArea::horizontal().id_salt(("xlsx-h", si)).show(ui, |ui| {
+                                            egui::Grid::new(("xlsx-grid", si)).striped(true).show(ui, |ui| {
+                                                for row in &rows {
+                                                    if let Some(cells) = row.as_array() {
+                                                        for c in cells {
+                                                            let txt = c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string());
+                                                            ui.label(RichText::new(crate::ui::truncate(&txt, 32)).size(11.5).color(pal.text));
+                                                        }
+                                                        ui.end_row();
                                                     }
-                                                    ui.end_row();
                                                 }
-                                            }
+                                            });
                                         });
                                     });
                                 });
-                            });
                             ui.add_space(8.0);
                         }
                     }

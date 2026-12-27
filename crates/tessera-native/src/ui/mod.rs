@@ -1,27 +1,29 @@
-//! UI rendering for the native Tessera app: self-drawn title bar (brand, embedded global
-//! search box with its results dropdown, layout toggles, window controls), the left activity
-//! rail (Skills / Plugins / Files / Changes icons pinned under the brand tile), the left
-//! sidebar (active view + bottom chat history with its New chat "+"), chat / editor /
-//! terminal main area, right sidebar (Debug panel by default, plus Items / Activity and the
-//! terminal dock), settings hub (incl. Prompts) and modals.
+//! UI rendering for the native Tessera app: self-drawn title bar (brand, File / Edit /
+//! Run / Help menus, embedded global search box with its results dropdown, sidebar toggle,
+//! window controls), the left activity rail (Skills / Plugins / Files / Source Control /
+//! Items / Memory icons pinned under the brand tile + the settings gear at the bottom), the
+//! left sidebar (active view + bottom chat history with its New chat "+"), chat / editor
+//! main area, the independent debug window (immediate viewport), settings hub and the small
+//! dialogs / modals.
 
 pub mod chat;
 pub mod debug;
 pub mod editor;
+pub mod markdown;
+pub mod menu;
 pub mod overlays;
-pub mod right;
 pub mod settings;
 pub mod sidebar;
-pub mod titlebar;
 pub mod title_search;
+pub mod titlebar;
 
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui,
-    UiBuilder, Vec2,
+    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 use std::time::Duration;
 
 use crate::app::NativeApp;
+use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
@@ -36,10 +38,6 @@ pub const R_XXL: u8 = 18;
 /// Horizontal padding a `text_field` adds around its text (8 px on each side), so callers
 /// computing a row width subtract it from the outer width they want the box to occupy.
 pub const FIELD_PAD_X: f32 = 16.0;
-/// Narrowest the right sidebar can be dragged: keeps the `Debug · Items · Activity` header
-/// (plus its close button) fitting in every language, and leaves the debug form rows room.
-pub const RIGHT_W_MIN: f32 = 280.0;
-pub const RIGHT_W_MAX: f32 = 460.0;
 
 // ------------------------------------------------------------------ small painting helpers
 
@@ -89,12 +87,17 @@ pub fn solid_scroll_style(ui: &mut Ui) {
 /// A compact vector icon button with hover / active painting.
 pub fn icon_button(ui: &mut Ui, pal: &Palette, icon: Icon, size: f32, active: bool, tooltip: impl AsRef<str>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    paint_icon_button(ui, pal, rect, &resp, icon, active);
     let tip = tooltip.as_ref();
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    paint_icon_button(ui, pal, rect, &resp, icon, active, tip);
+    if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    }
 }
 
-pub fn paint_icon_button(ui: &Ui, pal: &Palette, rect: Rect, resp: &Response, icon: Icon, active: bool) {
+pub fn paint_icon_button(ui: &Ui, pal: &Palette, rect: Rect, resp: &Response, icon: Icon, active: bool, label: &str) {
+    accessible_button(resp, if label.is_empty() { "Button" } else { label });
     let bg = if active {
         pal.selected
     } else if resp.hovered() {
@@ -105,9 +108,22 @@ pub fn paint_icon_button(ui: &Ui, pal: &Palette, rect: Rect, resp: &Response, ic
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, CornerRadius::same(R_SM), bg);
     }
-    let col = if active { pal.primary_ink } else if resp.hovered() { pal.text } else { pal.text_2 };
+    let col = if active {
+        pal.primary_ink
+    } else if resp.hovered() {
+        pal.text
+    } else {
+        pal.text_2
+    };
     let sz = (rect.width() * 0.62).round().clamp(13.0, 20.0);
     icons::draw(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(sz)), icon, col);
+}
+
+/// Attach a button role/name to a self-drawn interactive response. Native
+/// egui widgets already publish their own WidgetInfo; this covers custom chrome.
+pub fn accessible_button(response: &Response, label: impl Into<String>) {
+    let label = label.into();
+    response.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone()));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,7 +141,7 @@ pub fn btn_colors(pal: &Palette, kind: Btn) -> (Color32, Color32, Color32) {
         Btn::Primary => (pal.primary, Color32::WHITE, pal.primary),
         Btn::Soft => (pal.primary_soft, pal.primary_ink, pal.primary_soft_2),
         Btn::Ghost => (pal.surface, pal.text_2, pal.border),
-        Btn::Danger => (pal.danger, Color32::WHITE, pal.danger),
+        Btn::Danger => (pal.danger, if pal.dark { pal.canvas } else { Color32::WHITE }, pal.danger),
         Btn::DangerGhost => (pal.danger_soft, pal.danger, pal.danger_soft),
         Btn::Subtle => (Color32::TRANSPARENT, pal.text_2, Color32::TRANSPARENT),
     }
@@ -135,11 +151,7 @@ pub fn btn_colors(pal: &Palette, kind: Btn) -> (Color32, Color32, Color32) {
 pub fn text_button(ui: &mut Ui, pal: &Palette, label: &str, kind: Btn, enabled: bool) -> Response {
     let (fill, fg, border) = btn_colors(pal, kind);
     let text = RichText::new(label).size(12.5).color(if enabled { fg } else { pal.muted });
-    let btn = egui::Button::new(text)
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(R_SM))
-        .min_size(vec2(0.0, 28.0));
+    let btn = egui::Button::new(text).fill(fill).stroke(Stroke::new(1.0_f32, border)).corner_radius(CornerRadius::same(R_SM)).min_size(vec2(0.0, 28.0));
     ui.add_enabled(enabled, btn)
 }
 
@@ -153,22 +165,6 @@ pub fn pill(ui: &mut Ui, _pal: &Palette, text: &str, fg: Color32, bg: Color32, b
             ui.add(egui::Label::new(RichText::new(text).size(11.0).color(fg)).selectable(false));
         })
         .response
-}
-
-pub fn card(pal: &Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(pal.surface)
-        .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(CornerRadius::same(R_XL))
-        .inner_margin(egui::Margin::same(14))
-}
-
-pub fn card2(pal: &Palette) -> egui::Frame {
-    card(pal).fill(pal.surface_2)
-}
-
-pub fn danger_soft(pal: &Palette) -> Color32 {
-    pal.danger_soft
 }
 
 /// Truncate a single-line string so its rendered width fits `max_w` pixels (adds `…`),
@@ -219,6 +215,23 @@ pub fn short_id(id: &str, n: usize) -> String {
 // ------------------------------------------------------------------ top-level frame
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    // Used to decide whether a click this frame lands outside an already-open title-bar menu.
+    let menu_was_open = app.menu_open.is_some();
+    // Menus must not steal keyboard focus from the editor: egui surrenders TextEdit focus
+    // on any outside click, so while a menu is open restore the last focused widget
+    // (Edit → Undo / Redo / Cut / Copy / Paste / Select all rely on it).
+    if app.menu_open.is_some() || app.focus_restore {
+        if let Some(id) = app.last_text_focus {
+            if ctx.memory(|m| m.focused()).is_none() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        app.focus_restore = false;
+    }
+    if !app.pending_edit_keys.is_empty() {
+        let events = std::mem::take(&mut app.pending_edit_keys);
+        ctx.input_mut(|i| i.events.extend(events));
+    }
     if app.theme_applied != Some(app.theme) {
         app.theme.palette().install(ctx);
         app.theme_applied = Some(app.theme);
@@ -226,10 +239,19 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     while let Ok(msg) = app.rx.try_recv() {
         app.handle_msg(msg, ctx);
     }
-    let running = app.poll_terminal();
-    if app.terminal_open && running {
-        ctx.request_repaint_after(Duration::from_millis(140));
+    // Intercept OS close requests (Alt+F4 / taskbar close) when manual editor
+    // edits exist. The custom title-bar close button calls
+    // `request_window_close` directly for the same confirmation flow.
+    if ctx.input(|i| i.viewport().close_requested()) {
+        let dirty = app.dirty_file_paths();
+        if !dirty.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if app.close_confirm.is_none() {
+                app.close_confirm = Some(crate::app::CloseConfirm { intent: crate::app::CloseIntent::App, paths: dirty });
+            }
+        }
     }
+    app.pump();
     // Debug (DAP) worker snapshot: repaint while a launch/continue is pending.
     if app.poll_debug() {
         ctx.request_repaint_after(Duration::from_millis(80));
@@ -259,22 +281,64 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     handle_shortcuts(app, ctx);
 
     let pal = app.theme.palette();
-    egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(pal.canvas))
-        .show(ctx, |ui| {
-            let full = ui.max_rect();
-            let title_rect = Rect::from_min_size(full.min, vec2(full.width(), TITLEBAR_H));
-            ui.scope_builder(UiBuilder::new().max_rect(title_rect), |ui| {
-                titlebar::draw(app, ui, title_rect, ctx);
-            });
-            let body = Rect::from_min_max(pos2(full.min.x, full.min.y + TITLEBAR_H), full.max);
-            draw_body(app, ui, body, ctx);
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.canvas)).show(ctx, |ui| {
+        let full = ui.max_rect();
+        let title_rect = Rect::from_min_size(full.min, vec2(full.width(), TITLEBAR_H));
+        ui.scope_builder(UiBuilder::new().max_rect(title_rect), |ui| {
+            titlebar::draw(app, ui, title_rect, ctx);
         });
+        let body = Rect::from_min_max(pos2(full.min.x, full.min.y + TITLEBAR_H), full.max);
+        draw_body(app, ui, body, ctx);
+    });
+
+    // Independent OS debug window (eframe immediate viewport): the debug panel moved out
+    // of the deleted right sidebar. Closing it only flips `debug_window_open`; the debug
+    // worker thread and breakpoints stay alive and the menu can re-open it.
+    if app.debug_window_open {
+        let title = format!("Tessera — {}", t("Debug"));
+        let mut closed = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("tessera-debug-window"),
+            egui::ViewportBuilder::default().with_title(title).with_inner_size([340.0, 660.0]).with_min_inner_size([280.0, 360.0]).with_resizable(true),
+            |ctx, _class| {
+                let pal = app.theme.palette();
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.sidebar)).show(ctx, |ui| {
+                    crate::ui::debug::draw(app, ui, ctx);
+                });
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    closed = true;
+                }
+            },
+        );
+        if closed {
+            app.debug_window_open = false;
+            ctx.request_repaint();
+        }
+    }
 
     overlays::draw(app, ctx);
     settings::draw(app, ctx);
     overlays::draw_approval_modal(app, ctx);
     window_edges(ctx);
+
+    // Remember the focused widget so Edit-menu commands can restore it after egui's
+    // click-outside focus surrender.
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        app.last_text_focus = Some(id);
+    }
+
+    // Click outside an open title-bar menu closes it (clicks on the menu titles or the
+    // popup are handled by the title bar / popup itself).
+    if menu_was_open && app.menu_open.is_some() {
+        let click = ctx.input(|i| i.pointer.any_click().then(|| i.pointer.latest_pos()).flatten());
+        if let Some(p) = click {
+            let on_title = app.menu_title_rects.iter().any(|(_, r)| r.contains(p));
+            let on_popup = app.menu_popup_rect.map(|r| r.contains(p)).unwrap_or(false);
+            if !on_title && !on_popup {
+                app.menu_open = None;
+            }
+        }
+    }
 
     // Clicking outside the title-bar search box / its dropdown dismisses the dropdown.
     if !app.search.hide_dropdown {
@@ -291,18 +355,29 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     // Global shortcuts are suspended while a blocking modal is open (except Esc).
-    let modal_open = !app.state.pending_approvals.is_empty() || app.settings_open || app.profile_draft.is_some() || app.item_modal.is_some() || app.branch_dialog.is_some();
-    let (quick, quick_sym, find_files, problems, save, term, side, panel, escape, settings_key, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out) = ctx.input_mut(|i| {
+    let modal_open = !app.state.pending_approvals.is_empty()
+        || app.settings_open
+        || app.dialog.is_some()
+        || app.profile_draft.is_some()
+        || app.item_modal.is_some()
+        || app.branch_dialog.is_some()
+        || app.close_confirm.is_some()
+        || app.task_diff.is_some()
+        || app.task_steer.is_some();
+    let search_focused = app.search.focused || app.search.box_id.map(|id| ctx.memory(|memory| memory.has_focus(id))).unwrap_or(false);
+    // A focused search box owns Escape so Enter/Escape don't dismiss the
+    // dropdown through two competing handlers. Open modals take precedence.
+    let consume_global_escape = !(search_focused && !modal_open);
+    let (quick, quick_sym, find_files, problems, save, side, term, escape, settings_key, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::COMMAND, Key::P),
             i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O),
             i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F),
             i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::M),
             i.consume_key(Modifiers::COMMAND, Key::S),
-            i.consume_key(Modifiers::COMMAND, Key::Backtick),
             i.consume_key(Modifiers::COMMAND, Key::B),
-            i.consume_key(Modifiers::COMMAND, Key::J),
-            i.consume_key(Modifiers::NONE, Key::Escape),
+            i.consume_key(Modifiers::COMMAND, Key::Backtick),
+            consume_global_escape && i.consume_key(Modifiers::NONE, Key::Escape),
             i.consume_key(Modifiers::COMMAND, Key::Comma),
             // Debug shortcuts: F5 start/continue, Shift+F5 stop, F10 next,
             // F11 step in, Shift+F11 step out.
@@ -314,10 +389,30 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         )
     });
     if escape {
-        app.model_popup = false;
-        app.ws_popup = false;
-        app.ctx_popup = false;
-        app.session_menu = None;
+        if app.close_confirm.take().is_some() {
+            // Cancel the unsaved-changes confirmation only.
+        } else if app.task_diff.take().is_some() {
+            // Dismiss the task diff sheet.
+        } else if app.task_steer.take().is_some() {
+            // Dismiss the steering sheet.
+        } else if app.profile_draft.take().is_some() {
+            // The provider editor guarantees no partial data was saved.
+        } else if app.item_modal.take().is_some() {
+            // Cancel item editing.
+        } else if app.branch_dialog.take().is_some() {
+            // Cancel fork/rewind.
+        } else if app.menu_open.take().is_some() {
+            // Close the open title-bar menu.
+        } else if app.dialog.take().is_some() {
+            // Close the active dialog (SessionDefaults / Trust / HostStatus / Problems / EventsOutput).
+        } else if app.settings_open {
+            app.settings_open = false;
+        } else {
+            app.model_popup = false;
+            app.ws_popup = false;
+            app.ctx_popup = false;
+            app.session_menu = None;
+        }
     }
     if modal_open {
         return;
@@ -333,10 +428,18 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         }
     }
     // Ctrl+P (go to file), Ctrl+Shift+O (go to symbol) and Ctrl+Shift+F (find) all focus
-    // the global search box embedded in the title bar.
+    // the same command box but restrict its visible/navigable result scope.
     if quick || quick_sym || find_files {
+        app.search.scope = if quick {
+            crate::app::SearchScope::Files
+        } else if quick_sym {
+            crate::app::SearchScope::Symbols
+        } else {
+            crate::app::SearchScope::Content
+        };
         app.search.focus = true;
         app.search.hide_dropdown = false;
+        app.search.active = 0;
     }
     if problems {
         toggle_problems(app);
@@ -344,15 +447,12 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     if save {
         app.save_active_file();
     }
-    if term {
-        app.terminal_toggle();
-    }
     if side {
         app.sidebar_open = !app.sidebar_open;
         app.save_settings();
     }
-    if panel {
-        app.terminal_toggle();
+    if term {
+        app.open_external_terminal();
     }
     if dbg_f5 || dbg_stop || dbg_next || dbg_in || dbg_out {
         debug_shortcut(app, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out);
@@ -360,8 +460,8 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
 }
 
 /// F5 / Shift+F5 / F10 / F11 / Shift+F11 — start/continue, stop, next, step
-/// in, step out. Keyed off the active debug session state.
-fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
+/// in, step out. Keyed off the active debug session state. Shared with the Run menu.
+pub(crate) fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
     let state = app.debug_state.get("state").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
     let has = app.debug_state.get("active_id").and_then(|v| v.as_str()).is_some();
     if f5 {
@@ -388,26 +488,27 @@ fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in
     }
 }
 
+/// Ctrl+Shift+M / Run → Problems…: toggle the Problems dialog.
 pub fn toggle_problems(app: &mut NativeApp) {
-    use crate::app::{ActivityTab, RightTab};
-    let showing = app.right_open && app.right_tab == RightTab::Activity && app.activity_tab == ActivityTab::Problems;
-    if showing {
-        app.right_open = false;
+    use crate::app::{ActivityTab, Dialog};
+    if app.dialog == Some(Dialog::Problems) {
+        app.dialog = None;
     } else {
-        app.right_open = true;
-        app.right_tab = RightTab::Activity;
-        app.activity_tab = ActivityTab::Problems;
+        app.dialog = Some(Dialog::Problems);
+        app.dialog_tab = ActivityTab::Problems;
     }
-    app.save_settings();
 }
 
 fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) {
-    let pal = app.theme.palette();
-    let narrow = body.width() < 860.0;
+    // The viewport minimum is 1000 px. Keep the compact drawer layout
+    // reachable at that minimum instead of using a threshold the window can
+    // never cross.
+    let narrow = body.width() <= 1000.0;
     let avail = body.width();
     // The activity rail is pinned to the far-left edge right under the brand tile (like an
     // editor's activity bar). It stays visible when the sidebar itself is collapsed, so its
-    // icons (Skills · Plugins · Files · Changes) are always one click away.
+    // icons (Skills · Plugins · Files · Source Control · Items · Memory + settings gear) are
+    // always one click away.
     let rail_w = sidebar::RAIL_W;
     let rail_rect = Rect::from_min_max(pos2(body.min.x, body.min.y), pos2(body.min.x + rail_w, body.max.y));
     ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
@@ -415,9 +516,8 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     });
 
     let side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - rail_w - 380.0).max(184.0)) } else { 0.0 };
-    let right_w = if app.right_open { app.right_w.clamp(RIGHT_W_MIN, RIGHT_W_MAX).min((avail - rail_w - side_w - 380.0).max(RIGHT_W_MIN)) } else { 0.0 };
     let mut main_left = body.min.x + rail_w;
-    let mut main_right = body.max.x;
+    let main_right = body.max.x;
 
     if !narrow {
         if app.sidebar_open && side_w > 0.0 {
@@ -429,6 +529,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
             let resp = ui.interact(rz, ui.id().with("rs-side"), Sense::click_and_drag());
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(CursorIcon::ResizeColumn);
+                let pal = app.theme.palette();
                 ui.painter().rect_filled(Rect::from_min_max(pos2(rz.center().x - 0.5, rz.top()), pos2(rz.center().x + 0.5, rz.bottom())), 0, pal.primary);
             }
             if resp.dragged() {
@@ -442,37 +543,12 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
             }
             main_left += side_w;
         }
-        if app.right_open && right_w > 0.0 {
-            let rr = Rect::from_min_max(pos2(body.max.x - right_w, body.min.y), pos2(body.max.x, body.max.y));
-            ui.scope_builder(UiBuilder::new().max_rect(rr), |ui| {
-                right::draw(app, ui, rr, ctx);
-            });
-            let rz = Rect::from_min_max(pos2(body.max.x - right_w - 3.0, body.min.y), pos2(body.max.x - right_w + 3.0, body.max.y));
-            let resp = ui.interact(rz, ui.id().with("rs-right"), Sense::click_and_drag());
-            if resp.hovered() || resp.dragged() {
-                ctx.set_cursor_icon(CursorIcon::ResizeColumn);
-                ui.painter().rect_filled(Rect::from_min_max(pos2(rz.center().x - 0.5, rz.top()), pos2(rz.center().x + 0.5, rz.bottom())), 0, pal.primary);
-            }
-            if resp.dragged() {
-                app.right_w = (app.right_w - resp.drag_delta().x).clamp(RIGHT_W_MIN, RIGHT_W_MAX);
-            }
-            if resp.double_clicked() {
-                app.right_w = 300.0;
-            }
-            if resp.drag_stopped() {
-                app.save_settings();
-            }
-            main_right -= right_w;
-        }
-        if main_right - main_left < 100.0 {
-            main_right = main_left + 100.0;
-        }
-        let main_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_right.min(body.max.x), body.max.y));
+        let main_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_right.max(main_left + 100.0).min(body.max.x), body.max.y));
         ui.scope_builder(UiBuilder::new().max_rect(main_rect), |ui| {
             draw_main(app, ui, main_rect, ctx);
         });
     } else {
-        // Narrow layout: overlays for drawers, chat/editor always full width.
+        // Narrow layout: rail + sidebar drawer overlay + chat/editor full width.
         let main_rect = Rect::from_min_max(pos2(main_left, body.min.y), body.max);
         ui.scope_builder(UiBuilder::new().max_rect(main_rect), |ui| {
             draw_main(app, ui, main_rect, ctx);
@@ -480,23 +556,19 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
         if app.sidebar_open {
             let w = app.side_w.clamp(200.0, 320.0).min(body.width() - rail_w - 20.0).max(200.0);
             let sr = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_left + w, body.max.y));
-            ui.painter().rect_filled(Rect::from_min_max(pos2(body.min.x + rail_w, body.min.y), pos2((sr.right() + 16.0).min(body.max.x), body.max.y)), 0, Color32::from_black_alpha(24));
+            ui.painter().rect_filled(
+                Rect::from_min_max(pos2(body.min.x + rail_w, body.min.y), pos2((sr.right() + 16.0).min(body.max.x), body.max.y)),
+                0,
+                Color32::from_black_alpha(24),
+            );
             ui.scope_builder(UiBuilder::new().max_rect(sr), |ui| {
                 sidebar::draw(app, ui, sr, ctx);
-            });
-        }
-        if app.right_open {
-            let w = app.right_w.clamp(RIGHT_W_MIN, 420.0).min(body.width() - rail_w - 20.0).max(220.0);
-            let rr = Rect::from_min_max(pos2(body.max.x - w, body.min.y), body.max);
-            ui.painter().rect_filled(rr.expand2(vec2(16.0, 0.0)), 0, Color32::from_black_alpha(24));
-            ui.scope_builder(UiBuilder::new().max_rect(rr), |ui| {
-                right::draw(app, ui, rr, ctx);
             });
         }
     }
 }
 
-/// Main column: top bar (title + tabs) + content (chat/editor) + terminal dock.
+/// Main column: top bar (title + tabs) + content (chat / editor).
 fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
     // Subtle top gradient like the web UI (canvas-top → canvas over 240px).
@@ -518,16 +590,13 @@ fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
         chat::draw_topbar(app, ui, top_rect, ctx);
     });
     let content = Rect::from_min_max(pos2(rect.left(), rect.top() + topbar_h), rect.max);
-    ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-        match app.active_tab.as_str() {
-            "agent" => chat::draw_chat(app, ui, content, ctx),
-            "terminal" => right::draw_terminal_tab(app, ui, content, ctx),
-            _ => {
-                if app.tabs.iter().any(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File) {
-                    editor::draw_editor(app, ui, content, ctx);
-                } else {
-                    chat::draw_chat(app, ui, content, ctx);
-                }
+    ui.scope_builder(UiBuilder::new().max_rect(content), |ui| match app.active_tab.as_str() {
+        "agent" => chat::draw_chat(app, ui, content, ctx),
+        _ => {
+            if app.tabs.iter().any(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File) {
+                editor::draw_editor(app, ui, content, ctx);
+            } else {
+                chat::draw_chat(app, ui, content, ctx);
             }
         }
     });
@@ -539,14 +608,8 @@ fn window_edges(ctx: &egui::Context) {
     if cfg!(target_os = "macos") {
         return;
     }
-    let (maximized, screen, pointer, pressed) = ctx.input(|i| {
-        (
-            i.viewport().maximized.unwrap_or(false),
-            i.content_rect(),
-            i.pointer.hover_pos(),
-            i.pointer.primary_pressed(),
-        )
-    });
+    let (maximized, screen, pointer, pressed) =
+        ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.content_rect(), i.pointer.hover_pos(), i.pointer.primary_pressed()));
     if maximized {
         return;
     }

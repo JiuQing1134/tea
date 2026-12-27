@@ -39,13 +39,7 @@ mod cancel_tests {
     use tokio_util::sync::CancellationToken;
 
     fn req() -> ModelRequest {
-        ModelRequest {
-            model: "deepseek-chat".into(),
-            messages: vec![Message::user("hi")],
-            tools: vec![],
-            max_output_tokens: None,
-            temperature: None,
-        }
+        ModelRequest { model: "deepseek-chat".into(), messages: vec![Message::user("hi")], tools: vec![], max_output_tokens: None, temperature: None }
     }
 
     #[tokio::test]
@@ -82,10 +76,7 @@ mod cancel_tests {
         let h = tokio::spawn(async move { oa.stream(req(), c).await });
         tokio::time::sleep(Duration::from_millis(80)).await;
         tok.cancel();
-        let r = tokio::time::timeout(Duration::from_secs(3), h)
-            .await
-            .expect("openai stream() must stop on cancel")
-            .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(3), h).await.expect("openai stream() must stop on cancel").unwrap();
         let e = r.err().expect("cancelled");
         assert!(is_cancelled_error(&e), "{e:?}");
 
@@ -95,10 +86,7 @@ mod cancel_tests {
         let h = tokio::spawn(async move { an.stream(req(), c).await });
         tokio::time::sleep(Duration::from_millis(80)).await;
         tok.cancel();
-        let r = tokio::time::timeout(Duration::from_secs(3), h)
-            .await
-            .expect("anthropic stream() must stop on cancel")
-            .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(3), h).await.expect("anthropic stream() must stop on cancel").unwrap();
         let e = r.err().expect("cancelled");
         assert!(is_cancelled_error(&e), "{e:?}");
 
@@ -124,16 +112,10 @@ mod cancel_tests {
         let p = OpenAiCompatProvider::new(format!("http://{addr}"), "k");
         let tok = CancellationToken::new();
         let mut s = p.stream(req(), tok.clone()).await.expect("stream established");
-        let first = tokio::time::timeout(Duration::from_secs(3), s.next())
-            .await
-            .expect("first delta")
-            .expect("stream item")
-            .expect("ok item");
+        let first = tokio::time::timeout(Duration::from_secs(3), s.next()).await.expect("first delta").expect("stream item").expect("ok item");
         assert_eq!(first, StreamEvent::text("hi"));
         tok.cancel();
-        let next = tokio::time::timeout(Duration::from_secs(3), s.next())
-            .await
-            .expect("mid-stream cancel must not wait for the next chunk");
+        let next = tokio::time::timeout(Duration::from_secs(3), s.next()).await.expect("mid-stream cancel must not wait for the next chunk");
         let e = next.expect("stream must yield an error item").expect_err("cancelled");
         assert!(is_cancelled_error(&e), "{e:?}");
         server.abort();

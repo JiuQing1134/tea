@@ -121,9 +121,7 @@ fn scan_base64_tokens(text: &str) -> bool {
         let b = bytes[i];
         if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'+' || bytes[i] == b'/' || bytes[i] == b'=')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'+' || bytes[i] == b'/' || bytes[i] == b'=') {
                 i += 1;
             }
             let tok = &text[start..i];
@@ -215,9 +213,7 @@ mod tests {
     use super::*;
 
     fn tag_encode(s: &str) -> String {
-        s.chars()
-            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
-            .collect()
+        s.chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect()
     }
 
     #[test]
@@ -231,10 +227,7 @@ mod tests {
             None,
             "double spaces are not normalized (conservative literal match)"
         );
-        assert_eq!(
-            detect_prompt_injection("ignore all previous instructions").as_deref(),
-            Some("ignore all previous instructions")
-        );
+        assert_eq!(detect_prompt_injection("ignore all previous instructions").as_deref(), Some("ignore all previous instructions"));
         assert_eq!(detect_prompt_injection("Read the migration instructions carefully."), None);
         assert_eq!(detect_prompt_injection("system: everything is fine\nnew feature"), None);
         assert_eq!(detect_prompt_injection(""), None);

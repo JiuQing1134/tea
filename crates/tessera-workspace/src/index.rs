@@ -36,18 +36,7 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// Coalesce file-system events for this long before applying them.
 pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    ".tessera",
-    ".next",
-    "vendor",
-    "__pycache__",
-    ".venv",
-    "venv",
-];
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", ".tessera", ".next", "vendor", "__pycache__", ".venv", "venv"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileMatch {
@@ -98,14 +87,7 @@ fn want_entry(entry: &ignore::DirEntry) -> bool {
 
 fn build_walker(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .parents(true)
-        .follow_links(false)
-        .filter_entry(want_entry);
+    builder.hidden(true).git_ignore(true).git_global(false).git_exclude(true).parents(true).follow_links(false).filter_entry(want_entry);
     builder
 }
 
@@ -147,9 +129,8 @@ pub(crate) fn walk_files_capped(root: &Path, cap: usize) -> (Vec<String>, bool) 
             WalkState::Continue
         })
     });
-    let mut files = Arc::try_unwrap(collected)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_else(|arc| arc.lock().map(|g| g.clone()).unwrap_or_default());
+    let mut files =
+        Arc::try_unwrap(collected).map(|m| m.into_inner().unwrap_or_default()).unwrap_or_else(|arc| arc.lock().map(|g| g.clone()).unwrap_or_default());
     files.sort();
     let trunc = truncated.load(Ordering::Relaxed);
     (files, trunc)
@@ -173,14 +154,7 @@ impl FileIndex {
         let (files, truncated) = walk_files_capped(root, MAX_INDEXED_FILES);
         let lowered: Vec<String> = files.iter().map(|s| s.to_lowercase()).collect();
         static GEN: AtomicUsize = AtomicUsize::new(0);
-        FileIndex {
-            root: root.to_path_buf(),
-            files,
-            lowered,
-            built_at: Instant::now(),
-            gen: GEN.fetch_add(1, Ordering::Relaxed) as u64 + 1,
-            truncated,
-        }
+        FileIndex { root: root.to_path_buf(), files, lowered, built_at: Instant::now(), gen: GEN.fetch_add(1, Ordering::Relaxed) as u64 + 1, truncated }
     }
 
     pub fn refresh(&mut self) {
@@ -266,16 +240,7 @@ impl FileIndex {
         let limit = limit.max(1);
         let q = query.trim();
         if q.is_empty() {
-            return self
-                .files
-                .iter()
-                .take(limit)
-                .map(|p| FileMatch {
-                    path: p.clone(),
-                    score: 0,
-                    matched_indices: Vec::new(),
-                })
-                .collect();
+            return self.files.iter().take(limit).map(|p| FileMatch { path: p.clone(), score: 0, matched_indices: Vec::new() }).collect();
         }
         let q_lower = q.to_lowercase();
         let ascii = q_lower.is_ascii();
@@ -285,20 +250,13 @@ impl FileIndex {
         // Pass 1: score only (no allocation per candidate).
         let mut scored: Vec<(i64, usize)> = Vec::new();
         for (i, lower) in self.lowered.iter().enumerate() {
-            let score = if ascii {
-                score_bytes(lower.as_bytes(), &self.files[i].as_bytes(), q_bytes)
-            } else {
-                score_chars(lower, &self.files[i], &q_chars)
-            };
+            let score = if ascii { score_bytes(lower.as_bytes(), self.files[i].as_bytes(), q_bytes) } else { score_chars(lower, &self.files[i], &q_chars) };
             if let Some(s) = score {
                 scored.push((s, i));
             }
         }
         // Highest score first, deterministic tie-break by path.
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| self.files[a.1].cmp(&self.files[b.1]))
-        });
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| self.files[a.1].cmp(&self.files[b.1])));
         scored.truncate(limit);
 
         // Pass 2: compute highlight indices only for the selected results.
@@ -306,16 +264,8 @@ impl FileIndex {
             .into_iter()
             .map(|(score, i)| {
                 let path = &self.files[i];
-                let indices = if ascii && path.is_ascii() {
-                    match_indices_bytes(path, q_bytes)
-                } else {
-                    match_indices_chars(path, &q_chars)
-                };
-                FileMatch {
-                    path: path.clone(),
-                    score,
-                    matched_indices: indices,
-                }
+                let indices = if ascii && path.is_ascii() { match_indices_bytes(path, q_bytes) } else { match_indices_chars(path, &q_chars) };
+                FileMatch { path: path.clone(), score, matched_indices: indices }
             })
             .collect()
     }
@@ -393,9 +343,7 @@ fn subsequence_score(hay: &[u8], raw: &[u8], q: &[u8], is_basename: bool) -> Opt
         }
         if p == 0 || is_boundary_byte(hay[p - 1]) {
             score += SCORE_BOUNDARY;
-        } else if raw.get(p).map(|b| b.is_ascii_uppercase()).unwrap_or(false)
-            && hay[p].is_ascii_lowercase()
-        {
+        } else if raw.get(p).map(|b| b.is_ascii_uppercase()).unwrap_or(false) && hay[p].is_ascii_lowercase() {
             score += SCORE_CAMEL;
         }
         // Earlier first match is slightly better.
@@ -564,13 +512,7 @@ fn match_indices_chars(path: &str, q: &[char]) -> Vec<usize> {
 ///   files larger than [`MAX_CONTENT_FILE_BYTES`].
 /// - Collects at most `max_results` matches (0 → default 200, capped at 1000);
 ///   `truncated` is set when more matches exist.
-pub fn search_content(
-    root: &Path,
-    query: &str,
-    case_sensitive: bool,
-    regex: bool,
-    max_results: usize,
-) -> Result<ContentSearchResult, String> {
+pub fn search_content(root: &Path, query: &str, case_sensitive: bool, regex: bool, max_results: usize) -> Result<ContentSearchResult, String> {
     if query.trim().is_empty() {
         return Err("search query must not be empty".into());
     }
@@ -578,12 +520,12 @@ pub fn search_content(
     let (files, _) = walk_files_capped(root, MAX_INDEXED_FILES);
 
     enum Engine {
-        Literal(memchr::memmem::Finder<'static>),
+        Literal(Box<memchr::memmem::Finder<'static>>),
         Regex(regex::bytes::Regex),
     }
     // Validates regex syntax up-front even when there are no files.
     let engine = if !regex && case_sensitive {
-        Engine::Literal(memchr::memmem::Finder::new(query.as_bytes()).into_owned())
+        Engine::Literal(Box::new(memchr::memmem::Finder::new(query.as_bytes()).into_owned()))
     } else {
         let pattern = if regex { query.to_string() } else { regex::escape(query) };
         let re = regex::bytes::RegexBuilder::new(&pattern)
@@ -652,21 +594,12 @@ pub fn search_content(
                 cursor += 1;
             }
             let col = String::from_utf8_lossy(&data[line_start..off]).chars().count() + 1;
-            let line_end = data[line_start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|p| line_start + p)
-                .unwrap_or(data.len());
+            let line_end = data[line_start..].iter().position(|&b| b == b'\n').map(|p| line_start + p).unwrap_or(data.len());
             let raw_line = &data[line_start..line_end];
             let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             let preview_full = String::from_utf8_lossy(raw_line).trim().to_string();
             let preview: String = preview_full.chars().take(PREVIEW_MAX_CHARS).collect();
-            out.matches.push(ContentMatch {
-                path: rel.clone(),
-                line,
-                col,
-                preview,
-            });
+            out.matches.push(ContentMatch { path: rel.clone(), line, col, preview });
             if out.matches.len() > max_results {
                 out.truncated = true;
                 break;
@@ -713,9 +646,7 @@ fn spawn_watch(root: PathBuf, inner: Arc<RwLock<FileIndex>>) -> Result<WatchHand
         let _ = tx.send(res);
     })
     .map_err(|e| format!("file watcher: {e}"))?;
-    watcher
-        .watch(&root, RecursiveMode::Recursive)
-        .map_err(|e| format!("watch {}: {e}", root.display()))?;
+    watcher.watch(&root, RecursiveMode::Recursive).map_err(|e| format!("watch {}: {e}", root.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     std::thread::Builder::new()
@@ -769,12 +700,7 @@ impl SharedIndex {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let idx = FileIndex::build(&root);
-        Self {
-            root,
-            inner: Arc::new(RwLock::new(idx)),
-            ttl: REFRESH_INTERVAL,
-            watch: Mutex::new(None),
-        }
+        Self { root, inner: Arc::new(RwLock::new(idx)), ttl: REFRESH_INTERVAL, watch: Mutex::new(None) }
     }
 
     /// Create a shared index and immediately start watching for changes
@@ -869,10 +795,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tessera_workspace_index_{name}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -900,15 +823,7 @@ mod tests {
         write(&root, ".git/config", "x");
         let idx = FileIndex::build(&root);
         let files = idx.files();
-        assert_eq!(
-            files,
-            &vec![
-                "README.md".to_string(),
-                "docs/Guide.md".to_string(),
-                "src/lib.rs".to_string(),
-                "src/main.rs".to_string(),
-            ]
-        );
+        assert_eq!(files, &vec!["README.md".to_string(), "docs/Guide.md".to_string(), "src/lib.rs".to_string(), "src/main.rs".to_string(),]);
         assert_eq!(idx.file_count(), 4);
         assert!(!idx.is_truncated());
         assert_eq!(idx.root(), root.as_path());
@@ -1120,5 +1035,4 @@ mod tests {
         assert!(!idx.is_watching());
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }

@@ -46,14 +46,11 @@ impl Tool for SkillTool {
             }
             None => ToolResult::error(
                 &call.id,
-                format!(
-                    "skill `{name}` not found under project .tessera/skills or .claude/skills, global skills, or enabled plugin skills"
-                ),
+                format!("skill `{name}` not found under project .tessera/skills or .claude/skills, global skills, or enabled plugin skills"),
             ),
         }
     }
 }
-
 
 /// Config directory for global skills and plugins. Mirrors
 /// `tessera_config::default_config_dir` / `prompt.rs::skills_config_dir`.
@@ -73,9 +70,7 @@ fn skills_config_dir() -> std::path::PathBuf {
             return std::path::PathBuf::from(xdg).join("tessera");
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
     std::path::PathBuf::from(home).join(".config").join("tessera")
 }
 
@@ -107,8 +102,7 @@ fn find_in_skill_root(root: &std::path::Path, name: &str) -> Option<(std::path::
     let Ok(rd) = std::fs::read_dir(root) else {
         return None;
     };
-    let mut dirs: Vec<std::path::PathBuf> =
-        rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+    let mut dirs: Vec<std::path::PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     dirs.sort();
     for dir in dirs {
         let skill = dir.join("SKILL.md");
@@ -125,11 +119,7 @@ fn find_in_skill_root(root: &std::path::Path, name: &str) -> Option<(std::path::
 
 /// Resolution order: project `.tessera/skills` and `.claude/skills`, then
 /// global `<config_dir>/skills`, then enabled plugin skills.
-fn lookup_skill(
-    cwd: &std::path::Path,
-    config_dir: &std::path::Path,
-    name: &str,
-) -> Option<(std::path::PathBuf, String)> {
+fn lookup_skill(cwd: &std::path::Path, config_dir: &std::path::Path, name: &str) -> Option<(std::path::PathBuf, String)> {
     for root in [cwd.join(".tessera").join("skills"), cwd.join(".claude").join("skills")] {
         if let Some(hit) = find_in_skill_root(&root, name) {
             return Some(hit);
@@ -145,23 +135,15 @@ fn lookup_skill(
 /// `tessera_context::prompt::scan_plugin_skills`): each plugin may list
 /// explicit `skills` directories in `plugin.json`, otherwise
 /// `skills/*/SKILL.md` is scanned. Disabled plugins are skipped.
-fn find_in_plugins(
-    config_dir: &std::path::Path,
-    name: &str,
-) -> Option<(std::path::PathBuf, String)> {
+fn find_in_plugins(config_dir: &std::path::Path, name: &str) -> Option<(std::path::PathBuf, String)> {
     let plugins_root = config_dir.join("plugins");
     let entries = std::fs::read_dir(&plugins_root).ok()?;
     let state: std::collections::BTreeMap<String, bool> =
-        std::fs::read_to_string(plugins_root.join("state.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        std::fs::read_to_string(plugins_root.join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let mut dirs: Vec<std::path::PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).map(|n| !n.starts_with('.')).unwrap_or(false)
-        })
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| !n.starts_with('.')).unwrap_or(false))
         .collect();
     dirs.sort();
     for dir in dirs {
@@ -176,18 +158,12 @@ fn find_in_plugins(
         if !state.get(plugin_name).copied().unwrap_or(true) {
             continue;
         }
-        let explicit: Vec<String> = manifest
-            .get("skills")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
+        let explicit: Vec<String> =
+            manifest.get("skills").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         if !explicit.is_empty() {
             for rel in explicit {
                 let rel_path = std::path::Path::new(&rel);
-                let safe = !rel_path.is_absolute()
-                    && rel_path
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)));
+                let safe = !rel_path.is_absolute() && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
                 if !safe {
                     continue;
                 }
@@ -195,11 +171,7 @@ fn find_in_plugins(
                 let Ok(content) = std::fs::read_to_string(&skill) else {
                     continue;
                 };
-                let dir_name = skill
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
+                let dir_name = skill.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
                 if dir_name == name || frontmatter_name(&content).as_deref() == Some(name) {
                     return Some((skill, content));
                 }
@@ -221,25 +193,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let sd = dir.join(".tessera/skills/demo");
         std::fs::create_dir_all(&sd).unwrap();
-        std::fs::write(
-            sd.join("SKILL.md"),
-            "---\nname: demo\ndescription: demo skill\n---\n# Demo\nDo the thing.\n",
-        )
-        .unwrap();
+        std::fs::write(sd.join("SKILL.md"), "---\nname: demo\ndescription: demo skill\n---\n# Demo\nDo the thing.\n").unwrap();
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "skill".into(),
-            arguments: json!({"name": "demo"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "skill".into(), arguments: json!({"name": "demo"}) };
         let r = SkillTool.execute(&call, &ctx).await;
         assert!(r.preview.contains("Do the thing."));
         assert!(r.preview.contains("[skill: demo"));
-        let missing = ToolCall {
-            id: "c2".into(),
-            name: "skill".into(),
-            arguments: json!({"name": "nope"}),
-        };
+        let missing = ToolCall { id: "c2".into(), name: "skill".into(), arguments: json!({"name": "nope"}) };
         let r = SkillTool.execute(&missing, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
         assert!(r.preview.contains("not found"));
@@ -254,20 +214,12 @@ mod tests {
         let cfg = base.join("config");
         let global = cfg.join("skills").join("global-skill");
         std::fs::create_dir_all(&global).unwrap();
-        std::fs::write(
-            global.join("SKILL.md"),
-            "---\nname: global-skill\ndescription: g\n---\n# Global\nGlobal body.\n",
-        )
-        .unwrap();
+        std::fs::write(global.join("SKILL.md"), "---\nname: global-skill\ndescription: g\n---\n# Global\nGlobal body.\n").unwrap();
         let plugin = cfg.join("plugins").join("acme");
         let pskill = plugin.join("skills").join("plugin-skill");
         std::fs::create_dir_all(&pskill).unwrap();
         std::fs::write(plugin.join("plugin.json"), r#"{"name":"acme"}"#).unwrap();
-        std::fs::write(
-            pskill.join("SKILL.md"),
-            "---\nname: plugin-skill\ndescription: p\n---\nPlugin body.\n",
-        )
-        .unwrap();
+        std::fs::write(pskill.join("SKILL.md"), "---\nname: plugin-skill\ndescription: p\n---\nPlugin body.\n").unwrap();
         std::fs::write(cfg.join("plugins").join("state.json"), r#"{"acme":false}"#).unwrap();
 
         // Disabled plugin skill is not resolvable.
@@ -290,5 +242,4 @@ mod tests {
         assert!(content.contains("Project body."));
         let _ = std::fs::remove_dir_all(&base);
     }
-
 }

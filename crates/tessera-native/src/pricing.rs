@@ -66,7 +66,7 @@ pub fn fmt_cny(v: f64) -> String {
 
 /// Tokens/sec from output token count and elapsed milliseconds (`0` when unknown).
 pub fn tokens_per_second(output_tokens: f64, elapsed_ms: f64) -> f64 {
-    if !(output_tokens > 0.0) || !(elapsed_ms > 0.0) {
+    if !output_tokens.is_finite() || !elapsed_ms.is_finite() || output_tokens <= 0.0 || elapsed_ms <= 0.0 {
         0.0
     } else {
         output_tokens / (elapsed_ms / 1000.0)

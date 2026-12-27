@@ -66,13 +66,7 @@ impl<'a> Extractor<'a> {
                 line_starts.push(i + 1);
             }
         }
-        Self {
-            content,
-            bytes: content.as_bytes(),
-            line_starts,
-            path: path.to_string_lossy().replace('\\', "/"),
-            out: Vec::new(),
-        }
+        Self { content, bytes: content.as_bytes(), line_starts, path: path.to_string_lossy().replace('\\', "/"), out: Vec::new() }
     }
 
     fn text(&self, node: Node) -> &'a str {
@@ -97,11 +91,7 @@ impl<'a> Extractor<'a> {
         let start = name_node.start_byte();
         let row = name_node.start_position().row;
         let line_start = self.line_starts.get(row).copied().unwrap_or(0);
-        let col = if start >= line_start && start <= self.content.len() {
-            self.content[line_start..start].chars().count() + 1
-        } else {
-            1
-        };
+        let col = if start >= line_start && start <= self.content.len() { self.content[line_start..start].chars().count() + 1 } else { 1 };
         self.out.push(SymbolInfo {
             name: name.to_string(),
             kind: kind.to_string(),
@@ -113,16 +103,8 @@ impl<'a> Extractor<'a> {
     }
 
     fn finish(mut self) -> Vec<SymbolInfo> {
-        self.out.sort_by(|a, b| {
-            a.line
-                .cmp(&b.line)
-                .then(a.col.cmp(&b.col))
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.kind.cmp(&b.kind))
-        });
-        self.out.dedup_by(|a, b| {
-            a.name == b.name && a.kind == b.kind && a.line == b.line && a.col == b.col && a.container == b.container
-        });
+        self.out.sort_by(|a, b| a.line.cmp(&b.line).then(a.col.cmp(&b.col)).then_with(|| a.name.cmp(&b.name)).then_with(|| a.kind.cmp(&b.kind)));
+        self.out.dedup_by(|a, b| a.name == b.name && a.kind == b.kind && a.line == b.line && a.col == b.col && a.container == b.container);
         self.out.truncate(MAX_SYMBOLS_PER_FILE);
         self.out
     }
@@ -143,10 +125,7 @@ fn strip_quotes(raw: &str) -> &str {
 }
 
 fn is_noise_name(name: &str) -> bool {
-    matches!(
-        name,
-        "if" | "for" | "while" | "switch" | "catch" | "return" | "else" | "do" | "try" | "sizeof" | "foreach" | "lock"
-    )
+    matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return" | "else" | "do" | "try" | "sizeof" | "foreach" | "lock")
 }
 
 fn named_children_vec<'t>(node: Node<'t>) -> Vec<Node<'t>> {
@@ -217,10 +196,7 @@ mod rust {
                 }
             }
             "impl_item" => {
-                let cname = node
-                    .child_by_field_name("type")
-                    .map(|t| rust_type_name(ex.content, t))
-                    .filter(|s| !s.is_empty());
+                let cname = node.child_by_field_name("type").map(|t| rust_type_name(ex.content, t)).filter(|s| !s.is_empty());
                 if let Some(body) = node.child_by_field_name("body") {
                     let c = cname.as_deref().or(container);
                     items(ex, body, c.filter(|s| !s.is_empty()), true);
@@ -257,22 +233,12 @@ mod rust {
     fn rust_type_name(content: &str, node: Node) -> String {
         let text_of = |n: Node| n.utf8_text(content.as_bytes()).unwrap_or("");
         match node.kind() {
-            "generic_type" => node
-                .child_by_field_name("type")
-                .map(|n| rust_type_name(content, n))
-                .unwrap_or_default(),
-            "reference_type" | "pointer_type" | "array_type" | "slice_type" | "parenthesized_type" => node
-                .child_by_field_name("type")
-                .map(|n| rust_type_name(content, n))
-                .unwrap_or_default(),
+            "generic_type" => node.child_by_field_name("type").map(|n| rust_type_name(content, n)).unwrap_or_default(),
+            "reference_type" | "pointer_type" | "array_type" | "slice_type" | "parenthesized_type" => {
+                node.child_by_field_name("type").map(|n| rust_type_name(content, n)).unwrap_or_default()
+            }
             "scoped_type_identifier" => node.child_by_field_name("name").map(text_of).unwrap_or("").to_string(),
-            _ => text_of(node)
-                .split('<')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches("r#")
-                .to_string(),
+            _ => text_of(node).split('<').next().unwrap_or("").trim().trim_start_matches("r#").to_string(),
         }
     }
 }
@@ -359,10 +325,7 @@ mod js {
                     item(ex, decl, container);
                 } else if let Some(value) = node.child_by_field_name("value") {
                     // `export default function foo() {}` / `export default class Foo {}`
-                    if matches!(
-                        value.kind(),
-                        "function_expression" | "function" | "arrow_function" | "class" | "class_expression"
-                    ) {
+                    if matches!(value.kind(), "function_expression" | "function" | "arrow_function" | "class" | "class_expression") {
                         item(ex, value, container);
                     }
                 }
@@ -470,13 +433,8 @@ mod js {
                 }
                 "public_field_definition" | "field_definition" => {
                     // Class field initialised with an arrow function / function expression.
-                    let name = child
-                        .child_by_field_name("name")
-                        .or_else(|| child.child_by_field_name("property"));
-                    let is_fn = child
-                        .child_by_field_name("value")
-                        .map(|v| matches!(v.kind(), "arrow_function" | "function_expression"))
-                        .unwrap_or(false);
+                    let name = child.child_by_field_name("name").or_else(|| child.child_by_field_name("property"));
+                    let is_fn = child.child_by_field_name("value").map(|v| matches!(v.kind(), "arrow_function" | "function_expression")).unwrap_or(false);
                     if let (true, Some(n)) = (is_fn, name) {
                         ex.push(n, "method", container);
                     }
@@ -628,9 +586,7 @@ mod cfamily {
             }
         }
         // `typedef int MyInt;` / `typedef struct Foo Foo;` (no body) → type alias.
-        let alias = declarator
-            .and_then(c_simple_decl_name)
-            .or_else(|| type_node.and_then(|t| t.child_by_field_name("name")));
+        let alias = declarator.and_then(c_simple_decl_name).or_else(|| type_node.and_then(|t| t.child_by_field_name("name")));
         if let Some(n) = alias {
             ex.push(n, "type", scope);
         }
@@ -659,19 +615,11 @@ mod cfamily {
         loop {
             match node.kind() {
                 "type_identifier" | "identifier" | "field_identifier" => return Some(node),
-                "pointer_declarator" | "reference_declarator" | "attributed_declarator" | "parenthesized_declarator"
-                | "array_declarator" => {
+                "pointer_declarator" | "reference_declarator" | "attributed_declarator" | "parenthesized_declarator" | "array_declarator" => {
                     let next = node.child_by_field_name("declarator").or_else(|| {
                         let mut cur = node.walk();
                         let found = node.named_children(&mut cur).find(|c| {
-                            matches!(
-                                c.kind(),
-                                "type_identifier"
-                                    | "identifier"
-                                    | "pointer_declarator"
-                                    | "parenthesized_declarator"
-                                    | "array_declarator"
-                            )
+                            matches!(c.kind(), "type_identifier" | "identifier" | "pointer_declarator" | "parenthesized_declarator" | "array_declarator")
                         });
                         found
                     });
@@ -695,8 +643,7 @@ mod cfamily {
                     Some(n) => node = n,
                     None => return (None, None),
                 },
-                "pointer_declarator" | "reference_declarator" | "attributed_declarator" | "parenthesized_declarator"
-                | "init_declarator" => {
+                "pointer_declarator" | "reference_declarator" | "attributed_declarator" | "parenthesized_declarator" | "init_declarator" => {
                     let next = node.child_by_field_name("declarator").or_else(|| {
                         let mut cur = node.walk();
                         let found = node.named_children(&mut cur).find(|c| {
@@ -761,9 +708,7 @@ mod go {
                 }
                 "method_declaration" => {
                     let name = child.child_by_field_name("name");
-                    let recv = child
-                        .child_by_field_name("receiver")
-                        .and_then(|r| go_receiver_type(ex.content, r));
+                    let recv = child.child_by_field_name("receiver").and_then(|r| go_receiver_type(ex.content, r));
                     if let Some(n) = name {
                         ex.push(n, "method", recv.as_deref());
                     }
@@ -843,11 +788,7 @@ mod go {
 
     fn go_receiver_type(content: &str, receiver: Node) -> Option<String> {
         for p in named_children_vec(receiver) {
-            let ty = if p.kind() == "parameter_declaration" {
-                p.child_by_field_name("type")
-            } else {
-                Some(p)
-            };
+            let ty = if p.kind() == "parameter_declaration" { p.child_by_field_name("type") } else { Some(p) };
             if let Some(t) = ty {
                 let name = go_type_name(content, t);
                 if !name.is_empty() {
@@ -865,15 +806,8 @@ mod go {
                 let child = node.named_children(&mut cur).next();
                 child.map(|c| go_type_name(content, c)).unwrap_or_default()
             }
-            "generic_type" => node
-                .child_by_field_name("type")
-                .map(|t| go_type_name(content, t))
-                .unwrap_or_default(),
-            "qualified_type" => node
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(content.as_bytes()).ok())
-                .unwrap_or("")
-                .to_string(),
+            "generic_type" => node.child_by_field_name("type").map(|t| go_type_name(content, t)).unwrap_or_default(),
+            "qualified_type" => node.child_by_field_name("name").and_then(|n| n.utf8_text(content.as_bytes()).ok()).unwrap_or("").to_string(),
             _ => node.utf8_text(content.as_bytes()).unwrap_or("").trim().to_string(),
         }
     }
@@ -1149,13 +1083,7 @@ export class Panel {
         let syms = extract_symbols_ts(Path::new("src/Card.tsx"), tsx).unwrap();
         assert_eq!(
             names(&syms),
-            vec![
-                ("Props", "interface", 1),
-                ("Card", "function", 2),
-                ("Badge", "function", 5),
-                ("Panel", "class", 6),
-                ("render", "method", 7),
-            ]
+            vec![("Props", "interface", 1), ("Card", "function", 2), ("Badge", "function", 5), ("Panel", "class", 6), ("render", "method", 7),]
         );
         assert_eq!(find(&syms, "render").container.as_deref(), Some("Panel"));
     }
@@ -1476,11 +1404,7 @@ func helper() {}
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(
-            dir.join("src/engine.rs"),
-            "pub struct Engine;\nimpl Engine {\n    pub fn start(&self) {}\n}\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("src/engine.rs"), "pub struct Engine;\nimpl Engine {\n    pub fn start(&self) {}\n}\n").unwrap();
         std::fs::write(dir.join("src/Main.java"), "public class Main {\n    public void run() {\n    }\n}\n").unwrap();
         let mut idx = crate::symbols::SymbolIndex::build(&dir);
         assert_eq!(idx.file_count(), 2);
@@ -1511,11 +1435,7 @@ func helper() {}
         assert_eq!(version[0].kind, "const");
         assert_eq!(version[0].container, None);
         // refresh_file re-reads from disk (watcher path).
-        std::fs::write(
-            dir.join("src/engine.rs"),
-            "impl Engine {\n    pub fn restart(&self) {}\n}\npub const VERSION: u32 = 1;\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("src/engine.rs"), "impl Engine {\n    pub fn restart(&self) {}\n}\npub const VERSION: u32 = 1;\n").unwrap();
         idx.refresh_file("src/engine.rs");
         assert_eq!(idx.search("restart", 5)[0].container.as_deref(), Some("Engine"));
         let _ = std::fs::remove_dir_all(&dir);

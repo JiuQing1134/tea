@@ -6,9 +6,15 @@ use crate::truncate::{collapse_carriage_returns, truncate_middle};
 use async_trait::async_trait;
 use serde_json::json;
 use std::time::{Duration, Instant};
-use tessera_protocol::{redact_secrets, ToolCall, ToolResult, ToolStatus, ToolSpec};
+use tessera_protocol::{redact_secrets, ToolCall, ToolResult, ToolSpec, ToolStatus};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::sync::CancellationToken;
 
 const MAX_INLINE_CHARS: usize = 12_000;
+/// Foreground output is drained continuously but only this many bytes per
+/// stream are retained in memory. This prevents noisy builds from OOMing the
+/// harness before the existing preview/artifact truncation can run.
+pub(crate) const MAX_FOREGROUND_CAPTURE_PER_STREAM: usize = 2 * 1024 * 1024;
 
 /// Environment variables passed through to shell commands (allowlist). Anything
 /// else — API keys, tokens, credentials, custom secrets — is dropped so a shell
@@ -89,13 +95,7 @@ const ENV_ALLOWLIST: &[&str] = &[
 /// Whether `key` is on the shell environment allowlist. Windows environment
 /// variable names are case-insensitive, POSIX ones are not.
 fn env_is_allowed(key: &str) -> bool {
-    ENV_ALLOWLIST.iter().any(|a| {
-        if cfg!(windows) {
-            a.eq_ignore_ascii_case(key)
-        } else {
-            *a == key
-        }
-    })
+    ENV_ALLOWLIST.iter().any(|a| if cfg!(windows) { a.eq_ignore_ascii_case(key) } else { *a == key })
 }
 
 /// Keep only allowlisted variables from `vars`. Split out from
@@ -108,7 +108,7 @@ where
     vars.into_iter().filter(|(k, _)| env_is_allowed(k)).collect()
 }
 
-pub(crate) fn apply_restricted_env(cmd: &mut tokio::process::Command) {
+pub fn apply_restricted_env(cmd: &mut tokio::process::Command) {
     cmd.env_clear();
     for (k, v) in filtered_env(std::env::vars()) {
         cmd.env(&k, &v);
@@ -225,12 +225,7 @@ pub(crate) fn decode_with_codepage(bytes: &[u8], codepage: u32) -> Option<String
 ///   Landlock filesystem confinement via `pre_exec` (read+execute everywhere,
 ///   write only workspace + temp dirs + `/dev` char devices).
 /// - macOS: `/usr/bin/sandbox-exec` with a Seatbelt profile when available.
-fn build_shell_command_with(
-    command: &str,
-    cwd: &std::path::Path,
-    workspace: &std::path::Path,
-    mode: crate::sandbox::SandboxMode,
-) -> tokio::process::Command {
+fn build_shell_command_with(command: &str, cwd: &std::path::Path, workspace: &std::path::Path, mode: crate::sandbox::SandboxMode) -> tokio::process::Command {
     #[cfg(windows)]
     {
         use crate::sandbox::{lowbox_helper_args, lowbox_helper_exe, SandboxMode};
@@ -274,12 +269,8 @@ fn build_shell_command_with(
     #[cfg(target_os = "macos")]
     {
         use crate::sandbox::{seatbelt_launch, LaunchPlan, SandboxMode};
-        if matches!(mode, SandboxMode::Auto | SandboxMode::Seatbelt)
-            && std::path::Path::new("/usr/bin/sandbox-exec").exists()
-        {
-            if let LaunchPlan::Wrapped { program, args } =
-                seatbelt_launch("sh", &["-c".to_string(), command.to_string()], cwd)
-            {
+        if matches!(mode, SandboxMode::Auto | SandboxMode::Seatbelt) && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+            if let LaunchPlan::Wrapped { program, args } = seatbelt_launch("sh", &["-c".to_string(), command.to_string()], cwd) {
                 let mut c = tokio::process::Command::new(program);
                 c.args(args);
                 return c;
@@ -296,6 +287,164 @@ fn build_shell_command_with(
         c.arg("-c").arg(command);
         c
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ForegroundCapture {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+}
+
+async fn read_capped_stream<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Vec<u8>, u64, bool) {
+    let mut kept = Vec::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if kept.len() < cap {
+                    let room = cap - kept.len();
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        }
+    }
+    (kept, total, total > cap as u64)
+}
+
+async fn collect_reader(task: Option<tokio::task::JoinHandle<(Vec<u8>, u64, bool)>>) -> (Vec<u8>, u64, bool) {
+    let Some(mut task) = task else {
+        return (Vec::new(), 0, false);
+    };
+    match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+        Ok(Ok(v)) => v,
+        _ => {
+            task.abort();
+            (Vec::new(), 0, true)
+        }
+    }
+}
+
+async fn fallback_kill(pid: Option<u32>, sandbox_active: bool) {
+    let Some(pid) = pid else { return };
+    if sandbox_active {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(unix)]
+    {
+        // Shell/verify children are put in their own process group (pgid=pid).
+        // Kill the whole group so grandchildren cannot outlive the tool.
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+}
+
+/// Wait for a already-spawned foreground child while enforcing timeout,
+/// cancellation, and bounded capture. The caller must take no pipes before
+/// calling; this function owns them and drains both continuously.
+pub(crate) async fn wait_for_foreground(
+    mut child: tokio::process::Child,
+    sandbox: ProcessSandbox,
+    timeout_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<ForegroundCapture, String> {
+    let started = Instant::now();
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_task = stdout.map(|r| tokio::spawn(read_capped_stream(r, MAX_FOREGROUND_CAPTURE_PER_STREAM)));
+    let err_task = stderr.map(|r| tokio::spawn(read_capped_stream(r, MAX_FOREGROUND_CAPTURE_PER_STREAM)));
+
+    enum End {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+    let end = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => End::Cancelled,
+        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => End::TimedOut,
+        status = child.wait() => End::Exited(status),
+    };
+
+    let (mut exit_code, timed_out, cancelled) = match end {
+        End::Exited(Ok(status)) => (status.code(), false, false),
+        End::Exited(Err(_e)) => {
+            sandbox.terminate();
+            fallback_kill(pid, sandbox.active()).await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            let (stdout, stdout_bytes, stdout_truncated) = collect_reader(out_task).await;
+            let (stderr, stderr_bytes, stderr_truncated) = collect_reader(err_task).await;
+            return Ok(ForegroundCapture {
+                exit_code: None,
+                stdout,
+                stderr,
+                stdout_bytes,
+                stderr_bytes,
+                truncated: stdout_truncated || stderr_truncated,
+                timed_out: false,
+                cancelled: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        End::TimedOut => {
+            sandbox.terminate();
+            fallback_kill(pid, sandbox.active()).await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            (None, true, false)
+        }
+        End::Cancelled => {
+            sandbox.terminate();
+            fallback_kill(pid, sandbox.active()).await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            (None, false, true)
+        }
+    };
+
+    // Once the process has exited or been killed, reader tasks normally finish
+    // immediately. The short bound protects against a detached grandchild that
+    // inherited a pipe and escaped the process tree.
+    let (stdout, stdout_bytes, stdout_truncated) = collect_reader(out_task).await;
+    let (stderr, stderr_bytes, stderr_truncated) = collect_reader(err_task).await;
+    if timed_out || cancelled {
+        exit_code = None;
+    }
+    Ok(ForegroundCapture {
+        exit_code,
+        stdout,
+        stderr,
+        stdout_bytes,
+        stderr_bytes,
+        truncated: stdout_truncated || stderr_truncated,
+        timed_out,
+        cancelled,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 pub struct ShellTool {
@@ -341,23 +490,11 @@ impl Tool for ShellTool {
         let Some(command) = arg_str(&call.arguments, "command") else {
             return missing_arg_error(&call.id, "shell", "command");
         };
-        let background = call
-            .arguments
-            .get("background")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let background = call.arguments.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
         let timeout_ms = if background {
-            call.arguments
-                .get("timeout_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(DEFAULT_BG_TIMEOUT_MS)
-                .clamp(100, MAX_BG_TIMEOUT_MS)
+            call.arguments.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_BG_TIMEOUT_MS).clamp(100, MAX_BG_TIMEOUT_MS)
         } else {
-            call.arguments
-                .get("timeout_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(self.default_timeout_ms)
-                .clamp(1, self.max_timeout_ms)
+            call.arguments.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(self.default_timeout_ms).clamp(1, self.max_timeout_ms)
         };
         let cwd = match arg_str(&call.arguments, "cwd") {
             Some(c) => {
@@ -374,11 +511,9 @@ impl Tool for ShellTool {
         let mode = crate::sandbox::sandbox_mode_from_env();
 
         let mut cmd = build_shell_command_with(&command, &cwd, &ctx.cwd, mode);
-        cmd.current_dir(&cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        cmd.current_dir(&cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         apply_restricted_env(&mut cmd);
         #[cfg(windows)]
         if mode == crate::sandbox::SandboxMode::Lowbox {
@@ -402,15 +537,7 @@ impl Tool for ShellTool {
         let sandbox = ProcessSandbox::attach(&child);
 
         if background {
-            let job = ctx.jobs.spawn(
-                command.clone(),
-                cwd.display().to_string(),
-                pid,
-                child,
-                sandbox,
-                timeout_ms,
-                ctx.cancel.clone(),
-            );
+            let job = ctx.jobs.spawn(command.clone(), cwd.display().to_string(), pid, child, sandbox, timeout_ms, ctx.cancel.clone());
             let preview = format!(
                 "[background job started: {} (pid={:?})] {}\nUse job(action=\"output\"|\"wait\"|\"kill\", id=\"{}\") to inspect or stop it. Timeout: {}s.",
                 job.id,
@@ -424,89 +551,70 @@ impl Tool for ShellTool {
             return r;
         }
 
-        let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await;
-        match waited {
-            Err(_) => {
-                // timeout: kill the whole process tree
-                sandbox.terminate();
-                if !sandbox.active() {
-                    if let Some(pid) = pid {
-                        #[cfg(windows)]
-                        {
-                            let _ = tokio::process::Command::new("taskkill")
-                                .args(["/F", "/T", "/PID", &pid.to_string()])
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status()
-                                .await;
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            let _ = std::process::Command::new("kill")
-                                .args(["-TERM", &pid.to_string()])
-                                .status();
-                        }
-                    }
-                }
-                let mut r = ToolResult::error(
-                    &call.id,
-                    format!("command timed out after {timeout_ms} ms (process tree killed)"),
-                );
-                r.status = ToolStatus::Timeout;
-                r.duration_ms = started.elapsed().as_millis() as u64;
-                r
+        let capture = match wait_for_foreground(child, sandbox, timeout_ms, &ctx.cancel).await {
+            Ok(c) => c,
+            Err(e) => return ToolResult::error(&call.id, format!("wait failed: {e}")),
+        };
+        if capture.cancelled {
+            let mut r = ToolResult::error(&call.id, "command cancelled; process tree terminated");
+            r.duration_ms = capture.duration_ms;
+            return r;
+        }
+        if capture.timed_out {
+            let mut r = ToolResult::error(&call.id, format!("command timed out after {timeout_ms} ms (process tree killed)"));
+            r.status = ToolStatus::Timeout;
+            r.duration_ms = capture.duration_ms;
+            return r;
+        }
+
+        let exit_code = capture.exit_code;
+        // Redact secrets before the output is shown, spilled to an artifact,
+        // or written to events.
+        let stdout = redact_secrets(&collapse_carriage_returns(&decode_console_output(&capture.stdout)));
+        let stderr = redact_secrets(&collapse_carriage_returns(&decode_console_output(&capture.stderr)));
+        let stderr_head = stderr.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
+        let mut combined = String::new();
+        combined.push_str(&stdout);
+        if !stderr.trim().is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
             }
-            Ok(Err(e)) => ToolResult::error(&call.id, format!("wait failed: {e}")),
-            Ok(Ok(output)) => {
-                let exit_code = output.status.code();
-                // Redact secrets before the output is shown, spilled to an
-                // artifact, or written to events.
-                let stdout = redact_secrets(&collapse_carriage_returns(&decode_console_output(&output.stdout)));
-                let stderr = redact_secrets(&collapse_carriage_returns(&decode_console_output(&output.stderr)));
-                let stderr_head = stderr
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .map(|l| l.trim_end().chars().take(300).collect::<String>());
-                let mut combined = String::new();
-                combined.push_str(&stdout);
-                if !stderr.trim().is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
-                    }
-                    combined.push_str("[stderr]\n");
-                    combined.push_str(&stderr);
-                }
-                let truncated = truncate_middle(&combined, MAX_INLINE_CHARS);
-                let mut preview = truncated.text;
-                let mut handle = None;
-                if truncated.truncated {
-                    let store = ArtifactStore::new(&ctx.artifact_dir);
-                    if let Ok(h) = store.save(&combined) {
-                        preview.push_str(&format!(
-                            "\n[full output saved: handle={h}. Use read_handle to inspect ranges.]"
-                        ));
-                        handle = Some(h);
-                    }
-                }
-                let ok = exit_code == Some(0);
-                let mut r = ToolResult {
-                    call_id: call.id.clone(),
-                    status: if ok { ToolStatus::Ok } else { ToolStatus::Error },
-                    exit_code,
-                    preview: if preview.trim().is_empty() { format!("exit_code={exit_code:?}") } else { preview },
-                    stdout_handle: handle,
-                    stderr_head,
-                    truncated: truncated.truncated,
-                    artifact: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    changed_paths: Vec::new(),
-                };
-                if !ok && r.preview.is_empty() {
-                    r.preview = format!("command failed with exit_code={exit_code:?}");
-                }
-                r
+            combined.push_str("[stderr]\n");
+            combined.push_str(&stderr);
+        }
+        if capture.truncated {
+            combined.push_str(&format!(
+                "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
+                MAX_FOREGROUND_CAPTURE_PER_STREAM, capture.stdout_bytes, capture.stderr_bytes
+            ));
+        }
+        let truncated = truncate_middle(&combined, MAX_INLINE_CHARS);
+        let mut preview = truncated.text;
+        let mut handle = None;
+        if truncated.truncated || capture.truncated {
+            let store = ArtifactStore::new(&ctx.artifact_dir);
+            if let Ok(h) = store.save(&combined) {
+                preview.push_str(&format!("\n[captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
+                handle = Some(h);
             }
         }
+        let ok = exit_code == Some(0);
+        let mut r = ToolResult {
+            call_id: call.id.clone(),
+            status: if ok { ToolStatus::Ok } else { ToolStatus::Error },
+            exit_code,
+            preview: if preview.trim().is_empty() { format!("exit_code={exit_code:?}") } else { preview },
+            stdout_handle: handle,
+            stderr_head,
+            truncated: truncated.truncated || capture.truncated,
+            artifact: None,
+            duration_ms: capture.duration_ms,
+            changed_paths: Vec::new(),
+        };
+        if !ok && r.preview.is_empty() {
+            r.preview = format!("command failed with exit_code={exit_code:?}");
+        }
+        r
     }
 }
 
@@ -522,16 +630,8 @@ mod tests {
 
     #[tokio::test]
     async fn exit_code_and_stderr_preserved() {
-        let cmd = if cfg!(windows) {
-            "echo before & echo boom 1>&2 & exit /b 7"
-        } else {
-            "echo before; echo boom 1>&2; exit 7"
-        };
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": cmd}),
-        };
+        let cmd = if cfg!(windows) { "echo before & echo boom 1>&2 & exit /b 7" } else { "echo before; echo boom 1>&2; exit 7" };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd}) };
         let r = ShellTool::default().execute(&call, &ctx()).await;
         assert_eq!(r.status, ToolStatus::Error);
         assert_eq!(r.exit_code, Some(7));
@@ -546,11 +646,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
         let cmd = if cfg!(windows) { "cd" } else { "pwd" };
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": cmd, "cwd": "sub"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd, "cwd": "sub"}) };
         let r = ShellTool::default().execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.to_lowercase().contains("sub"), "cwd subdir should be used: {}", r.preview);
@@ -559,33 +655,35 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_kills() {
-        let cmd = if cfg!(windows) {
-            "ping -n 6 127.0.0.1 >nul"
-        } else {
-            "sleep 5"
-        };
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": cmd, "timeout_ms": 300}),
-        };
+        let cmd = if cfg!(windows) { "ping -n 6 127.0.0.1 >nul" } else { "sleep 5" };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd, "timeout_ms": 300}) };
         let r = ShellTool::default().execute(&call, &ctx()).await;
         assert_eq!(r.status, ToolStatus::Timeout);
         assert!(r.preview.contains("timed out"));
     }
 
     #[tokio::test]
+    async fn foreground_cancellation_stops_promptly_and_kills_child() {
+        let ctx = ctx();
+        let cancel = ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel.cancel();
+        });
+        let cmd = if cfg!(windows) { "ping -n 20 127.0.0.1 >nul" } else { "sleep 20" };
+        let call = ToolCall { id: "cancel-shell".into(), name: "shell".into(), arguments: json!({"command": cmd, "timeout_ms": 20000}) };
+        let started = Instant::now();
+        let r = ShellTool::default().execute(&call, &ctx).await;
+        assert!(started.elapsed() < Duration::from_secs(3), "cancel took {:?}", started.elapsed());
+        assert!(r.status.is_error());
+        assert!(r.preview.contains("cancelled"), "{}", r.preview);
+    }
+
+    #[tokio::test]
     async fn large_output_spills() {
-        let cmd = if cfg!(windows) {
-            "for /L %i in (1,1,3000) do @echo line %i 0123456789"
-        } else {
-            "for i in $(seq 1 3000); do echo line $i 0123456789; done"
-        };
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": cmd}),
-        };
+        let cmd =
+            if cfg!(windows) { "for /L %i in (1,1,3000) do @echo line %i 0123456789" } else { "for i in $(seq 1 3000); do echo line $i 0123456789; done" };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd}) };
         let r = ShellTool::default().execute(&call, &ctx()).await;
         assert_eq!(r.status, ToolStatus::Ok);
         assert!(r.truncated);
@@ -688,15 +786,7 @@ mod tests {
         ];
         let kept = filtered_env(vars);
         let keys: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
-        for expected in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "http_proxy",
-            "no_proxy",
-            "SSL_CERT_FILE",
-            "PIP_INDEX_URL",
-            "GIT_SSH_COMMAND",
-        ] {
+        for expected in ["HTTPS_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "PIP_INDEX_URL", "GIT_SSH_COMMAND"] {
             assert!(keys.contains(&expected), "{expected} missing from filtered env: {keys:?}");
         }
         for secret in ["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "TESSERA_API_KEY", "AWS_SECRET_ACCESS_KEY"] {
@@ -713,11 +803,7 @@ mod tests {
         let secret_value = "TopSecretEnvValue-9001";
         std::env::set_var(key, value);
         std::env::set_var(secret_key, secret_value);
-        let cmd = if cfg!(windows) {
-            "echo [%PIP_INDEX_URL%][%TESSERA_PROXY_TEST_SECRET%]"
-        } else {
-            "echo [$PIP_INDEX_URL][$TESSERA_PROXY_TEST_SECRET]"
-        };
+        let cmd = if cfg!(windows) { "echo [%PIP_INDEX_URL%][%TESSERA_PROXY_TEST_SECRET%]" } else { "echo [$PIP_INDEX_URL][$TESSERA_PROXY_TEST_SECRET]" };
         let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd}) };
         let r = ShellTool::default().execute(&call, &ctx()).await;
         match prev {
@@ -776,11 +862,7 @@ mod tests {
         // cmd.exe built-ins write piped stdout in the console code page (GBK /
         // CP936 on a Chinese system); the tool must surface readable text, not
         // U+FFFD garbage.
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": "echo 中文测试"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": "echo 中文测试"}) };
         let r = ShellTool::default().execute(&call, &ctx()).await;
         assert_eq!(r.status, ToolStatus::Ok, "{:?}", r.preview);
         assert!(r.preview.contains("中文测试"), "console text was not decoded: {:?}", r.preview);
@@ -789,11 +871,7 @@ mod tests {
 
     #[tokio::test]
     async fn secret_output_is_redacted_in_preview() {
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": "echo token=sk-abcdef0123456789ABCDEF"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": "echo token=sk-abcdef0123456789ABCDEF"}) };
         let r = ShellTool::default().execute(&call, &ctx()).await;
         assert!(!r.preview.contains("sk-abcdef0123456789ABCDEF"), "{}", r.preview);
         assert!(r.preview.contains("[REDACTED]"), "{}", r.preview);
@@ -816,12 +894,7 @@ mod tests {
         let call = ToolCall { id: id.into(), name: "shell".into(), arguments: args };
         let r = ShellTool::default().execute(&call, ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "background spawn failed: {}", r.preview);
-        r.preview
-            .split("started: ")
-            .nth(1)
-            .and_then(|s| s.split(' ').next())
-            .expect("job id in preview")
-            .to_string()
+        r.preview.split("started: ").nth(1).and_then(|s| s.split(' ').next()).expect("job id in preview").to_string()
     }
 
     async fn job(ctx: &ToolCtx, id: &str, args: serde_json::Value) -> ToolResult {
@@ -907,11 +980,7 @@ mod tests {
     #[tokio::test]
     async fn background_job_streams_output_kills_and_times_out() {
         let ctx = bg_dir("stream");
-        let long_cmd = if cfg!(windows) {
-            "echo line1 & ping -n 30 127.0.0.1 >nul"
-        } else {
-            "echo line1; sleep 30"
-        };
+        let long_cmd = if cfg!(windows) { "echo line1 & ping -n 30 127.0.0.1 >nul" } else { "echo line1; sleep 30" };
         let jid = bg(&ctx, "s1", long_cmd, json!({})).await;
         let mut seen = false;
         for _ in 0..40 {
@@ -942,11 +1011,7 @@ mod tests {
     #[tokio::test]
     async fn shell_command_with_quotes_is_passed_verbatim() {
         let ctx = bg_dir("quotes");
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": "echo \"hi there\" & echo done"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": "echo \"hi there\" & echo done"}) };
         let r = ShellTool::default().execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.contains("\"hi there\""), "quotes must survive cmd /C: {}", r.preview);
@@ -963,10 +1028,7 @@ mod tests {
         }
         let ctx = bg_dir("bwrap_confine");
         let inside = ShellTool::default()
-            .execute(
-                &ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": "echo ok > inside.txt"}) },
-                &ctx,
-            )
+            .execute(&ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": "echo ok > inside.txt"}) }, &ctx)
             .await;
         assert_eq!(inside.status, ToolStatus::Ok, "{}", inside.preview);
         assert!(ctx.cwd.join("inside.txt").is_file());
@@ -974,11 +1036,7 @@ mod tests {
         // $HOME lives on the read-only root bind; writing there must fail.
         let escape = ShellTool::default()
             .execute(
-                &ToolCall {
-                    id: "c2".into(),
-                    name: "shell".into(),
-                    arguments: json!({"command": "echo escaped > \"$HOME/tessera_bwrap_escape_probe.txt\""}),
-                },
+                &ToolCall { id: "c2".into(), name: "shell".into(), arguments: json!({"command": "echo escaped > \"$HOME/tessera_bwrap_escape_probe.txt\""}) },
                 &ctx,
             )
             .await;
@@ -1014,25 +1072,15 @@ mod tests {
             .await
             .expect("spawn landlock-confined shell");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            ctx.cwd.join("inside.txt").is_file(),
-            "workspace write must succeed under Landlock: status={:?} stderr={stderr}",
-            out.status
-        );
+        assert!(ctx.cwd.join("inside.txt").is_file(), "workspace write must succeed under Landlock: status={:?} stderr={stderr}", out.status);
         assert!(
             ctx.cwd.join("host.txt").is_file() && !std::fs::read_to_string(ctx.cwd.join("host.txt")).unwrap_or_default().is_empty(),
             "read-only files outside the workspace must stay readable: stderr={stderr}"
         );
-        assert!(
-            !out.status.success(),
-            "write outside the workspace ($HOME) must fail under Landlock; stderr={stderr}"
-        );
+        assert!(!out.status.success(), "write outside the workspace ($HOME) must fail under Landlock; stderr={stderr}");
         let home = std::env::var("HOME").unwrap_or_default();
         assert!(!home.is_empty(), "HOME must be set for this test");
-        assert!(
-            !std::path::Path::new(&home).join("tessera_landlock_escape_probe.txt").exists(),
-            "escaped file was created in $HOME despite Landlock"
-        );
+        assert!(!std::path::Path::new(&home).join("tessera_landlock_escape_probe.txt").exists(), "escaped file was created in $HOME despite Landlock");
         let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
     }
 
@@ -1047,18 +1095,11 @@ mod tests {
         // command keeps running. With a 500 ms timeout the Job Object must kill
         // the grandchild before it can write the marker.
         let cmd = "start /b cmd /C \"ping -n 4 127.0.0.1 >nul & echo leaked > marker.txt\" & ping -n 9 127.0.0.1 >nul";
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": cmd, "timeout_ms": 500}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd, "timeout_ms": 500}) };
         let r = ShellTool::default().execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Timeout, "{}", r.preview);
         tokio::time::sleep(Duration::from_millis(3600)).await;
-        assert!(
-            !dir.join("marker.txt").exists(),
-            "grandchild process survived the timeout (process tree was not killed)"
-        );
+        assert!(!dir.join("marker.txt").exists(), "grandchild process survived the timeout (process tree was not killed)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

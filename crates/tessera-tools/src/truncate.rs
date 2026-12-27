@@ -50,9 +50,7 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> Truncated {
     };
     let tail = &s[tail_start..];
 
-    let omitted = total
-        .saturating_sub(head.chars().count())
-        .saturating_sub(tail.chars().count());
+    let omitted = total.saturating_sub(head.chars().count()).saturating_sub(tail.chars().count());
     let omitted_lines = s[head_end..tail_start].lines().count();
     let marker = format!("\n[... {omitted} chars / {omitted_lines} lines omitted ...]\n");
     let mut text = String::with_capacity(head.len() + tail.len() + marker.len());

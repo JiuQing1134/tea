@@ -20,9 +20,7 @@ pub struct Event {
 }
 
 pub fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+    OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
 /// In-memory + optional JSONL-backed event log.
@@ -31,11 +29,15 @@ pub struct EventLog {
     events: Vec<Event>,
     next_seq: u64,
     file: Option<PathBuf>,
+    /// Sticky append failure. Once any durable event cannot be written, later
+    /// events stay in memory for diagnostics but are not appended out of order;
+    /// callers must fail closed before starting another side effect.
+    write_error: Option<String>,
 }
 
 impl EventLog {
     pub fn new(session_id: impl Into<String>) -> Self {
-        Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: None }
+        Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: None, write_error: None }
     }
 
     pub fn with_file(session_id: impl Into<String>, path: impl AsRef<Path>) -> std::io::Result<Self> {
@@ -43,7 +45,7 @@ impl EventLog {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Ok(Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: Some(path) })
+        Ok(Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: Some(path), write_error: None })
     }
 
     pub fn set_file(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -86,7 +88,7 @@ impl EventLog {
             next_seq = next_seq.max(ev.seq + 1);
             events.push(ev);
         }
-        Ok(Self { session_id, events, next_seq, file: Some(path.to_path_buf()) })
+        Ok(Self { session_id, events, next_seq, file: Some(path.to_path_buf()), write_error: None })
     }
 
     /// Emit a synthetic `tool/result` with `status: "unknown"` for every tool
@@ -114,10 +116,18 @@ impl EventLog {
             data,
         };
         self.next_seq += 1;
-        if let Some(path) = &self.file {
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-                if let Ok(line) = serde_json::to_string(&ev) {
-                    let _ = writeln!(f, "{line}");
+        if self.write_error.is_none() {
+            if let Some(path) = &self.file {
+                let write_result = (|| -> std::io::Result<()> {
+                    let mut line = serde_json::to_string(&ev).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                    line.push('\n');
+                    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+                    file.write_all(line.as_bytes())?;
+                    file.sync_data()?;
+                    Ok(())
+                })();
+                if let Err(error) = write_result {
+                    self.write_error = Some(format!("cannot append event {} to {}: {error}", ev.seq, path.display()));
                 }
             }
         }
@@ -137,12 +147,14 @@ impl EventLog {
         self.events.is_empty()
     }
 
+    /// First durable append failure, if the log can no longer be trusted to
+    /// represent every event in order.
+    pub fn write_error(&self) -> Option<&str> {
+        self.write_error.as_deref()
+    }
+
     pub fn to_ndjson(&self) -> String {
-        self.events
-            .iter()
-            .filter_map(|e| serde_json::to_string(e).ok())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.events.iter().filter_map(|e| serde_json::to_string(e).ok()).collect::<Vec<_>>().join("\n")
     }
 
     /// Replay helper: tool call ids that never received a result (crash recovery, §16.1).
@@ -154,8 +166,7 @@ impl EventLog {
 /// Preview text used for synthetic `tool/result` events that stand in for a
 /// tool call whose real result was never recorded (crash, hard budget stop, or
 /// a fork/rewind cut inside a tool-call/result pair).
-pub const UNKNOWN_RESULT_PREVIEW: &str =
-    "no tool result recorded before crash; outcome unknown (do not assume success)";
+pub const UNKNOWN_RESULT_PREVIEW: &str = "no tool result recorded before crash; outcome unknown (do not assume success)";
 
 /// Payload of a synthetic `unknown` `tool/result` event. Shared by
 /// [`EventLog::mark_orphans_unknown`] and `tessera_session::fork_events` so
@@ -296,6 +307,26 @@ mod tests {
     }
 
     #[test]
+    fn append_failure_is_explicit_and_sticky() {
+        let dir = std::env::temp_dir().join(format!("tessera_evlog_write_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        std::fs::create_dir(&path).unwrap();
+        let mut log = EventLog::with_file("ses_write_fail", &path).unwrap();
+        log.emit("turn/started", serde_json::json!({}));
+        let first = log.write_error().unwrap().to_string();
+        assert!(first.contains("cannot append event 1"), "{first}");
+        assert_eq!(log.len(), 1, "the in-memory diagnostic event is retained");
+
+        std::fs::remove_dir(&path).unwrap();
+        log.emit("message/user", serde_json::json!({"content": "x"}));
+        assert_eq!(log.write_error(), Some(first.as_str()), "a failed prefix must stay sticky rather than appending a later gap");
+        assert!(!path.exists(), "later events must not silently repair the gap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn orphan_calls_detects_assistant_tool_calls_without_results() {
         let mut log = EventLog::new("ses_orphan_blocks");
         // Crash between message/assistant and tool/call: no tool/call event at all.
@@ -339,11 +370,7 @@ mod tests {
         // dropped, while dangling calls inside the snapshot itself are seen.
         let snapshot = vec![crate::Message {
             role: crate::Role::Assistant,
-            content: vec![crate::Block::ToolCall {
-                id: "snap1".into(),
-                name: "read".into(),
-                arguments: serde_json::json!({}),
-            }],
+            content: vec![crate::Block::ToolCall { id: "snap1".into(), name: "read".into(), arguments: serde_json::json!({}) }],
             usage: None,
         }];
         log.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "manual"}));

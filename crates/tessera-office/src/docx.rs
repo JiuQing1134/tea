@@ -19,7 +19,8 @@ fn content_types() -> String {
 <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
 <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
 <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
-</Types>"#.to_string()
+</Types>"#
+        .to_string()
 }
 
 fn root_rels() -> String {
@@ -28,14 +29,16 @@ fn root_rels() -> String {
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
 <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
-</Relationships>"#.to_string()
+</Relationships>"#
+        .to_string()
 }
 
 fn document_rels() -> String {
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>"#.to_string()
+</Relationships>"#
+        .to_string()
 }
 
 fn styles_xml() -> String {
@@ -66,36 +69,23 @@ fn app_xml() -> String {
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
 <Application>Tessera</Application>
-</Properties>"#.to_string()
+</Properties>"#
+        .to_string()
 }
 
 fn para_xml(style: &str, text: &str, preserve_space: bool) -> String {
-    let ppr = if style == "Normal" || style.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<w:pPr><w:pStyle w:val="{}"/></w:pPr>"#, xml_escape(style))
-    };
+    let ppr = if style == "Normal" || style.is_empty() { String::new() } else { format!(r#"<w:pPr><w:pStyle w:val="{}"/></w:pPr>"#, xml_escape(style)) };
     let space = if preserve_space { r#" xml:space="preserve""# } else { "" };
-    format!(
-        r#"<w:p>{}<w:r><w:t{}>{}</w:t></w:r></w:p>"#,
-        ppr,
-        space,
-        xml_escape(text)
-    )
+    format!(r#"<w:p>{}<w:r><w:t{}>{}</w:t></w:r></w:p>"#, ppr, space, xml_escape(text))
 }
 
 fn cell_xml(text: &str) -> String {
-    format!(
-        r#"<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>{}</w:tc>"#,
-        para_xml("Normal", text, true)
-    )
+    format!(r#"<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>{}</w:tc>"#, para_xml("Normal", text, true))
 }
 
 fn table_xml(rows: &[Vec<String>]) -> String {
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-    let mut out = String::from(
-        r#"<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid>"#,
-    );
+    let mut out = String::from(r#"<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid>"#);
     for _ in 0..cols {
         out.push_str(r#"<w:gridCol w:w="2400"/>"#);
     }
@@ -225,10 +215,7 @@ pub fn docx_bytes_from_markdown_with_title(markdown: &str, title: &str) -> Resul
 }
 
 pub fn docx_bytes_from_markdown(markdown: &str) -> Result<Vec<u8>> {
-    let title = markdown
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("# ").map(str::to_string))
-        .unwrap_or_else(|| "Document".to_string());
+    let title = markdown.lines().find_map(|l| l.trim().strip_prefix("# ").map(str::to_string)).unwrap_or_else(|| "Document".to_string());
     docx_bytes_from_markdown_with_title(markdown, &title)
 }
 
@@ -342,9 +329,7 @@ fn parse_document_xml(xml: &str) -> Result<DocxContent> {
                 }
             }
             Event::Text(e) if in_text && in_para => {
-                let s = e
-                    .decode()
-                    .map_err(|e| OfficeError::Xml(e.to_string()))?;
+                let s = e.decode().map_err(|e| OfficeError::Xml(e.to_string()))?;
                 let text = ziputil::xml_unescape(&s);
                 if in_cell {
                     cell_buf.push_str(&text);
@@ -390,20 +375,12 @@ pub fn read_docx(path: &Path) -> Result<DocxContent> {
 
 /// Replace text/placeholders across document.xml and header/footer/footnote parts.
 pub fn edit_docx_bytes(bytes: &[u8], replacements: &[(String, String)]) -> Result<(Vec<u8>, usize)> {
-    edit_parts_replace(
-        bytes,
-        &["word/document.xml"],
-        replacements,
-        |name| {
-            name == "docProps/core.xml"
-                || (name.starts_with("word/")
-                    && name.ends_with(".xml")
-                    && (name.contains("header")
-                        || name.contains("footer")
-                        || name.contains("footnotes")
-                        || name.contains("endnotes")))
-        },
-    )
+    edit_parts_replace(bytes, &["word/document.xml"], replacements, |name| {
+        name == "docProps/core.xml"
+            || (name.starts_with("word/")
+                && name.ends_with(".xml")
+                && (name.contains("header") || name.contains("footer") || name.contains("footnotes") || name.contains("endnotes")))
+    })
 }
 
 #[cfg(test)]
@@ -416,10 +393,7 @@ mod tests {
         let bytes = docx_bytes_from_markdown(md).unwrap();
         let content = read_docx_bytes(&bytes).unwrap();
         assert!(content.paragraphs.iter().any(|p| p == "Project Report"));
-        assert!(content
-            .paragraphs
-            .iter()
-            .any(|p| p.contains("{{client}}") && p.contains("& <tag>")));
+        assert!(content.paragraphs.iter().any(|p| p.contains("{{client}}") && p.contains("& <tag>")));
         assert!(content.paragraphs.iter().any(|p| p == "• first item"));
         assert!(content.paragraphs.iter().any(|p| p == "fn main() {}"));
         assert_eq!(content.tables.len(), 1);
@@ -428,11 +402,7 @@ mod tests {
         assert_eq!(content.tables[0][2], vec!["Beta", "20"]);
 
         // Placeholder replacement preserves unknown XML parts and updates text.
-        let (edited, changes) = edit_docx_bytes(
-            &bytes,
-            &[("{{client}}".into(), "Acme".into()), ("<tag>".into(), "tag".into())],
-        )
-        .unwrap();
+        let (edited, changes) = edit_docx_bytes(&bytes, &[("{{client}}".into(), "Acme".into()), ("<tag>".into(), "tag".into())]).unwrap();
         assert_eq!(changes, 2);
         let after = read_docx_bytes(&edited).unwrap();
         assert!(after.paragraphs.iter().any(|p| p.contains("Acme") && p.contains("& tag")));

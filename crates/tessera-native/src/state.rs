@@ -43,6 +43,9 @@ pub enum NoticeLevel {
 }
 
 #[derive(Clone, Debug)]
+// Sequence/time/stop metadata is retained for replay-sensitive timeline
+// inspection even where the compact renderer currently shows only text.
+#[allow(dead_code)]
 pub enum Item {
     User { seq: u64, text: String, ts: Option<String> },
     Assistant { seq: u64, text: String, reasoning: String, usage: Option<Value>, stop_reason: Option<String>, elapsed_ms: u64 },
@@ -71,6 +74,7 @@ pub struct Plan {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // child event sequence is useful when diagnosing resumed runs
 pub struct SubEvent {
     pub seq: u64,
     pub kind: String,
@@ -98,6 +102,7 @@ pub struct Subagent {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // LSP source is retained for future problem grouping/filtering
 pub struct Problem {
     pub file: String,
     pub line: u64,
@@ -131,10 +136,6 @@ pub struct OrchState {
 
 fn jstr(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
-}
-
-fn jstr_opt(v: &Value) -> Option<String> {
-    v.as_str().map(str::to_string)
 }
 
 fn jnum(v: &Value) -> u64 {
@@ -172,6 +173,9 @@ pub struct ChatState {
     pub provider_name: String,
     pub model_name: String,
     pub policy_mode: String,
+    /// Session-persistent untrusted-content gate (derived from the event log).
+    pub tainted: bool,
+    pub taint_reason: Option<String>,
     pub busy: bool,
     pub step: u64,
     pub items: Vec<Item>,
@@ -219,6 +223,8 @@ impl ChatState {
             provider_name: String::new(),
             model_name: String::new(),
             policy_mode: String::new(),
+            tainted: false,
+            taint_reason: None,
             busy: false,
             step: 0,
             items: Vec::new(),
@@ -318,6 +324,10 @@ impl ChatState {
         }
         if let Some(s) = data.get("policy_mode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             self.policy_mode = s.to_string();
+        }
+        if let Some(tainted) = data.get("tainted").and_then(|v| v.as_bool()) {
+            self.tainted = tainted;
+            self.taint_reason = data.get("taint_reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
         }
     }
 
@@ -420,7 +430,10 @@ impl ChatState {
                 let msg = obj.get("error").and_then(|v| v.as_str()).unwrap_or("");
                 let lower = msg.to_ascii_lowercase();
                 if (cmd.starts_with("item_") || cmd.starts_with("task_"))
-                    && (lower.contains("unknown type") || lower.contains("invalid command") || lower.contains("not supported") || lower.contains("unknown command"))
+                    && (lower.contains("unknown type")
+                        || lower.contains("invalid command")
+                        || lower.contains("not supported")
+                        || lower.contains("unknown command"))
                 {
                     return;
                 }
@@ -450,6 +463,15 @@ impl ChatState {
         let ts = obj.get("ts").and_then(|v| v.as_str()).map(str::to_string);
         let _ = &empty;
         match etype {
+            "taint/raised" => {
+                self.tainted = true;
+                self.taint_reason =
+                    Some(d.get("reason").or_else(|| d.get("source")).and_then(|v| v.as_str()).unwrap_or("untrusted external content").to_string());
+            }
+            "taint/cleared" => {
+                self.tainted = false;
+                self.taint_reason = None;
+            }
             "turn/started" => {
                 self.busy = true;
                 self.step = 0;
@@ -511,7 +533,7 @@ impl ChatState {
                 if call_id.is_empty() {
                     return;
                 }
-                let name = d.get("name").map(|v| jstr(v)).unwrap_or_else(|| "tool".into());
+                let name = d.get("name").map(jstr).unwrap_or_else(|| "tool".into());
                 self.tool_names.insert(call_id.clone(), name.clone());
                 if self.items.iter().any(|it| matches!(it, Item::Tool { call_id: c, .. } if *c == call_id)) {
                     return;
@@ -531,10 +553,10 @@ impl ChatState {
             }
             "tool/result" => {
                 let call_id = get("call_id");
-                let status = d.get("status").map(|v| jstr(v)).unwrap_or_else(|| "unknown".into());
-                let exit_code = d.get("exit_code").and_then(|v| jnum_opt(v));
+                let status = d.get("status").map(jstr).unwrap_or_else(|| "unknown".into());
+                let exit_code = d.get("exit_code").and_then(jnum_opt);
                 let preview = get("preview");
-                let duration_ms = d.get("duration_ms").map(|v| jnum(v)).unwrap_or(0);
+                let duration_ms = d.get("duration_ms").map(jnum).unwrap_or(0);
                 if let Some(slot) = self.items.iter_mut().find(|it| matches!(it, Item::Tool { call_id: c, .. } if *c == call_id && !call_id.is_empty())) {
                     if let Item::Tool { status: s, preview: p, exit_code: e, duration_ms: dm, result_seq, .. } = slot {
                         *s = status;
@@ -579,11 +601,7 @@ impl ChatState {
                     o.insert("call_id".into(), d.get("call_id").cloned().unwrap_or(Value::Null));
                 }
                 self.verify = Some(v);
-                let title = format!(
-                    "Verification {}{}",
-                    if passed { "passed" } else { "failed" },
-                    if kind == "office_check" { " (office check)" } else { "" }
-                );
+                let title = format!("Verification {}{}", if passed { "passed" } else { "failed" }, if kind == "office_check" { " (office check)" } else { "" });
                 self.push_notice(seq, if passed { NoticeLevel::Success } else { NoticeLevel::Error }, &title, summary);
             }
             "verifier/verdict" => {
@@ -636,11 +654,7 @@ impl ChatState {
                 if id.is_empty() {
                     return;
                 }
-                let item = SubEvent {
-                    seq: d.get("seq").map(jnum).unwrap_or(0),
-                    kind: get("kind"),
-                    summary: get("summary"),
-                };
+                let item = SubEvent { seq: d.get("seq").map(jnum).unwrap_or(0), kind: get("kind"), summary: get("summary") };
                 if let Some(s) = self.subagents.iter_mut().find(|x| x.call_id == id) {
                     s.events.push(item);
                     if s.events.len() > 200 {
@@ -713,12 +727,8 @@ impl ChatState {
                 self.push_notice(seq, NoticeLevel::Warn, "Loop guard", detail);
             }
             "attempt/escalated" => {
-                let detail = format!(
-                    "{} level={} action={}",
-                    get("signature"),
-                    d.get("level").map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-                    get("action")
-                );
+                let detail =
+                    format!("{} level={} action={}", get("signature"), d.get("level").map(|v| v.to_string()).unwrap_or_else(|| "?".into()), get("action"));
                 self.push_notice(seq, NoticeLevel::Warn, "Attempt escalated", detail.trim().to_string());
             }
             "root_cause/recorded" => {
@@ -767,7 +777,11 @@ impl ChatState {
                 let detail = if get("action") == "replace" {
                     format!(
                         "#{}–#{} ({} message(s)) replaced by a {}-char summary · ~{} tokens saved",
-                        from, to, n, d.get("summary_chars").map(jnum).unwrap_or(0), saved
+                        from,
+                        to,
+                        n,
+                        d.get("summary_chars").map(jnum).unwrap_or(0),
+                        saved
                     )
                 } else {
                     format!("#{}–#{} ({} message(s)) dropped · ~{} tokens saved", from, to, n, saved)
@@ -829,18 +843,26 @@ impl ChatState {
             }
             "diagnostics/required" => {
                 let errs = d.get("errors").map(|v| v.to_string()).unwrap_or_else(|| "?".into());
-                self.push_notice(seq, NoticeLevel::Warn, "Diagnostics gate", format!("{errs} language-server error(s) remain in changed files — fix them before finishing"));
+                self.push_notice(
+                    seq,
+                    NoticeLevel::Warn,
+                    "Diagnostics gate",
+                    format!("{errs} language-server error(s) remain in changed files — fix them before finishing"),
+                );
             }
             "diagnostics/unavailable" => {
                 let reason = if get("reason").is_empty() { "language server unavailable".to_string() } else { get("reason") };
                 self.problem_unavailable = Some(reason.clone());
-                self.push_notice(seq, NoticeLevel::Info, "LSP diagnostics unavailable", if get("reason").is_empty() { "degraded to build/test verification".to_string() } else { reason });
+                self.push_notice(
+                    seq,
+                    NoticeLevel::Info,
+                    "LSP diagnostics unavailable",
+                    if get("reason").is_empty() { "degraded to build/test verification".to_string() } else { reason },
+                );
             }
-            "session/created" | "session/resumed" => {
-                if self.session_id.is_none() {
-                    if let Some(sid) = obj.get("session_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        self.session_id = Some(sid.to_string());
-                    }
+            "session/created" | "session/resumed" if self.session_id.is_none() => {
+                if let Some(sid) = obj.get("session_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    self.session_id = Some(sid.to_string());
                 }
             }
             _ => {}
@@ -863,6 +885,8 @@ impl ChatState {
         let saved_provider = self.provider_name.clone();
         let saved_model = self.model_name.clone();
         let saved_policy = self.policy_mode.clone();
+        let saved_tainted = self.tainted;
+        let saved_taint_reason = self.taint_reason.clone();
         let saved_has_older = self.has_older;
         let log = std::mem::take(&mut self.log);
         let toasts = std::mem::take(&mut self.toasts);
@@ -880,6 +904,15 @@ impl ChatState {
         sorted.sort_by_key(|e| e.get("seq").and_then(|v| v.as_u64()).unwrap_or(0));
         for ev in sorted {
             self.apply_event(ev);
+        }
+        // The newest history page may start after the taint transition. Keep
+        // the server-reported session state unless this page contains a newer
+        // `taint/*` event that explicitly changed it.
+        let page_has_taint_transition =
+            events.iter().any(|event| matches!(event.get("type").and_then(|value| value.as_str()), Some("taint/raised" | "taint/cleared")));
+        if !page_has_taint_transition {
+            self.tainted = saved_tainted;
+            self.taint_reason = saved_taint_reason;
         }
         self.session = saved_session.or_else(|| self.session.take());
         self.session_id = saved_session_id.or_else(|| self.session_id.take());
@@ -976,13 +1009,7 @@ mod tests {
         let mut s = ChatState::new();
         // Only the newest window of a long session was fetched: seq 8..=9 of 9,
         // so the UI must show the "older events omitted" marker.
-        s.hydrate_window(
-            &[
-                ev(8, "turn/started", json!({"input": "newest"})),
-                ev(9, "turn/ended", json!({"outcome": "finished"})),
-            ],
-            true,
-        );
+        s.hydrate_window(&[ev(8, "turn/started", json!({"input": "newest"})), ev(9, "turn/ended", json!({"outcome": "finished"}))], true);
         assert!(s.has_older, "has_more from the sidecar sets the omitted marker");
         assert_eq!(s.last_seq, 9);
         assert_eq!(s.items.len(), 1, "the newest user turn is visible");

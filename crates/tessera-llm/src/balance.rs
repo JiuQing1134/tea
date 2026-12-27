@@ -94,9 +94,7 @@ fn scheme_host(base_url: &str) -> Option<(String, String)> {
 /// never sent to an unknown or look-alike host.
 pub fn deepseek_origin(base_url: &str) -> Option<String> {
     match scheme_host(base_url) {
-        Some((scheme, host)) if scheme == "https" && host == "api.deepseek.com" => {
-            Some("https://api.deepseek.com".to_string())
-        }
+        Some((scheme, host)) if scheme == "https" && host == "api.deepseek.com" => Some("https://api.deepseek.com".to_string()),
         _ => None,
     }
 }
@@ -117,11 +115,7 @@ pub fn parse_deepseek_balance(body: &Value) -> (Vec<BalanceEntry>, Option<bool>)
     let mut balances: Vec<BalanceEntry> = Vec::new();
     if let Some(infos) = body.get("balance_infos").and_then(|v| v.as_array()) {
         for info in infos {
-            let currency = info
-                .get("currency")
-                .and_then(|v| v.as_str())
-                .unwrap_or("CNY")
-                .to_string();
+            let currency = info.get("currency").and_then(|v| v.as_str()).unwrap_or("CNY").to_string();
             balances.push(BalanceEntry {
                 currency,
                 total: parse_amount(info.get("total_balance")),
@@ -143,11 +137,7 @@ pub fn parse_deepseek_balance(body: &Value) -> (Vec<BalanceEntry>, Option<bool>)
 pub async fn query_balance(provider: &str, base_url: &str, api_key: &str) -> BalanceReport {
     let provider_norm = provider.trim().to_ascii_lowercase();
     if provider_norm == "mock" {
-        return BalanceReport::unsupported(
-            provider,
-            base_url,
-            "the mock provider has no account balance",
-        );
+        return BalanceReport::unsupported(provider, base_url, "the mock provider has no account balance");
     }
     let effective_base = if base_url.trim().is_empty() && matches!(provider_norm.as_str(), "deepseek" | "") {
         "https://api.deepseek.com".to_string()
@@ -164,12 +154,7 @@ pub async fn query_balance(provider: &str, base_url: &str, api_key: &str) -> Bal
         );
     };
     if api_key.trim().is_empty() {
-        return BalanceReport::failed(
-            provider,
-            &effective_base,
-            "missing API key: set TESSERA_API_KEY, DEEPSEEK_API_KEY or OPENAI_API_KEY",
-            false,
-        );
+        return BalanceReport::failed(provider, &effective_base, "missing API key: set TESSERA_API_KEY, DEEPSEEK_API_KEY or OPENAI_API_KEY", false);
     }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -183,10 +168,8 @@ pub async fn query_balance(provider: &str, base_url: &str, api_key: &str) -> Bal
             return BalanceReport::failed(provider, &effective_base, format!("http client error: {e}"), false);
         }
     };
-    let request = client
-        .get(format!("{origin}/user/balance"))
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
-        .header("Accept", "application/json");
+    let request =
+        client.get(format!("{origin}/user/balance")).header("Authorization", format!("Bearer {}", api_key.trim())).header("Accept", "application/json");
     let resp = match request.send().await {
         Ok(r) => r,
         Err(e) => {
@@ -196,42 +179,19 @@ pub async fn query_balance(provider: &str, base_url: &str, api_key: &str) -> Bal
     };
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return BalanceReport::failed(
-            provider,
-            &effective_base,
-            format!("authentication failed (HTTP {status})"),
-            false,
-        );
+        return BalanceReport::failed(provider, &effective_base, format!("authentication failed (HTTP {status})"), false);
     }
     if !status.is_success() {
-        return BalanceReport::failed(
-            provider,
-            &effective_base,
-            format!("balance endpoint returned HTTP {status}"),
-            false,
-        );
+        return BalanceReport::failed(provider, &effective_base, format!("balance endpoint returned HTTP {status}"), false);
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
-            return BalanceReport::failed(
-                provider,
-                &effective_base,
-                format!("invalid JSON from balance endpoint: {e}"),
-                false,
-            );
+            return BalanceReport::failed(provider, &effective_base, format!("invalid JSON from balance endpoint: {e}"), false);
         }
     };
     let (balances, available) = parse_deepseek_balance(&body);
-    BalanceReport {
-        provider: provider.to_string(),
-        base_url: effective_base,
-        supported: true,
-        available,
-        balances,
-        error: None,
-        transient: false,
-    }
+    BalanceReport { provider: provider.to_string(), base_url: effective_base, supported: true, available, balances, error: None, transient: false }
 }
 
 #[cfg(test)]

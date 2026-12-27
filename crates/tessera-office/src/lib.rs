@@ -12,14 +12,8 @@ pub mod ziputil;
 use std::fmt;
 use std::path::Path;
 
-pub use docx::{
-    create_docx_markdown, docx_bytes_from_markdown, docx_bytes_from_markdown_with_title,
-    read_docx, read_docx_bytes, DocxContent,
-};
-pub use pptx::{
-    create_pptx_outline, parse_outline, pptx_bytes_from_outline, read_pptx, read_pptx_bytes,
-    PptxContent,
-};
+pub use docx::{create_docx_markdown, docx_bytes_from_markdown, docx_bytes_from_markdown_with_title, read_docx, read_docx_bytes, DocxContent};
+pub use pptx::{create_pptx_outline, parse_outline, pptx_bytes_from_outline, read_pptx, read_pptx_bytes, PptxContent};
 pub use xlsx::{create_xlsx_table, parse_table_content, read_xlsx, read_xlsx_bytes, XlsxContent};
 
 #[derive(Debug)]
@@ -64,22 +58,13 @@ pub enum OfficeFormat {
 
 impl OfficeFormat {
     pub fn from_path(path: &Path) -> Result<Self> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "docx" => Ok(OfficeFormat::Docx),
             "pptx" => Ok(OfficeFormat::Pptx),
             "xlsx" => Ok(OfficeFormat::Xlsx),
-            "docm" | "pptm" | "xlsm" => Err(OfficeError::Security(format!(
-                "macro-enabled file `.{}` is rejected; use the macro-free OOXML format",
-                ext
-            ))),
-            other => Err(OfficeError::Format(format!(
-                "unsupported office extension `{other}` (supported: docx, pptx, xlsx)"
-            ))),
+            "docm" | "pptm" | "xlsm" => Err(OfficeError::Security(format!("macro-enabled file `.{}` is rejected; use the macro-free OOXML format", ext))),
+            other => Err(OfficeError::Format(format!("unsupported office extension `{other}` (supported: docx, pptx, xlsx)"))),
         }
     }
 
@@ -130,13 +115,7 @@ fn collect_placeholders(text: &str, out: &mut Vec<String>) {
 /// Full structural validation: zip safety, XML well-formedness, required parts,
 /// unresolved `{{placeholder}}` tokens.
 pub fn check_office_bytes(bytes: &[u8], format: OfficeFormat) -> CheckReport {
-    let mut report = CheckReport {
-        format: format.as_str().to_string(),
-        rounds: 0,
-        xml_parts: 0,
-        unresolved_placeholders: Vec::new(),
-        problems: Vec::new(),
-    };
+    let mut report = CheckReport { format: format.as_str().to_string(), rounds: 0, xml_parts: 0, unresolved_placeholders: Vec::new(), problems: Vec::new() };
     let mut archive = match ziputil::open_zip(bytes) {
         Ok(a) => a,
         Err(e) => {
@@ -144,7 +123,13 @@ pub fn check_office_bytes(bytes: &[u8], format: OfficeFormat) -> CheckReport {
             return report;
         }
     };
-    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    let names = match ziputil::archive_names(&archive) {
+        Ok(names) => names,
+        Err(e) => {
+            report.problems.push(e.to_string());
+            return report;
+        }
+    };
     for name in &names {
         if name.ends_with(".xml") || name.ends_with(".rels") {
             match ziputil::read_part(&mut archive, name) {
@@ -180,23 +165,14 @@ pub fn check_office_bytes(bytes: &[u8], format: OfficeFormat) -> CheckReport {
             }
         }
         OfficeFormat::Pptx => {
-            report.rounds = names
-                .iter()
-                .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml") && !n.contains("_rels"))
-                .count();
+            report.rounds = names.iter().filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml") && !n.contains("_rels")).count();
         }
         OfficeFormat::Xlsx => {
-            report.rounds = names
-                .iter()
-                .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
-                .count();
+            report.rounds = names.iter().filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml")).count();
         }
     }
     if !report.unresolved_placeholders.is_empty() {
-        report.problems.push(format!(
-            "unresolved placeholders: {}",
-            report.unresolved_placeholders.join(", ")
-        ));
+        report.problems.push(format!("unresolved placeholders: {}", report.unresolved_placeholders.join(", ")));
     }
     report
 }

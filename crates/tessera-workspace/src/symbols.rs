@@ -195,7 +195,11 @@ fn rules_for(lang: Language) -> &'static RuleSet {
             static R: OnceLock<RuleSet> = OnceLock::new();
             R.get_or_init(|| {
                 vec![
-                    Rule { re: rx!(r"^[ \t]*(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?\s*([A-Za-z_][A-Za-z0-9_]*)"), kind: "function", py_def: false },
+                    Rule {
+                        re: rx!(r"^[ \t]*(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?\s*([A-Za-z_][A-Za-z0-9_]*)"),
+                        kind: "function",
+                        py_def: false,
+                    },
                     Rule { re: rx!(r"^[ \t]*(?:(?:abstract|final)\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)"), kind: "class", py_def: false },
                     Rule { re: rx!(r"^[ \t]*interface\s+([A-Za-z_][A-Za-z0-9_]*)"), kind: "interface", py_def: false },
                     Rule { re: rx!(r"^[ \t]*trait\s+([A-Za-z_][A-Za-z0-9_]*)"), kind: "trait", py_def: false },
@@ -225,6 +229,14 @@ fn regex_java_method() -> &'static regex::Regex {
     })
 }
 
+fn regex_js_method() -> &'static regex::Regex {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        regex::Regex::new(r"^[ \t]+(?:(?:public|private|protected|static|async|readonly|get|set|override)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
+            .expect("JS/TS method regex")
+    })
+}
+
 fn is_comment_line(trim: &str, lang: Language) -> bool {
     if trim.starts_with("//") || trim.starts_with("/*") || trim.starts_with('*') {
         return true;
@@ -238,8 +250,7 @@ fn is_comment_line(trim: &str, lang: Language) -> bool {
 fn is_control_keyword(name: &str) -> bool {
     matches!(
         name,
-        "if" | "for" | "while" | "switch" | "catch" | "return" | "else" | "do" | "try" | "sizeof"
-            | "foreach" | "using" | "lock" | "match" | "loop" | "fn"
+        "if" | "for" | "while" | "switch" | "catch" | "return" | "else" | "do" | "try" | "sizeof" | "foreach" | "using" | "lock" | "match" | "loop" | "fn"
     )
 }
 
@@ -303,17 +314,19 @@ pub fn extract_symbols_regex(path: &Path, content: &str) -> Vec<(String, String,
         // Language-specific fallback heuristics.
         match lang {
             Language::Cpp => {
-                if trim.ends_with('{') && trim.contains('(') && !trim.starts_with("if")
-                    && !trim.starts_with("for") && !trim.starts_with("while")
-                    && !trim.starts_with("switch") && !trim.starts_with("return")
+                if trim.ends_with('{')
+                    && trim.contains('(')
+                    && !trim.starts_with("if")
+                    && !trim.starts_with("for")
+                    && !trim.starts_with("while")
+                    && !trim.starts_with("switch")
+                    && !trim.starts_with("return")
                 {
                     if let Some(caps) = regex_fn_def().captures(raw_line) {
                         if let Some(m) = caps.get(1) {
                             let name = m.as_str();
                             // Skip constructor-like / macro / keyword false positives.
-                            if !name.starts_with('_')
-                                && !matches!(name, "main" if !raw_line.contains("main("))
-                            {
+                            if !name.starts_with('_') && !matches!(name, "main" if !raw_line.contains("main(")) {
                                 push_symbol(&mut out, name, "function", line_no, raw_line, m.start());
                             }
                         }
@@ -321,10 +334,15 @@ pub fn extract_symbols_regex(path: &Path, content: &str) -> Vec<(String, String,
                 }
             }
             Language::JavaCSharp => {
-                if trim.ends_with('{') && trim.contains('(') && !trim.starts_with("if")
-                    && !trim.starts_with("for") && !trim.starts_with("while")
-                    && !trim.starts_with("switch") && !trim.starts_with("catch")
-                    && !trim.starts_with("else") && !trim.starts_with("return")
+                if trim.ends_with('{')
+                    && trim.contains('(')
+                    && !trim.starts_with("if")
+                    && !trim.starts_with("for")
+                    && !trim.starts_with("while")
+                    && !trim.starts_with("switch")
+                    && !trim.starts_with("catch")
+                    && !trim.starts_with("else")
+                    && !trim.starts_with("return")
                 {
                     if let Some(caps) = regex_java_method().captures(raw_line) {
                         if let Some(m) = caps.get(1) {
@@ -333,18 +351,12 @@ pub fn extract_symbols_regex(path: &Path, content: &str) -> Vec<(String, String,
                     }
                 }
             }
-            Language::JsTs => {
+            Language::JsTs if trim.len() >= 2 && trim.ends_with('{') && trim.contains('(') && raw_line.starts_with([' ', '\t']) => {
                 // Class methods: indented `name(args) {`.
-                if trim.len() >= 2 && trim.ends_with('{') && trim.contains('(') && raw_line.starts_with([' ', '\t']) {
-                    static METHOD: OnceLock<regex::Regex> = OnceLock::new();
-                    let re = METHOD.get_or_init(|| {
-                        regex::Regex::new(r"^[ \t]+(?:(?:public|private|protected|static|async|readonly|get|set|override)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(").expect("method regex")
-                    });
-                    if let Some(caps) = re.captures(raw_line) {
-                        if let Some(m) = caps.get(1) {
-                            if !matches!(m.as_str(), "if" | "for" | "while" | "switch" | "catch" | "function" | "return" | "constructor" | "super") {
-                                push_symbol(&mut out, m.as_str(), "method", line_no, raw_line, m.start());
-                            }
+                if let Some(caps) = regex_js_method().captures(raw_line) {
+                    if let Some(m) = caps.get(1) {
+                        if !matches!(m.as_str(), "if" | "for" | "while" | "switch" | "catch" | "function" | "return" | "constructor" | "super") {
+                            push_symbol(&mut out, m.as_str(), "method", line_no, raw_line, m.start());
                         }
                     }
                 }
@@ -372,13 +384,7 @@ pub fn extract_symbols_detailed(path: &Path, content: &str) -> Vec<SymbolInfo> {
                 .collect()
         }
     };
-    syms.sort_by(|a, b| {
-        a.line
-            .cmp(&b.line)
-            .then(a.col.cmp(&b.col))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.kind.cmp(&b.kind))
-    });
+    syms.sort_by(|a, b| a.line.cmp(&b.line).then(a.col.cmp(&b.col)).then_with(|| a.name.cmp(&b.name)).then_with(|| a.kind.cmp(&b.kind)));
     syms.truncate(MAX_SYMBOLS_PER_FILE);
     syms
 }
@@ -387,10 +393,7 @@ pub fn extract_symbols_detailed(path: &Path, content: &str) -> Vec<SymbolInfo> {
 /// Returns `(name, kind, line, col)` tuples sorted by `(line, col)`; use
 /// [`extract_symbols_detailed`] for containers and paths.
 pub fn extract_symbols(path: &Path, content: &str) -> Vec<(String, String, usize, usize)> {
-    extract_symbols_detailed(path, content)
-        .into_iter()
-        .map(|s| (s.name, s.kind, s.line, s.col))
-        .collect()
+    extract_symbols_detailed(path, content).into_iter().map(|s| (s.name, s.kind, s.line, s.col)).collect()
 }
 
 fn read_symbol_source(root: &Path, rel: &str) -> Option<(std::path::PathBuf, String)> {
@@ -420,10 +423,7 @@ pub fn extract_file_symbols_detailed(root: &Path, rel: &str) -> Vec<SymbolInfo> 
 
 /// Extract symbols from a file on disk (returns empty on unreadable/binary/oversize).
 pub fn extract_file_symbols(root: &Path, rel: &str) -> Vec<(String, String, usize, usize)> {
-    extract_file_symbols_detailed(root, rel)
-        .into_iter()
-        .map(|s| (s.name, s.kind, s.line, s.col))
-        .collect()
+    extract_file_symbols_detailed(root, rel).into_iter().map(|s| (s.name, s.kind, s.line, s.col)).collect()
 }
 
 /// In-memory symbol index for one workspace root.
@@ -456,13 +456,7 @@ impl SymbolIndex {
             }
             by_file.insert(rel.clone(), ids);
         }
-        SymbolIndex {
-            root: root.to_path_buf(),
-            symbols,
-            by_file,
-            built_at: Instant::now(),
-            files_truncated: truncated,
-        }
+        SymbolIndex { root: root.to_path_buf(), symbols, by_file, built_at: Instant::now(), files_truncated: truncated }
     }
 
     pub fn root(&self) -> &Path {
@@ -526,9 +520,7 @@ impl SymbolIndex {
             scored.push((score, i));
         }
         scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| self.symbols[a.1].path.cmp(&self.symbols[b.1].path))
-                .then_with(|| self.symbols[a.1].line.cmp(&self.symbols[b.1].line))
+            b.0.cmp(&a.0).then_with(|| self.symbols[a.1].path.cmp(&self.symbols[b.1].path)).then_with(|| self.symbols[a.1].line.cmp(&self.symbols[b.1].line))
         });
         scored.truncate(limit);
         scored.into_iter().map(|(_, i)| self.symbols[i].clone()).collect()
@@ -600,12 +592,7 @@ impl SymbolIndex {
                 any = true;
             } else {
                 // deleted file or directory
-                let prefixes: Vec<String> = self
-                    .by_file
-                    .keys()
-                    .filter(|k| *k == &rel || k.starts_with(&format!("{rel}/")))
-                    .cloned()
-                    .collect();
+                let prefixes: Vec<String> = self.by_file.keys().filter(|k| *k == &rel || k.starts_with(&format!("{rel}/"))).cloned().collect();
                 for k in prefixes {
                     self.remove_file(&k);
                     any = true;
@@ -623,11 +610,7 @@ fn subsequence_score(original: &str, q_lower_chars: &[char], _q_lower: &str) -> 
     let lower: Vec<char> = name_chars.iter().flat_map(|c| c.to_lowercase()).collect();
     // Only handle 1:1 lowercase expansions for scoring simplicity; fall back to
     // per-char lowercase when lengths differ.
-    let hay: Vec<char> = if lower.len() == name_chars.len() {
-        lower
-    } else {
-        name_chars.iter().map(|c| c.to_ascii_lowercase()).collect()
-    };
+    let hay: Vec<char> = if lower.len() == name_chars.len() { lower } else { name_chars.iter().map(|c| c.to_ascii_lowercase()).collect() };
     let mut hi = 0usize;
     let mut prev_match: Option<usize> = None;
     let mut score: i64 = 0;
@@ -688,12 +671,7 @@ impl SharedSymbolIndex {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
         let root = root.into();
         let idx = SymbolIndex::build(&root);
-        Self {
-            root,
-            inner: Arc::new(RwLock::new(idx)),
-            ttl: crate::index::REFRESH_INTERVAL,
-            watch: Mutex::new(None),
-        }
+        Self { root, inner: Arc::new(RwLock::new(idx)), ttl: crate::index::REFRESH_INTERVAL, watch: Mutex::new(None) }
     }
 
     pub fn with_ttl(root: impl Into<std::path::PathBuf>, ttl: std::time::Duration) -> Self {
@@ -734,9 +712,7 @@ impl SharedSymbolIndex {
             let _ = tx.send(res);
         })
         .map_err(|e| format!("symbol watcher: {e}"))?;
-        watcher
-            .watch(&self.root, notify::RecursiveMode::Recursive)
-            .map_err(|e| format!("watch symbols {}: {e}", self.root.display()))?;
+        watcher.watch(&self.root, notify::RecursiveMode::Recursive).map_err(|e| format!("watch symbols {}: {e}", self.root.display()))?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = stop.clone();
         let root = self.root.clone();
@@ -769,14 +745,8 @@ impl SharedSymbolIndex {
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     if !pending.is_empty() && !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
-                        let batch: Vec<std::path::PathBuf> = std::mem::take(&mut pending)
-                            .into_iter()
-                            .filter(|p| {
-                                p.strip_prefix(&root)
-                                    .map(|_| true)
-                                    .unwrap_or(false)
-                            })
-                            .collect();
+                        let batch: Vec<std::path::PathBuf> =
+                            std::mem::take(&mut pending).into_iter().filter(|p| p.strip_prefix(&root).map(|_| true).unwrap_or(false)).collect();
                         if let Ok(mut g) = inner.write() {
                             g.apply_changes(&batch);
                         }
@@ -814,6 +784,10 @@ impl SharedSymbolIndex {
         self.ensure_fresh();
         self.inner.read().unwrap().len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[cfg(test)]
@@ -824,10 +798,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tessera_symbols_{name}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -887,18 +858,11 @@ mod inner;
 
     #[test]
     fn python_js_go_c_and_java_extract_symbols() {
-        let py = "class Worker:\n    def __init__(self):\n        pass\n    async def run(self):\n        pass\n\ndef top_level():\n    pass\n# def commented():\n";
+        let py =
+            "class Worker:\n    def __init__(self):\n        pass\n    async def run(self):\n        pass\n\ndef top_level():\n    pass\n# def commented():\n";
         let syms = extract_symbols(Path::new("w.py"), py);
         let kinds: Vec<(&str, &str, usize)> = syms.iter().map(|(n, k, l, _)| (n.as_str(), k.as_str(), *l)).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                ("Worker", "class", 1),
-                ("__init__", "method", 2),
-                ("run", "method", 4),
-                ("top_level", "function", 7),
-            ]
-        );
+        assert_eq!(kinds, vec![("Worker", "class", 1), ("__init__", "method", 2), ("run", "method", 4), ("top_level", "function", 7),]);
 
         let js = "export class Store {\n  constructor() {}\n  async load(key) {\n  }\n}\nexport function makeStore() {}\nexport const selectItem = (id) => id;\nexport interface Options {}\nexport type Id = string;\nconst value = 42;\n";
         let syms = extract_symbols(Path::new("store.ts"), js);
@@ -927,7 +891,8 @@ mod inner;
         assert!(names.contains(&("Shape", "class")));
         assert!(names.contains(&("compute_total", "function")));
 
-        let java = "public class Service {\n    public static void main(String[] args) {\n    }\n    private int compute(int x) {\n        return x;\n    }\n}\n";
+        let java =
+            "public class Service {\n    public static void main(String[] args) {\n    }\n    private int compute(int x) {\n        return x;\n    }\n}\n";
         let syms = extract_symbols(Path::new("Service.java"), java);
         let names: Vec<(&str, &str)> = syms.iter().map(|(n, k, _, _)| (n.as_str(), k.as_str())).collect();
         assert!(names.contains(&("Service", "class")));

@@ -71,17 +71,7 @@ impl Checkpoint {
     }
 
     pub fn section_titles() -> [&'static str; 9] {
-        [
-            "Goal",
-            "Pending asks",
-            "In progress",
-            "Next",
-            "Done",
-            "Decisions",
-            "Constraints",
-            "Exact identifiers",
-            "Unverified",
-        ]
+        ["Goal", "Pending asks", "In progress", "Next", "Done", "Decisions", "Constraints", "Exact identifiers", "Unverified"]
     }
 }
 
@@ -160,9 +150,7 @@ pub fn compact(messages: &[Message], keep_recent: usize) -> CompactionResult {
     };
 
     // Task message = first plain user message (no tool results).
-    let task_idx = messages.iter().position(|m| {
-        m.role == Role::User && !m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }))
-    });
+    let task_idx = messages.iter().position(|m| m.role == Role::User && !m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
     let Some(task_idx) = task_idx else {
         return unchanged();
     };
@@ -186,8 +174,7 @@ pub fn compact(messages: &[Message], keep_recent: usize) -> CompactionResult {
     let kept = &rest[cut..];
 
     // Collect tool call metadata first, then pair results in order.
-    let mut calls: std::collections::HashMap<String, (String, serde_json::Value)> =
-        std::collections::HashMap::new();
+    let mut calls: std::collections::HashMap<String, (String, serde_json::Value)> = std::collections::HashMap::new();
     let mut evidence: Vec<EvidenceRecord> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut pending_asks: Vec<String> = Vec::new();
@@ -225,18 +212,10 @@ pub fn compact(messages: &[Message], keep_recent: usize) -> CompactionResult {
                     }
                 }
                 Block::ToolResult { call_id, content, is_error } => {
-                    let (tool, args) = calls
-                        .get(call_id)
-                        .cloned()
-                        .unwrap_or_else(|| ("unknown".to_string(), serde_json::Value::Null));
+                    let (tool, args) = calls.get(call_id).cloned().unwrap_or_else(|| ("unknown".to_string(), serde_json::Value::Null));
                     let target = arg_target(&args).unwrap_or_else(|| "∅".to_string());
                     let detail = truncate_chars(&block_text(content), 160);
-                    evidence.push(EvidenceRecord {
-                        tool,
-                        target,
-                        outcome: if *is_error { "error".to_string() } else { "ok".to_string() },
-                        detail,
-                    });
+                    evidence.push(EvidenceRecord { tool, target, outcome: if *is_error { "error".to_string() } else { "ok".to_string() }, detail });
                 }
                 _ => {}
             }
@@ -250,10 +229,7 @@ pub fn compact(messages: &[Message], keep_recent: usize) -> CompactionResult {
     checkpoint.pending_asks = pending_asks;
     checkpoint.constraints = constraints;
     for e in &evidence {
-        let done_line = truncate_chars(
-            &format!("{}({}) -> {}: {}", e.tool, e.target, e.outcome, e.detail),
-            MAX_SUMMARY_LINE_CHARS,
-        );
+        let done_line = truncate_chars(&format!("{}({}) -> {}: {}", e.tool, e.target, e.outcome, e.detail), MAX_SUMMARY_LINE_CHARS);
         if e.outcome == "ok" {
             push_unique(&mut checkpoint.done, done_line);
         } else {
@@ -284,10 +260,7 @@ pub fn compact(messages: &[Message], keep_recent: usize) -> CompactionResult {
     if !evidence.is_empty() {
         summary.push_str("\n\n### Evidence ledger\n");
         for e in &evidence {
-            summary.push_str(&format!(
-                "- {}({}) -> {}: {}\n",
-                e.tool, e.target, e.outcome, e.detail
-            ));
+            summary.push_str(&format!("- {}({}) -> {}: {}\n", e.tool, e.target, e.outcome, e.detail));
         }
     }
     if !notes.is_empty() {
@@ -305,14 +278,7 @@ pub fn compact(messages: &[Message], keep_recent: usize) -> CompactionResult {
     out.push(task_msg);
     out.extend_from_slice(kept);
 
-    CompactionResult {
-        messages: out,
-        dropped_messages: dropped.len(),
-        evidence,
-        checkpoint,
-        summary,
-        changed: true,
-    }
+    CompactionResult { messages: out, dropped_messages: dropped.len(), evidence, checkpoint, summary, changed: true }
 }
 
 #[cfg(test)]
@@ -326,17 +292,11 @@ mod tests {
             Message::assistant(vec![
                 Block::Reasoning { text: "secret reasoning".into(), signature: None },
                 Block::text(format!("running step {i}")),
-                Block::ToolCall {
-                    id: id.clone(),
-                    name: "shell".into(),
-                    arguments: serde_json::json!({"command": cmd}),
-                },
+                Block::ToolCall { id: id.clone(), name: "shell".into(), arguments: serde_json::json!({"command": cmd}) },
             ]),
             Message::user_blocks(vec![Block::ToolResult {
                 call_id: id,
-                content: vec![Block::text(format!(
-                    "[shell: Error, exit_code={code}]\nfailed at line {i}"
-                ))],
+                content: vec![Block::text(format!("[shell: Error, exit_code={code}]\nfailed at line {i}"))],
                 is_error: code != 0,
             }]),
         ]
@@ -359,31 +319,15 @@ mod tests {
         msgs.insert(
             2,
             Message::assistant(vec![
-                Block::ToolCall {
-                    id: "r1".into(),
-                    name: "read".into(),
-                    arguments: serde_json::json!({"path": "src/main.rs"}),
-                },
-                Block::ToolCall {
-                    id: "e1".into(),
-                    name: "edit".into(),
-                    arguments: serde_json::json!({"path": "src/lib.rs"}),
-                },
+                Block::ToolCall { id: "r1".into(), name: "read".into(), arguments: serde_json::json!({"path": "src/main.rs"}) },
+                Block::ToolCall { id: "e1".into(), name: "edit".into(), arguments: serde_json::json!({"path": "src/lib.rs"}) },
             ]),
         );
         msgs.insert(
             3,
             Message::user_blocks(vec![
-                Block::ToolResult {
-                    call_id: "r1".into(),
-                    content: vec![Block::text("1 fn main() {}")],
-                    is_error: false,
-                },
-                Block::ToolResult {
-                    call_id: "e1".into(),
-                    content: vec![Block::text("edited")],
-                    is_error: false,
-                },
+                Block::ToolResult { call_id: "r1".into(), content: vec![Block::text("1 fn main() {}")], is_error: false },
+                Block::ToolResult { call_id: "e1".into(), content: vec![Block::text("edited")], is_error: false },
             ]),
         );
 
@@ -410,11 +354,7 @@ mod tests {
         }
         assert_eq!(r.checkpoint.goal, "fix the build");
         assert!(r.checkpoint.exact_identifiers.iter().any(|x| x == "read: src/main.rs"));
-        assert!(r
-            .checkpoint
-            .exact_identifiers
-            .iter()
-            .any(|x| x.contains("cargo test --test t3") && x.contains("exit_code=101")));
+        assert!(r.checkpoint.exact_identifiers.iter().any(|x| x.contains("cargo test --test t3") && x.contains("exit_code=101")));
         assert!(r.checkpoint.unverified.iter().any(|x| x.contains("failed at line 3")));
         assert!(r.checkpoint.done.iter().any(|x| x.contains("src/main.rs")));
 

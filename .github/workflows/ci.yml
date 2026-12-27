@@ -11,12 +11,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  formatting:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
   test:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,11 +46,22 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-targets --locked
 
-      # Clippy runs as an advisory signal only: the existing codebase has pre-existing
-      # warnings, so it must not fail the build until the baseline is cleaned up.
-      - name: Clippy (advisory, non-blocking)
+      - name: Clippy (warnings are errors)
         if: matrix.os == 'ubuntu-latest'
-        continue-on-error: true
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit RustSec advisories
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # AccessKit 0.25 / accesskit_unix 0.24.2 still pins zbus 5.19 on
+          # Linux, while the fix exists only in zbus >= 6.9. Remove this
+          # exception as soon as AccessKit adopts the fixed major version.
+          ignore: RUSTSEC-2026-0724

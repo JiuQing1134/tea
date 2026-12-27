@@ -59,12 +59,7 @@ impl BreakpointSpec {
 /// → `None`, cap at 500 chars.
 pub fn normalize_breakpoint_condition(cond: Option<&str>) -> Option<String> {
     let raw = cond?;
-    let cleaned: String = raw
-        .replace("\r\n", " ")
-        .replace(['\r', '\n'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned: String = raw.replace("\r\n", " ").replace(['\r', '\n'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {
         None
     } else {
@@ -137,10 +132,7 @@ async fn write_frame(stdin: &tokio::sync::Mutex<ChildStdin>, msg: &Value) -> Res
     let body = serde_json::to_vec(msg).map_err(|e| format!("serialize DAP message: {e}"))?;
     let header = format!("Content-Length: {}\r\n\r\n", body.len());
     let mut guard = stdin.lock().await;
-    guard
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|e| format!("write DAP header: {e}"))?;
+    guard.write_all(header.as_bytes()).await.map_err(|e| format!("write DAP header: {e}"))?;
     guard.write_all(&body).await.map_err(|e| format!("write DAP body: {e}"))?;
     guard.flush().await.map_err(|e| format!("flush DAP: {e}"))?;
     Ok(())
@@ -188,11 +180,7 @@ async fn reader_loop(inner: Arc<Inner>, stdout: tokio::process::ChildStdout) {
                             let body = msg.get("body").cloned().unwrap_or(Value::Null);
                             let _ = tx.send(Ok(body));
                         } else {
-                            let message = msg
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("DAP request failed")
-                                .to_string();
+                            let message = msg.get("message").and_then(|m| m.as_str()).unwrap_or("DAP request failed").to_string();
                             let _ = tx.send(Err(message));
                         }
                     }
@@ -258,11 +246,7 @@ impl DapClient {
     /// Spawn a debug adapter process (`program args...`) and return a client.
     pub fn spawn(program: &str, args: &[String]) -> Result<DapClient, String> {
         let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
+        cmd.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| format!("failed to start debug adapter `{program}`: {e}"))?;
         let stdin = child.stdin.take().ok_or_else(|| "debug adapter has no stdin".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "debug adapter has no stdout".to_string())?;
@@ -306,9 +290,7 @@ impl DapClient {
         match pending.wait(timeout).await {
             Ok(Ok(body)) => Ok(body),
             Ok(Err(message)) => Err(format!("{command} failed: {message}")),
-            Err(e) if e == "__timeout__" => {
-                Err(format!("DAP request `{command}` timed out after {} ms", timeout.as_millis()))
-            }
+            Err(e) if e == "__timeout__" => Err(format!("DAP request `{command}` timed out after {} ms", timeout.as_millis())),
             Err(e) => Err(e),
         }
     }
@@ -345,31 +327,16 @@ impl DapClient {
     /// only answer `launch` after `configurationDone`; use [`finish_launch`]
     /// afterwards. For adapters that answer immediately the response is simply
     /// delivered to the pending handle.
-    pub async fn launch_begin(
-        &self,
-        program: &Path,
-        args: &[String],
-        cwd: &Path,
-        stop_on_entry: Option<bool>,
-    ) -> Result<PendingRequest, String> {
+    pub async fn launch_begin(&self, program: &Path, args: &[String], cwd: &Path, stop_on_entry: Option<bool>) -> Result<PendingRequest, String> {
         self.begin_request("launch", Self::launch_args(program, args, cwd, stop_on_entry)).await
     }
 
-    pub async fn launch(
-        &self,
-        program: &Path,
-        args: &[String],
-        cwd: &Path,
-        stop_on_entry: Option<bool>,
-    ) -> Result<Value, String> {
+    pub async fn launch(&self, program: &Path, args: &[String], cwd: &Path, stop_on_entry: Option<bool>) -> Result<Value, String> {
         let pending = self.launch_begin(program, args, cwd, stop_on_entry).await?;
         match pending.wait(DEFAULT_REQUEST_TIMEOUT).await {
             Ok(Ok(body)) => Ok(body),
             Ok(Err(message)) => Err(format!("launch failed: {message}")),
-            Err(e) if e == "__timeout__" => Err(format!(
-                "DAP request `launch` timed out after {} ms",
-                DEFAULT_REQUEST_TIMEOUT.as_millis()
-            )),
+            Err(e) if e == "__timeout__" => Err(format!("DAP request `launch` timed out after {} ms", DEFAULT_REQUEST_TIMEOUT.as_millis())),
             Err(e) => Err(e),
         }
     }
@@ -398,13 +365,7 @@ impl DapClient {
                 obj
             })
             .collect();
-        let body = self
-            .request(
-                "setBreakpoints",
-                json!({"source": {"path": path.to_string_lossy()}, "breakpoints": bps}),
-                DEFAULT_REQUEST_TIMEOUT,
-            )
-            .await?;
+        let body = self.request("setBreakpoints", json!({"source": {"path": path.to_string_lossy()}, "breakpoints": bps}), DEFAULT_REQUEST_TIMEOUT).await?;
         Ok(body.get("breakpoints").and_then(|b| b.as_array()).cloned().unwrap_or_default())
     }
 
@@ -414,9 +375,7 @@ impl DapClient {
     }
 
     pub async fn set_exception_breakpoints(&self, filters: Vec<String>) -> Result<(), String> {
-        self.request("setExceptionBreakpoints", json!({"filters": filters}), DEFAULT_REQUEST_TIMEOUT)
-            .await
-            .map(|_| ())
+        self.request("setExceptionBreakpoints", json!({"filters": filters}), DEFAULT_REQUEST_TIMEOUT).await.map(|_| ())
     }
 
     pub async fn configuration_done(&self) -> Result<(), String> {
@@ -429,13 +388,7 @@ impl DapClient {
     }
 
     pub async fn stack_trace(&self, thread_id: i64) -> Result<Vec<Value>, String> {
-        let body = self
-            .request(
-                "stackTrace",
-                json!({"threadId": thread_id, "startFrame": 0, "levels": 20}),
-                DEFAULT_REQUEST_TIMEOUT,
-            )
-            .await?;
+        let body = self.request("stackTrace", json!({"threadId": thread_id, "startFrame": 0, "levels": 20}), DEFAULT_REQUEST_TIMEOUT).await?;
         Ok(body.get("stackFrames").and_then(|f| f.as_array()).cloned().unwrap_or_default())
     }
 
@@ -445,9 +398,7 @@ impl DapClient {
     }
 
     pub async fn variables(&self, reference: i64) -> Result<Vec<Value>, String> {
-        let body = self
-            .request("variables", json!({"variablesReference": reference}), DEFAULT_REQUEST_TIMEOUT)
-            .await?;
+        let body = self.request("variables", json!({"variablesReference": reference}), DEFAULT_REQUEST_TIMEOUT).await?;
         Ok(body.get("variables").and_then(|v| v.as_array()).cloned().unwrap_or_default())
     }
 
@@ -483,11 +434,9 @@ impl DapClient {
     /// Best-effort `disconnect`, then kill the adapter child process.
     pub async fn disconnect(&self, terminate: bool) {
         self.inner.alive.store(true, Ordering::SeqCst);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(1500),
-            self.request("disconnect", json!({"terminateDebuggee": terminate}), Duration::from_millis(1500)),
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(1500), self.request("disconnect", json!({"terminateDebuggee": terminate}), Duration::from_millis(1500)))
+                .await;
         self.kill();
     }
 
@@ -542,9 +491,7 @@ impl DapClient {
         loop {
             let ev = match self.next_event(deadline).await {
                 Ok(v) => v,
-                Err(e) if e == "__timeout__" => {
-                    return Err(format!("timed out after {} ms waiting for the debugger to stop", timeout.as_millis()))
-                }
+                Err(e) if e == "__timeout__" => return Err(format!("timed out after {} ms waiting for the debugger to stop", timeout.as_millis())),
                 Err(e) => return Err(e),
             };
             match ev.get("event").and_then(|e| e.as_str()) {
@@ -580,9 +527,7 @@ impl DapClient {
         loop {
             let ev = match self.next_event(deadline).await {
                 Ok(v) => v,
-                Err(e) if e == "__timeout__" => {
-                    return Err(format!("timed out after {} ms waiting for the program to exit", timeout.as_millis()))
-                }
+                Err(e) if e == "__timeout__" => return Err(format!("timed out after {} ms waiting for the program to exit", timeout.as_millis())),
                 Err(e) => return Err(e),
             };
             match ev.get("event").and_then(|e| e.as_str()) {
@@ -600,11 +545,8 @@ impl DapClient {
 fn clean_eval_result(raw: &str) -> String {
     if let Some(idx) = raw.find(" = ") {
         let head = raw[..idx].trim();
-        let is_lldb_prefix = !head.is_empty()
-            && head.len() <= 120
-            && !head.contains('\n')
-            && !head.contains('=')
-            && (head.starts_with('$') || head.starts_with('('));
+        let is_lldb_prefix =
+            !head.is_empty() && head.len() <= 120 && !head.contains('\n') && !head.contains('=') && (head.starts_with('$') || head.starts_with('('));
         if is_lldb_prefix {
             return raw[idx + 3..].trim().to_string();
         }
@@ -681,11 +623,7 @@ pub fn split_command_line(line: &str) -> (String, Vec<String>) {
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
-            .split(';')
-            .map(|s| s.to_lowercase())
-            .collect()
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into()).split(';').map(|s| s.to_lowercase()).collect()
     } else {
         vec![String::new()]
     };
@@ -722,7 +660,7 @@ fn is_native_binary(program: &Path) -> bool {
         || magic == [0xfe, 0xed, 0xfa, 0xcf]
         || magic == [0xce, 0xfa, 0xed, 0xfe]
         || magic == [0xcf, 0xfa, 0xed, 0xfe]
-        || magic[0..2] == [b'M', b'Z']
+        || magic[0..2] == *b"MZ"
 }
 
 /// Pick a debug adapter for `program`:
@@ -744,9 +682,7 @@ pub fn adapter_command(program: &Path) -> Option<(String, Vec<String>)> {
     let ext = program.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     match ext.as_str() {
         "py" | "pyw" => Some(("python".to_string(), vec!["-m".to_string(), "debugpy.adapter".to_string()])),
-        "rs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hxx" => {
-            find_lldb_dap().map(|path| (path, Vec::new()))
-        }
+        "rs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hxx" => find_lldb_dap().map(|path| (path, Vec::new())),
         _ if is_native_binary(program) => find_lldb_dap().map(|path| (path, Vec::new())),
         _ => None,
     }
@@ -839,10 +775,8 @@ pub async fn describe_stop(client: &DapClient, stop: &StoppedEvent, max_vars: us
     });
     let mut locals: Vec<Value> = Vec::new();
     if let Ok(scopes) = client.scopes(frame_id).await {
-        if let Some(scope) = scopes
-            .iter()
-            .find(|s| s.get("name").and_then(|n| n.as_str()).map(|n| n.eq_ignore_ascii_case("locals")).unwrap_or(false))
-            .or_else(|| scopes.first())
+        if let Some(scope) =
+            scopes.iter().find(|s| s.get("name").and_then(|n| n.as_str()).map(|n| n.eq_ignore_ascii_case("locals")).unwrap_or(false)).or_else(|| scopes.first())
         {
             if let Some(r) = scope.get("variablesReference").and_then(|v| v.as_i64()) {
                 if let Ok(vars) = client.variables(r).await {
@@ -895,19 +829,8 @@ pub async fn debug_program(
     evals: &[String],
     timeout: Duration,
 ) -> Result<Value, String> {
-    let specs: Vec<(PathBuf, BreakpointSpec)> =
-        breakpoints.iter().map(|(p, l)| (p.clone(), BreakpointSpec::line(*l))).collect();
-    debug_program_specs(
-        program,
-        program_args,
-        &specs,
-        stop_on_entry,
-        adapter_override,
-        cwd,
-        evals,
-        timeout,
-    )
-    .await
+    let specs: Vec<(PathBuf, BreakpointSpec)> = breakpoints.iter().map(|(p, l)| (p.clone(), BreakpointSpec::line(*l))).collect();
+    debug_program_specs(program, program_args, &specs, stop_on_entry, adapter_override, cwd, evals, timeout).await
 }
 
 /// Like [`debug_program`] but each breakpoint carries full [`BreakpointSpec`]
@@ -925,19 +848,16 @@ pub async fn debug_program_specs(
     let (adapter_prog, adapter_args) = match adapter_override {
         Some(a) if !a.trim().is_empty() => split_command_line(a),
         _ => adapter_command(program).ok_or_else(|| {
-            format!(
-                "no debug adapter configured for `{}` (install debugpy for Python or lldb-dap, or set TESSERA_DAP_ADAPTER)",
-                program.display()
-            )
+            format!("no debug adapter configured for `{}` (install debugpy for Python or lldb-dap, or set TESSERA_DAP_ADAPTER)", program.display())
         })?,
     };
     if adapter_prog.is_empty() {
         return Err("empty debug adapter command".into());
     }
     let adapter = adapter_id_for(&adapter_prog, &adapter_args);
-    let cwd_path = cwd.map(|p| p.to_path_buf()).unwrap_or_else(|| {
-        program.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
-    });
+    let cwd_path = cwd
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| program.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")));
     let client = DapClient::spawn(&adapter_prog, &adapter_args)?;
     let result: Result<Value, String> = async {
         client.initialize("tessera", &adapter, Some(&cwd_path)).await?;
@@ -983,15 +903,13 @@ pub async fn debug_program_specs(
                     "stopped": info,
                 }))
             }
-            Err(e) if e == "program terminated" || e.starts_with("program exited") => {
-                Ok(json!({
-                    "adapter": adapter,
-                    "breakpoints_verified": verified,
-                    "breakpoints_total": total,
-                    "stopped": Value::Null,
-                    "exited": {"detail": e, "code": client.exit_code()},
-                }))
-            }
+            Err(e) if e == "program terminated" || e.starts_with("program exited") => Ok(json!({
+                "adapter": adapter,
+                "breakpoints_verified": verified,
+                "breakpoints_total": total,
+                "stopped": Value::Null,
+                "exited": {"detail": e, "code": client.exit_code()},
+            })),
             Err(e) => Err(e),
         }
     }

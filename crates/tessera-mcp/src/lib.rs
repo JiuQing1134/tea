@@ -75,10 +75,7 @@ pub fn baseline_env_vars() -> &'static [&'static str] {
     }
 }
 
-const BASELINE_COMMON: &[&str] = &[
-    "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME",
-    "SHELL",
-];
+const BASELINE_COMMON: &[&str] = &["PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME", "SHELL"];
 const BASELINE_WINDOWS: &[&str] = &[
     "PATH",
     "HOME",
@@ -225,10 +222,7 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn is_transport_failure(e: &str) -> bool {
@@ -294,8 +288,7 @@ impl SseParser {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-        loop {
-            let Some(pos) = self.buf.iter().position(|b| *b == b'\n') else { break };
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
             let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
             line_bytes.pop(); // '\n'
             if line_bytes.last() == Some(&b'\r') {
@@ -359,10 +352,7 @@ impl SseParser {
 
 impl HttpState {
     fn new(name: String, url: String, oauth: Option<McpOAuthConfig>, opener: Opener, timeout: Duration, notify_tx: broadcast::Sender<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap_or_else(|_| reqwest::Client::new());
         HttpState {
             name,
             url,
@@ -399,16 +389,9 @@ impl HttpState {
 
     async fn obtain_token_after_401(&self, www_auth: &str) -> Result<oauth::Token, String> {
         let oauth_cfg = self.oauth.as_ref().ok_or("no oauth configuration")?;
-        let t = oauth::ensure_token(
-            &self.name,
-            &self.url,
-            oauth_cfg,
-            Some(www_auth),
-            oauth::TokenMode::RefreshOrInteractive,
-            self.opener.as_ref(),
-        )
-        .await?
-        .ok_or_else(|| "no token obtained".to_string())?;
+        let t = oauth::ensure_token(&self.name, &self.url, oauth_cfg, Some(www_auth), oauth::TokenMode::RefreshOrInteractive, self.opener.as_ref())
+            .await?
+            .ok_or_else(|| "no token obtained".to_string())?;
         *self.token.lock().await = Some(t.clone());
         Ok(t)
     }
@@ -468,14 +451,7 @@ impl HttpState {
         }
     }
 
-    async fn send_once(
-        &self,
-        msg: &Value,
-        label: &str,
-        expect_id: Option<u64>,
-        capture_session: bool,
-        token: Option<&oauth::Token>,
-    ) -> PostOutcome {
+    async fn send_once(&self, msg: &Value, label: &str, expect_id: Option<u64>, capture_session: bool, token: Option<&oauth::Token>) -> PostOutcome {
         let mut req = self
             .client
             .post(&self.url)
@@ -507,12 +483,7 @@ impl HttpState {
                 let _ = resp.bytes().await;
                 return PostOutcome::Done(Ok(Value::Null));
             };
-            let ctype = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
             if ctype.contains("text/event-stream") {
                 return self.read_sse_response(resp, expect, label).await;
             }
@@ -524,10 +495,7 @@ impl HttpState {
                 return PostOutcome::Done(Ok(Value::Null));
             }
             let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                return PostOutcome::Done(Err(format!(
-                    "MCP server `{}` returned a non-JSON response to `{label}`",
-                    self.name
-                )));
+                return PostOutcome::Done(Err(format!("MCP server `{}` returned a non-JSON response to `{label}`", self.name)));
             };
             if let Some((id, res)) = self.handle_rpc_message(&v).await {
                 if id == expect {
@@ -538,19 +506,10 @@ impl HttpState {
         }
         match status.as_u16() {
             401 => {
-                let hdr = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
+                let hdr = resp.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                 PostOutcome::Unauthorized(hdr)
             }
-            404 | 410 => PostOutcome::Transport(format!(
-                "MCP server `{}` session expired (HTTP {})",
-                self.name,
-                status.as_u16()
-            )),
+            404 | 410 => PostOutcome::Transport(format!("MCP server `{}` session expired (HTTP {})", self.name, status.as_u16())),
             s if s >= 500 => PostOutcome::Transport(format!("MCP server `{}` HTTP {s}", self.name)),
             s => {
                 let body = resp.text().await.unwrap_or_default();
@@ -682,9 +641,7 @@ impl HttpState {
                             *self.protocol_version.lock().await = pv.to_string();
                         }
                     }
-                    self.notify("notifications/initialized", json!({}))
-                        .await
-                        .map_err(|e| format!("failed to send initialized notification: {e}"))?;
+                    self.notify("notifications/initialized", json!({})).await.map_err(|e| format!("failed to send initialized notification: {e}"))?;
                     self.start_get_stream().await;
                     return Ok(v);
                 }
@@ -715,7 +672,9 @@ impl HttpState {
         let stop = CancellationToken::new();
         *self.get_stop.lock().await = stop.clone();
         let me = self.clone();
-        let handle = tokio::spawn(async move { me.get_stream_loop(stop).await; });
+        let handle = tokio::spawn(async move {
+            me.get_stream_loop(stop).await;
+        });
         *self.get_task.lock().await = Some(handle);
     }
 
@@ -813,17 +772,9 @@ impl HttpState {
     }
 }
 
-fn spawn_process(
-    name: &str,
-    cfg: &McpServerConfig,
-    notify_tx: broadcast::Sender<String>,
-) -> Result<(Arc<Proc>, tokio::process::Child), String> {
+fn spawn_process(name: &str, cfg: &McpServerConfig, notify_tx: broadcast::Sender<String>) -> Result<(Arc<Proc>, tokio::process::Child), String> {
     let mut cmd = tokio::process::Command::new(&cfg.command);
-    cmd.args(&cfg.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
+    cmd.args(&cfg.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
     // Default: do not leak the parent environment (API keys, tokens) to a
     // stdio MCP server. Only the baseline allowlist, explicitly forwarded
     // names, and configured `env` values reach the child.
@@ -842,16 +793,10 @@ fn spawn_process(
     if let Some(dir) = &cfg.cwd {
         cmd.current_dir(dir);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start `{}`: {e}", cfg.command))?;
+    let mut child = cmd.spawn().map_err(|e| format!("failed to start `{}`: {e}", cfg.command))?;
     let stdin = child.stdin.take().ok_or_else(|| "spawned server has no stdin".to_string())?;
     let stdout = child.stdout.take().ok_or_else(|| "spawned server has no stdout".to_string())?;
-    let proc = Arc::new(Proc {
-        stdin: Mutex::new(Some(stdin)),
-        pending: Mutex::new(HashMap::new()),
-        closed: AtomicBool::new(false),
-    });
+    let proc = Arc::new(Proc { stdin: Mutex::new(Some(stdin)), pending: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) });
     tokio::spawn(reader_loop(name.to_string(), stdout, proc.clone(), notify_tx));
     Ok((proc, child))
 }
@@ -864,14 +809,8 @@ impl McpClient {
         let Some(stdin) = guard.as_mut() else {
             return Err(format!("MCP server `{name}` is not running (stdin closed)"));
         };
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("write to MCP server `{name}` failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flush MCP server `{name}` failed: {e}"))?;
+        stdin.write_all(line.as_bytes()).await.map_err(|e| format!("write to MCP server `{name}` failed: {e}"))?;
+        stdin.flush().await.map_err(|e| format!("flush MCP server `{name}` failed: {e}"))?;
         Ok(())
     }
 
@@ -884,30 +823,17 @@ impl McpClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         proc.pending.lock().await.insert(id, tx);
-        if let Err(e) = Self::write_on(
-            proc,
-            &self.name,
-            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
-        )
-        .await
-        {
+        if let Err(e) = Self::write_on(proc, &self.name, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await {
             proc.pending.lock().await.remove(&id);
             return Err(e);
         }
         match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(e),
-            Ok(Err(_)) => Err(format!(
-                "MCP server `{}` closed while waiting for `{method}`",
-                self.name
-            )),
+            Ok(Err(_)) => Err(format!("MCP server `{}` closed while waiting for `{method}`", self.name)),
             Err(_) => {
                 proc.pending.lock().await.remove(&id);
-                Err(format!(
-                    "MCP request `{method}` on server `{}` timed out after {} ms",
-                    self.name,
-                    self.timeout.as_millis()
-                ))
+                Err(format!("MCP request `{method}` on server `{}` timed out after {} ms", self.name, self.timeout.as_millis()))
             }
         }
     }
@@ -937,13 +863,9 @@ impl McpClient {
         let Some(init) = init else {
             return Err(format!("initialize failed: {last_err}"));
         };
-        Self::write_on(
-            proc,
-            &self.name,
-            &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
-        )
-        .await
-        .map_err(|e| format!("failed to send initialized notification: {e}"))?;
+        Self::write_on(proc, &self.name, &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}))
+            .await
+            .map_err(|e| format!("failed to send initialized notification: {e}"))?;
         Ok(init)
     }
 
@@ -1008,10 +930,7 @@ impl McpClient {
             if let Some(t) = *open_until {
                 if Instant::now() < t {
                     let left = t.duration_since(Instant::now()).as_secs().max(1);
-                    return Err(format!(
-                        "MCP server `{}` circuit open after {} consecutive failures; retry in ~{left}s",
-                        self.name, BREAKER_THRESHOLD
-                    ));
+                    return Err(format!("MCP server `{}` circuit open after {} consecutive failures; retry in ~{left}s", self.name, BREAKER_THRESHOLD));
                 }
                 *open_until = None;
             }
@@ -1054,44 +973,25 @@ impl McpClient {
     /// results and JSON-RPC errors are returned as `Err(message)`.
     pub async fn call_tool(&self, tool: &str, arguments: Value) -> Result<String, String> {
         let args = if arguments.is_object() { arguments } else { json!({}) };
-        let res = self
-            .request("tools/call", json!({"name": tool, "arguments": args}))
-            .await?;
+        let res = self.request("tools/call", json!({"name": tool, "arguments": args})).await?;
         let is_error = res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut parts: Vec<String> = Vec::new();
         if let Some(content) = res.get("content").and_then(|c| c.as_array()) {
             for item in content {
                 let ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
                 match ty {
-                    "text" => parts.push(
-                        item.get("text")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                    ),
-                    "image" => parts.push(format!(
-                        "[image: {}]",
-                        item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown")
-                    )),
-                    "audio" => parts.push(format!(
-                        "[audio: {}]",
-                        item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown")
-                    )),
+                    "text" => parts.push(item.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string()),
+                    "image" => parts.push(format!("[image: {}]", item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"))),
+                    "audio" => parts.push(format!("[audio: {}]", item.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"))),
                     "resource" => {
                         let r = item.get("resource").cloned().unwrap_or(Value::Null);
                         if let Some(t) = r.get("text").and_then(|t| t.as_str()) {
                             parts.push(t.to_string());
                         } else {
-                            parts.push(format!(
-                                "[resource: {}]",
-                                r.get("uri").and_then(|u| u.as_str()).unwrap_or("?")
-                            ));
+                            parts.push(format!("[resource: {}]", r.get("uri").and_then(|u| u.as_str()).unwrap_or("?")));
                         }
                     }
-                    "resource_link" => parts.push(format!(
-                        "[resource link: {}]",
-                        item.get("uri").and_then(|u| u.as_str()).unwrap_or("?")
-                    )),
+                    "resource_link" => parts.push(format!("[resource link: {}]", item.get("uri").and_then(|u| u.as_str()).unwrap_or("?"))),
                     other => parts.push(format!("[{other}]")),
                 }
             }
@@ -1158,51 +1058,41 @@ impl McpClient {
     }
 }
 
-async fn reader_loop(
-    name: String,
-    stdout: tokio::process::ChildStdout,
-    proc: Arc<Proc>,
-    notify_tx: broadcast::Sender<String>,
-) {
+async fn reader_loop(name: String, stdout: tokio::process::ChildStdout, proc: Arc<Proc>, notify_tx: broadcast::Sender<String>) {
     let mut lines = BufReader::new(stdout).lines();
-    loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let Some(id) = msg.get("id").cloned() else {
-                    // Notification: broadcast `notifications/*` (e.g. tools/list_changed).
-                    if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
-                        if method.starts_with("notifications/") {
-                            let _ = notify_tx.send(method.to_string());
-                        }
-                    }
-                    continue;
-                };
-                if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
-                    // Server → client request: answer minimally so the server
-                    // never blocks waiting on us.
-                    let response = server_request_response(method, &id);
-                    let mut guard = proc.stdin.lock().await;
-                    if let Some(s) = guard.as_mut() {
-                        let mut text = serde_json::to_string(&response).unwrap_or_default();
-                        text.push('\n');
-                        let _ = s.write_all(text.as_bytes()).await;
-                        let _ = s.flush().await;
-                    }
-                } else if let Some(n) = id.as_u64() {
-                    let sender = proc.pending.lock().await.remove(&n);
-                    if let Some(tx) = sender {
-                        let _ = tx.send(result_from_message(&msg));
-                    }
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(id) = msg.get("id").cloned() else {
+            // Notification: broadcast `notifications/*` (e.g. tools/list_changed).
+            if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+                if method.starts_with("notifications/") {
+                    let _ = notify_tx.send(method.to_string());
                 }
             }
-            _ => break,
+            continue;
+        };
+        if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+            // Server → client request: answer minimally so the server
+            // never blocks waiting on us.
+            let response = server_request_response(method, &id);
+            let mut guard = proc.stdin.lock().await;
+            if let Some(s) = guard.as_mut() {
+                let mut text = serde_json::to_string(&response).unwrap_or_default();
+                text.push('\n');
+                let _ = s.write_all(text.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        } else if let Some(n) = id.as_u64() {
+            let sender = proc.pending.lock().await.remove(&n);
+            if let Some(tx) = sender {
+                let _ = tx.send(result_from_message(&msg));
+            }
         }
     }
     proc.closed.store(true, Ordering::SeqCst);
@@ -1256,10 +1146,7 @@ impl McpSession {
         }
         for (key, value) in &cfg.env {
             if key.is_empty() || key.contains('=') || key.contains('\0') {
-                return Err(format!(
-                    "MCP server `{name}` has an invalid env key {:?} (must be non-empty and contain no `=` or NUL)",
-                    key
-                ));
+                return Err(format!("MCP server `{name}` has an invalid env key {:?} (must be non-empty and contain no `=` or NUL)", key));
             }
             if value.contains('\0') {
                 return Err(format!("MCP server `{name}` env `{key}` value contains a NUL byte"));
@@ -1267,9 +1154,7 @@ impl McpSession {
         }
         for var in &cfg.pass_env {
             if var.is_empty() || var.contains('=') || var.contains('\0') {
-                return Err(format!(
-                    "MCP server `{name}` has an invalid pass_env name {var:?} (must be non-empty and contain no `=` or NUL)"
-                ));
+                return Err(format!("MCP server `{name}` has an invalid pass_env name {var:?} (must be non-empty and contain no `=` or NUL)"));
             }
         }
         if let Some(dir) = &cfg.cwd {
@@ -1277,30 +1162,15 @@ impl McpSession {
                 return Err(format!("MCP server `{name}` cwd contains a NUL byte"));
             }
         }
-        let timeout = Duration::from_millis(
-            cfg.timeout_ms
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .clamp(100, MAX_TIMEOUT_MS),
-        );
+        let timeout = Duration::from_millis(cfg.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).clamp(100, MAX_TIMEOUT_MS));
         let (notify_tx, _) = broadcast::channel::<String>(64);
 
         let client = if let Some(url) = url {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return Err(format!("MCP server `{name}` url must start with http:// or https://"));
             }
-            let http = Arc::new(HttpState::new(
-                name.clone(),
-                url,
-                cfg.oauth.clone(),
-                opener.clone(),
-                timeout,
-                notify_tx.clone(),
-            ));
-            let dummy = Arc::new(Proc {
-                stdin: Mutex::new(None),
-                pending: Mutex::new(HashMap::new()),
-                closed: AtomicBool::new(false),
-            });
+            let http = Arc::new(HttpState::new(name.clone(), url, cfg.oauth.clone(), opener.clone(), timeout, notify_tx.clone()));
+            let dummy = Arc::new(Proc { stdin: Mutex::new(None), pending: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) });
             Arc::new(McpClient {
                 name: name.clone(),
                 config: cfg.clone(),
@@ -1363,11 +1233,7 @@ impl McpSession {
             name,
             client,
             server_info,
-            inner: Arc::new(SessionInner {
-                tools: RwLock::new(tools),
-                allow_tools: cfg.allow_tools.clone(),
-                registered: StdMutex::new(HashSet::new()),
-            }),
+            inner: Arc::new(SessionInner { tools: RwLock::new(tools), allow_tools: cfg.allow_tools.clone(), registered: StdMutex::new(HashSet::new()) }),
         })
     }
 
@@ -1377,11 +1243,7 @@ impl McpSession {
 
     /// Full `mcp__server__tool` names that will be registered (after filtering).
     pub fn exposed_names(&self) -> Vec<String> {
-        self.tools()
-            .iter()
-            .filter(|t| self.tool_allowed(&t.name))
-            .map(|t| full_tool_name(&self.name, &t.name))
-            .collect()
+        self.tools().iter().filter(|t| self.tool_allowed(&t.name)).map(|t| full_tool_name(&self.name, &t.name)).collect()
     }
 
     /// Register this server's current tools into `registry`. Existing tools
@@ -1416,12 +1278,7 @@ impl McpSession {
             if !owned && registry.get(&full).is_some() {
                 continue; // never overwrite built-ins / another server's tool
             }
-            registry.register_shared(Arc::new(McpTool {
-                client: self.client.clone(),
-                server: self.name.clone(),
-                tool: t,
-                full_name: full.clone(),
-            }));
+            registry.register_shared(Arc::new(McpTool { client: self.client.clone(), server: self.name.clone(), tool: t, full_name: full.clone() }));
             if !owned {
                 reg.insert(full.clone());
                 added.push(full);
@@ -1507,18 +1364,11 @@ async fn list_tools(client: &McpClient) -> Result<Vec<McpToolInfo>, String> {
                 out.push(McpToolInfo {
                     name: name.to_string(),
                     description: t.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string(),
-                    input_schema: t
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "object"})),
+                    input_schema: t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
                 });
             }
         }
-        cursor = res
-            .get("nextCursor")
-            .and_then(|c| c.as_str())
-            .filter(|c| !c.is_empty())
-            .map(|c| c.to_string());
+        cursor = res.get("nextCursor").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(|c| c.to_string());
         if cursor.is_none() {
             break;
         }
@@ -1544,10 +1394,7 @@ fn pattern_matches(pattern: &str, name: &str) -> bool {
 }
 
 fn sanitize(s: &str) -> String {
-    let out: String = s
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     if out.is_empty() {
         "x".to_string()
     } else {
@@ -1578,11 +1425,7 @@ impl Tool for McpTool {
             }
             s
         };
-        let desc = if self.tool.description.trim().is_empty() {
-            "(no description)".to_string()
-        } else {
-            self.tool.description.clone()
-        };
+        let desc = if self.tool.description.trim().is_empty() { "(no description)".to_string() } else { self.tool.description.clone() };
         ToolSpec {
             name: self.full_name.clone(),
             description: format!(
@@ -1605,9 +1448,7 @@ impl Tool for McpTool {
                 if cut.truncated {
                     let store = ArtifactStore::new(&ctx.artifact_dir);
                     if let Ok(h) = store.save(&text) {
-                        preview.push_str(&format!(
-                            "\n[full output saved: handle={h}. Use read_handle to inspect ranges.]"
-                        ));
+                        preview.push_str(&format!("\n[full output saved: handle={h}. Use read_handle to inspect ranges.]"));
                         r.stdout_handle = Some(h);
                     }
                     r.truncated = true;
@@ -1615,10 +1456,7 @@ impl Tool for McpTool {
                 r.preview = preview;
                 r
             }
-            Err(e) => ToolResult::error(
-                &call.id,
-                format!("MCP tool `{}` on server `{}` failed: {e}", self.tool.name, self.server),
-            ),
+            Err(e) => ToolResult::error(&call.id, format!("MCP tool `{}` on server `{}` failed: {e}", self.tool.name, self.server)),
         }
     }
 }

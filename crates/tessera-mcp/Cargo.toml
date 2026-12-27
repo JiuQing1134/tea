@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 tessera-protocol = { path = "../tessera-protocol" }
 tessera-tools = { path = "../tessera-tools" }
+tessera-config = { path = "../tessera-config" }
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true

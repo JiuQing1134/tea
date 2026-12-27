@@ -217,13 +217,7 @@ pub fn git_diff_in(root: &Path, scope: Option<&str>) -> Value {
         "staged" => git_capture(root, &["diff", "--cached", "--no-color"]),
         "branch" => {
             let base = git_capture(root, &["merge-base", "HEAD", "@{u}"])
-                .and_then(|o| {
-                    if o.status.success() {
-                        Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    } else {
-                        None
-                    }
-                })
+                .and_then(|o| if o.status.success() { Some(String::from_utf8_lossy(&o.stdout).trim().to_string()) } else { None })
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
                     ["origin/HEAD", "origin/main", "main", "master"].iter().find_map(|r| {
@@ -298,9 +292,7 @@ mod tests {
         // inside a multi-byte character (the old `text[..MAX]` slice would panic here).
         let mut text = String::new();
         for k in 4..64 {
-            text = String::from(
-                "diff --git a/zh.txt b/zh.txt\n--- a/zh.txt\n+++ b/zh.txt\n@@ -1,1 +1,999999 @@\n",
-            );
+            text = String::from("diff --git a/zh.txt b/zh.txt\n--- a/zh.txt\n+++ b/zh.txt\n@@ -1,1 +1,999999 @@\n");
             let line = format!("+{}\n", "中文字符".repeat(k));
             while text.len() <= MAX_DIFF_BYTES + 1024 {
                 text.push_str(&line);

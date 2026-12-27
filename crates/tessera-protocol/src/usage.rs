@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// Token usage reported by a provider. Cache fields are 0 when unsupported.
+/// Normalized provider token usage. The input fields are always disjoint:
+/// `input_tokens + cache_read_tokens + cache_creation_tokens` equals the total
+/// prompt token count. Providers whose wire format reports an inclusive prompt
+/// total (OpenAI/DeepSeek) subtract cached tokens during parsing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage {
     #[serde(default)]

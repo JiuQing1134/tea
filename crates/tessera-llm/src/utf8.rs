@@ -106,9 +106,9 @@ mod tests {
     #[test]
     fn one_byte_chunks_preserve_multibyte_characters() {
         let samples = [
-            "你好，世界！",                 // 3-byte CJK
-            "café naïve résumé ü",          // 2-byte Latin-1 supplement
-            "a中b文c😀d𝄞e",                // mixed 1/2/3/4-byte sequences
+            "你好，世界！",        // 3-byte CJK
+            "café naïve résumé ü", // 2-byte Latin-1 supplement
+            "a中b文c😀d𝄞e",        // mixed 1/2/3/4-byte sequences
             "日本語のテキストと絵文字🚀✨",
         ];
         for s in samples {
@@ -188,14 +188,7 @@ mod tests {
 
     #[test]
     fn invalid_bytes_match_from_utf8_lossy_semantics() {
-        let cases: &[&[u8]] = &[
-            b"a\xFFb",
-            b"\xE4\xB8A",
-            b"ok\xC3",
-            b"\xF0\x9F\x98",
-            b"\x80\x80",
-            b"good\xE4\xB8\xADbad\xFF",
-        ];
+        let cases: &[&[u8]] = &[b"a\xFFb", b"\xE4\xB8A", b"ok\xC3", b"\xF0\x9F\x98", b"\x80\x80", b"good\xE4\xB8\xADbad\xFF"];
         for c in cases {
             // Single chunk.
             let out = decode_chunks(&[c]);

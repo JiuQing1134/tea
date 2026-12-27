@@ -11,22 +11,14 @@ use tessera_protocol::{count_diagnostics, DiagnosticsProvider};
 fn temp_root(tag: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "tessera_lsp_it_{tag}_{}_{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("tessera_lsp_it_{tag}_{}_{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn fake_spec() -> LspSpec {
-    LspSpec {
-        language: "rust".into(),
-        command: env!("CARGO_BIN_EXE_tessera-fake-lsp").into(),
-        args: vec![],
-        available: true,
-    }
+    LspSpec { language: "rust".into(), command: env!("CARGO_BIN_EXE_tessera-fake-lsp").into(), args: vec![], available: true }
 }
 
 fn fast() -> LspTiming {
@@ -37,11 +29,7 @@ fn fast() -> LspTiming {
 async fn fake_lsp_publishes_filters_and_refreshes_diagnostics() {
     let root = temp_root("fake");
     fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(
-        root.join("src").join("a.rs"),
-        "fn a() {}\n// LSP_ERROR here\n// LSP_WARN there\n",
-    )
-    .unwrap();
+    fs::write(root.join("src").join("a.rs"), "fn a() {}\n// LSP_ERROR here\n// LSP_WARN there\n").unwrap();
     fs::write(root.join("src").join("b.rs"), "fn b() {}\n").unwrap();
     fs::write(root.join("README.md"), "LSP_ERROR in markdown is ignored\n").unwrap();
 
@@ -51,14 +39,7 @@ async fn fake_lsp_publishes_filters_and_refreshes_diagnostics() {
     assert!(!provider.handles("README.md"));
     assert!(!provider.handles("docs/report.docx"));
 
-    let report = provider
-        .diagnose(&[
-            "src/a.rs".into(),
-            "src/b.rs".into(),
-            "README.md".into(),
-            "../evil.rs".into(),
-        ])
-        .await;
+    let report = provider.diagnose(&["src/a.rs".into(), "src/b.rs".into(), "README.md".into(), "../evil.rs".into()]).await;
     assert!(report.available, "note={:?}", report.note);
     assert_eq!(report.files, vec!["src/a.rs", "src/b.rs"]);
     let counts = count_diagnostics(&report.diagnostics);
@@ -102,21 +83,12 @@ async fn fake_lsp_publishes_filters_and_refreshes_diagnostics() {
 async fn unavailable_server_degrades_without_hanging_or_failing() {
     let root = temp_root("missing");
     fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
-    let spec = LspSpec {
-        language: "rust".into(),
-        command: "__definitely_missing_lsp_server__".into(),
-        args: vec![],
-        available: false,
-    };
+    let spec = LspSpec { language: "rust".into(), command: "__definitely_missing_lsp_server__".into(), args: vec![], available: false };
     let provider = LspDiagnostics::from_spec(&root, spec).with_timing(fast());
     let t0 = std::time::Instant::now();
     let report = provider.diagnose(&["a.rs".into()]).await;
     assert!(!report.available);
-    assert!(
-        report.note.as_deref().unwrap_or("").contains("failed to start"),
-        "note={:?}",
-        report.note
-    );
+    assert!(report.note.as_deref().unwrap_or("").contains("failed to start"), "note={:?}", report.note);
     assert!(t0.elapsed() < std::time::Duration::from_secs(2));
     let _ = fs::remove_dir_all(&root);
 }
@@ -129,10 +101,6 @@ async fn non_source_files_are_skipped_with_note() {
     let report = provider.diagnose(&["report.docx".into()]).await;
     assert!(report.available);
     assert!(report.diagnostics.is_empty());
-    assert!(
-        report.note.as_deref().unwrap_or("").contains("no rust source files"),
-        "note={:?}",
-        report.note
-    );
+    assert!(report.note.as_deref().unwrap_or("").contains("no rust source files"), "note={:?}", report.note);
     let _ = fs::remove_dir_all(&root);
 }

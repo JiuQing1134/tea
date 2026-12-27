@@ -34,6 +34,18 @@ pub enum RpcCommand {
     SetPolicyMode {
         mode: String,
     },
+    /// Explicitly acknowledge untrusted content and keep later turns untainted.
+    /// This is rejected while a turn is active so an in-flight tainted result
+    /// cannot be "cleared" out from under the kernel.
+    ClearTaint,
+    /// Persisted "always allow" grants for the current workspace.
+    ApprovalsList,
+    /// Revoke one persisted grant by its 1-based workspace index. With no
+    /// index, revoke every persisted grant for the current workspace.
+    ApprovalRevoke {
+        #[serde(default)]
+        index: Option<usize>,
+    },
     /// Orchestrator: list items (durable work themes).
     ItemList,
     ItemCreate {
@@ -103,6 +115,10 @@ pub enum RpcCommand {
     TaskDiff {
         task_id: String,
     },
+    /// Apply an isolated task's worktree delta to the clean main workspace.
+    TaskApply {
+        task_id: String,
+    },
     Shutdown,
 }
 
@@ -165,13 +181,7 @@ impl RpcOut {
         RpcOut::Response { id, command: command.to_string(), success: true, data, error: None }
     }
     pub fn err(id: Option<String>, command: &str, error: impl Into<String>) -> Self {
-        RpcOut::Response {
-            id,
-            command: command.to_string(),
-            success: false,
-            data: None,
-            error: Some(error.into()),
-        }
+        RpcOut::Response { id, command: command.to_string(), success: false, data: None, error: Some(error.into()) }
     }
 }
 
@@ -194,44 +204,29 @@ mod tests {
         let f: CommandFrame = serde_json::from_str(r#"{"type":"get_events"}"#).unwrap();
         assert_eq!(f.command, RpcCommand::GetEvents { after_seq: 0, limit: None });
 
-        let f: CommandFrame = serde_json::from_str(
-            r#"{"id":"3","type":"approval_response","request_id":"a1","decision":"allow_once"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            f.command,
-            RpcCommand::ApprovalResponse {
-                request_id: "a1".into(),
-                decision: "allow_once".into(),
-                feedback: None
-            }
-        );
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"3","type":"approval_response","request_id":"a1","decision":"allow_once"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::ApprovalResponse { request_id: "a1".into(), decision: "allow_once".into(), feedback: None });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"clear_taint"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::ClearTaint);
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"approvals_list"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::ApprovalsList);
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"approval_revoke","index":2}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::ApprovalRevoke { index: Some(2) });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"approval_revoke"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::ApprovalRevoke { index: None });
     }
 
     #[test]
     fn parses_orchestrator_isolation_cleanup_and_diff_commands() {
-        let f: CommandFrame = serde_json::from_str(
-            r#"{"id":"d1","type":"task_dispatch","prompt":"x","item_title":"Inbox","isolate":true}"#,
-        )
-        .unwrap();
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"d1","type":"task_dispatch","prompt":"x","item_title":"Inbox","isolate":true}"#).unwrap();
         assert_eq!(
             f.command,
-            RpcCommand::TaskDispatch {
-                prompt: "x".into(),
-                item_id: None,
-                item_title: Some("Inbox".into()),
-                title: None,
-                isolate: Some(true),
-            }
+            RpcCommand::TaskDispatch { prompt: "x".into(), item_id: None, item_title: Some("Inbox".into()), title: None, isolate: Some(true) }
         );
         let f: CommandFrame = serde_json::from_str(r#"{"type":"task_dispatch","prompt":"x"}"#).unwrap();
         assert!(matches!(f.command, RpcCommand::TaskDispatch { isolate: None, .. }));
-        let f: CommandFrame =
-            serde_json::from_str(r#"{"type":"task_cleanup","task_id":"task_1","delete_branch":true}"#).unwrap();
-        assert_eq!(
-            f.command,
-            RpcCommand::TaskCleanup { task_id: "task_1".into(), force: false, delete_branch: true }
-        );
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"task_cleanup","task_id":"task_1","delete_branch":true}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::TaskCleanup { task_id: "task_1".into(), force: false, delete_branch: true });
         let f: CommandFrame = serde_json::from_str(r#"{"type":"task_diff","task_id":"task_1"}"#).unwrap();
         assert_eq!(f.command, RpcCommand::TaskDiff { task_id: "task_1".into() });
     }

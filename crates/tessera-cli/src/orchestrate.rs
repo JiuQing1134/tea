@@ -10,8 +10,8 @@
 
 use crate::config::AppConfig;
 use crate::run::{
-    attach_mcp, build_policy_rules, hook_specs, parse_approval_answer, parse_policy_mode, register_subagent,
-    role_models, shutdown_mcp, subagent_config, verifier_model, FileGrantSink,
+    attach_mcp, build_policy_rules, hook_specs, parse_approval_answer, parse_policy_mode, register_subagent, role_models, shutdown_mcp, subagent_config,
+    verifier_model, FileGrantSink,
 };
 use serde_json::json;
 use std::io::Write;
@@ -20,10 +20,7 @@ use std::sync::Arc;
 use tessera_core::{ApprovalDecision, ApprovalRequest, Budget, RunConfig};
 use tessera_llm::mock::MockProvider;
 use tessera_llm::provider::Provider;
-use tessera_orchestrator::{
-    DenyAllApprover, Item, Orchestrator, OrchestratorConfig, OrchestratorEvent, Task, TaskApprovalHandler,
-    TaskStatus,
-};
+use tessera_orchestrator::{DenyAllApprover, Item, Orchestrator, OrchestratorConfig, OrchestratorEvent, Task, TaskApprovalHandler, TaskStatus};
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecOpts {
@@ -50,8 +47,14 @@ pub struct ItemArgs {
 }
 
 pub enum TaskAction {
-    List { item: Option<String>, json: bool },
-    Show { task_id: String, json: bool },
+    List {
+        item: Option<String>,
+        json: bool,
+    },
+    Show {
+        task_id: String,
+        json: bool,
+    },
     Dispatch {
         prompt: String,
         item: Option<String>,
@@ -62,11 +65,35 @@ pub enum TaskAction {
         exec: ExecOpts,
         json: bool,
     },
-    Cancel { task_id: String, json: bool },
-    Pause { task_id: String, json: bool },
-    Steer { task_id: String, text: String, wait: bool, exec: ExecOpts, json: bool },
-    Cleanup { task_id: String, force: bool, delete_branch: bool, json: bool },
-    Diff { task_id: String, json: bool },
+    Cancel {
+        task_id: String,
+        json: bool,
+    },
+    Pause {
+        task_id: String,
+        json: bool,
+    },
+    Steer {
+        task_id: String,
+        text: String,
+        wait: bool,
+        exec: ExecOpts,
+        json: bool,
+    },
+    Cleanup {
+        task_id: String,
+        force: bool,
+        delete_branch: bool,
+        json: bool,
+    },
+    Diff {
+        task_id: String,
+        json: bool,
+    },
+    Apply {
+        task_id: String,
+        json: bool,
+    },
 }
 
 pub struct TaskArgs {
@@ -91,11 +118,7 @@ fn print_json(v: &serde_json::Value) {
 fn store_only(cwd: &Path) -> Orchestrator {
     let artifacts = cwd.join(".tessera/artifacts");
     let registry = Arc::new(tessera_tools::default_registry(&artifacts));
-    let policy = Arc::new(tessera_policy::PolicyEngine::new(
-        cwd,
-        tessera_policy::PolicyMode::FullAccess,
-        vec![],
-    ));
+    let policy = Arc::new(tessera_policy::PolicyEngine::new(cwd, tessera_policy::PolicyMode::FullAccess, vec![]));
     Orchestrator::new(OrchestratorConfig {
         workspace: cwd.to_path_buf(),
         provider: Arc::new(MockProvider::new(vec![])) as Arc<dyn Provider>,
@@ -142,11 +165,7 @@ impl TaskApprovalHandler for CliApprover {
                     }
                     eprintln!("invalid answer; type o, s, a or d [feedback]");
                 }
-                _ => {
-                    return ApprovalDecision::Deny {
-                        feedback: Some("input closed (fail-closed)".into()),
-                    }
-                }
+                _ => return ApprovalDecision::Deny { feedback: Some("input closed (fail-closed)".into()) },
             }
         }
     }
@@ -154,28 +173,16 @@ impl TaskApprovalHandler for CliApprover {
 
 /// Build the full engine (provider, policy, registry + MCP + subagent, hooks,
 /// verifier, grant sink) for a `--wait` task run in this process.
-async fn build_exec(
-    cwd: &Path,
-    opts: &ExecOpts,
-) -> anyhow::Result<(Orchestrator, Vec<tessera_mcp::McpSession>)> {
+async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator, Vec<tessera_mcp::McpSession>)> {
     let eff = tessera_config::load_effective(cwd);
     for w in &eff.warnings {
         eprintln!("config warning: {w}");
     }
-    let provider_arg = opts
-        .provider
-        .clone()
-        .or_else(|| eff.config.provider.clone())
-        .unwrap_or_else(|| "mock".to_string());
+    let provider_arg = opts.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let model_arg = opts.model.clone().or_else(|| eff.config.model.clone());
     let cfg = AppConfig::resolve(provider_arg, model_arg, opts.base_url.clone(), None, None);
     let provider = cfg.build_provider()?;
-    let policy_mode = parse_policy_mode(
-        opts.policy_mode
-            .clone()
-            .or_else(|| eff.config.policy_mode.clone())
-            .as_deref(),
-    )?;
+    let policy_mode = parse_policy_mode(opts.policy_mode.clone().or_else(|| eff.config.policy_mode.clone()).as_deref())?;
     let config_dir = tessera_config::default_config_dir();
     let rules = build_policy_rules(cwd, &config_dir, &eff);
     let policy = Arc::new(tessera_policy::PolicyEngine::new(cwd, policy_mode, rules.clone()));
@@ -201,16 +208,10 @@ async fn build_exec(
         compaction_llm: eff.config.compaction_llm.unwrap_or(false),
     };
     let hooks = hook_specs(&eff);
-    let hook_runner: Option<Arc<dyn tessera_core::HookRunner>> = if hooks.is_empty() {
-        None
-    } else {
-        Some(Arc::new(tessera_core::CommandHookRunner { hooks, workspace: cwd.to_path_buf() }))
-    };
-    let grant_sink: Arc<dyn tessera_core::GrantSink> = Arc::new(FileGrantSink {
-        config_dir,
-        workspace: cwd.to_path_buf(),
-        ttl_days: eff.config.approval_grant_ttl_days,
-    });
+    let hook_runner: Option<Arc<dyn tessera_core::HookRunner>> =
+        if hooks.is_empty() { None } else { Some(Arc::new(tessera_core::CommandHookRunner { hooks, workspace: cwd.to_path_buf() })) };
+    let grant_sink: Arc<dyn tessera_core::GrantSink> =
+        Arc::new(FileGrantSink { config_dir, workspace: cwd.to_path_buf(), ttl_days: eff.config.approval_grant_ttl_days });
     let orch = Orchestrator::new(OrchestratorConfig {
         workspace: cwd.to_path_buf(),
         provider,
@@ -247,10 +248,7 @@ fn print_task_human(t: &Task) {
     println!("item:             {}", t.item_id);
     println!("session:          {}", t.session_id);
     println!("model:            {}", t.model);
-    println!(
-        "steps: {}  tools: {}  tokens: in={} out={} cache_read={}",
-        t.steps, t.tool_calls, t.input_tokens, t.output_tokens, t.cache_read_tokens
-    );
+    println!("steps: {}  tools: {}  tokens: in={} out={} cache_read={}", t.steps, t.tool_calls, t.input_tokens, t.output_tokens, t.cache_read_tokens);
     if let Some(d) = t.duration_ms {
         println!("duration_ms:      {d}");
     }
@@ -366,7 +364,7 @@ async fn wait_and_report(
                     last_status = st;
                 }
                 if task.status.is_terminal() {
-                    break task;
+                    break *task;
                 }
             }
             Ok(_) => {}
@@ -488,10 +486,7 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
                     Ok(0)
                 }
                 TaskStatus::Running | TaskStatus::WaitingApproval => {
-                    eprintln!(
-                        "task {task_id} is {} in another process (use desktop/RPC to cancel it)",
-                        t.status.as_str()
-                    );
+                    eprintln!("task {task_id} is {} in another process (use desktop/RPC to cancel it)", t.status.as_str());
                     Ok(1)
                 }
                 TaskStatus::Queued | TaskStatus::Paused => {
@@ -514,10 +509,7 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
                     Ok(1)
                 }
                 TaskStatus::Running | TaskStatus::WaitingApproval => {
-                    eprintln!(
-                        "task {task_id} is {} in another process (use desktop/RPC to pause it)",
-                        t.status.as_str()
-                    );
+                    eprintln!("task {task_id} is {} in another process (use desktop/RPC to pause it)", t.status.as_str());
                     Ok(1)
                 }
                 TaskStatus::Queued | TaskStatus::Paused => {
@@ -535,10 +527,7 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
             let orch_store = store_only(&cwd);
             let t = orch_store.get_task(&task_id).map_err(anyhow::Error::msg)?;
             if matches!(t.status, TaskStatus::Running | TaskStatus::WaitingApproval) {
-                eprintln!(
-                    "task {task_id} is {} in another process (steer it from desktop/RPC, or wait until it is paused/done)",
-                    t.status.as_str()
-                );
+                eprintln!("task {task_id} is {} in another process (steer it from desktop/RPC, or wait until it is paused/done)", t.status.as_str());
                 return Ok(1);
             }
             if t.status == TaskStatus::Cancelled {
@@ -602,6 +591,23 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
                 }
                 Err(e) => {
                     eprintln!("task diff error: {e}");
+                    Ok(1)
+                }
+            }
+        }
+        TaskAction::Apply { task_id, json: json_out } => {
+            let orch = store_only(&cwd);
+            match orch.apply(&task_id) {
+                Ok(task) => {
+                    if json_out {
+                        print_json(&json!({"applied": true, "task": task}));
+                    } else {
+                        println!("applied task {} to main workspace (changes are unstaged)", task.id);
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("task apply error: {e}");
                     Ok(1)
                 }
             }

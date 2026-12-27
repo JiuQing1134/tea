@@ -82,10 +82,7 @@ impl FileOp {
 
 /// Parse a V4A-style patch into file operations.
 pub fn parse_patch(patch: &str) -> Result<Vec<FileOp>, String> {
-    let raw: Vec<&str> = patch
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+    let raw: Vec<&str> = patch.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let lines: Vec<&str> = raw.into_iter().skip_while(|l| l.trim().is_empty()).collect();
     if lines.is_empty() {
         return Err("empty patch".into());
@@ -107,8 +104,8 @@ pub fn parse_patch(patch: &str) -> Result<Vec<FileOp>, String> {
             i += 1;
             continue;
         }
-        if trimmed.starts_with("*** Add File:") {
-            let path = trimmed["*** Add File:".len()..].trim().to_string();
+        if let Some(rest) = trimmed.strip_prefix("*** Add File:") {
+            let path = rest.trim().to_string();
             if path.is_empty() {
                 return Err("Add File: missing path".into());
             }
@@ -121,9 +118,7 @@ pub fn parse_patch(patch: &str) -> Result<Vec<FileOp>, String> {
                 } else if l.is_empty() {
                     content_lines.push(String::new());
                 } else {
-                    return Err(format!(
-                        "Add File `{path}`: content lines must start with `+` (got `{l}`)"
-                    ));
+                    return Err(format!("Add File `{path}`: content lines must start with `+` (got `{l}`)"));
                 }
                 i += 1;
             }
@@ -136,10 +131,7 @@ pub fn parse_patch(patch: &str) -> Result<Vec<FileOp>, String> {
             i += 1;
             while i < body.len() && !body[i].starts_with("*** ") {
                 if !body[i].trim().is_empty() {
-                    return Err(format!(
-                        "Delete File `{path}`: unexpected content line `{}`",
-                        body[i]
-                    ));
+                    return Err(format!("Delete File `{path}`: unexpected content line `{}`", body[i]));
                 }
                 i += 1;
             }
@@ -172,10 +164,7 @@ pub fn parse_patch(patch: &str) -> Result<Vec<FileOp>, String> {
                         }
                     }
                     let anchor = after.trim();
-                    current = Some(Hunk {
-                        anchor: if anchor.is_empty() { None } else { Some(anchor.to_string()) },
-                        lines: Vec::new(),
-                    });
+                    current = Some(Hunk { anchor: if anchor.is_empty() { None } else { Some(anchor.to_string()) }, lines: Vec::new() });
                 } else {
                     let hunk = current.get_or_insert_with(|| Hunk { anchor: None, lines: Vec::new() });
                     if let Some(r) = l.strip_prefix('+') {
@@ -259,11 +248,7 @@ fn split_lines_with_eol(text: &str) -> Vec<FileLine> {
     while !rest.is_empty() {
         match rest.find('\n') {
             Some(i) => {
-                let (line, eol) = if i > 0 && rest.as_bytes()[i - 1] == b'\r' {
-                    (&rest[..i - 1], "\r\n")
-                } else {
-                    (&rest[..i], "\n")
-                };
+                let (line, eol) = if i > 0 && rest.as_bytes()[i - 1] == b'\r' { (&rest[..i - 1], "\r\n") } else { (&rest[..i], "\n") };
                 out.push(FileLine { text: line.to_string(), eol: eol.to_string() });
                 rest = &rest[i + 1..];
             }
@@ -308,14 +293,9 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
             })
             .collect();
         if old_block.is_empty() {
-            return Err(format!(
-                "hunk {}: needs at least one context or `-` line to locate the change",
-                hi + 1
-            ));
+            return Err(format!("hunk {}: needs at least one context or `-` line to locate the change", hi + 1));
         }
-        if old_block.len() == new_block.len()
-            && old_block.iter().zip(&new_block).all(|(a, b)| *a == b.as_str())
-        {
+        if old_block.len() == new_block.len() && old_block.iter().zip(&new_block).all(|(a, b)| *a == b.as_str()) {
             return Err(format!("hunk {}: makes no change", hi + 1));
         }
         let mut search_from = cursor.min(lines.len());
@@ -324,13 +304,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
             if !a.is_empty() {
                 match (search_from..lines.len()).find(|&i| lines[i].text.trim() == a) {
                     Some(i) => search_from = i,
-                    None => {
-                        return Err(format!(
-                            "hunk {}: anchor `{a}` not found at or after line {}",
-                            hi + 1,
-                            search_from + 1
-                        ))
-                    }
+                    None => return Err(format!("hunk {}: anchor `{a}` not found at or after line {}", hi + 1, search_from + 1)),
                 }
             }
         }
@@ -338,12 +312,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
         let found = if search_from > last_start {
             None
         } else {
-            (search_from..=last_start).find(|&i| {
-                lines[i..i + old_block.len()]
-                    .iter()
-                    .zip(&old_block)
-                    .all(|(a, b)| a.text.as_str() == *b)
-            })
+            (search_from..=last_start).find(|&i| lines[i..i + old_block.len()].iter().zip(&old_block).all(|(a, b)| a.text.as_str() == *b))
         };
         let Some(pos) = found else {
             return Err(format!(
@@ -368,10 +337,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
                     old_idx += 1;
                 }
                 PatchLine::Add(s) => {
-                    replacement.push(FileLine {
-                        text: strip_trailing_cr(s).to_string(),
-                        eol: file_eol.to_string(),
-                    });
+                    replacement.push(FileLine { text: strip_trailing_cr(s).to_string(), eol: file_eol.to_string() });
                 }
             }
         }
@@ -438,10 +404,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
     let mut touched: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     {
-        let ledger = ctx
-            .ledger
-            .lock()
-            .map_err(|_| "internal ledger error".to_string())?;
+        let ledger = ctx.ledger.lock().map_err(|_| "internal ledger error".to_string())?;
         for op in ops {
             match op {
                 FileOp::Add { path, lines } => {
@@ -450,9 +413,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                         return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
                     }
                     if pb.exists() {
-                        return Err(format!(
-                            "apply_patch: Add File `{path}`: file already exists (use Update File, or Delete File + Add File)"
-                        ));
+                        return Err(format!("apply_patch: Add File `{path}`: file already exists (use Update File, or Delete File + Add File)"));
                     }
                     let mut content = lines.join("\n");
                     if !lines.is_empty() {
@@ -468,8 +429,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     if !seen.insert(pb.clone()) {
                         return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
                     }
-                    let old = std::fs::read_to_string(&pb)
-                        .map_err(|e| format!("apply_patch: Delete File `{path}`: cannot read file: {e}"))?;
+                    let old = std::fs::read_to_string(&pb).map_err(|e| format!("apply_patch: Delete File `{path}`: cannot read file: {e}"))?;
                     let fp = FileFingerprint::read(&pb);
                     let d = ledger.decide_write(&pb, &fp, call_id);
                     if !d.is_ok() {
@@ -479,37 +439,23 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     actions.push(Action::Delete { path: pb.clone(), old });
                     touched.push(pb);
                     changed.push(path.clone());
-                    preview_lines.push(format!(
-                        "D {path} (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"
-                    ));
+                    preview_lines.push(format!("D {path} (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
                 }
                 FileOp::Update { path, move_to, hunks } => {
                     let pb = ctx.resolve(path);
                     if !seen.insert(pb.clone()) {
                         return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
                     }
-                    let old = std::fs::read_to_string(&pb)
-                        .map_err(|e| format!("apply_patch: Update File `{path}`: cannot read file: {e}"))?;
+                    let old = std::fs::read_to_string(&pb).map_err(|e| format!("apply_patch: Update File `{path}`: cannot read file: {e}"))?;
                     let fp = FileFingerprint::read(&pb);
                     let d = ledger.decide_write(&pb, &fp, call_id);
                     if !d.is_ok() {
                         return Err(d.message(path, "apply_patch"));
                     }
-                    let new_content = if hunks.is_empty() {
-                        old.clone()
-                    } else {
-                        apply_hunks(&old, hunks).map_err(|e| format!("apply_patch: Update File `{path}`: {e}"))?
-                    };
-                    let removed = hunks
-                        .iter()
-                        .flat_map(|h| h.lines.iter())
-                        .filter(|l| matches!(l, PatchLine::Remove(_)))
-                        .count();
-                    let added = hunks
-                        .iter()
-                        .flat_map(|h| h.lines.iter())
-                        .filter(|l| matches!(l, PatchLine::Add(_)))
-                        .count();
+                    let new_content =
+                        if hunks.is_empty() { old.clone() } else { apply_hunks(&old, hunks).map_err(|e| format!("apply_patch: Update File `{path}`: {e}"))? };
+                    let removed = hunks.iter().flat_map(|h| h.lines.iter()).filter(|l| matches!(l, PatchLine::Remove(_))).count();
+                    let added = hunks.iter().flat_map(|h| h.lines.iter()).filter(|l| matches!(l, PatchLine::Add(_))).count();
                     let handle = store.save(&old).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
                     if let Some(m) = move_to {
                         let dest = ctx.resolve(m);
@@ -520,15 +466,9 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                             return Err(format!("apply_patch: `{m}` is touched more than once in the patch"));
                         }
                         if dest.exists() {
-                            return Err(format!(
-                                "apply_patch: Move to `{m}`: destination already exists"
-                            ));
+                            return Err(format!("apply_patch: Move to `{m}`: destination already exists"));
                         }
-                        actions.push(Action::Write {
-                            path: dest.clone(),
-                            content: new_content.clone(),
-                            previous: None,
-                        });
+                        actions.push(Action::Write { path: dest.clone(), content: new_content.clone(), previous: None });
                         actions.push(Action::Delete { path: pb.clone(), old: old.clone() });
                         touched.push(dest);
                         touched.push(pb);
@@ -538,22 +478,15 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                             "M {path} -> {m} (-{removed} +{added}) (pre-image of {path}: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"
                         ));
                     } else {
-                        actions.push(Action::Write {
-                            path: pb.clone(),
-                            content: new_content.clone(),
-                            previous: Some(old.clone()),
-                        });
+                        actions.push(Action::Write { path: pb.clone(), content: new_content.clone(), previous: Some(old.clone()) });
                         touched.push(pb);
                         changed.push(path.clone());
-                        preview_lines.push(format!(
-                            "M {path} (-{removed} +{added}) (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"
-                        ));
+                        preview_lines.push(format!("M {path} (-{removed} +{added}) (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
                     }
                     if !hunks.is_empty() {
                         let mut diff = make_diff(&old, &new_content);
                         if diff.chars().count() > MAX_DIFF_CHARS_PER_FILE {
-                            diff = diff.chars().take(MAX_DIFF_CHARS_PER_FILE).collect::<String>()
-                                + "\n...[diff truncated]";
+                            diff = diff.chars().take(MAX_DIFF_CHARS_PER_FILE).collect::<String>() + "\n...[diff truncated]";
                         }
                         preview_lines.push(diff);
                     }
@@ -562,12 +495,16 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
         }
     }
 
+    // Refuse symlink traversal for every target before taking claims or
+    // writing anything. This includes dangling final links that `exists()`
+    // reports as absent.
+    for p in &touched {
+        ctx.reject_unsafe_write_path(p)?;
+    }
+
     // Claim every touched path up front; roll back claims on conflict.
     {
-        let mut ledger = ctx
-            .ledger
-            .lock()
-            .map_err(|_| "internal ledger error".to_string())?;
+        let mut ledger = ctx.ledger.lock().map_err(|_| "internal ledger error".to_string())?;
         let mut claimed: Vec<PathBuf> = Vec::new();
         for p in &touched {
             if let Err(d) = ledger.claim(p, call_id) {
@@ -594,8 +531,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
                     }
-                    std::fs::write(path, content)
-                        .map_err(|e| format!("write failed for {}: {e}", path.display()))
+                    std::fs::write(path, content).map_err(|e| format!("write failed for {}: {e}", path.display()))
                 })();
                 if let Err(e) = res {
                     fail = Some(e);
@@ -629,8 +565,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
     let mut preview = format!("apply_patch: {} file(s) changed\n", ops.len());
     preview.push_str(&preview_lines.join("\n"));
     if preview.chars().count() > MAX_TOTAL_PREVIEW_CHARS {
-        preview = preview.chars().take(MAX_TOTAL_PREVIEW_CHARS).collect::<String>()
-            + "\n...[preview truncated]";
+        preview = preview.chars().take(MAX_TOTAL_PREVIEW_CHARS).collect::<String>() + "\n...[preview truncated]";
     }
     Ok((preview, changed))
 }
@@ -690,21 +625,13 @@ mod tests {
     }
 
     async fn read(ctx: &ToolCtx, id: &str, path: &str) {
-        let call = ToolCall {
-            id: id.into(),
-            name: "read".into(),
-            arguments: json!({"path": path}),
-        };
+        let call = ToolCall { id: id.into(), name: "read".into(), arguments: json!({"path": path}) };
         let r = ReadTool.execute(&call, ctx).await;
         assert_ne!(r.status, tessera_protocol::ToolStatus::Error, "read failed: {}", r.preview);
     }
 
     fn patch_call(id: &str, patch: &str) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            name: "apply_patch".into(),
-            arguments: json!({ "patch": patch }),
-        }
+        ToolCall { id: id.into(), name: "apply_patch".into(), arguments: json!({ "patch": patch }) }
     }
 
     #[test]
@@ -714,17 +641,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ops.len(), 4);
-        assert_eq!(
-            ops[0],
-            FileOp::Add { path: "a.txt".into(), lines: vec!["one".into(), "".into(), "three".into()] }
+        assert_eq!(ops[0], FileOp::Add { path: "a.txt".into(), lines: vec!["one".into(), "".into(), "three".into()] });
+        assert!(
+            matches!(&ops[1], FileOp::Update { path, move_to: None, hunks } if path == "b.txt" && hunks[0].anchor.as_deref() == Some("ctx") && hunks[0].lines.len() == 3)
         );
-        assert!(matches!(&ops[1], FileOp::Update { path, move_to: None, hunks } if path == "b.txt" && hunks[0].anchor.as_deref() == Some("ctx") && hunks[0].lines.len() == 3));
         assert!(matches!(&ops[2], FileOp::Update { path, move_to: Some(m), .. } if path == "c.txt" && m == "d.txt"));
         assert_eq!(ops[3], FileOp::Delete { path: "e.txt".into() });
-        assert_eq!(
-            patch_paths("*** Begin Patch\n*** Update File: c.txt\n*** Move to: d.txt\n*** End Patch").unwrap(),
-            vec!["c.txt", "d.txt"]
-        );
+        assert_eq!(patch_paths("*** Begin Patch\n*** Update File: c.txt\n*** Move to: d.txt\n*** End Patch").unwrap(), vec!["c.txt", "d.txt"]);
 
         for (bad, needle) in [
             ("", "empty patch"),
@@ -748,19 +671,11 @@ mod tests {
         let hunks = vec![
             Hunk {
                 anchor: Some("fn a() {}".into()),
-                lines: vec![
-                    PatchLine::Context("fn a() {}".into()),
-                    PatchLine::Remove("fn b() {}".into()),
-                    PatchLine::Add("fn b() { 2 }".into()),
-                ],
+                lines: vec![PatchLine::Context("fn a() {}".into()), PatchLine::Remove("fn b() {}".into()), PatchLine::Add("fn b() { 2 }".into())],
             },
             Hunk {
                 anchor: Some("fn c() {}".into()),
-                lines: vec![
-                    PatchLine::Context("fn c() {}".into()),
-                    PatchLine::Add("fn c2() {}".into()),
-                    PatchLine::Context("fn d() {}".into()),
-                ],
+                lines: vec![PatchLine::Context("fn c() {}".into()), PatchLine::Add("fn c2() {}".into()), PatchLine::Context("fn d() {}".into())],
             },
         ];
         let out = apply_hunks(original, &hunks).unwrap();
@@ -771,7 +686,8 @@ mod tests {
         // Mismatch / missing anchor / no-op errors.
         let e = apply_hunks("x\ny\n", &[Hunk { anchor: None, lines: vec![PatchLine::Remove("zzz".into()), PatchLine::Add("a".into())] }]).unwrap_err();
         assert!(e.contains("not found"), "{e}");
-        let e = apply_hunks("x\ny\n", &[Hunk { anchor: Some("nope".into()), lines: vec![PatchLine::Remove("y".into()), PatchLine::Add("a".into())] }]).unwrap_err();
+        let e =
+            apply_hunks("x\ny\n", &[Hunk { anchor: Some("nope".into()), lines: vec![PatchLine::Remove("y".into()), PatchLine::Add("a".into())] }]).unwrap_err();
         assert!(e.contains("anchor"), "{e}");
         let e = apply_hunks("x\ny\n", &[Hunk { anchor: None, lines: vec![PatchLine::Context("x".into())] }]).unwrap_err();
         assert!(e.contains("makes no change"), "{e}");
@@ -813,10 +729,7 @@ mod tests {
 *** End Patch";
         let r = ApplyPatchTool.execute(&patch_call("p1", patch), &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
-        assert_eq!(
-            r.changed_paths,
-            vec!["src/new.rs", "src/lib.rs", "old.txt", "moved/new.txt", "obsolete.txt"]
-        );
+        assert_eq!(r.changed_paths, vec!["src/new.rs", "src/lib.rs", "old.txt", "moved/new.txt", "obsolete.txt"]);
         assert!(r.preview.contains("A src/new.rs (+3 lines)"), "{}", r.preview);
         assert!(r.preview.contains("M src/lib.rs (-2 +2) (pre-image: art_"), "{}", r.preview);
         assert!(r.preview.contains("M old.txt -> moved/new.txt"), "{}", r.preview);
@@ -831,24 +744,12 @@ mod tests {
         assert!(!root.join("obsolete.txt").exists());
 
         // Pre-image handle from the preview restores the original file via revert.
-        let handle = r
-            .preview
-            .split("M src/lib.rs (-2 +2) (pre-image: ")
-            .nth(1)
-            .and_then(|s| s.split(';').next())
-            .expect("pre-image handle")
-            .to_string();
+        let handle = r.preview.split("M src/lib.rs (-2 +2) (pre-image: ").nth(1).and_then(|s| s.split(';').next()).expect("pre-image handle").to_string();
         let rev = crate::revert::RevertTool
-            .execute(
-                &ToolCall { id: "rv".into(), name: "revert".into(), arguments: json!({"path": "src/lib.rs", "handle": handle}) },
-                &ctx,
-            )
+            .execute(&ToolCall { id: "rv".into(), name: "revert".into(), arguments: json!({"path": "src/lib.rs", "handle": handle}) }, &ctx)
             .await;
         assert_eq!(rev.status, tessera_protocol::ToolStatus::Ok, "{}", rev.preview);
-        assert_eq!(
-            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
-            "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n"
-        );
+        assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n");
         // After the patch the written files are recorded as read, so a follow-up
         // Update works without re-reading.
         let r2 = ApplyPatchTool
@@ -858,10 +759,7 @@ mod tests {
             )
             .await;
         assert_eq!(r2.status, tessera_protocol::ToolStatus::Ok, "{}", r2.preview);
-        assert_eq!(
-            std::fs::read_to_string(root.join("src/new.rs")).unwrap(),
-            "pub fn hello() {}\npub fn bye() {}\npub fn end2() {}\n"
-        );
+        assert_eq!(std::fs::read_to_string(root.join("src/new.rs")).unwrap(), "pub fn hello() {}\npub fn bye() {}\npub fn end2() {}\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -882,27 +780,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("unread.txt")).unwrap(), "a\n");
 
         // Add over an existing file is refused.
-        let r = ApplyPatchTool
-            .execute(&patch_call("p2", "*** Begin Patch\n*** Add File: exists.txt\n+clobber\n*** End Patch"), &ctx)
-            .await;
+        let r = ApplyPatchTool.execute(&patch_call("p2", "*** Begin Patch\n*** Add File: exists.txt\n+clobber\n*** End Patch"), &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
         assert!(r.preview.contains("already exists"), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(root.join("exists.txt")).unwrap(), "keep\n");
 
         // Hunk mismatch leaves the file untouched.
-        let r = ApplyPatchTool
-            .execute(&patch_call("p3", "*** Begin Patch\n*** Update File: ok.txt\n@@\n-nope\n+TWO\n*** End Patch"), &ctx)
-            .await;
+        let r = ApplyPatchTool.execute(&patch_call("p3", "*** Begin Patch\n*** Update File: ok.txt\n@@\n-nope\n+TWO\n*** End Patch"), &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
         assert!(r.preview.contains("not found") || r.preview.contains("anchor"), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(root.join("ok.txt")).unwrap(), "one\ntwo\n");
 
         // Duplicate update of the same file in one patch is refused.
         let r = ApplyPatchTool
-            .execute(
-                &patch_call("p4", "*** Begin Patch\n*** Update File: ok.txt\n@@\n-one\n+1\n*** Update File: ok.txt\n@@\n-two\n+2\n*** End Patch"),
-                &ctx,
-            )
+            .execute(&patch_call("p4", "*** Begin Patch\n*** Update File: ok.txt\n@@\n-one\n+1\n*** Update File: ok.txt\n@@\n-two\n+2\n*** End Patch"), &ctx)
             .await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
         assert!(r.preview.contains("duplicate path"), "{}", r.preview);
@@ -932,30 +823,15 @@ mod tests {
 *** End Patch";
         let r = ApplyPatchTool.execute(&patch_call("p1", patch), &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
-        assert_eq!(
-            std::fs::read_to_string(root.join("win.txt")).unwrap(),
-            "line one\r\nline two\r\nline 3\r\nline 3b\r\nline four\r\n"
-        );
+        assert_eq!(std::fs::read_to_string(root.join("win.txt")).unwrap(), "line one\r\nline two\r\nline 3\r\nline 3b\r\nline four\r\n");
         // New files created by a patch use LF.
-        assert_eq!(
-            std::fs::read_to_string(root.join("fresh.txt")).unwrap(),
-            "new line\n"
-        );
+        assert_eq!(std::fs::read_to_string(root.join("fresh.txt")).unwrap(), "new line\n");
         // Pre-image keeps the original CRLF bytes and revert restores them.
-        let handle = r
-            .preview
-            .split("(pre-image: ")
-            .nth(1)
-            .and_then(|s| s.split(';').next())
-            .expect("pre-image handle")
-            .to_string();
+        let handle = r.preview.split("(pre-image: ").nth(1).and_then(|s| s.split(';').next()).expect("pre-image handle").to_string();
         let saved = ArtifactStore::new(&ctx.artifact_dir).load(&handle).unwrap();
         assert_eq!(saved, original);
         let rev = crate::revert::RevertTool
-            .execute(
-                &ToolCall { id: "rv".into(), name: "revert".into(), arguments: json!({"path": "win.txt", "handle": handle}) },
-                &ctx,
-            )
+            .execute(&ToolCall { id: "rv".into(), name: "revert".into(), arguments: json!({"path": "win.txt", "handle": handle}) }, &ctx)
             .await;
         assert_eq!(rev.status, tessera_protocol::ToolStatus::Ok, "{}", rev.preview);
         assert_eq!(std::fs::read_to_string(root.join("win.txt")).unwrap(), original);
@@ -971,35 +847,20 @@ mod tests {
 *** End Patch\r\n";
         let r2 = ApplyPatchTool.execute(&patch_call("p2", crlf_patch), &ctx).await;
         assert_eq!(r2.status, tessera_protocol::ToolStatus::Ok, "{}", r2.preview);
-        assert_eq!(
-            std::fs::read_to_string(root.join("win.txt")).unwrap(),
-            "line one\r\nline two\r\nline three\r\nline four v2\r\n"
-        );
+        assert_eq!(std::fs::read_to_string(root.join("win.txt")).unwrap(), "line one\r\nline two\r\nline three\r\nline four v2\r\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn apply_hunks_preserves_crlf_no_trailing_newline_and_lf() {
         // CRLF stays CRLF; added lines get CRLF.
-        let out = apply_hunks(
-            "a\r\nb\r\nc\r\n",
-            &[Hunk { anchor: None, lines: vec![PatchLine::Context("b".into()), PatchLine::Add("b2".into())] }],
-        )
-        .unwrap();
+        let out = apply_hunks("a\r\nb\r\nc\r\n", &[Hunk { anchor: None, lines: vec![PatchLine::Context("b".into()), PatchLine::Add("b2".into())] }]).unwrap();
         assert_eq!(out, "a\r\nb\r\nb2\r\nc\r\n");
         // CRLF without trailing newline keeps that property.
-        let out = apply_hunks(
-            "a\r\nb",
-            &[Hunk { anchor: None, lines: vec![PatchLine::Remove("b".into()), PatchLine::Add("c".into())] }],
-        )
-        .unwrap();
+        let out = apply_hunks("a\r\nb", &[Hunk { anchor: None, lines: vec![PatchLine::Remove("b".into()), PatchLine::Add("c".into())] }]).unwrap();
         assert_eq!(out, "a\r\nc");
         // LF behavior is unchanged (added lines LF).
-        let out = apply_hunks(
-            "a\nb\n",
-            &[Hunk { anchor: None, lines: vec![PatchLine::Context("a".into()), PatchLine::Add("a2".into())] }],
-        )
-        .unwrap();
+        let out = apply_hunks("a\nb\n", &[Hunk { anchor: None, lines: vec![PatchLine::Context("a".into()), PatchLine::Add("a2".into())] }]).unwrap();
         assert_eq!(out, "a\na2\nb\n");
     }
 }

@@ -39,12 +39,7 @@ impl Tool for ReadTool {
         };
         let fp = FileFingerprint::from_bytes(&path, content.as_bytes());
         let offset = call.arguments.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-        let limit = call
-            .arguments
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(2000)
-            .clamp(1, 2000) as usize;
+        let limit = call.arguments.get("limit").and_then(|v| v.as_u64()).unwrap_or(2000).clamp(1, 2000) as usize;
         // Display convention: lines are shown LF-normalized (`lines()` strips
         // `\r\n` and any trailing `\r`), so text copied from read output is LF.
         // `edit` and `apply_patch` normalize the other way and preserve each
@@ -98,12 +93,7 @@ impl Tool for ReadTool {
         if more_lines || end < total || byte_limited {
             result.truncated = true;
             let next = if last_line == 0 { offset } else { last_line + 1 };
-            result.preview.push_str(&format!(
-                "\n[truncated: showing lines {}..{} of {}; next offset={next}]",
-                offset.min(total.max(1)),
-                last_line,
-                total
-            ));
+            result.preview.push_str(&format!("\n[truncated: showing lines {}..{} of {}; next offset={next}]", offset.min(total.max(1)), last_line, total));
         }
         result
     }

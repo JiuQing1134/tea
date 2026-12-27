@@ -54,8 +54,7 @@ fn one_line(s: &str, max: usize) -> String {
 
 fn is_http_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
-        && !lower.chars().any(|c| c.is_whitespace() || c.is_control())
+    (lower.starts_with("http://") || lower.starts_with("https://")) && !lower.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Inline markdown: `code`, **bold**, [text](http(s) url); everything is escaped.
@@ -73,9 +72,9 @@ fn inline(raw: &str) -> String {
                 i += 1 + end + 1;
                 continue;
             }
-        } else if rest.starts_with("**") {
-            if let Some(end) = rest[2..].find("**") {
-                let inner = &rest[2..2 + end];
+        } else if let Some(stripped) = rest.strip_prefix("**") {
+            if let Some(end) = stripped.find("**") {
+                let inner = &stripped[..end];
                 if !inner.is_empty() {
                     out.push_str("<strong>");
                     out.push_str(&inline(inner));
@@ -146,15 +145,8 @@ pub fn render_markdown(raw: &str) -> String {
             if i < lines.len() {
                 i += 1; // closing fence
             }
-            let cls = if lang.is_empty() {
-                String::new()
-            } else {
-                format!(" class=\"lang-{}\"", esc(&lang))
-            };
-            html.push_str(&format!(
-                "<pre class=\"code\"><code{cls}>{}</code></pre>\n",
-                esc(&code.join("\n"))
-            ));
+            let cls = if lang.is_empty() { String::new() } else { format!(" class=\"lang-{}\"", esc(&lang)) };
+            html.push_str(&format!("<pre class=\"code\"><code{cls}>{}</code></pre>\n", esc(&code.join("\n"))));
             continue;
         }
         if trimmed.is_empty() {
@@ -186,10 +178,7 @@ pub fn render_markdown(raw: &str) -> String {
                     break;
                 }
             }
-            html.push_str(&format!(
-                "<blockquote><p>{}</p></blockquote>\n",
-                inline(&quoted.join(" "))
-            ));
+            html.push_str(&format!("<blockquote><p>{}</p></blockquote>\n", inline(&quoted.join(" "))));
             continue;
         }
         if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
@@ -254,16 +243,7 @@ pub fn render_markdown(raw: &str) -> String {
 /// Sanitize the base file name used when `--out` is omitted.
 pub fn safe_export_name(session_id: &str, session_arg: &str) -> String {
     let clean = |raw: &str| -> String {
-        let cleaned: String = raw
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let cleaned: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
         cleaned.trim_matches('.').chars().take(80).collect()
     };
     let from_id = clean(session_id);
@@ -378,12 +358,7 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                 ));
             }
             "message/assistant" => {
-                let blocks: Vec<Block> = e
-                    .data
-                    .get("blocks")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
+                let blocks: Vec<Block> = e.data.get("blocks").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
                 let stop = s(&e.data, "stop_reason");
                 let mut parts = String::new();
                 for b in &blocks {
@@ -411,11 +386,7 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                     }
                 }
                 if !parts.trim().is_empty() {
-                    let stop_note = if stop.is_empty() {
-                        String::new()
-                    } else {
-                        format!("<span class=\"tag\">{}</span>", esc(stop))
-                    };
+                    let stop_note = if stop.is_empty() { String::new() } else { format!("<span class=\"tag\">{}</span>", esc(stop)) };
                     body.push_str(&format!(
                         "<article class=\"ev ev-assistant\" id=\"e{seq}\"><div class=\"ev-head\"><span class=\"who\">Assistant</span>{stop_note}<span class=\"ts\">{ts}</span></div>{parts}</article>\n"
                     ));
@@ -475,13 +446,7 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                 ));
             }
             "plan/fallback" => {
-                body.push_str(&note_card(
-                    seq,
-                    &ts,
-                    "note",
-                    "Plan fallback",
-                    &esc(s(&e.data, "error")),
-                ));
+                body.push_str(&note_card(seq, &ts, "note", "Plan fallback", &esc(s(&e.data, "error"))));
             }
             "verify/result" => {
                 let passed = e.data.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -499,13 +464,7 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                         esc(&clip(summary, MAX_SUMMARY_CHARS))
                     )
                 };
-                body.push_str(&note_card(
-                    seq,
-                    &ts,
-                    if passed { "ok" } else { "err" },
-                    if passed { "Verify passed" } else { "Verify failed" },
-                    &detail_html,
-                ));
+                body.push_str(&note_card(seq, &ts, if passed { "ok" } else { "err" }, if passed { "Verify passed" } else { "Verify failed" }, &detail_html));
             }
             "turn/ended" => {
                 let outcome = s(&e.data, "outcome");
@@ -541,10 +500,7 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                 let msgs = n(&e.data, "messages");
                 let saved = n(&e.data, "tokens_saved_est");
                 let d = if action == "replace" {
-                    format!(
-                        "replaced #{}–#{} ({} message(s)) with a {}-char summary · ~{} tokens saved",
-                        from, to, msgs, n(&e.data, "summary_chars"), saved
-                    )
+                    format!("replaced #{}–#{} ({} message(s)) with a {}-char summary · ~{} tokens saved", from, to, msgs, n(&e.data, "summary_chars"), saved)
                 } else {
                     format!("dropped #{}–#{} ({} message(s)) · ~{} tokens saved", from, to, msgs, saved)
                 };
@@ -556,15 +512,8 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                 body.push_str(&note_card(seq, &ts, "note", "Subagent started", &d));
             }
             "subagent/ended" => {
-                let mut d = format!(
-                    "{} · {} step(s) · {} ms",
-                    esc(s(&e.data, "outcome")),
-                    n(&e.data, "steps"),
-                    n(&e.data, "duration_ms")
-                );
-                let tin = n(&e.data, "input_tokens")
-                    + n(&e.data, "cache_read_tokens")
-                    + n(&e.data, "cache_creation_tokens");
+                let mut d = format!("{} · {} step(s) · {} ms", esc(s(&e.data, "outcome")), n(&e.data, "steps"), n(&e.data, "duration_ms"));
+                let tin = n(&e.data, "input_tokens") + n(&e.data, "cache_read_tokens") + n(&e.data, "cache_creation_tokens");
                 let tout = n(&e.data, "output_tokens");
                 if tin + tout > 0 {
                     d.push_str(&format!(" · in {tin} / out {tout} tokens"));
@@ -600,11 +549,7 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
         }
     }
 
-    let meta_html: String = meta
-        .iter()
-        .map(|(k, v)| format!("<div><dt>{}</dt><dd>{}</dd></div>", esc(k), v))
-        .collect::<Vec<_>>()
-        .join("");
+    let meta_html: String = meta.iter().map(|(k, v)| format!("<div><dt>{}</dt><dd>{}</dd></div>", esc(k), v)).collect::<Vec<_>>().join("");
 
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"generator\" content=\"Tessera session export\">\n<title>{title} · Tessera session</title>\n<style>{CSS}</style>\n</head>\n<body>\n<main class=\"page\">\n<header class=\"head\">\n<div class=\"brand\"><span class=\"dot\"></span>Tessera session export</div>\n<h1>{title}</h1>\n<dl class=\"meta\">{meta_html}</dl>\n</header>\n<section class=\"timeline\">\n{body}</section>\n<footer class=\"foot\">Static, self-contained export · {} event(s) · no scripts, no external requests.</footer>\n</main>\n</body>\n</html>\n",
@@ -623,23 +568,11 @@ fn note_card(seq: u64, ts: &str, class: &str, title: &str, detail_html: &str) ->
     )
 }
 
-fn render_tool_card(
-    seq: u64,
-    ts: &str,
-    tr: &ToolResult,
-    call: Option<&(String, serde_json::Value)>,
-) -> String {
+fn render_tool_card(seq: u64, ts: &str, tr: &ToolResult, call: Option<&(String, serde_json::Value)>) -> String {
     let name = call.map(|(n, _)| n.as_str()).unwrap_or("tool");
-    let status = serde_json::to_value(tr.status)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| format!("{:?}", tr.status).to_lowercase());
+    let status = serde_json::to_value(tr.status).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| format!("{:?}", tr.status).to_lowercase());
     let cls = if tr.status.is_error() { "err" } else { "ok" };
-    let mut head = format!(
-        "<span class=\"tool-name\">{}</span><span class=\"badge {cls}\">{}</span>",
-        esc(name),
-        esc(&status)
-    );
+    let mut head = format!("<span class=\"tool-name\">{}</span><span class=\"badge {cls}\">{}</span>", esc(name), esc(&status));
     if let Some(code) = tr.exit_code {
         head.push_str(&format!("<span class=\"tag\">exit {code}</span>"));
     }
@@ -659,16 +592,10 @@ fn render_tool_card(
     let preview = clip(&tr.preview, MAX_TOOL_PREVIEW_CHARS);
     inner.push_str(&format!("<pre class=\"code small result\">{}</pre>\n", esc(&preview)));
     if !tr.changed_paths.is_empty() {
-        let paths: Vec<String> = tr
-            .changed_paths
-            .iter()
-            .map(|p| format!("<code>{}</code>", esc(p)))
-            .collect();
+        let paths: Vec<String> = tr.changed_paths.iter().map(|p| format!("<code>{}</code>", esc(p))).collect();
         inner.push_str(&format!("<div class=\"changed\">Changed: {}</div>\n", paths.join(" ")));
     }
-    format!(
-        "<article class=\"ev ev-tool ev-{cls}\" id=\"e{seq}\"><div class=\"ev-head\">{head}</div>{inner}</article>\n"
-    )
+    format!("<article class=\"ev ev-tool ev-{cls}\" id=\"e{seq}\"><div class=\"ev-head\">{head}</div>{inner}</article>\n")
 }
 
 const CSS: &str = r#"
@@ -789,11 +716,15 @@ mod tests {
             ev(1, "session/created", json!({"cwd": "C:/work/demo", "model": "deepseek-flash", "provider": "deepseek"})),
             ev(2, "turn/started", json!({})),
             ev(3, "message/user", json!({"content": "Fix the <bug> in `lib.rs` & explain"})),
-            ev(4, "message/assistant", json!({"blocks": [
+            ev(
+                4,
+                "message/assistant",
+                json!({"blocks": [
                 {"type": "reasoning", "text": "thinking about <the> bug"},
                 {"type": "text", "text": "I will read `lib.rs` first.\n\n```rust\nfn add(a: i32) -> i32 { a }\n```"},
                 {"type": "tool_call", "id": "c1", "name": "read", "arguments": {"path": "lib.rs"}},
-            ], "usage": {"input_tokens": 10, "output_tokens": 5}, "stop_reason": "tool_calls"})),
+            ], "usage": {"input_tokens": 10, "output_tokens": 5}, "stop_reason": "tool_calls"}),
+            ),
             ev(5, "tool/call", json!({"call_id": "c1", "name": "read", "args": {"path": "lib.rs"}})),
             ev(6, "tool/result", json!({"call_id": "c1", "status": "ok", "preview": "fn add(a: i32) -> i32 { a }", "duration_ms": 12, "changed_paths": []})),
             ev(7, "context/edit", json!({"action": "drop", "from": 2, "to": 3, "messages": 2, "tokens_saved_est": 900, "source": "model", "call_id": "cx"})),
@@ -861,7 +792,18 @@ mod tests {
         let html = render_tool_card(
             1,
             "t",
-            &ToolResult { call_id: "c".into(), status: ToolStatus::Denied, exit_code: None, preview: "no".into(), stdout_handle: None, stderr_head: None, truncated: false, artifact: None, duration_ms: 0, changed_paths: vec!["a.txt".into()] },
+            &ToolResult {
+                call_id: "c".into(),
+                status: ToolStatus::Denied,
+                exit_code: None,
+                preview: "no".into(),
+                stdout_handle: None,
+                stderr_head: None,
+                truncated: false,
+                artifact: None,
+                duration_ms: 0,
+                changed_paths: vec!["a.txt".into()],
+            },
             Some(&("shell".to_string(), json!({"command": "rm -rf"}))),
         );
         assert!(html.contains("class=\"badge err\">denied</span>"), "{html}");

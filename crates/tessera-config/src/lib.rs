@@ -8,7 +8,75 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// Atomically replace a private configuration/state file.
+///
+/// The temporary file is created with owner-only permissions on Unix *before*
+/// any bytes are written, synced, and renamed over the destination. Readers
+/// therefore see either the old complete file or the new complete file, never
+/// a half-written secret-bearing JSON/TOML file.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = parent.join(format!(".{stem}.{}.{}.tmp", std::process::id(), nanos));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        replace_file(&tmp, path)?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        extern "system" {
+            fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
+        }
+
+        let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: both buffers are NUL-terminated UTF-16 paths that remain alive
+        // for the duration of the synchronous Win32 call.
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -257,10 +325,7 @@ impl EffectiveConfig {
         self.config
             .hooks
             .iter()
-            .filter(|h| {
-                matches!(h.event.as_str(), "pre_tool" | "post_tool" | "turn_end")
-                    && !h.command.trim().is_empty()
-            })
+            .filter(|h| matches!(h.event.as_str(), "pre_tool" | "post_tool" | "turn_end") && !h.command.trim().is_empty())
             .cloned()
             .collect()
     }
@@ -268,19 +333,11 @@ impl EffectiveConfig {
     /// Valid MCP server entries: non-empty name and exactly one transport
     /// (`command` for stdio or `http(s)://` `url` for Streamable HTTP).
     pub fn mcp_servers(&self) -> Vec<McpServerEntry> {
-        self.config
-            .mcp
-            .as_ref()
-            .map(|m| m.servers.iter().filter(|s| mcp_entry_valid(s)).cloned().collect())
-            .unwrap_or_default()
+        self.config.mcp.as_ref().map(|m| m.servers.iter().filter(|s| mcp_entry_valid(s)).cloned().collect()).unwrap_or_default()
     }
 
     pub fn verify_commands(&self) -> Vec<String> {
-        self.config
-            .verify
-            .as_ref()
-            .map(|v| v.commands.clone())
-            .unwrap_or_default()
+        self.config.verify.as_ref().map(|v| v.commands.clone()).unwrap_or_default()
     }
 }
 
@@ -406,9 +463,7 @@ pub fn default_config_dir() -> PathBuf {
             return PathBuf::from(xdg).join("tessera");
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".config").join("tessera")
 }
 
@@ -422,11 +477,7 @@ pub fn project_config_path(workspace: &Path) -> PathBuf {
 
 /// Canonical, slash-normalized workspace identity used for trust checks.
 pub fn normalize_workspace(path: &Path) -> String {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
-    };
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path) };
     let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
     let s = canon.to_string_lossy().replace('\\', "/");
     let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
@@ -439,17 +490,31 @@ pub fn normalize_workspace(path: &Path) -> String {
 }
 
 fn parse_config_file(path: &Path, warnings: &mut Vec<String>) -> Option<FileConfig> {
-    let text = std::fs::read_to_string(path).ok()?;
-    if text.trim().is_empty() {
-        return Some(FileConfig::default());
-    }
-    match toml::from_str::<FileConfig>(&text) {
-        Ok(c) => Some(c),
+    match read_config_strict(path) {
+        Ok(Some(c)) => Some(c),
+        Ok(None) => None,
         Err(e) => {
             warnings.push(format!("ignored invalid config {}: {e}", path.display()));
             None
         }
     }
+}
+
+/// Read a user config without losing the distinction between "missing" and
+/// "present but corrupt". Mutating commands must use this variant: silently
+/// replacing a corrupt config with defaults would erase unrelated settings.
+fn read_config_strict(path: &Path) -> std::io::Result<Option<FileConfig>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if text.trim().is_empty() {
+        return Ok(Some(FileConfig::default()));
+    }
+    toml::from_str::<FileConfig>(&text)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid config file {}: {e}", path.display())))
 }
 
 pub fn load_user_config(config_dir: &Path) -> (FileConfig, Vec<String>) {
@@ -461,43 +526,33 @@ pub fn load_user_config(config_dir: &Path) -> (FileConfig, Vec<String>) {
 pub fn is_trusted(workspace: &Path, config_dir: &Path) -> bool {
     let (user, _) = load_user_config(config_dir);
     let target = normalize_workspace(workspace);
-    user.trusted_workspaces
-        .iter()
-        .any(|w| normalize_workspace(Path::new(w)) == target)
+    user.trusted_workspaces.iter().any(|w| normalize_workspace(Path::new(w)) == target)
 }
 
 pub fn allow_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)?;
     let path = user_config_path(config_dir);
-    let mut warnings = Vec::new();
-    let mut cfg = parse_config_file(&path, &mut warnings).unwrap_or_default();
+    let mut cfg = read_config_strict(&path)?.unwrap_or_default();
     let norm = normalize_workspace(workspace);
-    if !cfg
-        .trusted_workspaces
-        .iter()
-        .any(|w| normalize_workspace(Path::new(w)) == norm)
-    {
+    if !cfg.trusted_workspaces.iter().any(|w| normalize_workspace(Path::new(w)) == norm) {
         cfg.trusted_workspaces.push(norm);
     }
-    std::fs::write(&path, toml::to_string_pretty(&cfg).unwrap_or_default())
+    let bytes = toml::to_string_pretty(&cfg).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_private_atomic(&path, bytes.as_bytes())
 }
 
 pub fn revoke_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<bool> {
     let path = user_config_path(config_dir);
-    let mut warnings = Vec::new();
-    let Some(mut cfg) = parse_config_file(&path, &mut warnings) else {
+    let Some(mut cfg) = read_config_strict(&path)? else {
         return Ok(false);
     };
     let norm = normalize_workspace(workspace);
     let before = cfg.trusted_workspaces.len();
-    cfg.trusted_workspaces
-        .retain(|w| normalize_workspace(Path::new(w)) != norm);
+    cfg.trusted_workspaces.retain(|w| normalize_workspace(Path::new(w)) != norm);
     let removed = cfg.trusted_workspaces.len() != before;
     if removed {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, toml::to_string_pretty(&cfg).unwrap_or_default())?;
+        let bytes = toml::to_string_pretty(&cfg).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_private_atomic(&path, bytes.as_bytes())?;
     }
     Ok(removed)
 }
@@ -513,9 +568,7 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
         match lower.as_str() {
             "fast" | "balanced" | "ultimate" | "custom" => merged.preset = Some(lower),
             _ => {
-                warnings.push(format!(
-                    "preset `{p}`: unknown preset (expected fast|balanced|ultimate|custom) — preset ignored"
-                ));
+                warnings.push(format!("preset `{p}`: unknown preset (expected fast|balanced|ultimate|custom) — preset ignored"));
                 merged.preset = None;
             }
         }
@@ -523,9 +576,7 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
     // Trusted list is user-only and never overlaid from project config.
     let trusted_list = merged.trusted_workspaces.clone();
     let norm = normalize_workspace(workspace);
-    let trusted = trusted_list
-        .iter()
-        .any(|w| normalize_workspace(Path::new(w)) == norm);
+    let trusted = trusted_list.iter().any(|w| normalize_workspace(Path::new(w)) == norm);
 
     let proj_path = project_config_path(workspace);
     let mut project_loaded = false;
@@ -533,28 +584,19 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
         if trusted {
             if let Some(proj) = parse_config_file(&proj_path, &mut warnings) {
                 if !proj.trusted_workspaces.is_empty() {
-                    warnings.push(format!(
-                        "ignored trusted_workspaces in project config {}",
-                        proj_path.display()
-                    ));
+                    warnings.push(format!("ignored trusted_workspaces in project config {}", proj_path.display()));
                 }
                 overlay(&mut merged, &proj);
                 project_loaded = true;
             }
         } else {
-            warnings.push(format!(
-                "project config {} ignored: workspace is not trusted (run `tessera trust allow`)",
-                proj_path.display()
-            ));
+            warnings.push(format!("project config {} ignored: workspace is not trusted (run `tessera trust allow`)", proj_path.display()));
         }
     }
     merged.trusted_workspaces = trusted_list;
     for (i, h) in merged.hooks.iter().enumerate() {
         if !matches!(h.event.as_str(), "pre_tool" | "post_tool" | "turn_end") {
-            warnings.push(format!(
-                "hooks[{i}]: unknown event `{}` (expected pre_tool | post_tool | turn_end) — hook ignored",
-                h.event
-            ));
+            warnings.push(format!("hooks[{i}]: unknown event `{}` (expected pre_tool | post_tool | turn_end) — hook ignored", h.event));
         } else if h.command.trim().is_empty() {
             warnings.push(format!("hooks[{i}] (`{}`): empty command — hook ignored", h.event));
         }
@@ -569,20 +611,11 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
             let url = srv.url.as_deref().map(str::trim).unwrap_or("");
             let has_url = !url.is_empty();
             if has_cmd && has_url {
-                warnings.push(format!(
-                    "mcp.servers[{i}] (`{}`): both command and url set — server ignored (choose one transport)",
-                    srv.name
-                ));
+                warnings.push(format!("mcp.servers[{i}] (`{}`): both command and url set — server ignored (choose one transport)", srv.name));
             } else if !has_cmd && !has_url {
-                warnings.push(format!(
-                    "mcp.servers[{i}] (`{}`): empty command and url — server ignored",
-                    srv.name
-                ));
+                warnings.push(format!("mcp.servers[{i}] (`{}`): empty command and url — server ignored", srv.name));
             } else if has_url && !(url.starts_with("http://") || url.starts_with("https://")) {
-                warnings.push(format!(
-                    "mcp.servers[{i}] (`{}`): url must start with http:// or https:// — server ignored",
-                    srv.name
-                ));
+                warnings.push(format!("mcp.servers[{i}] (`{}`): url must start with http:// or https:// — server ignored", srv.name));
             } else if let Some((k, _)) = srv.env.iter().find(|(k, v)| !mcp_env_entry_valid(k, v)) {
                 warnings.push(format!(
                     "mcp.servers[{i}] (`{}`): invalid env entry `{k}` (key must be non-empty without `=`; no NUL bytes) — server ignored",
@@ -594,21 +627,11 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
                     srv.name
                 ));
             } else if srv.cwd.as_deref().map(|c| c.contains('\0')).unwrap_or(false) {
-                warnings.push(format!(
-                    "mcp.servers[{i}] (`{}`): cwd contains a NUL byte — server ignored",
-                    srv.name
-                ));
+                warnings.push(format!("mcp.servers[{i}] (`{}`): cwd contains a NUL byte — server ignored", srv.name));
             }
         }
     }
-    EffectiveConfig {
-        config: merged,
-        trusted,
-        project_config_loaded: project_loaded,
-        user_config_path: user_path,
-        project_config_path: proj_path,
-        warnings,
-    }
+    EffectiveConfig { config: merged, trusted, project_config_loaded: project_loaded, user_config_path: user_path, project_config_path: proj_path, warnings }
 }
 
 /// Load effective configuration using the default user config directory.
@@ -672,19 +695,16 @@ pub fn load_grants_checked(config_dir: &Path) -> std::io::Result<Vec<GrantRecord
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let file: GrantsFile = toml::from_str(&text)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid approvals file: {e}")))?;
+    let file: GrantsFile = toml::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid approvals file: {e}")))?;
     Ok(file.grants)
 }
 
 fn write_grants(config_dir: &Path, grants: &[GrantRecord]) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)?;
     let file = GrantsFile { grants: grants.to_vec() };
-    let body = toml::to_string_pretty(&file).unwrap_or_default();
+    let body = toml::to_string_pretty(&file).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let path = approvals_path(config_dir);
-    let tmp = config_dir.join("approvals.toml.tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &path)
+    write_private_atomic(&path, body.as_bytes())
 }
 
 /// Persist an "always allow" grant for `grant.workspace` (normalized here).
@@ -692,13 +712,8 @@ fn write_grants(config_dir: &Path, grants: &[GrantRecord]) -> std::io::Result<()
 pub fn add_grant(config_dir: &Path, grant: &GrantRecord) -> std::io::Result<bool> {
     let norm = normalize_workspace(Path::new(&grant.workspace));
     let record = GrantRecord { workspace: norm, ..grant.clone() };
-    let mut grants = match load_grants_checked(config_dir) {
-        Ok(g) => g,
-        Err(_) => Vec::new(), // replace a corrupt grants file rather than fail forever
-    };
-    let dup = grants.iter().any(|g| {
-        g.workspace == record.workspace && g.action == record.action && g.resource == record.resource
-    });
+    let mut grants = load_grants_checked(config_dir)?;
+    let dup = grants.iter().any(|g| g.workspace == record.workspace && g.action == record.action && g.resource == record.resource);
     if dup {
         return Ok(false);
     }
@@ -710,10 +725,7 @@ pub fn add_grant(config_dir: &Path, grant: &GrantRecord) -> std::io::Result<bool
 /// Grants that apply to `workspace` (normalized comparison).
 pub fn grants_for_workspace(config_dir: &Path, workspace: &Path) -> Vec<GrantRecord> {
     let norm = normalize_workspace(workspace);
-    load_grants(config_dir)
-        .into_iter()
-        .filter(|g| normalize_workspace(Path::new(&g.workspace)) == norm)
-        .collect()
+    load_grants(config_dir).into_iter().filter(|g| normalize_workspace(Path::new(&g.workspace)) == norm).collect()
 }
 
 /// Remove every persisted grant for `workspace`. Returns how many were removed.
@@ -721,10 +733,7 @@ pub fn revoke_grants_for_workspace(config_dir: &Path, workspace: &Path) -> std::
     let norm = normalize_workspace(workspace);
     let grants = load_grants_checked(config_dir)?;
     let before = grants.len();
-    let kept: Vec<GrantRecord> = grants
-        .into_iter()
-        .filter(|g| normalize_workspace(Path::new(&g.workspace)) != norm)
-        .collect();
+    let kept: Vec<GrantRecord> = grants.into_iter().filter(|g| normalize_workspace(Path::new(&g.workspace)) != norm).collect();
     let removed = before - kept.len();
     if removed > 0 {
         write_grants(config_dir, &kept)?;
@@ -736,11 +745,7 @@ pub fn revoke_grants_for_workspace(config_dir: &Path, workspace: &Path) -> std::
 /// `grants_for_workspace` order (the numbering shown by `tessera approvals
 /// list`). Returns the removed record, or `None` when the index is out of
 /// range. Grants of other workspaces are untouched.
-pub fn revoke_grant_at(
-    config_dir: &Path,
-    workspace: &Path,
-    index: usize,
-) -> std::io::Result<Option<GrantRecord>> {
+pub fn revoke_grant_at(config_dir: &Path, workspace: &Path, index: usize) -> std::io::Result<Option<GrantRecord>> {
     if index == 0 {
         return Ok(None);
     }
@@ -788,11 +793,8 @@ mod tests {
             "provider = \"deepseek\"\nmodel = \"deepseek-chat\"\npolicy_mode = \"workspace-write\"\n[verify]\ncommands = [\"cargo test\"]\n",
         )
         .unwrap();
-        std::fs::write(
-            project_config_path(&ws),
-            "model = \"deepseek-reasoner\"\nscope_allow = [\"src/**\"]\n[verify]\ncommands = [\"cargo check\"]\n",
-        )
-        .unwrap();
+        std::fs::write(project_config_path(&ws), "model = \"deepseek-reasoner\"\nscope_allow = [\"src/**\"]\n[verify]\ncommands = [\"cargo check\"]\n")
+            .unwrap();
 
         // Untrusted: project config is ignored with a warning.
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -847,11 +849,7 @@ mod tests {
         std::fs::create_dir_all(ws.join(".tessera")).unwrap();
         std::fs::create_dir_all(&cfg_dir).unwrap();
         let ws_norm = normalize_workspace(&ws);
-        std::fs::write(
-            project_config_path(&ws),
-            format!("trusted_workspaces = [\"{ws_norm}\"]\nmodel = \"x\"\n"),
-        )
-        .unwrap();
+        std::fs::write(project_config_path(&ws), format!("trusted_workspaces = [\"{ws_norm}\"]\nmodel = \"x\"\n")).unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
         assert!(!eff.trusted);
         assert!(!eff.project_config_loaded);
@@ -914,7 +912,14 @@ mod tests {
         };
         assert!(add_grant(&cfg_dir, &g).unwrap(), "first insert");
         assert!(!add_grant(&cfg_dir, &g).unwrap(), "duplicate ignored");
-        let gb = GrantRecord { workspace: ws_b.display().to_string(), action: "fs.write".into(), resource: "generated/x.rs".into(), tool: "write".into(), created_at: String::new(), expires_at: None };
+        let gb = GrantRecord {
+            workspace: ws_b.display().to_string(),
+            action: "fs.write".into(),
+            resource: "generated/x.rs".into(),
+            tool: "write".into(),
+            created_at: String::new(),
+            expires_at: None,
+        };
         assert!(add_grant(&cfg_dir, &gb).unwrap());
 
         assert_eq!(load_grants(&cfg_dir).len(), 2);
@@ -929,8 +934,22 @@ mod tests {
         assert_eq!(grants_for_workspace(&cfg_dir, &ws_b).len(), 1);
 
         // Single-grant revoke by 1-based workspace position.
-        let g1 = GrantRecord { workspace: ws_a.display().to_string(), action: "shell.exec".into(), resource: "echo one".into(), tool: "shell".into(), created_at: String::new(), expires_at: None };
-        let g2 = GrantRecord { workspace: ws_a.display().to_string(), action: "shell.exec".into(), resource: "echo two".into(), tool: "shell".into(), created_at: String::new(), expires_at: None };
+        let g1 = GrantRecord {
+            workspace: ws_a.display().to_string(),
+            action: "shell.exec".into(),
+            resource: "echo one".into(),
+            tool: "shell".into(),
+            created_at: String::new(),
+            expires_at: None,
+        };
+        let g2 = GrantRecord {
+            workspace: ws_a.display().to_string(),
+            action: "shell.exec".into(),
+            resource: "echo two".into(),
+            tool: "shell".into(),
+            created_at: String::new(),
+            expires_at: None,
+        };
         assert!(add_grant(&cfg_dir, &g1).unwrap());
         assert!(add_grant(&cfg_dir, &g2).unwrap());
         assert_eq!(grants_for_workspace(&cfg_dir, &ws_a).len(), 2);
@@ -983,11 +1002,7 @@ mod tests {
         assert_eq!(names, vec!["docs", "repo"], "{servers:?}");
         assert_eq!(servers[0].command, "mcp-docs", "project must not redefine a user server");
         assert_eq!(servers[1].command, "mcp-repo");
-        assert!(
-            eff.warnings.iter().any(|w| w.contains("`broken`") && w.contains("empty command")),
-            "{:?}",
-            eff.warnings
-        );
+        assert!(eff.warnings.iter().any(|w| w.contains("`broken`") && w.contains("empty command")), "{:?}", eff.warnings);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1059,21 +1074,9 @@ mod tests {
         .unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
         assert!(eff.mcp_servers().is_empty(), "{:?}", eff.mcp_servers());
-        assert!(
-            eff.warnings.iter().any(|w| w.contains("`badenv`") && w.contains("invalid env entry")),
-            "{:?}",
-            eff.warnings
-        );
-        assert!(
-            eff.warnings.iter().any(|w| w.contains("`emptykey`") && w.contains("invalid env entry")),
-            "{:?}",
-            eff.warnings
-        );
-        assert!(
-            eff.warnings.iter().any(|w| w.contains("`badcwd`") && w.contains("cwd contains a NUL byte")),
-            "{:?}",
-            eff.warnings
-        );
+        assert!(eff.warnings.iter().any(|w| w.contains("`badenv`") && w.contains("invalid env entry")), "{:?}", eff.warnings);
+        assert!(eff.warnings.iter().any(|w| w.contains("`emptykey`") && w.contains("invalid env entry")), "{:?}", eff.warnings);
+        assert!(eff.warnings.iter().any(|w| w.contains("`badcwd`") && w.contains("cwd contains a NUL byte")), "{:?}", eff.warnings);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1094,11 +1097,7 @@ mod tests {
         assert_eq!(servers.len(), 2, "{servers:?}");
         assert_eq!(servers[0].name, "trusted");
         assert!(servers[0].inherit_env, "inherit_env = true must parse");
-        assert_eq!(
-            servers[0].pass_env,
-            vec!["GITHUB_TOKEN".to_string(), "HTTPS_PROXY".to_string()],
-            "pass_env list must parse"
-        );
+        assert_eq!(servers[0].pass_env, vec!["GITHUB_TOKEN".to_string(), "HTTPS_PROXY".to_string()], "pass_env list must parse");
         assert!(!servers[1].inherit_env, "inherit_env defaults to false (no full env inheritance)");
         assert!(servers[1].pass_env.is_empty(), "pass_env defaults to empty");
 
@@ -1112,9 +1111,7 @@ mod tests {
         assert!(eff.mcp_servers().is_empty(), "{:?}", eff.mcp_servers());
         for srv in ["eq", "empty", "nul"] {
             assert!(
-                eff.warnings
-                    .iter()
-                    .any(|w| w.contains(&format!("`{srv}`")) && w.contains("invalid pass_env name")),
+                eff.warnings.iter().any(|w| w.contains(&format!("`{srv}`")) && w.contains("invalid pass_env name")),
                 "missing warning for `{srv}`: {:?}",
                 eff.warnings
             );
@@ -1134,11 +1131,7 @@ mod tests {
             "[[hooks]]\nevent = \"pre_tool\"\ncommand = \"echo user\"\ntimeout_ms = 2000\nmatcher = \"shell*\"\n             [[hooks]]\nevent = \"bogus\"\ncommand = \"x\"\n             [[hooks]]\nevent = \"turn_end\"\ncommand = \"  \"\n",
         )
         .unwrap();
-        std::fs::write(
-            project_config_path(&ws),
-            "[[hooks]]\nevent = \"post_tool\"\ncommand = \"echo project\"\n",
-        )
-        .unwrap();
+        std::fs::write(project_config_path(&ws), "[[hooks]]\nevent = \"post_tool\"\ncommand = \"echo project\"\n").unwrap();
 
         // Untrusted: only the valid user hook is active; invalid entries warn.
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1174,11 +1167,7 @@ mod tests {
              [subagent]\nread_only = false\nmax_depth = 2\nmax_steps = 8\n",
         )
         .unwrap();
-        std::fs::write(
-            project_config_path(&ws),
-            "summarizer_model = \"sum-m\"\nsubagent_model = \"sub-m\"\n[subagent]\ntimeout_ms = 5000\n",
-        )
-        .unwrap();
+        std::fs::write(project_config_path(&ws), "summarizer_model = \"sum-m\"\nsubagent_model = \"sub-m\"\n[subagent]\ntimeout_ms = 5000\n").unwrap();
 
         // Untrusted: only user values.
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1230,6 +1219,37 @@ mod tests {
         // TOML written without expires_at still parses (serde default).
         std::fs::write(approvals_path(&cfg_dir), "[[grants]]\nworkspace = \"x\"\naction = \"a\"\nresource = \"r\"\n").unwrap();
         assert_eq!(load_grants(&cfg_dir)[0].expires_at, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mutating_trust_and_grant_paths_refuse_to_overwrite_corrupt_files() {
+        let root = tmp("corrupt_state");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let config = user_config_path(&cfg_dir);
+        std::fs::write(&config, "not = [valid toml").unwrap();
+        let config_before = std::fs::read(&config).unwrap();
+        assert!(allow_workspace(&ws, &cfg_dir).is_err());
+        assert!(revoke_workspace(&ws, &cfg_dir).is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), config_before);
+
+        let approvals = approvals_path(&cfg_dir);
+        std::fs::write(&approvals, "not = [valid toml").unwrap();
+        let approvals_before = std::fs::read(&approvals).unwrap();
+        let grant = GrantRecord {
+            workspace: normalize_workspace(&ws),
+            action: "fs.write".into(),
+            resource: ws.join("a.txt").display().to_string(),
+            tool: "write".into(),
+            created_at: "unix:1".into(),
+            expires_at: None,
+        };
+        assert!(add_grant(&cfg_dir, &grant).is_err());
+        assert_eq!(std::fs::read(&approvals).unwrap(), approvals_before);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

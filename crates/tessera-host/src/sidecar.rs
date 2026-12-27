@@ -39,10 +39,7 @@ pub struct RpcStartOptions {
 }
 
 fn clean_opt(v: &Option<String>) -> Option<String> {
-    v.as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 /// Build `tessera rpc ...` arguments. Arguments are passed as separate argv
@@ -67,9 +64,7 @@ pub fn build_rpc_args(opts: &RpcStartOptions) -> Result<Vec<String>, String> {
     }
     if let Some(mode) = clean_opt(&opts.policy_mode) {
         if !matches!(mode.as_str(), "read-only" | "workspace-write" | "full-access") {
-            return Err(format!(
-                "unknown policy mode `{mode}` (use read-only | workspace-write | full-access)"
-            ));
+            return Err(format!("unknown policy mode `{mode}` (use read-only | workspace-write | full-access)"));
         }
     }
     let mut args: Vec<String> = vec!["rpc".into(), "--cwd".into(), opts.cwd.clone()];
@@ -165,10 +160,7 @@ pub fn resolve_tessera_bin() -> Result<PathBuf, String> {
             }
         }
     }
-    Err(
-        "tessera binary not found: set TESSERA_BIN, place tessera.exe next to the desktop app, or build `cargo build -p tessera-cli`"
-            .into(),
-    )
+    Err("tessera binary not found: set TESSERA_BIN, place tessera.exe next to the desktop app, or build `cargo build -p tessera-cli`".into())
 }
 
 /// Look up a program on PATH (used by `app_info` to report optional tools).
@@ -215,24 +207,28 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "rpc", "--cwd", "/w", "--provider", "deepseek", "--model", "deepseek-reasoner",
-                "--policy-mode", "workspace-write", "--context-window", "64000", "--no-verify",
-                "--no-plan", "--resume", "ses_abc"
+                "rpc",
+                "--cwd",
+                "/w",
+                "--provider",
+                "deepseek",
+                "--model",
+                "deepseek-reasoner",
+                "--policy-mode",
+                "workspace-write",
+                "--context-window",
+                "64000",
+                "--no-verify",
+                "--no-plan",
+                "--resume",
+                "ses_abc"
             ]
         );
         let bad = RpcStartOptions { cwd: "   ".into(), ..Default::default() };
         assert!(build_rpc_args(&bad).is_err());
-        let bad_mode = RpcStartOptions {
-            cwd: "/w".into(),
-            policy_mode: Some("yolo".into()),
-            ..Default::default()
-        };
+        let bad_mode = RpcStartOptions { cwd: "/w".into(), policy_mode: Some("yolo".into()), ..Default::default() };
         assert!(build_rpc_args(&bad_mode).is_err());
-        let inject = RpcStartOptions {
-            cwd: "/w".into(),
-            model: Some("m\n--no-verify".into()),
-            ..Default::default()
-        };
+        let inject = RpcStartOptions { cwd: "/w".into(), model: Some("m\n--no-verify".into()), ..Default::default() };
         assert!(build_rpc_args(&inject).is_err());
     }
 

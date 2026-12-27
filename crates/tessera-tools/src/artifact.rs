@@ -16,11 +16,7 @@ impl ArtifactStore {
     }
 
     fn path_for(&self, handle: &str) -> Result<PathBuf, String> {
-        if handle.is_empty()
-            || !handle
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if handle.is_empty() || !handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             return Err(format!("invalid handle: {handle}"));
         }
         Ok(self.dir.join(handle))
@@ -61,9 +57,7 @@ impl Tool for ReadHandleTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_handle".into(),
-            description:
-                "Read a spilled artifact (full tool output) by handle. Use offset/limit for lines."
-                    .into(),
+            description: "Read a spilled artifact (full tool output) by handle. Use offset/limit for lines.".into(),
             schema: schema_object(
                 json!({
                     "handle": {"type": "string"},
@@ -159,11 +153,7 @@ mod tests {
     async fn small_artifact_line_range_and_continuation_notice() {
         let (tool, ctx, _dir) = tool();
         let handle = tool.store.save("l1\nl2\nl3\nl4\n").unwrap();
-        let call = ToolCall {
-            id: "a1".into(),
-            name: "read_handle".into(),
-            arguments: json!({"handle": handle, "offset": 2, "limit": 2}),
-        };
+        let call = ToolCall { id: "a1".into(), name: "read_handle".into(), arguments: json!({"handle": handle, "offset": 2, "limit": 2}) };
         let r = tool.execute(&call, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok);
         assert!(r.preview.contains("    2| l2"));
@@ -179,11 +169,7 @@ mod tests {
         // 2000 lines (the tool's max) of ~100-byte Chinese lines: ~200 KB total, well over 50 KB.
         let body: String = (0..2000).map(|i| format!("{i:04} 中文内容测试数据填充行\n")).collect();
         let handle = tool.store.save(&body).unwrap();
-        let call = ToolCall {
-            id: "a2".into(),
-            name: "read_handle".into(),
-            arguments: json!({"handle": handle, "limit": 2000}),
-        };
+        let call = ToolCall { id: "a2".into(), name: "read_handle".into(), arguments: json!({"handle": handle, "limit": 2000}) };
         let r = tool.execute(&call, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok);
         assert!(r.truncated);
@@ -198,11 +184,7 @@ mod tests {
             assert!(line.ends_with("中文内容测试数据填充行"), "cut line: {line:?}");
         }
         // The notice must point at a line that exists and is within the requested range.
-        let next: usize = r
-            .preview
-            .rsplit_once("next offset=")
-            .and_then(|(_, rest)| rest.trim_end_matches(']').parse().ok())
-            .unwrap();
+        let next: usize = r.preview.rsplit_once("next offset=").and_then(|(_, rest)| rest.trim_end_matches(']').parse().ok()).unwrap();
         assert!(next > 1 && next <= 2000);
     }
 
@@ -210,11 +192,7 @@ mod tests {
     async fn byte_cap_handles_single_oversized_multibyte_line() {
         let (tool, ctx, _dir) = tool();
         let handle = tool.store.save(&"汉".repeat(20_000)).unwrap(); // 60 KB, no newline
-        let call = ToolCall {
-            id: "a3".into(),
-            name: "read_handle".into(),
-            arguments: json!({"handle": handle, "limit": 1}),
-        };
+        let call = ToolCall { id: "a3".into(), name: "read_handle".into(), arguments: json!({"handle": handle, "limit": 1}) };
         let r = tool.execute(&call, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok);
         assert!(r.truncated);

@@ -125,7 +125,9 @@ fn stdio_main(env_tool: bool) {
             }
             "tools/list" => {
                 if params.get("cursor").and_then(|c| c.as_str()) == Some("page2") {
-                    stdio_send(&json!({"jsonrpc": "2.0", "id": id, "result": {"tools": PAGE2_TOOLS.iter().map(|(n, d)| json!({"name": n, "description": d, "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}})).collect::<Vec<_>>()}}));
+                    stdio_send(
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": PAGE2_TOOLS.iter().map(|(n, d)| json!({"name": n, "description": d, "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}})).collect::<Vec<_>>()}}),
+                    );
                 } else {
                     let mut tools = page1_tools(triggered);
                     if env_tool {
@@ -175,9 +177,7 @@ fn stdio_main(env_tool: bool) {
                         stdio_send(&json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}]}}));
                     }
                     "get_cwd" => {
-                        let text = std::env::current_dir()
-                            .map(|d| d.display().to_string())
-                            .unwrap_or_else(|e| format!("(error: {e})"));
+                        let text = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|e| format!("(error: {e})"));
                         stdio_send(&json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}]}}));
                     }
                     "die" => {
@@ -401,13 +401,7 @@ async fn handle_oauth(stream: &mut TcpStream, req: &HttpReq, state: Arc<Mutex<Se
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/.well-known/oauth-protected-resource") => {
             let origin = state.lock().unwrap().origin();
-            write_json(
-                stream,
-                "200 OK",
-                &[],
-                &json!({"resource": origin, "authorization_servers": [origin], "scopes_supported": ["mcp"]}),
-            )
-            .await;
+            write_json(stream, "200 OK", &[], &json!({"resource": origin, "authorization_servers": [origin], "scopes_supported": ["mcp"]})).await;
         }
         ("GET", "/.well-known/oauth-authorization-server") => {
             let origin = state.lock().unwrap().origin();
@@ -514,11 +508,7 @@ async fn handle_oauth(stream: &mut TcpStream, req: &HttpReq, state: Arc<Mutex<Se
                         let redirect_uri = param(&pairs, "redirect_uri").unwrap_or("");
                         let verifier = param(&pairs, "code_verifier").unwrap_or("");
                         let ok = match st.oauth_state.codes.get(&code) {
-                            Some(c) => {
-                                c.client_id == client_id
-                                    && c.redirect_uri == redirect_uri
-                                    && pkce_challenge(verifier) == c.challenge
-                            }
+                            Some(c) => c.client_id == client_id && c.redirect_uri == redirect_uri && pkce_challenge(verifier) == c.challenge,
                             None => false,
                         };
                         if !ok {
@@ -771,9 +761,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     let Some(req) = read_request(&mut stream).await else { return };
     match req.path.as_str() {
         "/mcp" => handle_mcp(&mut stream, &req, state).await,
-        p if p.starts_with("/.well-known/") || p == "/register" || p == "/authorize" || p == "/token" => {
-            handle_oauth(&mut stream, &req, state).await
-        }
+        p if p.starts_with("/.well-known/") || p == "/register" || p == "/authorize" || p == "/token" => handle_oauth(&mut stream, &req, state).await,
         _ => write_json(&mut stream, "404 Not Found", &[], &json!({"error": "not_found"})).await,
     }
 }
@@ -783,14 +771,8 @@ async fn http_main(addr: String, oauth: bool, oauth_ttl: u64) {
     let local = listener.local_addr().expect("local_addr").to_string();
     println!("LISTENING {local}");
     let _ = std::io::stdout().flush();
-    let state = Arc::new(Mutex::new(ServerState {
-        addr: local,
-        oauth,
-        oauth_ttl,
-        sessions: HashMap::new(),
-        oauth_state: OAuthState::default(),
-        session_seq: 0,
-    }));
+    let state =
+        Arc::new(Mutex::new(ServerState { addr: local, oauth, oauth_ttl, sessions: HashMap::new(), oauth_state: OAuthState::default(), session_seq: 0 }));
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
         let st = state.clone();
@@ -808,12 +790,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--http") {
         let addr = args.get(i + 1).cloned().unwrap_or_else(|| "127.0.0.1:0".to_string());
         let oauth = args.iter().any(|a| a == "--oauth");
-        let ttl = args
-            .iter()
-            .position(|a| a == "--oauth-ttl")
-            .and_then(|i| args.get(i + 1))
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(3600);
+        let ttl = args.iter().position(|a| a == "--oauth-ttl").and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<u64>().ok()).unwrap_or(3600);
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
         rt.block_on(http_main(addr, oauth, ttl));
     } else {

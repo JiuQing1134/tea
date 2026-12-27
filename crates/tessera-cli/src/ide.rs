@@ -61,24 +61,13 @@ pub fn search(a: SearchCli) -> anyhow::Result<i32> {
             let limit = limit.clamp(1, 500);
             let files = idx.search(&query, limit);
             if a.json {
-                let rows: Vec<serde_json::Value> = files
-                    .iter()
-                    .map(|f| serde_json::json!({"path": f.path, "score": f.score}))
-                    .collect();
-                println!(
-                    "{}",
-                    serde_json::json!({"files": rows, "indexed": idx.file_count(), "truncated": idx.is_truncated()})
-                );
+                let rows: Vec<serde_json::Value> = files.iter().map(|f| serde_json::json!({"path": f.path, "score": f.score})).collect();
+                println!("{}", serde_json::json!({"files": rows, "indexed": idx.file_count(), "truncated": idx.is_truncated()}));
             } else {
                 for f in &files {
                     println!("{}", f.path);
                 }
-                eprintln!(
-                    "{} of {} indexed file(s){}",
-                    files.len(),
-                    idx.file_count(),
-                    if idx.is_truncated() { " (index truncated)" } else { "" }
-                );
+                eprintln!("{} of {} indexed file(s){}", files.len(), idx.file_count(), if idx.is_truncated() { " (index truncated)" } else { "" });
             }
             Ok(0)
         }
@@ -87,10 +76,7 @@ pub fn search(a: SearchCli) -> anyhow::Result<i32> {
             let limit = limit.clamp(1, 500);
             let symbols = idx.search(&query, limit);
             if a.json {
-                println!(
-                    "{}",
-                    serde_json::json!({"symbols": symbols, "indexed": idx.len(), "files": idx.file_count()})
-                );
+                println!("{}", serde_json::json!({"symbols": symbols, "indexed": idx.len(), "files": idx.file_count()}));
             } else {
                 for s in &symbols {
                     println!("{}:{}:{} {} {}", s.path, s.line, s.col, s.kind, s.name);
@@ -99,46 +85,39 @@ pub fn search(a: SearchCli) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        SearchCmd::Content { query, case_sensitive, regex, max } => {
-            match index::search_content(&cwd, &query, case_sensitive, regex, max.clamp(1, 1000)) {
-                Ok(res) => {
-                    if a.json {
-                        let rows: Vec<serde_json::Value> = res
-                            .matches
-                            .iter()
-                            .map(|m| {
-                                serde_json::json!({
-                                    "path": m.path, "line": m.line, "col": m.col, "preview": m.preview
-                                })
-                            })
-                            .collect();
-                        println!(
-                            "{}",
+        SearchCmd::Content { query, case_sensitive, regex, max } => match index::search_content(&cwd, &query, case_sensitive, regex, max.clamp(1, 1000)) {
+            Ok(res) => {
+                if a.json {
+                    let rows: Vec<serde_json::Value> = res
+                        .matches
+                        .iter()
+                        .map(|m| {
                             serde_json::json!({
-                                "matches": rows,
-                                "truncated": res.truncated,
-                                "files_scanned": res.files_scanned,
+                                "path": m.path, "line": m.line, "col": m.col, "preview": m.preview
                             })
-                        );
-                    } else {
-                        for m in &res.matches {
-                            println!("{}:{}:{}: {}", m.path, m.line, m.col, m.preview);
-                        }
-                        eprintln!(
-                            "{} match(es), {} file(s) scanned{}",
-                            res.matches.len(),
-                            res.files_scanned,
-                            if res.truncated { " (truncated)" } else { "" }
-                        );
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "matches": rows,
+                            "truncated": res.truncated,
+                            "files_scanned": res.files_scanned,
+                        })
+                    );
+                } else {
+                    for m in &res.matches {
+                        println!("{}:{}:{}: {}", m.path, m.line, m.col, m.preview);
                     }
-                    Ok(0)
+                    eprintln!("{} match(es), {} file(s) scanned{}", res.matches.len(), res.files_scanned, if res.truncated { " (truncated)" } else { "" });
                 }
-                Err(e) => {
-                    eprintln!("search error: {e}");
-                    Ok(2)
-                }
+                Ok(0)
             }
-        }
+            Err(e) => {
+                eprintln!("search error: {e}");
+                Ok(2)
+            }
+        },
     }
 }
 
@@ -218,32 +197,25 @@ pub fn skills_cmd(a: SkillsCli) -> anyhow::Result<i32> {
                 println!("no skills match `{query}`");
             } else {
                 for s in &rows {
-                    println!(
-                        "{:<24} {:<8} {}",
-                        s.name,
-                        if s.installed { "installed" } else { "catalog" },
-                        s.description
-                    );
+                    println!("{:<24} {:<8} {}", s.name, if s.installed { "installed" } else { "catalog" }, s.description);
                 }
             }
             Ok(0)
         }
-        SkillsCmd::Install { name, path, url } => {
-            match skills::install(&cwd, &cfg, name.as_deref(), path.as_deref(), url.as_deref()) {
-                Ok(info) => {
-                    if a.json {
-                        println!("{}", serde_json::json!({"installed": info}));
-                    } else {
-                        eprintln!("installed skill `{}` → {}", info.name, info.path.clone().unwrap_or_default());
-                    }
-                    Ok(0)
+        SkillsCmd::Install { name, path, url } => match skills::install(&cwd, &cfg, name.as_deref(), path.as_deref(), url.as_deref()) {
+            Ok(info) => {
+                if a.json {
+                    println!("{}", serde_json::json!({"installed": info}));
+                } else {
+                    eprintln!("installed skill `{}` → {}", info.name, info.path.clone().unwrap_or_default());
                 }
-                Err(e) => {
-                    eprintln!("skills install error: {e}");
-                    Ok(2)
-                }
+                Ok(0)
             }
-        }
+            Err(e) => {
+                eprintln!("skills install error: {e}");
+                Ok(2)
+            }
+        },
         SkillsCmd::Remove { name } => match skills::remove(&cwd, &cfg, &name) {
             Ok(removed) => {
                 println!("{}", serde_json::json!({"removed": removed}));
@@ -334,7 +306,11 @@ pub fn plugins_cmd(a: PluginsCli) -> anyhow::Result<i32> {
                         p.name,
                         p.version,
                         if p.installed {
-                            if p.enabled { "installed" } else { "disabled" }
+                            if p.enabled {
+                                "installed"
+                            } else {
+                                "disabled"
+                            }
                         } else {
                             "catalog"
                         },
@@ -344,25 +320,23 @@ pub fn plugins_cmd(a: PluginsCli) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        PluginsCmd::Install { name, path, url } => {
-            match plugins::install(&cwd, &cfg, name.as_deref(), path.as_deref(), url.as_deref()) {
-                Ok(info) => {
-                    if a.json {
-                        println!("{}", serde_json::json!({"installed": info}));
-                    } else {
-                        eprintln!(
-                            "installed plugin `{}` v{} (skills={}, hooks={}, mcp={}) → {}",
-                            info.name, info.version, info.skills, info.hooks, info.mcp, info.path
-                        );
-                    }
-                    Ok(0)
+        PluginsCmd::Install { name, path, url } => match plugins::install(&cwd, &cfg, name.as_deref(), path.as_deref(), url.as_deref()) {
+            Ok(info) => {
+                if a.json {
+                    println!("{}", serde_json::json!({"installed": info}));
+                } else {
+                    eprintln!(
+                        "installed plugin `{}` v{} (skills={}, hooks={}, mcp={}) → {}",
+                        info.name, info.version, info.skills, info.hooks, info.mcp, info.path
+                    );
                 }
-                Err(e) => {
-                    eprintln!("plugins install error: {e}");
-                    Ok(2)
-                }
+                Ok(0)
             }
-        }
+            Err(e) => {
+                eprintln!("plugins install error: {e}");
+                Ok(2)
+            }
+        },
         PluginsCmd::Remove { name } => match plugins::remove(&cwd, &cfg, &name) {
             Ok(removed) => {
                 println!("{}", serde_json::json!({"removed": removed}));

@@ -61,7 +61,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             ui.spinner();
         }
         if let Some(p) = st.get("program").and_then(|v| v.as_str()) {
-            ui.label(RichText::new(crate::ui::truncate(&file_name(p), 18)).size(10.5).color(pal.muted));
+            ui.label(RichText::new(crate::ui::truncate(&file_name(p), 18)).size(11.0).color(pal.muted));
         }
     });
 
@@ -75,15 +75,9 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     continue;
                 }
                 let active = active_id.as_deref() == Some(id);
-                let tip = format!(
-                    "{} · {}\n{}",
-                    s.get("program").and_then(|v| v.as_str()).unwrap_or(""),
-                    s.get("state").and_then(|v| v.as_str()).unwrap_or(""),
-                    id
-                );
-                if crate::ui::text_button(ui, pal, &short_session(id), if active { Btn::Soft } else { Btn::Ghost }, true)
-                    .on_hover_text(tip)
-                    .clicked()
+                let tip =
+                    format!("{} · {}\n{}", s.get("program").and_then(|v| v.as_str()).unwrap_or(""), s.get("state").and_then(|v| v.as_str()).unwrap_or(""), id);
+                if crate::ui::text_button(ui, pal, &short_session(id), if active { Btn::Soft } else { Btn::Ghost }, true).on_hover_text(tip).clicked()
                     && !active
                 {
                     app.debug_select_session(id);
@@ -108,11 +102,11 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 
     // ---- launch form
     section_title(ui, pal, &t("Launch"));
-    ui.label(RichText::new(t("Program")).size(10.5).color(pal.text_2));
+    ui.label(RichText::new(t("Program")).size(11.0).color(pal.text_2));
     field(ui, pal, &mut app.debug_program, &t("Program (e.g. script.py or target/debug/app)"), f32::INFINITY);
-    ui.label(RichText::new(t("Arguments")).size(10.5).color(pal.text_2));
+    ui.label(RichText::new(t("Arguments")).size(11.0).color(pal.text_2));
     field(ui, pal, &mut app.debug_args, "--flag value", f32::INFINITY);
-    ui.label(RichText::new(t("Adapter")).size(10.5).color(pal.text_2));
+    ui.label(RichText::new(t("Adapter")).size(11.0).color(pal.text_2));
     let saved_adapter = app.debug_adapter.clone();
     field(ui, pal, &mut app.debug_adapter, &t("auto (debugpy / lldb-dap)"), f32::INFINITY);
     if saved_adapter != app.debug_adapter {
@@ -125,10 +119,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             app.debug_launch();
         }
         let mut stop_clicked = false;
-        if crate::ui::text_button(ui, pal, &format!("■ {}", t("Stop")), Btn::DangerGhost, has_session)
-            .on_hover_text("Shift+F5")
-            .clicked()
-        {
+        if crate::ui::text_button(ui, pal, &format!("■ {}", t("Stop")), Btn::DangerGhost, has_session).on_hover_text("Shift+F5").clicked() {
             stop_clicked = true;
         }
         if stop_clicked {
@@ -143,14 +134,10 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let running = state == "running";
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if running
-                && crate::ui::text_button(ui, pal, &t("Pause"), Btn::Soft, !busy).clicked()
-            {
+            if running && crate::ui::text_button(ui, pal, &t("Pause"), Btn::Soft, !busy).clicked() {
                 app.debug_action("pause", None);
             }
-            if stopped
-                && !busy
-            {
+            if stopped && !busy {
                 if crate::ui::text_button(ui, pal, &t("Continue"), Btn::Primary, true).on_hover_text("F5").clicked() {
                     app.debug_action("continue", None);
                 }
@@ -169,7 +156,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             if let Some(reason) = st.pointer("/stopped/reason").and_then(|v| v.as_str()) {
                 let desc = st.pointer("/stopped/description").and_then(|v| v.as_str()).unwrap_or("");
                 let text = if desc.is_empty() { reason.to_string() } else { format!("{reason} · {desc}") };
-                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&text, 70)).size(10.5).color(pal.muted)).wrap());
+                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&text, 70)).size(11.0).color(pal.muted)).wrap());
             }
         }
     }
@@ -177,7 +164,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     // ---- breakpoints
     section_title(ui, pal, &format!("{} ({})", t("Breakpoints"), app.debug_bps.len()));
     if app.debug_bps.is_empty() {
-        ui.add(egui::Label::new(RichText::new(t("No breakpoints")).size(10.5).color(pal.muted)).wrap());
+        ui.add(egui::Label::new(RichText::new(t("No breakpoints")).size(11.0).color(pal.muted)).wrap());
     }
     let mut remove_idx: Option<usize> = None;
     let mut set_cond: Option<(usize, String)> = None;
@@ -198,10 +185,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                         ui.painter().circle_filled(dot.center(), 3.5, if b.condition.is_some() { pal.warning } else { pal.danger });
                         ui.add(
                             egui::Label::new(
-                                RichText::new(crate::ui::truncate(&format!("{}:{}", file_name(&b.path), b.line), 20))
-                                    .size(11.0)
-                                    .color(pal.text)
-                                    .monospace(),
+                                RichText::new(crate::ui::truncate(&format!("{}:{}", file_name(&b.path), b.line), 20)).size(11.0).color(pal.text).monospace(),
                             )
                             .selectable(false),
                         );
@@ -229,7 +213,12 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                                 let save_label = t("Save");
                                 let cancel_label = t("Cancel");
                                 let gap = ui.spacing().item_spacing.x;
-                                let w = (ui.available_width() - crate::ui::button_width(ui, &save_label) - crate::ui::button_width(ui, &cancel_label) - 2.0 * gap - crate::ui::FIELD_PAD_X).max(40.0);
+                                let w = (ui.available_width()
+                                    - crate::ui::button_width(ui, &save_label)
+                                    - crate::ui::button_width(ui, &cancel_label)
+                                    - 2.0 * gap
+                                    - crate::ui::FIELD_PAD_X)
+                                    .max(40.0);
                                 crate::ui::text_field(ui, pal, buf, &t("Expression"), w, true);
                                 if crate::ui::text_button(ui, pal, &save_label, Btn::Soft, true).clicked() {
                                     apply = true;
@@ -365,7 +354,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let watches = app.settings.debug_watch.clone();
     section_title(ui, pal, &format!("{} ({})", t("Watch"), watches.len()));
     if watches.is_empty() {
-        ui.add(egui::Label::new(RichText::new(t("No watches")).size(10.5).color(pal.muted)).wrap());
+        ui.add(egui::Label::new(RichText::new(t("No watches")).size(11.0).color(pal.muted)).wrap());
     }
     let wres = st.get("watch_results").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut remove_watch: Option<usize> = None;

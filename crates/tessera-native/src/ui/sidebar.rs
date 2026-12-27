@@ -1,35 +1,38 @@
 //! Left side of the window:
 //! - the **activity rail** (`draw_rail`): a narrow vertical strip pinned to the far-left edge
-//!   right under the brand tile, with the view icons Skills · Plugins · Files · Changes (the
-//!   editor "activity bar" form); it stays visible while the sidebar itself is collapsed;
-//! - the **sidebar** (`draw`): the active view (its search box + list), the chat history
-//!   anchored at the bottom (its "+" button creates a new chat) and a footer with Settings
-//!   + the local-connection indicator.
+//!   right under the brand tile, with the view icons Skills · Plugins · Files · Source
+//!   Control · Items · Memory (the editor "activity bar" form) and the settings gear pinned
+//!   to its bottom; it stays visible while the sidebar itself is collapsed;
+//! - the **sidebar** (`draw`): the active view (its search box + list) on top and the chat
+//!   history anchored at the bottom (its "+" button creates a new chat).
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
+use serde_json::Value;
 
-use crate::app::{LeftView, NativeApp, SessionMenu, SettingsPage};
-use crate::icons::{self, Icon};
+use crate::app::{ItemDraft, LeftView, NativeApp, SessionMenu, SettingsPage};
 use crate::i18n::t;
+use crate::icons::{self, Icon};
 use crate::theme::Palette;
 use crate::ui::Btn as BtnStyle;
 
 /// Width of the always-visible activity rail at the far left of the body.
 pub const RAIL_W: f32 = 46.0;
-/// The rail icons, top to bottom: the extension center (Skills, Plugins) then Files and Changes.
-const LEFT_TABS: [LeftView; 4] = [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::Changes];
+/// The rail icons, top to bottom: Skills · Plugins · Files · Source Control · Items · Memory.
+const LEFT_TABS: [LeftView; 6] = [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory];
 
 fn view_icon(view: LeftView) -> Icon {
     match view {
         LeftView::Skills => Icon::Skills,
         LeftView::Plugins => Icon::Plugins,
         LeftView::Files => Icon::Files,
-        LeftView::Changes => Icon::Changes,
+        LeftView::SourceControl => Icon::GitBranch,
+        LeftView::Items => Icon::Items,
+        LeftView::Memory => Icon::Memory,
     }
 }
 
 /// Switch the left sidebar to `view`. Loads the data that view needs (skills/plugins
-/// catalogs, git changes, file tree).
+/// catalogs, git changes, file tree, Items & Tasks, agent memory).
 pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
     app.left_view = view;
     app.sidebar_open = true;
@@ -50,9 +53,15 @@ pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
                 app.refresh_explorer();
             }
         }
-        LeftView::Changes => {
+        LeftView::SourceControl => {
             app.changes.pending = true;
             app.changes.last_change = Some(std::time::Instant::now());
+        }
+        LeftView::Items => {
+            app.refresh_orch();
+        }
+        LeftView::Memory => {
+            app.load_memory();
         }
     }
     app.save_settings();
@@ -76,6 +85,7 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     for view in LEFT_TABS {
         let r = Rect::from_center_size(pos2(card.center().x, top + item / 2.0), vec2(item, item));
         let resp = ui.interact(r, egui::Id::new(("tessera-rail", view.key())), Sense::click());
+        crate::ui::accessible_button(&resp, t(view.label_key()));
         let active = app.sidebar_open && app.left_view == view;
         let bg = if active {
             pal.selected
@@ -87,7 +97,13 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         if bg != Color32::TRANSPARENT {
             ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_MD), bg);
         }
-        let col = if active { pal.primary_ink } else if resp.hovered() { pal.text } else { pal.text_2 };
+        let col = if active {
+            pal.primary_ink
+        } else if resp.hovered() {
+            pal.text
+        } else {
+            pal.text_2
+        };
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), view_icon(view), col);
         let resp = resp.on_hover_text(t(view.label_key()));
         if resp.clicked() {
@@ -100,6 +116,44 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
         top += pitch;
     }
+    // Settings gear pinned to the bottom of the rail (moved here from the sidebar footer
+    // in round 31): opens / closes the settings sheet; highlighted while settings is open.
+    let gear_c = pos2(card.center().x, card.bottom() - 6.0 - item / 2.0);
+    if gear_c.y - item / 2.0 > top + 4.0 {
+        let r = Rect::from_center_size(gear_c, vec2(item, item));
+        let resp = ui.interact(r, egui::Id::new(("tessera-rail", "settings")), Sense::click());
+        crate::ui::accessible_button(&resp, t("Settings"));
+        let active = app.settings_open;
+        let bg = if active {
+            pal.selected
+        } else if resp.hovered() {
+            pal.surface_3
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_MD), bg);
+        }
+        let col = if active {
+            pal.primary_ink
+        } else if resp.hovered() {
+            pal.text
+        } else {
+            pal.text_2
+        };
+        icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), Icon::Settings, col);
+        let resp = resp.on_hover_text(t("Settings"));
+        if resp.clicked() {
+            if app.settings_open {
+                app.settings_open = false;
+            } else {
+                app.settings_open = true;
+                app.settings_page = SettingsPage::Appearance;
+                app.refresh_profiles();
+                app.refresh_trust();
+            }
+        }
+    }
 }
 
 fn refresh_current_view(app: &mut NativeApp, ctx: &egui::Context) {
@@ -107,15 +161,21 @@ fn refresh_current_view(app: &mut NativeApp, ctx: &egui::Context) {
         LeftView::Skills => app.load_skills(ctx),
         LeftView::Plugins => app.load_plugins(ctx),
         LeftView::Files => app.refresh_explorer(),
-        LeftView::Changes => {
+        LeftView::SourceControl => {
             app.changes.pending = true;
             app.changes.last_change = Some(std::time::Instant::now());
         }
+        LeftView::Items => app.refresh_orch(),
+        LeftView::Memory => app.load_memory(),
     }
 }
 
 fn hint_box(pal: &Palette) -> egui::Frame {
-    egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(egui::Margin::symmetric(10, 6))
+    egui::Frame::new()
+        .fill(pal.surface_2)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(crate::ui::R_MD))
+        .inner_margin(egui::Margin::symmetric(10, 6))
 }
 
 fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> bool {
@@ -165,12 +225,10 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         });
     });
 
-    // ---- footer (pinned to the bottom): Settings row + local indicator ----
-    let footer_h = 28.0_f32;
-    let footer_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
-
     // ---- content: the active view on top, the chat history anchored at the bottom ----
-    let content_rect = Rect::from_min_max(pos2(inner.left(), header_rect.bottom() + 4.0), pos2(inner.right(), footer_rect.top() - 4.0));
+    // (The old footer — Settings row + local indicator — was removed in round 31: settings
+    // now lives on the activity rail's bottom gear and the local indicator is gone.)
+    let content_rect = Rect::from_min_max(pos2(inner.left(), header_rect.bottom() + 4.0), inner.max);
     if content_rect.height() >= 60.0 {
         let collapsed = app.settings.sessions_collapsed;
         let bar_h = 30.0_f32;
@@ -191,7 +249,9 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                             LeftView::Skills => draw_skills(app, ui, ctx),
                             LeftView::Plugins => draw_plugins(app, ui, ctx),
                             LeftView::Files => draw_files(app, ui),
-                            LeftView::Changes => draw_changes(app, ui, ctx),
+                            LeftView::SourceControl => draw_changes(app, ui, ctx),
+                            LeftView::Items => draw_items(app, ui, ctx),
+                            LeftView::Memory => draw_memory(app, ui, ctx),
                         }
                     });
                 });
@@ -206,37 +266,6 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
             draw_sessions(app, ui, chats_rect, ctx);
         });
     }
-
-    // Footer: Settings (left) + connection indicator (right).
-    let settings_w = (footer_rect.width() - 72.0).max(56.0);
-    let srect = Rect::from_min_size(footer_rect.min, vec2(settings_w, footer_rect.height()));
-    let sresp = ui.interact(srect, ui.id().with("side-settings"), Sense::click());
-    let s_active = app.settings_open;
-    if sresp.hovered() || s_active {
-        ui.painter().rect_filled(srect, CornerRadius::same(crate::ui::R_MD), if s_active { pal.selected } else { pal.surface_3 });
-    }
-    let scol = if s_active { pal.primary_ink } else if sresp.hovered() { pal.text } else { pal.text_2 };
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(srect.left() + 16.0, srect.center().y), vec2(16.0, 16.0)), Icon::Settings, scol);
-    ui.painter().text(pos2(srect.left() + 34.0, srect.center().y), Align2::LEFT_CENTER, t("Settings"), FontId::proportional(12.5), if s_active { pal.primary_ink } else { pal.text });
-    if sresp.on_hover_text(t("Settings & trust")).clicked() {
-        if app.settings_open {
-            app.settings_open = false;
-        } else {
-            app.settings_open = true;
-            app.settings_page = SettingsPage::Appearance;
-            app.refresh_profiles();
-            app.refresh_trust();
-        }
-    }
-    // Local connection indicator, right-aligned in the footer.
-    let local = t("Local");
-    let lgal = ui.painter().layout_no_wrap(local, FontId::proportional(10.0), pal.text_2);
-    let lx = (footer_rect.right() - lgal.size().x - 2.0).max(srect.right() + 6.0);
-    let ly = footer_rect.center().y - lgal.size().y / 2.0;
-    ui.painter().galley(pos2(lx, ly), lgal, pal.text_2);
-    let dot = pos2(lx - 9.0, footer_rect.center().y);
-    ui.painter().circle_filled(dot, 6.5, crate::ui::alpha(pal.success, 40));
-    ui.painter().circle_filled(dot, 3.5, pal.success);
 }
 
 // ------------------------------------------------------------------ tool views
@@ -302,7 +331,11 @@ fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                         if bg != Color32::TRANSPARENT {
                             ui.painter().rect_filled(r, 0.0, bg);
                         }
-                        let sign = match kind { "add" => "+", "del" => "-", _ => " " };
+                        let sign = match kind {
+                            "add" => "+",
+                            "del" => "-",
+                            _ => " ",
+                        };
                         let hunk = format!("{sign}{text}");
                         let hunk_show = crate::ui::truncate_width(ui.painter(), &hunk, FontId::monospace(10.0), (r.width() - 8.0).max(20.0));
                         ui.painter().text(pos2(r.left() + 4.0, r.center().y), egui::Align2::LEFT_CENTER, hunk_show, FontId::monospace(10.0), fg);
@@ -340,9 +373,19 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
         }
         let x = rect.left() + 4.0 + depth as f32 * 12.0;
         if e.is_dir {
-            icons::draw(ui.painter(), Rect::from_center_size(pos2(x + 5.0, rect.center().y), vec2(10.0, 10.0)), if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, pal.muted);
+            icons::draw(
+                ui.painter(),
+                Rect::from_center_size(pos2(x + 5.0, rect.center().y), vec2(10.0, 10.0)),
+                if expanded { Icon::ChevronDown } else { Icon::ChevronRight },
+                pal.muted,
+            );
         }
-        icons::draw(ui.painter(), Rect::from_center_size(pos2(x + 20.0, rect.center().y), vec2(14.0, 14.0)), if e.is_dir { Icon::Folder } else { Icon::File }, if e.is_dir { pal.primary_ink } else { pal.muted });
+        icons::draw(
+            ui.painter(),
+            Rect::from_center_size(pos2(x + 20.0, rect.center().y), vec2(14.0, 14.0)),
+            if e.is_dir { Icon::Folder } else { Icon::File },
+            if e.is_dir { pal.primary_ink } else { pal.muted },
+        );
         let col = if e.is_dir { pal.text } else { pal.text_2 };
         let name_max = (rect.right() - 4.0 - (x + 31.0)).max(24.0);
         let name_show = crate::ui::truncate_width(ui.painter(), &e.name, FontId::proportional(12.0), name_max);
@@ -378,30 +421,35 @@ fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(egui::Margin::same(9)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // Name + description on top, action buttons in their own wrapping row: long
-            // skill names and long translations can never overlap the buttons.
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
-                ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
-                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if installed {
-                        if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.skills.loading).clicked() {
-                            app.skill_action(Some(&name), None, None, true, ctx);
+        egui::Frame::new()
+            .fill(pal.surface_2)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_MD))
+            .inner_margin(egui::Margin::same(9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Name + description on top, action buttons in their own wrapping row: long
+                // skill names and long translations can never overlap the buttons.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
+                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if installed {
+                            if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.skills.loading).clicked() {
+                                app.skill_action(Some(&name), None, None, true, ctx);
+                            }
+                        } else if crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.skills.loading).clicked() {
+                            app.skill_action(Some(&name), None, None, false, ctx);
                         }
-                    } else if crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.skills.loading).clicked() {
-                        app.skill_action(Some(&name), None, None, false, ctx);
-                    }
-                    if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
-                        app.skills.detail = Some(r.clone());
-                    }
+                        if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
+                            app.skills.detail = Some(r.clone());
+                        }
+                    });
                 });
+                let _ = source;
             });
-            let _ = source;
-        });
         ui.add_space(3.0);
     }
     if results_empty && !app.skills.loading && app.skills.error.is_none() {
@@ -426,38 +474,283 @@ fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let enabled = r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(egui::Margin::same(9)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // Name + description on top, action buttons in their own wrapping row: three
-            // buttons (Remove / Disable / View) fit under the text instead of over it.
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
-                ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
-                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if installed {
-                        if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.plugins.loading).clicked() {
-                            app.plugin_action("remove", &name, ctx);
-                        }
-                        let verb = if enabled { "disable" } else { "enable" };
-                        if crate::ui::text_button(ui, pal, &t(if enabled { "Disable" } else { "Enable" }), BtnStyle::Ghost, !app.plugins.loading).clicked() {
-                            app.plugin_action(verb, &name, ctx);
-                        }
-                    } else if crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.plugins.loading).clicked() {
-                        app.plugin_action("install", &name, ctx);
+        egui::Frame::new()
+            .fill(pal.surface_2)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_MD))
+            .inner_margin(egui::Margin::same(9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Name + description on top, action buttons in their own wrapping row: three
+                // buttons (Remove / Disable / View) fit under the text instead of over it.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
+                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
+                    if installed && !enabled {
+                        ui.add_space(3.0);
+                        crate::ui::pill(ui, pal, &t("Installed · disabled"), pal.warning, pal.warning_soft, pal.border)
+                            .on_hover_text(t("Review before enabling: disabled plugins cannot run hooks, MCP servers, or tools."));
                     }
-                    if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
-                        app.plugins.detail = Some(r.clone());
-                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if installed {
+                            if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.plugins.loading).clicked() {
+                                app.plugin_action("remove", &name, ctx);
+                            }
+                            let verb = if enabled { "disable" } else { "enable" };
+                            if crate::ui::text_button(ui, pal, &t(if enabled { "Disable" } else { "Enable" }), BtnStyle::Ghost, !app.plugins.loading).clicked()
+                            {
+                                app.plugin_action(verb, &name, ctx);
+                            }
+                        } else if crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.plugins.loading).clicked() {
+                            app.plugin_action("install", &name, ctx);
+                        }
+                        if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
+                            app.plugins.detail = Some(r.clone());
+                        }
+                    });
                 });
             });
-        });
         ui.add_space(3.0);
     }
     if results_empty && !app.plugins.loading && app.plugins.error.is_none() {
         ui.label(RichText::new(t("No plugins found")).size(11.5).color(pal.muted));
     }
+}
+
+// ------------------------------------------------------------------ Items & Tasks (moved from the old right sidebar)
+
+fn status_tone(pal: &Palette, status: &str) -> (Color32, Color32) {
+    match status {
+        "running" => (pal.primary_ink, pal.primary_soft),
+        "waiting_approval" => (pal.warning, pal.warning_soft),
+        "done" | "finished" => (pal.success, pal.success_soft),
+        "failed" | "error" => (pal.danger, pal.danger_soft),
+        "paused" => (pal.violet, pal.violet_soft),
+        _ => (pal.text_2, pal.surface_2),
+    }
+}
+
+/// `LeftView::Items`: the Items & Tasks panel that used to live in the right sidebar,
+/// laid out for the sidebar width (search box, new item, item cards with their tasks, and
+/// loose tasks that are not attached to a listed item).
+fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    ui.horizontal(|ui| {
+        crate::ui::text_field(ui, pal, &mut app.item_search, &t("Search items and tasks…"), f32::INFINITY, false);
+    });
+    ui.add_space(4.0);
+    if app.state.connection != crate::state::Connection::Connected {
+        ui.label(RichText::new(t("Start a session to load Items & Tasks.")).size(11.5).color(pal.muted));
+        return;
+    }
+    ui.horizontal(|ui| {
+        if crate::ui::text_button(ui, pal, &format!("+ {}", t("New item")), crate::ui::Btn::Soft, true).clicked() {
+            app.item_modal = Some(ItemDraft { editing_id: None, title: String::new(), goal: String::new(), brief: String::new(), project: String::new() });
+        }
+        if crate::ui::icon_button(ui, pal, crate::icons::Icon::Refresh, 22.0, false, t("Refresh")).clicked() {
+            app.refresh_orch();
+        }
+    });
+    ui.add_space(4.0);
+    let q = app.item_search.trim().to_lowercase();
+    let match_q = |v: &Value, fields: &[&str]| -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        fields.iter().any(|f| v.get(*f).and_then(|x| x.as_str()).map(|s| s.to_lowercase().contains(&q)).unwrap_or(false))
+    };
+    let items: Vec<Value> = app.state.orch.items.iter().filter(|i| match_q(i, &["title", "goal", "brief"])).cloned().collect();
+    let tasks: Vec<Value> = app.state.orch.tasks.clone();
+    if items.is_empty() && tasks.is_empty() {
+        ui.label(RichText::new(t("No items or tasks yet. Use Task mode in the composer to dispatch background work.")).size(11.5).color(pal.muted));
+    }
+    let mut edit_item: Option<ItemDraft> = None;
+    let mut del_item: Option<String> = None;
+    let mut task_action: Option<(String, String)> = None;
+    for it in &items {
+        let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let goal = it.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let brief = it.get("brief").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let projects = it
+            .get("projects")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+        let my_tasks: Vec<&Value> = tasks.iter().filter(|t| t.get("item_id").and_then(|v| v.as_str()) == Some(id.as_str())).collect();
+        egui::Frame::new()
+            .fill(pal.surface_2)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_XL))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(title.clone()).size(12.5).color(pal.text).strong()).wrap());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if crate::ui::icon_button(ui, pal, crate::icons::Icon::Trash, 20.0, false, t("Delete")).clicked() {
+                                del_item = Some(id.clone());
+                            }
+                            if crate::ui::icon_button(ui, pal, crate::icons::Icon::Edit, 20.0, false, t("Edit item")).clicked() {
+                                edit_item = Some(ItemDraft {
+                                    editing_id: Some(id.clone()),
+                                    title: title.clone(),
+                                    goal: goal.clone(),
+                                    brief: brief.clone(),
+                                    project: projects.clone(),
+                                });
+                            }
+                        });
+                    });
+                    if !goal.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&goal, 140)).size(11.5).color(pal.text_2)).wrap());
+                    }
+                    if !brief.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&brief, 160)).size(11.0).color(pal.muted)).wrap());
+                    }
+                    ui.label(RichText::new(format!("{}: {}", t("Tasks"), my_tasks.len())).size(11.0).color(pal.muted));
+                    for task in my_tasks {
+                        draw_task_row(app, ui, task, &mut task_action);
+                    }
+                });
+            });
+        ui.add_space(5.0);
+    }
+    // Tasks not attached to a listed item (e.g. orphan/Inbox-less)
+    let loose: Vec<&Value> = tasks
+        .iter()
+        .filter(|t| t.get("item_id").and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true))
+        .filter(|t| match_q(t, &["title", "prompt"]))
+        .collect();
+    if !loose.is_empty() && items.is_empty() {
+        for task in loose {
+            draw_task_row(app, ui, task, &mut task_action);
+        }
+    }
+    if let Some(d) = edit_item {
+        app.item_modal = Some(d);
+    }
+    if let Some(id) = del_item {
+        app.delete_item(&id);
+    }
+    if let Some((verb, id)) = task_action {
+        app.task_action(&verb, &id);
+    }
+    let _ = ctx;
+}
+
+fn draw_task_row(app: &mut NativeApp, ui: &mut Ui, task: &Value, action: &mut Option<(String, String)>) {
+    let pal = app.theme.palette();
+    let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let title = task.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let has_worktree = task.get("worktree").map(|v| !v.is_null()).unwrap_or(false);
+    let (fg, bg) = status_tone(pal, &status);
+    ui.add_space(3.0);
+    egui::Frame::new()
+        .fill(pal.surface)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(crate::ui::R_LG))
+        .inner_margin(Margin::same(9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    let label = if title.is_empty() { id.clone() } else { title.clone() };
+                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&label, 28)).size(12.0).color(pal.text)).wrap());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        crate::ui::pill(ui, pal, &t(&status), fg, bg, crate::ui::alpha(fg, 60));
+                    });
+                });
+                if let Some(stream) = app.state.orch.streams.get(&id) {
+                    if !stream.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(crate::ui::truncate(stream, 240)).size(11.0).color(pal.text_2)).wrap());
+                    }
+                }
+                if let Some(error) = task.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(error, 220)).size(11.0).color(pal.danger)).wrap());
+                } else if let Some(summary) = task.pointer("/report/summary").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(summary, 220)).size(11.0).color(pal.text_2)).wrap());
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let active = matches!(status.as_str(), "queued" | "running" | "waiting_approval");
+                    if active {
+                        if crate::ui::text_button(ui, pal, &t("Pause"), crate::ui::Btn::Ghost, true).clicked() {
+                            *action = Some(("pause".into(), id.clone()));
+                        }
+                        if crate::ui::text_button(ui, pal, &t("Cancel"), crate::ui::Btn::DangerGhost, true).clicked() {
+                            *action = Some(("cancel".into(), id.clone()));
+                        }
+                        if crate::ui::text_button(ui, pal, &t("Steer"), crate::ui::Btn::Ghost, true).clicked() {
+                            app.task_steer = Some((id.clone(), String::new()));
+                        }
+                    } else if status == "paused" {
+                        if crate::ui::text_button(ui, pal, &t("Steer"), crate::ui::Btn::Soft, true).clicked() {
+                            app.task_steer = Some((id.clone(), String::new()));
+                        }
+                        if crate::ui::text_button(ui, pal, &t("Cancel"), crate::ui::Btn::DangerGhost, true).clicked() {
+                            *action = Some(("cancel".into(), id.clone()));
+                        }
+                    } else if has_worktree {
+                        if crate::ui::text_button(ui, pal, &t("Diff"), crate::ui::Btn::Ghost, true).clicked() {
+                            *action = Some(("diff".into(), id.clone()));
+                        }
+                        if crate::ui::text_button(ui, pal, &t("Apply"), crate::ui::Btn::Primary, true).clicked() {
+                            *action = Some(("apply".into(), id.clone()));
+                        }
+                        if crate::ui::text_button(ui, pal, &t("Clean up"), crate::ui::Btn::DangerGhost, true).clicked() {
+                            *action = Some(("cleanup".into(), id.clone()));
+                        }
+                    }
+                });
+            });
+        });
+}
+
+// ------------------------------------------------------------------ agent memory
+
+/// `LeftView::Memory`: view / edit `<workspace>/.tessera/MEMORY.md`.
+fn draw_memory(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    ui.add(egui::Label::new(RichText::new(t("Agent memory for this workspace — stored in .tessera/MEMORY.md")).size(11.5).color(pal.muted)).wrap());
+    ui.add_space(4.0);
+    if app.state.workspace.is_empty() {
+        ui.add(egui::Label::new(RichText::new(t("Open a workspace folder first.")).size(11.5).color(pal.muted)).wrap());
+        return;
+    }
+    if let Some(e) = app.memory_error.clone() {
+        ui.add(egui::Label::new(RichText::new(e).size(11.5).color(pal.danger)).wrap());
+        ui.add_space(3.0);
+    }
+    egui::Frame::new()
+        .fill(pal.surface_2)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(crate::ui::R_MD))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::TextEdit::multiline(&mut app.memory_text)
+                    .font(FontId::monospace(11.5))
+                    .text_color(pal.text)
+                    .hint_text(RichText::new(t("Write notes for the agent…")).size(11.5).color(pal.placeholder))
+                    .desired_rows(14)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if crate::ui::text_button(ui, pal, &t("Save memory"), BtnStyle::Primary, true).clicked() {
+            app.save_memory();
+        }
+        if crate::ui::text_button(ui, pal, &t("Reload"), BtnStyle::Ghost, true).clicked() {
+            app.load_memory();
+        }
+    });
+    let _ = ctx;
 }
 
 // ------------------------------------------------------------------ sessions list
@@ -518,21 +811,40 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 if resp.hovered() || active {
                     ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), if active { pal.selected } else { pal.surface_2 });
                 }
-                let dot_col = if active { pal.primary } else if ok { pal.success } else { pal.muted };
+                let dot_col = if active {
+                    pal.primary
+                } else if ok {
+                    pal.success
+                } else {
+                    pal.muted
+                };
                 ui.painter().circle_filled(pos2(rect.left() + 8.0, rect.center().y), 3.0, dot_col);
                 let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
+                crate::ui::accessible_button(&resp, format!("{} {}", t("Open chat"), title));
                 let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
                 // Reserve the right edge for the "..." actions button; the timestamp sits
                 // just to its left and the title is truncated to the pixels that remain
                 // (so long CJK titles never run under the time / button).
                 let more_rect = Rect::from_min_size(pos2(rect.right() - 26.0, rect.center().y - 10.0), vec2(20.0, 20.0));
-                ui.painter().text(pos2(more_rect.left() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, time.clone(), FontId::proportional(10.0), pal.muted);
+                ui.painter().text(
+                    pos2(more_rect.left() - 4.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    time.clone(),
+                    FontId::proportional(10.0),
+                    pal.muted,
+                );
                 let time_w = ui.painter().layout_no_wrap(time, FontId::proportional(10.0), pal.muted).size().x;
                 let title_max = (more_rect.left() - 4.0 - time_w - 6.0 - (rect.left() + 18.0)).max(16.0);
                 let shown = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(12.0), title_max);
-                ui.painter().text(pos2(rect.left() + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, FontId::proportional(12.0), if active { pal.text } else { pal.text_2 });
+                ui.painter().text(
+                    pos2(rect.left() + 18.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    shown,
+                    FontId::proportional(12.0),
+                    if active { pal.text } else { pal.text_2 },
+                );
                 let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
-                crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false);
+                crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false, &t("Session actions"));
                 let more = more.on_hover_text(t("Session actions"));
                 let resp = resp.on_hover_text(format!("{title}\n{}", id));
                 if more.clicked() {

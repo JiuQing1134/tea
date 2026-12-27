@@ -21,10 +21,7 @@ pub enum ToolStatus {
 
 impl ToolStatus {
     pub fn is_error(self) -> bool {
-        matches!(
-            self,
-            ToolStatus::Error | ToolStatus::Timeout | ToolStatus::Denied | ToolStatus::Unknown
-        )
+        matches!(self, ToolStatus::Error | ToolStatus::Timeout | ToolStatus::Denied | ToolStatus::Unknown)
     }
 }
 

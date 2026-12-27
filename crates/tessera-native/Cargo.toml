@@ -10,7 +10,7 @@ name = "tessera-native"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.33.3", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "glow", "default_fonts", "x11", "wayland"] }
 serde.workspace = true
 serde_json.workspace = true
 tessera-config = { path = "../tessera-config" }

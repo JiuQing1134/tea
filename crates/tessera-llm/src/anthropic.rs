@@ -1,5 +1,5 @@
 use crate::provider::*;
-use crate::sse::{close_truncated_json, SseReader};
+use crate::sse::{strict_tool_arguments, SseReader};
 use crate::utf8::Utf8Stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -44,11 +44,7 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
                             }
                         }
                         Block::ToolResult { call_id, content, is_error } => {
-                            let c = content
-                                .iter()
-                                .filter_map(|x| x.as_text())
-                                .collect::<Vec<_>>()
-                                .join("");
+                            let c = content.iter().filter_map(|x| x.as_text()).collect::<Vec<_>>().join("");
                             blocks.push(json!({
                                 "type": "tool_result",
                                 "tool_use_id": call_id,
@@ -111,11 +107,7 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
         }
     }
     if !req.tools.is_empty() {
-        let mut tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema}))
-            .collect();
+        let mut tools: Vec<Value> = req.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect();
         if cache {
             if let Some(last) = tools.last_mut() {
                 last["cache_control"] = json!({"type": "ephemeral"});
@@ -145,8 +137,10 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
 
 #[derive(Default)]
 pub struct AnthropicStreamState {
-    pending: HashMap<u64, (String, String, String)>,
+    /// index -> (id, name, accumulated args, initial input was an empty object)
+    pending: HashMap<u64, (String, String, String, bool)>,
     finished: bool,
+    error: Option<String>,
 }
 
 impl AnthropicStreamState {
@@ -170,7 +164,13 @@ impl AnthropicStreamState {
                 if cb.get("type").and_then(|x| x.as_str()) == Some("tool_use") {
                     let id = cb.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let name = cb.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    self.pending.insert(idx, (id.clone(), name.clone(), String::new()));
+                    let initial = cb.get("input");
+                    let (args, empty_initial) = match initial {
+                        Some(v @ Value::Object(map)) if !map.is_empty() => (serde_json::to_string(v).unwrap_or_default(), false),
+                        Some(Value::Object(_)) | None => (String::new(), true),
+                        Some(v) => (serde_json::to_string(v).unwrap_or_default(), false),
+                    };
+                    self.pending.insert(idx, (id.clone(), name.clone(), args, empty_initial));
                     out.push(StreamEvent::ToolCallStart { id, name });
                 }
             }
@@ -202,7 +202,12 @@ impl AnthropicStreamState {
                     Some("input_json_delta") => {
                         if let Some(ent) = self.pending.get_mut(&idx) {
                             if let Some(p) = d.get("partial_json").and_then(|x| x.as_str()) {
-                                ent.2.push_str(p);
+                                if ent.3 && ent.2.is_empty() {
+                                    ent.2.push_str(p);
+                                    ent.3 = false;
+                                } else {
+                                    ent.2.push_str(p);
+                                }
                             }
                         }
                     }
@@ -211,8 +216,9 @@ impl AnthropicStreamState {
             }
             "content_block_stop" => {
                 let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
-                if let Some((id, name, args)) = self.pending.remove(&idx) {
-                    let arguments = close_truncated_json(&args).unwrap_or_else(|| json!({}));
+                if let Some((id, name, args, empty_initial)) = self.pending.remove(&idx) {
+                    let raw = if args.trim().is_empty() && empty_initial { "{}" } else { args.as_str() };
+                    let arguments = strict_tool_arguments(raw);
                     out.push(StreamEvent::tool_call_done(id, name, arguments));
                 }
             }
@@ -221,10 +227,7 @@ impl AnthropicStreamState {
                     out.push(StreamEvent::Usage { usage: parse_usage(u) });
                 }
                 if let Some(sr) = v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
-                    out.push(StreamEvent::Finish {
-                        reason: map_stop(sr),
-                        raw: Some(sr.to_string()),
-                    });
+                    out.push(StreamEvent::Finish { reason: map_stop(sr), raw: Some(sr.to_string()) });
                     self.finished = true;
                 }
             }
@@ -235,7 +238,7 @@ impl AnthropicStreamState {
                 }
             }
             "error" => {
-                out.push(StreamEvent::Finish { reason: FinishReason::Error, raw: Some(data.to_string()) });
+                self.error = Some(data.to_string());
                 self.finished = true;
             }
             _ => {}
@@ -249,6 +252,14 @@ impl AnthropicStreamState {
         }
         self.finished = true;
         vec![StreamEvent::Finish { reason: FinishReason::Stop, raw: None }]
+    }
+
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 }
 
@@ -267,10 +278,7 @@ fn parse_usage(u: &Value) -> Usage {
         input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
         output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
         cache_read_tokens: u.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-        cache_creation_tokens: u
-            .get("cache_creation_input_tokens")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0),
+        cache_creation_tokens: u.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
     }
 }
 
@@ -291,10 +299,7 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .build()
-            .unwrap_or_default();
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default();
         let prompt_cache = base_url.contains("api.anthropic.com");
         Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, client }
     }
@@ -312,11 +317,8 @@ impl AnthropicProvider {
     }
 
     pub fn from_env() -> Self {
-        let base_url = std::env::var("TESSERA_ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".into());
-        let api_key = std::env::var("TESSERA_API_KEY")
-            .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
-            .unwrap_or_default();
+        let base_url = std::env::var("TESSERA_ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into());
+        let api_key = std::env::var("TESSERA_API_KEY").or_else(|_| std::env::var("ANTHROPIC_API_KEY")).unwrap_or_default();
         Self::new(base_url, api_key)
     }
 
@@ -332,22 +334,15 @@ impl AnthropicProvider {
 #[async_trait]
 impl Provider for AnthropicProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
+        crate::models::validate_base_url(&self.base_url).map_err(LlmError::BadRequest)?;
         let url = self.messages_url();
         let body = build_request_with_cache(&req, self.prompt_cache);
         if cancel.is_cancelled() {
             return Err(crate::cancelled_error());
         }
         let mut http = self.client.post(&url);
-        http = if self.auth_bearer {
-            http.header("Authorization", format!("Bearer {}", self.api_key))
-        } else {
-            http.header("x-api-key", &self.api_key)
-        };
-        let send = http
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&body)
-            .send();
+        http = if self.auth_bearer { http.header("Authorization", format!("Bearer {}", self.api_key)) } else { http.header("x-api-key", &self.api_key) };
+        let send = http.header("anthropic-version", "2023-06-01").header("content-type", "application/json").json(&body).send();
         // Race the HTTP connect/response wait against cancellation so Stop
         // takes effect immediately instead of waiting for the response or the
         // client timeout.
@@ -399,6 +394,10 @@ impl Provider for AnthropicProvider {
                                             return;
                                         }
                                     }
+                                    if let Some(error) = state.take_error() {
+                                        let _ = tx.send(Err(LlmError::Server(format!("anthropic stream error: {error}")))).await;
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -416,9 +415,13 @@ impl Provider for AnthropicProvider {
                 for ev in state.feed_event(&ev_name, &data) {
                     let _ = tx.send(Ok(ev)).await;
                 }
+                if let Some(error) = state.take_error() {
+                    let _ = tx.send(Err(LlmError::Server(format!("anthropic stream error: {error}")))).await;
+                    return;
+                }
             }
-            for ev in state.finish() {
-                let _ = tx.send(Ok(ev)).await;
+            if !state.is_finished() {
+                let _ = tx.send(Err(LlmError::Transport("provider stream ended before message_stop/stop_reason".into()))).await;
             }
         });
         Ok(stream_from_receiver(rx))
@@ -441,16 +444,8 @@ mod tests {
             messages: vec![
                 Message::system("sys"),
                 Message::user("hi"),
-                Message::assistant(vec![Block::ToolCall {
-                    id: "tu_1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path": "a"}),
-                }]),
-                Message::user_blocks(vec![Block::ToolResult {
-                    call_id: "tu_1".into(),
-                    content: vec![Block::text("ok")],
-                    is_error: false,
-                }]),
+                Message::assistant(vec![Block::ToolCall { id: "tu_1".into(), name: "read".into(), arguments: json!({"path": "a"}) }]),
+                Message::user_blocks(vec![Block::ToolResult { call_id: "tu_1".into(), content: vec![Block::text("ok")], is_error: false }]),
             ],
             tools: vec![ToolSpec {
                 name: "read".into(),
@@ -479,16 +474,8 @@ mod tests {
             messages: vec![
                 Message::system("sys"),
                 Message::user("hi"),
-                Message::assistant(vec![Block::ToolCall {
-                    id: "tu_1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path": "a"}),
-                }]),
-                Message::user_blocks(vec![Block::ToolResult {
-                    call_id: "tu_1".into(),
-                    content: vec![Block::text("ok")],
-                    is_error: false,
-                }]),
+                Message::assistant(vec![Block::ToolCall { id: "tu_1".into(), name: "read".into(), arguments: json!({"path": "a"}) }]),
+                Message::user_blocks(vec![Block::ToolResult { call_id: "tu_1".into(), content: vec![Block::text("ok")], is_error: false }]),
             ],
             tools: vec![ToolSpec {
                 name: "read".into(),
@@ -518,10 +505,7 @@ mod tests {
 
         // A thinking block as the final block must not receive cache_control.
         let mut think_req = req.clone();
-        think_req.messages = vec![
-            Message::system("sys"),
-            Message::assistant(vec![Block::Reasoning { text: "t".into(), signature: None }]),
-        ];
+        think_req.messages = vec![Message::system("sys"), Message::assistant(vec![Block::Reasoning { text: "t".into(), signature: None }])];
         let cached = build_request_with_cache(&think_req, true);
         assert!(cached["messages"][0]["content"][0].get("cache_control").is_none());
 
@@ -535,38 +519,65 @@ mod tests {
     fn stream_events() {
         let mut st = AnthropicStreamState::new();
         let mut evs = Vec::new();
-        evs.extend(st.feed_event("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":8,"cache_creation_input_tokens":2}}}"#));
+        evs.extend(st.feed_event(
+            "message_start",
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":8,"cache_creation_input_tokens":2}}}"#,
+        ));
         evs.extend(st.feed_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#));
         evs.extend(st.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#));
         evs.extend(st.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#));
-        evs.extend(st.feed_event("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"read","input":{}}}"#));
-        evs.extend(st.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\""}}"#));
+        evs.extend(st.feed_event(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"read","input":{}}}"#,
+        ));
+        evs.extend(st.feed_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}"#,
+        ));
         evs.extend(st.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":1}"#));
         evs.extend(st.feed_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#));
 
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::TextDelta { text } if text == "Hi")));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::ToolCallDone { name, arguments, .. } if name == "read" && arguments["path"] == "a.txt")));
-        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 12 && usage.cache_read_tokens == 8 && usage.cache_creation_tokens == 2)));
+        assert!(evs.iter().any(
+            |e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 12 && usage.cache_read_tokens == 8 && usage.cache_creation_tokens == 2)
+        ));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::ToolCalls, .. })));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.output_tokens == 7)));
+
+        // A genuinely truncated tool input is marked as a protocol error and
+        // never partially exposed as executable arguments.
+        let mut bad = AnthropicStreamState::new();
+        let mut bad_evs = Vec::new();
+        bad_evs.extend(bad.feed_event(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_bad","name":"write","input":{}}}"#,
+        ));
+        bad_evs.extend(bad.feed_event(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\",\"content\":\"half"}}"#,
+        ));
+        bad_evs.extend(bad.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#));
+        let args = bad_evs
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallDone { arguments, .. } => Some(arguments),
+                _ => None,
+            })
+            .expect("tool call event");
+        assert!(args.get(crate::sse::INVALID_TOOL_ARGUMENTS_KEY).and_then(Value::as_str).is_some());
+        assert!(args.get("content").is_none());
     }
 
     #[test]
     fn thinking_block_streams_reasoning_and_signature() {
         let mut st = AnthropicStreamState::new();
         let mut evs = Vec::new();
-        evs.extend(st.feed_event(
-            "content_block_start",
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
-        ));
-        evs.extend(st.feed_event(
-            "content_block_delta",
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep thought"}}"#,
-        ));
-        evs.extend(st.feed_event(
-            "content_block_delta",
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}"#,
-        ));
+        evs.extend(st.feed_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#));
+        evs.extend(
+            st.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep thought"}}"#),
+        );
+        evs.extend(st.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}"#));
         evs.extend(st.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::ReasoningDelta { text } if text == "deep thought")));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::ReasoningSignature { signature } if signature == "sig123")));
@@ -581,11 +592,7 @@ mod tests {
                 Message::user("hi"),
                 Message::assistant(vec![
                     Block::Reasoning { text: "why".into(), signature: Some("sig123".into()) },
-                    Block::ToolCall {
-                        id: "tu_1".into(),
-                        name: "read".into(),
-                        arguments: json!({"path": "a"}),
-                    },
+                    Block::ToolCall { id: "tu_1".into(), name: "read".into(), arguments: json!({"path": "a"}) },
                 ]),
             ],
             tools: vec![],
@@ -620,9 +627,7 @@ mod tests {
                     break;
                 }
             }
-            let _ = sock
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno")
-                .await;
+            let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno").await;
             let _ = tx.send(head);
         });
         (format!("http://{addr}"), rx)
@@ -630,13 +635,7 @@ mod tests {
 
     #[tokio::test]
     async fn bearer_auth_switches_from_x_api_key_to_authorization_header() {
-        let req = ModelRequest {
-            model: "m".into(),
-            messages: vec![Message::user("hi")],
-            tools: vec![],
-            max_output_tokens: Some(16),
-            temperature: Some(0.0),
-        };
+        let req = ModelRequest { model: "m".into(), messages: vec![Message::user("hi")], tools: vec![], max_output_tokens: Some(16), temperature: Some(0.0) };
         let (base, rx) = capture_unauthorized().await;
         let p = AnthropicProvider::new(&base, "sk-ant-default");
         assert!(p.stream(req.clone(), CancellationToken::new()).await.is_err());

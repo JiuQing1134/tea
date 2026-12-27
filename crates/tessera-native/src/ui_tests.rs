@@ -5,8 +5,9 @@
 use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::app::{NativeApp, SettingsPage};
+use crate::app::{ActivityTab, Dialog, LeftView, Menu, NativeApp, SettingsPage};
 use crate::ui;
+use crate::ui::menu::MenuAction;
 
 struct Headless {
     ctx: egui::Context,
@@ -58,6 +59,32 @@ impl Headless {
         }
         false
     }
+    /// Centre of a title-bar menu button (from the rects recorded by the title bar).
+    fn menu_title(&self, menu: Menu) -> Pos2 {
+        self.app
+            .menu_title_rects
+            .iter()
+            .find(|(m, _)| *m == menu)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("menu title {menu:?} is not laid out (have {:?})", self.app.menu_title_rects.iter().map(|(m, _)| *m).collect::<Vec<_>>()))
+    }
+    /// Centre of an entry in the currently open drop-down menu.
+    fn menu_item(&self, action: MenuAction) -> Pos2 {
+        self.app
+            .menu_item_hits
+            .iter()
+            .find(|(a, _)| *a == Some(action))
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("menu entry {action:?} is not laid out"))
+    }
+    /// Open the title-bar `menu` and click the entry for `action`.
+    fn menu_click(&mut self, menu: Menu, action: MenuAction) {
+        let t = self.menu_title(menu);
+        self.click(t.x, t.y);
+        assert_eq!(self.app.menu_open, Some(menu), "clicking the {menu:?} title opens its menu");
+        let p = self.menu_item(action);
+        self.click(p.x, p.y);
+    }
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -89,47 +116,66 @@ fn headless_ui_flow() {
     let full = h.app.state.workspace.clone();
     assert!(full.is_empty(), "no workspace should be remembered in a fresh config dir");
 
-    // ---- initial layout: right sidebar open with the Debug tab; left sidebar on Skills ----
+    // ---- initial layout: no right sidebar, no embedded terminal, left sidebar on Skills ----
     assert!(h.app.sidebar_open);
-    assert!(h.app.right_open, "the right sidebar (debugging) is open by default");
-    assert_eq!(h.app.right_tab, crate::app::RightTab::Debug, "the right sidebar defaults to the Debug tab");
-    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "the left sidebar defaults to the Skills view");
+    assert_eq!(h.app.left_view, LeftView::Skills, "the left sidebar defaults to the Skills view");
+    assert_eq!(h.app.settings.layout_version, 3, "round-31 layout generation is persisted");
+    assert!(!h.app.debug_window_open, "the debug window starts closed");
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.menu_open.is_none());
 
-    // ---- title bar: sidebar toggle, terminal toggle (dock in right panel), right toggle ----
-    h.click(1065.0, 17.5); // PanelLeft toggle
-    assert!(!h.app.sidebar_open, "titlebar sidebar toggle collapses the sidebar");
-    h.click(1065.0, 17.5);
-    assert!(h.app.sidebar_open);
-
-    h.click(1095.0, 17.5); // Terminal toggle
-    assert!(h.app.terminal_open, "terminal dock opens in the right panel");
-    h.click(1095.0, 17.5);
-    assert!(!h.app.terminal_open, "terminal toggle closes the dock");
-    h.click(1125.0, 17.5); // PanelRight toggle
-    assert!(!h.app.right_open, "right panel toggle hides the right panel");
+    // ---- title bar: only the sidebar toggle remains (x = right − 132 controls − 8 − 15) ----
     h.click(1125.0, 17.5);
-    assert!(h.app.right_open, "right panel toggle shows it again");
+    assert!(!h.app.sidebar_open, "titlebar sidebar toggle collapses the sidebar");
+    h.click(1125.0, 17.5);
+    assert!(h.app.sidebar_open);
 
-    // ---- left activity rail: view icons (技能 · 插件 · 文件 · 更改) pinned at the far left ----
-    // Rail rect width 46 inset by (4,6) → card top = TITLEBAR_H + 6, centre x = 4 + 19 = 23.
+    // ---- left activity rail: 6 view icons + settings gear pinned at the bottom ----
+    // Rail rect width 46 inset by (4,6) → card top = TITLEBAR_H + 6, centre x = 23.
     // Icons are 34px tiles with a 40px pitch; first centre = card top + 6 + 17.
     let rail_x = 4.0 + (crate::ui::sidebar::RAIL_W - 8.0) / 2.0;
     let rail_cy = |i: usize| crate::ui::TITLEBAR_H + 6.0 + 6.0 + 17.0 + i as f32 * 40.0;
+    assert_eq!(rail_cy(5), 265.0);
     h.click(rail_x, rail_cy(2));
-    assert_eq!(h.app.left_view, crate::app::LeftView::Files, "Files icon on the rail opens the file tree");
+    assert_eq!(h.app.left_view, LeftView::Files, "Files icon on the rail opens the file tree");
     h.click(rail_x, rail_cy(3));
-    assert_eq!(h.app.left_view, crate::app::LeftView::Changes, "Changes icon on the rail opens the diff view");
+    assert_eq!(h.app.left_view, LeftView::SourceControl, "Git branch icon on the rail opens Source Control");
+    h.step(vec![]);
+    h.click(rail_x, rail_cy(4));
+    assert_eq!(h.app.left_view, LeftView::Items, "Items icon on the rail opens Items & Tasks in the left sidebar");
+    h.step(vec![]);
+    h.step(vec![]);
+    h.click(rail_x, rail_cy(5));
+    assert_eq!(h.app.left_view, LeftView::Memory, "Memory icon on the rail opens the agent memory view");
+    h.step(vec![]);
+    h.step(vec![]);
     h.click(rail_x, rail_cy(1));
-    assert_eq!(h.app.left_view, crate::app::LeftView::Plugins, "Plugins icon on the rail opens the plugin list");
+    assert_eq!(h.app.left_view, LeftView::Plugins, "Plugins icon on the rail opens the plugin list");
     h.click(rail_x, rail_cy(0));
-    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "Skills icon on the rail opens the skill list");
+    assert_eq!(h.app.left_view, LeftView::Skills, "Skills icon on the rail opens the skill list");
+
+    // Memory view without a workspace: saving warns and writes nothing.
+    h.click(rail_x, rail_cy(5));
+    assert_eq!(h.app.left_view, LeftView::Memory);
+    h.app.memory_text = "note".into();
+    h.app.save_memory();
+    assert!(
+        h.app.state.toasts.last().map(|t| t.level == "warn" && t.text.contains("工作区")).unwrap_or(false),
+        "saving memory without a workspace shows a localized warning toast: {:?}",
+        h.app.state.toasts.last().map(|t| &t.text)
+    );
+    assert!(!ws.join(".tessera").exists(), "no memory file is written outside a workspace");
+    h.app.memory_text.clear();
+    h.click(rail_x, rail_cy(0));
+    assert_eq!(h.app.left_view, LeftView::Skills);
 
     // ---- chat history: the "+" next to the history title creates a new chat ----
     // Sidebar sits right of the rail: inner left = RAIL_W + 4 + 8 = 58; header 28 → content top 82;
-    // content bottom = 800 − 6 − 8 − 28 − 4 = 754; content height 672;
-    // history height = clamp(672 × 0.30, 96, 170) = 170 → top 584 (+2 pad → header 586, centre 596).
+    // the sidebar footer was removed, so content bottom = 800 − 6 − 8 = 786;
+    // content height 704; history height = clamp(704 × 0.30, 96, 170) = 170
+    // → top 616 (+2 pad → header 618, row centre ≈ 628).
     let content_top = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 4.0;
-    let content_bottom = 800.0 - 6.0 - 8.0 - 28.0 - 4.0;
+    let content_bottom = 800.0 - 6.0 - 8.0;
     let content_h = content_bottom - content_top;
     let chats_h = (content_h * 0.30).clamp(96.0, 170.0).min((content_h - 100.0).max(30.0));
     let chats_header_cy = content_bottom - chats_h + 2.0 + 10.0;
@@ -137,19 +183,38 @@ fn headless_ui_flow() {
     // (RAIL_W + 240 − 16 = 270 → 248..270), then an 8px gap and the "+" (22px) at 218..240
     // → centre x = 229 = inner right − 22 − 8 − 11.
     let chats_inner_right = crate::ui::sidebar::RAIL_W + 240.0 - 4.0 - 8.0 - 4.0;
-    h.app.active_tab = "terminal".into(); // start on another tab so the click is what switches back
+    h.app.active_tab = "file:src/hello.txt".into(); // start on another tab so the click is what switches back
     h.step(vec![]);
     h.click(chats_inner_right - 41.0, chats_header_cy);
     assert_eq!(h.app.active_tab, "agent", "the + next to the chat history starts a new chat (agent tab)");
-    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "New chat keeps the left sidebar view");
+    assert_eq!(h.app.left_view, LeftView::Skills, "New chat keeps the left sidebar view");
 
-    // ---- settings: two-column sheet with the category list on the left ----
-    // Footer settings row (bottom of the sidebar) opens the settings hub.
-    let settings_y = 800.0 - 6.0 - 8.0 - 14.0;
-    h.click(100.0, settings_y);
-    assert!(h.app.settings_open, "the sidebar footer Settings row opens settings");
+    // ---- settings: the gear pinned to the bottom of the activity rail opens / closes it ----
+    // Rail card bottom = 800 − 6; gear centre = card bottom − 6 − 17 = 771, x = 23.
+    let gear_y = 800.0 - 6.0 - 6.0 - 17.0;
+    h.click(rail_x, gear_y);
+    assert!(h.app.settings_open, "the activity-rail settings gear opens settings");
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
-    // Nav rows: back (36) + gap + item (38) + gap … inside the nav column.
+    // Theme picker (R5): one quiet row of 4 compact dot+name options (no 120×38 cards).
+    h.step(vec![]);
+    let theme_ids: Vec<crate::theme::ThemeId> = h.app.theme_item_rects.iter().map(|(th, _)| *th).collect();
+    assert_eq!(theme_ids, crate::theme::ThemeId::ALL.to_vec(), "the theme row lists all four themes");
+    assert!(
+        h.app.theme_item_rects.iter().all(|(_, r)| r.height() <= 28.0 && r.width() < 140.0),
+        "theme options are compact dot+name items: {:?}",
+        h.app.theme_item_rects
+    );
+    assert!(h.app.theme_item_rects.windows(2).all(|w| w[1].1.left() >= w[0].1.right()), "theme dots flow left to right");
+    let cream = h.app.theme_item_rects.iter().find(|(th, _)| *th == crate::theme::ThemeId::Cream).map(|(_, r)| *r).expect("cream theme dot");
+    h.click(cream.center().x, cream.center().y);
+    assert_eq!(h.app.theme, crate::theme::ThemeId::Cream, "clicking the Cream dot switches the theme");
+    assert_eq!(h.app.settings.theme, "cream", "the theme choice is persisted in UiSettings");
+    h.step(vec![]);
+    let light = h.app.theme_item_rects.iter().find(|(th, _)| *th == crate::theme::ThemeId::Light).map(|(_, r)| *r).expect("light theme dot");
+    h.click(light.center().x, light.center().y);
+    assert_eq!(h.app.theme, crate::theme::ThemeId::Light, "clicking the Default dot switches back from Cream");
+    assert_eq!(h.app.settings.theme, "light");
+    // Nav rows: back (36) + gap + item (38) + gap … inside the nav column; 3 pages now.
     let nav_x = 300.0;
     let nav_y0 = 84.0 + 36.0 + 8.0 + 10.0;
     h.click(nav_x, nav_y0 + 38.0 + 8.0 + 2.0 + 19.0);
@@ -160,6 +225,11 @@ fn headless_ui_flow() {
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
     h.click(nav_x, nav_y0 - 30.0); // Back row
     assert!(!h.app.settings_open, "Back closes the settings sheet");
+    // The gear toggles settings closed again, and highlights while open.
+    h.click(rail_x, gear_y);
+    assert!(h.app.settings_open);
+    h.click(rail_x, gear_y);
+    assert!(!h.app.settings_open, "clicking the gear again closes settings");
     // Ctrl+, opens settings from anywhere.
     h.key(Key::Comma, Modifiers::COMMAND);
     assert!(h.app.settings_open, "Ctrl+, opens settings");
@@ -170,12 +240,138 @@ fn headless_ui_flow() {
         h.step(vec![]);
     }
 
+    // ---- title-bar menus: File · Edit · Run · Help ----
+    h.step(vec![]);
+    let menus: Vec<Menu> = h.app.menu_title_rects.iter().map(|(m, _)| *m).collect();
+    assert_eq!(menus, vec![Menu::File, Menu::Edit, Menu::Run, Menu::Help], "all four menus fit at 1280 px");
+    let file_pt = h.menu_title(Menu::File);
+    let edit_pt = h.menu_title(Menu::Edit);
+    let run_pt = h.menu_title(Menu::Run);
+    let help_pt = h.menu_title(Menu::Help);
+    // The menu bar sits right of the brand tile and left of the search box.
+    assert!(file_pt.x > 30.0);
+    assert!(edit_pt.x > file_pt.x && run_pt.x > edit_pt.x && help_pt.x > run_pt.x, "menus run left to right after the brand");
+    assert!(help_pt.x < h.app.search.anchor.map(|r| r.left()).unwrap_or(f32::MAX), "menus stay left of the search box");
+    h.click(file_pt.x, file_pt.y);
+    assert_eq!(h.app.menu_open, Some(Menu::File), "clicking File opens its drop-down");
+    assert!(h.app.menu_popup_rect.is_some(), "the drop-down is laid out under the title");
+    // While a menu is open, hovering another title switches to it.
+    h.step(vec![Event::PointerMoved(edit_pt)]);
+    h.step(vec![]);
+    assert_eq!(h.app.menu_open, Some(Menu::Edit), "hovering Edit while a menu is open switches menus");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.menu_open, None, "Esc closes the open menu");
+    // Clicking the open menu title again toggles it closed; clicking outside closes it.
+    h.click(file_pt.x, file_pt.y);
+    assert_eq!(h.app.menu_open, Some(Menu::File));
+    h.click(file_pt.x, file_pt.y);
+    assert_eq!(h.app.menu_open, None, "clicking the open menu title again closes it");
+    h.click(file_pt.x, file_pt.y);
+    assert_eq!(h.app.menu_open, Some(Menu::File));
+    h.click(1200.0, 60.0); // empty top-bar area of the main column
+    assert_eq!(h.app.menu_open, None, "clicking outside the menu closes it");
+
+    // File → Settings… opens the settings sheet; Esc closes it.
+    h.menu_click(Menu::File, MenuAction::Settings);
+    assert!(h.app.settings_open, "File → Settings… opens settings");
+    assert_eq!(h.app.settings_page, SettingsPage::Appearance);
+    assert_eq!(h.app.menu_open, None, "choosing a menu item closes the menu");
+    h.key(Key::Escape, Modifiers::NONE);
+    h.step(vec![]);
+    assert!(!h.app.settings_open);
+
+    // File → New session settings… opens the small dialog instead of a settings page.
+    h.menu_click(Menu::File, MenuAction::SessionDefaults);
+    assert_eq!(h.app.dialog, Some(Dialog::SessionDefaults));
+    assert!(!h.app.settings_open);
+    h.step(vec![]);
+    h.step(vec![]);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.dialog, None, "Esc closes the dialog");
+
+    // Edit → Find in Files focuses the title-bar search box.
+    h.menu_click(Menu::Edit, MenuAction::FindInFiles);
+    h.step(vec![]);
+    let box_focused = h.app.search.box_id.map(|id| h.ctx.memory(|m| m.focused()) == Some(id)).unwrap_or(false);
+    assert!(box_focused, "Edit → Find in Files focuses the title-bar search box");
+    assert!(!h.app.search.hide_dropdown);
+    assert_eq!(h.app.search.scope, crate::app::SearchScope::Content, "Edit → Find in Files scopes the box to file content");
+    h.key(Key::Escape, Modifiers::NONE);
+    h.step(vec![]);
+
+    // Run → Open debug window opens the independent OS debug window.
+    h.menu_click(Menu::Run, MenuAction::OpenDebugWindow);
+    assert!(h.app.debug_window_open, "Run → Open debug window opens the external debug window");
+    assert_eq!(h.app.menu_open, None);
+    h.step(vec![]);
+    h.step(vec![]); // draws the debug window viewport (debug::draw) without panicking
+    h.app.debug_window_open = false;
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Run → Problems… opens the activity dialog; Esc closes it.
+    h.menu_click(Menu::Run, MenuAction::OpenProblems);
+    assert_eq!(h.app.dialog, Some(Dialog::Problems));
+    assert_eq!(h.app.dialog_tab, ActivityTab::Problems);
+    h.step(vec![]);
+    h.step(vec![]);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.dialog, None);
+
+    // Run → Events & output… opens the same dialog on its Events tab.
+    h.menu_click(Menu::Run, MenuAction::OpenEventsOutput);
+    assert_eq!(h.app.dialog, Some(Dialog::EventsOutput));
+    assert_eq!(h.app.dialog_tab, ActivityTab::Events);
+    h.step(vec![]);
+    h.step(vec![]);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.dialog, None);
+
+    // Ctrl+Shift+M opens the Problems dialog; Esc closes it.
+    h.key(Key::M, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+    assert_eq!(h.app.dialog, Some(Dialog::Problems), "Ctrl+Shift+M opens the Problems dialog");
+    assert_eq!(h.app.dialog_tab, ActivityTab::Problems);
+    h.step(vec![]);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.dialog, None);
+
+    // Help → Host, balance & session… opens the host status dialog.
+    h.menu_click(Menu::Help, MenuAction::HostStatus);
+    assert_eq!(h.app.dialog, Some(Dialog::HostStatus));
+    h.step(vec![]);
+    h.step(vec![]);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.dialog, None);
+    // Run → Compile without a workspace only toasts a warning.
+    h.app.run_project_action(crate::app::ProjectAction::Build);
+    assert!(h.app.state.toasts.last().map(|t| t.level == "warn").unwrap_or(false), "Compile without a workspace warns");
+
     // ---- workspace + title-bar global search (Ctrl+P focuses it) + editor ----
     let ws_str = ws.to_string_lossy().to_string();
     h.app.set_workspace(ws_str.clone(), &h.ctx);
     h.step(vec![]);
     assert!(h.app.root_path.is_some());
     assert!(h.app.tree_children.get("").map(|v| v.len()).unwrap_or(0) >= 2, "explorer lists workspace entries");
+    assert!(h.app.memory_loaded && h.app.memory_error.is_none(), "set_workspace loads the (missing) memory file as empty");
+
+    // ---- Memory view: view / edit <workspace>/.tessera/MEMORY.md ----
+    h.click(rail_x, rail_cy(5));
+    assert_eq!(h.app.left_view, LeftView::Memory);
+    h.app.memory_text = "- prefer Chinese\n- build: cargo test\n".into();
+    h.app.save_memory();
+    let mem_path = ws.join(".tessera").join("MEMORY.md");
+    assert_eq!(
+        std::fs::read_to_string(&mem_path).unwrap_or_default(),
+        "- prefer Chinese\n- build: cargo test\n",
+        "Save memory writes .tessera/MEMORY.md (creating .tessera)"
+    );
+    assert!(h.app.state.toasts.last().map(|t| t.level == "success").unwrap_or(false), "saving memory toasts success");
+    h.app.memory_text.clear();
+    h.app.load_memory();
+    assert!(h.app.memory_text.contains("prefer Chinese"), "Reload reads the memory file back");
+    h.step(vec![]);
+    h.step(vec![]); // renders the memory editor with text
+    assert!(h.app.memory_error.is_none());
 
     h.key(Key::P, Modifiers::COMMAND);
     h.step(vec![]);
@@ -183,9 +379,7 @@ fn headless_ui_flow() {
     assert!(box_focused, "Ctrl+P focuses the title-bar search box");
     h.text("hello");
     assert_eq!(h.app.search.query, "hello", "typing goes into the title-bar search box");
-    let found = h.wait_for(250, |a| {
-        !a.search.loading && a.search.file_results.iter().any(|f| f["path"] == "src/hello.txt")
-    });
+    let found = h.wait_for(250, |a| !a.search.loading && a.search.file_results.iter().any(|f| f["path"] == "src/hello.txt"));
     assert!(found, "title-bar search returns files: {:?}", h.app.search.file_results);
     assert_eq!(h.app.search.file_results[0]["path"], "src/hello.txt", "an exact name match ranks first: {:?}", h.app.search.file_results);
     h.step(vec![]);
@@ -195,26 +389,41 @@ fn headless_ui_flow() {
         "the same query also returns text-content matches: {:?}",
         h.app.search.content_results
     );
-    // All four groups are laid out in the dropdown: file hits come first, then
-    // content hits, so the dropdown must be tall enough to contain both.
+    assert_eq!(h.app.search.scope, crate::app::SearchScope::Files, "Ctrl+P scopes the command box to file names");
     let all_hits = crate::ui::title_search::hits(&h.app);
     assert!(
-        all_hits.iter().any(|x| matches!(x, crate::ui::title_search::Hit::Content { path, .. } if path == "src/hello.txt")),
-        "content hits are part of the keyboard-navigable dropdown list: {all_hits:?}"
+        all_hits.iter().all(|hit| matches!(hit, crate::ui::title_search::Hit::File(_))),
+        "Ctrl+P must not mix content hits into file navigation: {all_hits:?}"
     );
     let dd = h.app.search.dropdown.expect("dropdown rect is recorded every frame");
     let files_only_h = 6.0 + 6.0 + 24.0 + 26.0; // frame margin + header + one file row
     assert!(
-        dd.height() > files_only_h + 40.0,
-        "dropdown renders the content group below the file group (height {}, hits {})",
+        dd.height() >= files_only_h && dd.height() < files_only_h + 80.0,
+        "file-scoped dropdown contains only the file group (height {}, hits {})",
         dd.height(),
         all_hits.len()
     );
+    h.key(Key::F, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+    h.step(vec![]);
+    assert_eq!(h.app.search.scope, crate::app::SearchScope::Content);
+    let content_hits = crate::ui::title_search::hits(&h.app);
+    assert!(
+        content_hits.iter().all(|hit| matches!(hit, crate::ui::title_search::Hit::Content { .. })),
+        "Ctrl+Shift+F shows only content matches: {content_hits:?}"
+    );
+    h.key(Key::P, Modifiers::COMMAND);
+    h.step(vec![]);
+    assert_eq!(h.app.search.scope, crate::app::SearchScope::Files);
     h.key(Key::Enter, Modifiers::NONE);
     h.step(vec![]);
     assert!(h.app.search.hide_dropdown, "Enter dismisses the dropdown");
     assert_eq!(h.app.active_tab, "file:src/hello.txt");
     assert!(h.app.files.get("src/hello.txt").map(|b| b.content.contains("hello world")).unwrap_or(false), "file loaded into the editor");
+    h.key(Key::F, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+    h.step(vec![]);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.step(vec![]);
+    assert!(h.app.search.query.is_empty(), "Escape in the focused search box clears the query");
 
     // Ctrl+S writes the active file to disk.
     if let Some(b) = h.app.files.get_mut("src/hello.txt") {
@@ -267,12 +476,19 @@ fn headless_ui_flow() {
     let pid = saved.id.clone();
     h.app.settings.provider = format!("profile:{pid}");
     h.app.settings.model.clear();
-    assert_eq!(crate::ui::chat::provider_model_choices(&h.app), vec!["m-default".to_string(), "m-2".to_string()], "chat model picker lists every saved model of the profile");
+    assert_eq!(
+        crate::ui::chat::provider_model_choices(&h.app),
+        vec!["m-default".to_string(), "m-2".to_string()],
+        "chat model picker lists every saved model of the profile"
+    );
     h.app.settings.model = "custom-x".into();
-    assert_eq!(crate::ui::chat::provider_model_choices(&h.app), vec!["m-default".to_string(), "m-2".to_string(), "custom-x".to_string()], "a custom model id stays listed");
+    assert_eq!(
+        crate::ui::chat::provider_model_choices(&h.app),
+        vec!["m-default".to_string(), "m-2".to_string(), "custom-x".to_string()],
+        "a custom model id stays listed"
+    );
     // The model popup draws with the dropdown (no panic) and the provider combo.
     h.app.settings.model.clear();
-    h.app.right_open = true;
     h.app.model_popup = true;
     h.app.model_anchor = Some(Rect::from_min_size(pos2(700.0, 720.0), vec2(140.0, 24.0)));
     h.step(vec![]);
@@ -290,13 +506,15 @@ fn headless_ui_flow() {
     h.app.save_settings();
     h.step(vec![]);
 
-    // ---- right sidebar: Debug panel (default tab) — breakpoints persist, panel draws idle ----
+    // ---- debug window: breakpoints persist, and the debug panel draws inside the external
+    //      viewport (no right sidebar any more) ----
     h.app.debug_toggle_bp("src/hello.txt", 2);
     assert_eq!(h.app.debug_bps.len(), 1);
     assert_eq!(h.app.debug_bps[0].line, 2);
-    h.app.right_open = true;
-    h.app.right_tab = crate::app::RightTab::Debug;
+    h.app.debug_window_open = true;
     h.step(vec![]);
+    h.step(vec![]);
+    h.app.debug_window_open = false;
     h.step(vec![]);
     h.app.debug_add_bp("src/hello.txt".into(), 2, Some("x > 0".into()));
     assert_eq!(h.app.debug_bps.len(), 1, "re-adding the same line updates the condition");
@@ -305,12 +523,15 @@ fn headless_ui_flow() {
     assert!(h.app.debug_bps[0].condition.is_none());
     h.app.debug_remove_bp(0);
     assert!(h.app.debug_bps.is_empty());
-    // Items and Activity remain reachable as secondary right-sidebar tabs.
-    h.app.right_tab = crate::app::RightTab::Items;
+
+    // ---- Items view: the old right-panel Items tab now renders inside the left sidebar ----
+    h.click(rail_x, rail_cy(4));
+    assert_eq!(h.app.left_view, LeftView::Items);
     h.step(vec![]);
-    h.app.right_tab = crate::app::RightTab::Activity;
     h.step(vec![]);
-    h.app.right_tab = crate::app::RightTab::Debug;
+    assert!(h.app.sidebar_open, "Items opens the left sidebar");
+    h.click(rail_x, rail_cy(0));
+    assert_eq!(h.app.left_view, LeftView::Skills);
     h.step(vec![]);
 
     // ---- collapsible chat history: collapsed → header bar at the very bottom ----
@@ -318,34 +539,20 @@ fn headless_ui_flow() {
     let chev_x = crate::ui::sidebar::RAIL_W + 4.0 + 8.0 + 4.0 + 10.0;
     h.click(chev_x, chats_header_cy);
     assert!(h.app.settings.sessions_collapsed, "the Chats header chevron collapses the history list");
-    // Collapsed bar at the very bottom: content bottom 754, bar 30 tall, inner pad 2 → chevron centre y = 736.
+    // Collapsed bar at the very bottom: content bottom 786, bar 30 tall, inner pad 2 → chevron centre y = 768.
     let bar_chev_y = content_bottom - 30.0 + 2.0 + 10.0;
     h.click(chev_x, bar_chev_y);
     assert!(!h.app.settings.sessions_collapsed, "clicking the bottom bar expands the history again");
 
-    // ---- terminal tab: full-page terminal draws its toolbar, empty state and command field ----
-    // (Without a workspace so no real shell process is spawned by the test.)
-    let saved_root = h.app.root_path.take();
-    h.app.open_terminal_tab();
-    h.step(vec![]);
-    h.step(vec![]);
-    assert_eq!(h.app.active_tab, "terminal", "open_terminal_tab focuses the terminal tab");
-    h.app.terminal_start();
-    let terr = h.app.terminal_error.clone().expect("starting without a workspace reports an error");
-    assert!(terr.contains("工作区"), "the terminal error is localized, not raw English: {terr}");
-    h.app.root_path = saved_root;
-    h.app.set_active_tab("agent");
-    h.step(vec![]);
-
     // ---- rail: clicking the active view icon collapses the sidebar; clicking it again reopens ----
-    assert_eq!(h.app.left_view, crate::app::LeftView::Skills);
+    assert_eq!(h.app.left_view, LeftView::Skills);
     h.click(rail_x, rail_cy(0));
     assert!(!h.app.sidebar_open, "clicking the active view icon on the rail collapses the sidebar");
     h.click(rail_x, rail_cy(0));
     assert!(h.app.sidebar_open, "clicking the same rail icon again reopens the sidebar");
-    h.click(1065.0, 17.5); // titlebar PanelLeft toggle still collapses it too
+    h.click(1125.0, 17.5); // titlebar PanelLeft toggle still collapses it too
     assert!(!h.app.sidebar_open, "titlebar sidebar toggle collapses the sidebar");
-    h.click(1065.0, 17.5);
+    h.click(1125.0, 17.5);
     assert!(h.app.sidebar_open);
 
     // ---- collapsible settings cards (persisted titles) ----
@@ -360,17 +567,35 @@ fn headless_ui_flow() {
     h.app.settings_open = false;
     h.step(vec![]);
 
-    // ---- narrow layout: the rail stays pinned at the far left and opens the sidebar overlay ----
+    // ---- narrow layout: the rail stays pinned at the far left, opens the sidebar overlay,
+    //      and the trailing menus collapse into the `…` overflow ----
     h.screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
     h.app.sidebar_open = false;
     h.step(vec![]);
     h.step(vec![]);
+    let narrow_menus: Vec<Menu> = h.app.menu_title_rects.iter().map(|(m, _)| *m).collect();
+    assert_eq!(narrow_menus, vec![Menu::File, Menu::Edit, Menu::Run, Menu::Overflow], "narrow windows collapse the trailing menus into `…`");
     h.click(rail_x, rail_cy(2));
-    assert_eq!(h.app.left_view, crate::app::LeftView::Files, "narrow layout: the rail still switches views");
+    assert_eq!(h.app.left_view, LeftView::Files, "narrow layout: the rail still switches views");
     assert!(h.app.sidebar_open, "narrow layout: a rail icon opens the sidebar overlay next to the rail");
+    // The overflow menu lists Help and opens it.
+    let more_pt = h.menu_title(Menu::Overflow);
+    h.click(more_pt.x, more_pt.y);
+    assert_eq!(h.app.menu_open, Some(Menu::Overflow), "`…` opens the overflow menu");
+    assert_eq!(h.app.menu_item_hits.len(), 1, "only the hidden Help menu is in the overflow");
+    let item = h.app.menu_item_hits[0].1.center();
+    h.click(item.x, item.y);
+    assert_eq!(h.app.menu_open, Some(Menu::Help), "choosing Help in the overflow opens the Help menu");
+    let host_pt = h.menu_item(MenuAction::HostStatus);
+    h.click(host_pt.x, host_pt.y);
+    assert_eq!(h.app.dialog, Some(Dialog::HostStatus), "the overflow-opened Help menu runs its commands");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.dialog, None);
     h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
     h.step(vec![]);
     h.step(vec![]);
+    let wide_menus: Vec<Menu> = h.app.menu_title_rects.iter().map(|(m, _)| *m).collect();
+    assert_eq!(wide_menus, vec![Menu::File, Menu::Edit, Menu::Run, Menu::Help], "the full menu bar returns at 1280 px");
 
     // ---- close the workspace-tied background work quietly ----
     h.app.stop_session();

@@ -43,6 +43,9 @@ impl Tool for RevertTool {
             Err(e) => return ToolResult::error(&call.id, format!("revert failed: {e}")),
         };
         let path = ctx.resolve(&path_str);
+        if let Err(e) = ctx.reject_unsafe_write_path(&path) {
+            return ToolResult::error(&call.id, e);
+        }
         let old = std::fs::read_to_string(&path).unwrap_or_default();
         {
             let mut ledger = match ctx.ledger.lock() {
@@ -76,13 +79,7 @@ impl Tool for RevertTool {
             diff = diff.chars().take(MAX_REVERT_DIFF_CHARS).collect::<String>() + "\n...[diff truncated]";
             truncated = true;
         }
-        let mut result = ToolResult::ok(
-            &call.id,
-            format!(
-                "reverted {path_str} from snapshot {handle} ({} bytes)\n{diff}",
-                snapshot.len()
-            ),
-        );
+        let mut result = ToolResult::ok(&call.id, format!("reverted {path_str} from snapshot {handle} ({} bytes)\n{diff}", snapshot.len()));
         result.truncated = truncated;
         result
     }
@@ -110,22 +107,14 @@ mod tests {
         let (ctx, path) = setup("edit", "alpha\nbeta\n");
         let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
         ReadTool.execute(&read, &ctx).await;
-        let edit = ToolCall {
-            id: "e1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "beta", "new_string": "gamma"}),
-        };
+        let edit = ToolCall { id: "e1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "beta", "new_string": "gamma"}) };
         let res = EditTool.execute(&edit, &ctx).await;
         assert!(!res.status.is_error(), "{}", res.preview);
         let handle = res.artifact.clone().expect("edit must return a pre-image handle");
         assert!(res.preview.contains(&handle));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
 
-        let revert = ToolCall {
-            id: "v1".into(),
-            name: "revert".into(),
-            arguments: json!({"path": "file.txt", "handle": handle}),
-        };
+        let revert = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "file.txt", "handle": handle}) };
         let rr = RevertTool.execute(&revert, &ctx).await;
         assert!(!rr.status.is_error(), "{}", rr.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nbeta\n");
@@ -137,20 +126,12 @@ mod tests {
         let (ctx, path) = setup("write", "original\n");
         let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
         ReadTool.execute(&read, &ctx).await;
-        let write = ToolCall {
-            id: "w1".into(),
-            name: "write".into(),
-            arguments: json!({"path": "file.txt", "content": "replaced\n"}),
-        };
+        let write = ToolCall { id: "w1".into(), name: "write".into(), arguments: json!({"path": "file.txt", "content": "replaced\n"}) };
         let res = WriteTool.execute(&write, &ctx).await;
         assert!(!res.status.is_error(), "{}", res.preview);
         let handle = res.artifact.clone().expect("overwrite must return pre-image handle");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced\n");
-        let revert = ToolCall {
-            id: "v1".into(),
-            name: "revert".into(),
-            arguments: json!({"path": "file.txt", "handle": handle}),
-        };
+        let revert = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "file.txt", "handle": handle}) };
         let rr = RevertTool.execute(&revert, &ctx).await;
         assert!(!rr.status.is_error(), "{}", rr.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
@@ -159,11 +140,7 @@ mod tests {
     #[tokio::test]
     async fn new_file_has_no_preimage() {
         let (ctx, _path) = setup("new", "x\n");
-        let write = ToolCall {
-            id: "w1".into(),
-            name: "write".into(),
-            arguments: json!({"path": "created.txt", "content": "hello\n"}),
-        };
+        let write = ToolCall { id: "w1".into(), name: "write".into(), arguments: json!({"path": "created.txt", "content": "hello\n"}) };
         let res = WriteTool.execute(&write, &ctx).await;
         assert!(!res.status.is_error(), "{}", res.preview);
         assert!(res.artifact.is_none());

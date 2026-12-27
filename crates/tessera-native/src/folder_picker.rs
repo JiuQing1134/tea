@@ -3,7 +3,8 @@
 //! Windows uses the Vista+ `IFileOpenDialog` COM dialog in folder-pick mode
 //! (`FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR`),
 //! called through a small, dependency-free `raw-dylib` FFI binding (same style as
-//! `platform.rs`). Other platforms have no picker yet and return `None`.
+//! `platform.rs`). macOS uses AppleScript; Linux prefers `zenity`, then
+//! `kdialog`. All external commands receive argv values without a shell.
 
 use std::path::{Path, PathBuf};
 
@@ -16,14 +17,61 @@ pub fn pick_folder(initial: Option<&Path>) -> Option<PathBuf> {
     win32::pick_folder(initial)
 }
 
-/// Open the OS folder picker dialog and return the chosen folder, or `None` if cancelled
-/// (or unsupported on this platform). Blocking — call it from a background thread when
-/// driving a GUI.
-#[cfg(not(windows))]
-#[allow(dead_code)] // opened from UI event handlers; keeps the stub reachable until then
+/// Open the desktop folder picker and return the chosen folder, or `None` if
+/// the user cancelled or no supported picker is installed.
+#[cfg(target_os = "linux")]
+pub fn pick_folder(initial: Option<&Path>) -> Option<PathBuf> {
+    use std::process::Command;
+
+    let mut zenity = Command::new("zenity");
+    zenity.args(["--file-selection", "--directory"]);
+    if let Some(path) = initial.filter(|path| path.is_dir()) {
+        zenity.arg(format!("--filename={}/", path.display()));
+    }
+    if let Ok(output) = zenity.output() {
+        if output.status.success() {
+            return selected_path(output.stdout);
+        }
+        // Zenity uses exit status 1 for Cancel and 5 for timeout. Only try the
+        // KDE fallback when the executable did not start at all.
+        return None;
+    }
+
+    let mut kdialog = Command::new("kdialog");
+    kdialog.arg("--getexistingdirectory");
+    kdialog.arg(initial.filter(|path| path.is_dir()).unwrap_or_else(|| Path::new(".")));
+    let output = kdialog.output().ok()?;
+    output.status.success().then(|| selected_path(output.stdout)).flatten()
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_folder(initial: Option<&Path>) -> Option<PathBuf> {
+    use std::process::Command;
+
+    let prompt = "Choose a Tessera workspace";
+    let script = match initial.filter(|path| path.is_dir()) {
+        Some(path) => {
+            let quoted = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+            format!("POSIX path of (choose folder with prompt \"{prompt}\" default location POSIX file \"{quoted}\")")
+        }
+        None => format!("POSIX path of (choose folder with prompt \"{prompt}\")"),
+    };
+    let output = Command::new("osascript").args(["-e", &script]).output().ok()?;
+    output.status.success().then(|| selected_path(output.stdout)).flatten()
+}
+
+/// An explicitly unsupported Unix GUI still returns `None`; the path field in
+/// the workspace picker remains available.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn pick_folder(initial: Option<&Path>) -> Option<PathBuf> {
     let _ = initial;
     None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn selected_path(stdout: Vec<u8>) -> Option<PathBuf> {
+    let value = String::from_utf8_lossy(&stdout).trim().to_string();
+    (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
 #[cfg(windows)]
@@ -59,51 +107,25 @@ mod win32 {
     }
 
     /// `CLSID_FileOpenDialog` = {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}.
-    const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
-        data1: 0xDC1C_5A9C,
-        data2: 0xE88A,
-        data3: 0x4DDE,
-        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
-    };
+    const CLSID_FILE_OPEN_DIALOG: Guid = Guid { data1: 0xDC1C_5A9C, data2: 0xE88A, data3: 0x4DDE, data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7] };
 
     /// `IID_IFileOpenDialog` = {D57C7288-D4AD-4768-BE02-9D969532D960}.
-    const IID_IFILE_OPEN_DIALOG: Guid = Guid {
-        data1: 0xD57C_7288,
-        data2: 0xD4AD,
-        data3: 0x4768,
-        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
-    };
+    const IID_IFILE_OPEN_DIALOG: Guid = Guid { data1: 0xD57C_7288, data2: 0xD4AD, data3: 0x4768, data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60] };
 
     /// `IID_IShellItem` = {43826D1E-E718-42EE-BC55-A1E261C37BFE}.
-    const IID_ISHELL_ITEM: Guid = Guid {
-        data1: 0x4382_6D1E,
-        data2: 0xE718,
-        data3: 0x42EE,
-        data4: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE],
-    };
+    const IID_ISHELL_ITEM: Guid = Guid { data1: 0x4382_6D1E, data2: 0xE718, data3: 0x42EE, data4: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE] };
 
     #[link(name = "ole32", kind = "raw-dylib")]
     extern "system" {
         fn CoInitializeEx(reserved: *const c_void, co_init: u32) -> Hresult;
         fn CoUninitialize();
-        fn CoCreateInstance(
-            clsid: *const Guid,
-            outer: *mut c_void,
-            cls_context: u32,
-            riid: *const Guid,
-            out: *mut *mut c_void,
-        ) -> Hresult;
+        fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, cls_context: u32, riid: *const Guid, out: *mut *mut c_void) -> Hresult;
         fn CoTaskMemFree(pv: *const c_void);
     }
 
     #[link(name = "shell32", kind = "raw-dylib")]
     extern "system" {
-        fn SHCreateItemFromParsingName(
-            path: *const u16,
-            bind_ctx: *mut c_void,
-            riid: *const Guid,
-            out: *mut *mut c_void,
-        ) -> Hresult;
+        fn SHCreateItemFromParsingName(path: *const u16, bind_ctx: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> Hresult;
     }
 
     // COM vtable layouts. Unused slots are opaque placeholders so the offsets of the
@@ -267,13 +289,7 @@ mod win32 {
         // into a `PathBuf` and then freed with `CoTaskMemFree`.
         unsafe {
             let mut dialog: *mut c_void = std::ptr::null_mut();
-            let hr = CoCreateInstance(
-                &CLSID_FILE_OPEN_DIALOG,
-                std::ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IFILE_OPEN_DIALOG,
-                &mut dialog,
-            );
+            let hr = CoCreateInstance(&CLSID_FILE_OPEN_DIALOG, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_IFILE_OPEN_DIALOG, &mut dialog);
             if hr < 0 || dialog.is_null() {
                 return None;
             }
@@ -284,8 +300,7 @@ mod win32 {
             // folder to exist, and leave the host process's current directory untouched).
             let mut options: u32 = 0;
             if ((*vt).get_options)(dialog.0, &mut options) >= 0 {
-                let pick_folders =
-                    FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+                let pick_folders = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
                 ((*vt).set_options)(dialog.0, options | pick_folders);
             }
 
@@ -297,12 +312,7 @@ mod win32 {
             if let Some(dir) = initial {
                 let dir = wide_path(dir);
                 let mut folder: *mut c_void = std::ptr::null_mut();
-                let hr = SHCreateItemFromParsingName(
-                    dir.as_ptr(),
-                    std::ptr::null_mut(),
-                    &IID_ISHELL_ITEM,
-                    &mut folder,
-                );
+                let hr = SHCreateItemFromParsingName(dir.as_ptr(), std::ptr::null_mut(), &IID_ISHELL_ITEM, &mut folder);
                 if hr >= 0 && !folder.is_null() {
                     let folder = Com(folder);
                     ((*vt).set_folder)(dialog.0, folder.0);
@@ -325,9 +335,7 @@ mod win32 {
             let item = Com(item);
             let item_vt = vtable::<IShellItemVtbl>(item.0);
             let mut name: *mut u16 = std::ptr::null_mut();
-            if ((*item_vt).get_display_name)(item.0, SIGDN_FILESYSPATH, &mut name) < 0
-                || name.is_null()
-            {
+            if ((*item_vt).get_display_name)(item.0, SIGDN_FILESYSPATH, &mut name) < 0 || name.is_null() {
                 return None;
             }
             let picked = from_wide_null(name);
@@ -371,10 +379,7 @@ mod win32 {
             assert!(dir.is_absolute());
             assert!(dir.is_dir());
             assert!(!dir.to_string_lossy().starts_with(r"\\?\"));
-            assert_eq!(
-                dir,
-                strip_verbatim_prefix(&std::fs::canonicalize(&tmp).unwrap())
-            );
+            assert_eq!(dir, strip_verbatim_prefix(&std::fs::canonicalize(&tmp).unwrap()));
 
             // Relative paths resolve to an absolute directory.
             let dot = normalize_initial(Path::new(".")).expect("cwd exists");
@@ -389,18 +394,9 @@ mod win32 {
 
         #[test]
         fn strips_verbatim_prefixes() {
-            assert_eq!(
-                strip_verbatim_prefix(Path::new(r"\\?\C:\work\app")),
-                PathBuf::from(r"C:\work\app")
-            );
-            assert_eq!(
-                strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\dir")),
-                PathBuf::from(r"\\srv\share\dir")
-            );
-            assert_eq!(
-                strip_verbatim_prefix(Path::new(r"C:\already\plain")),
-                PathBuf::from(r"C:\already\plain")
-            );
+            assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\work\app")), PathBuf::from(r"C:\work\app"));
+            assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\dir")), PathBuf::from(r"\\srv\share\dir"));
+            assert_eq!(strip_verbatim_prefix(Path::new(r"C:\already\plain")), PathBuf::from(r"C:\already\plain"));
         }
 
         #[test]

@@ -17,6 +17,7 @@ pub mod shell;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,7 +89,10 @@ impl Decision {
 }
 
 pub struct PolicyEngine {
-    rules: Vec<Rule>,
+    /// Rules can be replaced live when the user revokes a persisted grant.
+    /// Keeping the lock here (rather than rebuilding the whole Runner) makes
+    /// revocation effective before the next tool call, even in an active turn.
+    rules: RwLock<Vec<Rule>>,
     /// Mode the engine was constructed with. Live switches go through
     /// [`PolicyEngine::set_mode`] and are observed by
     /// [`PolicyEngine::active_mode`]; this public field keeps the
@@ -134,12 +138,7 @@ fn rule_priority(effect: Effect, scope: Scope) -> u8 {
 
 impl PolicyEngine {
     pub fn new(workspace_root: impl Into<PathBuf>, mode: PolicyMode, rules: Vec<Rule>) -> Self {
-        Self {
-            rules,
-            mode,
-            live_mode: AtomicU8::new(mode_to_u8(mode)),
-            workspace_root: workspace_root.into(),
-        }
+        Self { rules: RwLock::new(rules), mode, live_mode: AtomicU8::new(mode_to_u8(mode)), workspace_root: workspace_root.into() }
     }
 
     /// Switch the mode enforced by all subsequent checks (live policy switch,
@@ -160,8 +159,15 @@ impl PolicyEngine {
         mode_from_u8(self.live_mode.load(Ordering::SeqCst))
     }
 
-    pub fn rules(&self) -> &[Rule] {
-        &self.rules
+    pub fn rules(&self) -> Vec<Rule> {
+        self.rules.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Atomically replace the configurable rule layer. Security is fail-closed
+    /// if a previous reader panicked while holding the lock: the recovered
+    /// value is still replaced before it can be used for another decision.
+    pub fn replace_rules(&self, rules: Vec<Rule>) {
+        *self.rules.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = rules;
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -201,10 +207,7 @@ impl PolicyEngine {
     /// same command in another.
     pub fn shell_resource(&self, command: &str, cwd: Option<&str>) -> String {
         match self.shell_cwd(cwd) {
-            Some(dir) => format!(
-                "{command} (cwd {})",
-                dir.to_string_lossy().replace('\\', "/")
-            ),
+            Some(dir) => format!("{command} (cwd {})", dir.to_string_lossy().replace('\\', "/")),
             None => command.to_string(),
         }
     }
@@ -217,41 +220,26 @@ impl PolicyEngine {
     }
 
     fn best(mut candidates: Vec<Candidate>) -> Decision {
-        candidates.sort_by(|a, b| b.priority.cmp(&a.priority));
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.priority));
         match candidates.into_iter().next() {
-            Some(c) => Decision {
-                effect: c.effect,
-                reason: c.reason,
-                matched_rule: c.rule,
-                rememberable: c.rememberable,
-            },
-            None => Decision {
-                effect: Effect::Ask,
-                reason: "no matching rule (fail-closed)".into(),
-                matched_rule: None,
-                rememberable: false,
-            },
+            Some(c) => Decision { effect: c.effect, reason: c.reason, matched_rule: c.rule, rememberable: c.rememberable },
+            None => Decision { effect: Effect::Ask, reason: "no matching rule (fail-closed)".into(), matched_rule: None, rememberable: false },
         }
     }
 
     fn rule_candidates(&self, action: &str, resource: &str) -> Vec<Candidate> {
-        self.rule_candidates_multi(action, &[resource.to_string()])
+        let rules = self.rules();
+        self.rule_candidates_multi(&rules, action, &[resource.to_string()])
     }
 
     /// Match rules against one or more resource representations. Path checks
     /// pass both the normalized absolute path and the workspace-relative path,
     /// so config rules can be written as `src/**` while persisted grants (which
     /// store the absolute path) still match exactly.
-    fn rule_candidates_multi(&self, action: &str, resources: &[String]) -> Vec<Candidate> {
+    fn rule_candidates_multi(&self, rules: &[Rule], action: &str, resources: &[String]) -> Vec<Candidate> {
         let mut out = Vec::new();
-        for (i, r) in self.rules.iter().enumerate() {
-            let resource_matches = resources.iter().any(|res| {
-                if r.exact {
-                    r.resource == *res
-                } else {
-                    glob_match(&r.resource, res)
-                }
-            });
+        for (i, r) in rules.iter().enumerate() {
+            let resource_matches = resources.iter().any(|res| if r.exact { r.resource == *res } else { glob_match(&r.resource, res) });
             if !action_matches(&r.action, action) || !resource_matches {
                 continue;
             }
@@ -267,10 +255,7 @@ impl PolicyEngine {
             out.push(Candidate {
                 priority,
                 effect: r.effect,
-                reason: r
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| format!("rule #{i} ({action} {display_res} -> {:?})", r.effect)),
+                reason: r.reason.clone().unwrap_or_else(|| format!("rule #{i} ({action} {display_res} -> {:?})", r.effect)),
                 rule: Some(i),
                 rememberable: true,
             });
@@ -290,22 +275,14 @@ impl PolicyEngine {
                 }
             }
             PolicyMode::WorkspaceWrite => {
-                if action.starts_with("fs.read") {
-                    Effect::Allow
-                } else if action.starts_with("fs.write") {
+                if action.starts_with("fs.read") || action.starts_with("fs.write") {
                     Effect::Allow
                 } else {
                     Effect::Ask
                 }
             }
         };
-        Candidate {
-            priority: 10,
-            effect,
-            reason: format!("mode default ({mode:?}) for {action}"),
-            rule: None,
-            rememberable: true,
-        }
+        Candidate { priority: 10, effect, reason: format!("mode default ({mode:?}) for {action}"), rule: None, rememberable: true }
     }
 
     /// Generic check for non-path resources (tools, MCP names, URLs, ...).
@@ -329,7 +306,8 @@ impl PolicyEngine {
                 resources.push(rel);
             }
         }
-        let mut cands = self.rule_candidates_multi(action, &resources);
+        let rules = self.rules();
+        let mut cands = self.rule_candidates_multi(&rules, action, &resources);
 
         let write_like = action.starts_with("fs.write") || action.starts_with("fs.delete");
         if self.active_mode() == PolicyMode::ReadOnly && write_like {
@@ -402,18 +380,16 @@ impl PolicyEngine {
         let eff_cwd = self.shell_cwd(cwd);
         let mut resources = vec![command.to_string()];
         if let Some(dir) = &eff_cwd {
-            resources.push(format!(
-                "{command} (cwd {})",
-                dir.to_string_lossy().replace('\\', "/")
-            ));
+            resources.push(format!("{command} (cwd {})", dir.to_string_lossy().replace('\\', "/")));
         }
-        let mut cands = self.rule_candidates_multi("shell.exec", &resources);
+        let rules = self.rules();
+        let mut cands = self.rule_candidates_multi(&rules, "shell.exec", &resources);
         if let Some(qualified) = resources.get(1).cloned() {
             // Persisted exact grants are bound to the cwd they were approved
             // for: a grant for the bare command (workspace root) or another
             // cwd must not match a cwd-specific request.
             cands.retain(|c| match c.rule {
-                Some(i) => !(self.rules[i].exact && self.rules[i].resource != qualified),
+                Some(i) => rules.get(i).is_none_or(|rule| !(rule.exact && rule.resource != qualified)),
                 None => true,
             });
         }
@@ -445,18 +421,23 @@ impl PolicyEngine {
         for f in &analysis.findings {
             let (priority, effect) = match f.kind {
                 FindingKind::Critical | FindingKind::Privileged => (80u8, Effect::Deny),
-                FindingKind::Destructive
-                | FindingKind::Irreversible
-                | FindingKind::Dynamic
-                | FindingKind::RedirectEscape
-                | FindingKind::Unparseable => (70u8, Effect::Ask),
+                FindingKind::Destructive | FindingKind::Irreversible | FindingKind::Dynamic | FindingKind::RedirectEscape | FindingKind::Unparseable => {
+                    (70u8, Effect::Ask)
+                }
             };
+            cands.push(Candidate { priority, effect, reason: f.detail.clone(), rule: None, rememberable: f.rememberable });
+        }
+        // These commands execute repository-controlled build scripts,
+        // proc-macros, tests, or generated binaries. A grant for "cargo test"
+        // would therefore remain valid after the repository changes what that
+        // command executes, so require a fresh one-time confirmation.
+        if self.active_mode() == PolicyMode::WorkspaceWrite && command_executes_repo_code(command) {
             cands.push(Candidate {
-                priority,
-                effect,
-                reason: f.detail.clone(),
+                priority: 70,
+                effect: Effect::Ask,
+                reason: "command executes repository-controlled build/test code; approval is one-time only".into(),
                 rule: None,
-                rememberable: f.rememberable,
+                rememberable: false,
             });
         }
         if let Some(dir) = &eff_cwd {
@@ -467,13 +448,7 @@ impl PolicyEngine {
                     PolicyMode::ReadOnly => (80u8, Effect::Deny),
                     PolicyMode::WorkspaceWrite | PolicyMode::FullAccess => (76u8, Effect::Ask),
                 };
-                cands.push(Candidate {
-                    priority,
-                    effect,
-                    reason: format!("shell cwd escapes workspace: {resource}"),
-                    rule: None,
-                    rememberable: false,
-                });
+                cands.push(Candidate { priority, effect, reason: format!("shell cwd escapes workspace: {resource}"), rule: None, rememberable: false });
             }
         }
         // Built-in allowlist for standard read-only / dev commands in
@@ -484,10 +459,7 @@ impl PolicyEngine {
         // beats the mode default (10, Ask) but stays below every config rule
         // and built-in ask/deny (>= 60/70/80), so explicit rules and risky
         // findings still win. ReadOnly keeps its deny-by-default behavior.
-        if self.active_mode() == PolicyMode::WorkspaceWrite
-            && analysis.findings.is_empty()
-            && is_builtin_safe_command(command, &self.workspace_root)
-        {
+        if self.active_mode() == PolicyMode::WorkspaceWrite && analysis.findings.is_empty() && is_builtin_safe_command(command, &self.workspace_root) {
             cands.push(Candidate {
                 priority: 20,
                 effect: Effect::Allow,
@@ -537,7 +509,7 @@ fn is_simple_shell_command(command: &str) -> bool {
     if quote.is_some() {
         return false;
     }
-    let first = command.trim().split_whitespace().next().unwrap_or("");
+    let first = command.split_whitespace().next().unwrap_or("");
     if first.is_empty() || first.contains('=') {
         return false;
     }
@@ -590,10 +562,7 @@ fn split_simple_tokens(command: &str) -> Vec<String> {
 
 /// `dir /s /b`-style cmd switches (`/x`, `/xy`).
 fn is_cmd_switch(arg: &str) -> bool {
-    arg.len() <= 3
-        && arg.starts_with('/')
-        && arg.len() > 1
-        && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+    arg.len() <= 3 && arg.starts_with('/') && arg.len() > 1 && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
 }
 
 /// True when every path-like argument (including `--flag=value` values and
@@ -619,10 +588,7 @@ fn args_stay_in_workspace(program: &str, args: &[String], root: &Path) -> bool {
                 continue;
             }
             let has_parent = Path::new(raw).components().any(|c| matches!(c, Component::ParentDir));
-            let rooted = raw.starts_with('/')
-                || raw.starts_with('\\')
-                || raw.starts_with('~')
-                || raw.chars().nth(1) == Some(':');
+            let rooted = raw.starts_with('/') || raw.starts_with('\\') || raw.starts_with('~') || raw.chars().nth(1) == Some(':');
             if !has_parent && !rooted {
                 continue;
             }
@@ -663,23 +629,17 @@ fn is_builtin_safe_command(command: &str, root: &Path) -> bool {
     let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let sub = lower.first().map(String::as_str).unwrap_or("");
     let allowed = match program.as_str() {
-        // Standard Cargo dev loop. `publish`/`install` are excluded (and
-        // `publish` is already flagged Irreversible by `ShellAnalysis`).
-        "cargo" => matches!(
-            sub,
-            "test" | "check" | "build" | "clippy" | "fmt" | "metadata" | "tree" | "bench" | "doc" | "nextest"
-        ),
+        // Only commands that inspect Cargo metadata are safe without approval.
+        // Build/test/lint commands execute repository-controlled build scripts,
+        // proc-macros, conftest hooks, or test binaries and therefore remain Ask
+        // in WorkspaceWrite unless the user supplies an exact rule.
+        "cargo" => matches!(sub, "metadata" | "tree"),
         // Read-only inspection commands.
         "ls" | "dir" | "pwd" | "cat" | "type" | "head" | "tail" | "wc" | "grep" => true,
         // `rg --pre <cmd>` runs an arbitrary preprocessor.
         "rg" => !lower.iter().any(|a| a == "--pre" || a.starts_with("--pre=")),
         // `find -delete` / `-exec*` / `-ok*` / output flags perform side effects.
-        "find" => !lower.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls"
-            )
-        }),
+        "find" => !lower.iter().any(|a| matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls")),
         "git" => match sub {
             // `git branch` may only list/inspect: no positional args (branch
             // creation) and only read-only flags (`-d/-D/-m/-M/-c/-f` etc. excluded).
@@ -706,13 +666,9 @@ fn is_builtin_safe_command(command: &str, root: &Path) -> bool {
             // Read-only git inspection. `-c` / `--config*` can inject config
             // (pager, external diff, ssh commands); `--output` writes files;
             // `--ext-diff` / `--exec*` run external programs.
-            "status" | "diff" | "log" | "show" | "rev-parse" => !lower.iter().any(|a| {
-                a == "-c"
-                    || a.starts_with("--config")
-                    || a.starts_with("--output")
-                    || a == "--ext-diff"
-                    || a.starts_with("--exec")
-            }),
+            "status" | "diff" | "log" | "show" | "rev-parse" => {
+                !lower.iter().any(|a| a == "-c" || a.starts_with("--config") || a.starts_with("--output") || a == "--ext-diff" || a.starts_with("--exec"))
+            }
             _ => false,
         },
         _ => false,
@@ -720,11 +676,26 @@ fn is_builtin_safe_command(command: &str, root: &Path) -> bool {
     allowed && args_stay_in_workspace(&program, args, root)
 }
 
+fn command_executes_repo_code(command: &str) -> bool {
+    if !is_simple_shell_command(command) {
+        return false;
+    }
+    let tokens = split_simple_tokens(command);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if first.contains('/') || first.contains('\\') {
+        return false;
+    }
+    let lower_first = first.to_ascii_lowercase();
+    let program = lower_first.strip_suffix(".exe").unwrap_or(&lower_first);
+    let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    matches!((program, sub.as_str()), ("cargo", "test" | "check" | "build" | "clippy" | "bench" | "doc" | "nextest" | "run"))
+}
+
 /// Extract the redirect target from a `ShellAnalysis` RedirectEscape detail.
 fn redirect_detail_target(detail: &str) -> Option<&str> {
-    detail
-        .strip_prefix("output redirection escapes the workspace: ")
-        .or_else(|| detail.strip_prefix("output redirection targets a protected path: "))
+    detail.strip_prefix("output redirection escapes the workspace: ").or_else(|| detail.strip_prefix("output redirection targets a protected path: "))
 }
 
 /// Absolute (rooted / drive-prefixed) redirect target: its resolution does not
@@ -732,21 +703,13 @@ fn redirect_detail_target(detail: &str) -> Option<&str> {
 /// checked it.
 fn is_absolute_redirect_target(target: &str) -> bool {
     let p = Path::new(target);
-    p.is_absolute()
-        || matches!(
-            p.components().next(),
-            Some(Component::Prefix(_)) | Some(Component::RootDir)
-        )
+    p.is_absolute() || matches!(p.components().next(), Some(Component::Prefix(_)) | Some(Component::RootDir))
 }
 
 /// Files that look like tests or assertions (edits to them need approval).
 fn is_test_file(target: &Path, root: &Path) -> bool {
     let rel = target.strip_prefix(root).unwrap_or(target);
-    let parts: Vec<String> = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .map(|s| s.to_lowercase())
-        .collect();
+    let parts: Vec<String> = rel.components().filter_map(|c| c.as_os_str().to_str()).map(|s| s.to_lowercase()).collect();
     if parts.is_empty() {
         return false;
     }
@@ -805,36 +768,57 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 /// Lexically normalize a path: resolve `.` and `..`; canonicalize the longest
 /// existing prefix when possible so symlinks do not hide escapes.
 pub fn normalize_path(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
-    };
-    if let Ok(canon) = std::fs::canonicalize(&abs) {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path) };
+    normalize_path_best_effort(&abs, 0)
+}
+
+/// Resolve as much of `abs` as the filesystem allows. Unlike a plain
+/// `canonicalize`, a dangling symlink is followed through `read_link` even
+/// though its target does not exist; this is what prevents
+/// `workspace/dangling -> /outside/new-file` from being misclassified as inside.
+fn normalize_path_best_effort(abs: &Path, symlink_depth: usize) -> PathBuf {
+    if symlink_depth > 16 {
+        return PathBuf::from("__tessera_unresolved_symlink_loop__");
+    }
+    if let Ok(canon) = std::fs::canonicalize(abs) {
         return strip_verbatim(canon);
     }
-    // Canonicalize nearest existing ancestor, then re-append the remainder.
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
+    let mut cur = abs;
     loop {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        match cur.parent() {
-            Some(parent) => {
-                if let Ok(canon) = std::fs::canonicalize(parent) {
+        match std::fs::symlink_metadata(cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Ok(target) = std::fs::read_link(cur) else {
+                    return PathBuf::from("__tessera_unresolved_symlink__");
+                };
+                let mut resolved = if target.is_absolute() { target } else { cur.parent().unwrap_or_else(|| Path::new(".")).join(target) };
+                for part in tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return normalize_path_best_effort(&clean_lexical(&resolved), symlink_depth + 1);
+            }
+            Ok(_) => {
+                if let Ok(canon) = std::fs::canonicalize(cur) {
                     let mut base = strip_verbatim(canon);
                     for part in tail.iter().rev() {
                         base.push(part);
                     }
                     return clean_lexical(&base);
                 }
-                cur = parent;
+                return clean_lexical(abs);
             }
-            None => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cur.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => return clean_lexical(abs),
+                }
+            }
+            Err(_) => return clean_lexical(abs),
         }
     }
-    clean_lexical(&abs)
 }
 
 fn strip_verbatim(p: PathBuf) -> PathBuf {
@@ -902,10 +886,7 @@ mod tests {
         let engine = PolicyEngine::new(
             &root,
             PolicyMode::FullAccess,
-            vec![
-                rule("shell.exec", "*", Effect::Allow, Scope::User),
-                rule("shell.exec", "*", Effect::Deny, Scope::Managed),
-            ],
+            vec![rule("shell.exec", "*", Effect::Allow, Scope::User), rule("shell.exec", "*", Effect::Deny, Scope::Managed)],
         );
         let d = engine.check_shell("echo hi");
         assert_eq!(d.effect, Effect::Deny);
@@ -918,10 +899,7 @@ mod tests {
         let engine = PolicyEngine::new(
             "/nonexistent",
             PolicyMode::FullAccess,
-            vec![
-                rule("mcp.call", "web/*", Effect::Allow, Scope::Project),
-                rule("mcp.call", "web/delete", Effect::Ask, Scope::Project),
-            ],
+            vec![rule("mcp.call", "web/*", Effect::Allow, Scope::Project), rule("mcp.call", "web/delete", Effect::Ask, Scope::Project)],
         );
         assert_eq!(engine.check("mcp.call", "web/get").effect, Effect::Allow);
         assert_eq!(engine.check("mcp.call", "web/delete").effect, Effect::Ask);
@@ -941,11 +919,7 @@ mod tests {
         assert_eq!(ro.check("tool.debug", "debug").effect, Effect::Deny);
         let fa = PolicyEngine::new(&root, PolicyMode::FullAccess, vec![]);
         assert_eq!(fa.check("tool.debug", "debug").effect, Effect::Allow);
-        let allowed = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![rule("tool.debug", "*", Effect::Allow, Scope::User)],
-        );
+        let allowed = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![rule("tool.debug", "*", Effect::Allow, Scope::User)]);
         assert_eq!(allowed.check("tool.debug", "debug").effect, Effect::Allow);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -964,7 +938,9 @@ mod tests {
         assert_eq!(write_mode.check_path("fs.read", &outside).effect, Effect::Ask);
         assert_eq!(write_mode.check_path("fs.write", &git_file).effect, Effect::Ask);
         assert_eq!(write_mode.check_path("fs.read", &env_file).effect, Effect::Ask);
-        assert_eq!(write_mode.check_shell("cargo test").effect, Effect::Allow, "built-in safe dev allowlist");
+        let cargo_test = write_mode.check_shell("cargo test");
+        assert_eq!(cargo_test.effect, Effect::Ask, "repo build/test code needs approval");
+        assert!(!cargo_test.rememberable, "a grant must not survive repository code changes");
         assert_eq!(write_mode.check_shell("python x.py").effect, Effect::Ask, "unknown programs still ask");
         assert_eq!(write_mode.check_shell("curl https://example.com").effect, Effect::Ask, "network tools still ask");
         assert_eq!(write_mode.check_path("fs.delete", &inside).effect, Effect::Ask);
@@ -980,6 +956,25 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_resolved_outside_for_write_policy() {
+        let root = ws("dangling_symlink");
+        let outside = root.parent().unwrap().join(format!("tessera_dangling_target_{}.txt", std::process::id()));
+        let _ = fs::remove_file(&outside);
+        let link = root.join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let normalized = normalize_path(&link);
+        assert!(!normalized.starts_with(normalize_path(&root)), "{normalized:?}");
+        assert_eq!(clean_lexical(&outside), normalized);
+        let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        assert_eq!(ww.check_path("fs.write", &link).effect, Effect::Deny);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&outside);
+    }
+
     #[test]
     fn shell_danger_patterns_and_rule_override() {
         let root = ws("shell");
@@ -990,19 +985,13 @@ mod tests {
         assert_eq!(engine.check_shell("echo $(whoami)").effect, Effect::Ask);
         assert_eq!(engine.check_shell("echo hi | grep hi").effect, Effect::Allow);
 
-        let ws_mode = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![rule("shell.exec", "cargo *", Effect::Allow, Scope::Project)],
-        );
-        assert_eq!(ws_mode.check_shell("cargo test").effect, Effect::Allow);
+        let ws_mode = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![rule("shell.exec", "cargo *", Effect::Allow, Scope::Project)]);
+        assert_eq!(ws_mode.check_shell("cargo test").effect, Effect::Ask);
         assert_eq!(ws_mode.check_shell("python x.py").effect, Effect::Ask);
+        let exact = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![exact_rule("shell.exec", "cargo test", Effect::Allow)]);
+        assert_eq!(exact.check_shell("cargo test").effect, Effect::Allow);
         // An allow rule cannot override the destructive-command protection.
-        let ws_allow_rm = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![rule("shell.exec", "rm *", Effect::Allow, Scope::Project)],
-        );
+        let ws_allow_rm = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![rule("shell.exec", "rm *", Effect::Allow, Scope::Project)]);
         assert_eq!(ws_allow_rm.check_shell("rm -rf build").effect, Effect::Ask);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1056,11 +1045,7 @@ mod tests {
         }
 
         // Rules cannot turn a built-in non-rememberable ask into a silent allow.
-        let allow_all = PolicyEngine::new(
-            &root,
-            PolicyMode::FullAccess,
-            vec![rule("shell.exec", "*", Effect::Allow, Scope::User)],
-        );
+        let allow_all = PolicyEngine::new(&root, PolicyMode::FullAccess, vec![rule("shell.exec", "*", Effect::Allow, Scope::User)]);
         let d = allow_all.check_shell("echo $(whoami)");
         assert_eq!(d.effect, Effect::Ask);
         assert!(!d.rememberable);
@@ -1096,11 +1081,7 @@ mod tests {
         assert_eq!(full.check_path("fs.write", &root.join("src").join("latest.rs")).effect, Effect::Allow);
 
         // A user allow rule (priority 60) cannot silently allow test edits (Ask 70).
-        let allow_tests = PolicyEngine::new(
-            &root,
-            PolicyMode::FullAccess,
-            vec![rule("fs.write", "tests/*", Effect::Allow, Scope::User)],
-        );
+        let allow_tests = PolicyEngine::new(&root, PolicyMode::FullAccess, vec![rule("fs.write", "tests/*", Effect::Allow, Scope::User)]);
         assert_eq!(allow_tests.check_path("fs.write", &tests_dir_file).effect, Effect::Ask);
 
         // WorkspaceWrite: normal writes allowed, test writes ask.
@@ -1125,11 +1106,7 @@ mod tests {
     fn exact_rules_never_glob_and_grant_outranks_builtin_ask_not_deny() {
         let root = ws("exact");
         // Exact allow only matches the identical resource string.
-        let e = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![exact_rule("shell.exec", "python train.py --fast", Effect::Allow)],
-        );
+        let e = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![exact_rule("shell.exec", "python train.py --fast", Effect::Allow)]);
         assert_eq!(e.check_shell("python train.py --fast").effect, Effect::Allow);
         assert_eq!(e.check_shell("python train.py --fast --more").effect, Effect::Ask);
         assert_eq!(e.check_shell("cargo publish").effect, Effect::Ask);
@@ -1166,6 +1143,18 @@ mod tests {
     }
 
     #[test]
+    fn replacing_rules_revokes_a_live_exact_grant() {
+        let root = ws("live_revoke");
+        let target = root.join("tests/revoked.rs");
+        let granted = normalize_path(&target).to_string_lossy().replace('\\', "/");
+        let engine = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![exact_rule("fs.write", &granted, Effect::Allow)]);
+        assert_eq!(engine.check_path("fs.write", &target).effect, Effect::Allow);
+
+        engine.replace_rules(Vec::new());
+        assert_eq!(engine.check_path("fs.write", &target).effect, Effect::Ask, "a revoked exact grant must no longer outrank the protected test-file check");
+    }
+
+    #[test]
     fn path_rules_match_workspace_relative_globs_and_exact_absolute_grants() {
         let root = ws("rel_rules");
         std::fs::create_dir_all(root.join("tests")).unwrap();
@@ -1174,10 +1163,7 @@ mod tests {
         let engine = PolicyEngine::new(
             &root,
             PolicyMode::FullAccess,
-            vec![
-                rule("fs.write", "docs/**", Effect::Deny, Scope::Project),
-                exact_rule("fs.write", &abs_test, Effect::Allow),
-            ],
+            vec![rule("fs.write", "docs/**", Effect::Deny, Scope::Project), exact_rule("fs.write", &abs_test, Effect::Allow)],
         );
         // Relative glob deny applies to workspace paths under docs/.
         let d_docs = engine.check_path("fs.write", &root.join("docs/a.md"));
@@ -1200,10 +1186,7 @@ mod tests {
     #[test]
     fn shell_cwd_outside_workspace_asks_or_denies_and_never_allows() {
         let root = ws("shell_cwd_outside");
-        let outside = root
-            .parent()
-            .unwrap()
-            .join(format!("tessera_shell_cwd_outside_{}", std::process::id()));
+        let outside = root.parent().unwrap().join(format!("tessera_shell_cwd_outside_{}", std::process::id()));
         let _ = fs::remove_dir_all(&outside);
         fs::create_dir_all(&outside).unwrap();
         fs::create_dir_all(root.join("sub")).unwrap();
@@ -1225,19 +1208,11 @@ mod tests {
         assert_eq!(d.effect, Effect::Ask, "{d:?}");
         assert!(!d.rememberable);
         // A config allow rule or a root-scoped exact grant cannot bypass it.
-        let allow_all = PolicyEngine::new(
-            &root,
-            PolicyMode::FullAccess,
-            vec![rule("shell.exec", "*", Effect::Allow, Scope::User)],
-        );
+        let allow_all = PolicyEngine::new(&root, PolicyMode::FullAccess, vec![rule("shell.exec", "*", Effect::Allow, Scope::User)]);
         let d = allow_all.check_shell_in_dir("echo hi", Some(&outside_s));
         assert_eq!(d.effect, Effect::Ask, "{d:?}");
         assert!(!d.rememberable);
-        let exact_root = PolicyEngine::new(
-            &root,
-            PolicyMode::FullAccess,
-            vec![exact_rule("shell.exec", "echo hi", Effect::Allow)],
-        );
+        let exact_root = PolicyEngine::new(&root, PolicyMode::FullAccess, vec![exact_rule("shell.exec", "echo hi", Effect::Allow)]);
         let d = exact_root.check_shell_in_dir("echo hi", Some(&outside_s));
         assert_eq!(d.effect, Effect::Ask, "{d:?}");
 
@@ -1249,18 +1224,11 @@ mod tests {
         assert_eq!(fa.check_shell_in_dir("echo hi", Some("sub")).effect, Effect::Allow);
         assert_eq!(fa.check_shell_in_dir("echo hi", Some(".")).effect, Effect::Allow);
         assert_eq!(fa.check_shell("echo hi").effect, Effect::Allow);
-        let ww_allow = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![rule("shell.exec", "cargo *", Effect::Allow, Scope::Project)],
-        );
-        assert_eq!(ww_allow.check_shell_in_dir("cargo test", Some("sub")).effect, Effect::Allow);
+        let ww_allow = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![rule("shell.exec", "cargo *", Effect::Allow, Scope::Project)]);
+        assert_eq!(ww_allow.check_shell_in_dir("cargo test", Some("sub")).effect, Effect::Ask);
         assert_eq!(ww.check_shell_in_dir("python x.py", Some("sub")).effect, Effect::Ask);
-        assert_eq!(
-            ww.check_shell_in_dir("cargo test", Some("sub")).effect,
-            Effect::Allow,
-            "an in-workspace cwd keeps the built-in safe-command allowlist"
-        );
+        assert_eq!(ww.check_shell_in_dir("cargo metadata", Some("sub")).effect, Effect::Allow);
+        assert_eq!(ww.check_shell_in_dir("cargo test", Some("sub")).effect, Effect::Ask);
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1289,10 +1257,7 @@ mod tests {
         assert_eq!(d.effect, Effect::Allow, "absolute workspace target must stay allowed: {d:?}");
 
         // Absolute target outside the workspace is still flagged.
-        let outside = root
-            .parent()
-            .unwrap()
-            .join(format!("tessera_redirect_out_{}.txt", std::process::id()));
+        let outside = root.parent().unwrap().join(format!("tessera_redirect_out_{}.txt", std::process::id()));
         let cmd = format!("echo hi > \"{}\"", outside.display());
         let d = full.check_shell_in_dir(&cmd, Some("sub"));
         assert_eq!(d.effect, Effect::Ask, "{d:?}");
@@ -1313,32 +1278,16 @@ mod tests {
             let dir = normalize_path(&root.join("a")).to_string_lossy().replace('\\', "/");
             format!("echo ok (cwd {dir})")
         };
-        let e = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![exact_rule("shell.exec", &qualified_a, Effect::Allow)],
-        );
+        let e = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![exact_rule("shell.exec", &qualified_a, Effect::Allow)]);
         assert_eq!(e.shell_resource("echo ok", Some("a")), qualified_a);
         assert_eq!(e.shell_resource("echo ok", None), "echo ok");
         assert_eq!(e.shell_resource("echo ok", Some(".")), "echo ok");
         assert_eq!(e.check_shell_in_dir("echo ok", Some("a")).effect, Effect::Allow);
-        assert_eq!(
-            e.check_shell_in_dir("echo ok", Some("b")).effect,
-            Effect::Ask,
-            "a grant for cwd a must not apply to cwd b"
-        );
-        assert_eq!(
-            e.check_shell_in_dir("echo ok", None).effect,
-            Effect::Ask,
-            "a grant for cwd a must not apply at the workspace root"
-        );
+        assert_eq!(e.check_shell_in_dir("echo ok", Some("b")).effect, Effect::Ask, "a grant for cwd a must not apply to cwd b");
+        assert_eq!(e.check_shell_in_dir("echo ok", None).effect, Effect::Ask, "a grant for cwd a must not apply at the workspace root");
 
         // A grant for the bare (root) command does not apply in a subdirectory.
-        let e_root = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![exact_rule("shell.exec", "echo ok", Effect::Allow)],
-        );
+        let e_root = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![exact_rule("shell.exec", "echo ok", Effect::Allow)]);
         assert_eq!(e_root.check_shell_in_dir("echo ok", None).effect, Effect::Allow);
         assert_eq!(e_root.check_shell_in_dir("echo ok", Some("a")).effect, Effect::Ask);
         let _ = fs::remove_dir_all(&root);
@@ -1350,12 +1299,6 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
         for cmd in [
-            "cargo test",
-            "cargo test --workspace --all-targets",
-            "cargo check",
-            "cargo build --release",
-            "cargo clippy --all-targets",
-            "cargo fmt --check",
             "cargo metadata --no-deps",
             "cargo tree",
             "ls",
@@ -1389,8 +1332,13 @@ mod tests {
             assert_eq!(d.effect, Effect::Allow, "{cmd}: {d:?}");
             assert!(d.rememberable, "{cmd}: {d:?}");
         }
+        for cmd in ["cargo test", "cargo test --workspace --all-targets", "cargo check", "cargo build --release", "cargo clippy --all-targets", "cargo run"] {
+            let d = ww.check_shell(cmd);
+            assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
+            assert!(!d.rememberable, "{cmd} must be a one-time approval: {d:?}");
+        }
         // Subdirectory cwd inside the workspace still allows the safe list.
-        let d = ww.check_shell_in_dir("cargo test", Some("src"));
+        let d = ww.check_shell_in_dir("cargo metadata", Some("src"));
         assert_eq!(d.effect, Effect::Allow, "{d:?}");
         // ReadOnly keeps denying shell commands (no allowlist there).
         let ro = PolicyEngine::new(&root, PolicyMode::ReadOnly, vec![]);
@@ -1464,11 +1412,7 @@ mod tests {
             assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
         }
         // An explicit user Ask/Deny rule still outranks the built-in allow.
-        let ask_rule = PolicyEngine::new(
-            &root,
-            PolicyMode::WorkspaceWrite,
-            vec![rule("shell.exec", "cargo *", Effect::Ask, Scope::User)],
-        );
+        let ask_rule = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![rule("shell.exec", "cargo *", Effect::Ask, Scope::User)]);
         assert_eq!(ask_rule.check_shell("cargo test").effect, Effect::Ask);
         // A shell cwd escaping the workspace still asks even for allowlisted commands.
         let parent = root.parent().unwrap().to_string_lossy().to_string();

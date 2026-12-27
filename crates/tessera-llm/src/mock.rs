@@ -28,24 +28,12 @@ impl MockProvider {
     }
 
     pub fn tool_call(id: &str, name: &str, args: serde_json::Value) -> Vec<StreamEvent> {
-        vec![
-            StreamEvent::tool_call_done(id, name, args),
-            StreamEvent::finish(FinishReason::ToolCalls),
-        ]
+        vec![StreamEvent::tool_call_done(id, name, args), StreamEvent::finish(FinishReason::ToolCalls)]
     }
 
     /// Tool call accompanied by assistant text (for repeated-output / mixed turn tests).
-    pub fn tool_call_with_text(
-        id: &str,
-        name: &str,
-        args: serde_json::Value,
-        text: &str,
-    ) -> Vec<StreamEvent> {
-        vec![
-            StreamEvent::text(text),
-            StreamEvent::tool_call_done(id, name, args),
-            StreamEvent::finish(FinishReason::ToolCalls),
-        ]
+    pub fn tool_call_with_text(id: &str, name: &str, args: serde_json::Value, text: &str) -> Vec<StreamEvent> {
+        vec![StreamEvent::text(text), StreamEvent::tool_call_done(id, name, args), StreamEvent::finish(FinishReason::ToolCalls)]
     }
 }
 
@@ -56,12 +44,7 @@ impl Provider for MockProvider {
             return Err(crate::cancelled_error());
         }
         self.requests.lock().unwrap().push(req);
-        let events = self
-            .script
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| MockProvider::text("mock done"));
+        let events = self.script.lock().unwrap().pop_front().unwrap_or_else(|| MockProvider::text("mock done"));
         Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
     }
 
@@ -77,13 +60,7 @@ mod tests {
     #[tokio::test]
     async fn yields_scripted_turns() {
         let p = MockProvider::new(vec![MockProvider::text("first"), MockProvider::text("second")]);
-        let req = ModelRequest {
-            model: "mock".into(),
-            messages: vec![],
-            tools: vec![],
-            max_output_tokens: None,
-            temperature: None,
-        };
+        let req = ModelRequest { model: "mock".into(), messages: vec![], tools: vec![], max_output_tokens: None, temperature: None };
         for expected in ["first", "second"] {
             let mut s = p.stream(req.clone(), CancellationToken::new()).await.unwrap();
             let ev = futures_util::StreamExt::next(&mut s).await.unwrap().unwrap();

@@ -2,12 +2,14 @@
 //! cards, plan, notices, streaming), composer with its popovers (workspace, context,
 //! model picker).
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
+};
 use serde_json::Value;
 
 use crate::app::{ComposerMode, ItemDraft, NativeApp, SettingsPage, TabKind};
-use crate::icons::{self, Icon};
 use crate::i18n::{t, tv};
+use crate::icons::{self, Icon};
 use crate::state::{ChatState, Item, NoticeLevel};
 use crate::theme::Palette;
 use crate::ui::{alpha, btn_colors, Btn};
@@ -43,7 +45,6 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let is_file = active_tab.as_ref().map(|t| t.kind == TabKind::File).unwrap_or(false);
     let title = match &active_tab {
         Some(t) if t.kind == TabKind::File => t.title.clone(),
-        Some(t) if t.kind == TabKind::Terminal => crate::i18n::t("Terminal"),
         _ => {
             if app.state.connection == crate::state::Connection::Connected {
                 t("Chat")
@@ -61,13 +62,20 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         if let Some(sid) = app.state.session_id.clone() {
             if app.state.connection == crate::state::Connection::Connected {
                 let short = crate::ui::short_id(&sid, 16);
-                let (cwr, _) = ui.painter().layout_no_wrap(short.clone(), FontId::monospace(10.5), pal.text_2).size().into();
+                let (cwr, _) = ui.painter().layout_no_wrap(short.clone(), FontId::monospace(11.0), pal.text_2).size().into();
                 let cr = Rect::from_min_size(pos2(x, cy - 11.0), vec2(cwr + 16.0, 22.0));
                 let resp = ui.interact(cr, ui.id().with("sid-chip"), Sense::click());
+                crate::ui::accessible_button(&resp, t("Copy session id"));
                 let bg = if resp.hovered() { pal.primary_soft } else { alpha(pal.surface, 180) };
                 ui.painter().rect_filled(cr, CornerRadius::same(255), bg);
                 ui.painter().rect_stroke(cr, CornerRadius::same(255), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-                ui.painter().text(cr.center(), Align2::CENTER_CENTER, &short, FontId::monospace(10.5), if resp.hovered() { pal.primary_ink } else { pal.text_2 });
+                ui.painter().text(
+                    cr.center(),
+                    Align2::CENTER_CENTER,
+                    &short,
+                    FontId::monospace(11.0),
+                    if resp.hovered() { pal.primary_ink } else { pal.text_2 },
+                );
                 let resp = resp.on_hover_text(t("Copy session id"));
                 if resp.clicked() {
                     app.copy_text(ctx, &sid);
@@ -83,24 +91,13 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let mut close_id: Option<String> = None;
     let tab_font = FontId::proportional(12.5);
     for tab in &tabs {
-        let label = if tab.kind == TabKind::Agent {
-            t("Chat")
-        } else if tab.kind == TabKind::Terminal {
-            t("Terminal")
-        } else {
-            tab.title.clone()
-        };
+        let label = if tab.kind == TabKind::Agent { t("Chat") } else { tab.title.clone() };
         let marker_w = match tab.kind {
             TabKind::Agent => 8.0,
-            TabKind::Terminal => 14.0,
             TabKind::File => 24.0,
         };
         let has_close = tab.kind != TabKind::Agent;
-        let dirty = tab
-            .path
-            .as_ref()
-            .map(|p| app.files.get(p).map(|b| b.dirty).unwrap_or(false))
-            .unwrap_or(false);
+        let dirty = tab.path.as_ref().map(|p| app.files.get(p).map(|b| b.dirty).unwrap_or(false)).unwrap_or(false);
         // Measure the (truncated) title so the dirty dot / close button never overlap it.
         let mut shown = crate::ui::truncate(&label, 24);
         let mut text_w = ui.painter().layout_no_wrap(shown.clone(), tab_font.clone(), pal.text).size().x;
@@ -116,6 +113,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         }
         let active = app.active_tab == tab.id;
         let resp = ui.interact(tr, ui.id().with(("tab", &tab.id)), Sense::click());
+        crate::ui::accessible_button(&resp, format!("{} {label}", t("Switch to")));
         let fill = if active {
             pal.surface
         } else if resp.hovered() {
@@ -135,9 +133,6 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             TabKind::Agent => {
                 ui.painter().circle_filled(mc, 4.0, pal.primary);
             }
-            TabKind::Terminal => {
-                icons::draw(ui.painter(), Rect::from_center_size(mc, vec2(14.0, 14.0)), Icon::Terminal, pal.primary_ink);
-            }
             TabKind::File => {
                 let ext: String = tab.title.rsplit('.').next().unwrap_or("").chars().take(4).collect::<String>().to_ascii_uppercase();
                 let chip = Rect::from_center_size(mc, vec2(24.0, 15.0));
@@ -154,6 +149,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             }
             let cr = Rect::from_center_size(pos2(tr.right() - 6.0 - 9.0, cy), vec2(18.0, 18.0));
             let cresp = ui.interact(cr, ui.id().with(("tab-close", &tab.id)), Sense::click());
+            crate::ui::accessible_button(&cresp, format!("{} {label}", t("Close")));
             if cresp.hovered() {
                 ui.painter().rect_filled(cr, CornerRadius::same(6), pal.surface_3);
             }
@@ -178,9 +174,11 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     {
         let r = Rect::from_center_size(pos2(rx - 13.0, cy), vec2(28.0, 28.0));
         let resp = ui.interact(r, ui.id().with("top-quick-open"), Sense::click());
-        crate::ui::paint_icon_button(ui, pal, r, &resp, Icon::Search, false);
+        crate::ui::paint_icon_button(ui, pal, r, &resp, Icon::Search, false, &t("Search"));
         if resp.on_hover_text(format!("{}  (Ctrl+P)", t("Search"))).clicked() {
+            app.search.scope = crate::app::SearchScope::All;
             app.search.focus = true;
+            app.search.hide_dropdown = false;
         }
         rx -= 32.0;
     }
@@ -190,6 +188,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let w = 26.0 + label.chars().count() as f32 * 7.0;
         let r = Rect::from_center_size(pos2(rx - w / 2.0, cy), vec2(w, 24.0));
         let resp = ui.interact(r, ui.id().with("top-bell"), Sense::click());
+        crate::ui::accessible_button(&resp, t("Pending approvals"));
         ui.painter().rect_filled(r, CornerRadius::same(255), pal.warning_soft);
         ui.painter().rect_stroke(r, CornerRadius::same(255), Stroke::new(1.0_f32, alpha(pal.warning, 90)), egui::StrokeKind::Inside);
         icons::draw(ui.painter(), Rect::from_center_size(pos2(r.left() + 13.0, cy), vec2(13.0, 13.0)), Icon::Bell, pal.warning);
@@ -203,10 +202,17 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let warns = app.state.problems.iter().filter(|p| p.severity == "warning").count();
     if app.state.problem_info.is_some() || app.state.problem_unavailable.is_some() {
         let label = if errors == 0 && warns == 0 { "✓ 0".to_string() } else { format!("✕ {errors}  ▲ {warns}") };
-        let col = if errors > 0 { pal.danger } else if warns > 0 { pal.warning } else { pal.success };
+        let col = if errors > 0 {
+            pal.danger
+        } else if warns > 0 {
+            pal.warning
+        } else {
+            pal.success
+        };
         let w = 22.0 + label.chars().count() as f32 * 7.5;
         let r = Rect::from_center_size(pos2(rx - w / 2.0, cy), vec2(w, 24.0));
         let resp = ui.interact(r, ui.id().with("top-problems"), Sense::click());
+        crate::ui::accessible_button(&resp, t("Open Problems"));
         ui.painter().rect_filled(r, CornerRadius::same(255), pal.surface);
         ui.painter().rect_stroke(r, CornerRadius::same(255), Stroke::new(1.0_f32, alpha(col, 90)), egui::StrokeKind::Inside);
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.5), col);
@@ -316,19 +322,24 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
 
 fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str) {
     if let Some(plan) = &st.plan {
-        egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_XL)).inner_margin(Margin::same(14)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(t("Plan")).size(12.0).color(pal.violet).strong());
-            if !plan.goal.is_empty() {
-                ui.label(RichText::new(&plan.goal).size(13.0).color(pal.text).strong());
-            }
-            for (i, s) in plan.steps.iter().enumerate() {
-                ui.label(RichText::new(format!("{}. {}", i + 1, s)).size(12.5).color(pal.text_2));
-            }
-            if !plan.done_criteria.is_empty() {
-                ui.label(RichText::new(format!("{}: {}", t("Done when"), plan.done_criteria.join("; "))).size(11.5).color(pal.muted));
-            }
-        });
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_XL))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(t("Plan")).size(12.0).color(pal.violet).strong());
+                if !plan.goal.is_empty() {
+                    ui.label(RichText::new(&plan.goal).size(13.0).color(pal.text).strong());
+                }
+                for (i, s) in plan.steps.iter().enumerate() {
+                    ui.label(RichText::new(format!("{}. {}", i + 1, s)).size(12.5).color(pal.text_2));
+                }
+                if !plan.done_criteria.is_empty() {
+                    ui.label(RichText::new(format!("{}: {}", t("Done when"), plan.done_criteria.join("; "))).size(11.5).color(pal.muted));
+                }
+            });
         ui.add_space(8.0);
     }
     for item in &st.items {
@@ -429,9 +440,12 @@ fn draw_assistant(ui: &mut Ui, pal: &Palette, text: &str, reasoning: &str, strea
                         ui.add(egui::Label::new(RichText::new(reasoning).size(12.0).color(pal.muted)).wrap());
                     });
             }
-            egui::Frame::new().fill(pal.assistant_bubble).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                let _ = streaming;
-                ui.add(egui::Label::new(RichText::new(text).size(13.5).color(pal.text)).wrap());
+            egui::Frame::new().fill(pal.assistant_bubble).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(15, 11)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                crate::ui::markdown::draw(ui, pal, text);
+                if streaming && text.is_empty() {
+                    ui.spinner();
+                }
             });
         });
     });
@@ -469,7 +483,7 @@ fn answer_stats(ui: &mut Ui, pal: &Palette, usage: &Value, model: &str, elapsed_
     }
     ui.horizontal(|ui| {
         ui.add_space(32.0);
-        ui.add(egui::Label::new(RichText::new(bits.join(" · ")).size(10.5).color(pal.muted)).wrap());
+        ui.add(egui::Label::new(RichText::new(bits.join(" · ")).size(11.5).color(pal.muted)).wrap());
     });
 }
 
@@ -483,25 +497,30 @@ fn draw_tool_card(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, status: 
     } else {
         (pal.danger, if status.is_empty() { "error".to_string() } else { status.to_string() })
     };
-    egui::Frame::new().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_LG)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            icons::draw(ui.painter(), Rect::from_center_size(ui.cursor().left_center() + vec2(8.0, 9.0), vec2(14.0, 14.0)), Icon::Code, pal.text_2);
-            ui.add_space(16.0);
-            ui.label(RichText::new(name).size(12.5).color(pal.text).strong());
-            crate::ui::pill(ui, pal, &label, col, alpha(col, 24), alpha(col, 60));
-            if duration_ms > 0 {
-                ui.label(RichText::new(format!("{duration_ms} ms")).size(10.5).color(pal.muted));
+    egui::Frame::new()
+        .fill(pal.surface)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(crate::ui::R_LG))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icons::draw(ui.painter(), Rect::from_center_size(ui.cursor().left_center() + vec2(8.0, 9.0), vec2(14.0, 14.0)), Icon::Code, pal.text_2);
+                ui.add_space(16.0);
+                ui.label(RichText::new(name).size(12.5).color(pal.text).strong());
+                crate::ui::pill(ui, pal, &label, col, alpha(col, 24), alpha(col, 60));
+                if duration_ms > 0 {
+                    ui.label(RichText::new(format!("{duration_ms} ms")).size(11.0).color(pal.muted));
+                }
+            });
+            let brief = summarize_args(args);
+            if !brief.is_empty() {
+                ui.label(RichText::new(crate::ui::truncate(&brief, 180)).font(FontId::monospace(11.0)).color(pal.text_2));
+            }
+            if !preview.is_empty() {
+                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(preview, 1200)).font(FontId::monospace(11.0)).color(pal.text_2)).wrap());
             }
         });
-        let brief = summarize_args(args);
-        if !brief.is_empty() {
-            ui.label(RichText::new(crate::ui::truncate(&brief, 180)).font(FontId::monospace(11.0)).color(pal.text_2));
-        }
-        if !preview.is_empty() {
-            ui.add(egui::Label::new(RichText::new(crate::ui::truncate(preview, 1200)).font(FontId::monospace(11.0)).color(pal.text_2)).wrap());
-        }
-    });
 }
 
 fn summarize_args(args: &Value) -> String {
@@ -629,7 +648,11 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     for (mode, key) in [(ComposerMode::Chat, "Chat"), (ComposerMode::Task, "Task")] {
         let active = app.composer_mode == mode;
         let (fill, fg, _) = if active { btn_colors(pal, Btn::Soft) } else { (Color32::TRANSPARENT, pal.muted, Color32::TRANSPARENT) };
-        let b = egui::Button::new(RichText::new(t(key)).size(11.5).color(fg)).fill(fill).stroke(Stroke::NONE).corner_radius(CornerRadius::same(7)).min_size(vec2(40.0, 24.0));
+        let b = egui::Button::new(RichText::new(t(key)).size(11.5).color(fg))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(40.0, 24.0));
         if bui.add(b).clicked() {
             app.composer_mode = mode;
             if mode == ComposerMode::Task {
@@ -644,8 +667,13 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     let ws_label = if ws_name.is_empty() { t("Open workspace…") } else { ws_name };
     let ws_label = crate::ui::truncate_width(bui.painter(), &ws_label, FontId::proportional(11.5), 150.0);
     let (wfill, wfg, wb) = btn_colors(pal, Btn::Subtle);
-    let ws_btn = egui::Button::new(RichText::new(format!("▸ {ws_label}")).size(11.5).color(wfg)).fill(wfill).stroke(Stroke::new(1.0_f32, wb)).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
-    let ws_resp = bui.add(ws_btn).on_hover_text(if app.state.workspace.is_empty() { t("Workspace folder path").to_string() } else { app.state.workspace.clone() });
+    let ws_btn = egui::Button::new(RichText::new(format!("▸ {ws_label}")).size(11.5).color(wfg))
+        .fill(wfill)
+        .stroke(Stroke::new(1.0_f32, wb))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(vec2(0.0, 24.0));
+    let ws_resp =
+        bui.add(ws_btn).on_hover_text(if app.state.workspace.is_empty() { t("Workspace folder path").to_string() } else { app.state.workspace.clone() });
     if ws_resp.clicked() {
         app.ws_popup = !app.ws_popup;
         app.model_popup = false;
@@ -704,11 +732,19 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     bui.painter().circle_stroke(center, radius, Stroke::new(2.0_f32, pal.border_strong));
     if pct > 0.0 {
         let n = ((pct.clamp(0.0, 1.0) * 28.0).ceil() as usize).max(1);
-        let pts: Vec<Pos2> = (0..=n).map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2 + i as f32 / 28.0 * std::f32::consts::TAU;
-            center + vec2(a.cos() * radius, a.sin() * radius)
-        }).collect();
-        let col = if pct > 0.85 { pal.danger } else if pct > 0.65 { pal.warning } else { pal.primary };
+        let pts: Vec<Pos2> = (0..=n)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 / 28.0 * std::f32::consts::TAU;
+                center + vec2(a.cos() * radius, a.sin() * radius)
+            })
+            .collect();
+        let col = if pct > 0.85 {
+            pal.danger
+        } else if pct > 0.65 {
+            pal.warning
+        } else {
+            pal.primary
+        };
         bui.painter().add(egui::Shape::line(pts, Stroke::new(2.0_f32, col)));
     }
     let tip = if window > 0 {
@@ -716,7 +752,9 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     } else {
         tv("{total} tokens · context window not set", &[("total", &total.to_string())])
     };
-    if bui.interact(ring_rect, bui.id().with("ctx-ring2"), Sense::click()).on_hover_text(tip).clicked() || ring_resp.clicked() {
+    let ring_click = bui.interact(ring_rect, bui.id().with("ctx-ring2"), Sense::click());
+    crate::ui::accessible_button(&ring_click, t("Context usage"));
+    if ring_click.on_hover_text(tip).clicked() || ring_resp.clicked() {
         app.ctx_popup = !app.ctx_popup;
         app.model_popup = false;
         app.ws_popup = false;
@@ -728,7 +766,9 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         let running = app.state.subagents.iter().filter(|s| s.status == "running").count();
         let label = format!("{} {}/{}", t("Subagents"), running, app.state.subagents.len());
         let resp = crate::ui::pill(&mut bui, pal, &label, pal.violet, pal.violet_soft, alpha(pal.violet, 70));
-        let resp = bui.interact(resp.rect, bui.id().with("subagent-chip"), Sense::click()).on_hover_text(t("Subagents"));
+        let resp = bui.interact(resp.rect, bui.id().with("subagent-chip"), Sense::click());
+        crate::ui::accessible_button(&resp, t("Subagents"));
+        let resp = resp.on_hover_text(t("Subagents"));
         if resp.clicked() {
             app.subagent_popup = !app.subagent_popup;
             app.model_popup = false;
@@ -744,20 +784,16 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         .orch
         .tasks
         .iter()
-        .filter(|task| {
-            matches!(
-                task.get("status").and_then(|v| v.as_str()).unwrap_or(""),
-                "queued" | "running" | "waiting_approval"
-            )
-        })
+        .filter(|task| matches!(task.get("status").and_then(|v| v.as_str()).unwrap_or(""), "queued" | "running" | "waiting_approval"))
         .count();
     if active_tasks > 0 {
         let label = format!("{} {}", t("Active tasks"), active_tasks);
         let resp = crate::ui::pill(&mut bui, pal, &label, pal.warning, pal.warning_soft, alpha(pal.warning, 70));
-        let resp = bui.interact(resp.rect, bui.id().with("active-tasks-chip"), Sense::click()).on_hover_text(t("Show items panel"));
+        let resp = bui.interact(resp.rect, bui.id().with("active-tasks-chip"), Sense::click());
+        crate::ui::accessible_button(&resp, t("Show items panel"));
+        let resp = resp.on_hover_text(t("Show items panel"));
         if resp.clicked() {
-            app.right_open = true;
-            app.right_tab = crate::app::RightTab::Items;
+            crate::ui::sidebar::select_view(app, crate::app::LeftView::Items, ctx);
         }
     }
 
@@ -765,7 +801,11 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     bui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let busy = app.state.is_busy() || app.connecting;
         if busy {
-            let b = egui::Button::new(RichText::new("■").size(12.0).color(pal.danger)).fill(pal.danger_soft).stroke(Stroke::new(1.0_f32, alpha(pal.danger, 80))).corner_radius(CornerRadius::same(8)).min_size(vec2(30.0, 24.0));
+            let b = egui::Button::new(RichText::new("■").size(12.0).color(pal.danger))
+                .fill(pal.danger_soft)
+                .stroke(Stroke::new(1.0_f32, alpha(pal.danger, 80)))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(vec2(30.0, 24.0));
             if ui.add(b).on_hover_text(t("Stop")).clicked() {
                 if app.connecting {
                     app.stop_session();
@@ -777,7 +817,11 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         } else {
             let has_text = !app.composer_text.trim().is_empty();
             let (fill, fg) = if has_text { (pal.primary, Color32::WHITE) } else { (pal.surface_3, pal.muted) };
-            let b = egui::Button::new(RichText::new("↑").size(14.0).color(fg).strong()).fill(fill).stroke(Stroke::NONE).corner_radius(CornerRadius::same(8)).min_size(vec2(30.0, 24.0));
+            let b = egui::Button::new(RichText::new("↑").size(14.0).color(fg).strong())
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(vec2(30.0, 24.0));
             if ui.add(b).on_hover_text(t("Send")).clicked() && has_text {
                 let text = app.composer_text.clone();
                 if app.send_prompt(text, ctx) {
@@ -787,7 +831,11 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
         // Model button: provider · model
         let model_label = model_button_label(app);
-        let mb = egui::Button::new(RichText::new(model_label).size(11.5).color(pal.text_2)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT)).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
+        let mb = egui::Button::new(RichText::new(model_label).size(11.5).color(pal.text_2))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(0.0, 24.0));
         let mresp = ui.add(mb).on_hover_text(t("Provider, model and Base URL are set from the model button at the bottom-right of the composer."));
         if mresp.clicked() {
             app.model_popup = !app.model_popup;
@@ -812,7 +860,11 @@ fn model_button_label(app: &NativeApp) -> String {
     } else {
         default_model_for_provider(provider).to_string()
     };
-    if model.is_empty() { prov } else { format!("{prov} · {}", crate::ui::truncate(&model, 22)) }
+    if model.is_empty() {
+        prov
+    } else {
+        format!("{prov} · {}", crate::ui::truncate(&model, 22))
+    }
 }
 
 pub fn context_usage(st: &ChatState, settings_window: &str) -> (u64, u64, f32) {
@@ -1030,7 +1082,11 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     let current = app.settings.provider.clone();
     egui::ComboBox::from_id_salt("model-popup-provider")
-        .selected_text(RichText::new(options.iter().find(|(v, _)| *v == current).map(|(_, l)| l.clone()).unwrap_or_else(|| provider_display(&current))).size(12.0).color(pal.text))
+        .selected_text(
+            RichText::new(options.iter().find(|(v, _)| *v == current).map(|(_, l)| l.clone()).unwrap_or_else(|| provider_display(&current)))
+                .size(12.0)
+                .color(pal.text),
+        )
         .width(ui.available_width())
         .show_ui(ui, |ui| {
             for (value, label) in &options {
@@ -1069,8 +1125,12 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if let Some(id) = app.settings.provider.strip_prefix("profile:").map(str::to_string) {
         if let Some(p) = app.profiles.iter().find(|p| p.id == id).cloned() {
-            ui.label(RichText::new(format!("{}: {}", t("Endpoint"), p.base_url)).size(10.5).color(pal.muted));
-            ui.label(RichText::new(format!("API Key: {}", if p.has_key { format!("{} ({})", t("saved"), p.key_hint) } else { t("No API key saved") })).size(10.5).color(pal.muted));
+            ui.label(RichText::new(format!("{}: {}", t("Endpoint"), p.base_url)).size(11.0).color(pal.muted));
+            ui.label(
+                RichText::new(format!("API Key: {}", if p.has_key { format!("{} ({})", t("saved"), p.key_hint) } else { t("No API key saved") }))
+                    .size(11.0)
+                    .color(pal.muted),
+            );
         }
     }
     // Reference price + context window of the selected model (when known).
@@ -1081,18 +1141,13 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             ui.label(
                 RichText::new(tv(
                     "Price / 1M tokens (CNY): in ¥{input} · cache read ¥{cacheRead} · cache write ¥{cacheWrite} · out ¥{output}",
-                    &[
-                        ("input", &num(p.input)),
-                        ("cacheRead", &num(p.cache_read)),
-                        ("cacheWrite", &num(p.cache_write)),
-                        ("output", &num(p.output)),
-                    ],
+                    &[("input", &num(p.input)), ("cacheRead", &num(p.cache_read)), ("cacheWrite", &num(p.cache_write)), ("output", &num(p.output))],
                 ))
-                .size(10.5)
+                .size(11.0)
                 .color(pal.muted),
             );
             if let Some(w) = p.context_window {
-                ui.label(RichText::new(format!("{}: {}", t("Context window"), crate::pricing::fmt_tokens_short(w))).size(10.5).color(pal.muted));
+                ui.label(RichText::new(format!("{}: {}", t("Context window"), crate::pricing::fmt_tokens_short(w))).size(11.0).color(pal.muted));
             }
         }
     }
@@ -1126,12 +1181,12 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if crate::ui::text_button(ui, pal, &t("All settings…"), Btn::Subtle, true).clicked() {
                 app.model_popup = false;
-                app.settings_open = true;
-                app.settings_page = SettingsPage::SessionDefaults;
+                app.settings_open = false;
+                app.dialog = Some(crate::app::Dialog::SessionDefaults);
             }
         });
     });
-    ui.label(RichText::new(format!("{} · {}", t("Policy"), app.active_policy_mode())).size(10.5).color(pal.muted));
+    ui.label(RichText::new(format!("{} · {}", t("Policy"), app.active_policy_mode())).size(11.0).color(pal.muted));
     app.save_settings();
 }
 
@@ -1166,13 +1221,22 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let recent = app.settings.recent_workspaces.clone();
     if !recent.is_empty() {
         ui.add_space(4.0);
-        ui.label(RichText::new(t("Recent workspaces")).size(10.5).color(pal.muted).strong());
+        ui.label(RichText::new(t("Recent workspaces")).size(11.0).color(pal.muted).strong());
         for r in recent {
             let active = r == app.state.workspace;
             let name = r.replace('\\', "/").rsplit('/').next().unwrap_or(&r).to_string();
             let label_raw = format!("{name}    {r}");
             let label = crate::ui::truncate_width(ui.painter(), &label_raw, FontId::proportional(11.5), (ui.available_width() - 16.0).max(40.0));
-            if ui.add(egui::Button::new(RichText::new(label).size(11.5).color(if active { pal.primary_ink } else { pal.text })).fill(if active { pal.selected } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(vec2(ui.available_width(), 22.0))).clicked() {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(label).size(11.5).color(if active { pal.primary_ink } else { pal.text }))
+                        .fill(if active { pal.selected } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(ui.available_width(), 22.0)),
+                )
+                .clicked()
+            {
                 if !active {
                     app.open_workspace(&r, ctx);
                 }
@@ -1250,15 +1314,21 @@ fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
         tv("{total} tokens · context window not set", &[("total", &tt)])
     };
     ui.label(RichText::new(total_text).size(12.0).color(pal.text_2));
-    let buffer = c.get("reserve_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0)
-        + c.get("safety_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+    let buffer =
+        c.get("reserve_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) + c.get("safety_tokens").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
     let buffer = buffer.min(window as f64);
     // usage bar: used (coloured) + autocompact buffer (muted)
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(4), pal.surface_3);
     if window > 0 {
         let used_w = r.width() * pct.clamp(0.0, 1.0);
-        let col = if pct > 0.85 { pal.danger } else if pct > 0.65 { pal.warning } else { pal.primary };
+        let col = if pct > 0.85 {
+            pal.danger
+        } else if pct > 0.65 {
+            pal.warning
+        } else {
+            pal.primary
+        };
         if used_w > 0.0 {
             ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(used_w, r.height())), CornerRadius::same(4), col);
         }
@@ -1291,7 +1361,12 @@ fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
         row(ui, t("Autocompact buffer"), crate::pricing::fmt_tokens(buffer), pct_of(buffer), true);
     }
     ui.add_space(2.0);
-    ui.add(egui::Label::new(RichText::new(t("Total prompt tokens come from the provider usage (exact); the category split is estimated.")).size(10.0).color(pal.muted)).wrap());
+    ui.add(
+        egui::Label::new(
+            RichText::new(t("Total prompt tokens come from the provider usage (exact); the category split is estimated.")).size(10.0).color(pal.muted),
+        )
+        .wrap(),
+    );
 }
 
 /// Subagent list + live events (composer chip popup).
@@ -1308,46 +1383,55 @@ fn draw_subagent_popup(app: &mut NativeApp, ui: &mut Ui) {
             } else {
                 (pal.warning, pal.warning_soft)
             };
-            egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.horizontal(|ui| {
-                        let task_show = crate::ui::truncate_width(ui.painter(), &s.task, FontId::proportional(12.0), (ui.available_width() - 96.0).max(60.0));
-                        ui.add(egui::Label::new(RichText::new(task_show).size(12.0).color(pal.text).strong()).selectable(false));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            crate::ui::pill(ui, pal, &t(&s.status), col, bg, alpha(col, 60));
+            egui::Frame::new()
+                .fill(pal.surface_2)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(crate::ui::R_MD))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.horizontal(|ui| {
+                            let task_show =
+                                crate::ui::truncate_width(ui.painter(), &s.task, FontId::proportional(12.0), (ui.available_width() - 96.0).max(60.0));
+                            ui.add(egui::Label::new(RichText::new(task_show).size(12.0).color(pal.text).strong()).selectable(false));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                crate::ui::pill(ui, pal, &t(&s.status), col, bg, alpha(col, 60));
+                            });
                         });
-                    });
-                    let mut meta: Vec<String> = Vec::new();
-                    if !s.model.is_empty() {
-                        meta.push(s.model.clone());
-                    }
-                    if s.steps > 0 {
-                        meta.push(format!("{} {}", t("steps"), s.steps));
-                    }
-                    if s.duration_ms > 0 {
-                        meta.push(crate::pricing::fmt_duration(s.duration_ms as f64));
-                    }
-                    let prompt = s.input_tokens + s.cache_read_tokens + s.cache_creation_tokens;
-                    if prompt + s.output_tokens > 0 {
-                        let cache_pct = if prompt > 0 { (s.cache_read_tokens as f64 / prompt as f64 * 100.0).round() as i64 } else { 0 };
-                        meta.push(tv("in {n}", &[("n", &crate::pricing::fmt_tokens(prompt as f64))]));
-                        meta.push(tv("out {n}", &[("n", &crate::pricing::fmt_tokens(s.output_tokens as f64))]));
-                        if s.cache_read_tokens + s.cache_creation_tokens > 0 {
-                            meta.push(tv("cache {n}%", &[("n", &cache_pct.to_string())]));
+                        let mut meta: Vec<String> = Vec::new();
+                        if !s.model.is_empty() {
+                            meta.push(s.model.clone());
                         }
-                    }
-                    if s.read_only {
-                        meta.push(t("Read only"));
-                    }
-                    if !meta.is_empty() {
-                        ui.label(RichText::new(meta.join(" · ")).size(10.5).color(pal.muted));
-                    }
-                    for ev in s.events.iter().rev().take(8).rev() {
-                        ui.add(egui::Label::new(RichText::new(format!("• {} {}", ev.kind, crate::ui::truncate(&ev.summary, 60))).size(10.5).color(pal.text_2)).wrap());
-                    }
+                        if s.steps > 0 {
+                            meta.push(format!("{} {}", t("steps"), s.steps));
+                        }
+                        if s.duration_ms > 0 {
+                            meta.push(crate::pricing::fmt_duration(s.duration_ms as f64));
+                        }
+                        let prompt = s.input_tokens + s.cache_read_tokens + s.cache_creation_tokens;
+                        if prompt + s.output_tokens > 0 {
+                            let cache_pct = if prompt > 0 { (s.cache_read_tokens as f64 / prompt as f64 * 100.0).round() as i64 } else { 0 };
+                            meta.push(tv("in {n}", &[("n", &crate::pricing::fmt_tokens(prompt as f64))]));
+                            meta.push(tv("out {n}", &[("n", &crate::pricing::fmt_tokens(s.output_tokens as f64))]));
+                            if s.cache_read_tokens + s.cache_creation_tokens > 0 {
+                                meta.push(tv("cache {n}%", &[("n", &cache_pct.to_string())]));
+                            }
+                        }
+                        if s.read_only {
+                            meta.push(t("Read only"));
+                        }
+                        if !meta.is_empty() {
+                            ui.label(RichText::new(meta.join(" · ")).size(11.0).color(pal.muted));
+                        }
+                        for ev in s.events.iter().rev().take(8).rev() {
+                            ui.add(
+                                egui::Label::new(RichText::new(format!("• {} {}", ev.kind, crate::ui::truncate(&ev.summary, 60))).size(11.0).color(pal.text_2))
+                                    .wrap(),
+                            );
+                        }
+                    });
                 });
-            });
             ui.add_space(4.0);
         }
     });

@@ -22,8 +22,7 @@ impl SseReader {
     pub fn feed(&mut self, chunk: &str) -> Vec<(String, String)> {
         self.buf.push_str(chunk);
         let mut out = Vec::new();
-        loop {
-            let Some(pos) = self.buf.find('\n') else { break };
+        while let Some(pos) = self.buf.find('\n') {
             let line = self.buf[..pos].trim_end_matches('\r').to_string();
             self.buf.drain(..pos + 1);
             if line.is_empty() {
@@ -48,74 +47,35 @@ impl SseReader {
         if self.event_name.is_empty() && self.data_lines.is_empty() {
             return None;
         }
-        Some((std::mem::take(&mut self.event_name), self.data_lines.drain(..).collect::<Vec<_>>().join("\n")))
+        Some((std::mem::take(&mut self.event_name), std::mem::take(&mut self.data_lines).join("\n")))
     }
 }
 
-/// Best-effort repair for truncated tool-call JSON (§16.3 / reasonix closeTruncatedJSON).
-pub fn close_truncated_json(input: &str) -> Option<Value> {
+/// Key inserted into tool arguments when a provider streamed malformed or
+/// truncated JSON. The kernel recognizes this marker and fails the call closed
+/// without dispatching it.
+pub const INVALID_TOOL_ARGUMENTS_KEY: &str = "_tessera_protocol_error";
+
+/// Parse a completed tool-call argument payload strictly.
+///
+/// We deliberately do **not** "close" truncated JSON: guessing the missing tail
+/// can turn a partial shell command or file write into an unintended real side
+/// effect. A valid empty payload is interpreted as `{}`; every other non-object
+/// or malformed payload becomes a marked error object that cannot execute.
+pub fn strict_tool_arguments(input: &str) -> Value {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return None;
+        return serde_json::json!({});
     }
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        return Some(v);
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(v @ Value::Object(_)) => v,
+        Ok(_) => serde_json::json!({
+            INVALID_TOOL_ARGUMENTS_KEY: "tool arguments must be a JSON object"
+        }),
+        Err(e) => serde_json::json!({
+            INVALID_TOOL_ARGUMENTS_KEY: format!("malformed or truncated tool arguments: {e}")
+        }),
     }
-    // Try progressively shorter prefixes with closed strings/brackets.
-    let chars: Vec<char> = trimmed.chars().collect();
-    let min_len = chars.len().saturating_sub(64);
-    for cut in (min_len..=chars.len()).rev() {
-        let prefix: String = chars[..cut].iter().collect();
-        let closed = close_prefix(&prefix);
-        if let Ok(v) = serde_json::from_str::<Value>(&closed) {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn close_prefix(prefix: &str) -> String {
-    let mut in_str = false;
-    let mut escape = false;
-    let mut stack: Vec<char> = Vec::new();
-    for c in prefix.chars() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-        } else {
-            match c {
-                '"' => in_str = true,
-                '{' => stack.push('}'),
-                '[' => stack.push(']'),
-                '}' | ']' => {
-                    stack.pop();
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out = prefix.trim_end().to_string();
-    // drop dangling separators that cannot terminate a value
-    while matches!(out.chars().last(), Some(',') | Some(':')) {
-        out.pop();
-        out = out.trim_end().to_string();
-    }
-    if in_str {
-        // drop a dangling escape before closing the string
-        if out.ends_with('\\') {
-            out.pop();
-        }
-        out.push('"');
-    }
-    for c in stack.iter().rev() {
-        out.push(*c);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -142,12 +102,15 @@ mod tests {
     }
 
     #[test]
-    fn repair_truncated() {
-        let v = close_truncated_json("{\"path\": \"a.txt\"").unwrap();
-        assert_eq!(v["path"], "a.txt");
-        let v = close_truncated_json("{\"edits\": [{\"old\": \"a\"").unwrap();
-        assert_eq!(v["edits"][0]["old"], "a");
-        assert_eq!(close_truncated_json("{\"a\": 1}").unwrap()["a"], 1);
-        assert!(close_truncated_json("not json at all").is_none());
+    fn truncated_tool_json_is_marked_not_repaired() {
+        let v = strict_tool_arguments("{\"path\": \"a.txt\"");
+        assert!(v[INVALID_TOOL_ARGUMENTS_KEY].as_str().is_some());
+        assert!(v.get("path").is_none(), "must not execute guessed fields: {v}");
+        let v = strict_tool_arguments("{\"edits\": [{\"old\": \"a\"");
+        assert!(v[INVALID_TOOL_ARGUMENTS_KEY].as_str().is_some());
+        assert!(v.get("edits").is_none(), "must not expose partially parsed edits: {v}");
+        assert_eq!(strict_tool_arguments("{\"a\": 1}")["a"], 1);
+        assert_eq!(strict_tool_arguments("  "), serde_json::json!({}));
+        assert!(strict_tool_arguments("[1,2]")[INVALID_TOOL_ARGUMENTS_KEY].as_str().is_some());
     }
 }

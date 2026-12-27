@@ -2,37 +2,26 @@
 //! `taint/cleared` event; the kernel semantics are covered in tessera-core).
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_ws(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "tessera_cli_taint_{name}_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".tessera/sessions/ses_test")).unwrap();
     dir
 }
 
-fn run(ws: &PathBuf, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_tessera"))
-        .current_dir(ws)
-        .args(args)
-        .output()
-        .expect("run tessera");
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-    )
+fn run(ws: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_tessera")).current_dir(ws).args(args).output().expect("run tessera");
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
 }
 
-fn seed_tainted_session(ws: &PathBuf) {
+fn seed_tainted_session(ws: &Path) {
     let events = concat!(
         "{\"v\":1,\"id\":\"evt_1\",\"seq\":1,\"ts\":\"2026-01-01T00:00:00Z\",\"session_id\":\"ses_test\",\"parent_id\":null,\"type\":\"session/started\",\"data\":{}}\n",
         "{\"v\":1,\"id\":\"evt_2\",\"seq\":2,\"ts\":\"2026-01-01T00:00:01Z\",\"session_id\":\"ses_test\",\"parent_id\":null,\"type\":\"taint/raised\",\"data\":{\"tool\":\"read\",\"call_id\":\"c1\",\"source\":\"injected_file_content\",\"detail\":\"untrusted\"}}\n",

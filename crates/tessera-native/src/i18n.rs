@@ -81,19 +81,29 @@ impl Lang {
         static DE: OnceLock<HashMap<String, String>> = OnceLock::new();
         match self {
             Lang::En => None,
-            Lang::Zh => Some(load_dict(&ZH, include_str!("../i18n/zh.json"))),
-            Lang::Ja => Some(load_dict(&JA, include_str!("../i18n/ja.json"))),
-            Lang::Ko => Some(load_dict(&KO, include_str!("../i18n/ko.json"))),
-            Lang::Ru => Some(load_dict(&RU, include_str!("../i18n/ru.json"))),
-            Lang::Fr => Some(load_dict(&FR, include_str!("../i18n/fr.json"))),
-            Lang::De => Some(load_dict(&DE, include_str!("../i18n/de.json"))),
+            Lang::Zh => Some(load_dict(&ZH, include_str!("../i18n/zh.json"), "zh")),
+            Lang::Ja => Some(load_dict(&JA, include_str!("../i18n/ja.json"), "ja")),
+            Lang::Ko => Some(load_dict(&KO, include_str!("../i18n/ko.json"), "ko")),
+            Lang::Ru => Some(load_dict(&RU, include_str!("../i18n/ru.json"), "ru")),
+            Lang::Fr => Some(load_dict(&FR, include_str!("../i18n/fr.json"), "fr")),
+            Lang::De => Some(load_dict(&DE, include_str!("../i18n/de.json"), "de")),
         }
     }
 }
 
-fn load_dict(cell: &'static OnceLock<HashMap<String, String>>, raw: &'static str) -> &'static HashMap<String, String> {
+/// New remediation strings live in one reviewed overlay so adding a focused
+/// feature does not rewrite six large, single-line legacy dictionaries.
+fn remediation(code: &str) -> Option<&'static HashMap<String, String>> {
+    static OVERLAYS: OnceLock<HashMap<String, HashMap<String, String>>> = OnceLock::new();
+    OVERLAYS.get_or_init(|| serde_json::from_str(include_str!("../i18n/remediation.json")).unwrap_or_default()).get(code)
+}
+
+fn load_dict(cell: &'static OnceLock<HashMap<String, String>>, raw: &'static str, code: &str) -> &'static HashMap<String, String> {
     cell.get_or_init(|| {
         let mut m: HashMap<String, String> = serde_json::from_str(raw).unwrap_or_default();
+        if let Some(extra) = remediation(code) {
+            m.extend(extra.iter().map(|(key, value)| (key.clone(), value.clone())));
+        }
         m.shrink_to_fit();
         m
     })
@@ -180,13 +190,7 @@ mod tests {
                 let keys: std::collections::BTreeSet<&String> = d.keys().collect();
                 let missing: Vec<&&String> = zh_keys.difference(&keys).take(5).collect();
                 let extra: Vec<&&String> = keys.difference(&zh_keys).take(5).collect();
-                assert!(
-                    missing.is_empty() && extra.is_empty(),
-                    "{:?} dictionary key set differs from zh: missing={:?} extra={:?}",
-                    l,
-                    missing,
-                    extra
-                );
+                assert!(missing.is_empty() && extra.is_empty(), "{:?} dictionary key set differs from zh: missing={:?} extra={:?}", l, missing, extra);
                 assert!(d.values().all(|v| !v.is_empty()), "{:?} has an empty translation", l);
             }
         }

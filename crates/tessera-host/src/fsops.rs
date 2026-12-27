@@ -57,9 +57,7 @@ pub fn normalize_rel(rel: Option<&str>) -> String {
 
 /// Resolve `rel` inside `root`. Rejects absolute paths, `..`, and symlink escapes.
 pub fn resolve_under(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("workspace root {}: {e}", root.display()))?;
+    let root_canon = root.canonicalize().map_err(|e| format!("workspace root {}: {e}", root.display()))?;
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
         return Err("absolute paths are not allowed".into());
@@ -67,31 +65,22 @@ pub fn resolve_under(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut joined = root_canon.clone();
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(p) => joined.push(p),
+            Component::Normal(p) => {
+                joined.push(p);
+                match fs::symlink_metadata(&joined) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!("path escapes the workspace (symlink component {})", joined.display()));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("inspect {}: {e}", joined.display())),
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err("path escapes the workspace".into());
             }
         }
-    }
-    if joined.exists() {
-        let canon = joined.canonicalize().map_err(|e| format!("resolve {rel}: {e}"))?;
-        if !canon.starts_with(&root_canon) {
-            return Err("path escapes the workspace (symlink)".into());
-        }
-        return Ok(canon);
-    }
-    // Target does not exist yet: canonicalize the nearest existing ancestor so a
-    // symlinked parent directory cannot be used to write outside the workspace.
-    let mut anc = joined.clone();
-    while !anc.exists() {
-        if !anc.pop() {
-            return Err("path escapes the workspace".into());
-        }
-    }
-    let anc_canon = anc.canonicalize().map_err(|e| format!("resolve {rel}: {e}"))?;
-    if !anc_canon.starts_with(&root_canon) {
-        return Err("path escapes the workspace (symlink)".into());
     }
     Ok(joined)
 }
@@ -111,23 +100,11 @@ pub fn list_dir(root: &Path, rel: Option<&str>) -> Result<Vec<DirEntryInfo>, Str
         if is_dir && SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
-        let size = if is_dir {
-            0
-        } else {
-            entry.metadata().map(|m| m.len()).unwrap_or(0)
-        };
-        let child_rel = if rel_norm.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel_norm}/{name}")
-        };
+        let size = if is_dir { 0 } else { entry.metadata().map(|m| m.len()).unwrap_or(0) };
+        let child_rel = if rel_norm.is_empty() { name.clone() } else { format!("{rel_norm}/{name}") };
         out.push(DirEntryInfo { name, path: child_rel, is_dir, size });
     }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out.truncate(MAX_LIST_ENTRIES);
     Ok(out)
 }
@@ -146,9 +123,7 @@ pub fn read_text(root: &Path, rel: &str) -> Result<ReadOut, String> {
     let size = meta.len();
     let file = fs::File::open(&path).map_err(|e| format!("open {rel_norm}: {e}"))?;
     let mut buf = Vec::new();
-    file.take(MAX_READ_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {rel_norm}: {e}"))?;
+    file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| format!("read {rel_norm}: {e}"))?;
     let truncated = buf.len() > MAX_READ_BYTES;
     if truncated {
         buf.truncate(MAX_READ_BYTES);
@@ -197,10 +172,7 @@ mod tests {
     fn temp_root(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "tessera_desktop_fs_{tag}_{}_{n}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("tessera_desktop_fs_{tag}_{}_{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

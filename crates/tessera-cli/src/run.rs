@@ -15,11 +15,7 @@ use tokio_util::sync::CancellationToken;
 /// granted resource string containing `*` can never widen into a glob, and an
 /// exact allow outranks built-in asks (test files, destructive commands) but
 /// never built-in denies (privileged commands, workspace escape).
-pub fn build_policy_rules(
-    cwd: &std::path::Path,
-    config_dir: &std::path::Path,
-    eff: &tessera_config::EffectiveConfig,
-) -> Vec<Rule> {
+pub fn build_policy_rules(cwd: &std::path::Path, config_dir: &std::path::Path, eff: &tessera_config::EffectiveConfig) -> Vec<Rule> {
     let mut rules = Vec::new();
     // `overlay` appends project rules after user rules, so the first
     // `user_rules` entries came from the user config.
@@ -30,9 +26,7 @@ pub fn build_policy_rules(
             "ask" => Effect::Ask,
             "deny" => Effect::Deny,
             other => {
-                eprintln!(
-                    "config warning: permissions[{i}]: unknown effect `{other}` (expected allow|ask|deny) — rule ignored"
-                );
+                eprintln!("config warning: permissions[{i}]: unknown effect `{other}` (expected allow|ask|deny) — rule ignored");
                 continue;
             }
         };
@@ -45,17 +39,11 @@ pub fn build_policy_rules(
             resource: pr.resource.clone(),
             effect,
             scope: if i < user_rules { Scope::User } else { Scope::Project },
-            reason: pr
-                .reason
-                .clone()
-                .or_else(|| Some(format!("config permissions[{i}]"))),
+            reason: pr.reason.clone().or_else(|| Some(format!("config permissions[{i}]"))),
             exact: pr.exact,
         });
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     for g in tessera_config::grants_for_workspace(config_dir, cwd) {
         if g.action.trim().is_empty() || g.resource.is_empty() || g.is_expired(now) {
             continue;
@@ -82,10 +70,7 @@ pub struct FileGrantSink {
 
 impl GrantSink for FileGrantSink {
     fn record_always(&self, request: &ApprovalRequest) {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let record = tessera_config::GrantRecord {
             workspace: tessera_config::normalize_workspace(&self.workspace),
             action: request.action.clone(),
@@ -112,14 +97,8 @@ pub(crate) fn register_subagent(
     if registry.get("subagent").is_some() {
         return;
     }
-    let child_tools: Vec<Arc<dyn tessera_tools::tool::Tool>> = registry
-        .tools()
-        .into_iter()
-        .filter(|t| t.spec().name != "subagent")
-        .collect();
-    registry.register(
-        tessera_core::SubagentTool::new(provider, child_tools, policy.clone(), model, config).into_arc(),
-    );
+    let child_tools: Vec<Arc<dyn tessera_tools::tool::Tool>> = registry.tools().into_iter().filter(|t| t.spec().name != "subagent").collect();
+    registry.register(tessera_core::SubagentTool::new(provider, child_tools, policy.clone(), model, config).into_arc());
 }
 
 /// Validated wiring contributed by installed, enabled plugins (hooks + MCP).
@@ -213,10 +192,7 @@ pub(crate) fn plugin_wiring(config_dir: &std::path::Path) -> PluginWiring {
             continue;
         }
         let matcher = h.matcher.filter(|m| !m.trim().is_empty());
-        let label = format!(
-            "plugin:{plugin}{}",
-            matcher.as_deref().map(|m| format!(", matcher={m}")).unwrap_or_default()
-        );
+        let label = format!("plugin:{plugin}{}", matcher.as_deref().map(|m| format!(", matcher={m}")).unwrap_or_default());
         out.hook_labels.push(label);
         out.hooks.push(tessera_core::HookSpec { event, command, timeout_ms: h.timeout_ms, matcher });
     }
@@ -236,21 +212,17 @@ pub(crate) fn plugin_wiring(config_dir: &std::path::Path) -> PluginWiring {
         let command = entry.command.as_deref().unwrap_or("").trim().to_string();
         let url = entry.url.as_deref().map(str::trim).filter(|u| !u.is_empty()).map(str::to_string);
         if command.is_empty() == url.is_none() {
-            out.mcp_warnings.push(format!(
-                "plugin `{plugin}` MCP server `{name}` skipped: exactly one of `command` or `url` is required"
-            ));
+            out.mcp_warnings.push(format!("plugin `{plugin}` MCP server `{name}` skipped: exactly one of `command` or `url` is required"));
             continue;
         }
         if let Some((key, _)) = entry.env.iter().find(|(k, v)| !plugin_mcp_env_entry_valid(k, v)) {
-            out.mcp_warnings.push(format!(
-                "plugin `{plugin}` MCP server `{name}` skipped: invalid env entry `{key}` (key must be non-empty without `=`; no NUL bytes)"
-            ));
+            out.mcp_warnings
+                .push(format!("plugin `{plugin}` MCP server `{name}` skipped: invalid env entry `{key}` (key must be non-empty without `=`; no NUL bytes)"));
             continue;
         }
         if let Some(key) = entry.pass_env.iter().find(|k| !plugin_mcp_env_key_valid(k)) {
-            out.mcp_warnings.push(format!(
-                "plugin `{plugin}` MCP server `{name}` skipped: invalid pass_env name `{key}` (must be non-empty without `=`; no NUL bytes)"
-            ));
+            out.mcp_warnings
+                .push(format!("plugin `{plugin}` MCP server `{name}` skipped: invalid pass_env name `{key}` (must be non-empty without `=`; no NUL bytes)"));
             continue;
         }
         let cwd = match entry.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -294,15 +266,9 @@ pub(crate) fn plugin_wiring(config_dir: &std::path::Path) -> PluginWiring {
 }
 
 /// Config hooks followed by validated hooks contributed by enabled plugins.
-pub(crate) fn hook_specs_in(
-    eff: &tessera_config::EffectiveConfig,
-    config_dir: &std::path::Path,
-) -> Vec<tessera_core::HookSpec> {
-    let mut specs: Vec<tessera_core::HookSpec> = eff
-        .hooks()
-        .into_iter()
-        .map(|h| tessera_core::HookSpec { event: h.event, command: h.command, timeout_ms: h.timeout_ms, matcher: h.matcher })
-        .collect();
+pub(crate) fn hook_specs_in(eff: &tessera_config::EffectiveConfig, config_dir: &std::path::Path) -> Vec<tessera_core::HookSpec> {
+    let mut specs: Vec<tessera_core::HookSpec> =
+        eff.hooks().into_iter().map(|h| tessera_core::HookSpec { event: h.event, command: h.command, timeout_ms: h.timeout_ms, matcher: h.matcher }).collect();
     let wiring = plugin_wiring(config_dir);
     for w in &wiring.hook_warnings {
         eprintln!("plugin warning: {w}");
@@ -315,10 +281,7 @@ pub(crate) fn hook_specs(eff: &tessera_config::EffectiveConfig) -> Vec<tessera_c
     hook_specs_in(eff, &tessera_config::default_config_dir())
 }
 
-fn mcp_server_configs_in(
-    eff: &tessera_config::EffectiveConfig,
-    config_dir: &std::path::Path,
-) -> Vec<tessera_mcp::McpServerConfig> {
+fn mcp_server_configs_in(eff: &tessera_config::EffectiveConfig, config_dir: &std::path::Path) -> Vec<tessera_mcp::McpServerConfig> {
     let mut cfgs: Vec<tessera_mcp::McpServerConfig> = eff
         .mcp_servers()
         .into_iter()
@@ -341,19 +304,14 @@ fn mcp_server_configs_in(
             env: s.env,
             inherit_env: s.inherit_env,
             pass_env: s.pass_env,
-            cwd: s
-                .cwd
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .map(std::path::PathBuf::from),
+            cwd: s.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(std::path::PathBuf::from),
         })
         .collect();
     let wiring = plugin_wiring(config_dir);
     for w in &wiring.mcp_warnings {
         eprintln!("plugin warning: {w}");
     }
-    for (cfg, label) in wiring.mcp.into_iter().zip(wiring.mcp_labels.into_iter()) {
+    for (cfg, label) in wiring.mcp.into_iter().zip(wiring.mcp_labels) {
         if cfgs.iter().any(|c| c.name == cfg.name) {
             eprintln!("plugin warning: MCP server `{}` from {label} skipped: name already in use", cfg.name);
             continue;
@@ -370,10 +328,7 @@ fn mcp_server_configs(eff: &tessera_config::EffectiveConfig) -> Vec<tessera_mcp:
 /// Connect configured MCP servers and register their tools as
 /// `mcp__<server>__<tool>`. Unreachable servers are reported and skipped so
 /// startup never blocks on a dead server.
-pub(crate) async fn attach_mcp(
-    registry: &mut tessera_tools::ToolRegistry,
-    eff: &tessera_config::EffectiveConfig,
-) -> Vec<tessera_mcp::McpSession> {
+pub(crate) async fn attach_mcp(registry: &mut tessera_tools::ToolRegistry, eff: &tessera_config::EffectiveConfig) -> Vec<tessera_mcp::McpSession> {
     let mut sessions = Vec::new();
     for cfg in mcp_server_configs(eff) {
         match tessera_mcp::McpSession::connect(&cfg).await {
@@ -388,11 +343,7 @@ pub(crate) async fn attach_mcp(
                     cfg.name,
                     if cfg.url.as_deref().is_some_and(|u| !u.trim().is_empty()) { "http" } else { "stdio" },
                     registered.len(),
-                    if skipped > 0 {
-                        format!(", {skipped} skipped (name already in use)")
-                    } else {
-                        String::new()
-                    }
+                    if skipped > 0 { format!(", {skipped} skipped (name already in use)") } else { String::new() }
                 );
                 sessions.push(session);
             }
@@ -442,12 +393,7 @@ fn preset_models(preset: &str) -> Option<(&'static str, &'static str, &'static s
 
 /// Preset only applies to the DeepSeek provider (the model ids above).
 fn active_preset(eff: &tessera_config::EffectiveConfig) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
-    let applies = eff
-        .config
-        .provider
-        .as_deref()
-        .map(|p| p.eq_ignore_ascii_case("deepseek"))
-        .unwrap_or(true);
+    let applies = eff.config.provider.as_deref().map(|p| p.eq_ignore_ascii_case("deepseek")).unwrap_or(true);
     if !applies {
         return None;
     }
@@ -468,11 +414,7 @@ pub(crate) fn role_models(eff: &tessera_config::EffectiveConfig) -> tessera_core
 /// (`verifier_enabled = true`, or `verifier_model` is set unless explicitly
 /// disabled). Empty → use the main model.
 pub(crate) fn verifier_model(eff: &tessera_config::EffectiveConfig, main_model: &str) -> Option<String> {
-    let explicit = eff
-        .config
-        .verifier_model
-        .clone()
-        .or_else(|| active_preset(eff).map(|p| p.1.to_string()));
+    let explicit = eff.config.verifier_model.clone().or_else(|| active_preset(eff).map(|p| p.1.to_string()));
     let enabled = eff.config.verifier_enabled.unwrap_or(explicit.is_some());
     if !enabled {
         return None;
@@ -501,13 +443,7 @@ pub(crate) fn subagent_config(eff: &tessera_config::EffectiveConfig) -> Option<t
 /// `tool/result` — crash, hard budget stop, older logs) by appending explicit
 /// `unknown` results, then record `session/resumed`. Mirrors the RPC/TUI
 /// resume paths so headless `tessera run --resume` is repaired too.
-fn replay_resumed_log(
-    path: &std::path::Path,
-    cwd: &std::path::Path,
-    model: &str,
-    provider: &str,
-    transport: &str,
-) -> anyhow::Result<EventLog> {
+fn replay_resumed_log(path: &std::path::Path, cwd: &std::path::Path, model: &str, provider: &str, transport: &str) -> anyhow::Result<EventLog> {
     let mut log = EventLog::replay(path)?;
     let orphans = log.mark_orphans_unknown();
     log.emit(
@@ -532,32 +468,21 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     for w in &eff.warnings {
         eprintln!("config warning: {w}");
     }
-    let provider_arg = args
-        .provider
-        .clone()
-        .or_else(|| eff.config.provider.clone())
-        .unwrap_or_else(|| "mock".to_string());
+    let provider_arg = args.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let model_arg = args.model.clone().or_else(|| eff.config.model.clone());
-    let cfg = AppConfig::resolve(
-        provider_arg,
-        model_arg,
-        args.base_url.clone(),
-        args.temperature,
-        args.max_output_tokens,
-    );
+    let cfg = AppConfig::resolve(provider_arg, model_arg, args.base_url.clone(), args.temperature, args.max_output_tokens);
     let provider = cfg.build_provider()?;
-    let resumed_path = args
-        .resume
-        .as_ref()
-        .map(|p| if p.is_absolute() { p.clone() } else { cwd.join(p) });
+    let resumed_path = args.resume.as_ref().map(|p| if p.is_absolute() { p.clone() } else { cwd.join(p) });
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
     let events_path = match &resumed_path {
         Some(p) => p.clone(),
         None => {
-            let events_rel = args.events.clone().unwrap_or_else(|| {
-                PathBuf::from(".tessera/sessions").join(&session_id).join("events.jsonl")
-            });
-            if events_rel.is_absolute() { events_rel } else { cwd.join(events_rel) }
+            let events_rel = args.events.clone().unwrap_or_else(|| PathBuf::from(".tessera/sessions").join(&session_id).join("events.jsonl"));
+            if events_rel.is_absolute() {
+                events_rel
+            } else {
+                cwd.join(events_rel)
+            }
         }
     };
     let (log, history) = match &resumed_path {
@@ -583,12 +508,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     let log = Arc::new(Mutex::new(log));
 
     let artifacts = cwd.join(".tessera/artifacts");
-    let policy_mode = parse_policy_mode(
-        args.policy_mode
-            .clone()
-            .or_else(|| eff.config.policy_mode.clone())
-            .as_deref(),
-    )?;
+    let policy_mode = parse_policy_mode(args.policy_mode.clone().or_else(|| eff.config.policy_mode.clone()).as_deref())?;
     let config_dir = tessera_config::default_config_dir();
     let rules = build_policy_rules(&cwd, &config_dir, &eff);
     let policy = Arc::new(tessera_policy::PolicyEngine::new(&cwd, policy_mode, rules));
@@ -604,34 +524,22 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     // Language-server diagnostics (Phase 2): only when enabled and a runnable
     // server is installed; otherwise the verify gate / build output is the
     // source of truth (doctor reports availability).
-    let diagnostics = if eff.config.lsp_enabled.unwrap_or(true) {
-        tessera_lsp::LspDiagnostics::detect(&cwd)
-    } else {
-        None
-    };
+    let diagnostics = if eff.config.lsp_enabled.unwrap_or(true) { tessera_lsp::LspDiagnostics::detect(&cwd) } else { None };
     let provider_for_verifier = provider.clone();
-    let mut runner = Runner::new(provider, registry, log.clone(), ctx)
-        .with_policy(policy)
-        .with_grant_sink(Arc::new(FileGrantSink {
-            config_dir: config_dir.clone(),
-            workspace: cwd.clone(),
-            ttl_days: eff.config.approval_grant_ttl_days,
-        }));
+    let mut runner = Runner::new(provider, registry, log.clone(), ctx).with_policy(policy).with_grant_sink(Arc::new(FileGrantSink {
+        config_dir: config_dir.clone(),
+        workspace: cwd.clone(),
+        ttl_days: eff.config.approval_grant_ttl_days,
+    }));
     if let Some(d) = &diagnostics {
         runner = runner.with_diagnostics(d.clone());
     }
     if let Some(vm) = verifier_model(&eff, &cfg.model) {
-        runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(
-            provider_for_verifier,
-            vm,
-        )));
+        runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(provider_for_verifier, vm)));
     }
     let hooks = hook_specs(&eff);
     if !hooks.is_empty() {
-        runner = runner.with_hooks(Arc::new(tessera_core::CommandHookRunner {
-            hooks,
-            workspace: cwd.clone(),
-        }));
+        runner = runner.with_hooks(Arc::new(tessera_core::CommandHookRunner { hooks, workspace: cwd.clone() }));
     }
     let run_cfg = RunConfig {
         model: cfg.model.clone(),
@@ -647,11 +555,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
     };
     let outcome = match history {
-        Some(history) => {
-            runner
-                .resume_turn(history, &args.task, &run_cfg, CancellationToken::new())
-                .await
-        }
+        Some(history) => runner.resume_turn(history, &args.task, &run_cfg, CancellationToken::new()).await,
         None => runner.run_turn(&args.task, &run_cfg, CancellationToken::new()).await,
     };
     if let Some(d) = &diagnostics {
@@ -697,9 +601,7 @@ pub(crate) fn parse_policy_mode(mode: Option<&str>) -> anyhow::Result<tessera_po
         Some("read-only") => Ok(tessera_policy::PolicyMode::ReadOnly),
         Some("workspace-write") => Ok(tessera_policy::PolicyMode::WorkspaceWrite),
         Some("full-access") | None => Ok(tessera_policy::PolicyMode::FullAccess),
-        Some(other) => anyhow::bail!(
-            "unknown policy mode `{other}` (use full-access | workspace-write | read-only)"
-        ),
+        Some(other) => anyhow::bail!("unknown policy mode `{other}` (use full-access | workspace-write | read-only)"),
     }
 }
 
@@ -713,31 +615,13 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     for w in &eff.warnings {
         eprintln!("config warning: {w}");
     }
-    let provider_arg = args
-        .provider
-        .clone()
-        .or_else(|| eff.config.provider.clone())
-        .unwrap_or_else(|| "mock".to_string());
+    let provider_arg = args.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let model_arg = args.model.clone().or_else(|| eff.config.model.clone());
-    let cfg = AppConfig::resolve(
-        provider_arg,
-        model_arg,
-        args.base_url.clone(),
-        None,
-        None,
-    );
+    let cfg = AppConfig::resolve(provider_arg, model_arg, args.base_url.clone(), None, None);
     let provider = cfg.build_provider()?;
-    let policy_mode = parse_policy_mode(
-        args.policy_mode
-            .clone()
-            .or_else(|| eff.config.policy_mode.clone())
-            .as_deref(),
-    )?;
+    let policy_mode = parse_policy_mode(args.policy_mode.clone().or_else(|| eff.config.policy_mode.clone()).as_deref())?;
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-    let events_path = cwd
-        .join(".tessera/sessions")
-        .join(&session_id)
-        .join("events.jsonl");
+    let events_path = cwd.join(".tessera/sessions").join(&session_id).join("events.jsonl");
     let log = match &args.resume {
         Some(session) => {
             let path = resolve_session_path(&cwd, session)?;
@@ -790,29 +674,17 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     run_cfg.compaction_llm = eff.config.compaction_llm.unwrap_or(false);
     let rpc_verifier_model = verifier_model(&eff, &cfg.model);
     let rpc_subagent = subagent_config(&eff);
-    let lsp = if eff.config.lsp_enabled.unwrap_or(true) {
-        tessera_lsp::LspDiagnostics::detect(&cwd)
-    } else {
-        None
-    };
+    let lsp = if eff.config.lsp_enabled.unwrap_or(true) { tessera_lsp::LspDiagnostics::detect(&cwd) } else { None };
     let diagnostics = lsp.as_ref().map(|d| -> Arc<dyn tessera_protocol::DiagnosticsProvider> { d.clone() });
     let config_dir = tessera_config::default_config_dir();
     let rules = build_policy_rules(&cwd, &config_dir, &eff);
-    let grant_sink: Arc<dyn GrantSink> = Arc::new(FileGrantSink {
-        config_dir: config_dir.clone(),
-        workspace: cwd.clone(),
-        ttl_days: eff.config.approval_grant_ttl_days,
-    });
+    let grant_sink: Arc<dyn GrantSink> =
+        Arc::new(FileGrantSink { config_dir: config_dir.clone(), workspace: cwd.clone(), ttl_days: eff.config.approval_grant_ttl_days });
     let hooks = hook_specs(&eff);
-    let hook_runner: Option<Arc<dyn tessera_core::HookRunner>> = if hooks.is_empty() {
-        None
-    } else {
-        Some(Arc::new(tessera_core::CommandHookRunner {
-            hooks,
-            workspace: cwd.clone(),
-        }))
-    };
+    let hook_runner: Option<Arc<dyn tessera_core::HookRunner>> =
+        if hooks.is_empty() { None } else { Some(Arc::new(tessera_core::CommandHookRunner { hooks, workspace: cwd.clone() })) };
     let rpc_cfg = tessera_rpc::RpcConfig {
+        config_dir: config_dir.clone(),
         workspace: cwd,
         provider_name: cfg.provider.clone(),
         policy_mode,
@@ -865,10 +737,7 @@ pub(crate) fn resolve_session_path(cwd: &std::path::Path, session: &str) -> anyh
     if cand.is_file() {
         Ok(cand)
     } else {
-        anyhow::bail!(
-            "session `{session}` not found under {}",
-            cwd.join(".tessera/sessions").display()
-        )
+        anyhow::bail!("session `{session}` not found under {}", cwd.join(".tessera/sessions").display())
     }
 }
 
@@ -897,18 +766,13 @@ fn latest_session_events(cwd: &std::path::Path) -> anyhow::Result<PathBuf> {
             }
         }
     }
-    best.map(|(_, p)| p)
-        .ok_or_else(|| anyhow::anyhow!("no sessions found under {}", root.display()))
+    best.map(|(_, p)| p).ok_or_else(|| anyhow::anyhow!("no sessions found under {}", root.display()))
 }
 
 /// Taint state derived from the event log: the LAST `taint/raised` or
 /// `taint/cleared` event decides. `None` = not tainted.
 fn taint_from_log(log: &EventLog) -> Option<serde_json::Value> {
-    let ev = log
-        .events()
-        .iter()
-        .rev()
-        .find(|e| e.kind == "taint/raised" || e.kind == "taint/cleared")?;
+    let ev = log.events().iter().rev().find(|e| e.kind == "taint/raised" || e.kind == "taint/cleared")?;
     if ev.kind == "taint/cleared" {
         None
     } else {
@@ -933,16 +797,8 @@ pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
             let log = EventLog::replay(&path)?;
             let state = taint_from_log(&log);
             let tainted = state.is_some();
-            let source = state
-                .as_ref()
-                .and_then(|d| d.get("source"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let detail = state
-                .as_ref()
-                .and_then(|d| d.get("detail"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            let source = state.as_ref().and_then(|d| d.get("source")).and_then(|v| v.as_str()).map(str::to_string);
+            let detail = state.as_ref().and_then(|d| d.get("detail")).and_then(|v| v.as_str()).map(str::to_string);
             if json {
                 println!(
                     "{}",
@@ -960,10 +816,7 @@ pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
                     "tainted: {} (source: {}{})",
                     log.session_id,
                     source.as_deref().unwrap_or("unknown"),
-                    detail
-                        .as_deref()
-                        .map(|d| format!(", detail: {d}"))
-                        .unwrap_or_default()
+                    detail.as_deref().map(|d| format!(", detail: {d}")).unwrap_or_default()
                 );
                 println!("path: {}", path.display());
                 println!("clear with: tessera taint clear --session {}", log.session_id);
@@ -980,9 +833,7 @@ pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
             };
             let mut log = EventLog::replay(&path)?;
             let was_tainted = taint_from_log(&log).is_some();
-            let reason = reason
-                .filter(|r| !r.trim().is_empty())
-                .unwrap_or_else(|| "user cleared via CLI".to_string());
+            let reason = reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "user cleared via CLI".to_string());
             let ev = log.emit(
                 "taint/cleared",
                 serde_json::json!({
@@ -1005,12 +856,7 @@ pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
                     })
                 );
             } else {
-                println!(
-                    "taint cleared for {} ({}): {}",
-                    log.session_id,
-                    if was_tainted { "was tainted" } else { "was not tainted" },
-                    reason
-                );
+                println!("taint cleared for {} ({}): {}", log.session_id, if was_tainted { "was tainted" } else { "was not tainted" }, reason);
                 println!("path: {} (event seq {seq})", path.display());
                 println!("takes effect the next time this session is resumed");
             }
@@ -1019,13 +865,7 @@ pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
     }
 }
 
-fn branch_session(
-    cwd: &std::path::Path,
-    session: &str,
-    upto: u64,
-    label: &str,
-    json: bool,
-) -> anyhow::Result<i32> {
+fn branch_session(cwd: &std::path::Path, session: &str, upto: u64, label: &str, json: bool) -> anyhow::Result<i32> {
     let path = resolve_session_path(cwd, session)?;
     let log = EventLog::replay(&path)?;
     let new_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
@@ -1052,13 +892,7 @@ fn branch_session(
             })
         );
     } else {
-        println!(
-            "{label} {} -> {} ({} events, up to seq {})",
-            log.session_id,
-            new_id,
-            forked.len(),
-            upto
-        );
+        println!("{label} {} -> {} ({} events, up to seq {})", log.session_id, new_id, forked.len(), upto);
         println!("path: {}", out_path.display());
     }
     Ok(0)
@@ -1089,18 +923,9 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                         .iter()
                         .rev()
                         .find(|e| e.kind == "turn/ended")
-                        .map(|e| {
-                            e.data
-                                .get("outcome")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("?")
-                                .to_string()
-                        })
+                        .map(|e| e.data.get("outcome").and_then(|v| v.as_str()).unwrap_or("?").to_string())
                         .unwrap_or_else(|| "-".to_string());
-                    let created = events
-                        .iter()
-                        .find(|e| e.kind == "session/created")
-                        .or_else(|| events.first());
+                    let created = events.iter().find(|e| e.kind == "session/created").or_else(|| events.first());
                     let created_ts = created.map(|e| e.ts.clone()).unwrap_or_default();
                     let mut model = String::new();
                     let mut provider = String::new();
@@ -1143,7 +968,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
             if json {
                 println!("{}", serde_json::Value::Array(rows));
             } else {
-                println!("{:<34} {:>6} {:>8} {}", "SESSION", "EVENTS", "LAST_SEQ", "LAST_OUTCOME");
+                println!("{:<34} {:>6} {:>8} LAST_OUTCOME", "SESSION", "EVENTS", "LAST_SEQ");
                 for r in rows {
                     println!(
                         "{:<34} {:>6} {:>8} {}",
@@ -1167,11 +992,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
             }
             println!("session: {}", log.session_id);
             println!("path: {}", path.display());
-            println!(
-                "events: {} last_seq: {}",
-                log.len(),
-                log.events().last().map(|e| e.seq).unwrap_or(0)
-            );
+            println!("events: {} last_seq: {}", log.len(), log.events().last().map(|e| e.seq).unwrap_or(0));
             println!("orphan tool calls: {:?}", log.orphan_calls());
             let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
             for e in log.events() {
@@ -1182,12 +1003,8 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        SessionsAction::Fork { session, upto, json } => {
-            branch_session(&cwd, &session, upto, "forked", json)
-        }
-        SessionsAction::Rewind { session, to, json } => {
-            branch_session(&cwd, &session, to, "rewound", json)
-        }
+        SessionsAction::Fork { session, upto, json } => branch_session(&cwd, &session, upto, "forked", json),
+        SessionsAction::Rewind { session, to, json } => branch_session(&cwd, &session, to, "rewound", json),
         SessionsAction::Export { session, out, json } => {
             let path = resolve_session_path(&cwd, &session)?;
             let log = EventLog::replay(&path)?;
@@ -1195,9 +1012,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
             let out_path = match out {
                 Some(p) if p.is_absolute() => p,
                 Some(p) => cwd.join(p),
-                None => cwd
-                    .join(".tessera/exports")
-                    .join(format!("{}.html", crate::export::safe_export_name(&log.session_id, &session))),
+                None => cwd.join(".tessera/exports").join(format!("{}.html", crate::export::safe_export_name(&log.session_id, &session))),
             };
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -1214,13 +1029,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                     })
                 );
             } else {
-                println!(
-                    "exported session {} ({} events) -> {} ({} bytes)",
-                    log.session_id,
-                    log.events().len(),
-                    out_path.display(),
-                    html.len()
-                );
+                println!("exported session {} ({} events) -> {} ({} bytes)", log.session_id, log.events().len(), out_path.display(), html.len());
             }
             Ok(0)
         }
@@ -1247,9 +1056,7 @@ pub fn trust(args: TrustArgs) -> anyhow::Result<i32> {
     let config_dir = tessera_config::default_config_dir();
     let target = match &args.cmd {
         TrustAction::Status => cwd.clone(),
-        TrustAction::Allow { path } | TrustAction::Revoke { path } => {
-            path.clone().unwrap_or_else(|| cwd.clone())
-        }
+        TrustAction::Allow { path } | TrustAction::Revoke { path } => path.clone().unwrap_or_else(|| cwd.clone()),
     };
     match args.cmd {
         TrustAction::Status => {
@@ -1258,16 +1065,8 @@ pub fn trust(args: TrustArgs) -> anyhow::Result<i32> {
             println!("config dir: {}", config_dir.display());
             println!("workspace: {}", tessera_config::normalize_workspace(&cwd));
             println!("trusted: {}", if eff.trusted { "yes" } else { "no" });
-            println!(
-                "user config: {} ({})",
-                eff.user_config_path.display(),
-                if eff.user_config_path.is_file() { "present" } else { "missing" }
-            );
-            println!(
-                "project config: {} ({})",
-                eff.project_config_path.display(),
-                if eff.project_config_path.is_file() { "present" } else { "missing" }
-            );
+            println!("user config: {} ({})", eff.user_config_path.display(), if eff.user_config_path.is_file() { "present" } else { "missing" });
+            println!("project config: {} ({})", eff.project_config_path.display(), if eff.project_config_path.is_file() { "present" } else { "missing" });
             println!("project config loaded: {}", eff.project_config_loaded);
             for w in &eff.warnings {
                 println!("warning: {w}");
@@ -1277,19 +1076,12 @@ pub fn trust(args: TrustArgs) -> anyhow::Result<i32> {
         }
         TrustAction::Allow { .. } => {
             tessera_config::allow_workspace(&target, &config_dir)?;
-            println!(
-                "trusted workspace: {}",
-                tessera_config::normalize_workspace(&target)
-            );
+            println!("trusted workspace: {}", tessera_config::normalize_workspace(&target));
             Ok(0)
         }
         TrustAction::Revoke { .. } => {
             let removed = tessera_config::revoke_workspace(&target, &config_dir)?;
-            println!(
-                "{} workspace: {}",
-                if removed { "revoked" } else { "was not trusted:" },
-                tessera_config::normalize_workspace(&target)
-            );
+            println!("{} workspace: {}", if removed { "revoked" } else { "was not trusted:" }, tessera_config::normalize_workspace(&target));
             Ok(0)
         }
     }
@@ -1316,11 +1108,7 @@ pub fn approvals(args: ApprovalsArgs) -> anyhow::Result<i32> {
     let config_dir = tessera_config::default_config_dir();
     match args.cmd {
         ApprovalsAction::List { json, all } => {
-            let grants = if all {
-                tessera_config::load_grants_checked(&config_dir)?
-            } else {
-                tessera_config::grants_for_workspace(&config_dir, &cwd)
-            };
+            let grants = if all { tessera_config::load_grants_checked(&config_dir)? } else { tessera_config::grants_for_workspace(&config_dir, &cwd) };
             if json {
                 println!("{}", serde_json::to_string(&grants)?);
             } else {
@@ -1329,16 +1117,10 @@ pub fn approvals(args: ApprovalsArgs) -> anyhow::Result<i32> {
                 if grants.is_empty() {
                     println!("no persisted grants");
                 } else {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                     for (i, g) in grants.iter().enumerate() {
                         if all {
-                            println!(
-                                "  {}  {}  {}  [{}]  ({})",
-                                g.workspace, g.action, g.resource, g.tool, g.created_at
-                            );
+                            println!("  {}  {}  {}  [{}]  ({})", g.workspace, g.action, g.resource, g.tool, g.created_at);
                         } else {
                             println!(
                                 "  [{}] {}  {}  [{}]  ({}){}",
@@ -1361,19 +1143,13 @@ pub fn approvals(args: ApprovalsArgs) -> anyhow::Result<i32> {
                 Ok(0)
             }
             None => {
-                eprintln!(
-                    "no grant #{index} for {} (see `tessera approvals list`)",
-                    tessera_config::normalize_workspace(&cwd)
-                );
+                eprintln!("no grant #{index} for {} (see `tessera approvals list`)", tessera_config::normalize_workspace(&cwd));
                 Ok(1)
             }
         },
         ApprovalsAction::Clear => {
             let removed = tessera_config::revoke_grants_for_workspace(&config_dir, &cwd)?;
-            println!(
-                "cleared {removed} persisted grant(s) for {}",
-                tessera_config::normalize_workspace(&cwd)
-            );
+            println!("cleared {removed} persisted grant(s) for {}", tessera_config::normalize_workspace(&cwd));
             Ok(0)
         }
     }
@@ -1407,9 +1183,7 @@ pub fn parse_approval_answer(line: &str, rememberable: bool) -> Option<tessera_c
         "o" | "once" | "y" | "yes" => Some(ApprovalDecision::AllowOnce),
         "s" | "session" => Some(if rememberable { ApprovalDecision::AllowSession } else { ApprovalDecision::AllowOnce }),
         "a" | "always" => Some(if rememberable { ApprovalDecision::AllowAlways } else { ApprovalDecision::AllowOnce }),
-        "d" | "deny" | "n" | "no" => Some(ApprovalDecision::Deny {
-            feedback: if rest.is_empty() { None } else { Some(rest.to_string()) },
-        }),
+        "d" | "deny" | "n" | "no" => Some(ApprovalDecision::Deny { feedback: if rest.is_empty() { None } else { Some(rest.to_string()) } }),
         _ => None,
     }
 }
@@ -1430,10 +1204,7 @@ impl tessera_core::ApprovalHandler for TuiApprover {
         if !req.reason.is_empty() {
             println!("reason: {}", req.reason);
         }
-        println!(
-            "preview: {}",
-            req.preview.chars().take(400).collect::<String>()
-        );
+        println!("preview: {}", req.preview.chars().take(400).collect::<String>());
         if !req.rememberable {
             println!("(non-rememberable request: session/always answers are treated as allow once)");
         }
@@ -1447,11 +1218,7 @@ impl tessera_core::ApprovalHandler for TuiApprover {
                     }
                     println!("invalid answer; type o, s, a or d [feedback]");
                 }
-                _ => {
-                    return tessera_core::ApprovalDecision::Deny {
-                        feedback: Some("input closed (fail-closed)".into()),
-                    }
-                }
+                _ => return tessera_core::ApprovalDecision::Deny { feedback: Some("input closed (fail-closed)".into()) },
             }
         }
     }
@@ -1480,28 +1247,16 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     for w in &eff.warnings {
         eprintln!("config warning: {w}");
     }
-    let provider_arg = args
-        .provider
-        .clone()
-        .or_else(|| eff.config.provider.clone())
-        .unwrap_or_else(|| "mock".to_string());
+    let provider_arg = args.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let model_arg = args.model.clone().or_else(|| eff.config.model.clone());
     let cfg = AppConfig::resolve(provider_arg, model_arg, args.base_url.clone(), None, None);
     let provider = cfg.build_provider()?;
-    let policy_mode = parse_policy_mode(
-        args.policy_mode
-            .clone()
-            .or_else(|| eff.config.policy_mode.clone())
-            .as_deref(),
-    )?;
+    let policy_mode = parse_policy_mode(args.policy_mode.clone().or_else(|| eff.config.policy_mode.clone()).as_deref())?;
     let config_dir = tessera_config::default_config_dir();
     let rules = build_policy_rules(&cwd, &config_dir, &eff);
     let policy = Arc::new(tessera_policy::PolicyEngine::new(&cwd, policy_mode, rules));
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-    let events_path = cwd
-        .join(".tessera/sessions")
-        .join(&session_id)
-        .join("events.jsonl");
+    let events_path = cwd.join(".tessera/sessions").join(&session_id).join("events.jsonl");
     let (log, has_history) = match &args.resume {
         Some(session) => {
             let path = resolve_session_path(&cwd, session)?;
@@ -1535,14 +1290,8 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     ctx.verify_commands = eff.verify_commands();
     // Same language-server diagnostics policy as the headless runner: attach
     // when enabled and a runnable server is detected.
-    let diagnostics = if eff.config.lsp_enabled.unwrap_or(true) {
-        tessera_lsp::LspDiagnostics::detect(&cwd)
-    } else {
-        None
-    };
-    let input: SharedLines = Arc::new(tokio::sync::Mutex::new(
-        tokio::io::BufReader::new(tokio::io::stdin()).lines(),
-    ));
+    let diagnostics = if eff.config.lsp_enabled.unwrap_or(true) { tessera_lsp::LspDiagnostics::detect(&cwd) } else { None };
+    let input: SharedLines = Arc::new(tokio::sync::Mutex::new(tokio::io::BufReader::new(tokio::io::stdin()).lines()));
     let provider_for_verifier = provider.clone();
     let mut runner = Runner::new(provider, registry, log.clone(), ctx)
         .with_policy(policy)
@@ -1553,26 +1302,16 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
                 let _ = std::io::stdout().flush();
             }
         }))
-        .with_grant_sink(Arc::new(FileGrantSink {
-            config_dir: config_dir.clone(),
-            workspace: cwd.clone(),
-            ttl_days: eff.config.approval_grant_ttl_days,
-        }));
+        .with_grant_sink(Arc::new(FileGrantSink { config_dir: config_dir.clone(), workspace: cwd.clone(), ttl_days: eff.config.approval_grant_ttl_days }));
     if let Some(d) = &diagnostics {
         runner = runner.with_diagnostics(d.clone());
     }
     if let Some(vm) = verifier_model(&eff, &cfg.model) {
-        runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(
-            provider_for_verifier,
-            vm,
-        )));
+        runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(provider_for_verifier, vm)));
     }
     let hooks = hook_specs(&eff);
     if !hooks.is_empty() {
-        runner = runner.with_hooks(Arc::new(tessera_core::CommandHookRunner {
-            hooks,
-            workspace: cwd.clone(),
-        }));
+        runner = runner.with_hooks(Arc::new(tessera_core::CommandHookRunner { hooks, workspace: cwd.clone() }));
     }
     let run_cfg = RunConfig {
         model: cfg.model.clone(),
@@ -1587,10 +1326,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
     };
-    println!(
-        "Tessera TUI · provider {} · model {} · policy {:?}",
-        cfg.provider, cfg.model, policy_mode
-    );
+    println!("Tessera TUI · provider {} · model {} · policy {:?}", cfg.provider, cfg.model, policy_mode);
     println!("Type a task and press Enter. /help for commands, /quit to exit.");
     let mut first_turn = !has_history;
     loop {
@@ -1779,32 +1515,14 @@ pub async fn mcp(args: McpArgs) -> anyhow::Result<i32> {
         for r in &rows {
             if r["connected"] == true {
                 let tools = r["tools"].as_array().cloned().unwrap_or_default();
-                println!(
-                    "server `{}` connected ({} tool(s))",
-                    r["server"].as_str().unwrap_or(""),
-                    tools.len()
-                );
+                println!("server `{}` connected ({} tool(s))", r["server"].as_str().unwrap_or(""), tools.len());
                 for t in tools {
-                    let desc: String = t["description"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .take(80)
-                        .collect();
+                    let desc: String = t["description"].as_str().unwrap_or("").chars().take(80).collect();
                     let filtered = if t["exposed"] == true { "" } else { " (filtered by allow_tools)" };
-                    println!(
-                        "  {}  —  {}{}",
-                        t["full_name"].as_str().unwrap_or(""),
-                        desc,
-                        filtered
-                    );
+                    println!("  {}  —  {}{}", t["full_name"].as_str().unwrap_or(""), desc, filtered);
                 }
             } else {
-                println!(
-                    "server `{}` FAILED: {}",
-                    r["server"].as_str().unwrap_or(""),
-                    r["error"].as_str().unwrap_or("")
-                );
+                println!("server `{}` FAILED: {}", r["server"].as_str().unwrap_or(""), r["error"].as_str().unwrap_or(""));
             }
         }
     }
@@ -1836,11 +1554,7 @@ pub async fn models(kind: String, base_url: String, bearer: bool) -> anyhow::Res
         String::new()
     };
     let anthropic = matches!(kind.trim().to_ascii_lowercase().as_str(), "anthropic" | "claude");
-    let key = if anthropic {
-        env_key(&["TESSERA_API_KEY", "ANTHROPIC_API_KEY"])
-    } else {
-        env_key(&["TESSERA_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"])
-    };
+    let key = if anthropic { env_key(&["TESSERA_API_KEY", "ANTHROPIC_API_KEY"]) } else { env_key(&["TESSERA_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"]) };
     let kind_norm = if anthropic { "anthropic".to_string() } else { "openai".to_string() };
     match tessera_llm::list_models(&kind_norm, &base_url, &key, bearer).await {
         Ok(models) => {
@@ -1867,11 +1581,7 @@ pub async fn balance(args: BalanceArgs) -> anyhow::Result<i32> {
         None => std::env::current_dir()?,
     };
     let eff = tessera_config::load_effective(&cwd);
-    let provider = args
-        .provider
-        .clone()
-        .or_else(|| eff.config.provider.clone())
-        .unwrap_or_else(|| "mock".to_string());
+    let provider = args.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let env_base = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let env_key = |names: &[&str]| -> String {
         for n in names {
@@ -1885,24 +1595,15 @@ pub async fn balance(args: BalanceArgs) -> anyhow::Result<i32> {
     };
     let (base_url, key) = match provider.as_str() {
         "deepseek" => (
-            args.base_url
-                .clone()
-                .or_else(|| env_base("TESSERA_BASE_URL"))
-                .unwrap_or_else(|| "https://api.deepseek.com".to_string()),
+            args.base_url.clone().or_else(|| env_base("TESSERA_BASE_URL")).unwrap_or_else(|| "https://api.deepseek.com".to_string()),
             env_key(&["TESSERA_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"]),
         ),
         "openai-compatible" | "openai" => (
-            args.base_url
-                .clone()
-                .or_else(|| env_base("TESSERA_BASE_URL"))
-                .unwrap_or_default(),
+            args.base_url.clone().or_else(|| env_base("TESSERA_BASE_URL")).unwrap_or_default(),
             env_key(&["TESSERA_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"]),
         ),
         "anthropic" | "claude" => (
-            args.base_url
-                .clone()
-                .or_else(|| env_base("TESSERA_ANTHROPIC_BASE_URL"))
-                .unwrap_or_else(|| "https://api.anthropic.com".to_string()),
+            args.base_url.clone().or_else(|| env_base("TESSERA_ANTHROPIC_BASE_URL")).unwrap_or_else(|| "https://api.anthropic.com".to_string()),
             env_key(&["TESSERA_API_KEY", "ANTHROPIC_API_KEY"]),
         ),
         _ => (args.base_url.clone().unwrap_or_default(), String::new()),
@@ -1952,12 +1653,7 @@ pub async fn balance(args: BalanceArgs) -> anyhow::Result<i32> {
 
 /// Diagnostic suffix for a stdio MCP server: env variable NAMES (never
 /// values — they may hold secrets) and the configured working directory.
-fn mcp_env_cwd_summary(
-    env: &std::collections::BTreeMap<String, String>,
-    inherit_env: bool,
-    pass_env: &[String],
-    cwd: Option<&std::path::Path>,
-) -> String {
+fn mcp_env_cwd_summary(env: &std::collections::BTreeMap<String, String>, inherit_env: bool, pass_env: &[String], cwd: Option<&std::path::Path>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if inherit_env {
         parts.push("inherits full parent env".to_string());
@@ -1986,10 +1682,7 @@ pub fn doctor() -> anyhow::Result<i32> {
     println!("shell: {}", if cfg!(windows) { "cmd /C" } else { "sh -c" });
     let eff = tessera_config::load_effective(&cwd);
     println!("config dir: {}", tessera_config::default_config_dir().display());
-    println!(
-        "workspace trusted: {} (project config loaded: {})",
-        eff.trusted, eff.project_config_loaded
-    );
+    println!("workspace trusted: {} (project config loaded: {})", eff.trusted, eff.project_config_loaded);
     for w in &eff.warnings {
         println!("config warning: {w}");
     }
@@ -2036,15 +1729,11 @@ pub fn doctor() -> anyhow::Result<i32> {
         Some(m) => println!("verifier: enabled (model {m})"),
         None => println!("verifier: disabled"),
     }
-    println!(
-        "compaction llm summary: {}",
-        if eff.config.compaction_llm.unwrap_or(false) { "on" } else { "off" }
-    );
+    println!("compaction llm summary: {}", if eff.config.compaction_llm.unwrap_or(false) { "on" } else { "off" });
     match subagent_config(&eff) {
-        Some(sa) => println!(
-            "subagent: enabled (read_only={} max_steps={} max_depth={} timeout_ms={})",
-            sa.read_only, sa.max_steps, sa.max_depth, sa.timeout_ms
-        ),
+        Some(sa) => {
+            println!("subagent: enabled (read_only={} max_steps={} max_depth={} timeout_ms={})", sa.read_only, sa.max_steps, sa.max_depth, sa.timeout_ms)
+        }
         None => println!("subagent: disabled"),
     }
     if let Some(scope) = &eff.config.scope_allow {
@@ -2065,28 +1754,13 @@ pub fn doctor() -> anyhow::Result<i32> {
         // `available` = found on PATH; `runnable` = `--version` actually works
         // (a rustup proxy without the component installed answers with an error).
         let runnable = s.available && tessera_lsp::spec_is_runnable(&s);
-        println!(
-            "  lsp[{}]: {} {} available={} runnable={}",
-            s.language,
-            s.command,
-            s.args.join(" "),
-            s.available,
-            runnable
-        );
+        println!("  lsp[{}]: {} {} available={} runnable={}", s.language, s.command, s.args.join(" "), s.available, runnable);
     }
     match tessera_lsp::find_runnable_spec(&cwd) {
-        Some(s) => println!(
-            "lsp diagnostics: enabled via {} ({}) — events `diagnostics/published`; override with TESSERA_LSP_CMD",
-            s.command, s.language
-        ),
-        None => println!(
-            "lsp diagnostics: no runnable language server — degrade to verify/build output (set TESSERA_LSP_CMD to override)"
-        ),
+        Some(s) => println!("lsp diagnostics: enabled via {} ({}) — events `diagnostics/published`; override with TESSERA_LSP_CMD", s.command, s.language),
+        None => println!("lsp diagnostics: no runnable language server — degrade to verify/build output (set TESSERA_LSP_CMD to override)"),
     }
-    println!(
-        "tool soffice: {}",
-        if tessera_runner::find_on_path("soffice").is_some() { "available" } else { "missing" }
-    );
+    println!("tool soffice: {}", if tessera_runner::find_on_path("soffice").is_some() { "available" } else { "missing" });
     for bin in ["rust-analyzer", "basedpyright-langserver", "pyright-langserver", "clangd", "cargo", "python", "python3", "cmake", "make"] {
         println!("  tool {bin}: {}", if tessera_runner::find_on_path(bin).is_some() { "available" } else { "missing" });
     }
@@ -2097,34 +1771,18 @@ pub fn doctor() -> anyhow::Result<i32> {
     println!("artifacts dir: {}", cwd.join(".tessera/artifacts").display());
     let sb = tessera_tools::sandbox::backend();
     println!("sandbox: {} — {}", sb.as_str(), sb.note());
-    let web_private = std::env::var("TESSERA_WEB_FETCH_ALLOW_PRIVATE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    println!(
-        "web_fetch: http/https only; private/loopback hosts {}",
-        if web_private { "ALLOWED (TESSERA_WEB_FETCH_ALLOW_PRIVATE set)" } else { "blocked" }
-    );
+    let web_private = std::env::var("TESSERA_WEB_FETCH_ALLOW_PRIVATE").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    println!("web_fetch: http/https only; private/loopback hosts {}", if web_private { "ALLOWED (TESSERA_WEB_FETCH_ALLOW_PRIVATE set)" } else { "blocked" });
     let mcp_servers = eff.mcp_servers();
     if mcp_servers.is_empty() {
         println!("mcp servers: none configured");
     } else {
         for s in &mcp_servers {
             if s.command.trim().is_empty() {
-                println!(
-                    "mcp server `{}`: {} (http{})",
-                    s.name,
-                    s.url.as_deref().unwrap_or(""),
-                    if s.oauth.is_some() { ", oauth" } else { "" }
-                );
+                println!("mcp server `{}`: {} (http{})", s.name, s.url.as_deref().unwrap_or(""), if s.oauth.is_some() { ", oauth" } else { "" });
             } else {
                 let cwd = s.cwd.as_deref().map(std::path::Path::new);
-                println!(
-                    "mcp server `{}`: {} {}{}",
-                    s.name,
-                    s.command,
-                    s.args.join(" "),
-                    mcp_env_cwd_summary(&s.env, s.inherit_env, &s.pass_env, cwd)
-                );
+                println!("mcp server `{}`: {} {}{}", s.name, s.command, s.args.join(" "), mcp_env_cwd_summary(&s.env, s.inherit_env, &s.pass_env, cwd));
             }
         }
     }
@@ -2133,12 +1791,7 @@ pub fn doctor() -> anyhow::Result<i32> {
         println!("hooks: none configured");
     } else {
         for h in &hooks {
-            println!(
-                "hook `{}`: {} (timeout {} ms)",
-                h.event,
-                h.command.chars().take(80).collect::<String>(),
-                h.timeout_ms.unwrap_or(5000)
-            );
+            println!("hook `{}`: {} (timeout {} ms)", h.event, h.command.chars().take(80).collect::<String>(), h.timeout_ms.unwrap_or(5000));
         }
     }
     // Plugin-contributed hooks and MCP servers (installed + enabled plugins).
@@ -2150,22 +1803,14 @@ pub fn doctor() -> anyhow::Result<i32> {
         println!("plugin hooks: none");
     } else {
         for (h, label) in wiring.hooks.iter().zip(wiring.hook_labels.iter()) {
-            println!(
-                "plugin hook `{}` ({label}): {} (timeout {} ms)",
-                h.event,
-                h.command.chars().take(80).collect::<String>(),
-                h.timeout_ms.unwrap_or(5000)
-            );
+            println!("plugin hook `{}` ({label}): {} (timeout {} ms)", h.event, h.command.chars().take(80).collect::<String>(), h.timeout_ms.unwrap_or(5000));
         }
     }
     let mut seen_names: Vec<String> = mcp_servers.iter().map(|s| s.name.clone()).collect();
     let mut plugin_mcp_lines: Vec<String> = Vec::new();
     for (cfg, label) in wiring.mcp.iter().zip(wiring.mcp_labels.iter()) {
         if seen_names.iter().any(|n| n == &cfg.name) {
-            plugin_mcp_lines.push(format!(
-                "plugin warning: MCP server `{}` from {label} skipped: name already in use",
-                cfg.name
-            ));
+            plugin_mcp_lines.push(format!("plugin warning: MCP server `{}` from {label} skipped: name already in use", cfg.name));
             continue;
         }
         seen_names.push(cfg.name.clone());
@@ -2214,11 +1859,7 @@ mod tests {
              [[permissions]]\naction = \"tool.x\"\nresource = \"y\"\neffect = \"nonsense\"\n",
         )
         .unwrap();
-        std::fs::write(
-            ws.join(".tessera/config.toml"),
-            "[[permissions]]\naction = \"fs.write\"\nresource = \"src/**\"\neffect = \"deny\"\n",
-        )
-        .unwrap();
+        std::fs::write(ws.join(".tessera/config.toml"), "[[permissions]]\naction = \"fs.write\"\nresource = \"src/**\"\neffect = \"deny\"\n").unwrap();
 
         // Untrusted workspace: project rules are ignored, unknown effect skipped.
         let eff = tessera_config::load_effective_in(&ws, &cfg);
@@ -2236,7 +1877,9 @@ mod tests {
         assert_eq!(rules[1].scope, Scope::Project);
         assert_eq!(rules[1].effect, Effect::Deny);
         let engine = tessera_policy::PolicyEngine::new(&ws, tessera_policy::PolicyMode::WorkspaceWrite, rules);
-        assert!(engine.check_shell("cargo build").is_allowed(), "config glob allow applies");
+        let repo_code = engine.check_shell("cargo build");
+        assert_eq!(repo_code.effect, Effect::Ask, "repo-code execution requires one-time approval");
+        assert!(!repo_code.rememberable);
         assert!(engine.check_path("fs.write", &ws.join("src/lib.rs")).is_denied(), "project deny applies");
         assert!(engine.check_path("fs.write", &ws.join("README.md")).is_allowed(), "mode default elsewhere");
 
@@ -2338,11 +1981,7 @@ mod tests {
         assert_eq!(sa.timeout_ms, 5000);
 
         // Explicit disable: verifier off, subagent off; default verifier follows verifier_model presence.
-        std::fs::write(
-            cfg.join("config.toml"),
-            "verifier_model = \"v\"\nverifier_enabled = false\n[subagent]\nenabled = false\n",
-        )
-        .unwrap();
+        std::fs::write(cfg.join("config.toml"), "verifier_model = \"v\"\nverifier_enabled = false\n[subagent]\nenabled = false\n").unwrap();
         let eff2 = tessera_config::load_effective_in(&ws, &cfg);
         assert_eq!(verifier_model(&eff2, "main"), None, "explicitly disabled");
         assert!(subagent_config(&eff2).is_none(), "subagent disabled");
@@ -2376,11 +2015,7 @@ mod tests {
         assert_eq!(rm.subagent.as_deref(), Some("deepseek-flash"));
         assert_eq!(verifier_model(&eff, "deepseek-flash").as_deref(), Some("deepseek-v4-pro"));
         // Explicit role models override the preset; explicit verifier_enabled=false wins.
-        std::fs::write(
-            cfg.join("config.toml"),
-            "preset = \"balanced\"\nplanner_model = \"custom-p\"\nverifier_enabled = false\n",
-        )
-        .unwrap();
+        std::fs::write(cfg.join("config.toml"), "preset = \"balanced\"\nplanner_model = \"custom-p\"\nverifier_enabled = false\n").unwrap();
         let eff = tessera_config::load_effective_in(&ws, &cfg);
         assert_eq!(role_models(&eff).planner.as_deref(), Some("custom-p"));
         assert_eq!(verifier_model(&eff, "deepseek-flash"), None);
@@ -2475,11 +2110,7 @@ mod tests {
             }"#,
         );
         // An invalid pass_env name skips that plugin MCP entry with a warning.
-        write_plugin(
-            &cfg,
-            "badpass",
-            r#"{"name":"badpass","mcp":[{"name":"badenvpass","command":"x","pass_env":["A=B"]}]}"#,
-        );
+        write_plugin(&cfg, "badpass", r#"{"name":"badpass","mcp":[{"name":"badenvpass","command":"x","pass_env":["A=B"]}]}"#);
         // A plugin whose manifest fails validation is skipped as a whole
         // (empty hook command) and contributes nothing.
         write_plugin(&cfg, "brokenplug", r#"{"name":"brokenplug","hooks":[{"event":"post_tool","command":"   "}]}"#);
@@ -2506,11 +2137,7 @@ mod tests {
         assert!(wiring.mcp_warnings.iter().any(|w| w.contains("`badboth`") && w.contains("exactly one")));
         assert!(wiring.mcp_warnings.iter().any(|w| w.contains("empty name")));
         assert!(wiring.mcp_warnings.iter().any(|w| w.contains("invalid entry")));
-        assert!(
-            wiring.mcp_warnings.iter().any(|w| w.contains("invalid pass_env name `A=B`")),
-            "{:?}",
-            wiring.mcp_warnings
-        );
+        assert!(wiring.mcp_warnings.iter().any(|w| w.contains("invalid pass_env name `A=B`")), "{:?}", wiring.mcp_warnings);
         assert!(wiring.mcp_labels.iter().all(|l| l.starts_with("plugin:")));
 
         // Config hooks come first, then the plugin hook.
@@ -2530,14 +2157,10 @@ mod tests {
         // The plugin's pre_tool hook (matcher `shell`, command `exit 2`) really
         // blocks shell calls through the shared hook runner and ignores others.
         let runner = CommandHookRunner { hooks: specs.clone(), workspace: ws.clone() };
-        let blocked = runner
-            .run(&HookEvent::PreTool { call_id: "c1".into(), tool: "shell".into(), args: serde_json::json!({}) })
-            .await;
+        let blocked = runner.run(&HookEvent::PreTool { call_id: "c1".into(), tool: "shell".into(), args: serde_json::json!({}) }).await;
         assert_eq!(blocked.len(), 1, "{blocked:?}");
         assert!(blocked[0].block.is_some(), "plugin pre_tool hook must block shell: {:?}", blocked[0]);
-        let other = runner
-            .run(&HookEvent::PreTool { call_id: "c2".into(), tool: "read".into(), args: serde_json::json!({}) })
-            .await;
+        let other = runner.run(&HookEvent::PreTool { call_id: "c2".into(), tool: "read".into(), args: serde_json::json!({}) }).await;
         assert!(other.is_empty(), "matcher must skip non-matching tools: {other:?}");
 
         // Disabling the plugins removes both their hooks and their MCP servers.
@@ -2561,10 +2184,7 @@ mod tests {
         let path = root.join("events.jsonl");
         {
             let mut log = EventLog::with_file("ses_orphan", &path).unwrap();
-            log.emit(
-                "session/created",
-                serde_json::json!({"cwd": ws.display().to_string(), "model": "mock", "provider": "mock"}),
-            );
+            log.emit("session/created", serde_json::json!({"cwd": ws.display().to_string(), "model": "mock", "provider": "mock"}));
             log.emit("message/user", serde_json::json!({"content": "run a command"}));
             // Crash right after the assistant message: no tool/call, no tool/result.
             log.emit(
@@ -2585,11 +2205,7 @@ mod tests {
         assert_eq!(repaired.len(), 1);
         assert_eq!(repaired[0].data["call_id"], "c1");
         assert_eq!(repaired[0].data["status"], "unknown");
-        let resumed = log
-            .events()
-            .iter()
-            .find(|e| e.kind == "session/resumed")
-            .expect("session/resumed event");
+        let resumed = log.events().iter().find(|e| e.kind == "session/resumed").expect("session/resumed event");
         assert_eq!(resumed.data["transport"], "headless");
         assert_eq!(resumed.data["recovered_orphan_calls"], serde_json::json!(["c1"]));
 
@@ -2647,16 +2263,8 @@ mod tests {
         let want_cwd = cfg.join("plugins").join("envplug").join("server_dir");
         assert_eq!(psrv.cwd.as_deref(), Some(want_cwd.as_path()), "relative plugin cwd resolves against the plugin dir");
         assert_eq!(wiring.mcp[1].cwd.as_deref(), Some(abs_dir.as_path()));
-        assert!(
-            wiring.mcp_warnings.iter().any(|w| w.contains("`badenv`") && w.contains("invalid env entry")),
-            "{:?}",
-            wiring.mcp_warnings
-        );
-        assert!(
-            wiring.mcp_warnings.iter().any(|w| w.contains("`badcwd`") && w.contains("cwd contains a NUL byte")),
-            "{:?}",
-            wiring.mcp_warnings
-        );
+        assert!(wiring.mcp_warnings.iter().any(|w| w.contains("`badenv`") && w.contains("invalid env entry")), "{:?}", wiring.mcp_warnings);
+        assert!(wiring.mcp_warnings.iter().any(|w| w.contains("`badcwd`") && w.contains("cwd contains a NUL byte")), "{:?}", wiring.mcp_warnings);
 
         // Config-level entries carry env/cwd straight through to the MCP config.
         let eff = tessera_config::load_effective_in(&ws, &cfg);

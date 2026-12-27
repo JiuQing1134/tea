@@ -58,7 +58,6 @@ impl ThemeId {
 }
 
 pub struct Palette {
-    pub id: ThemeId,
     pub dark: bool,
     // canvas & surfaces
     pub canvas: Color32,
@@ -75,7 +74,6 @@ pub struct Palette {
     pub placeholder: Color32,
     // brand / primary
     pub primary: Color32,
-    pub primary_hover: Color32,
     pub primary_soft: Color32,
     pub primary_soft_2: Color32,
     pub primary_ink: Color32,
@@ -93,7 +91,6 @@ pub struct Palette {
     pub assistant_bubble: Color32,
     // brand tile ("Tea")
     pub brand_1: Color32,
-    pub brand_2: Color32,
     pub brand_border: Color32,
     pub brand_ink: Color32,
     // VS Code-style window chrome
@@ -107,8 +104,6 @@ pub struct Palette {
     pub rail: Color32,
     pub sidebar: Color32,
     pub selected: Color32,
-    pub scrollbar: Color32,
-    pub scrollbar_hover: Color32,
     pub code_bg: Color32,
     pub shadow: [u8; 4],
     // editor syntax highlight colours
@@ -128,7 +123,6 @@ const fn rgb(hex: u32) -> Color32 {
 
 /// 默认（浅色）
 pub static LIGHT: Palette = Palette {
-    id: ThemeId::Light,
     dark: false,
     canvas: rgb(0xf7f9fc),
     canvas_top: rgb(0xf1f7ff),
@@ -139,25 +133,23 @@ pub static LIGHT: Palette = Palette {
     border_strong: rgb(0xcbd6e4),
     text: rgb(0x1f2a37),
     text_2: rgb(0x526174),
-    muted: rgb(0x7d8a9d),
-    placeholder: rgb(0xa6b1c2),
-    primary: rgb(0x3b9bff),
-    primary_hover: rgb(0x2e8bf0),
+    muted: rgb(0x5f6d80),
+    placeholder: rgb(0x5f6d80),
+    primary: rgb(0x1768c4),
     primary_soft: rgb(0xeaf4ff),
     primary_soft_2: rgb(0xd9ecff),
-    primary_ink: rgb(0x2f7ddb),
-    success: rgb(0x16a36a),
+    primary_ink: rgb(0x175fae),
+    success: rgb(0x087f5b),
     success_soft: rgb(0xe8f8f0),
-    warning: rgb(0xd98a00),
+    warning: rgb(0x9a5b00),
     warning_soft: rgb(0xfff6e5),
-    danger: rgb(0xe5484d),
+    danger: rgb(0xc92a2a),
     danger_soft: rgb(0xfdecec),
-    violet: rgb(0x7c6cf0),
+    violet: rgb(0x5c4bc2),
     violet_soft: rgb(0xf0eefe),
-    user_bubble: rgb(0x3b9bff),
+    user_bubble: rgb(0x1768c4),
     assistant_bubble: rgb(0xf1f4f8),
     brand_1: rgb(0xecf8ef),
-    brand_2: rgb(0xc9ead2),
     brand_border: rgb(0x9fcdac),
     brand_ink: rgb(0x1d6b41),
     titlebar: rgb(0xeff3f8),
@@ -170,8 +162,6 @@ pub static LIGHT: Palette = Palette {
     rail: rgb(0xf4f7fb),
     sidebar: rgb(0xffffff),
     selected: rgb(0xeaf4ff),
-    scrollbar: rgb(0xc9d4e2),
-    scrollbar_hover: rgb(0xa9b8cb),
     code_bg: rgb(0xf2f5f9),
     syn_keyword: rgb(0x2f6feb),
     syn_string: rgb(0x1a8f5b),
@@ -186,7 +176,6 @@ pub static LIGHT: Palette = Palette {
 
 /// 米黄 Cream
 pub static CREAM: Palette = Palette {
-    id: ThemeId::Cream,
     dark: false,
     canvas: rgb(0xf5eedd),
     canvas_top: rgb(0xf8f2e4),
@@ -197,25 +186,23 @@ pub static CREAM: Palette = Palette {
     border_strong: rgb(0xd3c3a3),
     text: rgb(0x3b3324),
     text_2: rgb(0x5d5240),
-    muted: rgb(0x85785f),
-    placeholder: rgb(0xa79a82),
+    muted: rgb(0x6b5f4b),
+    placeholder: rgb(0x736955),
     primary: rgb(0x8a5a1e),
-    primary_hover: rgb(0x774c17),
     primary_soft: rgb(0xefe1c4),
     primary_soft_2: rgb(0xe3d0a7),
     primary_ink: rgb(0x7a4e16),
-    success: rgb(0x3f8a3c),
+    success: rgb(0x2f6f2d),
     success_soft: rgb(0xe7f0d6),
-    warning: rgb(0xb3741a),
+    warning: rgb(0x8a5c13),
     warning_soft: rgb(0xf8ebcf),
-    danger: rgb(0xb5483f),
+    danger: rgb(0x9f372f),
     danger_soft: rgb(0xf6dfd8),
-    violet: rgb(0x7a63a8),
+    violet: rgb(0x5f4790),
     violet_soft: rgb(0xece5f2),
     user_bubble: rgb(0x8a5a1e),
     assistant_bubble: rgb(0xf1e8d5),
     brand_1: rgb(0xeef6e6),
-    brand_2: rgb(0xd3e8c3),
     brand_border: rgb(0xaecb98),
     brand_ink: rgb(0x2f5a27),
     titlebar: rgb(0xeee3cc),
@@ -228,8 +215,6 @@ pub static CREAM: Palette = Palette {
     rail: rgb(0xf0e6d1),
     sidebar: rgb(0xf6efdf),
     selected: rgb(0xefe1c4),
-    scrollbar: rgb(0xd3c3a3),
-    scrollbar_hover: rgb(0xb9a683),
     code_bg: rgb(0xf1e8d5),
     syn_keyword: rgb(0x7a4e16),
     syn_string: rgb(0x3d7a3a),
@@ -245,7 +230,6 @@ pub static CREAM: Palette = Palette {
 /// 豆沙绿 Bean green — #C7EDCC canvas with a VS Code-style tonal green chrome
 /// (title bar = sidebar #b6e0bb, rail #a9d7b0, no near-white panels).
 pub static GREEN: Palette = Palette {
-    id: ThemeId::Green,
     dark: false,
     canvas: rgb(0xc7edcc),
     canvas_top: rgb(0xc4ebc9),
@@ -257,24 +241,22 @@ pub static GREEN: Palette = Palette {
     text: rgb(0x142e1d),
     text_2: rgb(0x2d4c38),
     muted: rgb(0x446650),
-    placeholder: rgb(0x6a8972),
+    placeholder: rgb(0x446650),
     primary: rgb(0x256b41),
-    primary_hover: rgb(0x1d5a36),
     primary_soft: rgb(0xa6d8ae),
     primary_soft_2: rgb(0x8cc697),
     primary_ink: rgb(0x195a34),
-    success: rgb(0x1c6c42),
+    success: rgb(0x165d37),
     success_soft: rgb(0xb2debd),
     warning: rgb(0x7a540e),
     warning_soft: rgb(0xe6d9b0),
     danger: rgb(0x9a312c),
     danger_soft: rgb(0xe6c4c0),
-    violet: rgb(0x585294),
+    violet: rgb(0x46407f),
     violet_soft: rgb(0xc8cae8),
     user_bubble: rgb(0x256b41),
     assistant_bubble: rgb(0xd9f2dc),
     brand_1: rgb(0xe3f5e4),
-    brand_2: rgb(0xb9e5c2),
     brand_border: rgb(0x8cc697),
     brand_ink: rgb(0x195a34),
     titlebar: rgb(0xb6e0bb),
@@ -287,8 +269,6 @@ pub static GREEN: Palette = Palette {
     rail: rgb(0xa9d7b0),
     sidebar: rgb(0xb6e0bb),
     selected: rgb(0xa6d8ae),
-    scrollbar: rgb(0x86b98e),
-    scrollbar_hover: rgb(0x679a71),
     code_bg: rgb(0xb9e3c0),
     syn_keyword: rgb(0x14532d),
     syn_string: rgb(0x2a6b4b),
@@ -303,7 +283,6 @@ pub static GREEN: Palette = Palette {
 
 /// 纯黑 Pure black (OLED)
 pub static BLACK: Palette = Palette {
-    id: ThemeId::Black,
     dark: true,
     canvas: rgb(0x000000),
     canvas_top: rgb(0x000000),
@@ -315,9 +294,8 @@ pub static BLACK: Palette = Palette {
     text: rgb(0xededed),
     text_2: rgb(0xc4c4c4),
     muted: rgb(0x8f8f8f),
-    placeholder: rgb(0x6a6a6a),
-    primary: rgb(0x3b9bff),
-    primary_hover: rgb(0x55a8ff),
+    placeholder: rgb(0x8b8b8b),
+    primary: rgb(0x2563eb),
     primary_soft: rgb(0x0f2238),
     primary_soft_2: rgb(0x17365a),
     primary_ink: rgb(0x6cb0ff),
@@ -332,7 +310,6 @@ pub static BLACK: Palette = Palette {
     user_bubble: rgb(0x2563eb),
     assistant_bubble: rgb(0x151515),
     brand_1: rgb(0x0f2417),
-    brand_2: rgb(0x1b3d28),
     brand_border: rgb(0x2f5f42),
     brand_ink: rgb(0x8fe0ab),
     titlebar: rgb(0x000000),
@@ -345,8 +322,6 @@ pub static BLACK: Palette = Palette {
     rail: rgb(0x0c0c0c),
     sidebar: rgb(0x0c0c0c),
     selected: rgb(0x0f2238),
-    scrollbar: rgb(0x3a3a3a),
-    scrollbar_hover: rgb(0x555555),
     code_bg: rgb(0x121212),
     syn_keyword: rgb(0x7aa2ff),
     syn_string: rgb(0x7ec699),
@@ -466,5 +441,51 @@ mod tests {
         assert_eq!(l.titlebar, rgb(0xeff3f8));
         let c = ThemeId::Cream.palette();
         assert_eq!(c.titlebar, rgb(0xeee3cc));
+    }
+
+    fn luminance(color: Color32) -> f64 {
+        fn linear(channel: u8) -> f64 {
+            let channel = channel as f64 / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn default_palettes_meet_wcag_aa_for_normal_text() {
+        for theme in ThemeId::ALL {
+            let pal = theme.palette();
+            let pairs = [
+                ("text/surface", pal.text, pal.surface),
+                ("secondary/surface", pal.text_2, pal.surface),
+                ("muted/surface_2", pal.muted, pal.surface_2),
+                ("placeholder/surface_2", pal.placeholder, pal.surface_2),
+                ("primary ink/soft", pal.primary_ink, pal.primary_soft),
+                ("primary ink/selected", pal.primary_ink, pal.selected),
+                ("success/soft", pal.success, pal.success_soft),
+                ("warning/soft", pal.warning, pal.warning_soft),
+                ("danger/soft", pal.danger, pal.danger_soft),
+                ("violet/soft", pal.violet, pal.violet_soft),
+                ("titlebar secondary", pal.titlebar_muted, pal.titlebar),
+                ("user bubble", Color32::WHITE, pal.user_bubble),
+                ("primary button", Color32::WHITE, pal.primary),
+            ];
+            for (label, fg, bg) in pairs {
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{} {label}: {ratio:.2}:1 is below WCAG AA 4.5:1", theme.id());
+            }
+            let danger_fg = if pal.dark { pal.canvas } else { Color32::WHITE };
+            let ratio = contrast(danger_fg, pal.danger);
+            assert!(ratio >= 4.5, "{} danger button: {ratio:.2}:1 is below WCAG AA", theme.id());
+        }
     }
 }

@@ -52,21 +52,9 @@ pub struct HookSpec {
 
 #[derive(Debug, Clone)]
 pub enum HookEvent {
-    PreTool {
-        call_id: String,
-        tool: String,
-        args: Value,
-    },
-    PostTool {
-        call_id: String,
-        tool: String,
-        args: Value,
-        status: String,
-        preview: String,
-    },
-    TurnEnd {
-        outcome: String,
-    },
+    PreTool { call_id: String, tool: String, args: Value },
+    PostTool { call_id: String, tool: String, args: Value, status: String, preview: String },
+    TurnEnd { outcome: String },
 }
 
 impl HookEvent {
@@ -136,8 +124,8 @@ pub trait HookRunner: Send + Sync {
     async fn run(&self, event: &HookEvent) -> Vec<HookOutcome>;
 }
 
-/// Runs hooks as shell commands in `workspace` (inherits the parent
-/// environment plus `TESSERA_*` variables).
+/// Runs hooks as shell commands in `workspace` with the same minimal
+/// environment allowlist as shell commands, plus `TESSERA_*` variables.
 pub struct CommandHookRunner {
     pub hooks: Vec<HookSpec>,
     pub workspace: PathBuf,
@@ -208,17 +196,11 @@ fn head(s: &str) -> String {
 }
 
 async fn run_one(spec: &HookSpec, event: &HookEvent, workspace: &Path) -> HookOutcome {
-    let timeout_ms = spec
-        .timeout_ms
-        .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
-        .clamp(100, MAX_HOOK_TIMEOUT_MS);
+    let timeout_ms = spec.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS).clamp(100, MAX_HOOK_TIMEOUT_MS);
     let started = Instant::now();
     let mut cmd = build_hook_command(&spec.command);
-    cmd.current_dir(workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    tessera_tools::shell::apply_restricted_env(&mut cmd);
     for (k, v) in event.env_vars() {
         cmd.env(k, v);
     }
@@ -262,16 +244,8 @@ async fn run_one(spec: &HookSpec, event: &HookEvent, workspace: &Path) -> HookOu
             (None, true, Some(format!("hook timed out after {timeout_ms} ms")))
         }
     };
-    let stdout_bytes = tokio::time::timeout(Duration::from_millis(1000), out_task)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
-    let stderr_bytes = tokio::time::timeout(Duration::from_millis(1000), err_task)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+    let stdout_bytes = tokio::time::timeout(Duration::from_millis(1000), out_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let stderr_bytes = tokio::time::timeout(Duration::from_millis(1000), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
     let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let exit_code = status.and_then(|s| s.code());
@@ -285,22 +259,13 @@ async fn run_one(spec: &HookSpec, event: &HookEvent, workspace: &Path) -> HookOu
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .map(|l| l.trim().to_string())
-                .or_else(|| {
-                    stderr_text
-                        .lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .map(|l| l.trim().to_string())
-                })
+                .or_else(|| stderr_text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()))
                 .unwrap_or_else(|| "blocked by pre_tool hook (exit 2)".to_string());
             block = Some(reason.chars().take(300).collect());
         } else if exit_code == Some(0) {
             if let Ok(v) = serde_json::from_str::<Value>(stdout_text.trim()) {
                 if v.get("decision").and_then(|d| d.as_str()) == Some("block") {
-                    let reason = v
-                        .get("reason")
-                        .and_then(|r| r.as_str())
-                        .unwrap_or("blocked by pre_tool hook");
+                    let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("blocked by pre_tool hook");
                     block = Some(reason.chars().take(300).collect());
                 }
             }
@@ -339,8 +304,18 @@ mod tests {
         let dir = tmp("block");
         let runner = CommandHookRunner {
             hooks: vec![
-                HookSpec { event: "pre_tool".into(), command: "if [ \"$TESSERA_TOOL_NAME\" = \"bad\" ]; then echo nope; exit 2; fi".into(), timeout_ms: Some(3000), matcher: None },
-                HookSpec { event: "pre_tool".into(), command: "if [ \"$TESSERA_TOOL_NAME\" = \"json\" ]; then echo '{\"decision\":\"block\",\"reason\":\"json says no\"}'; fi".into(), timeout_ms: Some(3000), matcher: None },
+                HookSpec {
+                    event: "pre_tool".into(),
+                    command: "if [ \"$TESSERA_TOOL_NAME\" = \"bad\" ]; then echo nope; exit 2; fi".into(),
+                    timeout_ms: Some(3000),
+                    matcher: None,
+                },
+                HookSpec {
+                    event: "pre_tool".into(),
+                    command: "if [ \"$TESSERA_TOOL_NAME\" = \"json\" ]; then echo '{\"decision\":\"block\",\"reason\":\"json says no\"}'; fi".into(),
+                    timeout_ms: Some(3000),
+                    matcher: None,
+                },
                 HookSpec { event: "post_tool".into(), command: "exit 2".into(), timeout_ms: Some(3000), matcher: None },
             ],
             workspace: dir.clone(),
@@ -349,8 +324,18 @@ mod tests {
         let runner = if cfg!(windows) {
             CommandHookRunner {
                 hooks: vec![
-                    HookSpec { event: "pre_tool".into(), command: "if \"%TESSERA_TOOL_NAME%\"==\"bad\" (echo nope& exit /b 2)".into(), timeout_ms: Some(3000), matcher: None },
-                    HookSpec { event: "pre_tool".into(), command: "if \"%TESSERA_TOOL_NAME%\"==\"json\" echo {\"decision\":\"block\",\"reason\":\"json says no\"}".into(), timeout_ms: Some(3000), matcher: None },
+                    HookSpec {
+                        event: "pre_tool".into(),
+                        command: "if \"%TESSERA_TOOL_NAME%\"==\"bad\" (echo nope& exit /b 2)".into(),
+                        timeout_ms: Some(3000),
+                        matcher: None,
+                    },
+                    HookSpec {
+                        event: "pre_tool".into(),
+                        command: "if \"%TESSERA_TOOL_NAME%\"==\"json\" echo {\"decision\":\"block\",\"reason\":\"json says no\"}".into(),
+                        timeout_ms: Some(3000),
+                        matcher: None,
+                    },
                     HookSpec { event: "post_tool".into(), command: "exit /b 2".into(), timeout_ms: Some(3000), matcher: None },
                 ],
                 ..runner
@@ -373,9 +358,8 @@ mod tests {
         assert_eq!(b, vec!["json says no"], "{blocked_json:?}");
 
         // post_tool hooks never block (exit 2 is just an exit code there).
-        let post = runner
-            .run(&HookEvent::PostTool { call_id: "c1".into(), tool: "bad".into(), args: json!({}), status: "ok".into(), preview: "p".into() })
-            .await;
+        let post =
+            runner.run(&HookEvent::PostTool { call_id: "c1".into(), tool: "bad".into(), args: json!({}), status: "ok".into(), preview: "p".into() }).await;
         assert_eq!(post.len(), 1);
         assert!(post[0].block.is_none());
         assert_eq!(post[0].exit_code, Some(2));
@@ -416,11 +400,13 @@ mod tests {
     #[tokio::test]
     async fn hanging_hook_times_out_non_blocking_and_env_is_passed() {
         let dir = tmp("timeout");
+        let secret_key = "TESSERA_HOOK_SECRET_LEAK_TEST";
+        std::env::set_var(secret_key, "TopSecret-hook-value-9271");
         let slow = if cfg!(windows) { "ping -n 6 127.0.0.1 >nul" } else { "sleep 5" };
         let env_dump = if cfg!(windows) {
-            "echo %TESSERA_HOOK_EVENT%:%TESSERA_TOOL_NAME%>env.txt"
+            "echo %TESSERA_HOOK_EVENT%:%TESSERA_TOOL_NAME%:%TESSERA_HOOK_SECRET_LEAK_TEST%>env.txt"
         } else {
-            "echo \"$TESSERA_HOOK_EVENT:$TESSERA_TOOL_NAME\" > env.txt"
+            "echo \"$TESSERA_HOOK_EVENT:$TESSERA_TOOL_NAME:$TESSERA_HOOK_SECRET_LEAK_TEST\" > env.txt"
         };
         let runner = CommandHookRunner {
             hooks: vec![
@@ -438,6 +424,8 @@ mod tests {
         assert!(!out[1].timed_out);
         let dumped = std::fs::read_to_string(dir.join("env.txt")).unwrap_or_default();
         assert!(dumped.trim().starts_with("pre_tool:demo"), "env vars passed to hook: {dumped:?}");
+        assert!(!dumped.contains("TopSecret-hook-value-9271"), "hook inherited a secret: {dumped:?}");
+        std::env::remove_var(secret_key);
 
         // Events without configured hooks produce no outcomes.
         let none = runner.run(&HookEvent::TurnEnd { outcome: "finished".into() }).await;

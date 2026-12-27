@@ -67,18 +67,14 @@ fn root_rels() -> String {
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
 <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
-</Relationships>"#.to_string()
+</Relationships>"#
+        .to_string()
 }
 
 fn workbook_xml(names: &[String]) -> String {
     let mut sheets = String::new();
     for (i, name) in names.iter().enumerate() {
-        sheets.push_str(&format!(
-            r#"<sheet name="{}" sheetId="{}" r:id="rId{}"/>"#,
-            xml_escape(name),
-            i + 1,
-            i + 1
-        ));
+        sheets.push_str(&format!(r#"<sheet name="{}" sheetId="{}" r:id="rId{}"/>"#, xml_escape(name), i + 1, i + 1));
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -117,10 +113,7 @@ fn sheet_xml(rows: &[Vec<String>]) -> String {
             if is_number(value) {
                 sheet_data.push_str(&format!(r#"<c r="{r}"><v>{}</v></c>"#, value.trim()));
             } else {
-                sheet_data.push_str(&format!(
-                    r#"<c r="{r}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#,
-                    xml_escape(value)
-                ));
+                sheet_data.push_str(&format!(r#"<c r="{r}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, xml_escape(value)));
             }
         }
         sheet_data.push_str("</row>");
@@ -141,7 +134,8 @@ fn core_xml(title: &str) -> String {
 
 fn app_xml() -> String {
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Tessera</Application></Properties>"#.to_string()
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Tessera</Application></Properties>"#
+        .to_string()
 }
 
 /// Parse Markdown table / CSV-like rows into a matrix of strings.
@@ -153,11 +147,7 @@ pub fn parse_table_content(content: &str) -> Vec<Vec<String>> {
             continue;
         }
         if line.starts_with('|') && line.ends_with('|') && line.matches('|').count() >= 2 {
-            let cells: Vec<String> = line
-                .trim_matches('|')
-                .split('|')
-                .map(|c| c.trim().to_string())
-                .collect();
+            let cells: Vec<String> = line.trim_matches('|').split('|').map(|c| c.trim().to_string()).collect();
             if cells.iter().all(|c| {
                 let t = c.trim();
                 !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ') && t.contains('-')
@@ -216,10 +206,7 @@ fn parse_sheet_xml(xml: &str) -> Result<BTreeMap<String, String>> {
                     buf.clear();
                     for attr in e.attributes().flatten() {
                         let key = attr.key.as_ref();
-                        let val = attr
-                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
+                        let val = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.to_string()).unwrap_or_default();
                         if key == b"r" {
                             cur_ref = val;
                         } else if key == b"t" {
@@ -297,23 +284,15 @@ fn sheet_index(name: &str) -> Option<usize> {
 
 pub fn read_xlsx_bytes(bytes: &[u8]) -> Result<XlsxContent> {
     let mut archive = ziputil::open_zip(bytes)?;
-    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
-    let sheet_names = ziputil::read_part(&mut archive, "xl/workbook.xml")?
-        .map(|x| parse_sheet_names(&x))
-        .unwrap_or_default();
-    let mut sheets: Vec<(usize, String)> = names
-        .iter()
-        .filter_map(|n| sheet_index(n).map(|idx| (idx, n.clone())))
-        .collect();
+    let names = ziputil::archive_names(&archive)?;
+    let sheet_names = ziputil::read_part(&mut archive, "xl/workbook.xml")?.map(|x| parse_sheet_names(&x)).unwrap_or_default();
+    let mut sheets: Vec<(usize, String)> = names.iter().filter_map(|n| sheet_index(n).map(|idx| (idx, n.clone()))).collect();
     sheets.sort_by_key(|(idx, _)| *idx);
     let mut out = Vec::new();
     for (pos, (_, name)) in sheets.into_iter().enumerate() {
         let xml = ziputil::read_required(&mut archive, &name)?;
         let cells = parse_sheet_xml(&xml)?;
-        let title = sheet_names
-            .get(pos)
-            .cloned()
-            .unwrap_or_else(|| format!("Sheet{}", pos + 1));
+        let title = sheet_names.get(pos).cloned().unwrap_or_else(|| format!("Sheet{}", pos + 1));
         out.push((title, cells));
     }
     Ok(XlsxContent { sheets: out })
@@ -327,9 +306,7 @@ pub fn read_xlsx(path: &Path) -> Result<XlsxContent> {
 /// Replace text across worksheet and shared-string parts.
 pub fn edit_xlsx_bytes(bytes: &[u8], replacements: &[(String, String)]) -> Result<(Vec<u8>, usize)> {
     edit_parts_replace(bytes, &[], replacements, |name| {
-        (name.starts_with("xl/worksheets/") && name.ends_with(".xml"))
-            || name == "xl/sharedStrings.xml"
-            || name == "docProps/core.xml"
+        (name.starts_with("xl/worksheets/") && name.ends_with(".xml")) || name == "xl/sharedStrings.xml" || name == "docProps/core.xml"
     })
 }
 

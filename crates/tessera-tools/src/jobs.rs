@@ -178,12 +178,7 @@ impl JobRegistry {
     ) -> Arc<JobHandle> {
         let id = format!("job_{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let started = Instant::now();
-        let (tx, rx) = watch::channel(JobState {
-            status: JobStatus::Running,
-            exit_code: None,
-            timed_out: false,
-            duration_ms: None,
-        });
+        let (tx, rx) = watch::channel(JobState { status: JobStatus::Running, exit_code: None, timed_out: false, duration_ms: None });
         let output = Arc::new(Mutex::new(JobOutput::default()));
         let sandbox = Arc::new(sandbox);
         let killed = Arc::new(AtomicBool::new(false));
@@ -252,11 +247,7 @@ impl JobRegistry {
             };
             let _ = tx.send(JobState {
                 status,
-                exit_code: if status == JobStatus::Exited || status == JobStatus::Failed {
-                    exit_code
-                } else {
-                    None
-                },
+                exit_code: if status == JobStatus::Exited || status == JobStatus::Failed { exit_code } else { None },
                 timed_out,
                 duration_ms: Some(started.elapsed().as_millis() as u64),
             });
@@ -265,12 +256,7 @@ impl JobRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<JobHandle>> {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|j| j.id == id)
-            .cloned()
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|j| j.id == id).cloned()
     }
 
     pub fn list(&self) -> Vec<Arc<JobHandle>> {
@@ -451,11 +437,7 @@ struct IncrementalDbcs {
 #[cfg(windows)]
 impl IncrementalDbcs {
     fn new(codepage: u32) -> Self {
-        Self {
-            codepage,
-            dbcs: DBCS_CODEPAGES.contains(&codepage),
-            pending: Vec::new(),
-        }
+        Self { codepage, dbcs: DBCS_CODEPAGES.contains(&codepage), pending: Vec::new() }
     }
 
     fn push(&mut self, chunk: &[u8]) -> String {
@@ -518,10 +500,7 @@ impl IncrementalDbcs {
 /// Windows). 65001 means UTF-8.
 #[cfg(windows)]
 fn active_console_codepage() -> u32 {
-    crate::shell::windows_console_codepages()
-        .into_iter()
-        .find(|&cp| cp != 0)
-        .unwrap_or(65001)
+    crate::shell::windows_console_codepages().into_iter().find(|&cp| cp != 0).unwrap_or(65001)
 }
 
 /// Incremental decoder for a background job's stdout/stderr pipe.
@@ -546,7 +525,9 @@ struct IncrementalConsoleDecoder {
 enum DecoderMode {
     Utf8(IncrementalUtf8),
     #[cfg(windows)]
-    Undecided { pending: Vec<u8> },
+    Undecided {
+        pending: Vec<u8>,
+    },
     #[cfg(windows)]
     Legacy(IncrementalDbcs),
 }
@@ -555,11 +536,7 @@ enum DecoderMode {
 impl IncrementalConsoleDecoder {
     fn new() -> Self {
         let codepage = active_console_codepage();
-        let mode = if codepage == 65001 {
-            DecoderMode::Utf8(IncrementalUtf8::default())
-        } else {
-            DecoderMode::Undecided { pending: Vec::new() }
-        };
+        let mode = if codepage == 65001 { DecoderMode::Utf8(IncrementalUtf8::default()) } else { DecoderMode::Undecided { pending: Vec::new() } };
         Self { codepage, mode }
     }
 
@@ -660,11 +637,7 @@ impl IncrementalConsoleDecoder {
 fn append_captured(output: &Mutex<JobOutput>, is_stdout: bool, chunk: &str, raw_bytes: usize) {
     if let Ok(mut guard) = output.lock() {
         let o = &mut *guard;
-        let (text, bytes) = if is_stdout {
-            (&mut o.stdout, &mut o.stdout_bytes)
-        } else {
-            (&mut o.stderr, &mut o.stderr_bytes)
-        };
+        let (text, bytes) = if is_stdout { (&mut o.stdout, &mut o.stdout_bytes) } else { (&mut o.stderr, &mut o.stderr_bytes) };
         *bytes += raw_bytes;
         if text.len() < MAX_CAPTURE_PER_STREAM {
             let room = MAX_CAPTURE_PER_STREAM - text.len();
@@ -719,13 +692,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 fn render_job(call_id: &str, job: &JobHandle, st: &JobState, note: &str, ctx: &ToolCtx) -> ToolResult {
     let snap = job.snapshot_output();
-    let mut header = format!(
-        "{} status={} exit_code={:?} elapsed={}",
-        job.id,
-        st.status.as_str(),
-        st.exit_code,
-        fmt_duration(job.started.elapsed())
-    );
+    let mut header = format!("{} status={} exit_code={:?} elapsed={}", job.id, st.status.as_str(), st.exit_code, fmt_duration(job.started.elapsed()));
     if !note.is_empty() {
         header.push_str(&format!(" ({note})"));
     }
@@ -741,11 +708,7 @@ fn render_job(call_id: &str, job: &JobHandle, st: &JobState, note: &str, ctx: &T
         body.push_str(&snap.stderr);
     }
     if body.trim().is_empty() {
-        body = if st.status.is_running() {
-            "(no output yet)".to_string()
-        } else {
-            "(no output)".to_string()
-        };
+        body = if st.status.is_running() { "(no output yet)".to_string() } else { "(no output)".to_string() };
     }
     let cut = truncate_middle(&body, MAX_INLINE_CHARS);
     let mut text = cut.text;
@@ -753,9 +716,7 @@ fn render_job(call_id: &str, job: &JobHandle, st: &JobState, note: &str, ctx: &T
     if cut.truncated || snap.truncated {
         let store = ArtifactStore::new(&ctx.artifact_dir);
         if let Ok(h) = store.save(&body) {
-            text.push_str(&format!(
-                "\n[full captured output saved: handle={h}. Use read_handle to inspect ranges.]"
-            ));
+            text.push_str(&format!("\n[full captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
             handle = Some(h);
         }
         if snap.truncated {
@@ -813,10 +774,7 @@ impl Tool for JobTool {
                 let mut lines = Vec::new();
                 for j in jobs {
                     let st = j.state();
-                    let exit = st
-                        .exit_code
-                        .map(|c| format!("exit={c}"))
-                        .unwrap_or_default();
+                    let exit = st.exit_code.map(|c| format!("exit={c}")).unwrap_or_default();
                     lines.push(format!(
                         "{}  {}  {}  {}  {}",
                         j.id,
@@ -845,29 +803,16 @@ impl Tool for JobTool {
                         if before.status.is_running() {
                             job.kill();
                             let after = job.wait(Duration::from_millis(2000)).await;
-                            let note = if after.status.is_running() {
-                                "kill sent; process did not exit within 2s"
-                            } else {
-                                "killed"
-                            };
+                            let note = if after.status.is_running() { "kill sent; process did not exit within 2s" } else { "killed" };
                             render_job(&call.id, &job, &after, note, ctx)
                         } else {
                             render_job(&call.id, &job, &before, "already finished; nothing to kill", ctx)
                         }
                     }
                     "wait" => {
-                        let timeout = call
-                            .arguments
-                            .get("timeout_ms")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(30_000)
-                            .clamp(100, MAX_WAIT_MS);
+                        let timeout = call.arguments.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000).clamp(100, MAX_WAIT_MS);
                         let st = job.wait(Duration::from_millis(timeout)).await;
-                        let note = if st.status.is_running() {
-                            format!("still running after waiting {timeout} ms")
-                        } else {
-                            "finished".to_string()
-                        };
+                        let note = if st.status.is_running() { format!("still running after waiting {timeout} ms") } else { "finished".to_string() };
                         render_job(&call.id, &job, &st, &note, ctx)
                     }
                     _ => {
@@ -876,10 +821,7 @@ impl Tool for JobTool {
                     }
                 }
             }
-            other => ToolResult::error(
-                &call.id,
-                format!("unknown job action `{other}` (use list | output | wait | kill)"),
-            ),
+            other => ToolResult::error(&call.id, format!("unknown job action `{other}` (use list | output | wait | kill)")),
         }
     }
 }
@@ -905,11 +847,7 @@ mod tests {
     }
 
     impl AsyncRead for ChunkedReader {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
             let this = self.get_mut();
             if this.idx >= this.chunks.len() {
                 return Poll::Ready(Ok(()));
@@ -1030,4 +968,3 @@ mod tests {
         assert!(!truncated);
     }
 }
-

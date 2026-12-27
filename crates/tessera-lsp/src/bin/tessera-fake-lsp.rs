@@ -73,11 +73,7 @@ async fn main() -> io::Result<()> {
         if let Some(id) = id {
             match method {
                 "initialize" => {
-                    write_message(
-                        &mut stdout,
-                        &json!({"jsonrpc": "2.0", "id": id, "result": {"capabilities": {"textDocumentSync": 1}}}),
-                    )
-                    .await?;
+                    write_message(&mut stdout, &json!({"jsonrpc": "2.0", "id": id, "result": {"capabilities": {"textDocumentSync": 1}}})).await?;
                 }
                 "shutdown" => {
                     shutdown_seen = true;
@@ -92,19 +88,9 @@ async fn main() -> io::Result<()> {
         match method {
             "exit" => break,
             "textDocument/didOpen" | "textDocument/didChange" => {
-                let uri = params
-                    .get("textDocument")
-                    .and_then(|t| t.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let uri = params.get("textDocument").and_then(|t| t.get("uri")).and_then(|u| u.as_str()).unwrap_or("").to_string();
                 let text = if method == "textDocument/didOpen" {
-                    params
-                        .get("textDocument")
-                        .and_then(|t| t.get("text"))
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("")
-                        .to_string()
+                    params.get("textDocument").and_then(|t| t.get("text")).and_then(|t| t.as_str()).unwrap_or("").to_string()
                 } else {
                     params
                         .get("contentChanges")

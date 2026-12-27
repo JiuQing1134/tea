@@ -3,17 +3,14 @@
 //! cancel/pause/steer, JSON output).
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "tessera_cli_orch_{name}_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("ws")).unwrap();
@@ -27,7 +24,7 @@ struct RunOut {
     stderr: String,
 }
 
-fn run_orch(root: &PathBuf, args: &[&str]) -> RunOut {
+fn run_orch(root: &Path, args: &[&str]) -> RunOut {
     let bin = env!("CARGO_BIN_EXE_tessera");
     let mut cmd = Command::new(bin);
     cmd.current_dir(root.join("ws"))
@@ -36,12 +33,7 @@ fn run_orch(root: &PathBuf, args: &[&str]) -> RunOut {
         .env_remove("TESSERA_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY");
-    for k in [
-        "TESSERA_CONFIG_DIR2",
-        "TESSERA_MODEL",
-        "TESSERA_PROVIDER",
-        "TESSERA_LIVE_TESTS",
-    ] {
+    for k in ["TESSERA_CONFIG_DIR2", "TESSERA_MODEL", "TESSERA_PROVIDER", "TESSERA_LIVE_TESTS"] {
         cmd.env_remove(k);
     }
     cmd.args(args);
@@ -64,10 +56,7 @@ fn item_crud_json_and_human() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(json_of(&out.stdout)["items"], serde_json::json!([]));
 
-    let out = run_orch(
-        &root,
-        &["item", "create", "--title", "Docs", "--goal", "update docs", "--brief", "brief", "--project", "/p/a", "--json"],
-    );
+    let out = run_orch(&root, &["item", "create", "--title", "Docs", "--goal", "update docs", "--brief", "brief", "--project", "/p/a", "--json"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let v = json_of(&out.stdout);
     let id = v["item"]["id"].as_str().unwrap().to_string();
@@ -116,10 +105,7 @@ fn deferred_dispatch_cancel_pause_and_delete_guard() {
     let item_id = json_of(&out.stdout)["item"]["id"].as_str().unwrap().to_string();
 
     // Without --wait the task is only recorded as queued (no execution here).
-    let out = run_orch(
-        &root,
-        &["task", "dispatch", "--item", &item_id, "--title", "Later", "--json", "do this later"],
-    );
+    let out = run_orch(&root, &["task", "dispatch", "--item", &item_id, "--title", "Later", "--json", "do this later"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     let v = json_of(&out.stdout);
     let t1 = v["task"]["id"].as_str().unwrap().to_string();
@@ -157,10 +143,7 @@ fn deferred_dispatch_cancel_pause_and_delete_guard() {
     let out = run_orch(&root, &["task", "pause", &t1, "--json"]);
     assert_eq!(out.code, 1, "terminal task cannot be paused");
     // A cancelled task cannot be steered.
-    let out = run_orch(
-        &root,
-        &["task", "steer", &t1, "resume", "--wait", "--provider", "mock", "--no-plan", "--no-verify", "--json"],
-    );
+    let out = run_orch(&root, &["task", "steer", &t1, "resume", "--wait", "--provider", "mock", "--no-plan", "--no-verify", "--json"]);
     assert_eq!(out.code, 1, "{}", out.stderr);
     assert!(out.stderr.contains("cancelled"), "{}", out.stderr);
 
@@ -180,10 +163,7 @@ fn wait_dispatch_runs_mock_task_and_steer_resumes_session() {
 
     let out = run_orch(
         &root,
-        &[
-            "task", "dispatch", "--item", &item_id, "--title", "Mock task", "--wait", "--provider", "mock",
-            "--no-plan", "--no-verify", "--json", "say hello",
-        ],
+        &["task", "dispatch", "--item", &item_id, "--title", "Mock task", "--wait", "--provider", "mock", "--no-plan", "--no-verify", "--json", "say hello"],
     );
     assert_eq!(out.code, 0, "stdout: {}\nstderr: {}", out.stdout, out.stderr);
     let v = json_of(&out.stdout);
@@ -206,23 +186,14 @@ fn wait_dispatch_runs_mock_task_and_steer_resumes_session() {
     assert_eq!(json_of(&out.stdout)["task"]["id"], t1.as_str());
 
     // Steer the done task with --wait → follow-up turn on the same session.
-    let out = run_orch(
-        &root,
-        &[
-            "task", "steer", &t1, "one more thing", "--wait", "--provider", "mock", "--no-plan", "--no-verify",
-            "--json",
-        ],
-    );
+    let out = run_orch(&root, &["task", "steer", &t1, "one more thing", "--wait", "--provider", "mock", "--no-plan", "--no-verify", "--json"]);
     assert_eq!(out.code, 0, "stdout: {}\nstderr: {}", out.stdout, out.stderr);
     let v = json_of(&out.stdout);
     assert_eq!(v["task"]["status"], "done");
     assert_eq!(v["task"]["steps"], 2);
     assert_eq!(v["task"]["session_id"], session_id.as_str());
     // Both turns are in the same session event log.
-    let log_path = root
-        .join("ws/.tessera/sessions")
-        .join(&session_id)
-        .join("events.jsonl");
+    let log_path = root.join("ws/.tessera/sessions").join(&session_id).join("events.jsonl");
     let log = std::fs::read_to_string(&log_path).expect("session log");
     assert_eq!(log.matches("\"type\":\"turn/started\"").count(), 2, "{log}");
     assert!(log.contains("\"type\":\"session/created\""), "{log}");

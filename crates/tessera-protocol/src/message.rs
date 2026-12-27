@@ -68,11 +68,7 @@ impl Message {
     }
     /// Concatenate all Text blocks.
     pub fn text(&self) -> String {
-        self.content
-            .iter()
-            .filter_map(|b| b.as_text())
-            .collect::<Vec<_>>()
-            .join("")
+        self.content.iter().filter_map(|b| b.as_text()).collect::<Vec<_>>().join("")
     }
 }
 
@@ -82,11 +78,7 @@ mod tests {
 
     #[test]
     fn block_roundtrip() {
-        let b = Block::ToolCall {
-            id: "c1".into(),
-            name: "read".into(),
-            arguments: serde_json::json!({"path": "a.txt"}),
-        };
+        let b = Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: serde_json::json!({"path": "a.txt"}) };
         let s = serde_json::to_string(&b).unwrap();
         let back: Block = serde_json::from_str(&s).unwrap();
         assert_eq!(b, back);

@@ -43,11 +43,7 @@ impl GrepTool {
         if query.is_empty() {
             return ToolResult::error(&call.id, "query must not be empty");
         }
-        let case_sensitive = call
-            .arguments
-            .get("case_sensitive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let case_sensitive = call.arguments.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(true);
         let regex_mode = call.arguments.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
         let matcher = if regex_mode {
             match regex::RegexBuilder::new(&query).case_insensitive(!case_sensitive).build() {
@@ -61,12 +57,7 @@ impl GrepTool {
         } else {
             Matcher::Literal { needle: query.to_lowercase(), case_sensitive: false }
         };
-        let max_matches = call
-            .arguments
-            .get("max_matches")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(100)
-            .clamp(1, 1000) as usize;
+        let max_matches = call.arguments.get("max_matches").and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 1000) as usize;
         let base = arg_str(&call.arguments, "path").unwrap_or_else(|| ".".to_string());
         let base_path = ctx.resolve(&base);
         let Ok(cwd_canon) = std::fs::canonicalize(ctx.cwd.as_path()) else {
@@ -79,11 +70,8 @@ impl GrepTool {
             return ToolResult::error(&call.id, format!("path escapes workspace: {base}"));
         }
 
-        let (files, walk_truncated): (Vec<std::path::PathBuf>, bool) = if base_canon.is_file() {
-            (vec![base_canon.clone()], false)
-        } else {
-            walk_files(&base_canon, max_walk_files)
-        };
+        let (files, walk_truncated): (Vec<std::path::PathBuf>, bool) =
+            if base_canon.is_file() { (vec![base_canon.clone()], false) } else { walk_files(&base_canon, max_walk_files) };
         let mut matches: Vec<String> = Vec::new();
         let mut hit_cap = false;
         'files: for f in files {
@@ -108,20 +96,12 @@ impl GrepTool {
                 }
             }
         }
-        let mut out = if matches.is_empty() {
-            format!("no matches for `{query}` under {base}")
-        } else {
-            matches.join("\n")
-        };
+        let mut out = if matches.is_empty() { format!("no matches for `{query}` under {base}") } else { matches.join("\n") };
         if hit_cap {
-            out.push_str(&format!(
-                "\n[truncated: stopped at {max_matches} matches; narrow path or query]"
-            ));
+            out.push_str(&format!("\n[truncated: stopped at {max_matches} matches; narrow path or query]"));
         }
         if walk_truncated {
-            out.push_str(&format!(
-                "\n[walk truncated at {max_walk_files} files; results may be incomplete — narrow path]"
-            ));
+            out.push_str(&format!("\n[walk truncated at {max_walk_files} files; results may be incomplete — narrow path]"));
         }
         let mut r = ToolResult::ok(&call.id, out);
         r.truncated = hit_cap || walk_truncated;
@@ -168,27 +148,15 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "fn Needle() {}\nlet x = 1;\nneedle again\n").unwrap();
         std::fs::write(dir.join("b.txt"), "nothing here\n").unwrap();
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "Needle"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "grep".into(), arguments: json!({"query": "Needle"}) };
         let r = GrepTool.execute(&call, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok);
         assert!(r.preview.contains("src/a.rs:1"));
         assert!(!r.preview.contains("src/a.rs:3"));
-        let ci = ToolCall {
-            id: "c2".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "needle", "case_sensitive": false}),
-        };
+        let ci = ToolCall { id: "c2".into(), name: "grep".into(), arguments: json!({"query": "needle", "case_sensitive": false}) };
         let r = GrepTool.execute(&ci, &ctx).await;
         assert!(r.preview.contains("src/a.rs:1") && r.preview.contains("src/a.rs:3"));
-        let capped = ToolCall {
-            id: "c3".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "needle", "case_sensitive": false, "max_matches": 1}),
-        };
+        let capped = ToolCall { id: "c3".into(), name: "grep".into(), arguments: json!({"query": "needle", "case_sensitive": false, "max_matches": 1}) };
         let r = GrepTool.execute(&capped, &ctx).await;
         assert!(r.truncated);
         assert!(r.preview.contains("stopped at 1 matches"));
@@ -204,52 +172,32 @@ mod tests {
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
 
         // Default (literal) mode: regex metacharacters are plain text, no match.
-        let lit = ToolCall {
-            id: "c1".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "foo\\d+bar"}),
-        };
+        let lit = ToolCall { id: "c1".into(), name: "grep".into(), arguments: json!({"query": "foo\\d+bar"}) };
         let r = GrepTool.execute(&lit, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.contains("no matches"), "{}", r.preview);
         assert!(!r.truncated);
 
         // Regex mode: \d+ matches the digits.
-        let rx = ToolCall {
-            id: "c2".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "foo\\d+bar", "regex": true}),
-        };
+        let rx = ToolCall { id: "c2".into(), name: "grep".into(), arguments: json!({"query": "foo\\d+bar", "regex": true}) };
         let r = GrepTool.execute(&rx, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.contains("src/a.rs:3"), "{}", r.preview);
         assert!(!r.preview.contains("src/a.rs:2"), "{}", r.preview);
 
         // case_sensitive=false applies to regex mode too.
-        let rx_ci = ToolCall {
-            id: "c3".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "^FN\\s+needle", "regex": true, "case_sensitive": false}),
-        };
+        let rx_ci = ToolCall { id: "c3".into(), name: "grep".into(), arguments: json!({"query": "^FN\\s+needle", "regex": true, "case_sensitive": false}) };
         let r = GrepTool.execute(&rx_ci, &ctx).await;
         assert!(r.preview.contains("src/a.rs:1"), "{}", r.preview);
 
         // Regex mode respects max_matches.
-        let rx_cap = ToolCall {
-            id: "c4".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "^(fn|let|foo)", "regex": true, "max_matches": 2}),
-        };
+        let rx_cap = ToolCall { id: "c4".into(), name: "grep".into(), arguments: json!({"query": "^(fn|let|foo)", "regex": true, "max_matches": 2}) };
         let r = GrepTool.execute(&rx_cap, &ctx).await;
         assert!(r.truncated, "{}", r.preview);
         assert!(r.preview.contains("stopped at 2 matches"), "{}", r.preview);
 
         // Invalid regex is a clear error, not a panic or a silent literal fallback.
-        let bad = ToolCall {
-            id: "c5".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "foo(", "regex": true}),
-        };
+        let bad = ToolCall { id: "c5".into(), name: "grep".into(), arguments: json!({"query": "foo(", "regex": true}) };
         let r = GrepTool.execute(&bad, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
         assert!(r.preview.contains("invalid regex"), "{}", r.preview);
@@ -265,11 +213,7 @@ mod tests {
             std::fs::write(dir.join(name), format!("needle in {name}\n")).unwrap();
         }
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "grep".into(),
-            arguments: json!({"query": "needle"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "grep".into(), arguments: json!({"query": "needle"}) };
         // Generous walk cap: all three files are searched, nothing truncated.
         let full = GrepTool.run(&call, &ctx, 100);
         assert_eq!(full.status, tessera_protocol::ToolStatus::Ok, "{}", full.preview);

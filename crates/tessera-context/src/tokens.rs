@@ -28,19 +28,9 @@ pub fn estimate_text_tokens(s: &str) -> u64 {
 pub fn estimate_block_tokens(b: &Block) -> u64 {
     match b {
         Block::Text { text } => estimate_text_tokens(text),
-        Block::Reasoning { text, signature } => {
-            estimate_text_tokens(text)
-                + signature.as_deref().map(estimate_text_tokens).unwrap_or(0)
-                + 4
-        }
-        Block::ToolCall { name, arguments, .. } => {
-            estimate_text_tokens(name)
-                + estimate_text_tokens(&arguments.to_string())
-                + TOOL_CALL_OVERHEAD_TOKENS as u64
-        }
-        Block::ToolResult { content, .. } => {
-            content.iter().map(estimate_block_tokens).sum::<u64>() + TOOL_RESULT_OVERHEAD_TOKENS
-        }
+        Block::Reasoning { text, signature } => estimate_text_tokens(text) + signature.as_deref().map(estimate_text_tokens).unwrap_or(0) + 4,
+        Block::ToolCall { name, arguments, .. } => estimate_text_tokens(name) + estimate_text_tokens(&arguments.to_string()) + TOOL_CALL_OVERHEAD_TOKENS,
+        Block::ToolResult { content, .. } => content.iter().map(estimate_block_tokens).sum::<u64>() + TOOL_RESULT_OVERHEAD_TOKENS,
     }
 }
 
@@ -97,8 +87,10 @@ impl TokenMeter {
         ((estimate_messages_tokens(messages) as f64) * self.correction).ceil() as u64
     }
 
-    /// Calibrate against the provider-reported total input (prompt + cache
-    /// read + cache creation). Smooths with an EWMA to avoid single-sample noise.
+    /// Calibrate against the provider-reported total prompt input. Providers
+    /// normalize uncached/cache-read/cache-creation fields to be disjoint, so
+    /// `Usage::total_input()` equals the real prompt token count. Smooths with
+    /// an EWMA to avoid single-sample noise.
     pub fn observe(&mut self, estimated: u64, reported_input: u64) {
         if estimated == 0 || reported_input == 0 {
             return;

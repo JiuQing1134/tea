@@ -25,7 +25,7 @@ use crate::truncate::collapse_carriage_returns;
 use async_trait::async_trait;
 use serde_json::json;
 use std::time::{Duration, Instant};
-use tessera_protocol::{ToolCall, ToolResult, ToolStatus, ToolSpec};
+use tessera_protocol::{ToolCall, ToolResult, ToolSpec, ToolStatus};
 
 pub const DEFAULT_MAX_CHARS: usize = 20_000;
 pub const MAX_CHARS: usize = 60_000;
@@ -41,9 +41,7 @@ pub struct WebFetchTool {
 
 impl Default for WebFetchTool {
     fn default() -> Self {
-        let allow_private = std::env::var("TESSERA_WEB_FETCH_ALLOW_PRIVATE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let allow_private = std::env::var("TESSERA_WEB_FETCH_ALLOW_PRIVATE").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
         Self { allow_private }
     }
 }
@@ -54,18 +52,14 @@ pub fn validate_url(raw: &str, allow_private: bool) -> Result<reqwest::Url, Stri
     let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("invalid URL: {e}"))?;
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
-        return Err(format!(
-            "unsupported URL scheme `{scheme}` (only http and https are allowed)"
-        ));
+        return Err(format!("unsupported URL scheme `{scheme}` (only http and https are allowed)"));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("URLs with embedded credentials (user:pass@host) are not allowed".into());
     }
     let host = url.host_str().ok_or_else(|| "URL has no host".to_string())?;
     if !allow_private && host_is_private(host) {
-        return Err(format!(
-            "blocked private/loopback host `{host}` (set TESSERA_WEB_FETCH_ALLOW_PRIVATE=1 to allow explicitly)"
-        ));
+        return Err(format!("blocked private/loopback host `{host}` (set TESSERA_WEB_FETCH_ALLOW_PRIVATE=1 to allow explicitly)"));
     }
     Ok(url)
 }
@@ -96,12 +90,7 @@ fn ipv6_is_private(v6: std::net::Ipv6Addr) -> bool {
     }
     // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) forms.
     if seg[0..5] == [0, 0, 0, 0, 0] && (seg[5] == 0xffff || seg[5] == 0) {
-        let v4 = std::net::Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            seg[6] as u8,
-            (seg[7] >> 8) as u8,
-            seg[7] as u8,
-        );
+        let v4 = std::net::Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8);
         if ipv4_is_private(v4) {
             return true;
         }
@@ -115,12 +104,7 @@ fn ipv6_is_private(v6: std::net::Ipv6Addr) -> bool {
 
 fn host_is_private(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    if h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h.ends_with(".internal")
-        || h.ends_with(".home.arpa")
-    {
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h.ends_with(".home.arpa") {
         return true;
     }
     let literal = h.trim_start_matches('[').trim_end_matches(']');
@@ -156,9 +140,7 @@ async fn resolve_public_addrs(url: &reqwest::Url) -> Result<Vec<std::net::Socket
                     std::net::IpAddr::V6(v6) => ipv6_is_private(v6),
                 };
                 if private {
-                    return Err(format!(
-                        "blocked host `{host}`: it resolves to private address {ip}"
-                    ));
+                    return Err(format!("blocked host `{host}`: it resolves to private address {ip}"));
                 }
                 out.push(addr);
             }
@@ -177,10 +159,7 @@ fn hop_request(client: &reqwest::Client, url: &reqwest::Url) -> reqwest::Request
     client
         .get(url.clone())
         .header(reqwest::header::USER_AGENT, "Tessera/0.1 web_fetch")
-        .header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5",
-        )
+        .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5")
 }
 
 /// Extract readable text from HTML without external crates: drops comments,
@@ -230,9 +209,7 @@ pub fn html_to_text(html: &str) -> String {
                 let close = format!("</{lower}");
                 match find_ci(html, &close, i) {
                     Some(p) => {
-                        i = find_tag_end(html, p + close.len())
-                            .map(|g| g + 1)
-                            .unwrap_or(bytes.len());
+                        i = find_tag_end(html, p + close.len()).map(|g| g + 1).unwrap_or(bytes.len());
                     }
                     None => i = bytes.len(),
                 }
@@ -294,10 +271,43 @@ pub fn html_to_text(html: &str) -> String {
 
 fn emit_tag_break(out: &mut String, tag: &str) {
     const BLOCK: &[&str] = &[
-        "p", "div", "section", "article", "header", "footer", "nav", "main", "aside",
-        "blockquote", "pre", "table", "thead", "tbody", "tfoot", "tr", "ul", "ol", "li", "dl",
-        "dt", "dd", "figure", "figcaption", "form", "fieldset", "address", "details", "summary",
-        "h1", "h2", "h3", "h4", "h5", "h6", "hr", "caption",
+        "p",
+        "div",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "nav",
+        "main",
+        "aside",
+        "blockquote",
+        "pre",
+        "table",
+        "thead",
+        "tbody",
+        "tfoot",
+        "tr",
+        "ul",
+        "ol",
+        "li",
+        "dl",
+        "dt",
+        "dd",
+        "figure",
+        "figcaption",
+        "form",
+        "fieldset",
+        "address",
+        "details",
+        "summary",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "hr",
+        "caption",
     ];
     if !BLOCK.contains(&tag) {
         return;
@@ -345,11 +355,7 @@ fn find_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
     }
     let mut i = from;
     while i + n.len() <= h.len() {
-        if h[i..i + n.len()]
-            .iter()
-            .zip(n)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
+        if h[i..i + n.len()].iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b) {
             return Some(i);
         }
         i += 1;
@@ -389,9 +395,7 @@ fn read_tag_name(html: &str, from: usize) -> (String, usize) {
         i += 1;
     }
     let start = i;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':' || bytes[i] == b'_')
-    {
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':' || bytes[i] == b'_') {
         i += 1;
     }
     (html[start..i].to_string(), i)
@@ -511,43 +515,21 @@ impl Tool for WebFetchTool {
         let Some(raw_url) = arg_str(&call.arguments, "url") else {
             return missing_arg_error(&call.id, "web_fetch", "url");
         };
-        let max_chars = call
-            .arguments
-            .get("max_chars")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_MAX_CHARS as u64)
-            .clamp(500, MAX_CHARS as u64) as usize;
-        let timeout_ms = call
-            .arguments
-            .get("timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .clamp(100, MAX_TIMEOUT_MS);
+        let max_chars = call.arguments.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_CHARS as u64).clamp(500, MAX_CHARS as u64) as usize;
+        let timeout_ms = call.arguments.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_TIMEOUT_MS).clamp(100, MAX_TIMEOUT_MS);
         let allow_private = self.allow_private;
-        let result = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            fetch_and_extract(&call.id, &raw_url, max_chars, allow_private, &ctx.artifact_dir),
-        )
-        .await;
+        let result =
+            tokio::time::timeout(Duration::from_millis(timeout_ms), fetch_and_extract(&call.id, &raw_url, max_chars, allow_private, &ctx.artifact_dir)).await;
         let mut r = match result {
             Ok(r) => r,
-            Err(_) => ToolResult::error(
-                &call.id,
-                format!("web_fetch timeout after {timeout_ms} ms: {raw_url}"),
-            ),
+            Err(_) => ToolResult::error(&call.id, format!("web_fetch timeout after {timeout_ms} ms: {raw_url}")),
         };
         r.duration_ms = started.elapsed().as_millis() as u64;
         r
     }
 }
 
-async fn fetch_and_extract(
-    call_id: &str,
-    raw_url: &str,
-    max_chars: usize,
-    allow_private: bool,
-    artifact_dir: &std::path::Path,
-) -> ToolResult {
+async fn fetch_and_extract(call_id: &str, raw_url: &str, max_chars: usize, allow_private: bool, artifact_dir: &std::path::Path) -> ToolResult {
     let mut url = match validate_url(raw_url, allow_private) {
         Ok(u) => u,
         Err(e) => return ToolResult::error(call_id, e),
@@ -566,11 +548,7 @@ async fn fetch_and_extract(
         let host = url.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
         let mut last_err: Option<String> = None;
         let mut got: Option<reqwest::Response> = None;
-        let attempts: Vec<Option<std::net::SocketAddr>> = if pinned_addrs.is_empty() {
-            vec![None]
-        } else {
-            pinned_addrs.iter().map(|a| Some(*a)).collect()
-        };
+        let attempts: Vec<Option<std::net::SocketAddr>> = if pinned_addrs.is_empty() { vec![None] } else { pinned_addrs.iter().map(|a| Some(*a)).collect() };
         for addr in attempts {
             let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
             if let Some(a) = addr {
@@ -592,28 +570,15 @@ async fn fetch_and_extract(
             }
         }
         let Some(resp) = got else {
-            return ToolResult::error(
-                call_id,
-                last_err.unwrap_or_else(|| format!("request failed for {url}")),
-            );
+            return ToolResult::error(call_id, last_err.unwrap_or_else(|| format!("request failed for {url}")));
         };
         let status = resp.status();
         if status.is_redirection() {
-            let Some(loc) = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            else {
-                return ToolResult::error(
-                    call_id,
-                    format!("HTTP {status} redirect without a Location header: {url}"),
-                );
+            let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                return ToolResult::error(call_id, format!("HTTP {status} redirect without a Location header: {url}"));
             };
             if redirects >= MAX_REDIRECTS {
-                return ToolResult::error(
-                    call_id,
-                    format!("too many redirects (max {MAX_REDIRECTS}) starting at {raw_url}"),
-                );
+                return ToolResult::error(call_id, format!("too many redirects (max {MAX_REDIRECTS}) starting at {raw_url}"));
             }
             let next = match url.join(loc) {
                 Ok(n) => n,
@@ -621,9 +586,7 @@ async fn fetch_and_extract(
             };
             url = match validate_url(next.as_str(), allow_private) {
                 Ok(u) => u,
-                Err(e) => {
-                    return ToolResult::error(call_id, format!("blocked redirect to `{next}`: {e}"))
-                }
+                Err(e) => return ToolResult::error(call_id, format!("blocked redirect to `{next}`: {e}")),
             };
             redirects += 1;
             continue;
@@ -655,12 +618,7 @@ async fn fetch_and_extract(
                 raw.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(e) => {
-                return ToolResult::error(
-                    call_id,
-                    format!("failed reading response body from {url}: {e}"),
-                )
-            }
+            Err(e) => return ToolResult::error(call_id, format!("failed reading response body from {url}: {e}")),
         }
     }
 
@@ -668,7 +626,7 @@ async fn fetch_and_extract(
         let snippet = String::from_utf8_lossy(&raw[..raw.len().min(2000)]).trim().to_string();
         let mut msg = format!("HTTP {status} for {url}");
         if !snippet.is_empty() {
-            msg.push_str("\n");
+            msg.push('\n');
             msg.push_str(&snippet);
         }
         return ToolResult::error(call_id, msg);
@@ -685,15 +643,16 @@ async fn fetch_and_extract(
         .unwrap_or(false);
     let is_html = header_mime == "text/html" || header_mime == "application/xhtml+xml" || (header_mime.is_empty() && looks_html);
     let mime = if header_mime.is_empty() {
-        if looks_html { "text/html".to_string() } else { "text/plain".to_string() }
+        if looks_html {
+            "text/html".to_string()
+        } else {
+            "text/plain".to_string()
+        }
     } else {
         header_mime.clone()
     };
     if !is_html && !mime_is_text(&mime) {
-        return ToolResult::error(
-            call_id,
-            format!("unsupported content type `{mime}` at {url} (only text, HTML and JSON responses are extracted)"),
-        );
+        return ToolResult::error(call_id, format!("unsupported content type `{mime}` at {url} (only text, HTML and JSON responses are extracted)"));
     }
     let body_text = match String::from_utf8(raw) {
         Ok(s) => s,
@@ -701,19 +660,12 @@ async fn fetch_and_extract(
             if is_html || mime.starts_with("text/") || mime.contains("json") || mime.contains("xml") {
                 String::from_utf8_lossy(e.as_bytes()).into_owned()
             } else {
-                return ToolResult::error(
-                    call_id,
-                    format!("response body from {url} is not valid UTF-8 text (content type `{mime}`)"),
-                );
+                return ToolResult::error(call_id, format!("response body from {url} is not valid UTF-8 text (content type `{mime}`)"));
             }
         }
     };
     let body_text = collapse_carriage_returns(&body_text);
-    let extracted = if is_html {
-        html_to_text(&body_text)
-    } else {
-        body_text.trim().to_string()
-    };
+    let extracted = if is_html { html_to_text(&body_text) } else { body_text.trim().to_string() };
 
     let full_text = extracted;
     let total_chars = full_text.chars().count();
@@ -724,19 +676,13 @@ async fn fetch_and_extract(
         display = full_text.chars().take(max_chars).collect();
         truncated = true;
         match save_full_text(artifact_dir, &full_text) {
-            Ok(handle) => notes.push(format!(
-                "truncated: showing {max_chars} of {total_chars} chars; full text saved: handle={handle}. Use read_handle to inspect ranges."
-            )),
-            Err(_) => notes.push(format!(
-                "truncated: showing {max_chars} of {total_chars} chars."
-            )),
+            Ok(handle) => notes
+                .push(format!("truncated: showing {max_chars} of {total_chars} chars; full text saved: handle={handle}. Use read_handle to inspect ranges.")),
+            Err(_) => notes.push(format!("truncated: showing {max_chars} of {total_chars} chars.")),
         }
     }
     if raw_truncated {
-        notes.push(format!(
-            "response body exceeded {} KiB and was cut before extraction",
-            MAX_RAW_BYTES / 1024
-        ));
+        notes.push(format!("response body exceeded {} KiB and was cut before extraction", MAX_RAW_BYTES / 1024));
     }
     let mut preview = format!("URL: {url}\nStatus: {status} · Type: {mime}\n\n{display}");
     if !notes.is_empty() {
@@ -840,10 +786,7 @@ mod tests {
     }
 
     fn http_response(status: &str, ctype: &str, headers: &[(&str, &str)], body: &str) -> String {
-        let mut head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            body.len()
-        );
+        let mut head = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
         for (k, v) in headers {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -938,10 +881,7 @@ mod tests {
             "http://[::ffff:127.0.0.1]/",
         ] {
             let err = validate_url(bad, false).expect_err(bad);
-            assert!(
-                err.contains("unsupported URL scheme") || err.contains("credentials") || err.contains("blocked private"),
-                "{bad}: {err}"
-            );
+            assert!(err.contains("unsupported URL scheme") || err.contains("credentials") || err.contains("blocked private"), "{bad}: {err}");
         }
         assert!(validate_url("https://example.com/docs", false).is_ok());
         assert!(validate_url("http://8.8.8.8/", false).is_ok());
@@ -982,9 +922,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tool = WebFetchTool { allow_private: false };
         let c = ctx(&dir);
-        let r = tool
-            .execute(&call("live", json!({"url": "https://example.com/", "timeout_ms": 20000})), &c)
-            .await;
+        let r = tool.execute(&call("live", json!({"url": "https://example.com/", "timeout_ms": 20000})), &c).await;
         assert_eq!(r.status, ToolStatus::Ok, "live fetch failed: {}", r.preview);
         assert!(r.preview.contains("Example Domain"), "{}", r.preview);
         assert!(r.preview.to_lowercase().contains("example"), "{}", r.preview);
@@ -1009,38 +947,23 @@ mod tests {
         assert_eq!(r.status, ToolStatus::Error);
         assert!(r.preview.contains("unsupported content type `application/pdf`"), "{}", r.preview);
 
-        let r = tool
-            .execute(&call("c3", json!({"url": format!("{base}/slow"), "timeout_ms": 150})), &c)
-            .await;
+        let r = tool.execute(&call("c3", json!({"url": format!("{base}/slow"), "timeout_ms": 150})), &c).await;
         assert_eq!(r.status, ToolStatus::Error);
         assert!(r.preview.contains("timeout after 150 ms"), "{}", r.preview);
 
         // Oversized body: raw read stops at MAX_RAW_BYTES, output is truncated
         // and the full (extracted) text is spilled to an artifact handle.
-        let r = tool
-            .execute(&call("c4", json!({"url": format!("{base}/huge"), "max_chars": 600})), &c)
-            .await;
+        let r = tool.execute(&call("c4", json!({"url": format!("{base}/huge"), "max_chars": 600})), &c).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         assert!(r.truncated, "truncated flag set");
         assert!(r.preview.contains("truncated: showing 600 of"), "{}", r.preview);
         assert!(r.preview.contains("exceeded 512 KiB"), "{}", r.preview);
-        let handle_id = r
-            .preview
-            .split("handle=")
-            .nth(1)
-            .and_then(|s| s.split(['.', ']']).next())
-            .map(|s| s.to_string())
-            .expect("artifact handle in preview");
+        let handle_id = r.preview.split("handle=").nth(1).and_then(|s| s.split(['.', ']']).next()).map(|s| s.to_string()).expect("artifact handle in preview");
         let saved = ArtifactStore::new(dir.join("artifacts")).load(&handle_id).unwrap();
         assert!(saved.len() >= 600 && saved.starts_with("aaa"), "artifact holds extracted text");
         // The artifact contains the full extracted text (not the 600-char cut).
-        let full_total: usize = r
-            .preview
-            .split("showing 600 of ")
-            .nth(1)
-            .and_then(|s| s.split(' ').next())
-            .and_then(|s| s.parse::<usize>().ok())
-            .expect("total chars in note");
+        let full_total: usize =
+            r.preview.split("showing 600 of ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse::<usize>().ok()).expect("total chars in note");
         assert_eq!(saved.chars().count(), full_total, "artifact must contain the full text");
 
         handle.abort();

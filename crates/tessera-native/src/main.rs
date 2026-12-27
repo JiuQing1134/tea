@@ -1,8 +1,9 @@
 //! Tessera native desktop app — a pure-Rust UI (egui + glow) with no WebView, no
 //! JavaScript and no React. It keeps the VS Code-style layout: a self-drawn, theme-aware
-//! title bar (cross-platform, no OS-native caption tinting), activity rail, sidebar with
-//! sessions and tool views, chat + composer, file editor / Office preview, right panel
-//! and terminal dock.
+//! title bar (cross-platform, no OS-native caption tinting) with File / Edit / Run / Help
+//! menus and the global search box, activity rail, sidebar with sessions and tool views,
+//! chat + composer, file editor / Office preview, an independent debug window, small
+//! dialogs, and external terminals.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -33,7 +34,6 @@ impl eframe::App for app::NativeApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown_rpc();
-        self.terminal.stop();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -68,11 +68,7 @@ fn main() -> eframe::Result<()> {
     {
         // macOS keeps its native traffic lights; the content extends under the title bar
         // (overlay style) and our self-drawn title bar draws behind them.
-        viewport = viewport
-            .with_decorations(true)
-            .with_fullsize_content_view(true)
-            .with_title_shown(false)
-            .with_titlebar_shown(false);
+        viewport = viewport.with_decorations(true).with_fullsize_content_view(true).with_title_shown(false).with_titlebar_shown(false);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -82,10 +78,6 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_decorations(false);
     }
 
-    let options = eframe::NativeOptions {
-        viewport,
-        centered,
-        ..Default::default()
-    };
+    let options = eframe::NativeOptions { viewport, centered, ..Default::default() };
     eframe::run_native("Tessera", options, Box::new(|cc| Ok(Box::new(app::NativeApp::new(cc)))))
 }

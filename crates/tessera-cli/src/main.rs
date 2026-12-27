@@ -242,6 +242,12 @@ enum TaskCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Apply an isolated task's worktree changes to the clean main workspace
+    Apply {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -639,15 +645,9 @@ async fn main() {
                 let cmd = match a.cmd {
                     SessionsCmd::List { json } => run::SessionsAction::List { json },
                     SessionsCmd::Show { session, json } => run::SessionsAction::Show { session, json },
-                    SessionsCmd::Fork { session, upto, json } => {
-                        run::SessionsAction::Fork { session, upto, json }
-                    }
-                    SessionsCmd::Rewind { session, to, json } => {
-                        run::SessionsAction::Rewind { session, to, json }
-                    }
-                    SessionsCmd::Export { session, out, json } => {
-                        run::SessionsAction::Export { session, out, json }
-                    }
+                    SessionsCmd::Fork { session, upto, json } => run::SessionsAction::Fork { session, upto, json },
+                    SessionsCmd::Rewind { session, to, json } => run::SessionsAction::Rewind { session, to, json },
+                    SessionsCmd::Export { session, out, json } => run::SessionsAction::Export { session, out, json },
                     SessionsCmd::Search { .. } => unreachable!(),
                 };
                 run::sessions(run::SessionsArgs { cmd, cwd: a.cwd })
@@ -661,15 +661,7 @@ async fn main() {
             };
             run::trust(run::TrustArgs { cmd, cwd: a.cwd })
         }
-        Cmd::Balance(a) => {
-            run::balance(run::BalanceArgs {
-                provider: a.provider,
-                base_url: a.base_url,
-                json: a.json,
-                cwd: a.cwd,
-            })
-            .await
-        }
+        Cmd::Balance(a) => run::balance(run::BalanceArgs { provider: a.provider, base_url: a.base_url, json: a.json, cwd: a.cwd }).await,
         Cmd::Models(a) => run::models(a.kind, a.base_url, a.bearer).await,
         Cmd::Approvals(a) => {
             let cmd = match a.cmd {
@@ -712,9 +704,7 @@ async fn main() {
             let action = match a.cmd {
                 ItemCmd::List { json } => orchestrate::ItemAction::List { json },
                 ItemCmd::Show { item_id, json } => orchestrate::ItemAction::Show { item_id, json },
-                ItemCmd::Create { title, goal, brief, projects, json } => {
-                    orchestrate::ItemAction::Create { title, goal, brief, projects, json }
-                }
+                ItemCmd::Create { title, goal, brief, projects, json } => orchestrate::ItemAction::Create { title, goal, brief, projects, json },
                 ItemCmd::Update { item_id, title, goal, brief, projects, json } => {
                     orchestrate::ItemAction::Update { item_id, title, goal, brief, projects, json }
                 }
@@ -727,27 +717,21 @@ async fn main() {
                 TaskCmd::List { item, json } => orchestrate::TaskAction::List { item, json },
                 TaskCmd::Show { task_id, json } => orchestrate::TaskAction::Show { task_id, json },
                 TaskCmd::Dispatch { prompt, item, item_title, title, wait, isolate, no_isolate, exec, json } => {
-                    let isolate = if isolate { Some(true) } else if no_isolate { Some(false) } else { None };
-                    orchestrate::TaskAction::Dispatch {
-                        prompt,
-                        item,
-                        item_title,
-                        title,
-                        wait,
-                        isolate,
-                        exec: exec.into(),
-                        json,
-                    }
+                    let isolate = if isolate {
+                        Some(true)
+                    } else if no_isolate {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    orchestrate::TaskAction::Dispatch { prompt, item, item_title, title, wait, isolate, exec: exec.into(), json }
                 }
                 TaskCmd::Cancel { task_id, json } => orchestrate::TaskAction::Cancel { task_id, json },
                 TaskCmd::Pause { task_id, json } => orchestrate::TaskAction::Pause { task_id, json },
-                TaskCmd::Steer { task_id, text, wait, exec, json } => {
-                    orchestrate::TaskAction::Steer { task_id, text, wait, exec: exec.into(), json }
-                }
-                TaskCmd::Cleanup { task_id, force, delete_branch, json } => {
-                    orchestrate::TaskAction::Cleanup { task_id, force, delete_branch, json }
-                }
+                TaskCmd::Steer { task_id, text, wait, exec, json } => orchestrate::TaskAction::Steer { task_id, text, wait, exec: exec.into(), json },
+                TaskCmd::Cleanup { task_id, force, delete_branch, json } => orchestrate::TaskAction::Cleanup { task_id, force, delete_branch, json },
                 TaskCmd::Diff { task_id, json } => orchestrate::TaskAction::Diff { task_id, json },
+                TaskCmd::Apply { task_id, json } => orchestrate::TaskAction::Apply { task_id, json },
             };
             orchestrate::task(orchestrate::TaskArgs { action, cwd: a.cwd }).await
         }

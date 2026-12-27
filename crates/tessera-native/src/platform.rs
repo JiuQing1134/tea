@@ -33,12 +33,7 @@ pub fn work_area() -> Option<(f32, f32, f32, f32)> {
     // SAFETY: no preconditions; 0 means "unknown" → assume 100% scaling.
     let dpi = unsafe { GetDpiForSystem() };
     let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-    Some((
-        r.left as f32 / scale,
-        r.top as f32 / scale,
-        (r.right - r.left) as f32 / scale,
-        (r.bottom - r.top) as f32 / scale,
-    ))
+    Some((r.left as f32 / scale, r.top as f32 / scale, (r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale))
 }
 
 #[cfg(not(windows))]

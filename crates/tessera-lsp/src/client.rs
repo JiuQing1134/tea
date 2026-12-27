@@ -59,11 +59,7 @@ pub struct LspClient {
 /// Quote one argument for a `cmd /C` command line (only when needed).
 #[cfg(windows)]
 fn cmd_quote(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '+' | ','))
-    {
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '+' | ',')) {
         arg.to_string()
     } else {
         format!("\"{}\"", arg.replace('"', "\\\""))
@@ -77,10 +73,7 @@ pub fn server_command(spec: &LspSpec) -> Command {
     #[cfg(windows)]
     {
         if let Some(path) = tessera_runner::find_on_path(&spec.command) {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
+            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
             if matches!(ext.as_deref(), Some("cmd") | Some("bat")) {
                 let mut line = format!("\"{}\"", path.display());
                 for a in &spec.args {
@@ -109,22 +102,11 @@ impl LspClient {
     pub async fn spawn(spec: &LspSpec, root: &Path) -> std::io::Result<Self> {
         let debug = std::env::var("TESSERA_LSP_DEBUG").map(|v| v == "1").unwrap_or(false);
         let mut cmd = server_command(spec);
-        cmd.current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if debug { Stdio::inherit() } else { Stdio::null() })
-            .kill_on_drop(true);
+        cmd.current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if debug { Stdio::inherit() } else { Stdio::null() }).kill_on_drop(true);
         let mut child = cmd.spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "LSP stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "LSP stdout unavailable"))?;
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("LSP stdin unavailable"))?;
+        let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("LSP stdout unavailable"))?;
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
         let (diag_tx, diag_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -148,15 +130,9 @@ impl LspClient {
                                 continue;
                             }
                         }
-                        if msg.get("method").and_then(|m| m.as_str())
-                            == Some("textDocument/publishDiagnostics")
-                        {
+                        if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics") {
                             if let Some(params) = msg.get("params") {
-                                let uri = params
-                                    .get("uri")
-                                    .and_then(|u| u.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
+                                let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("").to_string();
                                 let _ = diag_tx.send((uri, parse_publish_diagnostics(params)));
                             }
                         }
@@ -183,14 +159,10 @@ impl LspClient {
         let id = self.next_id;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
-        self.send_raw(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await?;
+        self.send_raw(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
         match timeout(Duration::from_secs(10), rx).await {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err(_)) => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "LSP server closed before responding",
-            )),
+            Ok(Err(_)) => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "LSP server closed before responding")),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "LSP request timed out"))
@@ -234,12 +206,7 @@ impl LspClient {
         .await
     }
 
-    pub async fn did_change(
-        &mut self,
-        path: &Path,
-        version: i64,
-        text: String,
-    ) -> std::io::Result<()> {
+    pub async fn did_change(&mut self, path: &Path, version: i64, text: String) -> std::io::Result<()> {
         let uri = path_to_uri(path);
         self.notify(
             "textDocument/didChange",
@@ -255,10 +222,7 @@ impl LspClient {
     /// `(uri, diagnostics)`. An empty `diagnostics` list is a valid batch: it
     /// clears the diagnostics previously published for that URI.
     pub async fn next_diagnostics(&mut self, timeout_ms: u64) -> Option<(String, Vec<Diagnostic>)> {
-        match timeout(Duration::from_millis(timeout_ms), self.diagnostics_rx.recv()).await {
-            Ok(v) => v,
-            Err(_) => None,
-        }
+        timeout(Duration::from_millis(timeout_ms), self.diagnostics_rx.recv()).await.unwrap_or_default()
     }
 
     pub async fn shutdown(mut self) {
@@ -319,12 +283,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_missing_server_returns_error() {
         let dir = tmp("missing");
-        let spec = LspSpec {
-            language: "rust".into(),
-            command: "__definitely_missing_lsp_server__".into(),
-            args: vec![],
-            available: false,
-        };
+        let spec = LspSpec { language: "rust".into(), command: "__definitely_missing_lsp_server__".into(), args: vec![], available: false };
         assert!(LspClient::spawn(&spec, &dir).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -333,19 +292,12 @@ mod tests {
     #[tokio::test]
     async fn rust_analyzer_smoke_when_installed() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/rust-app");
-        let Some(spec) = detect_lsp_specs(&root)
-            .into_iter()
-            .find(|s| s.language == "rust" && s.available)
-        else {
+        let Some(spec) = detect_lsp_specs(&root).into_iter().find(|s| s.language == "rust" && s.available) else {
             return;
         };
         // rustup's rust-analyzer proxy exists on PATH even when the component
         // is not installed; skip unless `--version` actually succeeds.
-        let runnable = std::process::Command::new(&spec.command)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success() && !o.stdout.is_empty())
-            .unwrap_or(false);
+        let runnable = std::process::Command::new(&spec.command).arg("--version").output().map(|o| o.status.success() && !o.stdout.is_empty()).unwrap_or(false);
         if !runnable {
             return;
         }

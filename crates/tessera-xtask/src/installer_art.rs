@@ -31,29 +31,15 @@ pub const WELCOME_SIZE: (usize, usize) = (328, 628);
 // ------------------------------------------------------------------ fonts
 
 #[cfg(target_os = "windows")]
-const BOLD_CANDIDATES: &[&str] = &[
-    "C:/Windows/Fonts/segoeuib.ttf",
-    "C:/Windows/Fonts/seguisb.ttf",
-    "C:/Windows/Fonts/arialbd.ttf",
-    "C:/Windows/Fonts/tahomabd.ttf",
-];
+const BOLD_CANDIDATES: &[&str] =
+    &["C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/tahomabd.ttf"];
 #[cfg(target_os = "windows")]
-const REGULAR_CANDIDATES: &[&str] = &[
-    "C:/Windows/Fonts/segoeui.ttf",
-    "C:/Windows/Fonts/segoeuisl.ttf",
-    "C:/Windows/Fonts/arial.ttf",
-    "C:/Windows/Fonts/tahoma.ttf",
-];
+const REGULAR_CANDIDATES: &[&str] =
+    &["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/segoeuisl.ttf", "C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/tahoma.ttf"];
 #[cfg(target_os = "macos")]
-const BOLD_CANDIDATES: &[&str] = &[
-    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-];
+const BOLD_CANDIDATES: &[&str] = &["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc"];
 #[cfg(target_os = "macos")]
-const REGULAR_CANDIDATES: &[&str] = &[
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-];
+const REGULAR_CANDIDATES: &[&str] = &["/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Helvetica.ttc"];
 #[cfg(all(unix, not(target_os = "macos")))]
 const BOLD_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -105,9 +91,9 @@ impl Canvas {
             return;
         }
         let i = (y as usize * self.w + x as usize) * 3;
-        for c in 0..3 {
+        for (c, &s) in color.iter().enumerate() {
             let d = self.rgb[i + c] as f32;
-            let s = color[c] as f32;
+            let s = s as f32;
             self.rgb[i + c] = (s * a + d * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
         }
     }
@@ -121,11 +107,7 @@ impl Canvas {
     fn vertical_gradient(&mut self, top: [u8; 3], mid: [u8; 3], bottom: [u8; 3]) {
         for y in 0..self.h {
             let t = y as f32 / (self.h.max(2) - 1) as f32;
-            let col = if t < 0.5 {
-                lerp3(top, mid, t * 2.0)
-            } else {
-                lerp3(mid, bottom, (t - 0.5) * 2.0)
-            };
+            let col = if t < 0.5 { lerp3(top, mid, t * 2.0) } else { lerp3(mid, bottom, (t - 0.5) * 2.0) };
             for x in 0..self.w {
                 self.put(x, y, col);
             }
@@ -249,22 +231,6 @@ fn paint_tile(canvas: &mut Canvas, x0: f32, y0: f32, size: f32) {
 
 // ------------------------------------------------------------------ text
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Anchor {
-    Left,
-    Center,
-}
-
-fn advance(font: &FontVec, text: &str, px: f32, spacing: f32) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(px));
-    let mut pen = 0.0f32;
-    for ch in text.chars() {
-        let id = font.glyph_id(ch);
-        pen += scaled.h_advance(id) + spacing;
-    }
-    pen
-}
-
 /// Ink bounding box `(min_x, min_y, max_x, max_y)` of `text` laid out from `(0, 0)`
 /// (baseline at y=0), or `None` when the text has no visible glyphs.
 fn ink_bounds(font: &FontVec, text: &str, px: f32, spacing: f32) -> Option<(f32, f32, f32, f32)> {
@@ -292,17 +258,7 @@ fn ink_bounds(font: &FontVec, text: &str, px: f32, spacing: f32) -> Option<(f32,
 }
 
 /// Draw `text` with its ink box centred on `(cx, cy)`. Returns the ink width.
-fn draw_text_centered(
-    canvas: &mut Canvas,
-    font: &FontVec,
-    text: &str,
-    cx: f32,
-    cy: f32,
-    px: f32,
-    color: [u8; 3],
-    alpha: f32,
-    spacing: f32,
-) -> f32 {
+fn draw_text_centered(canvas: &mut Canvas, font: &FontVec, text: &str, cx: f32, cy: f32, px: f32, color: [u8; 3], alpha: f32, spacing: f32) -> f32 {
     let scale = PxScale::from(px);
     let scaled = font.as_scaled(scale);
     let mut pen = 0.0f32;
@@ -341,17 +297,7 @@ fn draw_text_centered(
 }
 
 /// Draw text left-aligned at `x` with its ink vertically centred on `cy`.
-fn draw_text_left(
-    canvas: &mut Canvas,
-    font: &FontVec,
-    text: &str,
-    x: f32,
-    cy: f32,
-    px: f32,
-    color: [u8; 3],
-    alpha: f32,
-    spacing: f32,
-) -> f32 {
+fn draw_text_left(canvas: &mut Canvas, font: &FontVec, text: &str, x: f32, cy: f32, px: f32, color: [u8; 3], alpha: f32, spacing: f32) -> f32 {
     let Some((min_x, min_y, max_x, max_y)) = ink_bounds(font, text, px, spacing) else {
         return 0.0;
     };
@@ -436,7 +382,7 @@ fn write_bmp24(path: &Path, w: usize, h: usize, rgb: &[u8]) -> Result<(), String
             out.push(rgb[i + 1]);
             out.push(rgb[i]);
         }
-        out.extend(std::iter::repeat(0u8).take(pad));
+        out.extend(std::iter::repeat_n(0u8, pad));
     }
     std::fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))
 }

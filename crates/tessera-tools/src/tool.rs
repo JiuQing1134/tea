@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tessera_protocol::{ToolCall, ToolResult, ToolSpec};
 use tokio_util::sync::CancellationToken;
@@ -70,6 +70,36 @@ impl ToolCtx {
             self.cwd.as_ref().join(p)
         }
     }
+
+    /// Validate a write target before any filesystem mutation. File-mutating
+    /// tools may only write inside the workspace and may never traverse a
+    /// symlink (including a dangling final link, which `exists()` misses).
+    pub fn reject_unsafe_write_path(&self, path: &std::path::Path) -> Result<(), String> {
+        let rel = path.strip_prefix(self.cwd.as_path()).map_err(|_| format!("path escapes workspace: {}", path.display()))?;
+        let mut cur = self.cwd.as_path().to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => {
+                    cur.push(part);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(format!("refusing to write through symlink: {}", cur.display()));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(e) => {
+                            return Err(format!("cannot verify write path {}: {e}", cur.display()));
+                        }
+                    }
+                }
+                std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    return Err(format!("path contains a traversal component: {}", path.display()));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Version fingerprint for read-before-write checks (D2/D15/D22).
@@ -86,12 +116,7 @@ impl FileFingerprint {
     pub fn from_bytes(path: &std::path::Path, bytes: &[u8]) -> Self {
         match std::fs::metadata(path) {
             Ok(meta) => {
-                let mtime_ns = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
+                let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
                 let mut hasher = sha2::Sha256::new();
                 sha2::Digest::update(&mut hasher, bytes);
                 let digest = sha2::Digest::finalize(hasher);
@@ -141,21 +166,15 @@ impl LedgerDecision {
     pub fn message(self, path: &str, action: &str) -> String {
         match self {
             LedgerDecision::Ok => String::new(),
-            LedgerDecision::Unseen => format!(
-                "read-before-edit: read `{path}` before {action} (or create a new file with write if it does not exist)"
-            ),
-            LedgerDecision::Partial => format!(
-                "read-before-edit: `{path}` was only partially read; read the full file or the lines you are changing before {action}"
-            ),
-            LedgerDecision::Changed => format!(
-                "read-before-edit: `{path}` changed since last read (content hash differs); read it again before {action}"
-            ),
-            LedgerDecision::BlindPatch => format!(
-                "read-before-edit: cannot verify the target region of `{path}`; read the lines around the change before {action}"
-            ),
-            LedgerDecision::SiblingWrote => format!(
-                "file ledger: `{path}` is currently claimed by another writer; wait or choose a different file"
-            ),
+            LedgerDecision::Unseen => format!("read-before-edit: read `{path}` before {action} (or create a new file with write if it does not exist)"),
+            LedgerDecision::Partial => {
+                format!("read-before-edit: `{path}` was only partially read; read the full file or the lines you are changing before {action}")
+            }
+            LedgerDecision::Changed => format!("read-before-edit: `{path}` changed since last read (content hash differs); read it again before {action}"),
+            LedgerDecision::BlindPatch => {
+                format!("read-before-edit: cannot verify the target region of `{path}`; read the lines around the change before {action}")
+            }
+            LedgerDecision::SiblingWrote => format!("file ledger: `{path}` is currently claimed by another writer; wait or choose a different file"),
         }
     }
 }
@@ -169,13 +188,7 @@ pub struct FileLedger {
 }
 
 impl FileLedger {
-    pub fn record_read(
-        &mut self,
-        path: &PathBuf,
-        fp: FileFingerprint,
-        full: bool,
-        range: Option<(usize, usize)>,
-    ) {
+    pub fn record_read(&mut self, path: &PathBuf, fp: FileFingerprint, full: bool, range: Option<(usize, usize)>) {
         if let Some(rec) = self.reads.get_mut(path) {
             if rec.fp == fp {
                 rec.full |= full;
@@ -191,26 +204,15 @@ impl FileLedger {
 
     /// Record content that we just wrote: we know its exact new state, so a
     /// subsequent edit does not need an extra read.
-    pub fn record_written(&mut self, path: &PathBuf, fp: FileFingerprint) {
-        self.reads.insert(
-            path.clone(),
-            ReadRecord { fp, full: true, ranges: Vec::new() },
-        );
+    pub fn record_written(&mut self, path: &Path, fp: FileFingerprint) {
+        self.reads.insert(path.to_path_buf(), ReadRecord { fp, full: true, ranges: Vec::new() });
     }
 
     pub fn is_full_read_unchanged(&self, path: &PathBuf, current: &FileFingerprint) -> bool {
-        self.reads
-            .get(path)
-            .map(|r| r.full && r.fp == *current)
-            .unwrap_or(false)
+        self.reads.get(path).map(|r| r.full && r.fp == *current).unwrap_or(false)
     }
 
-    pub fn decide_write(
-        &self,
-        path: &PathBuf,
-        current: &FileFingerprint,
-        writer: &str,
-    ) -> LedgerDecision {
+    pub fn decide_write(&self, path: &PathBuf, current: &FileFingerprint, writer: &str) -> LedgerDecision {
         if let Some(owner) = self.claims.get(path) {
             if owner != writer {
                 return LedgerDecision::SiblingWrote;
@@ -236,14 +238,7 @@ impl FileLedger {
         }
     }
 
-    pub fn decide_edit(
-        &self,
-        path: &PathBuf,
-        current: &FileFingerprint,
-        start_line: usize,
-        end_line: usize,
-        writer: &str,
-    ) -> LedgerDecision {
+    pub fn decide_edit(&self, path: &PathBuf, current: &FileFingerprint, start_line: usize, end_line: usize, writer: &str) -> LedgerDecision {
         if let Some(owner) = self.claims.get(path) {
             if owner != writer {
                 return LedgerDecision::SiblingWrote;
@@ -258,11 +253,7 @@ impl FileLedger {
         if rec.full {
             return LedgerDecision::Ok;
         }
-        if rec
-            .ranges
-            .iter()
-            .any(|(a, b)| *a <= start_line && end_line <= *b)
-        {
+        if rec.ranges.iter().any(|(a, b)| *a <= start_line && end_line <= *b) {
             LedgerDecision::Ok
         } else {
             LedgerDecision::Partial
@@ -325,11 +316,7 @@ impl ToolRegistry {
     }
     /// Deterministic tool list (sorted by name) for cache-stable prompts.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let mut v: Vec<ToolSpec> = self
-            .tools
-            .read()
-            .map(|map| map.values().map(|t| t.spec()).collect())
-            .unwrap_or_default();
+        let mut v: Vec<ToolSpec> = self.tools.read().map(|map| map.values().map(|t| t.spec()).collect()).unwrap_or_default();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
@@ -341,11 +328,7 @@ impl ToolRegistry {
     /// All registered tools (sorted by name) for building filtered child
     /// registries (e.g. subagents without the `subagent` tool itself).
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        let mut v: Vec<(String, Arc<dyn Tool>)> = self
-            .tools
-            .read()
-            .map(|map| map.iter().map(|(k, t)| (k.clone(), t.clone())).collect())
-            .unwrap_or_default();
+        let mut v: Vec<(String, Arc<dyn Tool>)> = self.tools.read().map(|map| map.iter().map(|(k, t)| (k.clone(), t.clone())).collect()).unwrap_or_default();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v.into_iter().map(|(_, t)| t).collect()
     }
@@ -366,10 +349,7 @@ pub fn arg_str(args: &Value, key: &str) -> Option<String> {
 }
 
 pub fn missing_arg_error(call_id: &str, tool: &str, param: &str) -> ToolResult {
-    ToolResult::error(
-        call_id,
-        format!("missing required parameter `{param}` for tool `{tool}`"),
-    )
+    ToolResult::error(call_id, format!("missing required parameter `{param}` for tool `{tool}`"))
 }
 
 pub fn floored_char_boundary(s: &str, max_bytes: usize) -> usize {

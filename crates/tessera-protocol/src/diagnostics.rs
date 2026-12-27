@@ -125,15 +125,7 @@ mod tests {
     use super::*;
 
     fn d(file: &str, line: u32, sev: &str) -> FileDiagnostic {
-        FileDiagnostic {
-            file: file.into(),
-            line,
-            character: 0,
-            severity: sev.into(),
-            message: format!("{sev} at {line}"),
-            code: None,
-            source: None,
-        }
+        FileDiagnostic { file: file.into(), line, character: 0, severity: sev.into(), message: format!("{sev} at {line}"), code: None, source: None }
     }
 
     #[test]
@@ -145,12 +137,7 @@ mod tests {
         assert_eq!(severity_label(2), "warning");
         assert_eq!(severity_label(3), "info");
         assert_eq!(severity_label(99), "hint");
-        let report = DiagnosticsReport {
-            diagnostics: list.clone(),
-            available: true,
-            note: None,
-            files: vec!["a.rs".into(), "b.rs".into()],
-        };
+        let report = DiagnosticsReport { diagnostics: list.clone(), available: true, note: None, files: vec!["a.rs".into(), "b.rs".into()] };
         let lines = report.format_lines(10);
         assert_eq!(lines[0], "a.rs:1:0: error: error at 1");
         let grouped = group_by_file(&list);

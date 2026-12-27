@@ -15,8 +15,8 @@
 use serde_json::json;
 use tessera_protocol::{ToolCall, ToolStatus};
 use tessera_tools::sandbox::{lowbox_tmp_dir, SandboxMode};
-use tessera_tools::{ShellTool, ToolCtx, VerifyTool};
 use tessera_tools::tool::Tool;
+use tessera_tools::{ShellTool, ToolCtx, VerifyTool};
 
 fn unique_dir(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("tessera_lowbox_{tag}_{}", std::process::id()))
@@ -40,8 +40,8 @@ async fn lowbox_confines_writes_to_workspace() {
     std::fs::write(ws.join(".tessera").join("sessions").join("events.jsonl"), "{\"kind\":\"seed\"}\n").unwrap();
     std::fs::write(outside.join("plain.txt"), "outside-secret\n").unwrap();
     let escape_outside = outside.join("escape.txt");
-    let escape_user = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default())
-        .join(format!("tessera_lowbox_escape_{}.txt", std::process::id()));
+    let escape_user =
+        std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join(format!("tessera_lowbox_escape_{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&escape_outside);
     let _ = std::fs::remove_file(&escape_user);
 
@@ -69,25 +69,14 @@ async fn lowbox_confines_writes_to_workspace() {
     //    profile) must fail.
     let r = shell
         .execute(
-            &ToolCall {
-                id: "c2".into(),
-                name: "shell".into(),
-                arguments: json!({"command": format!("echo bad > \"{}\"", escape_outside.display())}),
-            },
+            &ToolCall { id: "c2".into(), name: "shell".into(), arguments: json!({"command": format!("echo bad > \"{}\"", escape_outside.display())}) },
             &ctx,
         )
         .await;
     assert_eq!(r.status, ToolStatus::Error, "write outside workspace must fail under lowbox: {}", r.preview);
     assert!(!escape_outside.exists(), "lowbox escape created {}", escape_outside.display());
     let r = shell
-        .execute(
-            &ToolCall {
-                id: "c3".into(),
-                name: "shell".into(),
-                arguments: json!({"command": format!("echo bad > \"{}\"", escape_user.display())}),
-            },
-            &ctx,
-        )
+        .execute(&ToolCall { id: "c3".into(), name: "shell".into(), arguments: json!({"command": format!("echo bad > \"{}\"", escape_user.display())}) }, &ctx)
         .await;
     assert_eq!(r.status, ToolStatus::Error, "write into USERPROFILE must fail under lowbox: {}", r.preview);
     assert!(!escape_user.exists());
@@ -109,40 +98,23 @@ async fn lowbox_confines_writes_to_workspace() {
     // 4. Harness state (.tessera) is re-labeled Medium and cannot be written
     //    by the Low-integrity child.
     let r = shell
-        .execute(
-            &ToolCall {
-                id: "c5".into(),
-                name: "shell".into(),
-                arguments: json!({"command": "echo tampered >> .tessera\\sessions\\events.jsonl"}),
-            },
-            &ctx,
-        )
+        .execute(&ToolCall { id: "c5".into(), name: "shell".into(), arguments: json!({"command": "echo tampered >> .tessera\\sessions\\events.jsonl"}) }, &ctx)
         .await;
     assert_eq!(r.status, ToolStatus::Error, ".tessera must stay protected from the lowbox: {}", r.preview);
     let log = std::fs::read_to_string(ws.join(".tessera").join("sessions").join("events.jsonl")).unwrap();
     assert_eq!(log.trim(), "{\"kind\":\"seed\"}", "session log was modified from inside the lowbox");
 
     // 5. The verify tool runs its commands under the same lowbox.
-    let r = VerifyTool.execute(
-        &ToolCall {
-            id: "v1".into(),
-            name: "verify".into(),
-            arguments: json!({"commands": ["echo verify-ok > verify.txt"]}),
-        },
-        &ctx,
-    )
-    .await;
+    let r =
+        VerifyTool.execute(&ToolCall { id: "v1".into(), name: "verify".into(), arguments: json!({"commands": ["echo verify-ok > verify.txt"]}) }, &ctx).await;
     assert_eq!(r.status, ToolStatus::Ok, "verify under lowbox failed: {}", r.preview);
     assert_eq!(std::fs::read_to_string(ws.join("verify.txt")).unwrap().trim(), "verify-ok");
-    let r = VerifyTool.execute(
-        &ToolCall {
-            id: "v2".into(),
-            name: "verify".into(),
-            arguments: json!({"commands": [format!("echo bad > \"{}\"", escape_outside.display())]}),
-        },
-        &ctx,
-    )
-    .await;
+    let r = VerifyTool
+        .execute(
+            &ToolCall { id: "v2".into(), name: "verify".into(), arguments: json!({"commands": [format!("echo bad > \"{}\"", escape_outside.display())]}) },
+            &ctx,
+        )
+        .await;
     assert_ne!(r.status, ToolStatus::Ok, "verify escape must fail under lowbox");
     assert!(!escape_outside.exists());
 

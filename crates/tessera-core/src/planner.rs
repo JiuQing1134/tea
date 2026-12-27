@@ -47,9 +47,7 @@ pub fn request_is_complex(input: &str) -> bool {
         .lines()
         .filter(|l| {
             let t = l.trim_start();
-            t.starts_with("- ")
-                || t.starts_with("* ")
-                || (t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && t.contains(". "))
+            t.starts_with("- ") || t.starts_with("* ") || (t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && t.contains(". "))
         })
         .count();
     list_items >= 2
@@ -77,8 +75,7 @@ pub fn parse_plan(text: &str) -> Result<Plan, String> {
     if end < start {
         return Err("invalid planner JSON boundaries".into());
     }
-    let plan: Plan = serde_json::from_str(&text[start..=end])
-        .map_err(|e| format!("invalid planner JSON: {e}"))?;
+    let plan: Plan = serde_json::from_str(&text[start..=end]).map_err(|e| format!("invalid planner JSON: {e}"))?;
     if plan.done_criteria.is_empty() {
         return Err("planner returned no done_criteria".into());
     }
@@ -115,43 +112,29 @@ impl Planner {
 
     /// Plan with a fresh (never-cancelled) token and the default timeout.
     pub async fn plan(&self, task: &str) -> Result<Plan, String> {
-        self.plan_with_timeout(task, CancellationToken::new(), Duration::from_secs(PLANNER_TIMEOUT_SECS))
-            .await
+        self.plan_with_timeout(task, CancellationToken::new(), Duration::from_secs(PLANNER_TIMEOUT_SECS)).await
     }
 
     /// Plan with the caller's cancellation token and the default timeout.
     pub async fn plan_with_cancel(&self, task: &str, cancel: CancellationToken) -> Result<Plan, String> {
-        self.plan_with_timeout(task, cancel, Duration::from_secs(PLANNER_TIMEOUT_SECS))
-            .await
+        self.plan_with_timeout(task, cancel, Duration::from_secs(PLANNER_TIMEOUT_SECS)).await
     }
 
     /// Plan with the caller's cancellation token and an explicit timeout.
     /// Cancellation and timeout both return `Err` promptly (the kernel then
     /// emits `plan/fallback` — or, for cancellation, ends the turn as
     /// cancelled — and never fails the turn because of the planner).
-    pub async fn plan_with_timeout(
-        &self,
-        task: &str,
-        cancel: CancellationToken,
-        timeout: Duration,
-    ) -> Result<Plan, String> {
+    pub async fn plan_with_timeout(&self, task: &str, cancel: CancellationToken, timeout: Duration) -> Result<Plan, String> {
         let req = ModelRequest {
             model: self.model.clone(),
-            messages: vec![
-                Message::system(PLANNER_SYSTEM_PROMPT),
-                Message::user(format!("TASK:\n{task}\n\nReturn the JSON plan now.")),
-            ],
+            messages: vec![Message::system(PLANNER_SYSTEM_PROMPT), Message::user(format!("TASK:\n{task}\n\nReturn the JSON plan now."))],
             tools: Vec::new(),
             max_output_tokens: Some(700),
             temperature: Some(0.0),
         };
         let stream_cancel = cancel.clone();
         let work = async move {
-            let mut stream = self
-                .provider
-                .stream(req, stream_cancel.clone())
-                .await
-                .map_err(|e| format!("planner model call failed: {e}"))?;
+            let mut stream = self.provider.stream(req, stream_cancel.clone()).await.map_err(|e| format!("planner model call failed: {e}"))?;
             let mut text = String::new();
             loop {
                 tokio::select! {
@@ -195,9 +178,8 @@ mod tests {
 
     #[tokio::test]
     async fn planner_uses_provider_once() {
-        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockProvider::text(
-            r#"{"goal":"g","done_criteria":["tests pass"],"steps":["s1"]}"#,
-        )]));
+        let provider: Arc<dyn Provider> =
+            Arc::new(MockProvider::new(vec![MockProvider::text(r#"{"goal":"g","done_criteria":["tests pass"],"steps":["s1"]}"#)]));
         let planner = Planner::new(provider, "mock");
         let plan = planner.plan("do it").await.unwrap();
         assert_eq!(plan.goal, "g");
@@ -208,11 +190,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Provider for HangingProvider {
-        async fn stream(
-            &self,
-            _req: ModelRequest,
-            _cancel: CancellationToken,
-        ) -> Result<tessera_llm::provider::EventStream, tessera_llm::provider::LlmError> {
+        async fn stream(&self, _req: ModelRequest, _cancel: CancellationToken) -> Result<tessera_llm::provider::EventStream, tessera_llm::provider::LlmError> {
             Ok(Box::pin(futures_util::stream::pending()))
         }
     }
@@ -222,10 +200,7 @@ mod tests {
         let provider: Arc<dyn Provider> = Arc::new(HangingProvider);
         let planner = Planner::new(provider, "mock");
         let started = std::time::Instant::now();
-        let err = planner
-            .plan_with_timeout("do it", CancellationToken::new(), Duration::from_millis(40))
-            .await
-            .unwrap_err();
+        let err = planner.plan_with_timeout("do it", CancellationToken::new(), Duration::from_millis(40)).await.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2), "timeout must fire promptly");
     }
@@ -241,10 +216,7 @@ mod tests {
             canceller.cancel();
         });
         let started = std::time::Instant::now();
-        let err = planner
-            .plan_with_timeout("do it", cancel, Duration::from_secs(30))
-            .await
-            .unwrap_err();
+        let err = planner.plan_with_timeout("do it", cancel, Duration::from_secs(30)).await.unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2), "cancel must stop the planner promptly");
     }

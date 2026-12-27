@@ -24,11 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("crates/tessera-xtask must live inside the repository")
-        .to_path_buf()
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("crates/tessera-xtask must live inside the repository").to_path_buf()
 }
 
 fn cargo() -> String {
@@ -60,10 +56,7 @@ fn target_dir() -> Result<PathBuf, String> {
         return Err(format!("cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr)));
     }
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata JSON: {e}"))?;
-    v.get("target_directory")
-        .and_then(|x| x.as_str())
-        .map(PathBuf::from)
-        .ok_or_else(|| "cargo metadata: missing target_directory".to_string())
+    v.get("target_directory").and_then(|x| x.as_str()).map(PathBuf::from).ok_or_else(|| "cargo metadata: missing target_directory".to_string())
 }
 
 fn step(title: &str) {
@@ -88,12 +81,7 @@ fn tail(text: &str, max_bytes: usize) -> String {
 fn with_toolchain_path(cmd: &mut Command) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
-        for d in [
-            "C:/rust-gnu/bin",
-            "C:/rust-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin",
-            "C:/rust-dlltool",
-            "C:/msys2-binutils/extract/mingw64/bin",
-        ] {
+        for d in ["C:/rust-gnu/bin", "C:/rust-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin", "C:/rust-dlltool", "C:/msys2-binutils/extract/mingw64/bin"] {
             let p = PathBuf::from(d);
             if p.is_dir() {
                 dirs.push(p);
@@ -119,9 +107,7 @@ fn run_cargo(args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(cargo());
     cmd.args(args).current_dir(repo_root());
     with_toolchain_path(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run cargo {}: {e}", args.join(" ")))?;
+    let out = cmd.output().map_err(|e| format!("failed to run cargo {}: {e}", args.join(" ")))?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     if !out.status.success() {
@@ -211,11 +197,7 @@ fn release_check() -> Result<(), String> {
 
 fn run_cli(bin: &Path, cwd: &Path, cfg: &Path, args: &[&str], stdin_data: Option<&str>, env_remove: &[&str]) -> Result<(Option<i32>, String, String), String> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env("TESSERA_CONFIG_DIR", cfg)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).current_dir(cwd).env("TESSERA_CONFIG_DIR", cfg).stdout(Stdio::piped()).stderr(Stdio::piped());
     for k in env_remove {
         cmd.env_remove(k);
     }
@@ -232,11 +214,7 @@ fn run_cli(bin: &Path, cwd: &Path, cfg: &Path, args: &[&str], stdin_data: Option
         }
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    Ok((
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-    ))
+    Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string()))
 }
 
 fn cli_smoke(bin: &Path) -> Result<(), String> {
@@ -309,14 +287,7 @@ fn cli_smoke(bin: &Path) -> Result<(), String> {
         }
 
         // 6) ab without API key → exit code 2
-        let (code, _, _) = run_cli(
-            bin,
-            &ws,
-            &cfg,
-            &["ab", "--provider", "deepseek"],
-            None,
-            &["DEEPSEEK_API_KEY", "TESSERA_API_KEY", "OPENAI_API_KEY"],
-        )?;
+        let (code, _, _) = run_cli(bin, &ws, &cfg, &["ab", "--provider", "deepseek"], None, &["DEEPSEEK_API_KEY", "TESSERA_API_KEY", "OPENAI_API_KEY"])?;
         if code != Some(2) {
             return Err(format!("ab without API key should exit 2, got {code:?}"));
         }

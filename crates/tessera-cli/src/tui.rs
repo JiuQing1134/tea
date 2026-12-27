@@ -16,8 +16,8 @@
 
 use crate::config::AppConfig;
 use crate::run::{
-    attach_mcp, hook_specs, parse_policy_mode, register_subagent, resolve_session_path, role_models,
-    shutdown_mcp, subagent_config, verifier_model, FileGrantSink, TuiArgs,
+    attach_mcp, hook_specs, parse_policy_mode, register_subagent, resolve_session_path, role_models, shutdown_mcp, subagent_config, verifier_model,
+    FileGrantSink, TuiArgs,
 };
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -27,9 +27,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tessera_core::{
-    ApprovalDecision, ApprovalHandler, ApprovalRequest, Budget, RunConfig, RunOutcome, Runner,
-};
+use tessera_core::{ApprovalDecision, ApprovalHandler, ApprovalRequest, Budget, RunConfig, RunOutcome, Runner};
 use tessera_protocol::EventLog;
 use tessera_tools::tool::ToolCtx;
 use tokio::sync::{mpsc, oneshot};
@@ -39,14 +37,8 @@ const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub enum UiMsg {
     Delta(String),
-    Approval {
-        req: ApprovalRequest,
-        reply: oneshot::Sender<ApprovalDecision>,
-    },
-    TurnDone {
-        outcome: RunOutcome,
-        stats: TurnStats,
-    },
+    Approval { req: ApprovalRequest, reply: oneshot::Sender<ApprovalDecision> },
+    TurnDone { outcome: RunOutcome, stats: TurnStats },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,10 +137,7 @@ impl TuiState {
             usage: TurnStats::default(),
             turns: 0,
         };
-        st.push_system(format!(
-            "Tessera TUI · provider {} · model {} · policy {}",
-            st.provider, st.model, st.policy_mode
-        ));
+        st.push_system(format!("Tessera TUI · provider {} · model {} · policy {}", st.provider, st.model, st.policy_mode));
         st.push_system("Type a task and press Enter. /help for commands · PgUp/PgDn scroll · Esc cancel turn · Ctrl+C quit".to_string());
         st
     }
@@ -158,11 +147,7 @@ impl TuiState {
     }
 
     fn byte_idx(&self, char_idx: usize) -> usize {
-        self.input
-            .char_indices()
-            .nth(char_idx)
-            .map(|(b, _)| b)
-            .unwrap_or(self.input.len())
+        self.input.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(self.input.len())
     }
 
     fn cursor_char(&self) -> usize {
@@ -259,10 +244,7 @@ impl TuiState {
         self.history_idx = None;
         self.draft.clear();
         if let Some(cmd) = text.strip_prefix('/') {
-            let (name, rest) = match cmd.split_once(char::is_whitespace) {
-                Some((a, b)) => (a, b.trim()),
-                None => (cmd, ""),
-            };
+            let name = cmd.split_whitespace().next().unwrap_or("");
             match name {
                 "quit" | "exit" | "q" => {
                     if self.busy {
@@ -299,11 +281,7 @@ impl TuiState {
                     TuiAction::None
                 }
                 "mode" => {
-                    self.push_system(format!(
-                        "policy mode is fixed for this session ({}); restart with --policy-mode to change it{}",
-                        self.policy_mode,
-                        if rest.is_empty() { "" } else { "" }
-                    ));
+                    self.push_system(format!("policy mode is fixed for this session ({}); restart with --policy-mode to change it", self.policy_mode,));
                     TuiAction::None
                 }
                 "clear" => {
@@ -352,9 +330,7 @@ impl TuiState {
             _ => {
                 let fb = feedback.unwrap_or_default();
                 let fb = fb.trim();
-                ApprovalDecision::Deny {
-                    feedback: if fb.is_empty() { None } else { Some(fb.to_string()) },
-                }
+                ApprovalDecision::Deny { feedback: if fb.is_empty() { None } else { Some(fb.to_string()) } }
             }
         };
         let label = dec.label().to_string();
@@ -520,13 +496,7 @@ impl TuiState {
                 self.stream.push_str(&d);
             }
             UiMsg::Approval { req, reply } => {
-                self.approval = Some(PendingApproval {
-                    req,
-                    reply: Some(reply),
-                    selected: 0,
-                    feedback: String::new(),
-                    edit_feedback: false,
-                });
+                self.approval = Some(PendingApproval { req, reply: Some(reply), selected: 0, feedback: String::new(), edit_feedback: false });
             }
             UiMsg::TurnDone { outcome, stats } => {
                 if !self.stream.is_empty() {
@@ -609,10 +579,7 @@ impl TuiState {
                     }
                 }
                 Entry::Status { text, ok } => {
-                    lines.push(Line::from(Span::styled(
-                        text.clone(),
-                        if *ok { status_ok } else { status_bad },
-                    )));
+                    lines.push(Line::from(Span::styled(text.clone(), if *ok { status_ok } else { status_bad })));
                 }
             }
         }
@@ -621,10 +588,7 @@ impl TuiState {
             if self.stream.is_empty() {
                 let frame = SPINNER[self.spin % SPINNER.len()];
                 let label = if self.cancel_requested { "cancelling…" } else { "thinking…" };
-                lines.push(Line::from(Span::styled(
-                    format!("{frame} {label}"),
-                    Style::default().fg(Color::DarkGray),
-                )));
+                lines.push(Line::from(Span::styled(format!("{frame} {label}"), Style::default().fg(Color::DarkGray))));
             } else {
                 let parts: Vec<&str> = self.stream.split('\n').collect();
                 let last = parts.len().saturating_sub(1);
@@ -646,7 +610,7 @@ impl TuiState {
         let mut total = 0usize;
         for line in lines {
             let chars: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-            total += (chars.max(1) + w - 1) / w;
+            total += chars.max(1).div_ceil(w);
         }
         total.max(1)
     }
@@ -689,28 +653,14 @@ impl TuiState {
             }
         }
         if !p.req.rememberable {
-            lines.push(Line::from(Span::styled(
-                "(non-rememberable: s/a act as allow once and nothing is persisted)",
-                Style::default().fg(Color::Yellow),
-            )));
+            lines.push(Line::from(Span::styled("(non-rememberable: s/a act as allow once and nothing is persisted)", Style::default().fg(Color::Yellow))));
         }
         lines.push(Line::from(""));
         if p.edit_feedback {
-            lines.push(Line::from(vec![
-                Span::styled("deny feedback: ", Style::default().fg(Color::Yellow)),
-                Span::raw(format!("{}█", p.feedback)),
-            ]));
-            lines.push(Line::from(Span::styled(
-                "Enter = deny with feedback · Esc = back to choices",
-                Style::default().fg(Color::DarkGray),
-            )));
+            lines.push(Line::from(vec![Span::styled("deny feedback: ", Style::default().fg(Color::Yellow)), Span::raw(format!("{}█", p.feedback))]));
+            lines.push(Line::from(Span::styled("Enter = deny with feedback · Esc = back to choices", Style::default().fg(Color::DarkGray))));
         } else {
-            let opts = [
-                ("o", "allow once", 0usize),
-                ("s", "allow for session", 1usize),
-                ("a", "always allow", 2usize),
-                ("d", "deny", 3usize),
-            ];
+            let opts = [("o", "allow once", 0usize), ("s", "allow for session", 1usize), ("a", "always allow", 2usize), ("d", "deny", 3usize)];
             let mut spans: Vec<Span<'static>> = Vec::new();
             for (key, label, idx) in opts {
                 let selected = p.selected == idx;
@@ -726,27 +676,16 @@ impl TuiState {
             }
             lines.push(Line::from(spans));
             if !p.feedback.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    format!("deny feedback: {}", p.feedback),
-                    Style::default().fg(Color::Yellow),
-                )));
+                lines.push(Line::from(Span::styled(format!("deny feedback: {}", p.feedback), Style::default().fg(Color::Yellow))));
             }
-            lines.push(Line::from(Span::styled(
-                "o/s/a/d direct · ←/→ select · Enter confirm · i type deny feedback",
-                Style::default().fg(Color::DarkGray),
-            )));
+            lines.push(Line::from(Span::styled("o/s/a/d direct · ←/→ select · Enter confirm · i type deny feedback", Style::default().fg(Color::DarkGray))));
         }
         lines
     }
 
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
-        let chunks = Layout::vertical([
-            Constraint::Min(3),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
+        let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(3), Constraint::Length(1)]).split(area);
         let main = chunks[0];
         let input_area = chunks[1];
         let status_area = chunks[2];
@@ -757,33 +696,18 @@ impl TuiState {
         let viewport = main.height as usize;
         let max_scroll = total.saturating_sub(viewport);
         let scroll = max_scroll.saturating_sub(self.scroll_back.min(max_scroll));
-        let para = Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll.min(u16::MAX as usize) as u16, 0));
+        let para = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }).scroll((scroll.min(u16::MAX as usize) as u16, 0));
         frame.render_widget(para, main);
 
         // Input box.
         let busy = self.busy;
-        let input_border = if busy {
-            Style::default().fg(Color::DarkGray)
-        } else {
-            Style::default().fg(Color::Cyan)
-        };
+        let input_border = if busy { Style::default().fg(Color::DarkGray) } else { Style::default().fg(Color::Cyan) };
         let input_title = if busy { " Working " } else { " Input " };
-        let input_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(input_border)
-            .title(Span::styled(input_title, input_border));
+        let input_block = Block::default().borders(Borders::ALL).border_style(input_border).title(Span::styled(input_title, input_border));
         if busy {
-            let msg = if self.cancel_requested {
-                "cancelling… (waiting for the turn to stop)"
-            } else {
-                "running… Esc cancels the turn · PgUp/PgDn scrolls"
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(msg, Style::default().fg(Color::DarkGray))).block(input_block),
-                input_area,
-            );
+            let msg =
+                if self.cancel_requested { "cancelling… (waiting for the turn to stop)" } else { "running… Esc cancels the turn · PgUp/PgDn scrolls" };
+            frame.render_widget(Paragraph::new(Span::styled(msg, Style::default().fg(Color::DarkGray))).block(input_block), input_area);
         } else {
             let spans = vec![Span::styled("› ", Style::default().fg(Color::Cyan)), Span::raw(self.input.clone())];
             frame.render_widget(Paragraph::new(Line::from(spans)).block(input_block), input_area);
@@ -796,52 +720,28 @@ impl TuiState {
         }
 
         // Status bar.
-        let hit = if self.usage.input_tokens + self.usage.cache_read_tokens > 0 {
-            100 * self.usage.cache_read_tokens / (self.usage.input_tokens + self.usage.cache_read_tokens)
-        } else {
-            0
-        };
+        let prompt_tokens = self.usage.input_tokens.saturating_add(self.usage.cache_read_tokens);
+        let hit = 100u64.saturating_mul(self.usage.cache_read_tokens).checked_div(prompt_tokens).unwrap_or(0);
         let phase = if busy {
-            format!(
-                "{} {}",
-                SPINNER[self.spin % SPINNER.len()],
-                if self.cancel_requested { "cancelling" } else { "working" }
-            )
+            format!("{} {}", SPINNER[self.spin % SPINNER.len()], if self.cancel_requested { "cancelling" } else { "working" })
         } else {
             "ready".to_string()
         };
         let short_sid: String = self.session_id.chars().take(12).collect();
-        let left = format!(
-            " {}/{} · {} · {} · {} ",
-            self.provider, self.model, self.policy_mode, short_sid, phase
-        );
-        let right = format!(
-            "in {} · out {} · cache {}% · {} ev · PgUp/PgDn ",
-            self.usage.input_tokens, self.usage.output_tokens, hit, self.events_total
-        );
+        let left = format!(" {}/{} · {} · {} · {} ", self.provider, self.model, self.policy_mode, short_sid, phase);
+        let right = format!("in {} · out {} · cache {}% · {} ev · PgUp/PgDn ", self.usage.input_tokens, self.usage.output_tokens, hit, self.events_total);
         let width = status_area.width as usize;
         let pad = width.saturating_sub(left.chars().count() + right.chars().count());
         let status = format!("{left}{}{right}", " ".repeat(pad));
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                status,
-                Style::default().bg(Color::DarkGray).fg(Color::White),
-            )),
-            status_area,
-        );
+        frame.render_widget(Paragraph::new(Span::styled(status, Style::default().bg(Color::DarkGray).fg(Color::White))), status_area);
 
         // Approval modal overlay.
         if self.approval.is_some() {
-            let w = area.width.saturating_sub(4).min(84).max(30);
+            let w = area.width.saturating_sub(4).clamp(30, 84);
             let modal_lines = self.approval_lines(w as usize);
             let inner_w = w.saturating_sub(2) as usize;
             let h = ((Self::visual_line_count(&modal_lines, inner_w) as u16) + 2).min(area.height);
-            let modal = Rect {
-                x: area.x + (area.width.saturating_sub(w)) / 2,
-                y: area.y + (area.height.saturating_sub(h)) / 2,
-                width: w,
-                height: h,
-            };
+            let modal = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
             frame.render_widget(Clear, modal);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -863,15 +763,11 @@ impl ApprovalHandler for UiApprover {
     async fn approve(&self, req: ApprovalRequest) -> ApprovalDecision {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self.tx.send(UiMsg::Approval { req, reply: reply_tx }).is_err() {
-            return ApprovalDecision::Deny {
-                feedback: Some("UI closed (fail-closed)".into()),
-            };
+            return ApprovalDecision::Deny { feedback: Some("UI closed (fail-closed)".into()) };
         }
         match reply_rx.await {
             Ok(dec) => dec,
-            Err(_) => ApprovalDecision::Deny {
-                feedback: Some("approval channel closed (fail-closed)".into()),
-            },
+            Err(_) => ApprovalDecision::Deny { feedback: Some("approval channel closed (fail-closed)".into()) },
         }
     }
 }
@@ -986,20 +882,11 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         None => std::env::current_dir()?,
     };
     let eff = tessera_config::load_effective(&cwd);
-    let provider_arg = args
-        .provider
-        .clone()
-        .or_else(|| eff.config.provider.clone())
-        .unwrap_or_else(|| "mock".to_string());
+    let provider_arg = args.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let model_arg = args.model.clone().or_else(|| eff.config.model.clone());
     let cfg = AppConfig::resolve(provider_arg, model_arg, args.base_url.clone(), None, None);
     let provider = cfg.build_provider()?;
-    let policy_mode = parse_policy_mode(
-        args.policy_mode
-            .clone()
-            .or_else(|| eff.config.policy_mode.clone())
-            .as_deref(),
-    )?;
+    let policy_mode = parse_policy_mode(args.policy_mode.clone().or_else(|| eff.config.policy_mode.clone()).as_deref())?;
     let config_dir = tessera_config::default_config_dir();
     let rules = crate::run::build_policy_rules(&cwd, &config_dir, &eff);
     let policy = Arc::new(tessera_policy::PolicyEngine::new(&cwd, policy_mode, rules));
@@ -1047,23 +934,13 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
                 let _ = delta_tx.send(UiMsg::Delta(delta.to_string()));
             }
         }))
-        .with_grant_sink(Arc::new(FileGrantSink {
-            config_dir: config_dir.clone(),
-            workspace: cwd.clone(),
-            ttl_days: eff.config.approval_grant_ttl_days,
-        }));
+        .with_grant_sink(Arc::new(FileGrantSink { config_dir: config_dir.clone(), workspace: cwd.clone(), ttl_days: eff.config.approval_grant_ttl_days }));
     if let Some(vm) = verifier_model(&eff, &cfg.model) {
-        runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(
-            provider_for_verifier,
-            vm,
-        )));
+        runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(provider_for_verifier, vm)));
     }
     let hooks = hook_specs(&eff);
     if !hooks.is_empty() {
-        runner = runner.with_hooks(Arc::new(tessera_core::CommandHookRunner {
-            hooks,
-            workspace: cwd.clone(),
-        }));
+        runner = runner.with_hooks(Arc::new(tessera_core::CommandHookRunner { hooks, workspace: cwd.clone() }));
     }
     let run_cfg = RunConfig {
         model: cfg.model.clone(),
@@ -1106,26 +983,11 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         state.push_system(format!("config warning: {w}"));
     }
     if has_history {
-        state.push_system(format!(
-            "resumed session {} ({} events)",
-            session_id,
-            log.lock().unwrap().len()
-        ));
+        state.push_system(format!("resumed session {} ({} events)", session_id, log.lock().unwrap().len()));
     }
 
     let mut terminal = ratatui::init();
-    let res = event_loop(
-        &mut terminal,
-        &mut state,
-        to_ui.clone(),
-        ui_rx,
-        key_rx,
-        &mut first_turn,
-        &log,
-        &runner,
-        &run_cfg,
-    )
-    .await;
+    let res = event_loop(&mut terminal, &mut state, to_ui.clone(), ui_rx, key_rx, &mut first_turn, &log, &runner, &run_cfg).await;
     ratatui::restore();
     shutdown_mcp(&mcp_sessions).await;
     res?;
@@ -1168,15 +1030,7 @@ mod tests {
     }
 
     fn state() -> TuiState {
-        TuiState::new(
-            "deepseek",
-            "deepseek-flash",
-            "workspace-write",
-            "ses_test1234567890",
-            "events.jsonl",
-            "/tmp/ws",
-            8,
-        )
+        TuiState::new("deepseek", "deepseek-flash", "workspace-write", "ses_test1234567890", "events.jsonl", "/tmp/ws", 8)
     }
 
     fn approval_req(rememberable: bool) -> ApprovalRequest {
@@ -1318,10 +1172,7 @@ mod tests {
         let text = render_text(&st, 110, 30);
         assert!(text.contains("deny feedback: use python"), "{text}");
         st.on_key(key(KeyCode::Enter));
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            ApprovalDecision::Deny { feedback: Some("use python".into()) }
-        );
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Deny { feedback: Some("use python".into()) });
 
         // Plain 'd' denies without feedback.
         let (tx, mut rx) = oneshot::channel();
@@ -1378,10 +1229,7 @@ mod tests {
         assert!(!st.should_quit);
         let text = render_text(&st, 110, 24);
         assert!(text.contains("cancelling"), "{text}");
-        st.on_ui_msg(UiMsg::TurnDone {
-            outcome: RunOutcome::Cancelled,
-            stats: TurnStats::default(),
-        });
+        st.on_ui_msg(UiMsg::TurnDone { outcome: RunOutcome::Cancelled, stats: TurnStats::default() });
         assert!(!st.busy);
         assert_eq!(st.on_key(ctrl('c')), TuiAction::Quit);
     }

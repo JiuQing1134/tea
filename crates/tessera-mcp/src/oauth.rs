@@ -16,7 +16,7 @@
 use crate::{McpOAuthConfig, McpServerConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -145,10 +145,7 @@ pub fn token_file_path(server_name: &str, token_file: &Option<String>) -> PathBu
         return PathBuf::from(p);
     }
     let dir = config_dir();
-    let safe: String = server_name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    let safe: String = server_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     dir.join(format!("mcp-oauth-{safe}.json"))
 }
 
@@ -179,30 +176,14 @@ pub fn load_token(path: &PathBuf) -> Option<Token> {
     serde_json::from_str::<Token>(&text).ok()
 }
 
-pub fn save_token(path: &PathBuf, token: &Token) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("oauth: cannot create token dir {}: {e}", parent.display()))?;
-        }
-    }
+pub fn save_token(path: &Path, token: &Token) -> Result<(), String> {
     let json = serde_json::to_string_pretty(token).map_err(|e| format!("oauth: serialize token: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| format!("oauth: write token file {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("oauth: replace token file {}: {e}", path.display()))?;
+    tessera_config::write_private_atomic(path, json.as_bytes()).map_err(|e| format!("oauth: write token file {}: {e}", path.display()))?;
     Ok(())
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("oauth: http client: {e}"))
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).build().map_err(|e| format!("oauth: http client: {e}"))
 }
 
 fn resolve_client_secret(oauth: &McpOAuthConfig) -> Option<String> {
@@ -303,12 +284,7 @@ struct TokenResponse {
 }
 
 async fn fetch_json<T: for<'de> Deserialize<'de>>(client: &reqwest::Client, url: &str) -> Result<T, String> {
-    let resp = client
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("GET {url}: {e}"))?;
+    let resp = client.get(url).header("Accept", "application/json").send().await.map_err(|e| format!("GET {url}: {e}"))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -369,26 +345,14 @@ async fn register_client(
         return Err(format!("oauth: dynamic client registration HTTP {}: {}", status.as_u16(), clamp_text(text.trim(), 200)));
     }
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("oauth: registration response invalid JSON: {e}"))?;
-    let client_id = v
-        .get("client_id")
-        .and_then(|c| c.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "oauth: registration response has no client_id".to_string())?;
+    let client_id =
+        v.get("client_id").and_then(|c| c.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| "oauth: registration response has no client_id".to_string())?;
     let client_secret = v.get("client_secret").and_then(|c| c.as_str()).map(|s| s.to_string());
     Ok((client_id.to_string(), client_secret))
 }
 
-fn token_from_response(
-    resp: TokenResponse,
-    refresh_fallback: Option<String>,
-    client_id: &str,
-    issuer: &str,
-    token_endpoint: &str,
-) -> Result<Token, String> {
-    let access_token = resp
-        .access_token
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "oauth: token response has no access_token".to_string())?;
+fn token_from_response(resp: TokenResponse, refresh_fallback: Option<String>, client_id: &str, issuer: &str, token_endpoint: &str) -> Result<Token, String> {
+    let access_token = resp.access_token.filter(|s| !s.is_empty()).ok_or_else(|| "oauth: token response has no access_token".to_string())?;
     let refresh_token = resp.refresh_token.filter(|s| !s.is_empty()).or(refresh_fallback);
     let expires_at = resp.expires_in.map(|s| unix_now().saturating_add(s));
     Ok(Token {
@@ -402,26 +366,14 @@ fn token_from_response(
     })
 }
 
-async fn refresh_with(
-    client: &reqwest::Client,
-    oauth: &McpOAuthConfig,
-    old: &Token,
-) -> Result<Token, String> {
+async fn refresh_with(client: &reqwest::Client, oauth: &McpOAuthConfig, old: &Token) -> Result<Token, String> {
     let refresh = old.refresh_token.as_deref().filter(|s| !s.is_empty()).ok_or("no refresh_token")?;
     let endpoint = old.token_endpoint.as_deref().filter(|s| !s.is_empty()).ok_or("no cached token_endpoint")?;
-    let client_id = old
-        .client_id
-        .clone()
-        .or_else(|| oauth.client_id.clone())
-        .unwrap_or_default();
+    let client_id = old.client_id.clone().or_else(|| oauth.client_id.clone()).unwrap_or_default();
     if client_id.is_empty() {
         return Err("no client_id for refresh".into());
     }
-    let mut pairs: Vec<(&str, &str)> = vec![
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh),
-        ("client_id", &client_id),
-    ];
+    let mut pairs: Vec<(&str, &str)> = vec![("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", &client_id)];
     let secret = resolve_client_secret(oauth);
     if let Some(s) = secret.as_deref() {
         pairs.push(("client_secret", s));
@@ -440,13 +392,7 @@ async fn refresh_with(
         return Err(format!("oauth: token refresh HTTP {}: {}", status.as_u16(), clamp_text(text.trim(), 200)));
     }
     let parsed: TokenResponse = serde_json::from_str(&text).map_err(|e| format!("oauth: refresh response invalid JSON: {e}"))?;
-    token_from_response(
-        parsed,
-        old.refresh_token.clone(),
-        &client_id,
-        old.issuer.as_deref().unwrap_or(""),
-        endpoint,
-    )
+    token_from_response(parsed, old.refresh_token.clone(), &client_id, old.issuer.as_deref().unwrap_or(""), endpoint)
 }
 
 /// Serve one localhost callback request and extract `code` once `state` matches.
@@ -497,11 +443,8 @@ async fn wait_for_code(listener: TcpListener, expected_state: &str, timeout: Dur
                 ("400 Bad Request", "State mismatch; you can close this window.")
             } else if let Some(code) = get("code").filter(|c| !c.is_empty()) {
                 let html = "<!doctype html><html><body><h3>Tessera: authorization complete.</h3><p>You can close this window.</p></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    html.len(),
-                    html
-                );
+                let resp =
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html);
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.flush().await;
                 return Ok(code);
@@ -509,10 +452,7 @@ async fn wait_for_code(listener: TcpListener, expected_state: &str, timeout: Dur
                 ("400 Bad Request", "Missing authorization code; you can close this window.")
             }
         };
-        let resp = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let resp = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         let _ = stream.write_all(resp.as_bytes()).await;
         let _ = stream.flush().await;
     }
@@ -529,9 +469,8 @@ async fn interactive_flow(
     let client = http_client()?;
     // Bind the redirect listener first: the redirect URI (and ephemeral port)
     // is needed for dynamic client registration and the authorize URL.
-    let listener = TcpListener::bind(("127.0.0.1", oauth.redirect_port.unwrap_or(0)))
-        .await
-        .map_err(|e| format!("oauth: cannot bind localhost callback listener: {e}"))?;
+    let listener =
+        TcpListener::bind(("127.0.0.1", oauth.redirect_port.unwrap_or(0))).await.map_err(|e| format!("oauth: cannot bind localhost callback listener: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("oauth: local addr: {e}"))?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
@@ -541,9 +480,7 @@ async fn interactive_flow(
     } else {
         let url = resource_metadata_url(www_auth, server_url)
             .ok_or_else(|| format!("oauth: cannot derive protected-resource metadata URL for server `{server_name}`"))?;
-        let pr: PrMetadata = fetch_json(&client, &url)
-            .await
-            .map_err(|e| format!("oauth: protected-resource metadata discovery failed: {e}"))?;
+        let pr: PrMetadata = fetch_json(&client, &url).await.map_err(|e| format!("oauth: protected-resource metadata discovery failed: {e}"))?;
         resource = pr.resource.clone();
         pr.authorization_servers
             .into_iter()
@@ -552,21 +489,11 @@ async fn interactive_flow(
     };
     let as_meta = fetch_as_metadata(&client, &issuer).await?;
 
-    let scopes = oauth
-        .scopes
-        .as_ref()
-        .map(|v| v.join(" "))
-        .filter(|s| !s.trim().is_empty());
+    let scopes = oauth.scopes.as_ref().map(|v| v.join(" ")).filter(|s| !s.trim().is_empty());
 
     let (client_id, registered_secret) = if let Some(cid) = oauth.client_id.clone().filter(|s| !s.trim().is_empty()) {
         (cid, None)
-    } else if let Some(cid) = cached.and_then(|c| {
-        if c.issuer.as_deref() == Some(issuer.as_str()) {
-            c.client_id.clone()
-        } else {
-            None
-        }
-    }) {
+    } else if let Some(cid) = cached.and_then(|c| if c.issuer.as_deref() == Some(issuer.as_str()) { c.client_id.clone() } else { None }) {
         (cid, None)
     } else {
         let reg_ep = as_meta
@@ -600,13 +527,8 @@ async fn interactive_flow(
     open(url.as_str());
     let code = wait_for_code(listener, &state, CALLBACK_TIMEOUT).await?;
 
-    let mut pairs: Vec<(&str, &str)> = vec![
-        ("grant_type", "authorization_code"),
-        ("code", &code),
-        ("redirect_uri", &redirect_uri),
-        ("client_id", &client_id),
-        ("code_verifier", &verifier),
-    ];
+    let mut pairs: Vec<(&str, &str)> =
+        vec![("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect_uri), ("client_id", &client_id), ("code_verifier", &verifier)];
     if let Some(s) = client_secret.as_deref() {
         pairs.push(("client_secret", s));
     }
@@ -684,18 +606,9 @@ pub async fn ensure_token(
 
 /// Convenience for callers/tests that explicitly want the interactive flow
 /// (discovers metadata, registers a client if needed, runs PKCE + callback).
-pub async fn obtain_token_with_opener(
-    cfg: &McpServerConfig,
-    server_url: &str,
-    open: &(dyn Fn(&str) + Send + Sync),
-) -> Result<Token, String> {
-    let oauth = cfg
-        .oauth
-        .as_ref()
-        .ok_or_else(|| format!("MCP server `{}` has no [mcp.servers.oauth] configuration", cfg.name))?;
-    ensure_token(&cfg.name, server_url, oauth, None, TokenMode::Interactive, open)
-        .await?
-        .ok_or_else(|| "oauth: no token obtained".to_string())
+pub async fn obtain_token_with_opener(cfg: &McpServerConfig, server_url: &str, open: &(dyn Fn(&str) + Send + Sync)) -> Result<Token, String> {
+    let oauth = cfg.oauth.as_ref().ok_or_else(|| format!("MCP server `{}` has no [mcp.servers.oauth] configuration", cfg.name))?;
+    ensure_token(&cfg.name, server_url, oauth, None, TokenMode::Interactive, open).await?.ok_or_else(|| "oauth: no token obtained".to_string())
 }
 
 /// Production browser opener: prints the URL and best-effort launches the
@@ -745,22 +658,43 @@ mod tests {
             Some("http://127.0.0.1:9/meta".to_string())
         );
         assert_eq!(parse_www_auth_resource_metadata("Bearer realm=\"x\""), None);
-        assert_eq!(
-            resource_metadata_url(None, "http://127.0.0.1:8080/mcp").as_deref(),
-            Some("http://127.0.0.1:8080/.well-known/oauth-protected-resource")
-        );
-        assert_eq!(
-            resource_metadata_url(Some("Bearer resource_metadata=\"http://h/rm\""), "http://h/mcp").as_deref(),
-            Some("http://h/rm")
-        );
+        assert_eq!(resource_metadata_url(None, "http://127.0.0.1:8080/mcp").as_deref(), Some("http://127.0.0.1:8080/.well-known/oauth-protected-resource"));
+        assert_eq!(resource_metadata_url(Some("Bearer resource_metadata=\"http://h/rm\""), "http://h/mcp").as_deref(), Some("http://h/rm"));
     }
 
     #[test]
     fn token_validity_and_roundtrip_file() {
         let now = 1_000u64;
-        assert!(Token { access_token: "a".into(), refresh_token: None, expires_at: None, token_type: None, client_id: None, issuer: None, token_endpoint: None }.is_valid(now));
-        assert!(Token { access_token: "a".into(), refresh_token: None, expires_at: Some(now + 6), token_type: None, client_id: None, issuer: None, token_endpoint: None }.is_valid(now));
-        assert!(!Token { access_token: "a".into(), refresh_token: None, expires_at: Some(now + 5), token_type: None, client_id: None, issuer: None, token_endpoint: None }.is_valid(now));
+        assert!(Token {
+            access_token: "a".into(),
+            refresh_token: None,
+            expires_at: None,
+            token_type: None,
+            client_id: None,
+            issuer: None,
+            token_endpoint: None
+        }
+        .is_valid(now));
+        assert!(Token {
+            access_token: "a".into(),
+            refresh_token: None,
+            expires_at: Some(now + 6),
+            token_type: None,
+            client_id: None,
+            issuer: None,
+            token_endpoint: None
+        }
+        .is_valid(now));
+        assert!(!Token {
+            access_token: "a".into(),
+            refresh_token: None,
+            expires_at: Some(now + 5),
+            token_type: None,
+            client_id: None,
+            issuer: None,
+            token_endpoint: None
+        }
+        .is_valid(now));
         let dir = std::env::temp_dir().join(format!("tessera_oauth_unit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("tok.json");
@@ -790,10 +724,7 @@ mod tests {
         assert_eq!(percent_decode("a+b%2Fc"), "a b/c");
         let pairs = query_pairs_of("code=abc%2D1&state=s1");
         assert_eq!(pairs, vec![("code".to_string(), "abc-1".to_string()), ("state".to_string(), "s1".to_string())]);
-        assert_eq!(
-            token_file_path("my server", &Some("/tmp/x.json".into())),
-            PathBuf::from("/tmp/x.json")
-        );
+        assert_eq!(token_file_path("my server", &Some("/tmp/x.json".into())), PathBuf::from("/tmp/x.json"));
         let p = token_file_path("my server", &None);
         assert!(p.to_string_lossy().ends_with("mcp-oauth-my_server.json"), "{p:?}");
     }

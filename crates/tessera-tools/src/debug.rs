@@ -15,10 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tessera_dap::{
-    adapter_command, describe_stop, fake_adapter_exe, finish_launch, split_command_line,
-    BreakpointSpec, DapClient,
-};
+use tessera_dap::{adapter_command, describe_stop, fake_adapter_exe, finish_launch, split_command_line, BreakpointSpec, DapClient};
 
 /// A breakpoint bound to a file: `(path, spec)` where the spec can carry a
 /// condition, hit condition, or logpoint message on top of the 1-based line.
@@ -114,7 +111,11 @@ impl DebugSession {
     }
     pub fn thread_id(&self) -> i64 {
         let t = self.thread_id.load(Ordering::SeqCst);
-        if t > 0 { t } else { 1 }
+        if t > 0 {
+            t
+        } else {
+            1
+        }
     }
     pub fn frame_id(&self) -> i64 {
         self.frame_id.load(Ordering::SeqCst)
@@ -170,9 +171,7 @@ fn stop_text(adapter: &str, info: &Value, verified: Option<(u64, u64)>) -> Strin
     let col = frame["column"].as_i64().unwrap_or(0);
     let name = frame["name"].as_str().unwrap_or("?");
     let tid = info["thread_id"].as_i64().unwrap_or(0);
-    out.push_str(&format!(
-        "stopped ({reason}) at {path}:{line}:{col} in {name} (thread {tid}) · adapter {adapter}"
-    ));
+    out.push_str(&format!("stopped ({reason}) at {path}:{line}:{col} in {name} (thread {tid}) · adapter {adapter}"));
     if let Some((v, t)) = verified {
         out.push_str(&format!(" · breakpoints verified {v}/{t}"));
     }
@@ -213,10 +212,7 @@ fn stop_text(adapter: &str, info: &Value, verified: Option<(u64, u64)>) -> Strin
 /// `hitCondition`/`hit_condition`, `logMessage`/`log_message`).
 fn bp_extras(obj: &Value) -> (Option<String>, Option<String>, Option<String>) {
     let pick = |keys: &[&str]| -> Option<String> {
-        keys.iter()
-            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        keys.iter().find_map(|k| obj.get(*k).and_then(|v| v.as_str())).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
     };
     (pick(&["condition"]), pick(&["hitCondition", "hit_condition"]), pick(&["logMessage", "log_message"]))
 }
@@ -225,15 +221,10 @@ fn parse_breakpoints(args: &Value, ctx: &ToolCtx, default_path: Option<&Path>) -
     let mut out: Vec<Bp> = Vec::new();
     if let Some(arr) = args.get("breakpoints").and_then(|b| b.as_array()) {
         for b in arr {
-            let line = b
-                .get("line")
-                .and_then(|l| l.as_u64())
-                .ok_or_else(|| "breakpoint entry needs an integer `line`".to_string())?;
+            let line = b.get("line").and_then(|l| l.as_u64()).ok_or_else(|| "breakpoint entry needs an integer `line`".to_string())?;
             let path = match b.get("path").and_then(|p| p.as_str()) {
                 Some(p) if !p.trim().is_empty() => ctx.resolve(p),
-                _ => default_path
-                    .map(|p| p.to_path_buf())
-                    .ok_or_else(|| "breakpoint entry needs `path`".to_string())?,
+                _ => default_path.map(|p| p.to_path_buf()).ok_or_else(|| "breakpoint entry needs `path`".to_string())?,
             };
             let (condition, hit_condition, log_message) = bp_extras(b);
             out.push((path, BreakpointSpec { line: line as u32, condition, hit_condition, log_message }));
@@ -241,9 +232,7 @@ fn parse_breakpoints(args: &Value, ctx: &ToolCtx, default_path: Option<&Path>) -
     } else if let Some(line) = args.get("line").and_then(|l| l.as_u64()) {
         let path = match args.get("path").and_then(|p| p.as_str()) {
             Some(p) if !p.trim().is_empty() => ctx.resolve(p),
-            _ => default_path
-                .map(|p| p.to_path_buf())
-                .ok_or_else(|| "breakpoint needs `path`".to_string())?,
+            _ => default_path.map(|p| p.to_path_buf()).ok_or_else(|| "breakpoint needs `path`".to_string())?,
         };
         let (condition, hit_condition, log_message) = bp_extras(args);
         out.push((path, BreakpointSpec { line: line as u32, condition, hit_condition, log_message }));
@@ -331,29 +320,20 @@ impl Tool for DebugTool {
 
 async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String> {
     let args = &call.arguments;
-    let action = args
-        .get("action")
-        .and_then(|a| a.as_str())
-        .ok_or_else(|| "missing `action`".to_string())?;
+    let action = args.get("action").and_then(|a| a.as_str()).ok_or_else(|| "missing `action`".to_string())?;
     let name = args.get("session").and_then(|s| s.as_str()).unwrap_or("default").to_string();
     let timeout = Duration::from_millis(args.get("timeout_ms").and_then(|t| t.as_u64()).unwrap_or(15_000).clamp(500, 120_000));
 
     match action {
         "launch" => {
-            let program_arg = args
-                .get("program")
-                .and_then(|p| p.as_str())
-                .ok_or_else(|| "launch requires `program`".to_string())?;
+            let program_arg = args.get("program").and_then(|p| p.as_str()).ok_or_else(|| "launch requires `program`".to_string())?;
             let program = ctx.resolve(program_arg);
             if !program.is_file() {
                 return Err(format!("program not found: {}", program.display()));
             }
             let program_str = program.to_string_lossy().to_string();
-            let program_args: Vec<String> = args
-                .get("args")
-                .and_then(|a| a.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
+            let program_args: Vec<String> =
+                args.get("args").and_then(|a| a.as_array()).map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let workdir = match args.get("cwd").and_then(|c| c.as_str()) {
                 Some(c) if !c.trim().is_empty() => ctx.resolve(c),
                 _ => program.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| ctx.cwd.as_ref().clone()),
@@ -371,10 +351,7 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                     }
                 }
                 _ => adapter_command(&program).ok_or_else(|| {
-                    format!(
-                        "no debug adapter for `{}` (install debugpy for Python or lldb-dap for Rust/C/C++, or pass `adapter`)",
-                        program.display()
-                    )
+                    format!("no debug adapter for `{}` (install debugpy for Python or lldb-dap for Rust/C/C++, or pass `adapter`)", program.display())
                 })?,
             };
             if adapter_prog.is_empty() {
@@ -387,19 +364,11 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
             let client = Arc::new(DapClient::spawn(&adapter_prog, &adapter_args)?);
             let adapter = adapter_id_for(&adapter_prog, &adapter_args);
             let bps = parse_breakpoints(args, ctx, Some(&program))?;
-            let session = Arc::new(DebugSession::new(
-                client.clone(),
-                program_str.clone(),
-                adapter.clone(),
-                workdir.clone(),
-                bps.clone(),
-            ));
+            let session = Arc::new(DebugSession::new(client.clone(), program_str.clone(), adapter.clone(), workdir.clone(), bps.clone()));
             ctx.debug.insert(name.clone(), session.clone());
             let run: Result<String, String> = async {
                 client.initialize("tessera", &adapter, Some(&workdir)).await?;
-                let launch_pending = client
-                    .launch_begin(&program, &program_args, &workdir, Some(stop_on_entry))
-                    .await?;
+                let launch_pending = client.launch_begin(&program, &program_args, &workdir, Some(stop_on_entry)).await?;
                 let mut verified = 0u64;
                 let mut total = 0u64;
                 for (path, specs) in group_by_file(&bps) {
@@ -420,10 +389,7 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                         session.record_stop(&info);
                         Ok(stop_text(&adapter, &info, Some((verified, total))))
                     }
-                    Err(e) if is_exit_error(&e) => Ok(format!(
-                        "program exited before stopping: {e} (exit code {:?}) · adapter {adapter}",
-                        client.exit_code()
-                    )),
+                    Err(e) if is_exit_error(&e) => Ok(format!("program exited before stopping: {e} (exit code {:?}) · adapter {adapter}", client.exit_code())),
                     Err(e) => Err(e),
                 }
             }
@@ -439,13 +405,18 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
         }
         "status" => {
             if let Some(s) = ctx.debug.get(&name) {
-                let bps = s
-                    .breakpoints()
-                    .iter()
-                    .map(|(p, spec)| format_bp(p, spec))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let last = s.last_stop().map(|i| format!("{}:{} ({})", i["frame"]["path"].as_str().unwrap_or("?"), i["frame"]["line"].as_i64().unwrap_or(0), i["reason"].as_str().unwrap_or("?"))).unwrap_or_else(|| "none".into());
+                let bps = s.breakpoints().iter().map(|(p, spec)| format_bp(p, spec)).collect::<Vec<_>>().join(", ");
+                let last = s
+                    .last_stop()
+                    .map(|i| {
+                        format!(
+                            "{}:{} ({})",
+                            i["frame"]["path"].as_str().unwrap_or("?"),
+                            i["frame"]["line"].as_i64().unwrap_or(0),
+                            i["reason"].as_str().unwrap_or("?")
+                        )
+                    })
+                    .unwrap_or_else(|| "none".into());
                 Ok(format!(
                     "session `{name}`: program={} adapter={} alive={} breakpoints=[{}] last_stop={last}\nother sessions: {:?}",
                     s.program,
@@ -458,20 +429,15 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                 Ok(format!("no debug session named `{name}` (sessions: {:?})", ctx.debug.names()))
             }
         }
-        "terminate" => {
-            match ctx.debug.remove(&name) {
-                Some(s) => {
-                    s.client.disconnect(true).await;
-                    Ok(format!("debug session `{name}` terminated"))
-                }
-                None => Ok(format!("no debug session named `{name}`")),
+        "terminate" => match ctx.debug.remove(&name) {
+            Some(s) => {
+                s.client.disconnect(true).await;
+                Ok(format!("debug session `{name}` terminated"))
             }
-        }
+            None => Ok(format!("no debug session named `{name}`")),
+        },
         _ => {
-            let session = ctx
-                .debug
-                .get(&name)
-                .ok_or_else(|| format!("no debug session named `{name}` — call action=launch first"))?;
+            let session = ctx.debug.get(&name).ok_or_else(|| format!("no debug session named `{name}` — call action=launch first"))?;
             let client = session.client.clone();
             match action {
                 "break" => {
@@ -524,10 +490,7 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                             session.record_stop(&info);
                             Ok(stop_text(&session.adapter, &info, None))
                         }
-                        Err(e) if is_exit_error(&e) => Ok(format!(
-                            "program exited: {e} (exit code {:?})",
-                            client.exit_code()
-                        )),
+                        Err(e) if is_exit_error(&e) => Ok(format!("program exited: {e} (exit code {:?})", client.exit_code())),
                         Err(e) => Err(e),
                     }
                 }
@@ -536,10 +499,7 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                         Some(t) => t,
                         None => {
                             let threads = client.threads().await?;
-                            threads
-                                .first()
-                                .and_then(|t| t.get("id").and_then(|v| v.as_i64()))
-                                .unwrap_or_else(|| session.thread_id())
+                            threads.first().and_then(|t| t.get("id").and_then(|v| v.as_i64())).unwrap_or_else(|| session.thread_id())
                         }
                     };
                     let frames = client.stack_trace(tid).await?;
@@ -602,7 +562,11 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                         Some(f) if f > 0 => Some(f),
                         _ => {
                             let f = session.frame_id();
-                            if f > 0 { Some(f) } else { None }
+                            if f > 0 {
+                                Some(f)
+                            } else {
+                                None
+                            }
                         }
                     };
                     let result = client.evaluate(expr, frame, Some("repl")).await?;
@@ -613,11 +577,7 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
                     let items: Vec<String> = threads
                         .iter()
                         .map(|t| {
-                            format!(
-                                "id={} name={}",
-                                t.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-                                t.get("name").and_then(|v| v.as_str()).unwrap_or("?")
-                            )
+                            format!("id={} name={}", t.get("id").and_then(|v| v.as_i64()).unwrap_or(0), t.get("name").and_then(|v| v.as_str()).unwrap_or("?"))
                         })
                         .collect();
                     Ok(if items.is_empty() { "no threads".to_string() } else { format!("threads: {}", items.join(", ")) })
@@ -784,9 +744,7 @@ mod tests {
         assert!(r.preview.contains("program not found"), "{}", r.preview);
         // Existing file with an unknown extension and no adapter → clear error.
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
-        let r = tool
-            .execute(&call(json!({"action": "launch", "program": "notes.txt"})), &ctx)
-            .await;
+        let r = tool.execute(&call(json!({"action": "launch", "program": "notes.txt"})), &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("no debug adapter"), "{}", r.preview);
         let _ = std::fs::remove_dir_all(&dir);

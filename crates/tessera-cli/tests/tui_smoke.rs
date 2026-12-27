@@ -12,15 +12,7 @@ fn tui_smoke_mock_provider_commands_and_status() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut child = Command::new(bin)
-        .args([
-            "tui",
-            "--provider",
-            "mock",
-            "--no-plan",
-            "--no-verify",
-            "--cwd",
-            dir.to_str().unwrap(),
-        ])
+        .args(["tui", "--provider", "mock", "--no-plan", "--no-verify", "--cwd", dir.to_str().unwrap()])
         .env("TESSERA_CONFIG_DIR", dir.join("cfg"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -45,11 +37,7 @@ fn tui_smoke_mock_provider_commands_and_status() {
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(
-        out.status.success(),
-        "tui exit status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        out.status
-    );
+    assert!(out.status.success(), "tui exit status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}", out.status);
     assert!(stdout.contains("Tessera TUI"), "banner: {stdout}");
     assert!(stdout.contains("tessera>"), "prompt shown: {stdout}");
     assert!(stdout.contains("mock done"), "model output streamed: {stdout}");
@@ -59,12 +47,7 @@ fn tui_smoke_mock_provider_commands_and_status() {
     assert!(stdout.contains("bye"), "clean exit: {stdout}");
     // The session event log was written under .tessera/sessions/<id>/events.jsonl.
     let sessions = dir.join(".tessera").join("sessions");
-    let has_events = std::fs::read_dir(&sessions)
-        .map(|rd| {
-            rd.flatten()
-                .any(|e| e.path().join("events.jsonl").is_file())
-        })
-        .unwrap_or(false);
+    let has_events = std::fs::read_dir(&sessions).map(|rd| rd.flatten().any(|e| e.path().join("events.jsonl").is_file())).unwrap_or(false);
     assert!(has_events, "session event log written under {}", sessions.display());
     let _ = std::fs::remove_dir_all(&dir);
 }

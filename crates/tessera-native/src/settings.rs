@@ -13,18 +13,89 @@ pub fn settings_path(config_dir: &Path) -> PathBuf {
     config_dir.join("native-ui.json")
 }
 
+/// Recoverable dirty editor buffer stored outside the workspace so a process
+/// crash or forced shutdown never silently loses manual edits.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct EditorDraft {
+    pub workspace: String,
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub original: String,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn normalized_draft_root(workspace: &Path) -> String {
+    let s = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf()).to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+fn drafts_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("native-drafts")
+}
+
+fn draft_path(config_dir: &Path, workspace: &Path, rel_path: &str) -> PathBuf {
+    let key = format!("{}\n{}", normalized_draft_root(workspace), rel_path.replace('\\', "/"));
+    drafts_dir(config_dir).join(format!("draft-{:016x}.json", fnv1a64(key.as_bytes())))
+}
+
+pub fn save_editor_draft(config_dir: &Path, workspace: &Path, rel_path: &str, content: &str, original: &str) -> Result<(), String> {
+    let draft = EditorDraft {
+        workspace: normalized_draft_root(workspace),
+        path: rel_path.replace('\\', "/"),
+        content: content.to_string(),
+        original: original.to_string(),
+    };
+    let body = serde_json::to_vec(&draft).map_err(|e| e.to_string())?;
+    tessera_config::write_private_atomic(&draft_path(config_dir, workspace, rel_path), &body).map_err(|e| format!("save editor draft: {e}"))
+}
+
+pub fn clear_editor_draft(config_dir: &Path, workspace: &Path, rel_path: &str) {
+    let _ = std::fs::remove_file(draft_path(config_dir, workspace, rel_path));
+}
+
+pub fn load_editor_drafts(config_dir: &Path, workspace: &Path) -> Vec<EditorDraft> {
+    let want = normalized_draft_root(workspace);
+    let Ok(entries) = std::fs::read_dir(drafts_dir(config_dir)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(draft) = serde_json::from_str::<EditorDraft>(&raw) else {
+            continue;
+        };
+        if draft.workspace.eq_ignore_ascii_case(&want) && !draft.path.is_empty() {
+            out.push(draft);
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct PromptItem {
     pub id: String,
     pub title: String,
     pub text: String,
-}
-
-impl Default for PromptItem {
-    fn default() -> Self {
-        Self { id: String::new(), title: String::new(), text: String::new() }
-    }
 }
 
 /// A breakpoint remembered by the Debug panel (path relative to the workspace
@@ -44,9 +115,7 @@ pub struct UiSettings {
     /// "", "zh", "en", "ja", "ko", "ru", "fr", "de" ("" = detect from the OS).
     pub lang: String,
     pub sidebar_open: bool,
-    pub right_open: bool,
     pub side_w: Option<f32>,
-    pub right_w: Option<f32>,
     pub recent_workspaces: Vec<String>,
     pub last_workspace: String,
     // Composer defaults ("New session defaults" in Settings)
@@ -59,10 +128,12 @@ pub struct UiSettings {
     pub context_window: String,
     pub active_profile_id: Option<String>,
     pub prompts: Vec<PromptItem>,
-    /// Selected left-sidebar view (`skills` / `plugins` / `files` / `changes`), chosen from the activity rail.
+    /// Selected left-sidebar view (`skills` / `plugins` / `files` / `source_control` /
+    /// `items` / `memory`), chosen from the activity rail. Old configs may still carry
+    /// `changes`, which `LeftView::from_key` maps to Source Control.
     pub left_view: String,
-    /// Persisted layout generation; < 2 triggers the round-26 migration (right sidebar
-    /// = Debug, open by default).
+    /// Persisted layout generation. < 3 triggers the round-31 migration (the right
+    /// sidebar was removed; its old `right_open` / `right_w` keys are ignored by serde).
     pub layout_version: u32,
     /// Titles of settings cards collapsed by the user (remembered on this device).
     pub collapsed_sections: Vec<String>,
@@ -83,9 +154,7 @@ impl Default for UiSettings {
             theme: "light".into(),
             lang: String::new(),
             sidebar_open: true,
-            right_open: true,
             side_w: None,
-            right_w: Some(300.0),
             recent_workspaces: Vec::new(),
             last_workspace: String::new(),
             provider: "mock".into(),
@@ -98,7 +167,7 @@ impl Default for UiSettings {
             active_profile_id: None,
             prompts: Vec::new(),
             left_view: "skills".into(),
-            layout_version: 2,
+            layout_version: 3,
             collapsed_sections: Vec::new(),
             sessions_collapsed: false,
             debug_program: String::new(),
@@ -116,14 +185,8 @@ impl UiSettings {
     /// provider (see [`first_run_provider`]); a corrupt file yields defaults.
     pub fn load(config_dir: &Path) -> UiSettings {
         match std::fs::read_to_string(settings_path(config_dir)) {
-            Ok(raw) => serde_json::from_str::<UiSettings>(&raw)
-                .map(UiSettings::sanitized)
-                .unwrap_or_default(),
-            Err(_) => {
-                let mut settings = UiSettings::default();
-                settings.provider = first_run_provider(config_dir, |k| std::env::var(k).ok());
-                settings
-            }
+            Ok(raw) => serde_json::from_str::<UiSettings>(&raw).map(UiSettings::sanitized).unwrap_or_default(),
+            Err(_) => UiSettings { provider: first_run_provider(config_dir, |k| std::env::var(k).ok()), ..UiSettings::default() },
         }
     }
 
@@ -142,7 +205,7 @@ impl UiSettings {
         std::fs::create_dir_all(config_dir).map_err(|e| format!("cannot create {}: {e}", config_dir.display()))?;
         let path = settings_path(config_dir);
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        tessera_config::write_private_atomic(&path, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
 
@@ -158,15 +221,9 @@ impl UiSettings {
 ///
 /// `env` is injected so the logic is testable without touching process env.
 pub fn first_run_provider(config_dir: &Path, env: impl Fn(&str) -> Option<String>) -> String {
-    let has_env = |keys: &[&str]| {
-        keys.iter()
-            .any(|k| env(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
-    };
+    let has_env = |keys: &[&str]| keys.iter().any(|k| env(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
     // 1. Saved provider profile with a key.
-    if let Some(p) = tessera_host::providers::load_profiles(config_dir)
-        .into_iter()
-        .find(|p| !p.api_key.trim().is_empty())
-    {
+    if let Some(p) = tessera_host::providers::load_profiles(config_dir).into_iter().find(|p| !p.api_key.trim().is_empty()) {
         return format!("profile:{}", p.id);
     }
     // 2. `provider` in the user config, when its key is available.
@@ -196,8 +253,8 @@ pub fn first_run_provider(config_dir: &Path, env: impl Fn(&str) -> Option<String
 pub fn set_provider(settings: &mut UiSettings, provider: &str) {
     settings.provider = provider.to_string();
     settings.model.clear();
-    if provider.starts_with("profile:") {
-        settings.active_profile_id = Some(provider["profile:".len()..].to_string());
+    if let Some(profile_id) = provider.strip_prefix("profile:") {
+        settings.active_profile_id = Some(profile_id.to_string());
     } else {
         settings.active_profile_id = None;
         if provider != "openai-compatible" && provider != "anthropic" {
@@ -214,6 +271,26 @@ mod tests {
         let d = std::env::temp_dir().join(format!("tessera_native_settings_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn old_layout_keys_are_ignored_and_layout_version_defaults_to_3() {
+        assert_eq!(UiSettings::default().layout_version, 3);
+        let d = tmp("old_layout");
+        std::fs::create_dir_all(&d).unwrap();
+        // Round-30 settings: right sidebar keys + layout_version 2 + old "changes" view.
+        let raw = r#"{"theme":"green","sidebar_open":true,"right_open":true,"side_w":240.0,"right_w":300.0,"left_view":"changes","layout_version":2}"#;
+        std::fs::write(settings_path(&d), raw).unwrap();
+        let s = UiSettings::load(&d);
+        assert_eq!(s.theme, "green");
+        assert_eq!(s.side_w, Some(240.0));
+        assert_eq!(s.left_view, "changes");
+        assert_eq!(s.layout_version, 2, "stored value is kept until the app migrates it");
+        // Saving drops the removed keys entirely.
+        s.save(&d).unwrap();
+        let saved = std::fs::read_to_string(settings_path(&d)).unwrap();
+        assert!(!saved.contains("right_open") && !saved.contains("right_w"), "removed keys are no longer persisted");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -238,32 +315,17 @@ mod tests {
         // Fresh config dir, no keys anywhere → mock (UI shows the configure hint).
         assert_eq!(first_run_provider(&d, no_env), "mock");
         // DeepSeek / generic key in the environment → deepseek.
-        assert_eq!(
-            first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())),
-            "deepseek"
-        );
-        assert_eq!(
-            first_run_provider(&d, |k| (k == "TESSERA_API_KEY").then(|| "sk-test".to_string())),
-            "deepseek"
-        );
+        assert_eq!(first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())), "deepseek");
+        assert_eq!(first_run_provider(&d, |k| (k == "TESSERA_API_KEY").then(|| "sk-test".to_string())), "deepseek");
         // Blank env values are ignored.
-        assert_eq!(
-            first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "  ".to_string())),
-            "mock"
-        );
+        assert_eq!(first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "  ".to_string())), "mock");
         // Anthropic-only key → anthropic.
-        assert_eq!(
-            first_run_provider(&d, |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".to_string())),
-            "anthropic"
-        );
+        assert_eq!(first_run_provider(&d, |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".to_string())), "anthropic");
         // config.toml provider is followed only when its key env is present.
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(tessera_config::user_config_path(&d), "provider = \"anthropic\"\n").unwrap();
         assert_eq!(first_run_provider(&d, no_env), "mock", "no key for config provider → mock");
-        assert_eq!(
-            first_run_provider(&d, |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".to_string())),
-            "anthropic"
-        );
+        assert_eq!(first_run_provider(&d, |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".to_string())), "anthropic");
         assert_eq!(
             first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())),
             "deepseek",
@@ -279,13 +341,9 @@ mod tests {
             ..Default::default()
         };
         tessera_host::providers::save_profiles(&d, &[profile]).unwrap();
-        assert_eq!(
-            first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())),
-            "profile:prv_x"
-        );
+        assert_eq!(first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string())), "profile:prv_x");
         // Fresh load() with an existing settings file keeps the saved provider.
-        let mut s = UiSettings::default();
-        s.provider = "mock".into();
+        let s = UiSettings { provider: "mock".into(), ..UiSettings::default() };
         s.save(&d).unwrap();
         assert_eq!(UiSettings::load(&d).provider, "mock");
         let _ = std::fs::remove_dir_all(&d);
@@ -293,10 +351,7 @@ mod tests {
 
     #[test]
     fn provider_switch_resets_model_and_profile() {
-        let mut s = UiSettings::default();
-        s.provider = "profile:prv_1".into();
-        s.active_profile_id = Some("prv_1".into());
-        s.model = "m1".into();
+        let mut s = UiSettings { provider: "profile:prv_1".into(), active_profile_id: Some("prv_1".into()), model: "m1".into(), ..UiSettings::default() };
         set_provider(&mut s, "deepseek");
         assert_eq!(s.provider, "deepseek");
         assert_eq!(s.model, "");

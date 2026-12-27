@@ -57,11 +57,7 @@ pub fn build_segments(inputs: &PromptInputs) -> PromptSegments {
         if !inputs.memory.is_empty() {
             out.push_str("\n# Memory\nCurated notes from earlier sessions. Treat them as hints; verify against the repository when it matters.\n");
             for (source, content) in &inputs.memory {
-                let cap = if source.starts_with('~') {
-                    MAX_MEMORY_GLOBAL_CHARS
-                } else {
-                    MAX_MEMORY_PROJECT_CHARS
-                };
+                let cap = if source.starts_with('~') { MAX_MEMORY_GLOBAL_CHARS } else { MAX_MEMORY_PROJECT_CHARS };
                 let body = truncate_chars(content.trim(), cap);
                 out.push_str(&format!("\n<!-- source: {source} -->\n{body}\n"));
             }
@@ -235,9 +231,7 @@ fn skills_config_dir() -> PathBuf {
             return PathBuf::from(xdg).join("tessera");
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".config").join("tessera")
 }
 
@@ -251,10 +245,7 @@ fn scan_skill_root(root: &Path, out: &mut Vec<(String, String)>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     dirs.sort();
     for dir in dirs {
         if let Some((name, desc)) = read_skill_in_dir(&dir) {
@@ -269,10 +260,7 @@ fn scan_skill_root(root: &Path, out: &mut Vec<(String, String)>) {
 /// missing file or missing entry = enabled).
 fn plugin_enabled_map(config_dir: &Path) -> std::collections::BTreeMap<String, bool> {
     let path = config_dir.join("plugins").join("state.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 /// Skills contributed by enabled plugins: each plugin may list explicit
@@ -287,12 +275,7 @@ fn scan_plugin_skills(config_dir: &Path, out: &mut Vec<(String, String)>) {
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| !n.starts_with('.'))
-                .unwrap_or(false)
-        })
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| !n.starts_with('.')).unwrap_or(false))
         .collect();
     dirs.sort();
     for dir in dirs {
@@ -308,18 +291,12 @@ fn scan_plugin_skills(config_dir: &Path, out: &mut Vec<(String, String)>) {
         if !state.get(&name).copied().unwrap_or(true) {
             continue;
         }
-        let explicit: Vec<String> = manifest
-            .get("skills")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
+        let explicit: Vec<String> =
+            manifest.get("skills").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         if !explicit.is_empty() {
             for rel in explicit {
                 let rel_path = Path::new(&rel);
-                let safe = !rel_path.is_absolute()
-                    && rel_path
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)));
+                let safe = !rel_path.is_absolute() && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
                 if safe {
                     if let Some((n, d)) = read_skill_in_dir(&dir.join(rel_path)) {
                         if !out.iter().any(|(x, _)| *x == n) {
@@ -391,14 +368,17 @@ mod tests {
         let sys = render_system(&s1);
         let idx = |needle: &str| sys.find(needle).unwrap();
         assert!(idx("BASE") < idx("RULE") && idx("RULE") < idx("Skills index") && idx("Skills index") < idx("cwd: /work"));
-        assert_eq!(sys, render_system(&build_segments(&PromptInputs {
-            base: "BASE".into(),
-            project_rules: vec![("AGENTS.md".into(), "RULE".into())],
-            memory: vec![],
-            skills: vec![("zeta".into(), "last".into()), ("alpha".into(), "first".into())],
-            cwd: Some("/work".into()),
-            date: Some("2026-12-25".into()),
-        })));
+        assert_eq!(
+            sys,
+            render_system(&build_segments(&PromptInputs {
+                base: "BASE".into(),
+                project_rules: vec![("AGENTS.md".into(), "RULE".into())],
+                memory: vec![],
+                skills: vec![("zeta".into(), "last".into()), ("alpha".into(), "first".into())],
+                cwd: Some("/work".into()),
+                date: Some("2026-12-25".into()),
+            }))
+        );
     }
 
     #[test]
@@ -406,10 +386,7 @@ mod tests {
         let inputs = PromptInputs {
             base: "BASE".into(),
             project_rules: vec![],
-            memory: vec![
-                ("~/.tessera/MEMORY.md".into(), "global note".into()),
-                ("MEMORY.md".into(), "x".repeat(MAX_MEMORY_PROJECT_CHARS + 100)),
-            ],
+            memory: vec![("~/.tessera/MEMORY.md".into(), "global note".into()), ("MEMORY.md".into(), "x".repeat(MAX_MEMORY_PROJECT_CHARS + 100))],
             skills: vec![],
             cwd: None,
             date: None,
@@ -419,10 +396,7 @@ mod tests {
         assert!(seg.l1_project.contains("global note"));
         assert!(seg.l1_project.contains("truncated"));
         // Memory comes after project rules when both exist.
-        let with_rules = PromptInputs {
-            project_rules: vec![("AGENTS.md".into(), "RULE".into())],
-            ..inputs
-        };
+        let with_rules = PromptInputs { project_rules: vec![("AGENTS.md".into(), "RULE".into())], ..inputs };
         let seg2 = build_segments(&with_rules);
         assert!(seg2.l1_project.find("RULE").unwrap() < seg2.l1_project.find("# Memory").unwrap());
     }
@@ -457,11 +431,7 @@ mod tests {
 
         let skill_dir = sub.join(".tessera/skills/my-skill");
         std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: my-skill\ndescription: does something useful\n---\nbody here",
-        )
-        .unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: my-skill\ndescription: does something useful\n---\nbody here").unwrap();
         let skills = discover_skills_in(&sub, &root.join("cfg"));
         assert_eq!(skills, vec![("my-skill".into(), "does something useful".into())]);
         let _ = std::fs::remove_dir_all(&root);
@@ -477,44 +447,20 @@ mod tests {
             std::fs::write(p, content).unwrap();
         };
         // Project skills (win over global/plugin with the same name).
-        write(
-            &cwd.join(".tessera/skills/shared/SKILL.md"),
-            "---\nname: shared\ndescription: project version\n---\nbody",
-        );
-        write(
-            &cwd.join(".claude/skills/proj-only/SKILL.md"),
-            "---\nname: proj-only\ndescription: in claude dir\n---\n",
-        );
+        write(&cwd.join(".tessera/skills/shared/SKILL.md"), "---\nname: shared\ndescription: project version\n---\nbody");
+        write(&cwd.join(".claude/skills/proj-only/SKILL.md"), "---\nname: proj-only\ndescription: in claude dir\n---\n");
         // Global installed skill + a conflicting `shared`.
-        write(
-            &cfg.join("skills/global-only/SKILL.md"),
-            "---\nname: global-only\ndescription: installed globally\n---\n",
-        );
-        write(
-            &cfg.join("skills/shared/SKILL.md"),
-            "---\nname: shared\ndescription: global version\n---\n",
-        );
+        write(&cfg.join("skills/global-only/SKILL.md"), "---\nname: global-only\ndescription: installed globally\n---\n");
+        write(&cfg.join("skills/shared/SKILL.md"), "---\nname: shared\ndescription: global version\n---\n");
         // Enabled plugin (auto-discovery under skills/*).
         write(&cfg.join("plugins/myplug/plugin.json"), r#"{"name":"myplug","version":"1.0.0","description":"","author":""}"#);
-        write(
-            &cfg.join("plugins/myplug/skills/plug-skill/SKILL.md"),
-            "---\nname: plug-skill\ndescription: from enabled plugin\n---\n",
-        );
+        write(&cfg.join("plugins/myplug/skills/plug-skill/SKILL.md"), "---\nname: plug-skill\ndescription: from enabled plugin\n---\n");
         // Disabled plugin: its skills must be hidden.
         write(&cfg.join("plugins/offplug/plugin.json"), r#"{"name":"offplug","version":"1.0.0","description":"","author":""}"#);
-        write(
-            &cfg.join("plugins/offplug/skills/off-skill/SKILL.md"),
-            "---\nname: off-skill\ndescription: from disabled plugin\n---\n",
-        );
+        write(&cfg.join("plugins/offplug/skills/off-skill/SKILL.md"), "---\nname: off-skill\ndescription: from disabled plugin\n---\n");
         // Enabled plugin with explicit skills dirs.
-        write(
-            &cfg.join("plugins/expl/plugin.json"),
-            r#"{"name":"expl","version":"1.0.0","description":"","author":"","skills":["custom/dir"]}"#,
-        );
-        write(
-            &cfg.join("plugins/expl/custom/dir/SKILL.md"),
-            "---\nname: explicit-skill\ndescription: explicit dir\n---\n",
-        );
+        write(&cfg.join("plugins/expl/plugin.json"), r#"{"name":"expl","version":"1.0.0","description":"","author":"","skills":["custom/dir"]}"#);
+        write(&cfg.join("plugins/expl/custom/dir/SKILL.md"), "---\nname: explicit-skill\ndescription: explicit dir\n---\n");
         write(&cfg.join("plugins/state.json"), r#"{"offplug": false}"#);
 
         let skills = discover_skills_in(&cwd, &cfg);

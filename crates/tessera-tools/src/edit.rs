@@ -42,12 +42,11 @@ impl Tool for EditTool {
         if old_string.is_empty() {
             return ToolResult::error(&call.id, "old_string must not be empty");
         }
-        let replace_all = call
-            .arguments
-            .get("replace_all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let replace_all = call.arguments.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
         let path = ctx.resolve(&path_str);
+        if let Err(e) = ctx.reject_unsafe_write_path(&path) {
+            return ToolResult::error(&call.id, e);
+        }
 
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
@@ -65,33 +64,19 @@ impl Tool for EditTool {
         let file_eol = detect_eol(&content);
         let matches = norm.matches(&old_norm).count();
         if matches == 0 {
-            let hint = closest_line_hint(&norm, &old_norm)
-                .map(|h| format!(" Closest line: {h}."))
-                .unwrap_or_default();
+            let hint = closest_line_hint(&norm, &old_norm).map(|h| format!(" Closest line: {h}.")).unwrap_or_default();
             return ToolResult::error(
                 &call.id,
-                format!(
-                    "old_string not found in {path_str} ({} lines).{hint} Read the file again and copy the exact text.",
-                    norm.lines().count()
-                ),
+                format!("old_string not found in {path_str} ({} lines).{hint} Read the file again and copy the exact text.", norm.lines().count()),
             );
         }
         if matches > 1 && !replace_all {
-            return ToolResult::error(
-                &call.id,
-                format!(
-                    "old_string matched {matches} times in {path_str}; provide more context or set replace_all=true"
-                ),
-            );
+            return ToolResult::error(&call.id, format!("old_string matched {matches} times in {path_str}; provide more context or set replace_all=true"));
         }
 
         // Match positions are byte offsets into the LF-normalized view; line
         // numbers are identical to the raw file (CRLF->LF keeps every '\n').
-        let positions: Vec<usize> = if replace_all {
-            norm.match_indices(&old_norm).map(|(i, _)| i).collect()
-        } else {
-            vec![norm.find(&old_norm).unwrap_or(0)]
-        };
+        let positions: Vec<usize> = if replace_all { norm.match_indices(&old_norm).map(|(i, _)| i).collect() } else { vec![norm.find(&old_norm).unwrap_or(0)] };
         // read-before-edit v2: fingerprint + full/partial range + writer claim.
         let pos = positions[0];
         let start_line = norm[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
@@ -112,17 +97,8 @@ impl Tool for EditTool {
 
         // Pre-image is the exact original bytes on disk (including CRLF), so
         // `revert` restores the file byte-for-byte.
-        let pre_image = crate::artifact::ArtifactStore::new(&ctx.artifact_dir)
-            .save(&content)
-            .ok();
-        let new_content = splice_replacements(
-            &content,
-            &norm_map,
-            &positions,
-            old_norm.len(),
-            &new_norm,
-            file_eol,
-        );
+        let pre_image = crate::artifact::ArtifactStore::new(&ctx.artifact_dir).save(&content).ok();
+        let new_content = splice_replacements(&content, &norm_map, &positions, old_norm.len(), &new_norm, file_eol);
         if let Err(e) = std::fs::write(&path, &new_content) {
             if let Ok(mut ledger) = ctx.ledger.lock() {
                 ledger.release(&path, &call.id);
@@ -142,9 +118,7 @@ impl Tool for EditTool {
             result.preview = format!("{cut}\n...[diff truncated]");
         }
         if let Some(h) = pre_image {
-            result.preview.push_str(&format!(
-                "\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"
-            ));
+            result.preview.push_str(&format!("\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"));
             result.artifact = Some(h);
         }
         result
@@ -246,14 +220,7 @@ fn replacement_eol(raw_matched: &str, file_eol: Eol) -> Eol {
 
 /// Splice `replacement` (LF-normalized) into `raw` at each normalized match
 /// position, preserving all bytes outside the matched regions.
-fn splice_replacements(
-    raw: &str,
-    norm_map: &[usize],
-    positions: &[usize],
-    old_len: usize,
-    replacement: &str,
-    file_eol: Eol,
-) -> String {
+fn splice_replacements(raw: &str, norm_map: &[usize], positions: &[usize], old_len: usize, replacement: &str, file_eol: Eol) -> String {
     let mut out = String::with_capacity(raw.len() + replacement.len());
     let mut raw_cursor = 0usize;
     for &pos in positions {
@@ -282,24 +249,14 @@ fn closest_line_hint(content: &str, needle: &str) -> Option<String> {
             continue;
         }
         let l_chars: Vec<char> = l.chars().collect();
-        let prefix = l_chars
-            .iter()
-            .zip(target_chars.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = l_chars
-            .iter()
-            .rev()
-            .zip(target_chars.iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let prefix = l_chars.iter().zip(target_chars.iter()).take_while(|(a, b)| a == b).count();
+        let suffix = l_chars.iter().rev().zip(target_chars.iter().rev()).take_while(|(a, b)| a == b).count();
         let ratio = (prefix + suffix) as f64 / target_chars.len().max(1) as f64;
         if best.map(|(b, _, _)| ratio > b).unwrap_or(true) {
             best = Some((ratio, i, line));
         }
     }
-    best.filter(|(ratio, _, _)| *ratio >= 0.3)
-        .map(|(_, i, line)| format!("line {}: {}", i + 1, line.chars().take(120).collect::<String>()))
+    best.filter(|(ratio, _, _)| *ratio >= 0.3).map(|(_, i, line)| format!("line {}: {}", i + 1, line.chars().take(120).collect::<String>()))
 }
 
 /// Minimal line diff: common prefix/suffix trimmed, changed block shown with line numbers.
@@ -311,22 +268,13 @@ pub fn make_diff(old: &str, new: &str) -> String {
         prefix += 1;
     }
     let mut suffix = 0;
-    while suffix < a.len() - prefix
-        && suffix < b.len() - prefix
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
+    while suffix < a.len() - prefix && suffix < b.len() - prefix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
         suffix += 1;
     }
     let old_end = a.len() - suffix;
     let new_end = b.len() - suffix;
     let mut out = String::new();
-    out.push_str(&format!(
-        "@@ -{},{} +{},{} @@\n",
-        prefix + 1,
-        old_end - prefix,
-        prefix + 1,
-        new_end - prefix
-    ));
+    out.push_str(&format!("@@ -{},{} +{},{} @@\n", prefix + 1, old_end - prefix, prefix + 1, new_end - prefix));
     for (i, line) in a[prefix..old_end].iter().enumerate() {
         out.push_str(&format!("-{:>5}| {line}\n", prefix + i + 1));
     }
@@ -353,11 +301,7 @@ mod tests {
     #[tokio::test]
     async fn requires_read_before_edit() {
         let (ctx, _path) = setup("noread", "hello world\n");
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "world", "new_string": "tessera"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "world", "new_string": "tessera"}) };
         let r = EditTool.execute(&call, &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("read-before-edit"));
@@ -368,11 +312,7 @@ mod tests {
         let (ctx, path) = setup("unique", "line1\nhello world\nline3\n");
         let read = ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
         crate::read::ReadTool.execute(&read, &ctx).await;
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "world", "new_string": "tessera"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "world", "new_string": "tessera"}) };
         let r = EditTool.execute(&call, &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
         assert!(r.preview.contains("+    2| hello tessera"));
@@ -385,11 +325,7 @@ mod tests {
         let (ctx, _p) = setup("ambig", "a\na\n");
         let read = ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
         crate::read::ReadTool.execute(&read, &ctx).await;
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "a", "new_string": "b"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "a", "new_string": "b"}) };
         let r = EditTool.execute(&call, &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("matched 2 times"));
@@ -413,25 +349,13 @@ mod tests {
     #[tokio::test]
     async fn partial_read_allows_only_in_range_edit() {
         let (ctx, path) = setup("partial_range", "l1\nl2\nl3\nl4\nl5\n");
-        let read = ToolCall {
-            id: "r1".into(),
-            name: "read".into(),
-            arguments: json!({"path": "file.txt", "offset": 1, "limit": 2}),
-        };
+        let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt", "offset": 1, "limit": 2}) };
         crate::read::ReadTool.execute(&read, &ctx).await;
-        let outside = ToolCall {
-            id: "c1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "l4", "new_string": "X"}),
-        };
+        let outside = ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "l4", "new_string": "X"}) };
         let r = EditTool.execute(&outside, &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("partially read"), "{}", r.preview);
-        let inside = ToolCall {
-            id: "c2".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "l2", "new_string": "L2"}),
-        };
+        let inside = ToolCall { id: "c2".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "l2", "new_string": "L2"}) };
         let r = EditTool.execute(&inside, &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "l1\nL2\nl3\nl4\nl5\n");
@@ -448,11 +372,7 @@ mod tests {
         assert!(second.preview.contains("[unchanged]"), "{}", second.preview);
         // External modification invalidates the ledger.
         std::fs::write(&path, "alpha\ngamma\n").unwrap();
-        let edit = ToolCall {
-            id: "c1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "gamma", "new_string": "delta"}),
-        };
+        let edit = ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "gamma", "new_string": "delta"}) };
         let r = EditTool.execute(&edit, &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("changed since last read"), "{}", r.preview);
@@ -464,11 +384,7 @@ mod tests {
         let (ctx, _path) = setup("closest", "line one\nhello world\nline three\n");
         let read = ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
         crate::read::ReadTool.execute(&read, &ctx).await;
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "hello wrld", "new_string": "x"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "hello wrld", "new_string": "x"}) };
         let r = EditTool.execute(&call, &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("Closest line: line 2: hello world"), "{}", r.preview);
@@ -508,17 +424,11 @@ mod tests {
         assert_eq!(saved, original);
 
         // Single-line edit on the same CRLF file still works and keeps CRLF.
-        let single = ToolCall {
-            id: "c2".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "fn main()", "new_string": "fn start()"}),
-        };
+        let single =
+            ToolCall { id: "c2".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "fn main()", "new_string": "fn start()"}) };
         let r2 = EditTool.execute(&single, &ctx).await;
         assert!(!r2.status.is_error(), "{}", r2.preview);
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "fn start() {\r\n    one();\r\n    three();\r\n    four();\r\n}\r\n"
-        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fn start() {\r\n    one();\r\n    three();\r\n    four();\r\n}\r\n");
     }
 
     #[tokio::test]
@@ -549,11 +459,8 @@ mod tests {
         let (ctx, path) = setup("lf_crlf_old", "l1\nl2\nl3\n");
         let read = ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
         crate::read::ReadTool.execute(&read, &ctx).await;
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "edit".into(),
-            arguments: json!({"path": "file.txt", "old_string": "l1\r\nl2", "new_string": "L1\r\nL2"}),
-        };
+        let call =
+            ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "l1\r\nl2", "new_string": "L1\r\nL2"}) };
         let r = EditTool.execute(&call, &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "L1\nL2\nl3\n");

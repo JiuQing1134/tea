@@ -9,9 +9,37 @@
 > | `python scripts/weak-model-proxy.py [port]` | `cargo xtask weak-proxy [port]` |
 > | `bash scripts/package-native-installer.sh` | `cargo xtask package-installer` |
 > | `scripts/sign-installer.ps1` | 已放弃（无证书、不签名） |
-> | `bash scripts/test-host.sh` / `node --test` | 删除（旧前端已移除；原生端见 `crates/tessera-native` 的 20 个测试） |
+> | `bash scripts/test-host.sh` / `node --test` | 删除（旧前端已移除；原生端当前为 38 个测试） |
 >
 > 当前有效的发布、构建、验证与限制说明以 §8、§9、README.md 与 `crates/tessera-native/README.md` 为准。**桌面端 UI 布局与功能总览以 [README.md](README.md)「桌面端 IDE」一节为单一来源**；§8–§15 只是原生桌面端的逐轮变更记录（历史快照）。
+
+## 第三十轮审计修复（2026-12-28）
+
+本轮按 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md) 修复 R1–R12：
+
+- 工具执行统一走 OS 沙箱/取消路径，前台 shell 与 verify 输出有界；流式截断的工具 JSON 不再派发；写路径逐级拒绝符号链接逃逸。
+- DeepSeek usage 归一化为互斥的未缓存输入、缓存读、缓存写；A/B 输出使用真实 prompt 分母，并新增 task-macro 差值、task-cluster bootstrap、每成功成本与时间指标。
+- 事件日志同步写入且失败后 fail-closed，持久化配置私有原子替换；公网明文 HTTP provider URL 与 HTTPS→HTTP 重定向被拒绝。
+- 桌面可清理 taint、查看/撤销持久授权；插件安装后默认停用；hooks 使用最小环境白名单。
+- Task 支持 Diff / Apply / Cleanup / Steer；编辑器关闭确认、外部修改冲突保护和草稿恢复；助手 Markdown/代码块、范围搜索、Esc 与窄窗布局修复。
+- AccessKit、默认配色 WCAG AA 对比度、CI fmt/clippy/test/audit 与 macOS 测试门禁已配置。
+
+**基准口径警告**：§3 与 `docs/reports/` 中 2026-12-28 之前的结果由旧 usage 代码生成，DeepSeek 的 token 总量、缓存命中率和费用不可作为新口径依据；旧 paired 统计也把同任务重复运行当作独立样本。详见 `docs/reports/README.md`。本轮不编造或回写真实模型结果。
+
+**安装包状态**：第三十一轮已用包含上述修复与第 31 轮界面重构的源码重新执行 `cargo xtask package-installer` 并更新 `release/SHA256SUMS.txt`（产物哈希见下方验证记录与 §17）；此前的修复前产物已被覆盖。代码签名仍因没有可信证书而属于外部阻塞。
+
+**最终本地验证（2026-12-28）**：
+
+- `cargo +stable fmt --all -- --check`：通过。
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过。
+- `cargo test --workspace --all-targets --locked`：**566 passed / 0 failed**。
+- `tessera-eval`：**22/22** mock 场景通过。
+- `cargo xtask release-check`：**RELEASE CHECK PASSED**（566 workspace tests、22 eval、CLI smoke、38 native tests）。
+- `git diff --check`：通过。第三十一轮重建产物（`cargo xtask package-installer`）：`release/Tessera_0.1.0_x64-setup.exe`（12,439,800 字节，sha256 `a5490d07e2a4f537020e65bd5f82318a03cac03947da2e076d89b3cbf56dc701`）、`tessera-x86_64-pc-windows-gnu.exe`（`3d8fdfab3fdfdf4aace6a129471ea6ad7972f2e9f8567d37801e245f1ff92b66`）、`tessera-native-x86_64-pc-windows-gnu.exe`（`58660c58fd0cb02be3d46088fdbe6fcdb7948551e5ae9a8876039438c01d13bc`）；`release/SHA256SUMS.txt` 与三份产物逐项一致；静默安装到 `D:\Applications\Tessera` 后的 `tessera-native.exe` / `tessera.exe` 哈希与 release 资产一致。
+- GitHub Actions 已配置 Windows / Linux / macOS 构建测试、fmt、clippy `-D warnings` 与 RustSec audit；本地工作区没有触发远端 GitHub Actions 运行。
+- RustSec 实跑后，已将 `zip 2.4.2` 的 6 个已修复漏洞升级至 `zip 9.10.1`，并用 `ratatui 0.30.2` / `lru 0.18.5` 消除不健全性公告。当前只剩 AccessKit Linux 依赖链仍固定 `zbus 5.19.0` 的 `RUSTSEC-2026-0724`；上游最新版仍要求 `zbus ^5.19`，工作流以单项、带移除条件的例外运行审计并通过。完整证据见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。
+
+> **历史快照（不要当作当前状态）**：以下 §1–§7 与后续逐轮记录保留了当时的 React/Tauri 版本、测试数量和界面布局。当前桌面结构以 README 的「桌面端 IDE」一节为准；其中已经删除的右侧栏、内嵌终端 dock 和 React 前端不应按当前产品能力理解。
 
 本文件是 Phase 7 的"发布说明 / 快速上手 / 故障排查 / 发布检查表"。**当前状态（第十一轮）：已产出可安装的 Windows NSIS 安装包并通过安装/启动/卸载/右侧面板真实 PowerShell 终端/多会话真实 debugpy 调试冒烟；第十二轮 UI 重设计（Goose 风格左栏紧凑会话列表 + 右键菜单、右栏默认收起 + 右下角终端 dock + 编辑器终端标签、composer 工具栏（工作区切换 chip/任务/子代理/上下文环）、每条回答统计脚注、Prompts 面板、kernel `context/usage` 与子代理 usage 事件）；第十三轮：Context 弹层 Compact now（RPC `compact` 立即压缩 + `context/snapshot` 跨轮持久化）、左右栏拖拽调宽持久化（`tessera.ui.panelWidths.v1`，双击复位）、子代理子事件经父日志 `subagent/event` 实时推送（去掉轮询）；第十一轮新增桌面终端面板（右侧面板第三标签，PowerShell/cmd 持久 shell，Ctrl+`；初版在底栏，后按用户反馈移入右栏）与 Skills 活动栏学士帽图标、更窄的左右侧栏（左 212 / 右 280）、7 语言 UI（简中/英/日/韩/俄/法/德，混合英文技术名词），以及 Debug 面板增强（多会话 chip、条件断点、编辑器 gutter 断点 + 停靠行高亮、F5/Shift+F5/F10/F11 快捷键、实时断点同步、DAP `BreakpointSpec` 条件下发）；第十轮新增确定性自动验证默认开、taint 结构化信号/同批绕过修复/`taint clear`、MCP stdio 子进程环境白名单、Windows lowbox 写沙箱（opt-in）与 A/B 14 任务 + 配对统计（McNemar/bootstrap CI）；真实模型 A/B（含陷阱任务、弱模型 `--repeat 3` 复测、14 任务 `deepseek-flash` 复测）与真实 DeepSeek 余额已实测；真实 LSP（rust-analyzer / pyright）端到端、Linux bwrap + Landlock 沙箱、真实 lldb-dap（WSL lldb-18）已在 WSL Ubuntu 实测；桌面前端为 **React 19 + TypeScript（strict，esbuild 打包）** + CodeMirror 6 编辑器（含 Debug 调试面板）；签名流程已脚本化并经自签管道验证。** 唯一未做的发布动作是用**可信证书**对安装包签名（没有证书，按用户要求放弃）。
 
@@ -191,6 +219,8 @@ command = "echo %TESSERA_OUTCOME% >> .tessera/turns.log"
 密钥只从环境变量读取（`TESSERA_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`）；配置文件中出现 `api_key` 之类未知字段会判为无效配置并告警。
 
 ## 3. 真实模型 A/B（Phase 7）
+
+> 历史口径警告：本节 2026-12-28 之前的 token、缓存命中率、成本与 paired 结论按旧口径生成，不能与修复后报告直接比较；保留原始记录，不伪造重跑。
 
 `tessera ab` 对同一 provider/model 跑内置任务集两遍：**baseline**（裸 provider 循环：系统提示 + 工具规格，循环调用模型直到文本或步数上限；无策略门、无 taint/信封、无 verify 门、无循环守卫、无角色）与 **tessera**（完整 `Runner`）。每个任务用程序化检查判定成功（不依赖外部语言工具链）：
 
@@ -475,7 +505,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 
 > 说明：§8–§15 是原生桌面端的逐轮变更记录（历史快照，非当前 UI 总览）；当前 UI 布局与功能以 [README.md](README.md)「桌面端 IDE」一节为准，crate 结构 / 构建测试 / 实测数据见 [crates/tessera-native/README.md](crates/tessera-native/README.md)。
 
-**用户需求变更（已同步到 `d:/My agent/TESSERA-PLAN.md`）**：不要 Windows 原生标题栏着色 / 系统设置，做成 VS Code 那样自绘的跨平台标题栏；界面全部用 Rust 重写、不要任何其它语言；低内存、高性能；控件放到标题栏与侧边栏（参考截图）；不要占用鼠标 / 不要置顶抢前台；首次打开大小与位置正确（聊天框不能沉到 Windows 任务栏下面）；窗口四角圆角；使用应用自带图标；设置改为左侧分类栏；终端 dock 放右侧栏；每次新需求都要更新需求文档。
+**用户需求变更（当前清单见 `docs/AUDIT-REMEDIATION-PLAN.md`）**：不要 Windows 原生标题栏着色 / 系统设置，做成 VS Code 那样自绘的跨平台标题栏；界面全部用 Rust 重写、不要任何其它语言；低内存、高性能；控件放到标题栏与侧边栏（参考截图）；不要占用鼠标 / 不要置顶抢前台；首次打开大小与位置正确（聊天框不能沉到 Windows 任务栏下面）；窗口四角圆角；使用应用自带图标；设置改为左侧分类栏；终端 dock 放右侧栏；每次新需求都要更新需求文档。
 
 **第二十一轮（跨平台自绘标题栏 + 删除 DWM 着色）**
 - 删除 `apps/desktop/src-tauri/src/window_theme.rs`、`set_window_theme` 命令、`dist/js/host-{tauri,browser}.js` / `types.ts` / `controller.ts` / `Settings.tsx` / `main.tsx` 中的全部调用。
@@ -606,7 +636,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 
 ## 15. 第二十九轮：外部审查 P0 修复（2026-12-27）
 
-按 `TESSERA-PLAN.md` §14 待办清单（外部审查 29 条经独立 agent 审计）完成 7 个 P0 项 + P2-3 小瑕疵，5 个并行 agent 分工完成：
+按已从仓库移除的历史待办清单（外部审查 29 条经独立审计）完成 7 个 P0 项 + P2-3 小瑕疵，5 个并行 agent 分工完成：
 
 - **diff 截断 panic（#5）**：`tessera-native/src/diff.rs` 新增 `truncate_diff_text` —— 先回退到 UTF-8 char 边界，再优先在最后一个 `\n` 截断；`ChangesState.loading_since` + 30s 超时（`check_changes_timeout`），`rpc::spawn_work` 用 `catch_unwind` 捕获 worker panic，Changes 不再永久 loading。新增 3 个多字节大 diff 单测。
 - **CRLF 跨行编辑（#1）**：`tessera-tools/src/edit.rs` 新增 `Eol` / `detect_eol` / `normalize_for_match`（LF 归一化视图 + 边界映射）/ `splice_replacements`：匹配在 LF 视图上做，替换按原字节拼接并沿用文件换行（CRLF 文件保持 CRLF；pre-image 仍是原始字节）；`patch.rs` 重写 `apply_hunks`（`FileLine` + `split_lines_with_eol`，忽略行尾 `\r` 比较，上下文行保留原 EOL，新增行用主导 EOL；`Add File` 写 LF）；`read.rs` 注明 LF 显示约定。新增 5 个单测。
@@ -621,7 +651,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 
 ## 16. 第三十轮：外部审查 P1/P2 修复（2026-12-27/28）
 
-完成 `TESSERA-PLAN.md` §14 待办清单的全部剩余项（P1 16 项 + P2 4 项，清单 37/37 勾选；逐项细节见 §14.6 完成记录）：
+完成已移除历史待办清单的全部剩余项（P1 16 项 + P2 4 项，清单 37/37 勾选；逐项细节见 §14.6 完成记录）：
 
 - **内核正确性**：P1-1 停止/取消不再报错且保留已流出文本（provider `.send()`/流读取与 cancel `select!` 竞速；`finish_cancelled` 写 `message/assistant {partial:true}` + `turn/ended {outcome:"cancelled"}`）；P1-2 流中途断流重试（≤2 次、`model/retry` + 空 assistant 清流）；P1-3 `session_grants` 提升到 `Runner` 级跨 turn；P1-4 `approval_request_for` 按真实 policy action/资源映射；P1-5 verify 无计划 → `not_applicable` 终态不再触发门禁 + `timeout_secs`/`TESSERA_VERIFY_TIMEOUT_SECS`；P1-6 TAINT 副作用清单含 `mcp__*`/debug/job/verify/subagent；P1-7 `resolve_context_window`（deepseek 128k / mock 32000 回退）+ `TokenMeter` 跨 turn 保留；P1-13 planner 跟随取消、带超时、`should_plan` 仅首轮/复杂请求；P1-15 `SYSTEM_PROMPT` 行为规范 + A/B 默认 `plan_first=true`/`verify_gate=true` + prompt-matched baseline；P1-16 Anthropic thinking signature 端到端回传。
 - **工具与桌面端**：P1-8 `get_events` 支持 `latest`/`before_seq`，桌面加载最新 4000 条 +「Load older events」；P1-9 WorkspaceWrite 安全命令内置放行（保守白名单 + 参数/路径留在工作区）+ `set_policy_mode` 实时生效，UI 标签读服务端模式；P1-10 首次运行默认 provider 跟随已保存档案/环境变量，mock 时欢迎页提示条（i18n 各 **938** 键）；P1-11 shell 环境白名单补代理/CA/包源/Git；P1-12 grep `regex` 选项 + walk 20k 截断提示；P1-14 Windows 控制台代码页解码（shell/verify）；P1-17 后台任务输出代码页感知增量解码。
@@ -629,3 +659,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **测试**：新增大量单测（workspace 490 → **546**）；`tessera-eval` 新增 `no_verify_plan_is_not_applicable` 场景（并更新 `unverified_claim_blocked` 以匹配新语义，**22/22**）。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **546** 通过 / 0 失败；`tessera-eval` **22/22**；CLI 冒烟通过；`tessera-native` **31** 通过；`tessera-xtask` 8 通过）。
 - **未做 / 限制**：GitHub Actions workflow 未实跑；`hooks::tests::hanging_hook_times_out_non_blocking_and_env_is_passed` 为时序敏感测试（曾偶发一次失败、复跑通过）；TUI 断流重试后 delta 拼接为已知小遗留；orchestrator 独立 worktree 任务仍按启动时策略模式；`run_loop_inner` 仍约 1346 行。
+
+
+## 17. 第三十一轮：界面精简与重构（2026-12-28）
+
+按用户 8 张截图反馈与 6 项确认（计划与提示词工程见 `D:/My agent/TESSERA-PLAN.md` §15；Demo：`D:/tessera-scratch/r31-demo/`）：
+
+- **活动栏 6 视图 + 底部设置齿轮**：`LeftView { Skills, Plugins, Files, SourceControl, Items, Memory }`（持久化旧值 `changes` → `source_control`）；「更改」改名 **源代码管理**（新 `Icon::GitBranch`）；新增 **记忆** 视图（查看 / 保存 `.tessera/MEMORY.md`）；设置入口移到活动栏底部齿轮（打开时高亮、可再次点击关闭），删除侧栏 footer 的 `⚙ 设置` 行与 `● 本地` 指示。
+- **标题栏四菜单**（新 `ui/menu.rs`）：Tea 瓦片右侧 `文件 / 编辑 / 运行 / 帮助`，下拉打开、悬停切换、Esc / 点击外部关闭、不可用项置灰；窄窗（< 1100px）尾部菜单收入 `…` 溢出。`文件` = 新建对话 / 打开工作区… / 新会话设置… / 工作区信任与配置… / 保存 / 关闭标签页 / 设置… / 退出；`编辑` = 撤销 / 重做 / 剪切 / 复制 / 粘贴 / 全选 / 在文件中查找（恢复上次文本焦点，不抢编辑器焦点）；`运行` = 编译 / 运行 / 测试 / 启动·继续调试 (F5) / 停止调试 (Shift+F5) / 单步跳过 (F10) / 单步进入 (F11) / 单步跳出 (Shift+F11) / 打开调试窗口 / 打开外部终端 / 问题… (Ctrl+Shift+M) / 事件与输出…；`帮助` = Host、余额与当前会话… / GitHub 仓库 / 关于 Tessera。
+- **删除右侧栏**：`ui/right.rs`、`RightTab`、`right_open / right_w / right_tab`、标题栏 PanelRight 开关、`Ctrl+J` 全部移除；`layout_version` 升到 **3**（旧键被 serde 忽略，旧 `right_*` 配置读取后自动清理）。Items & Tasks 移到左侧活动栏 `Items` 视图（原 `draw_items` 逻辑迁入 `ui/sidebar.rs`：搜索、新建 Item、任务打开 / 取消 / 暂停 / Steer / Diff / Apply / Cleanup）；Problems / Events / Output 改为小弹窗（`运行` 菜单，`Ctrl+Shift+M` 打开 Problems）。
+- **外部调试窗口**：`运行 → 打开调试窗口` 用 `ctx.show_viewport_immediate` 打开独立可拖动 OS 窗口「Tessera — 调试」（340×660、可缩放、原生标题栏，普通 Z 序不置顶、不抢主窗口焦点），复用 `ui/debug.rs`；关闭后可从菜单再开。
+- **外部终端 + 编译 / 运行 / 测试**：`运行 → 打开外部终端`（快捷键 `Ctrl+反引号`）一律新开 PowerShell `-NoExit` 窗口（失败回退 `cmd /K`）并定位到工作区；macOS `open -a Terminal` / `osascript`；Linux `$TERMINAL` → `x-terminal-emulator` → `gnome-terminal` → `konsole` → `xterm`。`编译 / 运行 / 测试` 由 `project_command` 探测项目类型（`Cargo.toml` → `cargo build/run/test`；`package.json` → `npm run build` / `npm start` / `npm test`；`CMakeLists.txt` → `cmake --build build` / `ctest --test-dir build`；`main.py` / `pyproject.toml` → `python main.py` / `pytest`；未识别 → 本地化 toast）并在同一外部终端执行。内置终端标签页 / 右侧 dock / `rpc::Terminal` 删除。
+- **设置精简**：只留 外观与语言 / 模型与 API / 提示词 3 页；新会话设置、工作区信任与配置（含安全区 taint / 持久授权）、Host、余额与当前会话改为居中 470–560px 小弹窗（标题 + ×、半透明遮罩、Esc / 点击外部关闭；内容复用原页面函数）；删除导航底部状态摘要（主题 · 语言 / 服务商数 / 策略 / 信任）。
+- **主题选择**：改为一行「无边框纯色 14px 圆点（各主题 canvas 色）+ 主题名」，选中态主色文字 + 对勾；点击即切换并持久化；不再使用 120×38 大卡片。
+- **逆时针刷新图标**：`Icon::Refresh` 重画为逆时针 300° 弧（-135° → -75°，圆心 (12,12) r 7.4）+ 弧终点实心三角箭头（`Shape::convex_polygon`）；侧栏 / 会话 / 设置等所有刷新按钮自动生效。
+- **i18n**：6 份词典新增 25 键（938 → **963**，键集合一致由单元测试校验）。
+- **测试**：`tessera-native` 38 项（`ui_tests::headless_ui_flow` 重写为第 31 轮流程：无右栏 / 无内置终端 / `layout_version 3` / 6 图标 + 齿轮 / 四菜单打开·悬停·Esc·溢出 / File→Settings·SessionDefaults / Edit→Find in Files / Run→Debug 窗口·Problems·Events / Help→Host status / Ctrl+Shift+M / 记忆读写 / Items 视图 / 主题圆点切换并持久化 / 调试窗口绘制 / 窄窗 `…`）；新增 `settings::tests::old_layout_keys_are_ignored_and_layout_version_defaults_to_3`、`ui::menu::tests::top_level_menus_have_expected_entries`、`app::round31_tests::project_command_detects_common_project_types`；状态诊断钩子 `TESSERA_UI_STATE`（仅设置时生效，供自动截图：`left=` / `menu=` / `settings=` / `dialog=` / `debugwin=1`）。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **566** / 0 失败、`tessera-eval` **22/22**、CLI 冒烟通过、`tessera-native` **38**、`tessera-xtask` 8）；`cargo fmt --all -- --check`、`cargo clippy -p tessera-native --all-targets -- -D warnings` 通过；安装包重建 + 静默覆盖安装 `D:\Applications\Tessera`；截图核对（主界面 / 文件·编辑·运行·帮助四菜单 / 设置 3 页 / 5 个小弹窗 / 源代码管理 / Items / 记忆 / 独立调试窗口 / 逆时针刷新图标特写）。
+- **未实跑 / 限制**：外部终端与编译 / 运行 / 测试只做了 `project_command` 单测与代码审查（自动化测试不弹出真实控制台窗口，避免抢占前台焦点）；独立调试窗口已确认作为第二个 OS 窗口独立渲染（PrintWindow 截图），拖动与关闭按钮由 eframe 原生标题栏提供、未做人工拖动验证；Linux / macOS 的外部终端与窗口行为未真机验证。

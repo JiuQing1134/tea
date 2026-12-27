@@ -3,14 +3,10 @@ use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
 use tessera_office as oo;
-use tessera_protocol::{ToolCall, ToolResult, ToolStatus, ToolSpec};
+use tessera_protocol::{ToolCall, ToolResult, ToolSpec, ToolStatus};
 
 fn render_docx(path: &str, c: &oo::DocxContent) -> String {
-    let mut out = format!(
-        "[docx] {path}\nparagraphs={} tables={}\n",
-        c.paragraphs.len(),
-        c.tables.len()
-    );
+    let mut out = format!("[docx] {path}\nparagraphs={} tables={}\n", c.paragraphs.len(), c.tables.len());
     out.push_str("--- paragraphs ---\n");
     for (i, p) in c.paragraphs.iter().enumerate() {
         out.push_str(&format!("{}. {p}\n", i + 1));
@@ -56,10 +52,7 @@ fn render_check(path: &str, r: &oo::CheckReport) -> String {
         r.unresolved_placeholders.len()
     );
     if !r.unresolved_placeholders.is_empty() {
-        out.push_str(&format!(
-            "placeholders: {}\n",
-            r.unresolved_placeholders.join(", ")
-        ));
+        out.push_str(&format!("placeholders: {}\n", r.unresolved_placeholders.join(", ")));
     }
     for p in &r.problems {
         out.push_str(&format!("problem: {p}\n"));
@@ -159,16 +152,17 @@ impl Tool for OfficeCreateTool {
             return missing_arg_error(&call.id, "office_create", "content");
         };
         let path = ctx.resolve(&path_str);
+        if let Err(e) = ctx.reject_unsafe_write_path(&path) {
+            return ToolResult::error(&call.id, e);
+        }
         let format = match oo::OfficeFormat::from_path(&path) {
             Ok(f) => f,
             Err(e) => return ToolResult::error(&call.id, e.to_string()),
         };
         let existing = std::fs::read(&path).ok();
         let current_fp = FileFingerprint::read(&path);
-        let pre_image: Option<String> = existing
-            .as_ref()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .and_then(|s| ArtifactStore::new(&ctx.artifact_dir).save(s).ok());
+        let pre_image: Option<String> =
+            existing.as_ref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| ArtifactStore::new(&ctx.artifact_dir).save(s).ok());
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,
@@ -184,32 +178,24 @@ impl Tool for OfficeCreateTool {
         }
         let generated: Result<(Vec<u8>, String), String> = match format {
             oo::OfficeFormat::Docx => {
-                let title = arg_str(&call.arguments, "title")
-                    .unwrap_or_else(|| "Document".to_string());
-                oo::docx_bytes_from_markdown_with_title(&content, &title)
-                    .map_err(|e| e.to_string())
-                    .map(|b| {
-                        let summary = format!("created docx {path_str} ({} bytes)", b.len());
-                        (b, summary)
-                    })
-            }
-            oo::OfficeFormat::Pptx => oo::pptx_bytes_from_outline(&content)
-                .map_err(|e| e.to_string())
-                .map(|b| {
-                    let n = oo::parse_outline(&content).len();
-                    let summary = format!("created pptx {path_str} ({n} slides, {} bytes)", b.len());
+                let title = arg_str(&call.arguments, "title").unwrap_or_else(|| "Document".to_string());
+                oo::docx_bytes_from_markdown_with_title(&content, &title).map_err(|e| e.to_string()).map(|b| {
+                    let summary = format!("created docx {path_str} ({} bytes)", b.len());
                     (b, summary)
-                }),
+                })
+            }
+            oo::OfficeFormat::Pptx => oo::pptx_bytes_from_outline(&content).map_err(|e| e.to_string()).map(|b| {
+                let n = oo::parse_outline(&content).len();
+                let summary = format!("created pptx {path_str} ({n} slides, {} bytes)", b.len());
+                (b, summary)
+            }),
             oo::OfficeFormat::Xlsx => {
                 let sheet = arg_str(&call.arguments, "sheet_name").unwrap_or_else(|| "Sheet1".into());
                 let rows = oo::xlsx::parse_table_content(&content);
-                oo::xlsx::xlsx_bytes_from_rows(&sheet, &rows)
-                    .map_err(|e| e.to_string())
-                    .map(|b| {
-                        let summary =
-                            format!("created xlsx {path_str} ({} rows, {} bytes)", rows.len(), b.len());
-                        (b, summary)
-                    })
+                oo::xlsx::xlsx_bytes_from_rows(&sheet, &rows).map_err(|e| e.to_string()).map(|b| {
+                    let summary = format!("created xlsx {path_str} ({} rows, {} bytes)", rows.len(), b.len());
+                    (b, summary)
+                })
             }
         };
         let (bytes, mut summary) = match generated {
@@ -242,9 +228,7 @@ impl Tool for OfficeCreateTool {
         }
         let mut result = ToolResult::ok(&call.id, String::new());
         if let Some(h) = pre_image {
-            summary.push_str(&format!(
-                "\n[pre-image: {h}; overwrite snapshot of the previous file]"
-            ));
+            summary.push_str(&format!("\n[pre-image: {h}; overwrite snapshot of the previous file]"));
             result.artifact = Some(h);
         }
         result.preview = summary;
@@ -287,6 +271,9 @@ impl Tool for OfficeEditTool {
             return missing_arg_error(&call.id, "office_edit", "path");
         };
         let path = ctx.resolve(&path_str);
+        if let Err(e) = ctx.reject_unsafe_write_path(&path) {
+            return ToolResult::error(&call.id, e);
+        }
         let format = match oo::OfficeFormat::from_path(&path) {
             Ok(f) => f,
             Err(e) => return ToolResult::error(&call.id, e.to_string()),
@@ -312,10 +299,7 @@ impl Tool for OfficeEditTool {
             }
         }
         if replacements.is_empty() {
-            return ToolResult::error(
-                &call.id,
-                "office_edit requires old_string/new_string or replacements[]",
-            );
+            return ToolResult::error(&call.id, "office_edit requires old_string/new_string or replacements[]");
         }
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
@@ -369,10 +353,7 @@ impl Tool for OfficeEditTool {
             ledger.release(&path, &call.id);
             ledger.record_written(&path, new_fp);
         }
-        ToolResult::ok(
-            &call.id,
-            format!("office_edit: replaced {changes} occurrence(s) in {path_str} ({} -> {} bytes)", bytes.len(), new_bytes.len()),
-        )
+        ToolResult::ok(&call.id, format!("office_edit: replaced {changes} occurrence(s) in {path_str} ({} -> {} bytes)", bytes.len(), new_bytes.len()))
     }
 }
 
@@ -451,11 +432,8 @@ mod tests {
         assert_eq!(cr.status, ToolStatus::Error);
         assert!(cr.preview.contains("{{client}}"));
         // edit placeholder
-        let edit = ToolCall {
-            id: "e1".into(),
-            name: "office_edit".into(),
-            arguments: json!({"path":"report.docx","old_string":"{{client}}","new_string":"Acme"}),
-        };
+        let edit =
+            ToolCall { id: "e1".into(), name: "office_edit".into(), arguments: json!({"path":"report.docx","old_string":"{{client}}","new_string":"Acme"}) };
         let er = OfficeEditTool.execute(&edit, &ctx).await;
         assert!(!er.status.is_error(), "{}", er.preview);
         let cr2 = OfficeCheckTool.execute(&check, &ctx).await;
@@ -495,30 +473,18 @@ mod tests {
     #[tokio::test]
     async fn office_edit_requires_prior_read_and_rejects_macros() {
         let (ctx, dir) = tmp("guards");
-        let create = ToolCall {
-            id: "c1".into(),
-            name: "office_create".into(),
-            arguments: json!({"path":"a.docx","content":"# Title\nhello\n"}),
-        };
+        let create = ToolCall { id: "c1".into(), name: "office_create".into(), arguments: json!({"path":"a.docx","content":"# Title\nhello\n"}) };
         OfficeCreateTool.execute(&create, &ctx).await;
         // Editing a file that was not read via office_read/written by office_create?
         // office_create records the written state, so a fresh path read elsewhere is needed:
         let other = dir.join("other.docx");
         std::fs::write(&other, std::fs::read(dir.join("a.docx")).unwrap()).unwrap();
-        let edit = ToolCall {
-            id: "e1".into(),
-            name: "office_edit".into(),
-            arguments: json!({"path":"other.docx","old_string":"hello","new_string":"hi"}),
-        };
+        let edit = ToolCall { id: "e1".into(), name: "office_edit".into(), arguments: json!({"path":"other.docx","old_string":"hello","new_string":"hi"}) };
         let r = OfficeEditTool.execute(&edit, &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("read-before-edit"), "{}", r.preview);
 
-        let macro_call = ToolCall {
-            id: "m1".into(),
-            name: "office_create".into(),
-            arguments: json!({"path":"bad.docm","content":"# x\n"}),
-        };
+        let macro_call = ToolCall { id: "m1".into(), name: "office_create".into(), arguments: json!({"path":"bad.docm","content":"# x\n"}) };
         let r = OfficeCreateTool.execute(&macro_call, &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("macro-enabled"), "{}", r.preview);

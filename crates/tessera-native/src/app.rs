@@ -18,20 +18,22 @@ use tessera_workspace::index::SharedIndex;
 use tessera_workspace::symbols::SharedSymbolIndex;
 
 use crate::i18n::{self, t, tv, Lang};
-use crate::rpc::{self, CliResult, RpcHandle, Terminal, UiMsg};
+use crate::rpc::{self, CliResult, RpcHandle, UiMsg};
 use crate::settings::{self, UiSettings};
 use crate::state::{ChatState, Connection};
 use crate::theme::{Palette, ThemeId};
 
-/// The four views of the left sidebar, picked from the activity rail at the far left
-/// (icon strip: Skills · Plugins · Files · Changes).
+/// The six views of the left sidebar, picked from the activity rail at the far left
+/// (icon strip: Skills · Plugins · Files · Source Control · Items · Memory).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LeftView {
     #[default]
     Skills,
     Plugins,
     Files,
-    Changes,
+    SourceControl,
+    Items,
+    Memory,
 }
 
 impl LeftView {
@@ -40,14 +42,20 @@ impl LeftView {
             LeftView::Skills => "skills",
             LeftView::Plugins => "plugins",
             LeftView::Files => "files",
-            LeftView::Changes => "changes",
+            LeftView::SourceControl => "source_control",
+            LeftView::Items => "items",
+            LeftView::Memory => "memory",
         }
     }
+    /// Parse a persisted view key. The old `"changes"` value (round ≤ 30) maps to the
+    /// renamed Source Control view; unknown values fall back to Skills.
     pub fn from_key(s: &str) -> LeftView {
         match s.trim().to_ascii_lowercase().as_str() {
             "plugins" => LeftView::Plugins,
             "files" => LeftView::Files,
-            "changes" => LeftView::Changes,
+            "changes" | "source_control" => LeftView::SourceControl,
+            "items" => LeftView::Items,
+            "memory" => LeftView::Memory,
             _ => LeftView::Skills,
         }
     }
@@ -56,35 +64,74 @@ impl LeftView {
             LeftView::Skills => "Skills",
             LeftView::Plugins => "Plugins",
             LeftView::Files => "Files",
-            LeftView::Changes => "Changes",
+            LeftView::SourceControl => "Source Control",
+            LeftView::Items => "Items",
+            LeftView::Memory => "Memory",
         }
     }
 }
 
-/// Tabs of the right sidebar. Debug is the default (the right sidebar is the debugging panel;
-/// Items and Activity share the same column as secondary tabs).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RightTab {
-    Debug,
-    Items,
-    Activity,
-}
-
-impl RightTab {
-    pub fn label_key(self) -> &'static str {
-        match self {
-            RightTab::Debug => "Debug",
-            RightTab::Items => "Items",
-            RightTab::Activity => "Activity",
-        }
-    }
-}
-
+/// Tabs of the Problems / Events / Output dialog.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ActivityTab {
     Problems,
     Events,
     Output,
+}
+
+/// Small centered dialogs (round 31: the former right-panel Activity tabs and the former
+/// Settings pages for session defaults / workspace trust / host status).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dialog {
+    SessionDefaults,
+    Trust,
+    HostStatus,
+    Problems,
+    EventsOutput,
+}
+
+impl Dialog {
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Dialog::SessionDefaults => "New session settings",
+            Dialog::Trust => "Workspace trust & configuration",
+            Dialog::HostStatus => "Host, balance & session",
+            Dialog::Problems => "Problems",
+            Dialog::EventsOutput => "Events & output",
+        }
+    }
+}
+
+/// Top-level title-bar menus (plus the `…` overflow holding the trailing menus when the
+/// window is too narrow to show them all).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    File,
+    Edit,
+    Run,
+    Help,
+    Overflow,
+}
+
+impl Menu {
+    pub fn key(self) -> &'static str {
+        match self {
+            Menu::File => "file",
+            Menu::Edit => "edit",
+            Menu::Run => "run",
+            Menu::Help => "help",
+            Menu::Overflow => "overflow",
+        }
+    }
+}
+
+/// Commands in the Run menu: compile / run / test the detected workspace project in an
+/// external terminal window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProjectAction {
+    Build,
+    Run,
+    Test,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,9 +140,6 @@ pub enum SettingsPage {
     Appearance,
     Providers,
     Prompts,
-    SessionDefaults,
-    Trust,
-    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,7 +152,6 @@ pub enum ComposerMode {
 pub enum TabKind {
     Agent,
     File,
-    Terminal,
 }
 
 #[derive(Clone, Debug)]
@@ -134,11 +177,38 @@ pub struct FileBuf {
 
 /// Title-bar global search state: one query, four background parts (files, symbols, text
 /// content, past sessions) merged in the dropdown in priority order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    All,
+    Files,
+    Symbols,
+    Content,
+}
+
+impl SearchScope {
+    pub fn hint_key(self) -> &'static str {
+        match self {
+            SearchScope::All => "Search files, symbols, content…",
+            SearchScope::Files => "Jump to file…",
+            SearchScope::Symbols => "Go to symbol…",
+            SearchScope::Content => "Search file content…",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SearchState {
     pub query: String,
+    /// Scope selected by the shortcut that opened the command box. Background
+    /// searches may still complete for every part, but only this scope is
+    /// displayed/navigable until the user invokes a different shortcut.
+    pub scope: SearchScope,
     /// Request keyboard focus for the title-bar search box on the next frame.
     pub focus: bool,
+    /// Last observed focus state. Kept separately because egui may process
+    /// Escape and clear the live TextEdit focus before the frame closure runs.
+    pub focused: bool,
     /// Index of the keyboard-selected row in the flattened dropdown hit list.
     pub active: usize,
     /// Set when the user dismissed the dropdown (Esc / opened a result); cleared on typing.
@@ -176,7 +246,6 @@ pub struct ChangesState {
     /// so a panicked/never-reporting worker cannot leave `loading` true forever.
     pub loading_since: Option<Instant>,
     pub error: Option<String>,
-    pub seq: u64,
     pub last_change: Option<Instant>,
     pub pending: bool,
 }
@@ -245,7 +314,6 @@ pub struct ProfileDraft {
     /// Masked hint of the already-saved key (shown while editing; blank input keeps it).
     pub key_hint: String,
     pub show_key: bool,
-    pub busy: bool,
     pub error: Option<String>,
     pub models: Vec<String>,
     /// Models picked (multi-select) from `models`; saved with the profile and listed in the
@@ -308,13 +376,6 @@ pub struct SessionMenu {
     pub y: f32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Split {
-    Side,
-    Right,
-    Terminal,
-}
-
 /// Continuation for a pending RPC response, keyed by request id (`c1`, `c2`, …).
 pub enum Pending {
     GetState,
@@ -322,17 +383,54 @@ pub enum Pending {
     /// Page in the window of events older than the currently loaded history.
     GetEventsOlder,
     Prompt,
-    Approval { id: String, decision: String, feedback: Option<String> },
+    Approval {
+        id: String,
+        decision: String,
+        feedback: Option<String>,
+    },
     /// Live policy mode switch sent to the running sidecar.
-    SetPolicyMode { mode: String },
+    SetPolicyMode {
+        mode: String,
+    },
+    ClearTaint,
+    ApprovalsList,
+    ApprovalRevoke,
     Compact,
     ItemList,
     TaskList,
     Dispatch,
-    TaskAction { verb: String },
-    ItemSave { editing_id: Option<String> },
-    ItemDelete { id: String },
+    TaskAction {
+        verb: String,
+    },
+    ItemSave {
+        editing_id: Option<String>,
+    },
+    ItemDelete {
+        id: String,
+    },
+    TaskDiff {
+        id: String,
+    },
+    TaskApply,
+    TaskSteer,
     Other,
+}
+
+struct PendingRpcStart {
+    resume: Option<String>,
+    since: Instant,
+    force_killed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseIntent {
+    Tab(String),
+    App,
+}
+
+pub struct CloseConfirm {
+    pub intent: CloseIntent,
+    pub paths: Vec<String>,
 }
 
 pub struct NativeApp {
@@ -344,6 +442,7 @@ pub struct NativeApp {
     pub tx: Sender<UiMsg>,
     pub rx: Receiver<UiMsg>,
     pub rpc: Option<RpcHandle>,
+    pending_rpc_start: Option<PendingRpcStart>,
     pub pending: HashMap<String, Pending>,
     pub next_req_id: u64,
     pub expecting_exit: bool,
@@ -359,19 +458,35 @@ pub struct NativeApp {
     pub start_error: String,
     // chrome
     pub sidebar_open: bool,
-    pub right_open: bool,
     pub side_w: f32,
-    pub right_w: f32,
     pub left_view: LeftView,
-    pub right_tab: RightTab,
-    pub activity_tab: ActivityTab,
+    pub dialog: Option<Dialog>,
+    pub dialog_tab: ActivityTab,
     pub settings_open: bool,
     pub settings_page: SettingsPage,
-    pub dragging_split: Option<Split>,
+    // title-bar menus
+    pub menu_open: Option<Menu>,
+    pub menu_title_rects: Vec<(Menu, egui::Rect)>,
+    pub menu_popup_rect: Option<egui::Rect>,
+    pub menu_item_hits: Vec<(Option<crate::ui::menu::MenuAction>, egui::Rect)>,
+    /// Last focused widget, so Edit-menu commands (Undo / Cut / Copy / Paste / …) can
+    /// restore the editor focus that the menu click surrendered.
+    pub last_text_focus: Option<egui::Id>,
+    /// One-shot: restore `last_text_focus` at the start of the next frame.
+    pub focus_restore: bool,
+    /// Key events queued by Edit-menu commands, injected into the input at the next frame.
+    pub pending_edit_keys: Vec<egui::Event>,
+    /// Independent OS debug window (eframe immediate viewport); closed → false, re-open
+    /// from Run → Open debug window.
+    pub debug_window_open: bool,
+    /// Screen rects of the theme-dot options drawn by Settings → Appearance (used by the
+    /// headless UI tests to click a theme).
+    pub theme_item_rects: Vec<(crate::theme::ThemeId, egui::Rect)>,
     // tabs & files
     pub tabs: Vec<Tab>,
     pub active_tab: String,
     pub files: HashMap<String, FileBuf>,
+    pub close_confirm: Option<CloseConfirm>,
     // explorer
     pub root_path: Option<PathBuf>,
     pub tree_children: HashMap<String, Vec<fsops::DirEntryInfo>>,
@@ -417,20 +532,15 @@ pub struct NativeApp {
     // catalogs
     pub skills: CatalogState,
     pub plugins: CatalogState,
-    // right panel
+    // items & tasks (left sidebar Items view)
     pub item_search: String,
     pub item_modal: Option<ItemDraft>,
-    pub task_detail: Option<String>,
-    // terminal
-    pub terminal: Terminal,
-    pub terminal_open: bool,
-    pub terminal_input: String,
-    pub terminal_history: Vec<String>,
-    pub terminal_hist_idx: Option<usize>,
-    pub terminal_output: String,
-    pub terminal_seq_seen: u64,
-    pub terminal_error: Option<String>,
-    pub terminal_height: f32,
+    pub task_diff: Option<(String, String)>,
+    pub task_steer: Option<(String, String)>,
+    // agent memory (`<workspace>/.tessera/MEMORY.md`)
+    pub memory_text: String,
+    pub memory_loaded: bool,
+    pub memory_error: Option<String>,
     // debug (DAP) — worker thread snapshot + panel form state (persisted in UiSettings)
     pub debug: crate::debug::DebugBridge,
     pub debug_seq_seen: u64,
@@ -463,8 +573,12 @@ pub struct NativeApp {
     // approvals
     pub approval_feedback: String,
     pub approval_busy: bool,
+    /// Persisted always-allow grants for the current workspace.
+    pub persisted_approvals: Vec<Value>,
+    pub persisted_approvals_loading: bool,
+    pub persisted_approvals_error: Option<String>,
+    pub approval_clear_confirm: bool,
     // misc
-    pub last_clipboard_msg: Option<String>,
 }
 
 impl NativeApp {
@@ -478,12 +592,11 @@ impl NativeApp {
         crate::fonts::install(ctx);
         let cfg_dir = settings::config_dir();
         let mut settings = UiSettings::load(&cfg_dir);
-        // Layout migration (round 26): the right sidebar became the debugging panel and is
-        // open by default; existing configs (layout_version < 2) are migrated once.
-        if settings.layout_version < 2 {
-            settings.layout_version = 2;
-            settings.right_open = true;
-            settings.right_w = Some(settings.right_w.unwrap_or(300.0).clamp(crate::ui::RIGHT_W_MIN, crate::ui::RIGHT_W_MAX));
+        // Layout migration (round 31): the right sidebar is gone (old `right_open` /
+        // `right_w` keys are ignored by serde). Bump the layout generation once; the old
+        // `left_view` string `"changes"` is mapped to Source Control by `LeftView::from_key`.
+        if settings.layout_version < 3 {
+            settings.layout_version = 3;
             let _ = settings.save(&cfg_dir);
         }
         let theme = ThemeId::from_id(&settings.theme);
@@ -491,24 +604,30 @@ impl NativeApp {
         theme.palette().install(ctx);
         let (tx, rx) = channel();
         let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 360.0);
-        let right_w = settings.right_w.unwrap_or(300.0).clamp(crate::ui::RIGHT_W_MIN, crate::ui::RIGHT_W_MAX);
         let left_view = LeftView::from_key(&settings.left_view);
         let mut app = Self {
             theme,
             theme_applied: Some(theme),
             sidebar_open: settings.sidebar_open,
-            right_open: settings.right_open,
             side_w,
-            right_w,
             left_view,
-            right_tab: RightTab::Debug,
-            activity_tab: ActivityTab::Problems,
+            dialog: None,
+            dialog_tab: ActivityTab::Problems,
             settings_open: false,
             settings_page: SettingsPage::Home,
-            dragging_split: None,
+            menu_open: None,
+            menu_title_rects: Vec::new(),
+            theme_item_rects: Vec::new(),
+            menu_popup_rect: None,
+            menu_item_hits: Vec::new(),
+            last_text_focus: None,
+            focus_restore: false,
+            pending_edit_keys: Vec::new(),
+            debug_window_open: false,
             tabs: vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }],
             active_tab: "agent".into(),
             files: HashMap::new(),
+            close_confirm: None,
             root_path: None,
             tree_children: HashMap::new(),
             tree_expanded: HashSet::new(),
@@ -545,16 +664,11 @@ impl NativeApp {
             plugins: CatalogState::default(),
             item_search: String::new(),
             item_modal: None,
-            task_detail: None,
-            terminal: Terminal::default(),
-            terminal_open: false,
-            terminal_input: String::new(),
-            terminal_history: Vec::new(),
-            terminal_hist_idx: None,
-            terminal_output: String::new(),
-            terminal_seq_seen: 0,
-            terminal_error: None,
-            terminal_height: 190.0,
+            task_diff: None,
+            task_steer: None,
+            memory_text: String::new(),
+            memory_loaded: false,
+            memory_error: None,
             debug: crate::debug::DebugBridge::spawn(),
             debug_seq_seen: 0,
             debug_state: crate::debug::idle_value(),
@@ -583,11 +697,15 @@ impl NativeApp {
             prompt_draft: None,
             approval_feedback: String::new(),
             approval_busy: false,
-            last_clipboard_msg: None,
+            persisted_approvals: Vec::new(),
+            persisted_approvals_loading: false,
+            persisted_approvals_error: None,
+            approval_clear_confirm: false,
             state: ChatState::new(),
             tx,
             rx,
             rpc: None,
+            pending_rpc_start: None,
             pending: HashMap::new(),
             next_req_id: 0,
             expecting_exit: false,
@@ -612,9 +730,66 @@ impl NativeApp {
         match app.left_view {
             LeftView::Skills => app.load_skills(ctx),
             LeftView::Plugins => app.load_plugins(ctx),
+            LeftView::Files => app.refresh_explorer(),
+            LeftView::Memory => app.load_memory(),
             _ => {}
         }
+        app.apply_shot_state(ctx);
         app
+    }
+
+    /// Diagnostic hook for automated screenshots (headless CI / release review): when
+    /// `TESSERA_UI_STATE` is set, apply a comma-separated list of UI states once at
+    /// startup, e.g. `left=memory,menu=run`, `settings=appearance`, `dialog=trust`,
+    /// `debugwin=1`. Never set during normal use, so it has no effect on the app.
+    fn apply_shot_state(&mut self, ctx: &egui::Context) {
+        let Ok(raw) = std::env::var("TESSERA_UI_STATE") else { return };
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (key, value) = token.split_once('=').unwrap_or((token, "1"));
+            match key {
+                "left" => crate::ui::sidebar::select_view(self, LeftView::from_key(value), ctx),
+                "sidebar" => self.sidebar_open = value != "0",
+                "menu" => {
+                    self.menu_open = match value {
+                        "file" => Some(Menu::File),
+                        "edit" => Some(Menu::Edit),
+                        "run" => Some(Menu::Run),
+                        "help" => Some(Menu::Help),
+                        _ => None,
+                    }
+                }
+                "settings" => {
+                    self.settings_open = true;
+                    self.settings_page = match value {
+                        "providers" => SettingsPage::Providers,
+                        "prompts" => SettingsPage::Prompts,
+                        _ => SettingsPage::Appearance,
+                    };
+                    self.refresh_trust();
+                    if self.settings_page == SettingsPage::Providers {
+                        self.refresh_profiles();
+                    }
+                }
+                "dialog" => {
+                    let (dlg, tab) = match value {
+                        "session" => (Dialog::SessionDefaults, ActivityTab::Problems),
+                        "trust" => (Dialog::Trust, ActivityTab::Problems),
+                        "host" => (Dialog::HostStatus, ActivityTab::Problems),
+                        "events" => (Dialog::EventsOutput, ActivityTab::Events),
+                        "output" => (Dialog::EventsOutput, ActivityTab::Output),
+                        _ => (Dialog::Problems, ActivityTab::Problems),
+                    };
+                    self.dialog = Some(dlg);
+                    self.dialog_tab = tab;
+                    if matches!(dlg, Dialog::Trust) {
+                        self.refresh_trust();
+                        self.refresh_persisted_approvals();
+                    }
+                }
+                "debugwin" => self.debug_window_open = true,
+                _ => {}
+            }
+        }
     }
 
     pub fn pal(&self) -> &'static Palette {
@@ -633,9 +808,7 @@ impl NativeApp {
 
     pub fn save_settings(&mut self) {
         self.settings.sidebar_open = self.sidebar_open;
-        self.settings.right_open = self.right_open;
         self.settings.side_w = Some(self.side_w);
-        self.settings.right_w = Some(self.right_w);
         self.settings.left_view = self.left_view.key().to_string();
         self.settings.theme = self.theme.id().to_string();
         self.settings.debug_program = self.debug_program.clone();
@@ -661,10 +834,6 @@ impl NativeApp {
         ctx.request_repaint();
     }
 
-    pub fn root(&self) -> Option<PathBuf> {
-        self.root_path.clone()
-    }
-
     pub fn workspace_name(&self) -> String {
         let ws = &self.state.workspace;
         if ws.is_empty() {
@@ -672,7 +841,11 @@ impl NativeApp {
         }
         let p = ws.replace('\\', "/");
         let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
-        if name.is_empty() { ws.clone() } else { name }
+        if name.is_empty() {
+            ws.clone()
+        } else {
+            name
+        }
     }
 
     // ------------------------------------------------------------------ workspace
@@ -709,6 +882,11 @@ impl NativeApp {
     }
 
     pub fn set_workspace(&mut self, root: String, ctx: &egui::Context) {
+        let dirty = self.dirty_file_paths();
+        if !dirty.is_empty() {
+            self.state.toast("warn", tv("Save or discard {count} unsaved editor file(s) before switching workspaces.", &[("count", &dirty.len().to_string())]));
+            return;
+        }
         self.state.workspace = root.clone();
         self.settings.last_workspace = root.clone();
         self.settings.recent_workspaces.retain(|x| x != &root);
@@ -717,16 +895,25 @@ impl NativeApp {
         let _ = self.settings.save(&self.cfg_dir);
         self.ws_path_input = root.clone();
         self.root_path = Path::new(&root).canonicalize().ok();
+        self.load_persisted_approvals_local();
+        self.tabs.retain(|t| t.kind == TabKind::Agent);
+        self.active_tab = "agent".into();
+        self.files.clear();
         self.tree_children.clear();
         self.tree_expanded.clear();
         self.tree_error = None;
         self.file_index = None;
         self.symbol_index = None;
         self.bulk_refresh(&root);
+        self.restore_editor_drafts();
         self.refresh_trust();
         self.refresh_sessions(ctx);
         self.refresh_balance(ctx);
         self.refresh_changes(ctx);
+        self.memory_text.clear();
+        self.memory_loaded = false;
+        self.memory_error = None;
+        self.load_memory();
     }
 
     fn bulk_refresh(&mut self, root: &str) {
@@ -781,11 +968,6 @@ impl NativeApp {
 
     pub fn set_active_tab(&mut self, id: &str) {
         self.active_tab = id.to_string();
-        if id == "terminal" {
-            // Selecting the terminal tab must keep the terminal running (and
-            // start it on first use); it must never bounce back to the chat.
-            self.ensure_terminal_running();
-        }
     }
 
     pub fn open_file(&mut self, path: &str) {
@@ -844,23 +1026,38 @@ impl NativeApp {
             return;
         }
         let buf = match fsops::read_text(&root, path) {
-            Ok(r) => FileBuf {
-                content: r.content.clone(),
-                original: r.content,
-                dirty: false,
-                truncated: r.truncated,
-                size: r.size,
-                ..Default::default()
-            },
+            Ok(r) => FileBuf { content: r.content.clone(), original: r.content, dirty: false, truncated: r.truncated, size: r.size, ..Default::default() },
             Err(e) => FileBuf { error: Some(e), ..Default::default() },
         };
         self.files.insert(path.to_string(), buf);
     }
 
+    pub fn dirty_file_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.files.iter().filter(|(_, b)| b.dirty && !b.truncated && b.office.is_none()).map(|(p, _)| p.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Close a tab unless it contains an unsaved manual edit.
     pub fn close_tab(&mut self, id: &str) {
         if id == "agent" {
             return;
         }
+        let dirty = self.tabs.iter().find(|t| t.id == id).and_then(|t| {
+            if t.kind != TabKind::File {
+                return None;
+            }
+            let p = t.path.as_ref()?;
+            self.files.get(p).filter(|b| b.dirty && !b.truncated && b.office.is_none()).map(|_| p.clone())
+        });
+        if let Some(path) = dirty {
+            self.close_confirm = Some(CloseConfirm { intent: CloseIntent::Tab(id.to_string()), paths: vec![path] });
+            return;
+        }
+        self.force_close_tab(id);
+    }
+
+    fn force_close_tab(&mut self, id: &str) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
         let gone = self.tabs.remove(idx);
         if gone.kind == TabKind::File {
@@ -868,42 +1065,125 @@ impl NativeApp {
                 self.files.remove(p);
             }
         }
-        if gone.kind == TabKind::Terminal {
-            self.terminal.stop();
-        }
         if self.active_tab == id {
             let next = self.tabs.get(idx.saturating_sub(1)).map(|t| t.id.clone()).unwrap_or_else(|| "agent".into());
             self.active_tab = next;
         }
     }
 
-    pub fn active_file(&self) -> Option<(&str, &FileBuf)> {
-        let tab = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File)?;
-        let p = tab.path.as_deref()?;
-        self.files.get(p).map(|b| (p, b))
+    /// Request closing the application; manual edits are never discarded
+    /// without an explicit Save/Discard decision.
+    pub fn request_window_close(&mut self, ctx: &egui::Context) {
+        let dirty = self.dirty_file_paths();
+        if dirty.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.close_confirm = Some(CloseConfirm { intent: CloseIntent::App, paths: dirty });
+        }
+    }
+
+    pub fn save_and_confirm_close(&mut self, ctx: &egui::Context) {
+        let Some((intent, paths)) = self.close_confirm.as_ref().map(|c| (c.intent.clone(), c.paths.clone())) else {
+            return;
+        };
+        let result = match &intent {
+            CloseIntent::Tab(_) => paths.first().map(|p| self.save_file(p)).unwrap_or(Ok(())),
+            CloseIntent::App => self.save_all_dirty(),
+        };
+        if let Err(e) = result {
+            self.state.toast("error", tv("Save failed: {error}", &[("error", &e)]));
+            return;
+        }
+        self.close_confirm = None;
+        match intent {
+            CloseIntent::Tab(id) => self.force_close_tab(&id),
+            CloseIntent::App => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    pub fn discard_and_confirm_close(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = self.close_confirm.take() else { return };
+        for path in &confirm.paths {
+            if let Some(root) = &self.root_path {
+                settings::clear_editor_draft(&self.cfg_dir, root, path);
+            }
+            if let Some(buf) = self.files.get_mut(path) {
+                buf.dirty = false;
+            }
+        }
+        match confirm.intent {
+            CloseIntent::Tab(id) => self.force_close_tab(&id),
+            CloseIntent::App => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    pub fn cancel_close_confirm(&mut self) {
+        self.close_confirm = None;
+    }
+
+    fn restore_editor_drafts(&mut self) {
+        let Some(root) = self.root_path.clone() else { return };
+        let drafts = settings::load_editor_drafts(&self.cfg_dir, &root);
+        for draft in drafts {
+            if draft.content == draft.original {
+                settings::clear_editor_draft(&self.cfg_dir, &root, &draft.path);
+                continue;
+            }
+            self.open_file(&draft.path);
+            let path = self.workspace_rel(&draft.path);
+            if let Some(buf) = self.files.get_mut(&path) {
+                buf.content = draft.content;
+                buf.original = draft.original;
+                buf.dirty = buf.content != buf.original;
+                buf.size = buf.content.len() as u64;
+                buf.error = None;
+                buf.office = None;
+                buf.truncated = false;
+            }
+        }
+    }
+
+    fn save_file(&mut self, path: &str) -> Result<(), String> {
+        let Some(root) = self.root_path.clone() else {
+            return Err("no workspace is open".into());
+        };
+        let Some(buf) = self.files.get(path) else {
+            return Ok(());
+        };
+        if buf.truncated || buf.office.is_some() {
+            return Err("truncated/Office buffers are read-only".into());
+        }
+        if !buf.dirty {
+            return Ok(());
+        }
+        let content = buf.content.clone();
+        let original = buf.original.clone();
+        let disk = fsops::read_text(&root, path).map_err(|e| format!("cannot verify the file on disk before saving: {e}"))?;
+        if disk.content != original {
+            return Err("file changed on disk since it was opened; reopen it to load the external version or discard your local edits".into());
+        }
+        fsops::write_text(&root, path, &content)?;
+        if let Some(buf) = self.files.get_mut(path) {
+            buf.original = content;
+            buf.dirty = false;
+            buf.size = buf.original.len() as u64;
+        }
+        settings::clear_editor_draft(&self.cfg_dir, &root, path);
+        Ok(())
+    }
+
+    fn save_all_dirty(&mut self) -> Result<(), String> {
+        for path in self.dirty_file_paths() {
+            self.save_file(&path)?;
+        }
+        Ok(())
     }
 
     pub fn save_active_file(&mut self) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File) else { return };
         let Some(path) = tab.path.clone() else { return };
-        let Some(root) = self.root_path.clone() else { return };
-        let Some(buf) = self.files.get(&path) else { return };
-        if buf.truncated || buf.office.is_some() {
-            return;
-        }
-        if !buf.dirty {
-            return;
-        }
-        let content = buf.content.clone();
-        match fsops::write_text(&root, &path, &content) {
-            Ok(_) => {
-                if let Some(buf) = self.files.get_mut(&path) {
-                    buf.original = content;
-                    buf.dirty = false;
-                    buf.size = buf.original.len() as u64;
-                }
-                self.state.toast("success", tv("Saved {path}", &[("path", &path)]));
-            }
+        match self.save_file(&path) {
+            Ok(()) => self.state.toast("success", tv("Saved {path}", &[("path", &path)])),
             Err(e) => self.state.toast("error", tv("Save failed: {error}", &[("error", &e)])),
         }
     }
@@ -973,7 +1253,8 @@ impl NativeApp {
         match r {
             Ok(_) => {
                 self.refresh_trust();
-                self.state.toast("success", t(if trusted { "Workspace trusted — project config will load for new sessions" } else { "Workspace trust revoked" }));
+                self.state
+                    .toast("success", t(if trusted { "Workspace trusted — project config will load for new sessions" } else { "Workspace trust revoked" }));
             }
             Err(e) => self.state.toast("error", tv("Trust update failed: {error}", &[("error", &e)])),
         }
@@ -1130,7 +1411,12 @@ impl NativeApp {
     // ------------------------------------------------------------------ session control
 
     pub fn start_session(&mut self, resume: Option<String>, ctx: &egui::Context) {
-        if self.connecting {
+        if self.pending_rpc_start.is_some() {
+            // Coalesce rapid session/model clicks while the old sidecar is
+            // shutting down; the last requested target wins.
+            if let Some(p) = self.pending_rpc_start.as_mut() {
+                p.resume = resume;
+            }
             return;
         }
         let ws = self.state.workspace.clone();
@@ -1138,12 +1424,28 @@ impl NativeApp {
             self.start_error = t("Open a workspace folder first (use the workspace button in the composer).");
             return;
         }
+        if self.rpc.is_some() {
+            // Never start a second sidecar against the same workspace while
+            // the old one may still be inside a foreground tool. Wait for the
+            // cooperative `shutdown` response (with a bounded force-kill
+            // fallback) and continue in `handle_msg(UiMsg::Exit)`.
+            self.connecting = true;
+            self.shutdown_rpc();
+            self.pending_rpc_start = Some(PendingRpcStart { resume, since: Instant::now(), force_killed: false });
+            ctx.request_repaint_after(std::time::Duration::from_secs(8));
+            return;
+        }
+        if self.connecting {
+            return;
+        }
+        self.spawn_session_now(resume, ctx);
+    }
+
+    fn spawn_session_now(&mut self, resume: Option<String>, ctx: &egui::Context) {
+        let ws = self.state.workspace.clone();
         self.connecting = true;
         self.start_error.clear();
         self.active_tab = "agent".into();
-        if self.state.connection == Connection::Connected || self.state.connection == Connection::Starting || self.rpc.is_some() {
-            self.shutdown_rpc();
-        }
         self.state.reset_timeline();
         // The sidecar's `get_state` response is the source of truth for the
         // policy label; until it arrives, fall back to the saved setting.
@@ -1169,10 +1471,7 @@ impl NativeApp {
                     if !sp.api_key.trim().is_empty() {
                         envs.push(("TESSERA_API_KEY".into(), sp.api_key.clone()));
                     }
-                    envs.push((
-                        "TESSERA_ANTHROPIC_AUTH".into(),
-                        if sp.auth == "bearer" { "bearer".into() } else { "x-api-key".into() },
-                    ));
+                    envs.push(("TESSERA_ANTHROPIC_AUTH".into(), if sp.auth == "bearer" { "bearer".into() } else { "x-api-key".into() }));
                 }
                 Err(e) => {
                     self.connecting = false;
@@ -1208,10 +1507,7 @@ impl NativeApp {
                 // long sessions can have far more than 4000 events, and the
                 // legacy get_events returns the oldest slice first. Older pages
                 // are paged in on demand from the "older events omitted" strip.
-                self.rpc_request(
-                    json!({"type": "get_events", "after_seq": 0, "limit": 4000, "latest": true}),
-                    Pending::GetEvents,
-                );
+                self.rpc_request(json!({"type": "get_events", "after_seq": 0, "limit": 4000, "latest": true}), Pending::GetEvents);
                 self.refresh_orch();
                 self.refresh_sessions(ctx);
             }
@@ -1234,11 +1530,13 @@ impl NativeApp {
     }
 
     pub fn stop_session(&mut self) {
+        self.pending_rpc_start = None;
         self.shutdown_rpc();
         self.state.connection = Connection::Disconnected;
         self.state.busy = false;
         self.state.stream.clear();
         self.state.pending_approvals.clear();
+        self.connecting = false;
     }
 
     pub fn new_chat(&mut self) {
@@ -1345,21 +1643,95 @@ impl NativeApp {
         self.settings.policy_mode = mode.to_string();
         let _ = self.settings.save(&self.cfg_dir);
         if self.state.connection == Connection::Connected && self.rpc.is_some() {
-            self.rpc_request(
-                json!({"type": "set_policy_mode", "mode": mode}),
-                Pending::SetPolicyMode { mode: mode.to_string() },
-            );
+            self.rpc_request(json!({"type": "set_policy_mode", "mode": mode}), Pending::SetPolicyMode { mode: mode.to_string() });
+        }
+    }
+
+    fn load_persisted_approvals_local(&mut self) {
+        let Some(root) = self.root_path.as_ref() else {
+            self.persisted_approvals.clear();
+            self.persisted_approvals_error = None;
+            self.persisted_approvals_loading = false;
+            return;
+        };
+        let workspace = tessera_config::normalize_workspace(root);
+        match tessera_config::load_grants_checked(&self.cfg_dir) {
+            Ok(grants) => {
+                self.persisted_approvals = grants
+                    .into_iter()
+                    .filter(|grant| tessera_config::normalize_workspace(Path::new(&grant.workspace)) == workspace)
+                    .filter_map(|grant| serde_json::to_value(grant).ok())
+                    .collect();
+                self.persisted_approvals_error = None;
+            }
+            Err(error) => {
+                self.persisted_approvals.clear();
+                self.persisted_approvals_error = Some(error.to_string());
+            }
+        }
+        self.persisted_approvals_loading = false;
+    }
+
+    /// List workspace-scoped always-allow grants. With a live sidecar this
+    /// goes through RPC so the UI and the authority process observe the same
+    /// revoke/refresh transaction.
+    pub fn refresh_persisted_approvals(&mut self) {
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.persisted_approvals_loading = true;
+            self.persisted_approvals_error = None;
+            self.rpc_request(json!({"type": "approvals_list"}), Pending::ApprovalsList);
+        } else {
+            self.load_persisted_approvals_local();
+        }
+    }
+
+    pub fn clear_taint(&mut self) {
+        if !self.state.tainted {
+            self.state.toast("info", t("No taint flag is set."));
+            return;
+        }
+        if self.state.is_busy() || self.connecting {
+            self.state.toast("warn", t("Stop the current turn before clearing taint."));
+            return;
+        }
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(json!({"type": "clear_taint"}), Pending::ClearTaint);
+        } else {
+            self.state.toast("warn", t("Start a session to clear its taint state."));
+        }
+    }
+
+    /// Revoke one grant (1-based workspace index) or every grant for this
+    /// workspace. Revocation is effective before the next tool call.
+    pub fn revoke_persisted_approval(&mut self, index: Option<usize>) {
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            let command = match index {
+                Some(index) => json!({"type": "approval_revoke", "index": index}),
+                None => json!({"type": "approval_revoke"}),
+            };
+            self.rpc_request(command, Pending::ApprovalRevoke);
+            return;
+        }
+        let Some(root) = self.root_path.clone() else { return };
+        let result = match index {
+            Some(index) => tessera_config::revoke_grant_at(&self.cfg_dir, &root, index).map(|grant| usize::from(grant.is_some())),
+            None => tessera_config::revoke_grants_for_workspace(&self.cfg_dir, &root),
+        };
+        match result {
+            Ok(removed) => {
+                self.load_persisted_approvals_local();
+                self.state.toast("success", tv("Revoked {n} persisted grant(s).", &[("n", &removed.to_string())]));
+            }
+            Err(error) => {
+                self.state.toast("error", tv("Approval revoke failed: {error}", &[("error", &error.to_string())]));
+            }
         }
     }
 
     /// Lowest event seq among the loaded history and live events (for paging
     /// older events with `get_events` + `before_seq`).
     fn oldest_loaded_seq(&self) -> Option<u64> {
-        self.history_events
-            .iter()
-            .chain(self.state.events.iter())
-            .filter_map(|e| e.get("seq").and_then(|v| v.as_u64()))
-            .min()
+        self.history_events.iter().chain(self.state.events.iter()).filter_map(|e| e.get("seq").and_then(|v| v.as_u64())).min()
     }
 
     /// Ask the sidecar for the page of events just older than the loaded window.
@@ -1368,10 +1740,7 @@ impl NativeApp {
             return;
         }
         let Some(first) = self.oldest_loaded_seq() else { return };
-        self.rpc_request(
-            json!({"type": "get_events", "limit": 4000, "before_seq": first}),
-            Pending::GetEventsOlder,
-        );
+        self.rpc_request(json!({"type": "get_events", "limit": 4000, "before_seq": first}), Pending::GetEventsOlder);
     }
 
     pub fn refresh_orch(&mut self) {
@@ -1401,8 +1770,24 @@ impl NativeApp {
     }
 
     pub fn task_action(&mut self, verb: &str, task_id: &str) {
+        if verb == "diff" {
+            self.rpc_request(json!({"type": "task_diff", "task_id": task_id}), Pending::TaskDiff { id: task_id.to_string() });
+            return;
+        }
+        if verb == "apply" {
+            self.rpc_request(json!({"type": "task_apply", "task_id": task_id}), Pending::TaskApply);
+            return;
+        }
         let cmd = json!({"type": format!("task_{verb}"), "task_id": task_id});
         self.rpc_request(cmd, Pending::TaskAction { verb: verb.to_string() });
+    }
+
+    pub fn steer_task(&mut self, task_id: &str, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.rpc_request(json!({"type": "task_steer", "task_id": task_id, "text": text}), Pending::TaskSteer);
     }
 
     pub fn save_item_draft(&mut self, draft: ItemDraft) {
@@ -1426,20 +1811,24 @@ impl NativeApp {
             UiMsg::Record(v) => self.handle_record(v, ctx),
             UiMsg::Log { stream, line } => self.state.push_log(&stream, &line),
             UiMsg::Exit { pid, code, success } => {
-                if self.rpc.as_ref().map(|r| r.pid) == Some(pid) {
+                let was_current = self.rpc.as_ref().map(|r| r.pid) == Some(pid);
+                if was_current {
                     self.rpc = None;
-                }
-                self.pending.clear();
-                self.state.rpc_exit();
-                self.connecting = false;
-                if self.start_in_flight > 0 {
-                    self.start_in_flight = 0;
-                }
-                if !self.expecting_exit && code.is_some() && code != Some(0) {
-                    self.state.toast("warn", tv("Sidecar exited with code {code}", &[("code", &code.unwrap_or(0).to_string())]));
+                    self.pending.clear();
+                    self.state.rpc_exit();
+                    self.connecting = false;
+                    if self.start_in_flight > 0 {
+                        self.start_in_flight = 0;
+                    }
+                    if !self.expecting_exit && code.is_some() && code != Some(0) {
+                        self.state.toast("warn", tv("Sidecar exited with code {code}", &[("code", &code.unwrap_or(0).to_string())]));
+                    }
+                    self.expecting_exit = false;
+                    if let Some(next) = self.pending_rpc_start.take() {
+                        self.spawn_session_now(next.resume, ctx);
+                    }
                 }
                 let _ = success;
-                self.expecting_exit = false;
             }
             UiMsg::Cli(c) => self.handle_cli(c, ctx),
             UiMsg::FolderPicked(path) => {
@@ -1504,16 +1893,7 @@ impl NativeApp {
                         let models: Vec<String> = v
                             .get("models")
                             .and_then(|m| m.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|m| {
-                                        m.get("id")
-                                            .and_then(|x| x.as_str())
-                                            .or_else(|| m.as_str())
-                                            .map(str::to_string)
-                                    })
-                                    .collect()
-                            })
+                            .map(|arr| arr.iter().filter_map(|m| m.get("id").and_then(|x| x.as_str()).or_else(|| m.as_str()).map(str::to_string)).collect())
                             .unwrap_or_default();
                         let n = models.len();
                         d.models = models;
@@ -1578,7 +1958,7 @@ impl NativeApp {
                         // history + live events so the timeline stays chronological.
                         let mut all: Vec<Value> = Vec::with_capacity(older.len() + self.history_events.len() + self.state.events.len());
                         all.extend(older);
-                        all.extend(self.history_events.drain(..));
+                        all.append(&mut self.history_events);
                         self.history_events = all.clone();
                         all.extend(self.state.events.iter().cloned());
                         self.state.hydrate_window(&all, more);
@@ -1610,6 +1990,36 @@ impl NativeApp {
                     } else {
                         self.state.toast("error", tv("Policy mode change failed: {error}", &[("error", &err)]));
                     }
+                }
+            }
+            Pending::ClearTaint => {
+                if ok {
+                    self.state.tainted = false;
+                    self.state.taint_reason = None;
+                    self.state.toast("success", t("Taint cleared. Earlier untrusted content remains untrusted."));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Clear taint failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::ApprovalsList => {
+                self.persisted_approvals_loading = false;
+                if ok {
+                    self.persisted_approvals = data.get("grants").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    self.persisted_approvals_error = None;
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error").to_string();
+                    self.persisted_approvals_error = Some(err);
+                }
+            }
+            Pending::ApprovalRevoke => {
+                if ok {
+                    let removed = data.get("removed").and_then(|v| v.as_u64()).unwrap_or(0);
+                    self.state.toast("success", tv("Revoked {n} persisted grant(s).", &[("n", &removed.to_string())]));
+                    self.refresh_persisted_approvals();
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Approval revoke failed: {error}", &[("error", err)]));
                 }
             }
             Pending::Prompt => {}
@@ -1667,6 +2077,42 @@ impl NativeApp {
                         self.upsert_orch_task(task);
                     }
                     let _ = verb;
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task action failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::TaskDiff { id } => {
+                if ok {
+                    let diff = data.get("diff").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    self.task_diff = Some((id, diff));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task diff failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::TaskApply => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        self.upsert_orch_task(task);
+                    }
+                    self.state.toast("success", t("Task applied to the main workspace (changes are unstaged)."));
+                    self.refresh_changes(ctx);
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task apply failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::TaskSteer => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        self.upsert_orch_task(task);
+                    }
+                    self.task_steer = None;
+                    self.state.toast("success", t("Steering instruction queued."));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task steer failed: {error}", &[("error", err)]));
                 }
             }
             Pending::ItemSave { editing_id } => {
@@ -1761,12 +2207,17 @@ impl NativeApp {
                     Ok(v) => {
                         self.skills.installed = v.get("skills").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         // Listing also refreshes the catalog search results (installed first).
-                        self.skills.results = self.skills.installed.iter().map(|s| {
-                            let mut o = s.clone();
-                            o["source"] = json!("installed");
-                            o["installed"] = json!(true);
-                            o
-                        }).collect();
+                        self.skills.results = self
+                            .skills
+                            .installed
+                            .iter()
+                            .map(|s| {
+                                let mut o = s.clone();
+                                o["source"] = json!("installed");
+                                o["installed"] = json!(true);
+                                o
+                            })
+                            .collect();
                         self.skills.error = None;
                     }
                     Err(e) => self.skills.error = Some(e),
@@ -2002,10 +2453,7 @@ impl NativeApp {
             let q = query.clone();
             rpc::spawn_work(&ctx, tx.clone(), move || {
                 let (syms, indexed) = sidx.search(&q, 40);
-                let mut list: Vec<Value> = syms
-                    .iter()
-                    .map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col}))
-                    .collect();
+                let mut list: Vec<Value> = syms.iter().map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col})).collect();
                 rank_symbol_hits(&mut list, &q);
                 CliResult::SymbolSearch { seq, query: q, result: Ok(json!({"symbols": list, "indexed": indexed})) }
             });
@@ -2039,13 +2487,11 @@ impl NativeApp {
         self.changes.loading_since = Some(Instant::now());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        rpc::spawn_work(&ctx, tx, move || {
-            CliResult::GitDiff { scope: scope.clone(), result: Ok(crate::diff::git_diff_in(&root, Some(&scope))) }
-        });
+        rpc::spawn_work(&ctx, tx, move || CliResult::GitDiff { scope: scope.clone(), result: Ok(crate::diff::git_diff_in(&root, Some(&scope))) });
     }
 
     /// Clear a Changes request that never reported back (worker panicked or hung).
-    /// Polled every frame via `poll_terminal`, which `ui::draw` calls unconditionally.
+    /// Polled every frame via `pump`, which `ui::draw` calls unconditionally.
     pub fn check_changes_timeout(&mut self) {
         if !self.changes.loading || self.changes.pending {
             return;
@@ -2181,11 +2627,7 @@ impl NativeApp {
     }
 
     pub fn debug_launch(&mut self) {
-        let root = self
-            .root_path
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let root = self.root_path.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
         let program = self.debug_program.trim().to_string();
         if program.is_empty() {
             self.debug_error = Some(t("Program is required"));
@@ -2263,7 +2705,11 @@ impl NativeApp {
         }
         let cond = cond.and_then(|c| {
             let c = c.trim().to_string();
-            if c.is_empty() { None } else { Some(c) }
+            if c.is_empty() {
+                None
+            } else {
+                Some(c)
+            }
         });
         if let Some(b) = self.debug_bps.iter_mut().find(|b| b.path == path && b.line == line) {
             b.condition = cond;
@@ -2293,93 +2739,123 @@ impl NativeApp {
         self.debug.set_watch(cleaned);
     }
 
-    // ------------------------------------------------------------------ terminal
+    // ------------------------------------------------------------------ per-frame pump
 
-    pub fn terminal_toggle(&mut self) {
-        // A terminal editor tab exists → flip focus between it and the chat (VS Code style).
-        if self.tabs.iter().any(|t| t.kind == TabKind::Terminal) {
-            if self.active_tab == "terminal" {
-                self.active_tab = "agent".into();
-            } else {
-                self.set_active_tab("terminal");
-            }
-            return;
-        }
-        // Otherwise toggle the terminal dock at the bottom of the right panel.
-        self.terminal_open = !self.terminal_open;
-        if self.terminal_open {
-            self.right_open = true;
-            self.ensure_terminal_running();
-        }
-        self.save_settings();
+    /// Called once per frame from `ui::draw`: reaps a stuck Changes spinner and
+    /// force-kills a sidecar that ignored the shutdown grace period.
+    pub fn pump(&mut self) {
+        self.check_changes_timeout();
+        self.check_pending_rpc_shutdown();
     }
 
-    /// Open (or focus) the terminal as a full editor tab. The dock is hidden
-    /// while the tab is active so the terminal is rendered only once.
-    pub fn open_terminal_tab(&mut self) {
-        if !self.tabs.iter().any(|t| t.kind == TabKind::Terminal) {
-            self.tabs.push(Tab { id: "terminal".into(), kind: TabKind::Terminal, title: "Terminal".into(), path: None });
-        }
-        if self.terminal_open {
-            self.terminal_open = false;
-            self.save_settings();
-        }
-        self.ensure_terminal_running();
-        self.active_tab = "terminal".into();
-    }
+    // ------------------------------------------------------------------ external terminal / run menu
 
-    pub fn ensure_terminal_running(&mut self) {
-        let running = self.terminal.shared.lock().map(|s| s.running).unwrap_or(false);
-        if !running && self.root_path.is_some() {
-            self.terminal_start();
-        }
-    }
-
-    pub fn terminal_start(&mut self) {
+    /// `Run → Open external terminal`: open a new terminal window at the workspace folder
+    /// (Windows: PowerShell `-NoExit`, fallback `cmd.exe /K`; macOS: Terminal.app; Unix:
+    /// `$TERMINAL` / `x-terminal-emulator` / `gnome-terminal` / `konsole` / `xterm`).
+    pub fn open_external_terminal(&mut self) {
         let Some(root) = self.root_path.clone() else {
-            self.terminal_error = Some(t("Open a workspace first — the terminal starts in the workspace folder."));
+            self.state.toast("warn", t("Open a workspace folder first"));
             return;
         };
-        self.terminal_error = None;
-        if let Err(e) = self.terminal.start(&root, None, None) {
-            self.terminal_error = Some(e.clone());
+        let ws = display_path(&root);
+        if let Err(e) = open_terminal_with_command(&ws, None) {
             self.state.toast("error", tv("Terminal failed to start: {error}", &[("error", &e)]));
         }
     }
 
-    pub fn terminal_submit(&mut self) {
-        let line = self.terminal_input.trim_end().to_string();
-        if line.is_empty() {
+    /// `Run → Compile / Run / Test`: detect the workspace project type (see
+    /// [`project_command`]) and run its command in a new external terminal window opened
+    /// at the workspace folder.
+    pub fn run_project_action(&mut self, action: ProjectAction) {
+        let Some(root) = self.root_path.clone() else {
+            self.state.toast("warn", t("Open a workspace folder first"));
             return;
-        }
-        let running = self.terminal.shared.lock().unwrap().running;
-        if !running {
-            self.terminal_start();
-            if self.terminal_error.is_some() {
-                return;
+        };
+        match project_command(&root, action) {
+            Ok(cmd) => {
+                let ws = display_path(&root);
+                if let Err(e) = open_terminal_with_command(&ws, Some(&cmd)) {
+                    self.state.toast("error", tv("Terminal failed to start: {error}", &[("error", &e)]));
+                }
             }
+            Err(key) => self.state.toast("warn", t(key)),
         }
-        if let Err(e) = self.terminal.write(&format!("{line}\n")) {
-            self.terminal_error = Some(e);
-            return;
-        }
-        self.terminal_history.push(line);
-        self.terminal_hist_idx = None;
-        self.terminal_input.clear();
     }
 
-    pub fn poll_terminal(&mut self) -> bool {
-        // `ui::draw` calls this once per frame; use it to reap a stuck Changes spinner.
-        self.check_changes_timeout();
-        let s = self.terminal.shared.lock().unwrap();
-        if s.seq != self.terminal_seq_seen || s.output.len() != self.terminal_output.len() {
-            self.terminal_seq_seen = s.seq;
-            self.terminal_output = s.output.clone();
-            self.terminal_error = None;
+    // ------------------------------------------------------------------ agent memory
+
+    /// Path of the workspace agent memory file (`<workspace>/.tessera/MEMORY.md`).
+    pub fn memory_path(&self) -> Option<PathBuf> {
+        if !self.state.workspace.is_empty() {
+            return Some(PathBuf::from(&self.state.workspace).join(".tessera").join("MEMORY.md"));
         }
-        // Always report whether the shell is alive: the caller keeps a light repaint timer
-        // running while it is, so output that arrives asynchronously shows up promptly.
-        s.running
+        self.root_path.as_ref().map(|r| r.join(".tessera").join("MEMORY.md"))
+    }
+
+    /// Read `<workspace>/.tessera/MEMORY.md` into `memory_text` (a missing file is an
+    /// empty memory, not an error).
+    pub fn load_memory(&mut self) {
+        self.memory_error = None;
+        let Some(path) = self.memory_path() else {
+            self.memory_text.clear();
+            self.memory_loaded = false;
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                self.memory_text = text;
+                self.memory_loaded = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.memory_text.clear();
+                self.memory_loaded = true;
+            }
+            Err(e) => {
+                self.memory_loaded = false;
+                self.memory_error = Some(format!("{e}"));
+            }
+        }
+    }
+
+    /// Write `memory_text` back to `<workspace>/.tessera/MEMORY.md`, creating the
+    /// `.tessera` directory when needed. Toasts the outcome.
+    pub fn save_memory(&mut self) {
+        let Some(path) = self.memory_path() else {
+            self.state.toast("warn", t("Open a workspace folder first"));
+            return;
+        };
+        let res = (|| -> Result<(), String> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, self.memory_text.as_bytes()).map_err(|e| e.to_string())
+        })();
+        match res {
+            Ok(()) => {
+                self.memory_error = None;
+                self.memory_loaded = true;
+                self.state.toast("success", t("Memory saved"));
+            }
+            Err(e) => {
+                self.memory_error = Some(e.clone());
+                self.state.toast("error", tv("Save failed: {error}", &[("error", &e)]));
+            }
+        }
+    }
+
+    fn check_pending_rpc_shutdown(&mut self) {
+        let Some(pending) = self.pending_rpc_start.as_ref() else { return };
+        if pending.force_killed || pending.since.elapsed() < std::time::Duration::from_secs(8) {
+            return;
+        }
+        let pid = self.rpc.as_ref().map(|r| r.pid);
+        if let Some(pid) = pid {
+            rpc::terminate_process_tree(pid);
+        }
+        if let Some(pending) = self.pending_rpc_start.as_mut() {
+            pending.force_killed = true;
+        }
     }
 
     /// Copy text to the system clipboard (through egui's clipboard integration).
@@ -2389,6 +2865,136 @@ impl NativeApp {
         }
         ctx.copy_text(text.to_string());
         self.state.toast("info", tv("Copied {text}", &[("text", text)]));
+    }
+}
+
+/// Command run by `Run → Compile / Run / Test` for the project detected in `root`:
+/// - `Cargo.toml` → `cargo build` / `cargo run` / `cargo test`
+/// - `package.json` → `npm run build` / `npm start` / `npm test`
+/// - `CMakeLists.txt` → `cmake --build build` for Build and Run, `ctest --test-dir build` for Test
+/// - `main.py` / `pyproject.toml` → Build: no build command (toast); Run: `python main.py`
+///   (only when `main.py` exists, otherwise toast); Test: `pytest`
+///
+/// Returns `Err(i18n_key)` when the project type is unknown or has no command for the
+/// requested action (the caller shows it as a warning toast).
+pub fn project_command(root: &Path, action: ProjectAction) -> Result<String, &'static str> {
+    let has = |name: &str| root.join(name).is_file();
+    if has("Cargo.toml") {
+        return Ok(match action {
+            ProjectAction::Build => "cargo build",
+            ProjectAction::Run => "cargo run",
+            ProjectAction::Test => "cargo test",
+        }
+        .to_string());
+    }
+    if has("package.json") {
+        return Ok(match action {
+            ProjectAction::Build => "npm run build",
+            ProjectAction::Run => "npm start",
+            ProjectAction::Test => "npm test",
+        }
+        .to_string());
+    }
+    if has("CMakeLists.txt") {
+        return Ok(match action {
+            ProjectAction::Build | ProjectAction::Run => "cmake --build build",
+            ProjectAction::Test => "ctest --test-dir build",
+        }
+        .to_string());
+    }
+    if has("main.py") || has("pyproject.toml") {
+        return match action {
+            ProjectAction::Build => Err("No build command for this project"),
+            ProjectAction::Run if has("main.py") => Ok("python main.py".to_string()),
+            ProjectAction::Run => Err("No run command for this project"),
+            ProjectAction::Test => Ok("pytest".to_string()),
+        };
+    }
+    Err("No project type detected")
+}
+
+/// Open a new external terminal window at `ws`, optionally running `command` in it.
+///
+/// - Windows: `powershell.exe -NoExit -Command "Set-Location -LiteralPath '<ws>'; <cmd>"`
+///   in a new console (`CREATE_NEW_CONSOLE`), falling back to `cmd.exe /K "cd /d <ws> && <cmd>"`.
+/// - macOS: `open -a Terminal <ws>` (or `osascript` telling Terminal to `do script` the command).
+/// - Unix: `$TERMINAL`, `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xterm`.
+pub fn open_terminal_with_command(ws: &str, command: Option<&str>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let script = match command {
+            Some(cmd) => format!("Set-Location -LiteralPath '{}'; {cmd}", ws.replace('\'', "''")),
+            None => format!("Set-Location -LiteralPath '{}'", ws.replace('\'', "''")),
+        };
+        let mut ps = std::process::Command::new("powershell.exe");
+        ps.args(["-NoExit", "-Command", &script]).creation_flags(CREATE_NEW_CONSOLE);
+        if ps.spawn().is_ok() {
+            return Ok(());
+        }
+        let mut line = format!("cd /d \"{ws}\"");
+        if let Some(cmd) = command {
+            line.push_str(" && ");
+            line.push_str(cmd);
+        }
+        let mut c = std::process::Command::new("cmd.exe");
+        c.args(["/K", &line]).creation_flags(CREATE_NEW_CONSOLE);
+        c.spawn().map(|_| ()).map_err(|e| format!("cmd.exe: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match command {
+            None => std::process::Command::new("open").args(["-a", "Terminal", ws]).spawn().map(|_| ()).map_err(|e| format!("open: {e}")),
+            Some(cmd) => {
+                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                let script = format!("cd \"{}\" && {}", esc(ws), esc(cmd));
+                std::process::Command::new("osascript")
+                    .args(["-e", &format!("tell application \"Terminal\" to do script \"{script}\"")])
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("osascript: {e}"))
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let q = |s: &str| s.replace('\'', "'\\''");
+        let shell_cmd = match command {
+            Some(cmd) => format!("cd '{}' && {cmd}; exec sh", q(ws)),
+            None => format!("cd '{}' && exec sh", q(ws)),
+        };
+        let inner = match command {
+            Some(cmd) => format!("{cmd}; exec sh"),
+            None => "exec sh".to_string(),
+        };
+        let mut attempts: Vec<std::process::Command> = Vec::new();
+        if let Ok(term) = std::env::var("TERMINAL") {
+            let term = term.trim().to_string();
+            if !term.is_empty() {
+                let mut c = std::process::Command::new(term);
+                c.args(["-e", "sh", "-c", &shell_cmd]);
+                attempts.push(c);
+            }
+        }
+        for (bin, args) in [
+            ("x-terminal-emulator", vec!["-e".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd.clone()]),
+            ("gnome-terminal", vec!["--working-directory".to_string(), ws.to_string(), "--".to_string(), "sh".to_string(), "-c".to_string(), inner.clone()]),
+            ("konsole", vec!["--workdir".to_string(), ws.to_string(), "-e".to_string(), "sh".to_string(), "-c".to_string(), inner.clone()]),
+            ("xterm", vec!["-e".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd.clone()]),
+        ] {
+            let mut c = std::process::Command::new(bin);
+            c.args(&args);
+            attempts.push(c);
+        }
+        let mut last = String::from("no terminal emulator found (set $TERMINAL)");
+        for mut c in attempts {
+            match c.spawn() {
+                Ok(_) => return Ok(()),
+                Err(e) => last = format!("{e}"),
+            }
+        }
+        Err(last)
     }
 }
 
@@ -2501,5 +3107,81 @@ mod search_rank_tests {
         rank_symbol_hits(&mut hits, "mail");
         let order: Vec<&str> = hits.iter().map(|v| v["name"].as_str().unwrap()).collect();
         assert_eq!(order, vec!["mail", "mailer", "handle_mail"]);
+    }
+}
+
+#[cfg(test)]
+mod round31_tests {
+    use super::*;
+
+    #[test]
+    fn left_view_keys_round_trip_and_legacy_changes_maps_to_source_control() {
+        for v in [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory] {
+            assert_eq!(LeftView::from_key(v.key()), v);
+        }
+        assert_eq!(LeftView::SourceControl.key(), "source_control");
+        assert_eq!(LeftView::from_key("changes"), LeftView::SourceControl, "round-30 persisted `changes` maps to Source Control");
+        assert_eq!(LeftView::from_key(" CHANGES "), LeftView::SourceControl);
+        assert_eq!(LeftView::from_key("items"), LeftView::Items);
+        assert_eq!(LeftView::from_key("memory"), LeftView::Memory);
+        assert_eq!(LeftView::from_key("nonsense"), LeftView::Skills);
+        assert_eq!(LeftView::default(), LeftView::Skills);
+        assert_eq!(LeftView::Memory.label_key(), "Memory");
+        assert_eq!(LeftView::SourceControl.label_key(), "Source Control");
+    }
+
+    #[test]
+    fn project_command_detects_common_project_types() {
+        let tmp = |tag: &str| {
+            let d = std::env::temp_dir().join(format!("tessera_native_proj_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        // Unknown project type.
+        let empty = tmp("empty");
+        assert_eq!(project_command(&empty, ProjectAction::Build), Err("No project type detected"));
+        assert_eq!(project_command(&empty, ProjectAction::Run), Err("No project type detected"));
+        let _ = std::fs::remove_dir_all(&empty);
+
+        // Cargo.toml.
+        let rust = tmp("rust");
+        std::fs::write(rust.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert_eq!(project_command(&rust, ProjectAction::Build).as_deref(), Ok("cargo build"));
+        assert_eq!(project_command(&rust, ProjectAction::Run).as_deref(), Ok("cargo run"));
+        assert_eq!(project_command(&rust, ProjectAction::Test).as_deref(), Ok("cargo test"));
+        let _ = std::fs::remove_dir_all(&rust);
+
+        // package.json.
+        let node = tmp("node");
+        std::fs::write(node.join("package.json"), "{}").unwrap();
+        assert_eq!(project_command(&node, ProjectAction::Build).as_deref(), Ok("npm run build"));
+        assert_eq!(project_command(&node, ProjectAction::Run).as_deref(), Ok("npm start"));
+        assert_eq!(project_command(&node, ProjectAction::Test).as_deref(), Ok("npm test"));
+        let _ = std::fs::remove_dir_all(&node);
+
+        // CMakeLists.txt.
+        let cmake = tmp("cmake");
+        std::fs::write(cmake.join("CMakeLists.txt"), "project(x)\n").unwrap();
+        assert_eq!(project_command(&cmake, ProjectAction::Build).as_deref(), Ok("cmake --build build"));
+        assert_eq!(project_command(&cmake, ProjectAction::Run).as_deref(), Ok("cmake --build build"));
+        assert_eq!(project_command(&cmake, ProjectAction::Test).as_deref(), Ok("ctest --test-dir build"));
+        let _ = std::fs::remove_dir_all(&cmake);
+
+        // main.py only.
+        let py = tmp("py_main");
+        std::fs::write(py.join("main.py"), "print('hi')\n").unwrap();
+        assert_eq!(project_command(&py, ProjectAction::Build), Err("No build command for this project"));
+        assert_eq!(project_command(&py, ProjectAction::Run).as_deref(), Ok("python main.py"));
+        assert_eq!(project_command(&py, ProjectAction::Test).as_deref(), Ok("pytest"));
+        let _ = std::fs::remove_dir_all(&py);
+
+        // pyproject.toml without main.py.
+        let pyproj = tmp("py_pyproject");
+        std::fs::write(pyproj.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+        assert_eq!(project_command(&pyproj, ProjectAction::Build), Err("No build command for this project"));
+        assert_eq!(project_command(&pyproj, ProjectAction::Run), Err("No run command for this project"));
+        assert_eq!(project_command(&pyproj, ProjectAction::Test).as_deref(), Ok("pytest"));
+        let _ = std::fs::remove_dir_all(&pyproj);
     }
 }

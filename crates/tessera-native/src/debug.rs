@@ -183,21 +183,11 @@ fn debug_is_exit_error(e: &str) -> bool {
 
 /// Stop summary shaped for the Debug panel: like `tessera_dap::describe_stop`
 /// but `frames` is the full frame array (not a count) and `frame` is its top.
-async fn debug_stop_info(
-    client: &tessera_dap::DapClient,
-    stop: &tessera_dap::StoppedEvent,
-    fallback_thread: i64,
-) -> Value {
+async fn debug_stop_info(client: &tessera_dap::DapClient, stop: &tessera_dap::StoppedEvent, fallback_thread: i64) -> Value {
     let thread_id = stop.thread_id.unwrap_or(fallback_thread);
     let mut info = tessera_dap::describe_stop(client, stop, DEBUG_MAX_VARS).await;
     info["thread_id"] = json!(thread_id);
-    let frames: Vec<Value> = client
-        .stack_trace(thread_id)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .map(debug_frame_json)
-        .collect();
+    let frames: Vec<Value> = client.stack_trace(thread_id).await.unwrap_or_default().iter().map(debug_frame_json).collect();
     if let Some(top) = frames.first() {
         info["frame"] = top.clone();
     }
@@ -208,15 +198,8 @@ async fn debug_stop_info(
 /// Locals from the "Locals" scope (or the first scope) of `frame_id`.
 async fn debug_locals(client: &tessera_dap::DapClient, frame_id: i64) -> Result<Vec<Value>, String> {
     let scopes = client.scopes(frame_id).await?;
-    let scope = scopes
-        .iter()
-        .find(|s| {
-            s.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| n.eq_ignore_ascii_case("locals"))
-                .unwrap_or(false)
-        })
-        .or_else(|| scopes.first());
+    let scope =
+        scopes.iter().find(|s| s.get("name").and_then(|n| n.as_str()).map(|n| n.eq_ignore_ascii_case("locals")).unwrap_or(false)).or_else(|| scopes.first());
     let Some(reference) = scope.and_then(|s| s.get("variablesReference")).and_then(|v| v.as_i64()) else {
         return Ok(Vec::new());
     };
@@ -259,11 +242,7 @@ fn debug_breakpoint_items(bps: &[(String, u32, Option<String>)]) -> Vec<Value> {
 /// Push the full breakpoint set to `sess`'s adapter: clears files that no
 /// longer have breakpoints, groups the rest by resolved path, sends
 /// `setBreakpoints` with conditions, and records verified flags.
-async fn debug_apply_breakpoints(
-    sess: &mut DebugSession,
-    root: &Path,
-    bps: &[(String, u32, Option<String>)],
-) -> Result<Value, String> {
+async fn debug_apply_breakpoints(sess: &mut DebugSession, root: &Path, bps: &[(String, u32, Option<String>)]) -> Result<Value, String> {
     let total = bps.len();
     let mut items = debug_breakpoint_items(bps);
     let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
@@ -281,17 +260,10 @@ async fn debug_apply_breakpoints(
     }
     let mut verified: u64 = 0;
     for (abs, idxs) in &groups {
-        let specs: Vec<tessera_dap::BreakpointSpec> = idxs
-            .iter()
-            .map(|&i| breakpoint_spec(bps[i].1, bps[i].2.as_deref()))
-            .collect();
+        let specs: Vec<tessera_dap::BreakpointSpec> = idxs.iter().map(|&i| breakpoint_spec(bps[i].1, bps[i].2.as_deref())).collect();
         let res = sess.client.set_breakpoints_specs(abs, &specs).await?;
         for (j, &i) in idxs.iter().enumerate() {
-            let ok = res
-                .get(j)
-                .and_then(|b| b.get("verified"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let ok = res.get(j).and_then(|b| b.get("verified")).and_then(|v| v.as_bool()).unwrap_or(false);
             items[i]["verified"] = json!(ok);
             if ok {
                 verified += 1;
@@ -335,11 +307,8 @@ async fn launch_impl(reg: &mut DebugRegistry, root: &Path, params: DebugLaunchPa
     // Adapter precedence: explicit `adapter` > TESSERA_DAP_ADAPTER > by extension.
     let (adapter_prog, adapter_args) = match params.adapter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(a) => tessera_dap::split_command_line(a),
-        None => tessera_dap::adapter_command(&program_path).ok_or_else(|| {
-            format!(
-                "no debug adapter configured for `{program_raw}` (install debugpy for Python or lldb-dap, or set TESSERA_DAP_ADAPTER)"
-            )
-        })?,
+        None => tessera_dap::adapter_command(&program_path)
+            .ok_or_else(|| format!("no debug adapter configured for `{program_raw}` (install debugpy for Python or lldb-dap, or set TESSERA_DAP_ADAPTER)"))?,
     };
     if adapter_prog.trim().is_empty() {
         return Err("empty debug adapter command".into());
@@ -355,9 +324,7 @@ async fn launch_impl(reg: &mut DebugRegistry, root: &Path, params: DebugLaunchPa
     }
     let run: Result<(Value, Vec<PathBuf>, Launched), String> = async {
         client.initialize("tessera", &adapter_id, Some(&cwd_path)).await?;
-        let pending = client
-            .launch_begin(&program_path, &params.args, &cwd_path, Some(params.stop_on_entry))
-            .await?;
+        let pending = client.launch_begin(&program_path, &params.args, &cwd_path, Some(params.stop_on_entry)).await?;
 
         // Group breakpoints by resolved file path; keep the caller's order and
         // raw path strings in the items list so the UI can match them.
@@ -373,17 +340,11 @@ async fn launch_impl(reg: &mut DebugRegistry, root: &Path, params: DebugLaunchPa
         }
         let mut verified: u64 = 0;
         for (abs, idxs) in &groups {
-            let specs: Vec<tessera_dap::BreakpointSpec> = idxs
-                .iter()
-                .map(|&i| breakpoint_spec(params.breakpoints[i].1, params.breakpoints[i].2.as_deref()))
-                .collect();
+            let specs: Vec<tessera_dap::BreakpointSpec> =
+                idxs.iter().map(|&i| breakpoint_spec(params.breakpoints[i].1, params.breakpoints[i].2.as_deref())).collect();
             let res = client.set_breakpoints_specs(abs, &specs).await?;
             for (j, &i) in idxs.iter().enumerate() {
-                let ok = res
-                    .get(j)
-                    .and_then(|b| b.get("verified"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let ok = res.get(j).and_then(|b| b.get("verified")).and_then(|v| v.as_bool()).unwrap_or(false);
                 items[i]["verified"] = json!(ok);
                 if ok {
                     verified += 1;
@@ -510,9 +471,7 @@ async fn action_impl(
         Some(id) => id.to_string(),
         None => reg.active.clone().ok_or_else(|| "no active debug session".to_string())?,
     };
-    let idx = reg
-        .index_of(&target_id)
-        .ok_or_else(|| format!("unknown debug session `{target_id}`"))?;
+    let idx = reg.index_of(&target_id).ok_or_else(|| format!("unknown debug session `{target_id}`"))?;
     let watch = reg.watch.clone();
     let base: Result<Value, String> = {
         let sess = &mut reg.sessions[idx];
@@ -534,10 +493,7 @@ async fn action_impl(
             },
             "stack" => {
                 if sess.state != "stopped" {
-                    Err(format!(
-                        "cannot read the call stack while the debuggee is {}; pause or stop it first",
-                        sess.state
-                    ))
+                    Err(format!("cannot read the call stack while the debuggee is {}; pause or stop it first", sess.state))
                 } else {
                     let tid = thread_id.unwrap_or(sess.thread_id);
                     match sess.client.stack_trace(tid).await {
@@ -552,10 +508,7 @@ async fn action_impl(
             }
             "locals" => {
                 if sess.state != "stopped" {
-                    Err(format!(
-                        "cannot read variables while the debuggee is {}; pause or stop it first",
-                        sess.state
-                    ))
+                    Err(format!("cannot read variables while the debuggee is {}; pause or stop it first", sess.state))
                 } else {
                     let fid = frame_id.unwrap_or(sess.frame_id);
                     if fid <= 0 {
@@ -687,9 +640,9 @@ async fn action_impl(
                     }
                 }
             }
-            other => Err(format!(
-                "unknown debug action `{other}` (expected continue|next|step_in|step_out|pause|stack|locals|eval|threads|terminate|status|select)"
-            )),
+            other => {
+                Err(format!("unknown debug action `{other}` (expected continue|next|step_in|step_out|pause|stack|locals|eval|threads|terminate|status|select)"))
+            }
         }
     };
     let out = base?;
@@ -723,9 +676,7 @@ async fn set_breakpoints_impl(
         Some(id) => id.to_string(),
         None => reg.active.clone().ok_or_else(|| "no active debug session".to_string())?,
     };
-    let idx = reg
-        .index_of(&target)
-        .ok_or_else(|| format!("unknown debug session `{target}`"))?;
+    let idx = reg.index_of(&target).ok_or_else(|| format!("unknown debug session `{target}`"))?;
     {
         let sess = &mut reg.sessions[idx];
         debug_apply_breakpoints(sess, root, bps).await?;
@@ -796,9 +747,7 @@ impl DebugBridge {
                         DebugRequest::Action { action, expression, frame_id, thread_id, session_id } => {
                             action_impl(&mut reg, session_id.as_deref(), &action, expression.as_deref(), frame_id, thread_id, None).await
                         }
-                        DebugRequest::SetBreakpoints { root, session_id, bps } => {
-                            set_breakpoints_impl(&mut reg, &root, session_id.as_deref(), &bps).await
-                        }
+                        DebugRequest::SetBreakpoints { root, session_id, bps } => set_breakpoints_impl(&mut reg, &root, session_id.as_deref(), &bps).await,
                         DebugRequest::SetWatch { exprs } => {
                             reg.watch = exprs;
                             Ok(state_json(&reg))
@@ -960,7 +909,11 @@ mod tests {
         assert_eq!(snap.state["state"], "stopped", "{}", snap.state);
         assert_eq!(snap.state["stopped"]["frame"]["line"], 12);
         assert_eq!(snap.state["frames"][0]["name"], "main");
-        assert!(snap.state["locals"].as_array().unwrap().iter().any(|v| v["name"] == "x" && v["value"].as_str().unwrap_or("").contains("42")), "{}", snap.state["locals"]);
+        assert!(
+            snap.state["locals"].as_array().unwrap().iter().any(|v| v["name"] == "x" && v["value"].as_str().unwrap_or("").contains("42")),
+            "{}",
+            snap.state["locals"]
+        );
         // Watch expression was evaluated at the stop.
         let wr = snap.state["watch_results"].as_array().unwrap();
         assert_eq!(wr[0]["expression"], "x+1");
@@ -996,5 +949,4 @@ mod tests {
         assert_eq!(snap.state["state"], "idle");
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

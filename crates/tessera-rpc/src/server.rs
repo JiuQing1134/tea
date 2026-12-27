@@ -1,12 +1,11 @@
 use crate::protocol::{CommandFrame, RpcCommand, RpcOut};
 use std::collections::HashMap;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tessera_core::{
-    ApprovalDecision, ApprovalHandler, ApprovalRequest, DeltaHook, RunConfig, RunOutcome, Runner,
-};
+use tessera_core::{ApprovalDecision, ApprovalHandler, ApprovalRequest, DeltaHook, RunConfig, RunOutcome, Runner};
 use tessera_llm::provider::Provider;
 use tessera_orchestrator::{Orchestrator, OrchestratorConfig, OrchestratorEvent, TaskApprovalHandler};
 use tessera_policy::{PolicyEngine, PolicyMode, Rule};
@@ -19,6 +18,10 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub struct RpcConfig {
     pub workspace: PathBuf,
+    /// Owner-private configuration directory containing `approvals.toml`.
+    /// Kept explicit so tests and embedded hosts never touch the user's real
+    /// settings.
+    pub config_dir: PathBuf,
     pub provider_name: String,
     pub policy_mode: PolicyMode,
     pub run_cfg: RunConfig,
@@ -60,20 +63,12 @@ fn outcome_label(outcome: &RunOutcome) -> &'static str {
     }
 }
 
-fn drain_events(
-    log: &Arc<Mutex<EventLog>>,
-    sent_seq: &mut u64,
-    out_tx: &mpsc::UnboundedSender<RpcOut>,
-) {
+fn drain_events(log: &Arc<Mutex<EventLog>>, sent_seq: &mut u64, out_tx: &mpsc::UnboundedSender<RpcOut>) {
     let events: Vec<Event> = {
         let Ok(log) = log.lock() else {
             return;
         };
-        log.events()
-            .iter()
-            .filter(|e| e.seq > *sent_seq)
-            .cloned()
-            .collect()
+        log.events().iter().filter(|e| e.seq > *sent_seq).cloned().collect()
     };
     for ev in events {
         *sent_seq = ev.seq;
@@ -110,17 +105,13 @@ impl ApprovalHandler for RpcApprovalHandler {
         };
         if self.out_tx.send(out).is_err() {
             self.pending.lock().unwrap().remove(&id);
-            return ApprovalDecision::Deny {
-                feedback: Some("client disconnected".into()),
-            };
+            return ApprovalDecision::Deny { feedback: Some("client disconnected".into()) };
         }
         match tokio::time::timeout(Duration::from_secs(300), rx).await {
             Ok(Ok(dec)) => dec,
             _ => {
                 self.pending.lock().unwrap().remove(&id);
-                ApprovalDecision::Deny {
-                    feedback: Some("approval timed out or client disconnected (fail-closed)".into()),
-                }
+                ApprovalDecision::Deny { feedback: Some("approval timed out or client disconnected (fail-closed)".into()) }
             }
         }
     }
@@ -155,17 +146,13 @@ impl TaskApprovalHandler for RpcTaskApprovalHandler {
         };
         if self.out_tx.send(out).is_err() {
             self.pending.lock().unwrap().remove(&id);
-            return ApprovalDecision::Deny {
-                feedback: Some("client disconnected".into()),
-            };
+            return ApprovalDecision::Deny { feedback: Some("client disconnected".into()) };
         }
         match tokio::time::timeout(Duration::from_secs(300), rx).await {
             Ok(Ok(dec)) => dec,
             _ => {
                 self.pending.lock().unwrap().remove(&id);
-                ApprovalDecision::Deny {
-                    feedback: Some("approval timed out or client disconnected (fail-closed)".into()),
-                }
+                ApprovalDecision::Deny { feedback: Some("approval timed out or client disconnected (fail-closed)".into()) }
             }
         }
     }
@@ -184,13 +171,47 @@ pub struct RpcServer {
     orchestrator: Orchestrator,
 }
 
+fn taint_state(log: &EventLog) -> Option<String> {
+    if log.write_error().is_some() {
+        return Some("event log is not durable; fail closed because taint state cannot be verified".to_string());
+    }
+    log.events().iter().rev().find(|event| event.kind == "taint/raised" || event.kind == "taint/cleared").and_then(|event| {
+        (event.kind == "taint/raised").then(|| {
+            event.data.get("reason").or_else(|| event.data.get("source")).and_then(|value| value.as_str()).unwrap_or("untrusted external content").to_string()
+        })
+    })
+}
+
+fn policy_rules_with_current_grants(config: &RpcConfig) -> Result<Vec<Rule>, String> {
+    let mut rules = config.policy_rules.clone();
+    // Persisted grants are the only exact Allow rules whose reason is emitted
+    // by the host's FileGrantSink. User/project config rules remain untouched.
+    rules.retain(|rule| !rule.reason.as_deref().is_some_and(|reason| reason.starts_with("persisted grant")));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0);
+    let workspace = tessera_config::normalize_workspace(&config.workspace);
+    let grants = tessera_config::load_grants_checked(&config.config_dir).map_err(|error| format!("cannot read persisted approvals: {error}"))?;
+    for grant in grants {
+        if tessera_config::normalize_workspace(Path::new(&grant.workspace)) != workspace
+            || grant.action.trim().is_empty()
+            || grant.resource.is_empty()
+            || grant.is_expired(now)
+        {
+            continue;
+        }
+        rules.push(Rule {
+            action: grant.action.clone(),
+            resource: grant.resource.clone(),
+            effect: tessera_policy::Effect::Allow,
+            scope: tessera_policy::Scope::User,
+            reason: Some(format!("persisted grant ({} {})", grant.tool, grant.created_at)),
+            exact: true,
+        });
+    }
+    Ok(rules)
+}
+
 impl RpcServer {
-    pub fn new(
-        config: RpcConfig,
-        provider: Arc<dyn Provider>,
-        registry: Arc<ToolRegistry>,
-        log: Arc<Mutex<EventLog>>,
-    ) -> Self {
+    pub fn new(config: RpcConfig, provider: Arc<dyn Provider>, registry: Arc<ToolRegistry>, log: Arc<Mutex<EventLog>>) -> Self {
         let artifacts = config.workspace.join(".tessera/artifacts");
         let mut ctx = ToolCtx::new(&config.workspace, &artifacts);
         ctx.verify_commands = config.verify_commands.clone();
@@ -201,58 +222,29 @@ impl RpcServer {
         // registry so the child tool list can exclude `subagent` itself.
         let registry = match (&config.subagent, registry.get("subagent")) {
             (Some(sa), None) => {
-                let child_tools: Vec<Arc<dyn tessera_tools::tool::Tool>> = registry
-                    .tools()
-                    .into_iter()
-                    .filter(|t| t.spec().name != "subagent")
-                    .collect();
+                let child_tools: Vec<Arc<dyn tessera_tools::tool::Tool>> = registry.tools().into_iter().filter(|t| t.spec().name != "subagent").collect();
                 let mut reg = tessera_tools::tool::ToolRegistry::new();
                 for t in registry.tools() {
                     reg.register(t);
                 }
-                let model = config
-                    .run_cfg
-                    .role_models
-                    .subagent
-                    .clone()
-                    .unwrap_or_else(|| config.run_cfg.model.clone());
-                reg.register(tessera_core::SubagentTool::new(
-                    provider.clone(),
-                    child_tools,
-                    policy.clone(),
-                    model,
-                    sa.clone(),
-                ).into_arc());
+                let model = config.run_cfg.role_models.subagent.clone().unwrap_or_else(|| config.run_cfg.model.clone());
+                reg.register(tessera_core::SubagentTool::new(provider.clone(), child_tools, policy.clone(), model, sa.clone()).into_arc());
                 Arc::new(reg)
             }
             _ => registry,
         };
         let (out_tx, out_rx) = mpsc::unbounded_channel::<RpcOut>();
-        let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU64::new(0));
-        let approver = Arc::new(RpcApprovalHandler {
-            out_tx: out_tx.clone(),
-            pending: pending_approvals.clone(),
-            next_id: next_id.clone(),
-        });
+        let approver = Arc::new(RpcApprovalHandler { out_tx: out_tx.clone(), pending: pending_approvals.clone(), next_id: next_id.clone() });
         let out_tx_delta = out_tx.clone();
         let delta_hook: DeltaHook = Arc::new(move |step, kind, delta| {
-            let _ = out_tx_delta.send(RpcOut::StreamDelta {
-                item_id: format!("step-{step}"),
-                kind: kind.to_string(),
-                delta: delta.to_string(),
-            });
+            let _ = out_tx_delta.send(RpcOut::StreamDelta { item_id: format!("step-{step}"), kind: kind.to_string(), delta: delta.to_string() });
         });
-        let mut runner = Runner::new(provider.clone(), registry.clone(), log.clone(), ctx)
-            .with_policy(policy.clone())
-            .with_approver(approver)
-            .with_delta_hook(delta_hook);
+        let mut runner =
+            Runner::new(provider.clone(), registry.clone(), log.clone(), ctx).with_policy(policy.clone()).with_approver(approver).with_delta_hook(delta_hook);
         if let Some(vm) = &config.verifier_model {
-            runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(
-                provider.clone(),
-                vm.clone(),
-            )));
+            runner = runner.with_verifier(Arc::new(tessera_core::ProviderVerifier::new(provider.clone(), vm.clone())));
         }
         if let Some(diag) = &config.diagnostics {
             runner = runner.with_diagnostics(diag.clone());
@@ -264,11 +256,7 @@ impl RpcServer {
             runner = runner.with_hooks(hooks.clone());
         }
         let runner = Arc::new(runner);
-        let task_approver = Arc::new(RpcTaskApprovalHandler {
-            out_tx: out_tx.clone(),
-            pending: pending_approvals.clone(),
-            next_id: next_id.clone(),
-        });
+        let task_approver = Arc::new(RpcTaskApprovalHandler { out_tx: out_tx.clone(), pending: pending_approvals.clone(), next_id: next_id.clone() });
         let orchestrator = Orchestrator::new(OrchestratorConfig {
             workspace: config.workspace.clone(),
             provider: provider.clone(),
@@ -284,16 +272,7 @@ impl RpcServer {
             max_concurrent: config.task_max_concurrent.max(1),
             approver: task_approver,
         });
-        Self {
-            config,
-            runner,
-            policy: policy_handle,
-            log,
-            out_tx,
-            out_rx: Mutex::new(Some(out_rx)),
-            pending_approvals,
-            orchestrator,
-        }
+        Self { config, runner, policy: policy_handle, log, out_tx, out_rx: Mutex::new(Some(out_rx)), pending_approvals, orchestrator }
     }
 
     pub async fn run<R, W>(mut self, reader: R, writer: W) -> std::io::Result<()>
@@ -314,12 +293,7 @@ impl RpcServer {
         });
 
         // Writer task: one JSON record per LF-terminated line.
-        let mut out_rx = self
-            .out_rx
-            .lock()
-            .unwrap()
-            .take()
-            .expect("RpcServer::run must only be called once");
+        let mut out_rx = self.out_rx.lock().unwrap().take().expect("RpcServer::run must only be called once");
         let out_tx = self.out_tx.clone();
         let writer_task = tokio::spawn(async move {
             let mut writer = writer;
@@ -424,11 +398,12 @@ impl RpcServer {
                     };
                     match frame.command {
                         RpcCommand::GetState => {
-                            let (last_seq, event_count) = {
+                            let (last_seq, event_count, taint_reason) = {
                                 let log = self.log.lock().unwrap();
                                 (
                                     log.events().last().map(|e| e.seq).unwrap_or(0),
                                     log.events().len(),
+                                    taint_state(&log),
                                 )
                             };
                             let session_id = self.log.lock().unwrap().session_id.clone();
@@ -442,6 +417,8 @@ impl RpcServer {
                                 "last_seq": last_seq,
                                 "event_count": event_count,
                                 "last_outcome": last_outcome,
+                                "tainted": taint_reason.is_some(),
+                                "taint_reason": taint_reason,
                                 "max_concurrent_tasks": self.orchestrator.max_concurrent(),
                             });
                             let _ = out_tx.send(RpcOut::ok(id, "get_state", Some(data)));
@@ -456,7 +433,7 @@ impl RpcServer {
                                     .iter()
                                     .filter(|e| {
                                         e.seq > after_seq
-                                            && before_seq.map_or(true, |b| e.seq < b)
+                                            && before_seq.is_none_or(|b| e.seq < b)
                                     })
                                     .collect();
                                 let total = matching.len();
@@ -695,6 +672,167 @@ impl RpcServer {
                                 }
                             }
                         }
+                        RpcCommand::ClearTaint => {
+                            if active_cancel.is_some() {
+                                let _ = out_tx.send(RpcOut::err(
+                                    id,
+                                    "clear_taint",
+                                    "cannot clear taint while a turn is active",
+                                ));
+                                continue;
+                            }
+                            let (cleared, storage_error) = {
+                                let mut log = self.log.lock().unwrap();
+                                let was_tainted = taint_state(&log).is_some();
+                                if was_tainted {
+                                    log.emit(
+                                        "taint/cleared",
+                                        serde_json::json!({
+                                            "reason": "user",
+                                            "by": "desktop",
+                                        }),
+                                    );
+                                }
+                                (
+                                    was_tainted,
+                                    log.write_error().map(str::to_string),
+                                )
+                            };
+                            if let Some(error) = storage_error {
+                                let _ = out_tx.send(RpcOut::err(
+                                    id,
+                                    "clear_taint",
+                                    format!(
+                                        "taint was not cleared because the event log could not be written: {error}"
+                                    ),
+                                ));
+                                continue;
+                            }
+                            let _ = out_tx.send(RpcOut::ok(
+                                id,
+                                "clear_taint",
+                                Some(serde_json::json!({
+                                    "cleared": cleared,
+                                    "tainted": false,
+                                })),
+                            ));
+                        }
+                        RpcCommand::ApprovalsList => {
+                            let workspace =
+                                tessera_config::normalize_workspace(&self.config.workspace);
+                            match tessera_config::load_grants_checked(&self.config.config_dir) {
+                                Ok(grants) => {
+                                    let grants: Vec<_> = grants
+                                        .into_iter()
+                                        .filter(|grant| {
+                                            tessera_config::normalize_workspace(Path::new(
+                                                &grant.workspace,
+                                            )) == workspace
+                                        })
+                                        .collect();
+                                    let _ = out_tx.send(RpcOut::ok(
+                                        id,
+                                        "approvals_list",
+                                        Some(serde_json::json!({
+                                            "workspace": workspace,
+                                            "grants": grants,
+                                            "config_dir": self.config.config_dir.display().to_string(),
+                                        })),
+                                    ));
+                                }
+                                Err(error) => {
+                                    let _ = out_tx.send(RpcOut::err(
+                                        id,
+                                        "approvals_list",
+                                        format!("cannot read persisted approvals: {error}"),
+                                    ));
+                                }
+                            }
+                        }
+                        RpcCommand::ApprovalRevoke { index } => {
+                            let result = match index {
+                                Some(index) => tessera_config::revoke_grant_at(
+                                    &self.config.config_dir,
+                                    &self.config.workspace,
+                                    index,
+                                )
+                                .map(|removed| {
+                                    (
+                                        usize::from(removed.is_some()),
+                                        removed.map(|grant| vec![grant]).unwrap_or_default(),
+                                    )
+                                })
+                                .map_err(|error| {
+                                    format!("cannot revoke persisted approval: {error}")
+                                }),
+                                None => tessera_config::revoke_grants_for_workspace(
+                                    &self.config.config_dir,
+                                    &self.config.workspace,
+                                )
+                                .map(|removed| (removed, Vec::new()))
+                                .map_err(|error| {
+                                    format!("cannot clear persisted approvals: {error}")
+                                }),
+                            };
+                            match result {
+                                Ok((removed, revoked)) => {
+                                    match policy_rules_with_current_grants(&self.config) {
+                                        Ok(rules) => {
+                                            self.config.policy_rules = rules.clone();
+                                            self.policy.replace_rules(rules);
+                                            self.runner.clear_session_grants();
+                                            let _ = out_tx.send(RpcOut::ok(
+                                                id,
+                                                "approval_revoke",
+                                                Some(serde_json::json!({
+                                                    "removed": removed,
+                                                    "revoked": revoked,
+                                                    "session_grants_cleared": true,
+                                                    "immediate": true,
+                                                })),
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            // The grant file is already revoked. Never
+                                            // leave the old allow rule live merely
+                                            // because reloading the refreshed file
+                                            // failed: strip every persisted rule and
+                                            // clear session grants as a fail-closed
+                                            // fallback.
+                                            let mut safe_rules = self.config.policy_rules.clone();
+                                            safe_rules.retain(|rule| {
+                                                !rule.reason.as_deref().is_some_and(|reason| {
+                                                    reason.starts_with("persisted grant")
+                                                })
+                                            });
+                                            self.config.policy_rules = safe_rules.clone();
+                                            self.policy.replace_rules(safe_rules);
+                                            self.runner.clear_session_grants();
+                                            let _ = out_tx.send(RpcOut::ok(
+                                                id,
+                                                "approval_revoke",
+                                                Some(serde_json::json!({
+                                                    "removed": removed,
+                                                    "revoked": revoked,
+                                                    "session_grants_cleared": true,
+                                                    "immediate": true,
+                                                    "warning": format!(
+                                                        "persisted grants were removed, but the refreshed file could not be read ({error}); all persisted grants are now disabled in the live policy"
+                                                    ),
+                                                })),
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = out_tx.send(RpcOut::err(
+                                        id,
+                                        "approval_revoke",
+                                        error,
+                                    ));
+                                }
+                            }
+                        }
                         RpcCommand::ItemList => match self.orchestrator.list_items() {
                             Ok(items) => {
                                 let _ = out_tx.send(RpcOut::ok(id, "item_list", Some(serde_json::json!({"items": items}))));
@@ -809,6 +947,18 @@ impl RpcServer {
                             }
                             Err(e) => {
                                 let _ = out_tx.send(RpcOut::err(id, "task_diff", e));
+                            }
+                        },
+                        RpcCommand::TaskApply { task_id } => match self.orchestrator.apply(&task_id) {
+                            Ok(task) => {
+                                let _ = out_tx.send(RpcOut::ok(
+                                    id,
+                                    "task_apply",
+                                    Some(serde_json::json!({"applied": true, "task": task})),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = out_tx.send(RpcOut::err(id, "task_apply", e));
                             }
                         },
                         RpcCommand::Shutdown => {

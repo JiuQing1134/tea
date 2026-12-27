@@ -27,10 +27,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tessera_core::{
-    ApprovalDecision, ApprovalHandler, ApprovalRequest, DeltaHook, GrantSink, HookRunner, ProviderVerifier,
-    RunConfig, RunOutcome, Runner,
-};
+use tessera_core::{ApprovalDecision, ApprovalHandler, ApprovalRequest, DeltaHook, GrantSink, HookRunner, ProviderVerifier, RunConfig, RunOutcome, Runner};
 use tessera_llm::provider::Provider;
 use tessera_policy::{PolicyEngine, PolicyMode, Rule};
 use tessera_protocol::{Event, EventLog};
@@ -48,10 +45,7 @@ const MAX_TITLE_CHARS: usize = 48;
 const MAX_SUMMARY_CHARS: usize = 4000;
 
 fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,6 +175,9 @@ pub struct OrchestratorData {
 pub struct Store {
     path: PathBuf,
     data: OrchestratorData,
+    /// Held for the lifetime of this read-modify-write transaction. Dropping
+    /// the Store closes the handle and releases the cross-thread/process lock.
+    _lock: std::fs::File,
 }
 
 impl Store {
@@ -188,17 +185,26 @@ impl Store {
     /// empty store; a corrupt file is reported as an error, never wiped.
     pub fn open(workspace: &Path) -> Result<Store, String> {
         let path = workspace.join(".tessera").join("orchestrator.json");
+        let dir = workspace.join(".tessera");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        let lock_path = dir.join("orchestrator.lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("open orchestrator lock {}: {e}", lock_path.display()))?;
+        fs2::FileExt::lock_exclusive(&lock).map_err(|e| format!("lock orchestrator store {}: {e}", lock_path.display()))?;
         if !path.exists() {
-            return Ok(Store { path, data: OrchestratorData::default() });
+            return Ok(Store { path, data: OrchestratorData::default(), _lock: lock });
         }
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         if text.trim().is_empty() {
-            return Ok(Store { path, data: OrchestratorData::default() });
+            return Ok(Store { path, data: OrchestratorData::default(), _lock: lock });
         }
-        let data: OrchestratorData = serde_json::from_str(&text)
-            .map_err(|e| format!("corrupt orchestrator store {}: {e}", path.display()))?;
-        Ok(Store { path, data })
+        let data: OrchestratorData = serde_json::from_str(&text).map_err(|e| format!("corrupt orchestrator store {}: {e}", path.display()))?;
+        Ok(Store { path, data, _lock: lock })
     }
 
     pub fn path(&self) -> &Path {
@@ -212,13 +218,27 @@ impl Store {
     /// Atomic write (tmp + rename).
     pub fn save(&self) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(&self.data).map_err(|e| format!("serialize store: {e}"))?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("rename store: {e}"))?;
+        let tmp = self.path.with_file_name(format!("orchestrator.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let res = (|| -> Result<(), String> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            f.write_all(body.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &self.path).map_err(|e| format!("rename store: {e}"))
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 }
@@ -226,7 +246,7 @@ impl Store {
 /// Notifications emitted by the orchestrator (task snapshots + streamed text).
 #[derive(Debug, Clone)]
 pub enum OrchestratorEvent {
-    TaskUpdate { task: Task },
+    TaskUpdate { task: Box<Task> },
     TaskDelta { task_id: String, kind: String, delta: String },
 }
 
@@ -244,9 +264,7 @@ pub struct DenyAllApprover;
 #[async_trait]
 impl TaskApprovalHandler for DenyAllApprover {
     async fn approve_task(&self, _task_id: &str, _req: ApprovalRequest) -> ApprovalDecision {
-        ApprovalDecision::Deny {
-            feedback: Some("no approver available for task (fail-closed)".into()),
-        }
+        ApprovalDecision::Deny { feedback: Some("no approver available for task (fail-closed)".into()) }
     }
 }
 
@@ -279,12 +297,7 @@ struct TaskHandle {
 
 impl TaskHandle {
     fn new() -> Self {
-        Self {
-            cancel: CancellationToken::new(),
-            paused: AtomicBool::new(false),
-            steers: Mutex::new(VecDeque::new()),
-            active: AtomicBool::new(false),
-        }
+        Self { cancel: CancellationToken::new(), paused: AtomicBool::new(false), steers: Mutex::new(VecDeque::new()), active: AtomicBool::new(false) }
     }
 }
 
@@ -361,21 +374,10 @@ impl Orchestrator {
     }
 
     pub fn get_item(&self, item_id: &str) -> Result<Item, String> {
-        Store::open(&self.inner.workspace)?
-            .data
-            .items
-            .into_iter()
-            .find(|i| i.id == item_id)
-            .ok_or_else(|| format!("item not found: {item_id}"))
+        Store::open(&self.inner.workspace)?.data.items.into_iter().find(|i| i.id == item_id).ok_or_else(|| format!("item not found: {item_id}"))
     }
 
-    pub fn create_item(
-        &self,
-        title: &str,
-        goal: &str,
-        brief: &str,
-        projects: Vec<String>,
-    ) -> Result<Item, String> {
+    pub fn create_item(&self, title: &str, goal: &str, brief: &str, projects: Vec<String>) -> Result<Item, String> {
         let title = title.trim();
         if title.is_empty() {
             return Err("item title must not be empty".into());
@@ -405,12 +407,7 @@ impl Orchestrator {
         projects: Option<Vec<String>>,
     ) -> Result<Item, String> {
         let mut store = Store::open(&self.inner.workspace)?;
-        let item = store
-            .data
-            .items
-            .iter_mut()
-            .find(|i| i.id == item_id)
-            .ok_or_else(|| format!("item not found: {item_id}"))?;
+        let item = store.data.items.iter_mut().find(|i| i.id == item_id).ok_or_else(|| format!("item not found: {item_id}"))?;
         if let Some(t) = title {
             let t = t.trim();
             if t.is_empty() {
@@ -440,18 +437,10 @@ impl Orchestrator {
         if !store.data.items.iter().any(|i| i.id == item_id) {
             return Err(format!("item not found: {item_id}"));
         }
-        let live: Vec<String> = store
-            .data
-            .tasks
-            .iter()
-            .filter(|t| t.item_id == item_id && !t.status.is_terminal())
-            .map(|t| format!("{} ({})", t.id, t.status.as_str()))
-            .collect();
+        let live: Vec<String> =
+            store.data.tasks.iter().filter(|t| t.item_id == item_id && !t.status.is_terminal()).map(|t| format!("{} ({})", t.id, t.status.as_str())).collect();
         if !live.is_empty() {
-            return Err(format!(
-                "item `{item_id}` still has active task(s): {} — cancel them first",
-                live.join(", ")
-            ));
+            return Err(format!("item `{item_id}` still has active task(s): {} — cancel them first", live.join(", ")));
         }
         store.data.items.retain(|i| i.id != item_id);
         store.data.tasks.retain(|t| t.item_id != item_id);
@@ -463,34 +452,18 @@ impl Orchestrator {
 
     pub fn list_tasks(&self, item_id: Option<&str>) -> Result<Vec<Task>, String> {
         let store = Store::open(&self.inner.workspace)?;
-        Ok(store
-            .data
-            .tasks
-            .into_iter()
-            .filter(|t| item_id.map(|id| t.item_id == id).unwrap_or(true))
-            .collect())
+        Ok(store.data.tasks.into_iter().filter(|t| item_id.map(|id| t.item_id == id).unwrap_or(true)).collect())
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<Task, String> {
-        Store::open(&self.inner.workspace)?
-            .data
-            .tasks
-            .into_iter()
-            .find(|t| t.id == task_id)
-            .ok_or_else(|| format!("task not found: {task_id}"))
+        Store::open(&self.inner.workspace)?.data.tasks.into_iter().find(|t| t.id == task_id).ok_or_else(|| format!("task not found: {task_id}"))
     }
 
     /// Dispatch a new task. Without `item_id`, uses the existing item titled
     /// `item_title` (created if missing) or the `"Inbox"` item (created on
     /// demand). Runs asynchronously; the task starts `queued` and becomes
     /// `running` once a concurrency slot is free.
-    pub fn dispatch(
-        &self,
-        item_id: Option<&str>,
-        item_title: Option<&str>,
-        prompt: &str,
-        title: Option<&str>,
-    ) -> Result<Task, String> {
+    pub fn dispatch(&self, item_id: Option<&str>, item_title: Option<&str>, prompt: &str, title: Option<&str>) -> Result<Task, String> {
         self.dispatch_with_isolation(item_id, item_title, prompt, title, None)
     }
 
@@ -515,13 +488,7 @@ impl Orchestrator {
     /// event) WITHOUT spawning a worker. Used by a short-lived CLI process:
     /// the task is picked up by `resume_queued` in the next long-lived
     /// RPC/desktop process.
-    pub fn enqueue_deferred(
-        &self,
-        item_id: Option<&str>,
-        item_title: Option<&str>,
-        prompt: &str,
-        title: Option<&str>,
-    ) -> Result<Task, String> {
+    pub fn enqueue_deferred(&self, item_id: Option<&str>, item_title: Option<&str>, prompt: &str, title: Option<&str>) -> Result<Task, String> {
         self.enqueue_deferred_with_isolation(item_id, item_title, prompt, title, None)
     }
 
@@ -551,12 +518,7 @@ impl Orchestrator {
         let now = now_unix();
         let mut store = Store::open(&self.inner.workspace)?;
         let item_idx = if let Some(id) = item_id {
-            store
-                .data
-                .items
-                .iter()
-                .position(|i| i.id == id)
-                .ok_or_else(|| format!("item not found: {id}"))?
+            store.data.items.iter().position(|i| i.id == id).ok_or_else(|| format!("item not found: {id}"))?
         } else {
             let wanted = item_title.map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Inbox");
             if let Some(idx) = store.data.items.iter().position(|i| i.title.eq_ignore_ascii_case(wanted)) {
@@ -575,31 +537,21 @@ impl Orchestrator {
             }
         };
         let item = store.data.items[item_idx].clone();
-        let task_title = title
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| make_title(&prompt));
+        let task_title = title.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| make_title(&prompt));
         let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
         let ws_abs = abs_path(&self.inner.workspace);
         let supported = git_worktree_supported(&ws_abs);
         let do_isolate = match isolate {
             Some(true) => {
                 if !supported {
-                    return Err(
-                        "worktree isolation requires a git repository with at least one commit".into(),
-                    );
+                    return Err("worktree isolation requires a git repository with at least one commit".into());
                 }
                 true
             }
             Some(false) => false,
             None => supported,
         };
-        let worktree = if do_isolate {
-            Some(create_task_worktree(&ws_abs, &task_id)?)
-        } else {
-            None
-        };
+        let worktree = if do_isolate { Some(create_task_worktree(&ws_abs, &task_id)?) } else { None };
         let task = Task {
             id: task_id,
             item_id: item.id.clone(),
@@ -629,11 +581,7 @@ impl Orchestrator {
         // Create the task's own session log (independent context).
         let events_path = self.inner.session_events_path(&task.session_id);
         if let Ok(mut log) = EventLog::with_file(&task.session_id, &events_path) {
-            let cwd = task
-                .worktree
-                .as_ref()
-                .map(|w| w.path.clone())
-                .unwrap_or_else(|| self.inner.workspace.display().to_string());
+            let cwd = task.worktree.as_ref().map(|w| w.path.clone()).unwrap_or_else(|| self.inner.workspace.display().to_string());
             log.emit(
                 "session/created",
                 json!({
@@ -741,14 +689,7 @@ impl Orchestrator {
     /// Best-effort cleanup for process shutdown: cancel live workers and mark
     /// their tasks `paused` (resumable later via `steer`).
     pub fn shutdown(&self) {
-        let handles: Vec<(String, Arc<TaskHandle>)> = self
-            .inner
-            .handles
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let handles: Vec<(String, Arc<TaskHandle>)> = self.inner.handles.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (_, h) in &handles {
             h.paused.store(true, Ordering::SeqCst);
             h.cancel.cancel();
@@ -757,9 +698,7 @@ impl Orchestrator {
         let mut changed = Vec::new();
         let now = now_unix();
         for t in store.data.tasks.iter_mut() {
-            if matches!(t.status, TaskStatus::Running | TaskStatus::WaitingApproval | TaskStatus::Queued)
-                && handles.iter().any(|(id, _)| id == &t.id)
-            {
+            if matches!(t.status, TaskStatus::Running | TaskStatus::WaitingApproval | TaskStatus::Queued) && handles.iter().any(|(id, _)| id == &t.id) {
                 t.status = TaskStatus::Paused;
                 t.updated_at = now;
                 changed.push(t.clone());
@@ -822,10 +761,7 @@ impl Orchestrator {
         };
         if matches!(task.status, TaskStatus::Running | TaskStatus::WaitingApproval) {
             if !force {
-                return Err(format!(
-                    "task is {:?}; pass force to cancel it and clean up the worktree",
-                    task.status
-                ));
+                return Err(format!("task is {:?}; pass force to cancel it and clean up the worktree", task.status));
             }
             let _ = self.cancel(task_id);
             for _ in 0..50 {
@@ -847,11 +783,7 @@ impl Orchestrator {
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
                 if err.contains("modified") || err.contains("untracked") {
-                    return Err(format!(
-                        "worktree has uncommitted changes (use force, or inspect `tessera task diff {}`): {}",
-                        task_id,
-                        err.trim()
-                    ));
+                    return Err(format!("worktree has uncommitted changes (use force, or inspect `tessera task diff {}`): {}", task_id, err.trim()));
                 }
                 return Err(format!("git worktree remove failed: {}", err.trim()));
             }
@@ -879,11 +811,7 @@ impl Orchestrator {
     /// ~200 KB.
     pub fn task_diff(&self, task_id: &str) -> Result<String, String> {
         let task = self.get_task(task_id)?;
-        let dir = task
-            .worktree
-            .as_ref()
-            .map(|w| PathBuf::from(&w.path))
-            .unwrap_or_else(|| abs_path(&self.inner.workspace));
+        let dir = task.worktree.as_ref().map(|w| PathBuf::from(&w.path)).unwrap_or_else(|| abs_path(&self.inner.workspace));
         if !dir.exists() {
             return Err(format!("diff directory does not exist: {}", dir.display()));
         }
@@ -906,6 +834,60 @@ impl Orchestrator {
         }
         Ok(text)
     }
+
+    /// Apply an isolated task's complete worktree delta (including new and
+    /// binary files) to the main workspace as an unstaged patch.
+    ///
+    /// The main workspace must have no staged or unstaged tracked changes. The
+    /// patch is checked before application, so a conflict leaves both sides
+    /// untouched. The worktree and branch remain available for review/cleanup.
+    pub fn apply(&self, task_id: &str) -> Result<Task, String> {
+        let task = self.get_task(task_id)?;
+        let Some(wt) = task.worktree.clone() else {
+            return Err("task has no isolated worktree to apply".into());
+        };
+        if self.inner.handles.lock().unwrap().contains_key(task_id) {
+            return Err("task worker is still active; wait for completion or pause/cancel it first".into());
+        }
+        let wt_path = PathBuf::from(&wt.path);
+        if !wt_path.is_dir() {
+            return Err(format!("task worktree does not exist: {}", wt_path.display()));
+        }
+        let ws = abs_path(&self.inner.workspace);
+        for args in [["diff", "--quiet"].as_slice(), ["diff", "--cached", "--quiet"].as_slice()] {
+            let clean = git_run(&ws, args)?;
+            if clean.status.code() == Some(1) {
+                return Err("main workspace has tracked staged or unstaged changes; commit/stash them before applying a task".into());
+            }
+            if !clean.status.success() && clean.status.code() != Some(0) {
+                return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&clean.stderr).trim()));
+            }
+        }
+
+        let added = git_run(&wt_path, &["add", "-A"])?;
+        if !added.status.success() {
+            return Err(format!("git add in task worktree failed: {}", String::from_utf8_lossy(&added.stderr).trim()));
+        }
+        let diff = git_run(&wt_path, &["diff", "--cached", "--binary", "--no-ext-diff", "--no-color", "HEAD"])?;
+        if !diff.status.success() {
+            return Err(format!("git diff in task worktree failed: {}", String::from_utf8_lossy(&diff.stderr).trim()));
+        }
+        if diff.stdout.is_empty() {
+            return Err("task worktree has no changes to apply".into());
+        }
+        if diff.stdout.len() > 20 * 1024 * 1024 {
+            return Err(format!("task patch is too large to apply safely ({} bytes; limit 20 MiB)", diff.stdout.len()));
+        }
+        let checked = git_run_with_input(&ws, &["apply", "--check", "--binary", "-"], &diff.stdout)?;
+        if !checked.status.success() {
+            return Err(format!("task patch does not apply cleanly: {}", String::from_utf8_lossy(&checked.stderr).trim()));
+        }
+        let applied = git_run_with_input(&ws, &["apply", "--binary", "-"], &diff.stdout)?;
+        if !applied.status.success() {
+            return Err(format!("task patch application failed: {}", String::from_utf8_lossy(&applied.stderr).trim()));
+        }
+        Ok(task)
+    }
 }
 
 fn abs_path(p: &Path) -> PathBuf {
@@ -917,12 +899,24 @@ fn abs_path(p: &Path) -> PathBuf {
 }
 
 fn git_run(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    std::process::Command::new("git")
+    std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("failed to run git: {e}"))
+}
+
+fn git_run_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).map_err(|e| format!("write git stdin: {e}"))?;
+    }
+    child.wait_with_output().map_err(|e| format!("wait for git: {e}"))
 }
 
 fn git_ok_stdout(dir: &Path, args: &[&str]) -> Option<String> {
@@ -954,10 +948,7 @@ fn create_task_worktree(workspace: &Path, task_id: &str) -> Result<TaskWorktree,
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let msg = err.trim();
-        return Err(format!(
-            "git worktree add failed: {}",
-            if msg.is_empty() { "unknown error" } else { msg }
-        ));
+        return Err(format!("git worktree add failed: {}", if msg.is_empty() { "unknown error" } else { msg }));
     }
     Ok(TaskWorktree { path: path_s, branch, base_ref })
 }
@@ -1045,15 +1036,7 @@ fn build_report(events: &[Event], outcome: &RunOutcome) -> TaskReport {
         let passed = e.data["passed"].as_bool().unwrap_or(false);
         last_verify = Some(passed);
         let kind = e.data["kind"].as_str().filter(|k| *k == "office_check").unwrap_or("verify");
-        let head: String = e.data["summary"]
-            .as_str()
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(200)
-            .collect();
+        let head: String = e.data["summary"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(200).collect();
         let exit = e.data["exit_code"].as_i64().map(|c| format!(" exit_code={c}")).unwrap_or_default();
         verification.push(format!("{} {}: {}{}", if passed { "PASS" } else { "FAIL" }, kind, head.trim(), exit));
     }
@@ -1108,7 +1091,7 @@ impl Inner {
     }
 
     fn emit_task(&self, task: &Task) {
-        let _ = self.events.send(OrchestratorEvent::TaskUpdate { task: task.clone() });
+        let _ = self.events.send(OrchestratorEvent::TaskUpdate { task: Box::new(task.clone()) });
     }
 
     /// Re-read the store, mutate one task in place, persist and emit
@@ -1200,11 +1183,7 @@ impl Inner {
         }
         // Isolated tasks run with their worktree as the working directory and
         // a policy engine rooted there; everything else uses the main workspace.
-        let task_cwd = task_snapshot
-            .worktree
-            .as_ref()
-            .map(|w| PathBuf::from(&w.path))
-            .unwrap_or_else(|| self.workspace.clone());
+        let task_cwd = task_snapshot.worktree.as_ref().map(|w| PathBuf::from(&w.path)).unwrap_or_else(|| self.workspace.clone());
         let task_policy = if task_snapshot.worktree.is_some() {
             Arc::new(PolicyEngine::new(&task_cwd, self.policy_mode, self.policy_rules.clone()))
         } else {
@@ -1217,8 +1196,7 @@ impl Inner {
                 Err(_) => EventLog::new(task_snapshot.session_id.clone()),
             }
         } else {
-            let mut l = EventLog::with_file(&task_snapshot.session_id, &events_path)
-                .unwrap_or_else(|_| EventLog::new(task_snapshot.session_id.clone()));
+            let mut l = EventLog::with_file(&task_snapshot.session_id, &events_path).unwrap_or_else(|_| EventLog::new(task_snapshot.session_id.clone()));
             l.emit(
                 "session/created",
                 json!({
@@ -1262,11 +1240,7 @@ impl Inner {
             let events_tx = self.events.clone();
             let tid = task_id.clone();
             let delta_hook: DeltaHook = Arc::new(move |_step, kind, delta| {
-                let _ = events_tx.send(OrchestratorEvent::TaskDelta {
-                    task_id: tid.clone(),
-                    kind: kind.to_string(),
-                    delta: delta.to_string(),
-                });
+                let _ = events_tx.send(OrchestratorEvent::TaskDelta { task_id: tid.clone(), kind: kind.to_string(), delta: delta.to_string() });
             });
             let mut runner = Runner::new(self.provider.clone(), self.registry.clone(), log.clone(), ctx)
                 .with_policy(task_policy.clone())
@@ -1371,10 +1345,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tessera_orch_{name}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1385,13 +1356,7 @@ mod tests {
         vec![if cfg!(windows) { "cmd /C exit 0".to_string() } else { "true".to_string() }]
     }
 
-    fn build(
-        dir: &Path,
-        provider: Arc<dyn Provider>,
-        policy_mode: PolicyMode,
-        max_concurrent: usize,
-        approver: Arc<dyn TaskApprovalHandler>,
-    ) -> Orchestrator {
+    fn build(dir: &Path, provider: Arc<dyn Provider>, policy_mode: PolicyMode, max_concurrent: usize, approver: Arc<dyn TaskApprovalHandler>) -> Orchestrator {
         build_with_verify(dir, provider, policy_mode, max_concurrent, approver, verify_cmd())
     }
 
@@ -1425,12 +1390,7 @@ mod tests {
         })
     }
 
-    async fn wait_for<F: Fn(&Task) -> bool>(
-        orch: &Orchestrator,
-        task_id: &str,
-        label: &str,
-        pred: F,
-    ) -> Task {
+    async fn wait_for<F: Fn(&Task) -> bool>(orch: &Orchestrator, task_id: &str, label: &str, pred: F) -> Task {
         let start = std::time::Instant::now();
         loop {
             let t = orch.get_task(task_id).unwrap();
@@ -1457,9 +1417,7 @@ mod tests {
         let got = orch2.get_item(&a.id).unwrap();
         assert_eq!(got.title, "Quarterly report");
         assert_eq!(got.projects, vec!["/proj/a".to_string()]);
-        let upd = orch2
-            .update_item(&b.id, Some("API refactor v2".into()), Some("rename endpoints".into()), None, Some(vec!["/proj/b".into()]))
-            .unwrap();
+        let upd = orch2.update_item(&b.id, Some("API refactor v2".into()), Some("rename endpoints".into()), None, Some(vec!["/proj/b".into()])).unwrap();
         assert_eq!(upd.title, "API refactor v2");
         assert_eq!(upd.goal, "rename endpoints");
         assert_eq!(upd.projects, vec!["/proj/b".to_string()]);
@@ -1565,14 +1523,7 @@ mod tests {
             MockProvider::text("refusing to verify"),
         ];
         let failing_verify = vec![if cfg!(windows) { "cmd /C exit 3".to_string() } else { "exit 3".to_string() }];
-        let orch = build_with_verify(
-            &dir,
-            Arc::new(MockProvider::new(script)),
-            PolicyMode::FullAccess,
-            2,
-            Arc::new(DenyAllApprover),
-            failing_verify,
-        );
+        let orch = build_with_verify(&dir, Arc::new(MockProvider::new(script)), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover), failing_verify);
         let task = orch.dispatch(None, Some("Notes"), "Rewrite a.txt", None).unwrap();
         assert_eq!(orch.get_item(&task.item_id).unwrap().title, "Notes");
         let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
@@ -1646,11 +1597,7 @@ mod tests {
         let dir = temp_dir("queued_cancel");
         let release = Arc::new(tokio::sync::Notify::new());
         let started = Arc::new(tokio::sync::Notify::new());
-        let provider: Arc<dyn Provider> = Arc::new(GatedProvider {
-            release: release.clone(),
-            started: started.clone(),
-            calls: AtomicBool::new(false),
-        });
+        let provider: Arc<dyn Provider> = Arc::new(GatedProvider { release: release.clone(), started: started.clone(), calls: AtomicBool::new(false) });
         let orch = build(&dir, provider, PolicyMode::FullAccess, 1, Arc::new(DenyAllApprover));
         let t1 = orch.dispatch(None, Some("Queue"), "first task", None).unwrap();
         started.notified().await;
@@ -1676,10 +1623,7 @@ mod tests {
     #[tokio::test]
     async fn steered_text_runs_as_follow_up_turn_on_same_session() {
         let dir = temp_dir("steer_followup");
-        let script = vec![
-            MockProvider::text("first answer"),
-            MockProvider::text("second answer"),
-        ];
+        let script = vec![MockProvider::text("first answer"), MockProvider::text("second answer")];
         let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
         let task = orch.dispatch(None, Some("Steer"), "start work", None).unwrap();
         let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
@@ -1720,20 +1664,12 @@ mod tests {
         std::fs::write(dir.join("tests/demo.rs"), "fn a() {}\n").unwrap();
         let script = vec![
             MockProvider::tool_call("c1", "read", json!({"path": "tests/demo.rs"})),
-            MockProvider::tool_call(
-                "c2",
-                "edit",
-                json!({"path": "tests/demo.rs", "old_string": "fn a() {}", "new_string": "fn a() { let _ = 1; }"}),
-            ),
+            MockProvider::tool_call("c2", "edit", json!({"path": "tests/demo.rs", "old_string": "fn a() {}", "new_string": "fn a() { let _ = 1; }"})),
             MockProvider::text("done"),
         ];
         let entered = Arc::new(tokio::sync::Notify::new());
         let proceed = Arc::new(tokio::sync::Notify::new());
-        let approver = Arc::new(GatedApprover {
-            entered: entered.clone(),
-            proceed: proceed.clone(),
-            calls: Mutex::new(vec![]),
-        });
+        let approver = Arc::new(GatedApprover { entered: entered.clone(), proceed: proceed.clone(), calls: Mutex::new(vec![]) });
         // WorkspaceWrite escalates test-file edits to Ask → TaskApprover.
         let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::WorkspaceWrite, 2, approver.clone());
         let mut sub = orch.subscribe();
@@ -1743,7 +1679,7 @@ mod tests {
         assert_eq!(waiting.status, TaskStatus::WaitingApproval);
         proceed.notify_one();
         let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
-        assert_eq!(approver.calls.lock().unwrap().as_slice(), &[task.id.clone()]);
+        assert_eq!(approver.calls.lock().unwrap().as_slice(), std::slice::from_ref(&task.id));
         // Observed WaitingApproval then Running then Done updates on the bus.
         let mut seen: Vec<TaskStatus> = Vec::new();
         while let Ok(ev) = sub.try_recv() {
@@ -1846,6 +1782,7 @@ mod tests {
             worktree: None,
         });
         store.save().unwrap();
+        drop(store); // release the transaction lock before another API call opens it
         let started = orch.resume_queued();
         assert_eq!(started, 1, "only the queued task starts");
         let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
@@ -1930,11 +1867,7 @@ mod tests {
         init_git_repo(&dir);
         let script = vec![
             MockProvider::tool_call("r1", "read", json!({"path": "note.txt"})),
-            MockProvider::tool_call(
-                "e1",
-                "edit",
-                json!({"path": "note.txt", "old_string": "hello", "new_string": "hi"}),
-            ),
+            MockProvider::tool_call("e1", "edit", json!({"path": "note.txt", "old_string": "hello", "new_string": "hi"})),
             MockProvider::text("edited note.txt"),
         ];
         let orch = isolated_orch(&dir, script);
@@ -1950,20 +1883,24 @@ mod tests {
         // The edit landed in the worktree, not in the main workspace.
         assert_eq!(std::fs::read_to_string(wt_path.join("note.txt")).unwrap().trim(), "hi");
         assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap().trim(), "hello");
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["status", "--porcelain"])
-            .output()
-            .unwrap();
+        let status = std::process::Command::new("git").arg("-C").arg(&dir).args(["status", "--porcelain"]).output().unwrap();
         let status_text = String::from_utf8_lossy(&status.stdout).to_string();
         assert!(!status_text.contains("note.txt"), "main workspace must stay clean: {status_text}");
         let report = done.report.unwrap();
         assert!(report.files.iter().any(|f| f == "note.txt"), "{:?}", report.files);
         // Diff of the task worktree shows the change.
-        let diff = match orch.task_diff(&task.id) { Ok(d) => d, Err(e) => panic!("task_diff failed: {e}") };
+        let diff = match orch.task_diff(&task.id) {
+            Ok(d) => d,
+            Err(e) => panic!("task_diff failed: {e}"),
+        };
         assert!(diff.contains("-hello"), "{diff}");
         assert!(diff.contains("+hi"), "{diff}");
+        // Apply the complete worktree patch to the clean main workspace. It is
+        // left unstaged for explicit review/commit and a second apply refuses
+        // because the main workspace is now dirty.
+        orch.apply(&task.id).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap().trim(), "hi");
+        assert!(orch.apply(&task.id).unwrap_err().contains("tracked staged or unstaged changes"));
         // Cleanup without force refuses a dirty worktree (clear error), then
         // forced cleanup removes the worktree and (optionally) the branch.
         let refused = orch.cleanup(&task.id, false, true).unwrap_err();
@@ -1971,12 +1908,7 @@ mod tests {
         let cleaned = orch.cleanup(&task.id, true, true).unwrap();
         assert!(cleaned.worktree.is_none());
         assert!(!wt_path.exists());
-        let branches = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["branch", "--list", &wt.branch])
-            .output()
-            .unwrap();
+        let branches = std::process::Command::new("git").arg("-C").arg(&dir).args(["branch", "--list", &wt.branch]).output().unwrap();
         assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
         // A second cleanup reports there is no worktree.
         assert!(orch.cleanup(&task.id, false, false).is_err());
@@ -1989,9 +1921,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "x\n").unwrap();
         let orch = isolated_orch(&dir, vec![MockProvider::text("done")]);
         // Explicit isolation on a non-git workspace is an error and creates nothing.
-        let err = orch
-            .dispatch_with_isolation(None, None, "do it", None, Some(true))
-            .unwrap_err();
+        let err = orch.dispatch_with_isolation(None, None, "do it", None, Some(true)).unwrap_err();
         assert!(err.contains("requires a git repository"), "{err}");
         assert!(orch.list_tasks(None).unwrap().is_empty());
         // Auto mode on a non-git workspace runs without a worktree.
@@ -2005,5 +1935,4 @@ mod tests {
         assert!(orch2.cleanup(&task.id, false, false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

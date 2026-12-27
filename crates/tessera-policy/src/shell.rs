@@ -110,34 +110,20 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
         match program {
             "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" => {
                 if let Some(inner) = shell_wrapper_inner(&lower_args, &parsed.args) {
-                    push_finding(
-                        out,
-                        FindingKind::Dynamic,
-                        format!("`{program} -c` wrapper hides the effective command"),
-                        false,
-                    );
+                    push_finding(out, FindingKind::Dynamic, format!("`{program} -c` wrapper hides the effective command"), false);
                     analyze_into(&inner, root, out, depth + 1);
                     continue;
                 }
             }
             "cmd" => {
                 // cmd /c <inner> | cmd /k <inner> (flags may be combined, e.g. /d /s /c)
-                if let Some(pos) = parsed
-                    .args
-                    .iter()
-                    .position(|a| {
-                        let l = a.to_lowercase();
-                        l == "/c" || l == "/k"
-                    })
-                {
+                if let Some(pos) = parsed.args.iter().position(|a| {
+                    let l = a.to_lowercase();
+                    l == "/c" || l == "/k"
+                }) {
                     let inner = parsed.args[pos + 1..].join(" ");
                     let inner = strip_outer_quotes(inner.trim());
-                    push_finding(
-                        out,
-                        FindingKind::Dynamic,
-                        "`cmd /c` wrapper hides the effective command",
-                        false,
-                    );
+                    push_finding(out, FindingKind::Dynamic, "`cmd /c` wrapper hides the effective command", false);
                     analyze_into(inner, root, out, depth + 1);
                     continue;
                 }
@@ -146,24 +132,14 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
                 let mut handled = false;
                 for (i, a) in lower_args.iter().enumerate() {
                     if a == "-enc" || a == "-encodedcommand" || a == "-e" || a == "-ec" {
-                        push_finding(
-                            out,
-                            FindingKind::Dynamic,
-                            "encoded PowerShell command cannot be analyzed",
-                            false,
-                        );
+                        push_finding(out, FindingKind::Dynamic, "encoded PowerShell command cannot be analyzed", false);
                         handled = true;
                         break;
                     }
                     if a == "-command" || a == "-c" {
                         let inner = parsed.args[i + 1..].join(" ");
                         let inner = strip_outer_quotes(inner.trim());
-                        push_finding(
-                            out,
-                            FindingKind::Dynamic,
-                            "PowerShell `-Command` wrapper hides the effective command",
-                            false,
-                        );
+                        push_finding(out, FindingKind::Dynamic, "PowerShell `-Command` wrapper hides the effective command", false);
                         analyze_into(inner, root, out, depth + 1);
                         handled = true;
                         break;
@@ -180,31 +156,14 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
                 continue;
             }
             "iex" | "invoke-expression" => {
-                push_finding(
-                    out,
-                    FindingKind::Dynamic,
-                    "`Invoke-Expression` executes dynamic code",
-                    false,
-                );
+                push_finding(out, FindingKind::Dynamic, "`Invoke-Expression` executes dynamic code", false);
                 continue;
             }
             "start-process" | "saps" => {
-                if lower_args.iter().any(|a| a == "-verb" || a.starts_with("-verb"))
-                    && parsed.args.iter().any(|a| a.eq_ignore_ascii_case("runas"))
-                {
-                    push_finding(
-                        out,
-                        FindingKind::Privileged,
-                        "Start-Process -Verb RunAs requests elevation",
-                        false,
-                    );
+                if lower_args.iter().any(|a| a == "-verb" || a.starts_with("-verb")) && parsed.args.iter().any(|a| a.eq_ignore_ascii_case("runas")) {
+                    push_finding(out, FindingKind::Privileged, "Start-Process -Verb RunAs requests elevation", false);
                 }
-                push_finding(
-                    out,
-                    FindingKind::Dynamic,
-                    "Start-Process launches detached processes that cannot be tracked",
-                    false,
-                );
+                push_finding(out, FindingKind::Dynamic, "Start-Process launches detached processes that cannot be tracked", false);
                 continue;
             }
             _ => {}
@@ -227,18 +186,10 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
         }
         // A pipe into an interpreter (e.g. `curl … | sh`) feeds untrusted input.
         if idx > 0
-            && matches!(
-                program,
-                "sh" | "bash" | "zsh" | "dash" | "cmd" | "powershell" | "pwsh" | "python" | "python3" | "node" | "perl" | "ruby"
-            )
+            && matches!(program, "sh" | "bash" | "zsh" | "dash" | "cmd" | "powershell" | "pwsh" | "python" | "python3" | "node" | "perl" | "ruby")
             && parsed.args.iter().all(|a| a.starts_with('-'))
         {
-            push_finding(
-                out,
-                FindingKind::Dynamic,
-                format!("piped input executed by `{program}` cannot be verified before running"),
-                false,
-            );
+            push_finding(out, FindingKind::Dynamic, format!("piped input executed by `{program}` cannot be verified before running"), false);
         }
 
         // --- privilege escalation (also analyze the wrapped command)
@@ -376,10 +327,7 @@ fn push_segment(segments: &mut Vec<String>, cur: &mut String) {
 
 fn strip_outer_quotes(s: &str) -> &str {
     let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
+    if bytes.len() >= 2 && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"') || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')) {
         &s[1..s.len() - 1]
     } else {
         s
@@ -472,10 +420,9 @@ fn redirect_prefix(tok: &str) -> Option<(bool, Option<String>)> {
         (true, Some(r))
     } else if let Some(r) = head.strip_prefix('>') {
         (true, Some(r))
-    } else if let Some(r) = head.strip_prefix('<') {
-        (false, Some(r))
     } else {
-        return None;
+        let r = head.strip_prefix('<')?;
+        (false, Some(r))
     };
     // `p` must be 0 or a valid single-digit fd prefix with no other chars.
     if p > 0 && (p > 2 || !matches!(bytes[0], b'0' | b'1' | b'2')) {
@@ -552,8 +499,8 @@ fn has_flag(lower_args: &[String], short: &[&str], long: &[&str]) -> bool {
         if long.iter().any(|l| a == l) {
             return true;
         }
-        let short_form = (a.starts_with('-') && !a.starts_with("--"))
-            || (a.starts_with('/') && a.len() <= 3 && a[1..].chars().all(|c| c.is_ascii_alphabetic()));
+        let short_form =
+            (a.starts_with('-') && !a.starts_with("--")) || (a.starts_with('/') && a.len() <= 3 && a[1..].chars().all(|c| c.is_ascii_alphabetic()));
         if short_form {
             for s in short {
                 if a[1..].contains(s) {
@@ -572,10 +519,8 @@ fn is_catastrophic_target(target: &str) -> bool {
     }
     let std = t.replace('\\', "/");
     let trimmed = std.trim_end_matches('/');
-    matches!(
-        trimmed,
-        "" | "/" | "~" | "~/*" | "$home" | "${home}" | "%userprofile%" | "%homepath%" | "%systemdrive%" | ".." | "../.." | "*" | "/*" | ".*"
-    ) || is_drive_root(&std)
+    matches!(trimmed, "" | "/" | "~" | "~/*" | "$home" | "${home}" | "%userprofile%" | "%homepath%" | "%systemdrive%" | ".." | "../.." | "*" | "/*" | ".*")
+        || is_drive_root(&std)
         || t == "*"
         || t == "*.*"
         || t.starts_with("c:/windows")
@@ -597,14 +542,7 @@ fn has_shell_var(s: &str) -> bool {
     s.contains('$') || s.contains('%')
 }
 
-fn check_command(
-    program: &str,
-    args: &[String],
-    lower_args: &[String],
-    raw: &str,
-    root: &Path,
-    out: &mut ShellAnalysis,
-) {
+fn check_command(program: &str, args: &[String], lower_args: &[String], raw: &str, root: &Path, out: &mut ShellAnalysis) {
     let targets: Vec<&String> = args.iter().filter(|a| !a.starts_with('-') && !a.starts_with('/')).collect();
     let _ = &targets;
     // All args including `/x` switches for cmd builtins.
@@ -619,15 +557,9 @@ fn check_command(
         "rm" => {
             let recursive = has_flag(lower_args, &["r"], &["--recursive"]);
             let force = has_flag(lower_args, &["f"], &["--force"]);
-            let critical = all_targets.iter().any(|t| is_catastrophic_target(t))
-                || (recursive && all_targets.is_empty());
+            let critical = all_targets.iter().any(|t| is_catastrophic_target(t)) || (recursive && all_targets.is_empty());
             if critical {
-                push_finding(
-                    out,
-                    FindingKind::Critical,
-                    format!("recursive delete on a critical path: {}", raw.chars().take(160).collect::<String>()),
-                    true,
-                );
+                push_finding(out, FindingKind::Critical, format!("recursive delete on a critical path: {}", raw.chars().take(160).collect::<String>()), true);
             } else {
                 let rem = !(recursive || force) || all_targets.iter().any(|t| has_shell_var(t));
                 push_finding(
@@ -644,21 +576,13 @@ fn check_command(
             let quiet = has_flag(lower_args, &["q"], &[]);
             let critical = all_targets.iter().any(|t| is_catastrophic_target(t));
             if critical {
-                push_finding(
-                    out,
-                    FindingKind::Critical,
-                    format!("delete on a critical path: {}", raw.chars().take(160).collect::<String>()),
-                    true,
-                );
+                push_finding(out, FindingKind::Critical, format!("delete on a critical path: {}", raw.chars().take(160).collect::<String>()), true);
             } else {
                 let rem = all_targets.iter().any(|t| has_shell_var(t));
                 push_finding(
                     out,
                     FindingKind::Destructive,
-                    format!(
-                        "destructive command requires approval: {program}{}",
-                        if recursive && (force || quiet) { " /s /q" } else { "" }
-                    ),
+                    format!("destructive command requires approval: {program}{}", if recursive && (force || quiet) { " /s /q" } else { "" }),
                     !rem,
                 );
             }
@@ -737,10 +661,8 @@ fn check_command(
                 push_finding(out, FindingKind::Irreversible, "docker push is irreversible (requires approval, not rememberable)", false);
             }
         }
-        "gh" => {
-            if lower_args.first().map(|s| s == "release").unwrap_or(false) && lower_args.get(1).map(|s| s == "create").unwrap_or(false) {
-                push_finding(out, FindingKind::Irreversible, "creating a release is irreversible (requires approval, not rememberable)", false);
-            }
+        "gh" if lower_args.first().is_some_and(|s| s == "release") && lower_args.get(1).is_some_and(|s| s == "create") => {
+            push_finding(out, FindingKind::Irreversible, "creating a release is irreversible (requires approval, not rememberable)", false);
         }
         _ => {}
     }
@@ -761,32 +683,17 @@ fn check_command(
             continue;
         }
         if has_shell_var(t) {
-            push_finding(
-                out,
-                FindingKind::RedirectEscape,
-                format!("output redirection to a variable target cannot be verified: {t}"),
-                false,
-            );
+            push_finding(out, FindingKind::RedirectEscape, format!("output redirection to a variable target cannot be verified: {t}"), false);
             continue;
         }
         let resolved = resolve_lexical(root, t);
         let root_norm = normalize_for_compare(root);
         if !resolved.starts_with(&root_norm) {
-            push_finding(
-                out,
-                FindingKind::RedirectEscape,
-                format!("output redirection escapes the workspace: {t}"),
-                false,
-            );
+            push_finding(out, FindingKind::RedirectEscape, format!("output redirection escapes the workspace: {t}"), false);
             continue;
         }
         if is_protected_rel(&resolved, &root_norm) {
-            push_finding(
-                out,
-                FindingKind::RedirectEscape,
-                format!("output redirection targets a protected path: {t}"),
-                false,
-            );
+            push_finding(out, FindingKind::RedirectEscape, format!("output redirection targets a protected path: {t}"), false);
         }
     }
 }
@@ -795,7 +702,7 @@ fn check_git(lower_args: &[String], raw: &str, out: &mut ShellAnalysis) {
     let sub = lower_args.first().map(String::as_str).unwrap_or("");
     let rest: Vec<&str> = lower_args.iter().skip(1).map(String::as_str).collect();
     match sub {
-        "reset" if rest.iter().any(|a| *a == "--hard") => {
+        "reset" if rest.contains(&"--hard") => {
             push_finding(out, FindingKind::Destructive, "git reset --hard discards uncommitted changes", true);
         }
         "clean" if rest.iter().any(|a| *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))) => {
@@ -979,7 +886,7 @@ mod tests {
         let root = ws();
         let a = ShellAnalysis::analyze("sh -c \"rm -rf build\"", &root);
         assert!(a.has(FindingKind::Dynamic));
-        assert!(a.findings.iter().find(|f| f.kind == FindingKind::Dynamic).unwrap().rememberable == false);
+        assert!(!a.findings.iter().find(|f| f.kind == FindingKind::Dynamic).unwrap().rememberable);
         assert!(a.findings.iter().any(|f| f.kind == FindingKind::Destructive));
         assert!(a.programs.contains(&"rm".to_string()), "{:?}", a.programs);
 

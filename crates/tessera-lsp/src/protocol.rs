@@ -44,25 +44,20 @@ pub async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result
             if content_length.is_some() {
                 break;
             }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing Content-Length header",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header"));
         }
         if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
             content_length = rest.trim().parse::<usize>().ok();
         }
         // Other headers (Content-Type, ...) are ignored.
     }
-    let len = content_length
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length"))?;
+    let len = content_length.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length"))?;
     if len > 64 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP message too large"));
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
-    let v: Value = serde_json::from_slice(&buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad LSP JSON: {e}")))?;
+    let v: Value = serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad LSP JSON: {e}")))?;
     Ok(Some(v))
 }
 
@@ -134,18 +129,8 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 /// Convert a single raw LSP diagnostic JSON object into our `Diagnostic`.
 pub fn diagnostic_from_raw(uri: &str, raw: &Value) -> Option<Diagnostic> {
     let message = raw.get("message")?.as_str()?.to_string();
-    let line = raw
-        .get("range")
-        .and_then(|r| r.get("start"))
-        .and_then(|s| s.get("line"))
-        .and_then(|l| l.as_u64())
-        .unwrap_or(0) as u32;
-    let character = raw
-        .get("range")
-        .and_then(|r| r.get("start"))
-        .and_then(|s| s.get("character"))
-        .and_then(|c| c.as_u64())
-        .unwrap_or(0) as u32;
+    let line = raw.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+    let character = raw.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).and_then(|c| c.as_u64()).unwrap_or(0) as u32;
     let severity = raw.get("severity").and_then(|s| s.as_u64()).unwrap_or(1) as u8;
     let code = raw.get("code").map(|c| match c {
         Value::String(s) => s.clone(),
@@ -158,11 +143,7 @@ pub fn diagnostic_from_raw(uri: &str, raw: &Value) -> Option<Diagnostic> {
 /// Parse `textDocument/publishDiagnostics` params into a flat diagnostic list.
 pub fn parse_publish_diagnostics(params: &Value) -> Vec<Diagnostic> {
     let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-    params
-        .get("diagnostics")
-        .and_then(|d| d.as_array())
-        .map(|arr| arr.iter().filter_map(|raw| diagnostic_from_raw(uri, raw)).collect())
-        .unwrap_or_default()
+    params.get("diagnostics").and_then(|d| d.as_array()).map(|arr| arr.iter().filter_map(|raw| diagnostic_from_raw(uri, raw)).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -183,11 +164,7 @@ mod tests {
     async fn reads_framed_messages_including_extra_headers() {
         let msg = serde_json::json!({"jsonrpc":"2.0","method":"m","params":{}});
         let body = serde_json::to_vec(&msg).unwrap();
-        let mut wire = format!(
-            "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
+        let mut wire = format!("Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n", body.len()).into_bytes();
         wire.extend_from_slice(&body);
         let mut reader = BufReader::new(std::io::Cursor::new(wire));
         let got = read_message(&mut reader).await.unwrap().unwrap();
@@ -241,10 +218,7 @@ mod tests {
         assert!(!uri.contains(' '), "space must be encoded: {uri}");
         assert!(!uri.contains('#'), "hash must be encoded: {uri}");
         let back = uri_to_path(&uri).unwrap();
-        assert_eq!(
-            std::fs::canonicalize(&back).unwrap(),
-            std::fs::canonicalize(&file).unwrap()
-        );
+        assert_eq!(std::fs::canonicalize(&back).unwrap(), std::fs::canonicalize(&file).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tessera_protocol::{
-    severity_label, DiagnosticsProvider, DiagnosticsReport, FileDiagnostic,
-};
+use tessera_protocol::{severity_label, DiagnosticsProvider, DiagnosticsReport, FileDiagnostic};
 
 /// Bounded waits for one diagnostics pass (milliseconds).
 #[derive(Debug, Clone, Copy)]
@@ -62,17 +60,14 @@ fn probe_command(spec: &crate::LspSpec) -> std::process::Command {
     #[cfg(windows)]
     {
         if let Some(path) = tessera_runner::find_on_path(&spec.command) {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
+            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
             if matches!(ext.as_deref(), Some("cmd") | Some("bat")) {
                 use std::os::windows::process::CommandExt;
                 let mut line = format!("\"{}\"", path.display());
                 for a in &spec.args {
                     line.push(' ');
-                    let safe = !a.is_empty()
-                        && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '+' | ','));
+                    let safe =
+                        !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '+' | ','));
                     if safe {
                         line.push_str(a);
                     } else {
@@ -102,12 +97,7 @@ fn probe_command(spec: &crate::LspSpec) -> std::process::Command {
 /// Whether a language server command is actually runnable (a rustup proxy
 /// without the component installed answers `--version` with an error).
 pub fn command_is_runnable(cmd: &str) -> bool {
-    let spec = crate::LspSpec {
-        language: "any".into(),
-        command: cmd.to_string(),
-        args: vec!["--version".into()],
-        available: true,
-    };
+    let spec = crate::LspSpec { language: "any".into(), command: cmd.to_string(), args: vec!["--version".into()], available: true };
     probe_command(&spec)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -130,9 +120,7 @@ pub fn spec_is_runnable(spec: &crate::LspSpec) -> bool {
     let mut cmd = probe_command(spec);
     // Keep stdin open (piped, held by the Child): servers that read LSP frames
     // from stdin would exit immediately on EOF if stdin were /dev/null.
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -161,11 +149,7 @@ pub fn find_runnable_spec(root: &Path) -> Option<LspSpec> {
         if cmd.is_empty() {
             return None;
         }
-        let args: Vec<String> = std::env::var("TESSERA_LSP_ARGS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
+        let args: Vec<String> = std::env::var("TESSERA_LSP_ARGS").unwrap_or_default().split_whitespace().map(str::to_string).collect();
         let detected = detect_lsp_specs(root);
         let language = std::env::var("TESSERA_LSP_LANG")
             .ok()
@@ -178,9 +162,7 @@ pub fn find_runnable_spec(root: &Path) -> Option<LspSpec> {
         }
         return None;
     }
-    detect_lsp_specs(root)
-        .into_iter()
-        .find(|s| s.available && spec_is_runnable(s))
+    detect_lsp_specs(root).into_iter().find(|s| s.available && spec_is_runnable(s))
 }
 
 fn supported_extension(language: &str, file: &str) -> bool {
@@ -208,11 +190,7 @@ fn relative_label(root_canon: &Path, path: &Path) -> String {
     let cand = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root_s = norm_slashes(&root_canon.to_string_lossy());
     let cand_s = norm_slashes(&cand.to_string_lossy());
-    let (root_cmp, cand_cmp) = if cfg!(windows) {
-        (root_s.to_lowercase(), cand_s.to_lowercase())
-    } else {
-        (root_s.clone(), cand_s.clone())
-    };
+    let (root_cmp, cand_cmp) = if cfg!(windows) { (root_s.to_lowercase(), cand_s.to_lowercase()) } else { (root_s.clone(), cand_s.clone()) };
     if cand_cmp == root_cmp {
         return ".".to_string();
     }
@@ -239,12 +217,7 @@ fn to_file_diagnostic(file: &str, d: &Diagnostic) -> FileDiagnostic {
 
 impl LspDiagnostics {
     pub fn from_spec(root: &Path, spec: LspSpec) -> Self {
-        Self {
-            root: root.to_path_buf(),
-            spec,
-            timing: LspTiming::default(),
-            state: tokio::sync::Mutex::new(None),
-        }
+        Self { root: root.to_path_buf(), spec, timing: LspTiming::default(), state: tokio::sync::Mutex::new(None) }
     }
 
     pub fn with_timing(mut self, timing: LspTiming) -> Self {
@@ -292,10 +265,7 @@ impl LspDiagnostics {
         }
         if wanted.is_empty() {
             report.available = true;
-            report.note = Some(format!(
-                "no {} source files among the changed paths",
-                self.spec.language
-            ));
+            report.note = Some(format!("no {} source files among the changed paths", self.spec.language));
             return report;
         }
 
@@ -432,7 +402,7 @@ impl LspDiagnostics {
 
         let root_canon = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         let mut diagnostics: Vec<FileDiagnostic> = Vec::new();
-        for (_key, (uri, list)) in &latest {
+        for (uri, list) in latest.values() {
             let file_label = match uri_to_path(uri) {
                 Some(p) => relative_label(&root_canon, &p),
                 None => uri.clone(),
@@ -441,21 +411,13 @@ impl LspDiagnostics {
                 diagnostics.push(to_file_diagnostic(&file_label, d));
             }
         }
-        diagnostics.sort_by(|a, b| {
-            a.file
-                .cmp(&b.file)
-                .then(a.line.cmp(&b.line))
-                .then(a.character.cmp(&b.character))
-        });
+        diagnostics.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)).then(a.character.cmp(&b.character)));
 
         report.available = true;
         report.files = sent;
         report.diagnostics = diagnostics;
         if timed_out_without {
-            report.note = Some(format!(
-                "no diagnostics published within {} ms (the server may still be indexing)",
-                self.timing.first_ms
-            ));
+            report.note = Some(format!("no diagnostics published within {} ms (the server may still be indexing)", self.timing.first_ms));
         }
         report
     }
@@ -478,10 +440,8 @@ mod tests {
 
     #[test]
     fn handles_only_matching_source_extensions() {
-        let rust = LspDiagnostics::from_spec(
-            Path::new("."),
-            LspSpec { language: "rust".into(), command: "rust-analyzer".into(), args: vec![], available: true },
-        );
+        let rust =
+            LspDiagnostics::from_spec(Path::new("."), LspSpec { language: "rust".into(), command: "rust-analyzer".into(), args: vec![], available: true });
         assert!(rust.handles("src/lib.rs"));
         assert!(rust.handles("src\\main.RS"));
         assert!(!rust.handles("README.md"));

@@ -88,14 +88,7 @@ impl Tool for MemoryTool {
                 if trimmed.is_empty() {
                     ToolResult::ok(&call.id, format!("(project memory is empty: {path_s})"))
                 } else {
-                    ToolResult::ok(
-                        &call.id,
-                        format!(
-                            "[project memory: {}/{} chars · {path_s}]\n{trimmed}",
-                            existing.chars().count(),
-                            MAX_PROJECT_MEMORY_CHARS
-                        ),
-                    )
+                    ToolResult::ok(&call.id, format!("[project memory: {}/{} chars · {path_s}]\n{trimmed}", existing.chars().count(), MAX_PROJECT_MEMORY_CHARS))
                 }
             }
             "add" => {
@@ -109,18 +102,12 @@ impl Tool for MemoryTool {
                 if text.chars().count() > 300 {
                     return ToolResult::error(
                         &call.id,
-                        format!(
-                            "memory add: entry is {} chars; keep each memory entry concise (≤300 chars)",
-                            text.chars().count()
-                        ),
+                        format!("memory add: entry is {} chars; keep each memory entry concise (≤300 chars)", text.chars().count()),
                     );
                 }
                 let entry = if text.starts_with("- ") { text.clone() } else { format!("- {text}") };
                 if existing.lines().any(|l| l.trim() == entry.trim()) {
-                    return ToolResult::ok(
-                        &call.id,
-                        format!("already in project memory; nothing changed ({path_s})"),
-                    );
+                    return ToolResult::ok(&call.id, format!("already in project memory; nothing changed ({path_s})"));
                 }
                 let mut new_content = if existing.trim().is_empty() {
                     format!("{HEADER}\n\n")
@@ -155,12 +142,7 @@ impl Tool for MemoryTool {
                     return ToolResult::error(&call.id, format!("memory {action}: `old_text` must not be empty"));
                 }
                 let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
-                let hits: Vec<usize> = lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, l)| l.contains(needle))
-                    .map(|(i, _)| i)
-                    .collect();
+                let hits: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.contains(needle)).map(|(i, _)| i).collect();
                 if hits.len() != 1 {
                     return ToolResult::error(
                         &call.id,
@@ -183,12 +165,7 @@ impl Tool for MemoryTool {
                     }
                     ToolResult::ok(
                         &call.id,
-                        format!(
-                            "memory updated: removed `{}` ({}/{} chars)",
-                            old_line.trim(),
-                            new_content.chars().count(),
-                            MAX_PROJECT_MEMORY_CHARS
-                        ),
+                        format!("memory updated: removed `{}` ({}/{} chars)", old_line.trim(), new_content.chars().count(), MAX_PROJECT_MEMORY_CHARS),
                     )
                 } else {
                     let Some(raw_new) = arg_str(&call.arguments, "content") else {
@@ -198,11 +175,7 @@ impl Tool for MemoryTool {
                     if text.is_empty() {
                         return ToolResult::error(&call.id, "memory replace: `content` must not be empty (use remove)");
                     }
-                    let replacement = if old_line.trim_start().starts_with("- ") && !text.starts_with("- ") {
-                        format!("- {text}")
-                    } else {
-                        text.clone()
-                    };
+                    let replacement = if old_line.trim_start().starts_with("- ") && !text.starts_with("- ") { format!("- {text}") } else { text.clone() };
                     lines[idx] = replacement.clone();
                     let mut new_content = lines.join("\n");
                     new_content.push('\n');
@@ -224,10 +197,7 @@ impl Tool for MemoryTool {
                     )
                 }
             }
-            other => ToolResult::error(
-                &call.id,
-                format!("unknown memory action `{other}` (use view | add | replace | remove)"),
-            ),
+            other => ToolResult::error(&call.id, format!("unknown memory action `{other}` (use view | add | replace | remove)")),
         }
     }
 }

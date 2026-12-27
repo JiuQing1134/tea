@@ -63,17 +63,8 @@ pub struct ContextView {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ContextOp {
-    Drop {
-        from: usize,
-        to: usize,
-        call_id: String,
-    },
-    Replace {
-        from: usize,
-        to: usize,
-        summary: String,
-        call_id: String,
-    },
+    Drop { from: usize, to: usize, call_id: String },
+    Replace { from: usize, to: usize, summary: String, call_id: String },
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -106,17 +97,8 @@ fn result_text(blocks: &[Block], out: &mut String) {
 impl ContextView {
     /// Build a view from the model-visible messages (`messages[1..]`, system prompt
     /// excluded). `token_fn` returns an approximate token count for one message.
-    pub fn build(
-        visible: &[Message],
-        context_window: Option<u64>,
-        token_fn: &dyn Fn(&Message) -> u64,
-        note: Option<String>,
-    ) -> Self {
-        let protected_from = visible
-            .iter()
-            .rposition(|m| m.role == Role::Assistant)
-            .map(|i| i + 1)
-            .unwrap_or(visible.len() + 1);
+    pub fn build(visible: &[Message], context_window: Option<u64>, token_fn: &dyn Fn(&Message) -> u64, note: Option<String>) -> Self {
+        let protected_from = visible.iter().rposition(|m| m.role == Role::Assistant).map(|i| i + 1).unwrap_or(visible.len() + 1);
         let mut entries = Vec::with_capacity(visible.len());
         let mut total_tokens: u64 = 0;
         for (i, m) in visible.iter().enumerate() {
@@ -174,7 +156,11 @@ impl ContextView {
                 _ => "text",
             };
             let raw_preview = if preview_parts.is_empty() {
-                if has_reasoning { "[reasoning]".to_string() } else { String::new() }
+                if has_reasoning {
+                    "[reasoning]".to_string()
+                } else {
+                    String::new()
+                }
             } else {
                 preview_parts.join(" | ")
             };
@@ -197,12 +183,7 @@ impl ContextView {
 
 /// Validate a `drop` (no replacement) or `replace` (summary) of messages `from..=to`.
 /// Returns a model-readable error string when the edit is not allowed.
-pub fn validate_context_edit(
-    view: &ContextView,
-    from: usize,
-    to: usize,
-    replacement: Option<&str>,
-) -> Result<(), String> {
+pub fn validate_context_edit(view: &ContextView, from: usize, to: usize, replacement: Option<&str>) -> Result<(), String> {
     let len = view.entries.len();
     if len == 0 {
         return Err("no editable messages in context".to_string());
@@ -214,9 +195,7 @@ pub fn validate_context_edit(
         return Err(format!("`to` ({to}) must be >= `from` ({from})"));
     }
     if to > len {
-        return Err(format!(
-            "`to` ({to}) is past the last message (#{len}); call action=view for the current numbering"
-        ));
+        return Err(format!("`to` ({to}) is past the last message (#{len}); call action=view for the current numbering"));
     }
     let pf = view.protected_from;
     if pf >= 1 && to >= pf {
@@ -232,9 +211,7 @@ pub fn validate_context_edit(
         }
         let n = trimmed.chars().count();
         if n > MAX_CONTEXT_EDIT_SUMMARY_CHARS {
-            return Err(format!(
-                "`summary` is too long ({n} chars; maximum {MAX_CONTEXT_EDIT_SUMMARY_CHARS})"
-            ));
+            return Err(format!("`summary` is too long ({n} chars; maximum {MAX_CONTEXT_EDIT_SUMMARY_CHARS})"));
         }
     }
     let removed = |i: usize| i >= from && i <= to;
@@ -266,22 +243,15 @@ pub fn validate_context_edit(
                 ));
             }
             let prev = &view.entries[i - 2];
-            let prev_ok = prev.role == "assistant"
-                && !prev.call_ids.is_empty()
-                && e.call_ids.iter().all(|id| prev.call_ids.contains(id));
+            let prev_ok = prev.role == "assistant" && !prev.call_ids.is_empty() && e.call_ids.iter().all(|id| prev.call_ids.contains(id));
             if !prev_ok {
-                return Err(format!(
-                    "message #{i} holds tool results that do not belong to message #{}; edit the matching call/result pair together",
-                    i - 1
-                ));
+                return Err(format!("message #{i} holds tool results that do not belong to message #{}; edit the matching call/result pair together", i - 1));
             }
         }
     }
     if replacement.is_none() {
         // Dropping must not remove the last user instruction from the context.
-        let has_user_text = view.entries.iter().any(|e| {
-            !removed(e.index) && e.role == "user" && (e.kind == "text" || e.kind == "mixed")
-        });
+        let has_user_text = view.entries.iter().any(|e| !removed(e.index) && e.role == "user" && (e.kind == "text" || e.kind == "mixed"));
         if !has_user_text {
             return Err(format!(
                 "dropping #{from}–#{to} would remove the last user instruction from the context; use action=replace with a short summary instead"
@@ -306,19 +276,12 @@ fn fmt_tokens(n: u64) -> String {
 /// Render the `action=view` text: numbered message list plus editing hints.
 pub fn render_context_view(view: &ContextView) -> String {
     let len = view.entries.len();
-    let mut header = format!(
-        "Context: {len} message(s), ~{} tokens estimated",
-        fmt_tokens(view.total_tokens)
-    );
+    let mut header = format!("Context: {len} message(s), ~{} tokens estimated", fmt_tokens(view.total_tokens));
     if let Some(w) = view.context_window {
         if w > 0 {
             let free = w.saturating_sub(view.total_tokens);
             let pct = ((view.total_tokens as f64 / w as f64) * 100.0).round() as u64;
-            header.push_str(&format!(
-                " · window {} (~{} free, {pct}% used)",
-                fmt_tokens(w),
-                fmt_tokens(free)
-            ));
+            header.push_str(&format!(" · window {} (~{} free, {pct}% used)", fmt_tokens(w), fmt_tokens(free)));
         }
     }
     if let Some(note) = &view.note {
@@ -328,40 +291,23 @@ pub fn render_context_view(view: &ContextView) -> String {
     }
     let mut lines: Vec<String> = vec![header];
     let mut used_chars = 0usize;
-    let mut shown = 0usize;
-    for e in &view.entries {
+    for (shown, e) in view.entries.iter().enumerate() {
         let flag = if e.protected { " [protected]" } else { "" };
-        let line = format!(
-            "#{:<3} {:<9} {:<11} ~{:<6} {}{}",
-            e.index,
-            e.role,
-            e.kind,
-            fmt_tokens(e.tokens),
-            e.preview,
-            flag
-        );
+        let line = format!("#{:<3} {:<9} {:<11} ~{:<6} {}{}", e.index, e.role, e.kind, fmt_tokens(e.tokens), e.preview, flag);
         if used_chars + line.chars().count() + 1 > MAX_CONTEXT_VIEW_CHARS && shown > 0 {
-            lines.push(format!(
-                "… {} more message(s) not shown (view limit reached); editing by number still works.",
-                len - shown
-            ));
+            lines.push(format!("… {} more message(s) not shown (view limit reached); editing by number still works.", len - shown));
             break;
         }
         used_chars += line.chars().count() + 1;
         lines.push(line);
-        shown += 1;
     }
     let pf = view.protected_from;
     if pf <= len {
         let editable = pf.saturating_sub(1);
         if editable >= 1 {
-            lines.push(format!(
-                "Editable: #1–#{editable}. Protected (current turn): #{pf}–#{len}."
-            ));
+            lines.push(format!("Editable: #1–#{editable}. Protected (current turn): #{pf}–#{len}."));
         } else {
-            lines.push(format!(
-                "Editable: none yet (the whole current turn, #{pf}–#{len}, is protected)."
-            ));
+            lines.push(format!("Editable: none yet (the whole current turn, #{pf}–#{len}, is protected)."));
         }
     }
     lines.push(
@@ -408,10 +354,7 @@ impl Tool for ContextTool {
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let Some(state) = &ctx.context_state else {
-            return ToolResult::error(
-                &call.id,
-                "context: model-managed context is not available in this run (no context state was attached)",
-            );
+            return ToolResult::error(&call.id, "context: model-managed context is not available in this run (no context state was attached)");
         };
         let view = match state.lock() {
             Ok(g) => g.clone(),
@@ -424,18 +367,11 @@ impl Tool for ContextTool {
                 let from = call.arguments.get("from").and_then(|v| v.as_u64());
                 let to = call.arguments.get("to").and_then(|v| v.as_u64());
                 let (Some(from), Some(to)) = (from, to) else {
-                    return ToolResult::error(
-                        &call.id,
-                        format!("context: `{action}` needs integer `from` and `to` (call action=view for message numbers)"),
-                    );
+                    return ToolResult::error(&call.id, format!("context: `{action}` needs integer `from` and `to` (call action=view for message numbers)"));
                 };
                 let from = from as usize;
                 let to = to as usize;
-                let summary = if action == "replace" {
-                    Some(arg_str(&call.arguments, "summary").unwrap_or_default())
-                } else {
-                    None
-                };
+                let summary = if action == "replace" { Some(arg_str(&call.arguments, "summary").unwrap_or_default()) } else { None };
                 if let Err(e) = validate_context_edit(&view, from, to, summary.as_deref()) {
                     return ToolResult::error(&call.id, format!("context: {e}"));
                 }
@@ -457,12 +393,7 @@ impl Tool for ContextTool {
                     Some(s) => {
                         let trimmed = s.trim().to_string();
                         let chars = trimmed.chars().count();
-                        guard.push(ContextOp::Replace {
-                            from,
-                            to,
-                            summary: trimmed,
-                            call_id: call.id.clone(),
-                        });
+                        guard.push(ContextOp::Replace { from, to, summary: trimmed, call_id: call.id.clone() });
                         format!(
                             "context: replaced messages #{from}–#{to} ({dropped} message(s)) with a {chars}-char summary written by you. It becomes a user message named `[context edit] ...` on your next model call; the replaced messages will not be sent."
                         )
@@ -476,10 +407,7 @@ impl Tool for ContextTool {
                 };
                 ToolResult::ok(&call.id, msg)
             }
-            other => ToolResult::error(
-                &call.id,
-                format!("context: unknown action `{other}` (expected view, drop or replace)"),
-            ),
+            other => ToolResult::error(&call.id, format!("context: unknown action `{other}` (expected view, drop or replace)")),
         }
     }
 }
@@ -495,12 +423,15 @@ mod tests {
     fn sample() -> ContextView {
         view_of(
             vec![
-                Message::user("fix the failing test in lib.rs"),                                       // #1
+                Message::user("fix the failing test in lib.rs"), // #1
                 Message::assistant(vec![Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({"path": "lib.rs"}) }]), // #2
                 Message::user_blocks(vec![Block::ToolResult { call_id: "c1".into(), content: vec![Block::text("fn add() {}")], is_error: false }]), // #3
-                Message::assistant(vec![Block::text("I found the bug")]),                              // #4
-                Message::user("continue"),                                                               // #5
-                Message::assistant(vec![Block::Text { text: "working".into() }, Block::ToolCall { id: "c2".into(), name: "context".into(), arguments: json!({}) }]), // #6 (protected)
+                Message::assistant(vec![Block::text("I found the bug")]), // #4
+                Message::user("continue"),                       // #5
+                Message::assistant(vec![
+                    Block::Text { text: "working".into() },
+                    Block::ToolCall { id: "c2".into(), name: "context".into(), arguments: json!({}) },
+                ]), // #6 (protected)
             ],
             Some(128_000),
         )

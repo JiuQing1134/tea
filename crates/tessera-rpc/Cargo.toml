@@ -12,6 +12,7 @@ tessera-orchestrator = { path = "../tessera-orchestrator" }
 tessera-tools = { path = "../tessera-tools" }
 tessera-policy = { path = "../tessera-policy" }
 tessera-session = { path = "../tessera-session" }
+tessera-config = { path = "../tessera-config" }
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true

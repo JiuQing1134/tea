@@ -70,10 +70,7 @@ impl Tool for TodoTool {
                 }
                 let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
                 if !matches!(status, "pending" | "in_progress" | "completed") {
-                    return ToolResult::error(
-                        &call.id,
-                        format!("todos[{i}].status must be pending | in_progress | completed"),
-                    );
+                    return ToolResult::error(&call.id, format!("todos[{i}].status must be pending | in_progress | completed"));
                 }
                 if status == "in_progress" {
                     in_progress += 1;
@@ -81,10 +78,7 @@ impl Tool for TodoTool {
                 items.push(TodoItem { content: content.to_string(), status: status.to_string() });
             }
             if in_progress > 1 {
-                return ToolResult::error(
-                    &call.id,
-                    format!("at most one todo can be in_progress (got {in_progress})"),
-                );
+                return ToolResult::error(&call.id, format!("at most one todo can be in_progress (got {in_progress})"));
             }
             // Recover from a poisoned lock instead of panicking: a previous panic while
             // holding the list must not take the todo tool down permanently.
@@ -121,11 +115,7 @@ mod tests {
         let r = TodoTool.execute(&read, &ctx).await;
         assert!(r.preview.contains("write fix"));
 
-        let bad = ToolCall {
-            id: "c3".into(),
-            name: "todo".into(),
-            arguments: json!({"todos": [{"content": "x", "status": "doing"}]}),
-        };
+        let bad = ToolCall { id: "c3".into(), name: "todo".into(), arguments: json!({"todos": [{"content": "x", "status": "doing"}]}) };
         let r = TodoTool.execute(&bad, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Error);
         // Existing list unchanged after invalid update.
@@ -145,11 +135,7 @@ mod tests {
         .join();
         assert!(ctx.todos.is_poisoned());
 
-        let call = ToolCall {
-            id: "p1".into(),
-            name: "todo".into(),
-            arguments: json!({"todos": [{"content": "still works", "status": "pending"}]}),
-        };
+        let call = ToolCall { id: "p1".into(), name: "todo".into(), arguments: json!({"todos": [{"content": "still works", "status": "pending"}]}) };
         let r = TodoTool.execute(&call, &ctx).await;
         assert_eq!(r.status, tessera_protocol::ToolStatus::Ok);
         assert!(r.preview.contains("[ ] still works"));

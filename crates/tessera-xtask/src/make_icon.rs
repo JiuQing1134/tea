@@ -191,9 +191,7 @@ fn downscale(src: &[u8], size: usize) -> Vec<u8> {
 fn encode_png(rgba: &[u8], size: usize) -> Result<Vec<u8>, String> {
     let img = image::RgbaImage::from_raw(size as u32, size as u32, rgba.to_vec()).ok_or("bad RGBA buffer")?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut cursor, image::ImageFormat::Png)
-        .map_err(|e| format!("PNG encode: {e}"))?;
+    image::DynamicImage::ImageRgba8(img).write_to(&mut cursor, image::ImageFormat::Png).map_err(|e| format!("PNG encode: {e}"))?;
     Ok(cursor.into_inner())
 }
 

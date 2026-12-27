@@ -116,10 +116,7 @@ fn plugins_root(config_dir: &Path) -> PathBuf {
 }
 
 fn load_state(config_dir: &Path) -> BTreeMap<String, bool> {
-    std::fs::read_to_string(plugins_root(config_dir).join("state.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(plugins_root(config_dir).join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn save_state(config_dir: &Path, state: &BTreeMap<String, bool>) -> Result<(), String> {
@@ -130,10 +127,7 @@ fn save_state(config_dir: &Path, state: &BTreeMap<String, bool>) -> Result<(), S
 fn normalize_manifest(mut m: PluginManifest) -> Result<PluginManifest, String> {
     m.name = m.name.trim().to_string();
     if !is_valid_name(&m.name) {
-        return Err(format!(
-            "invalid plugin name `{}` (use [a-z0-9][a-z0-9_-]*, max 64 chars)",
-            m.name
-        ));
+        return Err(format!("invalid plugin name `{}` (use [a-z0-9][a-z0-9_-]*, max 64 chars)", m.name));
     }
     m.version = m.version.trim().to_string();
     if m.version.is_empty() {
@@ -144,9 +138,7 @@ fn normalize_manifest(mut m: PluginManifest) -> Result<PluginManifest, String> {
     }
     for rel in &m.skills {
         let p = Path::new(rel);
-        let safe = !rel.trim().is_empty()
-            && !p.is_absolute()
-            && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        let safe = !rel.trim().is_empty() && !p.is_absolute() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
         if !safe {
             return Err(format!("invalid skills dir `{rel}` (must be a relative path without `..`)"));
         }
@@ -162,10 +154,8 @@ fn normalize_manifest(mut m: PluginManifest) -> Result<PluginManifest, String> {
 }
 
 fn read_manifest(dir: &Path) -> Result<PluginManifest, String> {
-    let raw = std::fs::read_to_string(dir.join("plugin.json"))
-        .map_err(|e| format!("read {}/plugin.json: {e}", dir.display()))?;
-    let m: PluginManifest =
-        serde_json::from_str(&raw).map_err(|e| format!("invalid plugin.json in {}: {e}", dir.display()))?;
+    let raw = std::fs::read_to_string(dir.join("plugin.json")).map_err(|e| format!("read {}/plugin.json: {e}", dir.display()))?;
+    let m: PluginManifest = serde_json::from_str(&raw).map_err(|e| format!("invalid plugin.json in {}: {e}", dir.display()))?;
     normalize_manifest(m)
 }
 
@@ -227,7 +217,7 @@ fn detail_view(manifest: &PluginManifest, summaries: &[(String, String)]) -> Str
 fn info_from_dir(dir: &Path, _config_dir: &Path, state: &BTreeMap<String, bool>) -> Option<PluginInfo> {
     let manifest = read_manifest(dir).ok()?;
     let skills = skill_summaries(dir, &manifest).len();
-    let enabled = state.get(&manifest.name).copied().unwrap_or(true);
+    let enabled = state.get(&manifest.name).copied().unwrap_or(false);
     Some(PluginInfo {
         name: manifest.name.clone(),
         version: manifest.version.clone(),
@@ -266,12 +256,7 @@ fn installed_dirs(config_dir: &Path) -> Vec<(PathBuf, String, bool)> {
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| !n.starts_with('.'))
-                .unwrap_or(false)
-        })
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).map(|n| !n.starts_with('.')).unwrap_or(false))
         .collect();
     dirs.sort();
     let mut out = Vec::new();
@@ -309,11 +294,7 @@ fn score_plugin(tokens: &[String], hay: &str, name: &str) -> i64 {
 /// version and contributed skill names.
 pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchResult> {
     let state = load_state(config_dir);
-    let tokens: Vec<String> = query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let tokens: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut entries: Vec<(i64, PluginSearchResult)> = Vec::new();
     let mut installed_names: Vec<String> = Vec::new();
     for (dir, _, _) in installed_dirs(config_dir) {
@@ -334,7 +315,7 @@ pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchRe
         if !tokens.iter().all(|t| hay.contains(t)) {
             continue;
         }
-        let enabled = state.get(&manifest.name).copied().unwrap_or(true);
+        let enabled = state.get(&manifest.name).copied().unwrap_or(false);
         let score = score_plugin(&tokens, &hay, &manifest.name);
         let info = PluginSearchResult {
             name: manifest.name.clone(),
@@ -389,11 +370,7 @@ pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchRe
         ));
     }
     if tokens.is_empty() {
-        entries.sort_by(|a, b| {
-            b.1.installed
-                .cmp(&a.1.installed)
-                .then_with(|| a.1.name.cmp(&b.1.name))
-        });
+        entries.sort_by(|a, b| b.1.installed.cmp(&a.1.installed).then_with(|| a.1.name.cmp(&b.1.name)));
     } else {
         entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     }
@@ -405,10 +382,8 @@ pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchRe
 /// skips hidden entries (e.g. `.git`).
 fn copy_plugin_tree(src: &Path, dst: &Path, budget: &mut (usize, u64)) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
-        .map_err(|e| format!("read {}: {e}", src.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+    let mut entries: Vec<PathBuf> =
+        std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
     entries.sort();
     for path in entries {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -438,21 +413,10 @@ fn copy_plugin_tree(src: &Path, dst: &Path, budget: &mut (usize, u64)) -> Result
 }
 
 fn tmp_name(prefix: &str) -> String {
-    format!(
-        ".{prefix}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    )
+    format!(".{prefix}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))
 }
 
-fn finalize_install(
-    config_dir: &Path,
-    staging: &Path,
-    manifest: &PluginManifest,
-) -> Result<PluginInfo, String> {
+fn finalize_install(config_dir: &Path, staging: &Path, manifest: &PluginManifest) -> Result<PluginInfo, String> {
     let dest = plugins_root(config_dir).join(&manifest.name);
     if dest.exists() {
         std::fs::remove_dir_all(&dest).map_err(|e| format!("replace {}: {e}", dest.display()))?;
@@ -462,7 +426,10 @@ fn finalize_install(
         return Err(format!("install to {}: {e}", dest.display()));
     }
     let mut state = load_state(config_dir);
-    state.insert(manifest.name.clone(), true);
+    // Third-party plugins can contribute executable hooks and MCP commands.
+    // Installing files must not also activate code execution: the user
+    // explicitly enables the plugin after reviewing its detail page.
+    state.insert(manifest.name.clone(), false);
     save_state(config_dir, &state)?;
     info_from_dir(&dest, config_dir, &state).ok_or_else(|| "installed plugin is unreadable".to_string())
 }
@@ -473,13 +440,7 @@ fn finalize_install(
 ///   ≤ 5 MB, no symlinks);
 /// - `url`: an `https://` or `git@` git repository with `plugin.json` at the
 ///   root or one level deep (`git clone --depth 1`).
-pub fn install(
-    _cwd: &Path,
-    config_dir: &Path,
-    name: Option<&str>,
-    path: Option<&str>,
-    url: Option<&str>,
-) -> Result<PluginInfo, String> {
+pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<&str>, url: Option<&str>) -> Result<PluginInfo, String> {
     let name = name.map(str::trim).filter(|s| !s.is_empty());
     let path = path.map(str::trim).filter(|s| !s.is_empty());
     let url = url.map(str::trim).filter(|s| !s.is_empty());
@@ -493,10 +454,7 @@ pub fn install(
             return Err(format!("invalid plugin name `{name}`"));
         }
         let Some(b) = BUNDLED_PLUGINS.iter().find(|p| p.name == name) else {
-            return Err(format!(
-                "no bundled plugin named `{name}` (available: {})",
-                BUNDLED_PLUGINS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")
-            ));
+            return Err(format!("no bundled plugin named `{name}` (available: {})", BUNDLED_PLUGINS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")));
         };
         let staging = root.join(tmp_name("tmp-install"));
         let result = (|| -> Result<PluginInfo, String> {
@@ -505,8 +463,7 @@ pub fn install(
             let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
             crate::write_atomic(&staging.join("plugin.json"), manifest_json.as_bytes())?;
             for skill in b.skills {
-                let content = bundled_skill_content(skill)
-                    .ok_or_else(|| format!("bundled plugin `{}` references unknown skill `{skill}`", b.name))?;
+                let content = bundled_skill_content(skill).ok_or_else(|| format!("bundled plugin `{}` references unknown skill `{skill}`", b.name))?;
                 crate::write_atomic(&staging.join("skills").join(skill).join("SKILL.md"), content.as_bytes())?;
             }
             finalize_install(config_dir, &staging, &manifest)
@@ -555,20 +512,11 @@ pub fn install(
                 .map_err(|e| format!("read clone dir: {e}"))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
-                    p.is_dir()
-                        && !p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.starts_with('.'))
-                            .unwrap_or(false)
-                        && p.join("plugin.json").is_file()
+                    p.is_dir() && !p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false) && p.join("plugin.json").is_file()
                 })
                 .collect();
             candidates.sort();
-            candidates
-                .into_iter()
-                .next()
-                .ok_or_else(|| "repository does not contain a plugin.json (root or one level deep)".to_string())?
+            candidates.into_iter().next().ok_or_else(|| "repository does not contain a plugin.json (root or one level deep)".to_string())?
         };
         let _manifest = read_manifest(&plugin_src)?; // validates manifest before copying
         let staging = root.join(tmp_name("tmp-install"));
@@ -677,10 +625,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tessera_workspace_plugins_{name}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -717,7 +662,7 @@ mod tests {
         assert_eq!(info.name, "review-kit");
         assert_eq!(info.version, "1.0.0");
         assert_eq!(info.source, "installed");
-        assert!(info.enabled);
+        assert!(!info.enabled, "installing must not activate executable extensions");
         assert_eq!((info.skills, info.hooks, info.mcp), (2, 0, 0));
         assert!(cfg.join("plugins/review-kit/plugin.json").is_file());
         assert!(cfg.join("plugins/review-kit/skills/commit-message/SKILL.md").is_file());
@@ -726,10 +671,13 @@ mod tests {
         // Search now reports it installed; it sorts first for empty query.
         let all = search(&cwd, &cfg, "");
         assert_eq!(all[0].name, "review-kit");
-        assert!(all[0].installed && all[0].source == "installed" && all[0].enabled);
+        assert!(all[0].installed && all[0].source == "installed" && !all[0].enabled);
         assert_eq!(all.len(), 3);
 
-        // Skills contributed by the enabled plugin are discovered in prompts.
+        // Skills remain inactive until the user explicitly enables the plugin.
+        let skills = tessera_context::discover_skills_in(&cwd, &cfg);
+        assert!(skills.is_empty(), "{skills:?}");
+        set_enabled(&cfg, "review-kit", true).unwrap();
         let skills = tessera_context::discover_skills_in(&cwd, &cfg);
         let names: Vec<&str> = skills.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.contains(&"commit-message"));
@@ -788,11 +736,7 @@ mod tests {
 }"#,
         )
         .unwrap();
-        std::fs::write(
-            src.join("skills/extra/SKILL.md"),
-            "---\nname: extra-skill\ndescription: from a local plugin\n---\nbody\n",
-        )
-        .unwrap();
+        std::fs::write(src.join("skills/extra/SKILL.md"), "---\nname: extra-skill\ndescription: from a local plugin\n---\nbody\n").unwrap();
         // Also drop a .git dir which must be skipped when copying.
         std::fs::create_dir_all(src.join(".git")).unwrap();
         std::fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -802,11 +746,14 @@ mod tests {
         assert_eq!(info.version, "0.2.0");
         assert_eq!(info.author, "me");
         assert_eq!((info.skills, info.hooks, info.mcp), (1, 1, 1));
-        assert!(info.enabled);
+        assert!(!info.enabled);
         assert!(!cfg.join("plugins/local-plug/.git").exists(), ".git must not be copied");
         assert!(cfg.join("plugins/local-plug/skills/extra/SKILL.md").is_file());
 
-        // Hooks/MCP exposed when enabled, hidden when disabled.
+        // Hooks/MCP remain inactive after install and appear only on explicit enable.
+        assert!(enabled_plugin_hooks(&cfg).is_empty());
+        assert!(enabled_plugin_mcp(&cfg).is_empty());
+        set_enabled(&cfg, "local-plug", true).unwrap();
         let hooks = enabled_plugin_hooks(&cfg);
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0].event, "pre_tool");

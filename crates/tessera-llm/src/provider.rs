@@ -12,16 +12,37 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
-    TextDelta { text: String },
-    ReasoningDelta { text: String },
+    TextDelta {
+        text: String,
+    },
+    ReasoningDelta {
+        text: String,
+    },
     /// Opaque provider signature for the current reasoning/thinking block
     /// (Anthropic `signature_delta`); replayed on the next request.
-    ReasoningSignature { signature: String },
-    ToolCallStart { id: String, name: String },
-    ToolCallArgsDelta { id: String, delta: String },
-    ToolCallDone { id: String, name: String, arguments: serde_json::Value },
-    Usage { usage: Usage },
-    Finish { reason: FinishReason, raw: Option<String> },
+    ReasoningSignature {
+        signature: String,
+    },
+    ToolCallStart {
+        id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        id: String,
+        delta: String,
+    },
+    ToolCallDone {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    Usage {
+        usage: Usage,
+    },
+    Finish {
+        reason: FinishReason,
+        raw: Option<String>,
+    },
 }
 
 impl StreamEvent {
@@ -82,10 +103,7 @@ pub enum LlmError {
 impl LlmError {
     /// Classification from §16.3: only transient classes are retryable.
     pub fn retryable(&self) -> bool {
-        matches!(
-            self,
-            LlmError::RateLimit(_) | LlmError::Timeout(_) | LlmError::Transport(_) | LlmError::Server(_)
-        )
+        matches!(self, LlmError::RateLimit(_) | LlmError::Timeout(_) | LlmError::Transport(_) | LlmError::Server(_))
     }
     pub fn class_name(&self) -> &'static str {
         match self {
@@ -131,12 +149,8 @@ pub fn classify_http_status(status: u16, body: &str) -> LlmError {
 }
 
 /// Wrap an mpsc receiver as an `EventStream` (avoids an extra dependency).
-pub(crate) fn stream_from_receiver(
-    rx: tokio::sync::mpsc::Receiver<Result<StreamEvent, LlmError>>,
-) -> EventStream {
-    Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    }))
+pub(crate) fn stream_from_receiver(rx: tokio::sync::mpsc::Receiver<Result<StreamEvent, LlmError>>) -> EventStream {
+    Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
 }
 
 #[cfg(test)]
@@ -147,10 +161,7 @@ mod tests {
     fn classify_status() {
         assert!(matches!(classify_http_status(429, "slow down"), LlmError::RateLimit(_)));
         assert!(matches!(classify_http_status(401, "bad key"), LlmError::Auth(_)));
-        assert!(matches!(
-            classify_http_status(400, "This model's maximum context length is 128000 tokens"),
-            LlmError::ContextOverflow(_)
-        ));
+        assert!(matches!(classify_http_status(400, "This model's maximum context length is 128000 tokens"), LlmError::ContextOverflow(_)));
         assert!(matches!(classify_http_status(400, "invalid parameter"), LlmError::BadRequest(_)));
         assert!(matches!(classify_http_status(503, "unavailable"), LlmError::Server(_)));
         assert!(classify_http_status(429, "").retryable());

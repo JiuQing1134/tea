@@ -11,10 +11,5 @@ pub mod diagnostics;
 pub mod protocol;
 
 pub use client::{detect_lsp_specs, LspClient, LspSpec};
-pub use diagnostics::{
-    command_is_runnable, find_runnable_spec, spec_is_runnable, LspDiagnostics, LspTiming,
-};
-pub use protocol::{
-    diagnostic_from_raw, encode_message, parse_publish_diagnostics, path_to_uri, percent_decode,
-    read_message, uri_to_path, Diagnostic,
-};
+pub use diagnostics::{command_is_runnable, find_runnable_spec, spec_is_runnable, LspDiagnostics, LspTiming};
+pub use protocol::{diagnostic_from_raw, encode_message, parse_publish_diagnostics, path_to_uri, percent_decode, read_message, uri_to_path, Diagnostic};

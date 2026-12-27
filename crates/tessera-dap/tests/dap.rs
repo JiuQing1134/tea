@@ -132,18 +132,8 @@ async fn debug_program_helper_with_fake_adapter() {
     let program = cwd.join("prog.py");
     std::fs::write(&program, "print('hi')\n").unwrap();
     let adapter = fake_exe();
-    let summary = debug_program(
-        &program,
-        &[],
-        &[(program.clone(), 12)],
-        false,
-        Some(&adapter),
-        Some(&cwd),
-        &["x+1".to_string()],
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
+    let summary =
+        debug_program(&program, &[], &[(program.clone(), 12)], false, Some(&adapter), Some(&cwd), &["x+1".to_string()], Duration::from_secs(5)).await.unwrap();
     assert_eq!(summary["breakpoints_verified"], 1);
     assert_eq!(summary["breakpoints_total"], 1);
     assert_eq!(summary["stopped"]["reason"], "breakpoint");
@@ -200,10 +190,7 @@ async fn real_debugpy_reports_breakpoint_locals_eval_step_continue() {
     let top = &frames[0];
     assert_eq!(top["name"], "add", "top frame: {top}");
     assert_eq!(top["line"], bp_line, "top frame line: {top}");
-    assert!(
-        top["source"]["path"].as_str().unwrap_or("").replace('\\', "/").ends_with("prog.py"),
-        "frame source: {top}"
-    );
+    assert!(top["source"]["path"].as_str().unwrap_or("").replace('\\', "/").ends_with("prog.py"), "frame source: {top}");
     let frame_id = top["id"].as_i64().unwrap();
 
     let scopes = client.scopes(frame_id).await.expect("scopes");
@@ -213,11 +200,7 @@ async fn real_debugpy_reports_breakpoint_locals_eval_step_continue() {
         .and_then(|s| s["variablesReference"].as_i64())
         .expect("Locals scope");
     let vars = client.variables(locals_ref).await.expect("variables");
-    let val = |name: &str| {
-        vars.iter()
-            .find(|v| v["name"].as_str() == Some(name))
-            .and_then(|v| v["value"].as_str().map(str::to_string))
-    };
+    let val = |name: &str| vars.iter().find(|v| v["name"].as_str() == Some(name)).and_then(|v| v["value"].as_str().map(str::to_string));
     assert_eq!(val("a").as_deref(), Some("2"), "vars: {vars:?}");
     assert_eq!(val("b").as_deref(), Some("3"), "vars: {vars:?}");
 
@@ -245,18 +228,7 @@ async fn real_debugpy_via_debug_program_helper() {
     let cwd = temp_dir("real_helper");
     let program = cwd.join("prog.py");
     std::fs::write(&program, PY_PROG).unwrap();
-    let summary = debug_program(
-        &program,
-        &[],
-        &[(program.clone(), 2)],
-        false,
-        None,
-        Some(&cwd),
-        &["a*b".to_string()],
-        Duration::from_secs(30),
-    )
-    .await
-    .unwrap();
+    let summary = debug_program(&program, &[], &[(program.clone(), 2)], false, None, Some(&cwd), &["a*b".to_string()], Duration::from_secs(30)).await.unwrap();
     assert_eq!(summary["adapter"], "debugpy");
     assert_eq!(summary["breakpoints_verified"], 1);
     assert_eq!(summary["stopped"]["reason"], "breakpoint");
@@ -271,19 +243,9 @@ async fn real_debugpy_via_debug_program_helper() {
 }
 
 fn find_cc() -> Option<&'static str> {
-    for cc in ["gcc", "cc", "clang"] {
-        if Command::new(cc)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return Some(cc);
-        }
-    }
-    None
+    ["gcc", "cc", "clang"].into_iter().find(|cc| {
+        Command::new(cc).arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    })
 }
 
 const C_PROG: &str = "int add(int a, int b) {\n    int total = a + b;\n    return total;\n}\n\nint main(void) {\n    int x = add(2, 3);\n    return x;\n}\n";
@@ -293,10 +255,7 @@ fn compile_c(dir: &std::path::Path) -> Option<(PathBuf, &'static str)> {
     let src = dir.join("prog.c");
     std::fs::write(&src, C_PROG).unwrap();
     let bin = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
-    let out = Command::new(cc)
-        .args(["-g", "-O0", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
-        .output()
-        .ok()?;
+    let out = Command::new(cc).args(["-g", "-O0", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().ok()?;
     if !out.status.success() {
         eprintln!("skipping lldb-dap test: compile failed: {}", String::from_utf8_lossy(&out.stderr));
         return None;
@@ -341,7 +300,8 @@ async fn real_lldb_dap_reports_breakpoint_locals_eval_and_step() {
     assert_eq!(top["name"], "add", "top frame: {top}");
     assert_eq!(top["line"], bp_line, "top frame line: {top}");
     assert!(
-        top["source"]["path"].as_str().unwrap_or("").replace('\\', "/").ends_with(if cfg!(windows) { "prog.exe" } else { "prog.c" }) || top["source"]["path"].as_str().unwrap_or("").ends_with("prog.c"),
+        top["source"]["path"].as_str().unwrap_or("").replace('\\', "/").ends_with(if cfg!(windows) { "prog.exe" } else { "prog.c" })
+            || top["source"]["path"].as_str().unwrap_or("").ends_with("prog.c"),
         "frame source: {top}"
     );
     let frame_id = top["id"].as_i64().unwrap();
@@ -358,11 +318,7 @@ async fn real_lldb_dap_reports_breakpoint_locals_eval_and_step() {
         }
     }
     eprintln!("lldb-dap scopes={} vars={}", scopes.len(), vars.len());
-    let val = |name: &str| {
-        vars.iter()
-            .find(|v| v["name"].as_str() == Some(name))
-            .and_then(|v| v["value"].as_str().map(str::to_string))
-    };
+    let val = |name: &str| vars.iter().find(|v| v["name"].as_str() == Some(name)).and_then(|v| v["value"].as_str().map(str::to_string));
     assert_eq!(val("a").as_deref(), Some("2"), "vars: {vars:?}");
     assert_eq!(val("b").as_deref(), Some("3"), "vars: {vars:?}");
 
@@ -392,18 +348,9 @@ async fn real_lldb_dap_reports_breakpoint_locals_eval_and_step() {
     // Also exercise the high-level `debug_program` helper with lldb-dap.
     let cwd2 = temp_dir("real_lldb_helper");
     let (program2, _) = compile_c(&cwd2).expect("compiler available");
-    let summary = debug_program(
-        &program2,
-        &[],
-        &[(cwd2.join("prog.c"), bp_line)],
-        false,
-        None,
-        Some(&cwd2),
-        &["a+b".to_string()],
-        Duration::from_secs(30),
-    )
-    .await
-    .expect("debug_program with lldb-dap");
+    let summary = debug_program(&program2, &[], &[(cwd2.join("prog.c"), bp_line)], false, None, Some(&cwd2), &["a+b".to_string()], Duration::from_secs(30))
+        .await
+        .expect("debug_program with lldb-dap");
     assert_eq!(summary["adapter"], "lldb-dap");
     assert_eq!(summary["breakpoints_verified"], 1, "summary: {summary}");
     assert_eq!(summary["stopped"]["reason"], "breakpoint");
@@ -415,4 +362,3 @@ async fn real_lldb_dap_reports_breakpoint_locals_eval_and_step() {
     assert_eq!(summary["stopped"]["evals"][0]["result"], "5");
     let _ = std::fs::remove_dir_all(&cwd2);
 }
-

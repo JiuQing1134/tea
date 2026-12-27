@@ -147,22 +147,13 @@ impl Adapter {
                 self.event(out, "initialized", json!({}));
             }
             "setBreakpoints" => {
-                let path = args
-                    .pointer("/source/path")
-                    .and_then(|p| p.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let path = args.pointer("/source/path").and_then(|p| p.as_str()).unwrap_or("").to_string();
                 let lines: Vec<i64> = args
                     .get("breakpoints")
                     .and_then(|b| b.as_array())
                     .map(|arr| arr.iter().filter_map(|b| b.get("line").and_then(|l| l.as_i64())).collect())
                     .unwrap_or_default();
-                self.last_set_breakpoints = Value::Array(
-                    args.get("breakpoints")
-                        .and_then(|b| b.as_array())
-                        .cloned()
-                        .unwrap_or_default(),
-                );
+                self.last_set_breakpoints = Value::Array(args.get("breakpoints").and_then(|b| b.as_array()).cloned().unwrap_or_default());
                 if let Some(first) = lines.first() {
                     self.current_line = *first;
                 }
@@ -204,22 +195,12 @@ impl Adapter {
                 self.respond(out, req_seq, command, json!({"stackFrames": [frame], "totalFrames": 1}));
             }
             "scopes" => {
-                self.respond(
-                    out,
-                    req_seq,
-                    command,
-                    json!({"scopes": [{"name": "Locals", "variablesReference": 1, "expensive": false}]}),
-                );
+                self.respond(out, req_seq, command, json!({"scopes": [{"name": "Locals", "variablesReference": 1, "expensive": false}]}));
             }
             "variables" => {
                 let reference = args.get("variablesReference").and_then(|r| r.as_i64()).unwrap_or(0);
                 if reference == 1 {
-                    self.respond(
-                        out,
-                        req_seq,
-                        command,
-                        json!({"variables": [{"name": "x", "value": "42", "type": "int", "variablesReference": 0}]}),
-                    );
+                    self.respond(out, req_seq, command, json!({"variables": [{"name": "x", "value": "42", "type": "int", "variablesReference": 0}]}));
                 } else {
                     self.respond(out, req_seq, command, json!({"variables": []}));
                 }

@@ -7,6 +7,7 @@
 //! the CLI process environment; it is never printed or logged here.
 
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::time::Duration;
 
 /// One model entry returned by an endpoint's model-list API.
@@ -38,45 +39,76 @@ pub fn validate_base_url(base_url: &str) -> Result<String, String> {
     if base.is_empty() {
         return Err("missing base URL".to_string());
     }
-    let lower = base.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err("base URL must start with http:// or https://".to_string());
-    }
     if base.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("base URL must not contain whitespace or control characters".to_string());
     }
+    let (scheme, rest) = base.split_once("://").ok_or_else(|| "base URL must start with https:// or http://".to_string())?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err("base URL must start with https:// or http://".to_string());
+    }
+    if rest.contains(['?', '#']) {
+        return Err("base URL must not contain a query string or fragment".to_string());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("base URL is missing a host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("base URL must not embed credentials".to_string());
+    }
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        let end = ipv6.find(']').ok_or_else(|| "base URL has an invalid IPv6 host".to_string())?;
+        let tail = &ipv6[end + 1..];
+        if !tail.is_empty() {
+            validate_port(tail.strip_prefix(':').unwrap_or(""))?;
+        }
+        &ipv6[..end]
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        validate_port(port)?;
+        host
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return Err("base URL is missing a host".to_string());
+    }
+    if scheme == "http" && !is_local_http_host(host) {
+        return Err("plaintext http:// is only allowed for loopback, RFC1918, or explicit local hosts; use https:// for remote providers".to_string());
+    }
     Ok(base)
+}
+
+fn validate_port(port: &str) -> Result<(), String> {
+    if port.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+        return Err("base URL has an invalid port".to_string());
+    }
+    Ok(())
+}
+
+fn is_local_http_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        };
+    }
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "host.docker.internal" || host == "gateway.docker.internal"
 }
 
 /// Parse a model-list JSON body (`{"data":[{"id": "...", "display_name": "..."}]}`).
 /// Tolerates a bare array and an `id`/`name` fallback for display names; dedupes and sorts.
 pub fn parse_models(body: &str) -> Result<Vec<ModelInfo>, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("invalid JSON from model list: {e}"))?;
-    let arr = v
-        .get("data")
-        .and_then(|d| d.as_array())
-        .or_else(|| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("invalid JSON from model list: {e}"))?;
+    let arr = v.get("data").and_then(|d| d.as_array()).or_else(|| v.as_array()).cloned().unwrap_or_default();
     let mut out: Vec<ModelInfo> = Vec::new();
     for item in arr {
-        let id = item
-            .get("id")
-            .or_else(|| item.get("name"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let id = item.get("id").or_else(|| item.get("name")).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
         if id.is_empty() || out.iter().any(|m| m.id == id) {
             continue;
         }
-        let display_name = item
-            .get("display_name")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != id)
-            .map(str::to_string);
+        let display_name = item.get("display_name").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty() && *s != id).map(str::to_string);
         out.push(ModelInfo { id, display_name });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -86,12 +118,7 @@ pub fn parse_models(body: &str) -> Result<Vec<ModelInfo>, String> {
 /// Fetch the model list from an OpenAI-compatible or Anthropic Messages endpoint.
 /// `bearer` selects `Authorization: Bearer` instead of `x-api-key` for Anthropic-style
 /// endpoints (many relays, e.g. ANTHROPIC_AUTH_TOKEN-style gateways, expect Bearer).
-pub async fn list_models(
-    kind: &str,
-    base_url: &str,
-    api_key: &str,
-    bearer: bool,
-) -> Result<Vec<ModelInfo>, String> {
+pub async fn list_models(kind: &str, base_url: &str, api_key: &str, bearer: bool) -> Result<Vec<ModelInfo>, String> {
     let base = validate_base_url(base_url)?;
     let key = api_key.trim();
     if key.is_empty() {
@@ -101,27 +128,18 @@ pub async fn list_models(
     let url = models_url(kind, &base);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     let mut req = client.get(&url);
     req = if anthropic {
         let mut r = req.header("anthropic-version", "2023-06-01");
-        r = if bearer {
-            r.header("Authorization", format!("Bearer {key}"))
-        } else {
-            r.header("x-api-key", key)
-        };
+        r = if bearer { r.header("Authorization", format!("Bearer {key}")) } else { r.header("x-api-key", key) };
         r
     } else {
         req.bearer_auth(key)
     };
-    let resp = req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            "request timed out".to_string()
-        } else {
-            format!("request failed: {e}")
-        }
-    })?;
+    let resp = req.send().await.map_err(|e| if e.is_timeout() { "request timed out".to_string() } else { format!("request failed: {e}") })?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -153,6 +171,20 @@ mod tests {
         assert!(validate_base_url("ftp://x").is_err());
         assert!(validate_base_url("https://x y").is_err());
         assert!(validate_base_url("https://x/\n--flag").is_err());
+        assert!(validate_base_url("http://api.example.com/v1").unwrap_err().contains("plaintext http://"));
+        assert!(validate_base_url("https://user:key@api.example.com").is_err());
+        assert!(validate_base_url("https://api.example.com/v1?key=secret").is_err());
+        for local in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:8000",
+            "http://10.2.3.4:8080",
+            "http://172.16.0.2",
+            "http://192.168.1.9",
+            "http://[::1]:8000",
+            "http://ollama.local:11434",
+        ] {
+            assert_eq!(validate_base_url(local).unwrap(), local, "{local}");
+        }
     }
 
     #[test]
@@ -167,10 +199,7 @@ mod tests {
     }
 
     /// One-shot local HTTP server: captures the request head, answers with `status` + `body`.
-    async fn one_shot(
-        status: &'static str,
-        body: &'static str,
-    ) -> (String, tokio::task::JoinHandle<String>) {
+    async fn one_shot(status: &'static str, body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -187,10 +216,7 @@ mod tests {
                     break;
                 }
             }
-            let resp = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.flush().await;
             head

@@ -40,11 +40,7 @@ fn collapse_ws(s: &str) -> String {
 fn event_text(kind: &str, data: &serde_json::Value) -> Option<(String, &'static str)> {
     match kind {
         "message/user" | "turn/started" => {
-            let text = data
-                .get("content")
-                .and_then(|v| v.as_str())
-                .or_else(|| data.get("input").and_then(|v| v.as_str()))
-                .unwrap_or("");
+            let text = data.get("content").and_then(|v| v.as_str()).or_else(|| data.get("input").and_then(|v| v.as_str())).unwrap_or("");
             if text.trim().is_empty() {
                 None
             } else {
@@ -75,11 +71,7 @@ fn event_text(kind: &str, data: &serde_json::Value) -> Option<(String, &'static 
         }
         "turn/ended" => {
             let t = data.get("text").and_then(|t| t.as_str()).unwrap_or("");
-            if let Some(c) = data
-                .get("checkpoint")
-                .and_then(|c| c.get("summary"))
-                .and_then(|s| s.as_str())
-            {
+            if let Some(c) = data.get("checkpoint").and_then(|c| c.get("summary")).and_then(|s| s.as_str()) {
                 let mut s = c.to_string();
                 if !t.trim().is_empty() {
                     s.push(' ');
@@ -97,10 +89,7 @@ fn event_text(kind: &str, data: &serde_json::Value) -> Option<(String, &'static 
         }
         "tool/call" => {
             let name = data.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-            let args = data
-                .get("args")
-                .map(|a| a.to_string())
-                .unwrap_or_default();
+            let args = data.get("args").map(|a| a.to_string()).unwrap_or_default();
             Some((format!("{name} {args}"), "tool"))
         }
         "tool/result" => {
@@ -162,11 +151,7 @@ fn search_session_file(path: &Path, session_id: &str, tokens: &[String], lower_t
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        let kind = v
-            .get("type")
-            .or_else(|| v.get("kind"))
-            .and_then(|k| k.as_str())
-            .unwrap_or("");
+        let kind = v.get("type").or_else(|| v.get("kind")).and_then(|k| k.as_str()).unwrap_or("");
         let Some(data) = v.get("data") else { continue };
         let Some((text, display_kind)) = event_text(kind, data) else { continue };
         let lowered = text.to_lowercase();
@@ -175,16 +160,8 @@ fn search_session_file(path: &Path, session_id: &str, tokens: &[String], lower_t
         }
         let _ = lower_tokens;
         if let Some(snippet) = make_snippet(&text, &tokens[0]) {
-            let seq = v
-                .get("seq")
-                .and_then(|s| s.as_u64())
-                .unwrap_or((idx + 1) as u64);
-            out.push(SessionHit {
-                session_id: session_id.to_string(),
-                seq,
-                kind: display_kind.to_string(),
-                snippet,
-            });
+            let seq = v.get("seq").and_then(|s| s.as_u64()).unwrap_or((idx + 1) as u64);
+            out.push(SessionHit { session_id: session_id.to_string(), seq, kind: display_kind.to_string(), snippet });
         }
     }
 }
@@ -213,9 +190,7 @@ pub fn search_sessions(workspace: &Path, query: &str, limit: usize) -> Vec<Sessi
             continue;
         }
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-        let mtime = std::fs::metadata(&events)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mtime = std::fs::metadata(&events).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
         sessions.push((mtime, name.to_string(), events));
     }
     sessions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -240,10 +215,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tessera_session_search_{name}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            std::time::SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -297,17 +269,9 @@ mod tests {
     #[test]
     fn orders_newest_session_first_and_ignores_missing_workspace() {
         let root = tmp("order");
-        write_session(
-            &root,
-            "ses_old",
-            &[r#"{"seq":1,"type":"message/user","data":{"content":"needle in old session"}}"#],
-        );
+        write_session(&root, "ses_old", &[r#"{"seq":1,"type":"message/user","data":{"content":"needle in old session"}}"#]);
         std::thread::sleep(std::time::Duration::from_millis(30));
-        write_session(
-            &root,
-            "ses_new",
-            &[r#"{"seq":1,"type":"message/user","data":{"content":"needle in new session"}}"#],
-        );
+        write_session(&root, "ses_new", &[r#"{"seq":1,"type":"message/user","data":{"content":"needle in new session"}}"#]);
         let hits = search_sessions(&root, "needle", 10);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].session_id, "ses_new");

@@ -34,14 +34,12 @@ impl Tool for WriteTool {
             return missing_arg_error(&call.id, "write", "content");
         };
         let path = ctx.resolve(&path_str);
+        if let Err(e) = ctx.reject_unsafe_write_path(&path) {
+            return ToolResult::error(&call.id, e);
+        }
         let current_fp = FileFingerprint::read(&path);
-        let pre_image: Option<String> = if current_fp.exists {
-            std::fs::read_to_string(&path).ok().and_then(|old| {
-                ArtifactStore::new(&ctx.artifact_dir).save(&old).ok()
-            })
-        } else {
-            None
-        };
+        let pre_image: Option<String> =
+            if current_fp.exists { std::fs::read_to_string(&path).ok().and_then(|old| ArtifactStore::new(&ctx.artifact_dir).save(&old).ok()) } else { None };
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,
@@ -74,9 +72,7 @@ impl Tool for WriteTool {
                 let mut out = format!("wrote {} bytes ({} lines) to {path_str}", content.len(), lines);
                 let mut result = ToolResult::ok(&call.id, String::new());
                 if let Some(h) = pre_image {
-                    out.push_str(&format!(
-                        "\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"
-                    ));
+                    out.push_str(&format!("\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"));
                     result.artifact = Some(h);
                 }
                 result.preview = out;
@@ -108,11 +104,7 @@ mod tests {
     }
 
     fn write_call(content: &str) -> ToolCall {
-        ToolCall {
-            id: "w1".into(),
-            name: "write".into(),
-            arguments: json!({"path": "file.txt", "content": content}),
-        }
+        ToolCall { id: "w1".into(), name: "write".into(), arguments: json!({"path": "file.txt", "content": content}) }
     }
 
     #[tokio::test]
@@ -127,11 +119,7 @@ mod tests {
     #[tokio::test]
     async fn creates_new_file_without_read() {
         let (ctx, _path) = setup("newfile", "x\n");
-        let call = ToolCall {
-            id: "w1".into(),
-            name: "write".into(),
-            arguments: json!({"path": "created.txt", "content": "hello\n"}),
-        };
+        let call = ToolCall { id: "w1".into(), name: "write".into(), arguments: json!({"path": "created.txt", "content": "hello\n"}) };
         let r = WriteTool.execute(&call, &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(ctx.cwd.join("created.txt")).unwrap(), "hello\n");
@@ -140,21 +128,13 @@ mod tests {
     #[tokio::test]
     async fn full_read_then_overwrite_ok_but_partial_read_rejected() {
         let (ctx, path) = setup("partial", "a\nb\nc\n");
-        let partial = ToolCall {
-            id: "r1".into(),
-            name: "read".into(),
-            arguments: json!({"path": "file.txt", "offset": 1, "limit": 1}),
-        };
+        let partial = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt", "offset": 1, "limit": 1}) };
         ReadTool.execute(&partial, &ctx).await;
         let r = WriteTool.execute(&write_call("new\n"), &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("partially read"), "{}", r.preview);
 
-        let full = ToolCall {
-            id: "r2".into(),
-            name: "read".into(),
-            arguments: json!({"path": "file.txt"}),
-        };
+        let full = ToolCall { id: "r2".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
         ReadTool.execute(&full, &ctx).await;
         let r = WriteTool.execute(&write_call("new\n"), &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
@@ -182,5 +162,20 @@ mod tests {
         let r = WriteTool.execute(&write_call("new\n"), &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("claimed by another writer"), "{}", r.preview);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_symlink_target_is_rejected_without_creating_outside_file() {
+        let (ctx, root) = setup("dangling_link", "seed\n");
+        let outside = root.parent().unwrap().join(format!("tessera_write_escape_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+        let call = ToolCall { id: "w-link".into(), name: "write".into(), arguments: json!({"path": "escape.txt", "content": "escaped\n"}) };
+        let r = WriteTool.execute(&call, &ctx).await;
+        assert!(r.status.is_error(), "{}", r.preview);
+        assert!(r.preview.contains("symlink"), "{}", r.preview);
+        assert!(!outside.exists(), "write followed a dangling symlink outside workspace");
+        let _ = std::fs::remove_file(&outside);
     }
 }

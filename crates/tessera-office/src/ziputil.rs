@@ -9,43 +9,34 @@ pub const MAX_TOTAL_UNCOMPRESSED: u64 = 100 * 1024 * 1024;
 /// Open a ZIP with OOXML safety limits (entry count, total size, path traversal,
 /// compression ratio). Rejects suspicious archives before XML parsing.
 pub fn open_zip(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| OfficeError::Zip(e.to_string()))?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| OfficeError::Zip(e.to_string()))?;
     if archive.len() > MAX_ENTRIES {
-        return Err(OfficeError::Security(format!(
-            "zip has {} entries (limit {MAX_ENTRIES})",
-            archive.len()
-        )));
+        return Err(OfficeError::Security(format!("zip has {} entries (limit {MAX_ENTRIES})", archive.len())));
     }
     let mut total: u64 = 0;
     for i in 0..archive.len() {
-        let file = archive
-            .by_index(i)
-            .map_err(|e| OfficeError::Zip(e.to_string()))?;
-        let name = file.name().to_string();
+        let file = archive.by_index(i).map_err(|e| OfficeError::Zip(e.to_string()))?;
+        let name = file.name().map_err(|e| OfficeError::Zip(e.to_string()))?.into_owned();
         if name.contains("..") || name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
-            return Err(OfficeError::Security(format!(
-                "zip entry path rejected: {name}"
-            )));
+            return Err(OfficeError::Security(format!("zip entry path rejected: {name}")));
         }
         let size = file.size();
         total = total.saturating_add(size);
         if total > MAX_TOTAL_UNCOMPRESSED {
-            return Err(OfficeError::Security(format!(
-                "zip uncompressed size exceeds {} bytes",
-                MAX_TOTAL_UNCOMPRESSED
-            )));
+            return Err(OfficeError::Security(format!("zip uncompressed size exceeds {} bytes", MAX_TOTAL_UNCOMPRESSED)));
         }
         if size > 0 && file.compressed_size() > 0 {
             let ratio = size / file.compressed_size().max(1);
             if ratio > 200 {
-                return Err(OfficeError::Security(format!(
-                    "zip entry `{name}` compression ratio {ratio} exceeds limit"
-                )));
+                return Err(OfficeError::Security(format!("zip entry `{name}` compression ratio {ratio} exceeds limit")));
             }
         }
     }
     Ok(archive)
+}
+
+pub fn archive_names(archive: &ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>> {
+    archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|e| OfficeError::Zip(e.to_string()))).collect()
 }
 
 pub fn read_part(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Option<String>> {
@@ -61,19 +52,16 @@ pub fn read_part(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<
 }
 
 pub fn read_required(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String> {
-    read_part(archive, name)?
-        .ok_or_else(|| OfficeError::Format(format!("missing required part {name}")))
+    read_part(archive, name)?.ok_or_else(|| OfficeError::Format(format!("missing required part {name}")))
 }
 
 /// Read every entry (name + raw bytes), preserving unknown parts for edits.
 pub fn read_all_parts(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut archive = open_zip(bytes)?;
-    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    let names = archive_names(&archive)?;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let mut f = archive
-            .by_name(&name)
-            .map_err(|e| OfficeError::Zip(e.to_string()))?;
+        let mut f = archive.by_name(&name).map_err(|e| OfficeError::Zip(e.to_string()))?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
         out.push((name, buf));
@@ -87,8 +75,7 @@ pub fn write_parts(parts: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
         let mut zip = ZipWriter::new(&mut cursor);
         for (name, data) in parts {
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-            zip.start_file(name.as_str(), opts)
-                .map_err(|e| OfficeError::Zip(e.to_string()))?;
+            zip.start_file(name.as_str(), opts).map_err(|e| OfficeError::Zip(e.to_string()))?;
             zip.write_all(data)?;
         }
         zip.finish().map_err(|e| OfficeError::Zip(e.to_string()))?;
@@ -97,10 +84,7 @@ pub fn write_parts(parts: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
 }
 
 pub fn write_new_zip(parts: Vec<(&str, String)>) -> Result<Vec<u8>> {
-    let owned: Vec<(String, Vec<u8>)> = parts
-        .into_iter()
-        .map(|(n, s)| (n.to_string(), s.into_bytes()))
-        .collect();
+    let owned: Vec<(String, Vec<u8>)> = parts.into_iter().map(|(n, s)| (n.to_string(), s.into_bytes())).collect();
     write_parts(&owned)
 }
 
@@ -151,9 +135,7 @@ pub fn xml_unescape(s: &str) -> String {
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32).map(|c| c.to_string())
                 }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
-                }
+                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string()),
                 _ => None,
             };
             match decoded {
@@ -186,12 +168,7 @@ pub fn resolve_entity(ref_name: &str) -> String {
 /// Apply literal replacements across XML text nodes of the given parts
 /// (simple, predictable find/replace on escaped strings; works on generated
 /// documents and placeholder templates).
-pub fn edit_parts_replace(
-    bytes: &[u8],
-    targets: &[&str],
-    replacements: &[(String, String)],
-    part_filter: impl Fn(&str) -> bool,
-) -> Result<(Vec<u8>, usize)> {
+pub fn edit_parts_replace(bytes: &[u8], targets: &[&str], replacements: &[(String, String)], part_filter: impl Fn(&str) -> bool) -> Result<(Vec<u8>, usize)> {
     let mut parts = read_all_parts(bytes)?;
     let mut total_changes = 0usize;
     for (name, data) in &mut parts {

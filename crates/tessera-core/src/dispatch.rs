@@ -5,11 +5,7 @@ use tessera_tools::tool::{ToolCtx, ToolRegistry};
 
 /// Execute tool calls: consecutive read-only/parallel-safe calls run concurrently,
 /// everything else runs serially in order (§10.4, §16.4).
-pub async fn dispatch_calls(
-    registry: Arc<ToolRegistry>,
-    calls: Vec<ToolCall>,
-    ctx: &ToolCtx,
-) -> Vec<ToolResult> {
+pub async fn dispatch_calls(registry: Arc<ToolRegistry>, calls: Vec<ToolCall>, ctx: &ToolCtx) -> Vec<ToolResult> {
     let mut results = Vec::with_capacity(calls.len());
     let mut i = 0;
     while i < calls.len() {
@@ -48,14 +44,7 @@ fn is_parallel(registry: &ToolRegistry, call: &ToolCall) -> bool {
 async fn run_one(registry: Arc<ToolRegistry>, call: ToolCall, ctx: ToolCtx) -> ToolResult {
     match registry.get(&call.name) {
         Some(tool) => tool.execute(&call, &ctx).await,
-        None => ToolResult::error(
-            &call.id,
-            format!(
-                "unknown tool `{}`. Available tools: {}",
-                call.name,
-                registry.names().join(", ")
-            ),
-        ),
+        None => ToolResult::error(&call.id, format!("unknown tool `{}`. Available tools: {}", call.name, registry.names().join(", "))),
     }
 }
 

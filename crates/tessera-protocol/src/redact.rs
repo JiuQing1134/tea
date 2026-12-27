@@ -58,10 +58,8 @@ fn redact_pem(input: &str) -> String {
 
 /// Replace tokens with well-known secret prefixes (and JWT-shaped tokens).
 fn redact_prefixed_tokens(input: &str) -> String {
-    let prefixes: &[&str] = &[
-        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xoxa-",
-        "xoxr-", "glpat-", "hf_", "npm_", "AKIA", "AIza",
-    ];
+    let prefixes: &[&str] =
+        &["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "glpat-", "hf_", "npm_", "AKIA", "AIza"];
     let bytes = input.as_bytes();
     let mut out: String = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -74,7 +72,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
             for p in prefixes {
                 let pb = p.as_bytes();
                 if bytes[i..].starts_with(pb) {
-                    let min_after = if *p == "sk-" { 12 } else { 12 };
+                    let min_after = 12;
                     let mut j = i + pb.len();
                     while j < bytes.len() && is_token_char(bytes[j]) {
                         j += 1;
@@ -146,10 +144,8 @@ fn redact_bearer(input: &str) -> String {
 
 /// Well-known secret-token prefixes (matches [`redact_prefixed_tokens`], plus
 /// `sk_` for Stripe-style keys).
-const SECRET_PREFIXES: &[&str] = &[
-    "sk-", "sk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
-    "xoxa-", "xoxr-", "glpat-", "hf_", "npm_", "AKIA", "AIza",
-];
+const SECRET_PREFIXES: &[&str] =
+    &["sk-", "sk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "glpat-", "hf_", "npm_", "AKIA", "AIza"];
 
 fn starts_with_secret_prefix(v: &str) -> bool {
     let bytes = v.as_bytes();
@@ -173,22 +169,14 @@ fn is_jwt_like(v: &str) -> bool {
         return false;
     }
     let mut parts = v.split('.');
-    let (Some(header), Some(payload), Some(sig), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let (Some(header), Some(payload), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return false;
     };
     !header.is_empty() && payload.starts_with("eyJ") && !sig.is_empty()
 }
 
 fn looks_like_path_or_url(v: &str) -> bool {
-    if v.contains("://")
-        || v.contains('\\')
-        || v.starts_with('/')
-        || v.starts_with("./")
-        || v.starts_with("../")
-        || v.starts_with('~')
-    {
+    if v.contains("://") || v.contains('\\') || v.starts_with('/') || v.starts_with("./") || v.starts_with("../") || v.starts_with('~') {
         return true;
     }
     let b = v.as_bytes();
@@ -211,25 +199,7 @@ fn value_looks_secret(v: &str) -> bool {
     if v.contains("::")
         || v.contains("self.")
         || v.contains("cfg.")
-        || v.bytes().any(|b| {
-            matches!(
-                b,
-                b'('
-                    | b')'
-                    | b'{'
-                    | b'}'
-                    | b'['
-                    | b']'
-                    | b';'
-                    | b','
-                    | b':'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b'<'
-                    | b'>'
-            )
-        })
+        || v.bytes().any(|b| matches!(b, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b',' | b':' | b'"' | b'\'' | b'`' | b'<' | b'>'))
     {
         return false;
     }
@@ -247,9 +217,7 @@ fn value_looks_secret(v: &str) -> bool {
     let has_lower = v.bytes().any(|b| b.is_ascii_lowercase());
     let has_upper = v.bytes().any(|b| b.is_ascii_uppercase());
     let has_digit = v.bytes().any(|b| b.is_ascii_digit());
-    let has_symbol = v
-        .bytes()
-        .any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-'));
+    let has_symbol = v.bytes().any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-'));
     let has_separator = v.bytes().any(|b| matches!(b, b'_' | b'-'));
     if !has_digit {
         // Plain identifiers / English words are never secrets; only long
@@ -275,9 +243,21 @@ fn value_looks_secret(v: &str) -> bool {
 /// where the key looks like a credential name.
 fn redact_key_values(input: &str) -> String {
     const KEYS: &[&str] = &[
-        "api_key", "apikey", "api-key", "access_key", "secret_key", "client_secret",
-        "private_key", "deepseek_api_key", "openai_api_key", "anthropic_api_key",
-        "authorization", "password", "passwd", "token", "secret",
+        "api_key",
+        "apikey",
+        "api-key",
+        "access_key",
+        "secret_key",
+        "client_secret",
+        "private_key",
+        "deepseek_api_key",
+        "openai_api_key",
+        "anthropic_api_key",
+        "authorization",
+        "password",
+        "passwd",
+        "token",
+        "secret",
     ];
     let lower = input.to_ascii_lowercase();
     let bytes = input.as_bytes();
@@ -363,22 +343,7 @@ fn redact_key_values(input: &str) -> String {
                 let mut e = val_start;
                 while e < bytes.len() {
                     let b = bytes[e];
-                    if b.is_ascii_whitespace()
-                        || matches!(
-                            b,
-                            b',' | b';'
-                                | b')'
-                                | b']'
-                                | b'}'
-                                | b'['
-                                | b'{'
-                                | b'"'
-                                | b'\''
-                                | b'<'
-                                | b'>'
-                                | b'`'
-                        )
-                    {
+                    if b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}' | b'[' | b'{' | b'"' | b'\'' | b'<' | b'>' | b'`') {
                         break;
                     }
                     e += 1;
@@ -408,19 +373,8 @@ fn redact_key_values(input: &str) -> String {
 /// `_`-separated segments count, so `OPENAI_API_KEY`, `AUTH_TOKEN` and
 /// `SECRET_KEY` match while `MONKEY_*` and `TOKENIZERS_*` do not.
 fn env_name_looks_secret(name: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "KEY",
-        "APIKEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "CREDENTIALS",
-    ];
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|seg| !seg.is_empty())
-        .any(|seg| WORDS.iter().any(|w| seg.eq_ignore_ascii_case(w)))
+    const WORDS: &[&str] = &["KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS"];
+    name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|seg| !seg.is_empty()).any(|seg| WORDS.iter().any(|w| seg.eq_ignore_ascii_case(w)))
 }
 
 /// Whether the value of a credential-like environment variable actually looks
@@ -442,9 +396,7 @@ fn env_value_looks_secret(v: &str) -> bool {
     let has_lower = v.bytes().any(|b| b.is_ascii_lowercase());
     let has_upper = v.bytes().any(|b| b.is_ascii_uppercase());
     let has_digit = v.bytes().any(|b| b.is_ascii_digit());
-    let has_symbol = v
-        .bytes()
-        .any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'_'));
+    let has_symbol = v.bytes().any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'_'));
     // 32+ hex characters (API keys, hashes) are secrets even if letter-only.
     if len >= 32 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
@@ -642,14 +594,8 @@ mod tests {
     fn secret_key_development_is_not_redacted_but_real_api_keys_are() {
         assert_eq!(redact_secrets("SECRET_KEY=development"), "SECRET_KEY=development");
         assert_eq!(redact_secrets("token: configuration"), "token: configuration");
-        assert_eq!(
-            redact_secrets("OPENAI_API_KEY=sk-proj-abc123def456ghi789"),
-            "OPENAI_API_KEY=[REDACTED]"
-        );
-        assert_eq!(
-            redact_secrets("ANTHROPIC_API_KEY=sk-ant-api03-abcdef0123456789"),
-            "ANTHROPIC_API_KEY=[REDACTED]"
-        );
+        assert_eq!(redact_secrets("OPENAI_API_KEY=sk-proj-abc123def456ghi789"), "OPENAI_API_KEY=[REDACTED]");
+        assert_eq!(redact_secrets("ANTHROPIC_API_KEY=sk-ant-api03-abcdef0123456789"), "ANTHROPIC_API_KEY=[REDACTED]");
     }
 
     #[test]
@@ -667,15 +613,7 @@ mod tests {
         ] {
             assert!(env_name_looks_secret(name), "{name} should be credential-like");
         }
-        for name in [
-            "PATH",
-            "MONKEY",
-            "MONKEY_VALUE",
-            "TOKENIZERS_PARALLELISM",
-            "KEYBOARD_LAYOUT",
-            "KEYRING_DIR",
-            "BYPASS_CACHE",
-        ] {
+        for name in ["PATH", "MONKEY", "MONKEY_VALUE", "TOKENIZERS_PARALLELISM", "KEYBOARD_LAYOUT", "KEYRING_DIR", "BYPASS_CACHE"] {
             assert!(!env_name_looks_secret(name), "{name} is not credential-like");
         }
     }
