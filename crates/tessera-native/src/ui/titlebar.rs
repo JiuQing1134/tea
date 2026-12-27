@@ -14,6 +14,7 @@ use crate::app::NativeApp;
 use crate::icons::{self, Icon};
 use crate::i18n::t;
 use crate::theme::Palette;
+use crate::ui::menu;
 
 pub const CLOSE_HOVER: Color32 = Color32::from_rgb(0xe8, 0x11, 0x23);
 
@@ -69,15 +70,116 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let brand_rect = Rect::from_min_size(pos2(brand_x, cy - 10.0), vec2(20.0, 20.0));
     icons::brand_tile(&painter, brand_rect.min, 20.0, pal);
 
-    // ---- center: command center (workspace name → Quick Open) ----
-    let mut right_limit = rect.right() - 10.0;
+    // Right-side limit (window controls + layout toggles), needed before placing the menu bar.
+    // (Layout toggles exist on every platform, so always reserve their 3x30px + gaps.)
+    let mut right_limit = rect.right() - 10.0 - (3.0 * 30.0 + 8.0);
     if WIN_CONTROLS {
-        right_limit -= 3.0 * 44.0 + 3.0 * 30.0 + 10.0;
+        right_limit -= 3.0 * 44.0;
     }
-    let left_limit = brand_rect.right() + 16.0;
-    let cc_w = (rect.width() * 0.36).clamp(220.0, 520.0).min((right_limit - left_limit - 24.0).max(120.0));
-    let cc_rect = Rect::from_center_size(pos2(rect.center().x, cy), vec2(cc_w, 26.0));
-    if cc_rect.left() >= left_limit {
+
+    // ---- left: menu bar (File / Edit / View / Go / Run / Terminal / Help + overflow …) ----
+    // Menu commands are Tessera's own (chat / workspace / editor / debug / terminal / panels).
+    app.menu_title_rects.clear();
+    let menu_font = FontId::proportional(12.5);
+    let menu_limit = (right_limit - 200.0).max(brand_rect.right());
+    let menu_start = brand_rect.right() + 8.0;
+    let labels: Vec<(menu::MenuId, String, f32)> = menu::TOP_LEVEL
+        .iter()
+        .map(|id| {
+            let label = menu::title(*id);
+            let w = painter.layout_no_wrap(label.clone(), menu_font.clone(), pal.titlebar_text).size().x + 14.0;
+            (*id, label, w)
+        })
+        .collect();
+    let overflow_w = 28.0_f32;
+    let mut fits = 0usize;
+    let mut used = 0.0_f32;
+    while fits < labels.len() && menu_start + used + labels[fits].2 + 2.0 <= menu_limit {
+        used += labels[fits].2 + 2.0;
+        fits += 1;
+    }
+    if fits < labels.len() {
+        // Make room for the overflow button when not every menu fits.
+        while fits > 0 && menu_start + used + overflow_w > menu_limit {
+            fits -= 1;
+            used -= labels[fits].2 + 2.0;
+        }
+    }
+    let mut mx = menu_start;
+    let open_menu = app.menu_open;
+    let mut click_menu: Option<Option<menu::MenuId>> = None; // Some(None) = close
+    let mut hover_switch: Option<menu::MenuId> = None;
+    for (i, (id, label, w)) in labels.iter().enumerate() {
+        if i >= fits {
+            break;
+        }
+        let r = Rect::from_min_size(pos2(mx, rect.top() + 4.0), vec2(*w, rect.height() - 8.0));
+        let resp = ui.interact(r, ui.id().with(("menu-title", *id as usize)), Sense::click());
+        let is_open = open_menu == Some(*id);
+        if is_open {
+            painter.rect_filled(r, CornerRadius::same(crate::ui::R_SM), pal.selected);
+        } else if resp.hovered() {
+            painter.rect_filled(r, CornerRadius::same(crate::ui::R_SM), pal.titlebar_hover);
+        }
+        let col = if is_open {
+            pal.primary_ink
+        } else if resp.hovered() || focused {
+            pal.titlebar_text
+        } else {
+            pal.titlebar_muted
+        };
+        painter.text(r.center(), Align2::CENTER_CENTER, label.clone(), menu_font.clone(), col);
+        if resp.clicked() {
+            click_menu = Some(if is_open { None } else { Some(*id) });
+        } else if resp.hovered() && open_menu.is_some() && !is_open {
+            hover_switch = Some(*id);
+        }
+        app.menu_title_rects.push((*id, r));
+        mx += *w + 2.0;
+    }
+    if fits < labels.len() {
+        let r = Rect::from_min_size(pos2(mx, rect.top() + 4.0), vec2(overflow_w, rect.height() - 8.0));
+        let resp = ui.interact(r, ui.id().with("menu-title-overflow"), Sense::click());
+        let is_open = open_menu == Some(menu::MenuId::Overflow);
+        if is_open {
+            painter.rect_filled(r, CornerRadius::same(crate::ui::R_SM), pal.selected);
+        } else if resp.hovered() {
+            painter.rect_filled(r, CornerRadius::same(crate::ui::R_SM), pal.titlebar_hover);
+        }
+        let col = if is_open {
+            pal.primary_ink
+        } else if resp.hovered() || focused {
+            pal.titlebar_text
+        } else {
+            pal.titlebar_muted
+        };
+        for dx in [-4.5_f32, 0.0, 4.5] {
+            painter.circle_filled(pos2(r.center().x + dx, r.center().y), 1.3, col);
+        }
+        let resp = resp.on_hover_text(t("More"));
+        if resp.clicked() {
+            click_menu = Some(if is_open { None } else { Some(menu::MenuId::Overflow) });
+        }
+        app.menu_title_rects.push((menu::MenuId::Overflow, r));
+        mx += overflow_w + 2.0;
+    }
+    match click_menu {
+        Some(sel) => app.menu_open = sel,
+        None => {
+            if let Some(id) = hover_switch {
+                app.menu_open = Some(id);
+            }
+        }
+    }
+
+    // ---- center: command center (workspace name → Quick Open), centred in the free space ----
+    let left_limit = mx + 8.0;
+    let cc_w = (rect.width() * 0.36)
+        .clamp(220.0, 520.0)
+        .min((right_limit - left_limit - 24.0).max(0.0));
+    if cc_w >= 120.0 {
+        let center_x = (left_limit + right_limit) / 2.0;
+        let cc_rect = Rect::from_center_size(pos2(center_x, cy), vec2(cc_w, 26.0));
         let cc = ui.interact(cc_rect, ui.id().with("cmd-center"), Sense::click());
         let fill = if cc.hovered() { pal.command_center_hover } else { pal.command_center };
         painter.rect_filled(cc_rect, CornerRadius::same(crate::ui::R_SM), fill);
@@ -208,8 +310,10 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         }
     }
 
+    // Open drop-down menu (foreground area above the rest of the UI).
+    menu::draw_popup(app, ctx, rect);
+
     // Dimmed title when the window is unfocused.
     let _ = focused;
-    let _ = Align2::CENTER_CENTER;
     let _ = RichText::new("");
 }

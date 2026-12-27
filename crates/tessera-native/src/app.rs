@@ -396,6 +396,22 @@ pub struct NativeApp {
     pub debug_expr: String,
     pub debug_watch_input: String,
     pub debug_frame: i64,
+    // title-bar menu bar: open menu, per-frame screen rects (title buttons, popup, items)
+    pub menu_open: Option<crate::ui::menu::MenuId>,
+    pub menu_title_rects: Vec<(crate::ui::menu::MenuId, egui::Rect)>,
+    pub menu_popup_rect: Option<egui::Rect>,
+    pub menu_item_hits: Vec<(Option<crate::ui::menu::MenuAction>, egui::Rect)>,
+    /// Last focused widget (a text editor), restored while a menu is open so Edit-menu
+    /// commands (Undo / Cut / Copy / Paste / Select all) act on the editor the user was in.
+    pub last_text_focus: Option<egui::Id>,
+    /// One-shot: restore `last_text_focus` at the start of the next frame (after a menu
+    /// command closed the menu and egui surrendered the editor focus on that click).
+    pub focus_restore: bool,
+    /// Key events queued by Edit-menu commands, injected at the start of the next frame
+    /// (the click that chose the menu item would otherwise clear focus first).
+    pub pending_edit_keys: Vec<egui::Event>,
+    /// Cursor for Go → Next/Previous Problem.
+    pub problem_cursor: usize,
     // popup anchors (per-frame screen rects)
     pub model_anchor: Option<egui::Rect>,
     pub model_popup_rect: Option<egui::Rect>,
@@ -507,6 +523,14 @@ impl NativeApp {
             debug_expr: String::new(),
             debug_watch_input: String::new(),
             debug_frame: 0,
+            menu_open: None,
+            menu_title_rects: Vec::new(),
+            menu_popup_rect: None,
+            menu_item_hits: Vec::new(),
+            last_text_focus: None,
+            focus_restore: false,
+            pending_edit_keys: Vec::new(),
+            problem_cursor: 0,
             model_anchor: None,
             model_popup_rect: None,
             ws_anchor: None,
@@ -1613,51 +1637,45 @@ impl NativeApp {
                 }
             }
             CliResult::FileSearch { seq, query, result } => {
-                self.quick.loading = false;
+                // Search-panel results (Quick Open uses `QuickSearch`). A stale response
+                // must never touch Quick Open state: an in-flight Search-panel request
+                // finishing after Ctrl+P would otherwise overwrite the palette list.
+                if self.search.seq != seq {
+                    return;
+                }
                 self.search.loading = false;
-                if (self.quick.open && self.quick.seq == seq) || self.search.seq == seq {
-                    match result {
-                        Ok(v) => {
-                            let files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                            self.quick.indexed = v.get("indexed").and_then(|x| x.as_u64());
-                            self.search.indexed = self.quick.indexed;
-                            self.quick.error = None;
-                            self.quick.files = files.clone();
-                            if self.search.query == query {
-                                self.search.file_results = files;
-                                self.search.error = None;
-                            }
-                        }
-                        Err(e) => {
-                            self.quick.error = Some(e.clone());
-                            self.search.error = Some(e);
+                match result {
+                    Ok(v) => {
+                        let files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.search.indexed = v.get("indexed").and_then(|x| x.as_u64());
+                        self.search.error = None;
+                        if self.search.query == query {
+                            self.search.file_results = files;
                         }
                     }
-                    self.quick.active = self.quick.active.min(self.quick.files.len().saturating_sub(1));
+                    Err(e) => {
+                        self.search.error = Some(e);
+                    }
                 }
             }
             CliResult::SymbolSearch { seq, query, result } => {
-                self.quick.loading = false;
+                // Search-panel symbol results (Quick Open uses `QuickSearch`).
+                if self.search.seq != seq {
+                    return;
+                }
                 self.search.loading = false;
-                if (self.quick.open && self.quick.seq == seq) || self.search.seq == seq {
-                    match result {
-                        Ok(v) => {
-                            let syms = v.get("symbols").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                            self.quick.indexed = v.get("indexed").and_then(|x| x.as_u64());
-                            self.search.indexed = self.quick.indexed;
-                            self.quick.error = None;
-                            self.quick.symbols = syms.clone();
-                            if self.search.query == query {
-                                self.search.symbol_results = syms;
-                                self.search.error = None;
-                            }
-                        }
-                        Err(e) => {
-                            self.quick.error = Some(e.clone());
-                            self.search.error = Some(e);
+                match result {
+                    Ok(v) => {
+                        let syms = v.get("symbols").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.search.indexed = v.get("indexed").and_then(|x| x.as_u64());
+                        self.search.error = None;
+                        if self.search.query == query {
+                            self.search.symbol_results = syms;
                         }
                     }
-                    self.quick.active = self.quick.active.min(self.quick.symbols.len().saturating_sub(1));
+                    Err(e) => {
+                        self.search.error = Some(e);
+                    }
                 }
             }
             CliResult::ContentSearch { seq, query, result } => {

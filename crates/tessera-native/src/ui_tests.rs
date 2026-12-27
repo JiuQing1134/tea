@@ -39,6 +39,12 @@ impl Headless {
         self.step(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
         self.step(vec![]);
     }
+    fn move_to(&mut self, x: f32, y: f32) {
+        let p = pos2(x, y);
+        self.step(vec![Event::PointerMoved(p)]);
+        self.step(vec![Event::PointerMoved(p)]);
+        self.step(vec![]);
+    }
     fn key(&mut self, key: Key, modifiers: Modifiers) {
         self.step(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
         self.step(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
@@ -106,10 +112,29 @@ fn headless_ui_flow() {
     h.click(1125.0, 17.5); // PanelRight toggle
     assert!(!h.app.right_open, "right panel toggle hides the right panel");
 
-    // ---- settings: two-column sheet with the category list on the left ----
-    h.click(25.0, 362.0); // gear in the activity rail
-    assert!(h.app.settings_open, "gear opens settings");
+    // ---- title-bar menu bar: File → Settings… opens the settings sheet ----
+    use crate::ui::menu::{MenuAction, MenuId};
+    let file_rect = h
+        .app
+        .menu_title_rects
+        .iter()
+        .find(|(id, _)| *id == MenuId::File)
+        .map(|(_, r)| *r)
+        .expect("the File menu button is drawn in the title bar");
+    let edit_rect = h.app.menu_title_rects.iter().find(|(id, _)| *id == MenuId::Edit).map(|(_, r)| *r).unwrap();
+    let view_rect = h.app.menu_title_rects.iter().find(|(id, _)| *id == MenuId::View).map(|(_, r)| *r).unwrap();
+    // All seven Tessera menus fit in a 1280px-wide title bar.
+    for id in [MenuId::File, MenuId::Edit, MenuId::View, MenuId::Go, MenuId::Run, MenuId::Terminal, MenuId::Help] {
+        assert!(h.app.menu_title_rects.iter().any(|(m, _)| *m == id), "menu {id:?} visible at 1280px");
+    }
+    h.click(file_rect.center().x, file_rect.center().y);
+    assert_eq!(h.app.menu_open, Some(MenuId::File), "clicking 文件 opens its menu");
+    assert!(h.app.menu_item_hits.iter().any(|(a, _)| *a == Some(MenuAction::Settings)), "File menu lists Settings…");
+    let settings_rect = h.app.menu_item_hits.iter().find(|(a, _)| *a == Some(MenuAction::Settings)).map(|(_, r)| *r).unwrap();
+    h.click(settings_rect.center().x, settings_rect.center().y);
+    assert!(h.app.settings_open, "File → Settings… opens settings");
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
+    assert_eq!(h.app.menu_open, None, "choosing a menu item closes the menu");
     // Nav rows: back (36) + 10 gap, item (38) + 2 … inside nav at (298..522) × (116..)
     let nav_x = 300.0;
     let nav_y0 = 84.0 + 36.0 + 8.0 + 10.0; // back row + item spacing + add_space
@@ -119,6 +144,46 @@ fn headless_ui_flow() {
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
     h.click(nav_x, nav_y0 - 30.0); // Back row
     assert!(!h.app.settings_open, "Back closes the settings sheet");
+
+    // ---- menu bar interaction: hover switches, Esc closes, outside click closes ----
+    h.click(file_rect.center().x, file_rect.center().y);
+    assert_eq!(h.app.menu_open, Some(MenuId::File));
+    h.move_to(edit_rect.center().x, edit_rect.center().y);
+    assert_eq!(h.app.menu_open, Some(MenuId::Edit), "hovering another menu title while open switches to it");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.menu_open, None, "Esc closes the open menu");
+    h.click(file_rect.center().x, file_rect.center().y);
+    assert_eq!(h.app.menu_open, Some(MenuId::File));
+    h.click(700.0, 650.0); // click inside the main area (outside title bar and popup)
+    assert_eq!(h.app.menu_open, None, "clicking outside the menu closes it");
+
+    // View menu opens sidebar views; every view item maps to a Tessera panel.
+    h.click(view_rect.center().x, view_rect.center().y);
+    assert_eq!(h.app.menu_open, Some(MenuId::View));
+    assert!(h.app.menu_item_hits.iter().any(|(a, _)| *a == Some(MenuAction::OpenSearchPanel)));
+    let search_item = h.app.menu_item_hits.iter().find(|(a, _)| *a == Some(MenuAction::OpenSearchPanel)).map(|(_, r)| *r).unwrap();
+    h.click(search_item.center().x, search_item.center().y);
+    assert_eq!(h.app.panel, crate::app::SidePanel::Search, "View → Search opens the Search view");
+    assert!(h.app.sidebar_open);
+    h.click(view_rect.center().x, view_rect.center().y);
+    let chats_item = h.app.menu_item_hits.iter().find(|(a, _)| *a == Some(MenuAction::OpenChatsPanel)).map(|(_, r)| *r).unwrap();
+    h.click(chats_item.center().x, chats_item.center().y);
+    assert_eq!(h.app.panel, crate::app::SidePanel::Chats, "View → Chats returns to the sessions list");
+
+    // ---- Goose-style sidebar: New chat row, labelled nav rows, footer settings row ----
+    let row_x = 100.0;
+    let new_chat_y = 97.0; // header (28) + 2 + half of the 34px New chat row, below the 36px title bar
+    let files_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 34.0 + 4.0 + 2.0 * 32.0 + 15.0; // Files row center
+    h.click(row_x, files_y);
+    assert_eq!(h.app.panel, crate::app::SidePanel::Files, "clicking the Files nav row opens the Files view");
+    h.click(row_x, new_chat_y);
+    assert_eq!(h.app.panel, crate::app::SidePanel::Chats, "clicking New chat returns to the chats view");
+    // Footer settings row (bottom of the sidebar) opens settings too.
+    let settings_y = 800.0 - 6.0 - 8.0 - 14.0;
+    h.click(40.0, settings_y);
+    assert!(h.app.settings_open, "the sidebar footer Settings row opens settings");
+    h.app.settings_open = false;
+    h.step(vec![]);
 
     // ---- workspace + quick open (Ctrl+P) + editor ----
     let ws_str = ws.to_string_lossy().to_string();
@@ -155,6 +220,16 @@ fn headless_ui_flow() {
     h.text("hi there");
     assert_eq!(h.app.composer_text, "hi there", "typing goes into the composer");
 
+    // ---- Edit menu: Undo reverts the typing in the focused composer ----
+    let edit_rect_now = h.app.menu_title_rects.iter().find(|(id, _)| *id == MenuId::Edit).map(|(_, r)| *r).expect("Edit menu button");
+    h.click(edit_rect_now.center().x, edit_rect_now.center().y);
+    assert_eq!(h.app.menu_open, Some(MenuId::Edit));
+    let undo_rect = h.app.menu_item_hits.iter().find(|(a, _)| *a == Some(MenuAction::Undo)).map(|(_, r)| *r).expect("Undo item");
+    h.click(undo_rect.center().x, undo_rect.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.menu_open, None, "choosing Undo closes the menu");
+    assert!(h.app.composer_text.is_empty(), "Edit → Undo reverts the composer text, got {:?}", h.app.composer_text);
+
     // ---- debug (DAP) panel: breakpoints persist, panel draws in idle state ----
     h.app.debug_toggle_bp("src/hello.txt", 2);
     assert_eq!(h.app.debug_bps.len(), 1);
@@ -173,14 +248,22 @@ fn headless_ui_flow() {
     h.app.panel = crate::app::SidePanel::Chats;
     h.step(vec![]);
 
-    // ---- collapsible sessions list (header chevron) ----
+    // ---- collapsible sessions list (Chats section header chevron) ----
     assert!(!h.app.settings.sessions_collapsed);
-    let chev_x = crate::ui::RAIL_W + 4.0 + 8.0 + 10.0;
-    let chev_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 10.0;
+    // Sidebar geometry: card inset (4,6) + inner pad 8 → inner top 50; header 28 + 2 = 80;
+    // New chat row 34+4 → 118; 7 nav rows × 32 → 342; content top +4 → 346; sessions pad +2 → 348.
+    let chev_x = 4.0 + 8.0 + 4.0 + 10.0;
+    let chev_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 34.0 + 4.0 + 7.0 * 32.0 + 4.0 + 2.0 + 10.0;
     h.click(chev_x, chev_y);
-    assert!(h.app.settings.sessions_collapsed, "the sessions header chevron collapses the list");
+    assert!(h.app.settings.sessions_collapsed, "the Chats header chevron collapses the sessions list");
     h.click(chev_x, chev_y);
     assert!(!h.app.settings.sessions_collapsed, "clicking again expands it");
+
+    // ---- sidebar header collapse button (Goose-style top-left control) ----
+    h.click(24.0, crate::ui::TITLEBAR_H + 6.0 + 8.0 + 14.0);
+    assert!(!h.app.sidebar_open, "the sidebar header button collapses the sidebar");
+    h.click(1065.0, 17.5); // titlebar PanelLeft toggle brings it back
+    assert!(h.app.sidebar_open);
 
     // ---- collapsible settings cards (persisted titles) ----
     h.app.toggle_section("Theme");
@@ -192,6 +275,31 @@ fn headless_ui_flow() {
     h.app.toggle_section("Theme");
     assert!(!h.app.settings.collapsed_sections.iter().any(|s| s == "Theme"));
     h.app.settings_open = false;
+    h.step(vec![]);
+
+    // ---- narrow window: the menu bar collapses the trailing menus into "…" ----
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(820.0, 640.0));
+    h.step(vec![]);
+    h.step(vec![]);
+    let over_rect = h
+        .app
+        .menu_title_rects
+        .iter()
+        .find(|(id, _)| *id == MenuId::Overflow)
+        .map(|(_, r)| *r)
+        .expect("at 820px the menu bar shows the overflow … button");
+    let visible_now: Vec<MenuId> = h.app.menu_title_rects.iter().map(|(id, _)| *id).filter(|id| *id != MenuId::Overflow).collect();
+    let hidden: Vec<MenuId> = crate::ui::menu::TOP_LEVEL.iter().copied().filter(|id| !visible_now.contains(id)).collect();
+    assert!(!hidden.is_empty(), "some menus are hidden at 820px: visible={visible_now:?}");
+    h.click(over_rect.center().x, over_rect.center().y);
+    assert_eq!(h.app.menu_open, Some(MenuId::Overflow), "the … button opens the overflow menu");
+    assert_eq!(h.app.menu_item_hits.len(), hidden.len(), "overflow lists exactly the hidden menus");
+    let first = h.app.menu_item_hits[0].1;
+    h.click(first.center().x, first.center().y);
+    assert_eq!(h.app.menu_open, Some(hidden[0]), "choosing an overflow entry opens that menu");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.menu_open, None);
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
     h.step(vec![]);
 
     // ---- close the workspace-tied background work quietly ----

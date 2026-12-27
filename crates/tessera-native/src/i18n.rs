@@ -170,14 +170,26 @@ mod tests {
     #[test]
     fn every_language_has_the_same_keys_and_zh_translates() {
         let zh = Lang::Zh.dict().unwrap();
-        assert!(zh.len() > 800);
+        assert!(zh.len() > 900, "zh dictionary size {}", zh.len());
+        let zh_keys: std::collections::BTreeSet<&String> = zh.keys().collect();
         for l in Lang::ALL {
             if let Some(d) = l.dict() {
-                assert!(d.len() >= 800, "{:?} dictionary size {}", l, d.len());
+                assert!(d.len() >= 900, "{:?} dictionary size {}", l, d.len());
+                // Every dictionary must carry exactly the same key set as zh (no
+                // silent English fallbacks for a language that missed a new string).
+                let keys: std::collections::BTreeSet<&String> = d.keys().collect();
+                let missing: Vec<&&String> = zh_keys.difference(&keys).take(5).collect();
+                let extra: Vec<&&String> = keys.difference(&zh_keys).take(5).collect();
+                assert!(
+                    missing.is_empty() && extra.is_empty(),
+                    "{:?} dictionary key set differs from zh: missing={:?} extra={:?}",
+                    l,
+                    missing,
+                    extra
+                );
+                assert!(d.values().all(|v| !v.is_empty()), "{:?} has an empty translation", l);
             }
         }
-        // zh also carries the native-only UI strings added after the TS dictionaries.
-        assert!(zh.len() >= Lang::Ja.dict().unwrap().len());
         set_lang(Lang::Zh);
         assert_eq!(t("Settings"), zh.get("Settings").unwrap().as_str());
         set_lang(Lang::En);

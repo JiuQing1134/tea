@@ -29,6 +29,8 @@ pub enum Icon {
     Folder,
     File,
     Chat,
+    /// Speech bubble with a plus — "New chat" nav row.
+    ChatNew,
     Items,
     Bell,
     Trash,
@@ -132,6 +134,11 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             seg(painter, r, &[(3.5, 5.0), (20.5, 5.0), (20.5, 16.5), (10.0, 16.5), (5.0, 20.5), (5.5, 16.5), (3.5, 16.5)], color, w, true);
             seg(painter, r, &[(8.0, 9.5), (16.0, 9.5)], color, w, false);
             seg(painter, r, &[(8.0, 13.0), (13.0, 13.0)], color, w, false);
+        }
+        Icon::ChatNew => {
+            seg(painter, r, &[(3.5, 5.0), (20.5, 5.0), (20.5, 16.5), (10.0, 16.5), (5.0, 20.5), (5.5, 16.5), (3.5, 16.5)], color, w, true);
+            seg(painter, r, &[(12.0, 7.5), (12.0, 14.0)], color, w, false);
+            seg(painter, r, &[(8.75, 10.75), (15.25, 10.75)], color, w, false);
         }
         Icon::Plugins => {
             seg(painter, r, &[(9.0, 3.5), (9.0, 8.0)], color, w, false);

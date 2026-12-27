@@ -11,8 +11,8 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 | `src/app.rs` | 应用状态与动作：会话启动、RPC 请求 / 响应、工作区、文件、搜索、Quick Open、终端、服务商档案、审批、任务编排、Debug 动作 |
 | `src/state.rs` | 聊天状态机（RPC 记录 / 会话事件 → 时间线条目，含用量 / 子代理 tokens / `read_only` / 回答耗时）；单元测试 |
 | `src/theme.rs` | 4 套配色（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）、绿色系品牌令牌、语法高亮色 `syn_*`、egui `Visuals`、圆角、间距 |
-| `src/i18n.rs` + `i18n/*.json` | 7 种语言（zh 为源字典，另含 ja / ko / ru / fr / de，同为 885 键）；首次启动跟随系统语言（Windows `GetUserDefaultUILanguage`，其它平台 `LANG`） |
-| `src/icons.rs` | 用 egui `Painter` 直接绘制的矢量图标（含学士帽 Skills 图标、手写体 "Tea" 品牌瓦片） |
+| `src/i18n.rs` + `i18n/*.json` | 7 种语言（zh 为源字典，另含 ja / ko / ru / fr / de，同为 916 键）；首次启动跟随系统语言（Windows `GetUserDefaultUILanguage`，其它平台 `LANG`） |
+| `src/icons.rs` | 用 egui `Painter` 直接绘制的矢量图标（含学士帽 Skills 图标、`ChatNew` 新对话图标、手写体 "Tea" 品牌瓦片） |
 | `src/fonts.rs` | 启动时探测系统字体（CJK / 韩文 / 等宽 / 手写体品牌字族），不内嵌字体文件 |
 | `src/platform.rs` | 初始窗口放置（Windows 工作区 `SPI_GETWORKAREA` + DPI；其它平台回退）、Windows 11 圆角偏好（DWM corner preference）、Windows 系统 UI 语言 |
 | `src/rpc.rs` | sidecar 进程管理（stdin / stdout / stderr 线程 + `UiMsg` 通道）、后台 CLI 调用、终端进程 |
@@ -21,9 +21,10 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 | `src/pricing.rs` | 模型参考价（CNY / 1M tokens）、上下文窗口、token / 耗时 / 费用格式化；单元测试 |
 | `src/syntax.rs` | 轻量词法语法高亮（Rust / Python / JS / TS / C / C++ / JSON / Markdown）；单元测试 |
 | `src/settings.rs` | `<配置目录>/native-ui.json`（主题 / 语言 / 面板宽度 / 最近工作区 / 默认选项 / Prompts / 折叠状态 / Debug 表单·断点·监视） |
-| `src/ui/mod.rs` | 根布局、快捷键（含 F5 / Shift+F5 / F10 / F11 / Shift+F11）、面板拖拽调宽、窗口边缘缩放 |
-| `src/ui/titlebar.rs` | 自绘标题栏：品牌图标、命令中心（工作区名 → Quick Open）、布局开关、窗口控制按钮、拖拽 / 双击最大化 |
-| `src/ui/sidebar.rs` | 活动栏 + 左侧栏：会话列表（`⋯` 菜单、可折叠）、搜索（Files / Symbols / Sessions / Content）、Changes、文件树、Debug、Skills、Plugins、Prompts |
+| `src/ui/menu.rs` | 标题栏菜单栏（Tessera 自适应：文件 / 编辑 / 查看 / 转到 / 运行 / 终端 / 帮助 + `…` 溢出）：菜单项随会话 / 调试 / 面板状态启用与打勾；打开时悬停切换、Esc / 点击外部关闭；Edit 菜单恢复编辑器焦点（撤销 / 重做 / 全选注入按键，剪切 / 复制 / 粘贴走 `ViewportCommand::Request*`）；单元测试 |
+| `src/ui/mod.rs` | 根布局（左侧 Goose 侧栏 / 主列 / 右侧栏，窄窗抽屉）、快捷键（含 Ctrl+, 设置、F5 / Shift+F5 / F10 / F11 / Shift+F11）、菜单外部点击关闭与焦点恢复、面板拖拽调宽、窗口边缘缩放 |
+| `src/ui/titlebar.rs` | 自绘标题栏：品牌图标、菜单栏按钮（宽度不足时收进 `…`）、在剩余空间居中的命令中心（工作区名 → Quick Open）、布局开关、窗口控制按钮、拖拽 / 双击最大化 |
+| `src/ui/sidebar.rs` | Goose 式单列左侧栏：折叠按钮（◧）、导航列表（`新对话` 高亮 + 搜索 / 更改 / 文件 / 调试 / 技能 / 提示词 / 插件）、`⌄ 对话` 会话列表（`⋯` 菜单、可折叠）、激活工具视图下方保留会话列表、底部 `⚙ 设置` + `● 本地` 指示 |
 | `src/ui/debug.rs` | Debug（DAP）面板：Program / Args / Adapter、启动 / 停止、传输控制、断点（条件编辑 / 添加 / 删除）、调用栈、Variables、Evaluate、Watch |
 | `src/ui/chat.rs` | 顶栏（标签页 / 审批铃 / Problems / Quick Open）、时间线（消息 / 工具卡 / Plan / 通知 / Outcome / 流式 + 回答用量脚注）、Composer 与弹层（工作区 / 上下文分类用量 / 模型 / 子代理 / 活动任务） |
 | `src/ui/editor.rs` | 文本编辑器（行号、语法高亮、断点 gutter 点击切换、跳转 / 保存）与 Office 结构预览（docx / pptx / xlsx） |
@@ -31,7 +32,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 | `src/ui/settings.rs` | 设置：左侧分类栏（底部状态摘要：主题·语言 / 服务商数 / 策略 / 信任；返回 / 外观与语言 / 模型与 API / 新会话设置 / 工作区信任 / Host、余额与当前会话）+ 右侧内容页（卡片标题可折叠并记忆） |
 | `src/ui/quick.rs` | Quick Open 面板（文件 + 符号，键盘选择） |
 | `src/ui/overlays.rs` | Toast、审批模态框、会话菜单、Fork/Rewind 对话框、Item 编辑、目录详情、Prompt 编辑 |
-| `src/ui_tests.rs` | 无头 UI 测试（合成 egui 事件驱动 `ui::draw`；不移动系统鼠标 / 不抢焦点） |
+| `src/ui_tests.rs` | 无头 UI 测试（合成 egui 事件驱动 `ui::draw`；不移动系统鼠标 / 不抢焦点）：标题栏开关、菜单栏（打开 / 悬停切换 / Esc / 外部点击 / 文件→设置 / 查看→视图 / 编辑→撤销 / 窄窗 `…` 溢出）、侧栏导航与折叠、Quick Open、编辑器、Composer、Debug 面板 |
 | `build.rs` + `tessera.rc` | Windows 下用 `windres` 把 `icons/icon.ico` 编译为 exe 资源（图标）；找不到 windres 时跳过并警告 |
 
 ## 跨平台与窗口行为
@@ -46,7 +47,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 
 ```bash
 cargo build --release -p tessera-native     # 产物在 C:/tessera-target/release/tessera-native.exe（约 25 MB）
-cargo test -p tessera-native                # 20 个用例
+cargo test -p tessera-native                # 22 个用例
 cargo xtask make-icon                       # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 cargo xtask release-check                   # 全量门禁（含本 crate 测试）
 ```
@@ -57,8 +58,9 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 
 ## 测试覆盖
 
-- 单元测试：主题、状态机、i18n（各语言键数一致 ≥ 880）、diff、pricing、语法高亮、平台语言映射、DAP 引擎（`tessera-fake-dap` 端到端：启动 → 断点 → 帧 / Locals / Watch → Evaluate → 单步 → 带条件断点实时同步 → 终止）。
-- 无头 UI 测试 `ui_tests.rs::headless_ui_flow`：标题栏侧栏 / 终端 / 右栏开关、设置分类栏切换与关闭、工作区文件树、Ctrl+P Quick Open 搜索并打开文件、Ctrl+S 写入磁盘、Composer 输入、Debug 面板绘制与断点增删改、会话列表折叠、设置卡片折叠状态。
+- 单元测试：主题、状态机、i18n（6 份词典键集合与 zh 完全一致、无空译文）、diff、pricing、语法高亮、平台语言映射、DAP 引擎（`tessera-fake-dap` 端到端：启动 → 断点 → 帧 / Locals / Watch → Evaluate → 单步 → 带条件断点实时同步 → 终止）。
+- 无头 UI 测试 `ui_tests.rs::headless_ui_flow`：标题栏侧栏 / 终端 / 右栏开关、菜单栏（打开、悬停切换、Esc / 外部点击关闭、文件 → 设置、查看 → 搜索 / 对话视图、编辑 → 撤销输入框内容、窄窗 `…` 溢出菜单）、Goose 侧栏导航行 / 新对话 / 底部设置行 / 会话折叠 / 头部折叠按钮、设置分类栏切换与关闭、工作区文件树、Ctrl+P Quick Open 搜索并打开文件、Ctrl+S 写入磁盘、Composer 输入、Debug 面板绘制与断点增删改、设置卡片折叠状态。
+- 菜单单元测试（`ui/menu.rs`）：顶层标题翻译、各菜单命令与分隔符、视图面板打勾、调试菜单启用状态、问题导航启用、溢出菜单内容。
 
 ## 实测（Windows 11 / 1920×1080 @125%，release 构建）
 
@@ -72,6 +74,7 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 
 ## 已知限制
 
+- 菜单栏为鼠标操作（含快捷键提示与 Esc / 外部点击关闭），不含键盘方向键导航与 Alt 助记键。
 - 编辑器是轻量词法语法高亮（无 LSP 补全 / 跳转）；Debug 面板变量只展开一层，界面只编辑 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `tessera debug --break` 中可用）。
 - 终端是行式 stdin/stdout（不是 PTY），Windows 下为 PowerShell / cmd。
 - Linux / macOS 未经真机验证（字体回退、圆角与交通灯布局仅按平台分支实现）。

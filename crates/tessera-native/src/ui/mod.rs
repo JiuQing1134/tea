@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod debug;
 pub mod editor;
+pub mod menu;
 pub mod overlays;
 pub mod quick;
 pub mod right;
@@ -23,7 +24,6 @@ use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
 pub const TITLEBAR_H: f32 = 36.0;
-pub const RAIL_W: f32 = 50.0;
 /// Corner radius scale (a consistent rounded language across every surface).
 pub const R_XS: u8 = 6;
 pub const R_SM: u8 = 8;
@@ -149,6 +149,23 @@ pub fn short_id(id: &str, n: usize) -> String {
 // ------------------------------------------------------------------ top-level frame
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    // Used to decide whether a click this frame lands outside an already-open title-bar menu.
+    let menu_was_open = app.menu_open.is_some();
+    // Menus must not steal keyboard focus from the editor: egui surrenders TextEdit focus
+    // on any outside click, so while a menu is open restore the last focused widget
+    // (Edit → Undo / Cut / Copy / Paste / Select all rely on it).
+    if app.menu_open.is_some() || app.focus_restore {
+        if let Some(id) = app.last_text_focus {
+            if ctx.memory(|m| m.focused()).is_none() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        app.focus_restore = false;
+    }
+    if !app.pending_edit_keys.is_empty() {
+        let events = std::mem::take(&mut app.pending_edit_keys);
+        ctx.input_mut(|i| i.events.extend(events));
+    }
     if app.theme_applied != Some(app.theme) {
         app.theme.palette().install(ctx);
         app.theme_applied = Some(app.theme);
@@ -211,12 +228,31 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     quick::draw(app, ctx);
     overlays::draw_approval_modal(app, ctx);
     window_edges(ctx);
+
+    // Remember the focused widget so menu commands can restore it after egui's
+    // click-outside focus surrender.
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        app.last_text_focus = Some(id);
+    }
+
+    // Click outside an open title-bar menu closes it (clicks on the menu titles or the
+    // popup are handled by the title bar / popup itself).
+    if menu_was_open && app.menu_open.is_some() {
+        let click = ctx.input(|i| i.pointer.any_click().then(|| i.pointer.latest_pos()).flatten());
+        if let Some(p) = click {
+            let on_title = app.menu_title_rects.iter().any(|(_, r)| r.contains(p));
+            let on_popup = app.menu_popup_rect.map(|r| r.contains(p)).unwrap_or(false);
+            if !on_title && !on_popup {
+                app.menu_open = None;
+            }
+        }
+    }
 }
 
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     // Global shortcuts are suspended while a blocking modal is open (except Esc).
     let modal_open = !app.state.pending_approvals.is_empty() || app.settings_open || app.profile_draft.is_some() || app.item_modal.is_some() || app.branch_dialog.is_some();
-    let (quick, quick_sym, find_files, problems, save, term, side, panel, escape, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out) = ctx.input_mut(|i| {
+    let (quick, quick_sym, find_files, problems, save, term, side, panel, escape, settings_key, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::COMMAND, Key::P),
             i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O),
@@ -227,6 +263,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             i.consume_key(Modifiers::COMMAND, Key::B),
             i.consume_key(Modifiers::COMMAND, Key::J),
             i.consume_key(Modifiers::NONE, Key::Escape),
+            i.consume_key(Modifiers::COMMAND, Key::Comma),
             // Debug shortcuts: F5 start/continue, Shift+F5 stop, F10 next,
             // F11 step in, Shift+F11 step out.
             i.consume_key(Modifiers::NONE, Key::F5),
@@ -239,6 +276,8 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     if escape {
         if app.quick.open {
             app.quick.open = false;
+        } else if app.menu_open.is_some() {
+            app.menu_open = None;
         } else {
             app.model_popup = false;
             app.ws_popup = false;
@@ -248,6 +287,16 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     }
     if modal_open {
         return;
+    }
+    if settings_key {
+        if app.settings_open {
+            app.settings_open = false;
+        } else {
+            app.settings_open = true;
+            app.settings_page = crate::app::SettingsPage::Appearance;
+            app.refresh_profiles();
+            app.refresh_trust();
+        }
     }
     if quick {
         let open = !app.quick.open || app.quick.symbols_only;
@@ -286,7 +335,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
 
 /// F5 / Shift+F5 / F10 / F11 / Shift+F11 — start/continue, stop, next, step
 /// in, step out. Keyed off the active debug session state.
-fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
+pub(crate) fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
     let state = app.debug_state.get("state").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
     let has = app.debug_state.get("active_id").and_then(|v| v.as_str()).is_some();
     if f5 {
@@ -328,16 +377,11 @@ pub fn toggle_problems(app: &mut NativeApp) {
 
 fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let rail_rect = Rect::from_min_size(body.min, vec2(RAIL_W, body.height()));
-    ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
-        sidebar::draw_rail(app, ui, rail_rect, ctx);
-    });
-
     let narrow = body.width() < 860.0;
-    let avail = body.width() - RAIL_W;
+    let avail = body.width();
     let side_w = if app.sidebar_open { app.side_w.clamp(168.0, 340.0).min((avail - 380.0).max(168.0)) } else { 0.0 };
     let right_w = if app.right_open { app.right_w.clamp(220.0, 420.0).min((avail - side_w - 380.0).max(220.0)) } else { 0.0 };
-    let mut main_left = body.min.x + RAIL_W;
+    let mut main_left = body.min.x;
     let mut main_right = body.max.x;
 
     if !narrow {
@@ -399,15 +443,15 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
             draw_main(app, ui, main_rect, ctx);
         });
         if app.sidebar_open {
-            let w = app.side_w.min(body.width() - RAIL_W - 20.0).max(200.0);
-            let sr = Rect::from_min_max(pos2(body.min.x + RAIL_W, body.min.y), pos2(body.min.x + RAIL_W + w, body.max.y));
+            let w = app.side_w.clamp(200.0, 320.0).min(body.width() - 20.0).max(200.0);
+            let sr = Rect::from_min_max(pos2(body.min.x, body.min.y), pos2(body.min.x + w, body.max.y));
             ui.painter().rect_filled(sr.expand2(vec2(16.0, 0.0)), 0, Color32::from_black_alpha(24));
             ui.scope_builder(UiBuilder::new().max_rect(sr), |ui| {
                 sidebar::draw(app, ui, sr, ctx);
             });
         }
         if app.right_open {
-            let w = app.right_w.min(body.width() - RAIL_W - 20.0).max(200.0);
+            let w = app.right_w.clamp(220.0, 380.0).min(body.width() - 20.0).max(200.0);
             let rr = Rect::from_min_max(pos2(body.max.x - w, body.min.y), body.max);
             ui.painter().rect_filled(rr.expand2(vec2(16.0, 0.0)), 0, Color32::from_black_alpha(24));
             ui.scope_builder(UiBuilder::new().max_rect(rr), |ui| {

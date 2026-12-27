@@ -365,15 +365,27 @@ Section "Tessera" SecMain
   File "{SRCDIR}\tessera-native.exe"
   File "{SRCDIR}\tessera.exe"
   File "/oname=tessera.ico" "{ICON}"
+  ; Remove files left by the old (Tauri/WebView2, blue-icon) build so an upgrade never
+  ; keeps the legacy executable next to the native one. Deleted after the new files are
+  ; in place so an aborted (e.g. app-still-running) upgrade never removes them first.
+  Delete "$INSTDIR\tessera-desktop.exe"
+  Delete "$INSTDIR\WebView2Loader.dll"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\Tessera\Tessera" "" "$INSTDIR"
   CreateDirectory "$SMPROGRAMS\Tessera"
+  ; The old installer left a Tessera.lnk directly under Programs (pointing at the legacy
+  ; exe); remove it so the new Start Menu folder shortcut is the only one.
+  Delete "$SMPROGRAMS\Tessera.lnk"
   CreateShortcut "$SMPROGRAMS\Tessera\Tessera.lnk" "$INSTDIR\tessera-native.exe" "" "$INSTDIR\tessera.ico" 0
   CreateShortcut "$SMPROGRAMS\Tessera\Uninstall.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\tessera.ico" 0
+  ; (Re)create the desktop shortcut so it always targets the native exe with the green
+  ; Tea icon - also when an old shortcut to tessera-desktop.exe is still present.
+  CreateShortcut "$DESKTOP\Tessera.lnk" "$INSTDIR\tessera-native.exe" "" "$INSTDIR\tessera.ico" 0
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Tessera"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "{VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\tessera-native.exe"
+  WriteRegStr HKCU "${UNINST_KEY}" "MainBinaryName" "tessera-native.exe"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Tessera"
@@ -391,6 +403,8 @@ Section "Uninstall"
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\tessera-desktop.exe"
   RMDir "$INSTDIR"
+  Delete "$DESKTOP\Tessera.lnk"
+  Delete "$SMPROGRAMS\Tessera.lnk"
   Delete "$SMPROGRAMS\Tessera\Tessera.lnk"
   Delete "$SMPROGRAMS\Tessera\Uninstall.lnk"
   RMDir "$SMPROGRAMS\Tessera"
@@ -472,9 +486,15 @@ fn package_installer() -> Result<(), String> {
     }
 
     step("checksum");
+    // Publish the two binaries next to the installer under the same asset names used by
+    // the GitHub release, so `sha256sum -c SHA256SUMS.txt` in release/ verifies all entries.
+    let cli_out = release_dir.join("tessera-x86_64-pc-windows-gnu.exe");
+    let native_out = release_dir.join("tessera-native-x86_64-pc-windows-gnu.exe");
+    std::fs::copy(stage.join("tessera.exe"), &cli_out).map_err(|e| format!("copy CLI: {e}"))?;
+    std::fs::copy(stage.join("tessera-native.exe"), &native_out).map_err(|e| format!("copy native: {e}"))?;
     let hash = sha256_hex(&out)?;
-    let cli_hash = sha256_hex(&release_dir.join("stage").join("tessera.exe"))?;
-    let native_hash = sha256_hex(&release_dir.join("stage").join("tessera-native.exe"))?;
+    let cli_hash = sha256_hex(&cli_out)?;
+    let native_hash = sha256_hex(&native_out)?;
     let sum = format!(
         "{hash} *Tessera_{VERSION}_x64-setup.exe\n{cli_hash} *tessera-x86_64-pc-windows-gnu.exe\n{native_hash} *tessera-native-x86_64-pc-windows-gnu.exe\n"
     );

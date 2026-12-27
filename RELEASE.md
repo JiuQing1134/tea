@@ -527,3 +527,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 **验证（第二十三轮）**
 - `cargo xtask release-check`：**RELEASE CHECK PASSED** —— workspace **436 passed / 0 failed**、`tessera-eval` **21/21**、CLI 冒烟（mock run / doctor / piped TUI / sessions export / ab JSON 校验 / 无 key 退出码 2）ok、`tessera-native` **20 passed**。
 - 未做 / 限制：桌面界面断点只编辑 `condition`（`hitCondition` / `logMessage` 见工具与 CLI）；变量只展开一层；无独立「列断点」视图（断点在 Debug 面板与 gutter 显示）；监视结果只在停下时刷新（编辑表达式后需再停下或重新求值）；Linux / macOS 未真机验证；GitHub Release 资产需按新构建重新上传（见下）。
+
+
+## 10. 第二十四轮：绿色图标快捷方式修复 + 标题栏自适应菜单栏 + Goose 式单列侧栏（2026-12-27）
+
+**用户反馈**："图标颜色任然没有更换，左侧侧边栏，没有像这样拆分"；随后："你只用参考vscode的上面的界面，不要完全的照抄，你要适应我们自己的功能。goose的界面也可以参考。"；选项确认「Goose 式单列侧栏」；"编译记得覆盖原本的安装包"。
+
+- **图标问题根因**：仓库与新版 exe 的图标已是绿色手写体 Tea；桌面快捷方式与旧 `开始菜单\Programs\Tessera.lnk` 仍指向旧 Tauri 版 `tessera-desktop.exe`（旧蓝白 Tea 图标）。`crates/tessera-xtask` NSIS 模板更新：安装时删除旧 `tessera-desktop.exe` / `WebView2Loader.dll` / `Programs\Tessera.lnk`，写入 `MainBinaryName=tessera-native.exe`，并重新创建指向 `tessera-native.exe` + `tessera.ico` 的桌面与开始菜单快捷方式；卸载时删除桌面快捷方式。重新打包后在本机静默安装覆盖 `D:\Applications\Tessera`。
+- **标题栏菜单栏**（`crates/tessera-native/src/ui/menu.rs` + `titlebar.rs`）：品牌瓦片右侧 文件(F) / 编辑(E) / 查看(V) / 转到(G) / 运行(R) / 终端(T) / 帮助(H)，窄窗时末尾收进 `…` 溢出菜单；命令中心改为在剩余空间居中。菜单项按 Tessera 功能：文件（新建对话 / 打开工作区… / 保存 / 关闭标签页 / 设置… / 退出）、编辑（撤销 / 重做 / 剪切 / 复制 / 粘贴 / 全选 / 在文件中查找）、查看（对话 + 搜索 / 更改 / 文件 / 调试 / 技能 / 提示词 / 插件（打勾）+ 问题 / 终端 / 快速打开 / 外观与语言 / 切换主侧栏 / 切换右侧栏）、转到（转到文件… / 转到符号… / 上一个·下一个问题）、运行（启动 / 停止调试 / 单步 / 打开调试面板）、终端（切换终端 / 在编辑器标签页打开）、帮助（关于 Tessera）；按状态启用 / 打勾。打开时悬停其他标题切换、Esc / 点击外部 / 选中项关闭；菜单不抢编辑器焦点（恢复上次文本焦点，撤销 / 重做 / 全选下一帧注入按键，剪切 / 复制 / 粘贴用 `ViewportCommand::RequestCut|Copy|Paste`）。
+- **Goose 式单列侧栏**：去掉 50px 活动栏；侧栏 = 顶部折叠按钮（◧）+ 导航列表（`新对话` 高亮胶囊 + 搜索 / 更改 / 文件 / 调试 / 技能 / 提示词 / 插件，图标 + 文字，当前视图高亮）+ `⌄ 对话` 会话列表（打开工具视图时视图在导航下方、会话列表仍在其下）+ 底部 `⚙ 设置` 行与 `● 本地` 指示；窄窗（<860px）抽屉布局同步更新。
+- **修复**：Search 面板的 `FileSearch` / `SymbolSearch` 迟到响应不再覆盖 Quick Open 状态；`Problems` / `Events` / `Output` / `Changes` / `Skills` / `Plugins` / `Debug` / `Terminal` / `Content` 及侧栏提示等词典补齐（6 份词典各 916 键；单元测试校验键集合完全一致）。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **438** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过）；新安装包静默安装 / 卸载冒烟（桌面快捷方式目标 `tessera-native.exe`、图标 `tessera.ico`；旧开始菜单快捷方式被清理；备份还原）。
+- **未做 / 限制**：菜单无键盘方向键导航 / Alt 助记键；Linux / macOS 未真机验证。
