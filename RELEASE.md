@@ -586,3 +586,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **测试**（`ui_tests.rs`）：活动栏图标点击坐标（x=23，y=65/105/145/185）切换视图；点击当前图标折叠侧边栏 / 再点重新打开；对话历史 `+`（中心 = 历史头内侧右缘 − 22 − 8 − 11，先切到 terminal 再点以确保断言有效）、折叠箭头、底部设置行坐标随活动栏右移；窄窗（800×700）下活动栏打开侧边栏浮层。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **440** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过、xtask 8 通过）；debug 截图核对（主界面 / 文件视图 / 折叠侧边栏 / 豆沙绿 + 更改视图 / 调试面板断点区与活动栏特写）；`cargo xtask package-installer` 重建安装包 + 静默覆盖安装 `D:\Applications\Tessera` + 截图核对。
 - **未做 / 限制**：活动栏只放 4 个左侧视图（设置仍在侧边栏底部）；侧边栏折叠后活动栏不显示当前视图高亮（与 VS Code 一致）；Linux / macOS 未真机验证。
+
+
+## 14. 第二十八轮：服务商多模型 + 聊天模型下拉 + 输入历史 + 系统文件夹选择（2026-12-27）
+
+**用户反馈**：服务商编辑页「这个界面请你能够选择所有的模型而不是只有默认模型。并且在聊天界面框上也要能够显示所有的输入框」（选项确认：模型框列出全部模型）；"无法发送消息，存在严重bug。无法将已发送的消息按上键进行选择。无法使用系统的界面进行选择工作区，只能复制工作区地址进去。" + `auth error: Authentication Fails, Your api key: ****kXaQ is invalid`。
+
+- **发送失败根因（配置不匹配）**：档案「1」保存的是 Command Code 中转的密钥（93 位、`****kXaQ`），但 `base_url` 指向 DeepSeek 官方 `https://api.deepseek.com` → DeepSeek 返回 authentication_error。本机档案已修正为 `kind=anthropic` / `auth=bearer` / `base_url=https://api.commandcode.ai/provider`，取回 119 个模型写入 `models`；`tessera run` 实测 `pong`。发送链路（Enter → `pending_prompt` → 清空输入框）经无头测试确认正常。
+- **服务商多模型**（`tessera-host/src/providers.rs`）：`ProviderProfile.models: Vec<String>`（`#[serde(default)]`）、`public_view` 输出、`upsert` 规范化（trim / 去空 / 去重保序 / 单个 ≤200 / 最多 300；草稿缺 `models` 键保留旧值，`[]` 清空）+ 单测。原生端：`ProfileView.models`、`ProfileDraft.{models,picked}`；保存提交 `picked`（为空回退默认模型）；获取模型列表后默认全选。编辑页「可用模型」：`{picked} / {total} models selected` +「全选 / 清空」+ 可多选 chip（✓ 已选、★ 默认、✓★）。
+- **聊天模型下拉**（`ui/chat.rs::provider_model_choices`）：服务商档案列 `models`；内置 DeepSeek `deepseek-flash`/`deepseek-v4-pro`、Mock `mock-agent`/`mock`；当前自定义 `settings.model` 追加；列表为空（裸端点 / 旧档案）保持手输框。
+- **输入历史**（`ui/chat.rs` + `app.rs`）：`send_prompt` 成功即记录（连续去重、≤200 条）；输入框焦点下 `↑` 回填上一条、`↓` 往后翻、翻过最新一条恢复草稿；回填后光标移到末尾；继续输入退出历史浏览；多行内容不拦截 `↑`。
+- **系统文件夹选择**（新 `crates/tessera-native/src/folder_picker.rs`）：Windows 原生 `IFileOpenDialog`（FOS_PICKFOLDERS 等；raw-dylib FFI、无新依赖；5 个不弹窗单测），后台线程弹出，`UiMsg::FolderPicked` 回到 UI 打开工作区；工作区弹层新增「选择文件夹…」按钮。
+- **i18n**：新增 `Choose folder…`、`Available models`、`{picked} / {total} models selected`（6 份词典各 **932** 键）。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **446** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **27** 通过、xtask 8 通过）；无头流程新增 Enter 发送 / ↑↓ 历史 / 模型列表持久化与下拉；`cargo xtask package-installer` + 静默覆盖安装 + 截图核对。
+- **未做 / 限制**：非 Windows 平台没有文件夹选择器（返回 None，仍可手输路径）；「可用模型」默认模型仍通过「默认模型」输入框修改（chip 只切换是否纳入可用列表）。

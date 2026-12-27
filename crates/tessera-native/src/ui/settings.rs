@@ -370,7 +370,8 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let mut cancel = false;
     let mut fetch = false;
     let mut preset: Option<&'static str> = None;
-    let mut chosen_model: Option<String> = None;
+    let mut select_all = false;
+    let mut clear_models = false;
     ui.label(RichText::new(t(if draft.editing_id.is_some() { "Edit provider" } else { "Add provider" })).size(13.0).color(pal.text).strong());
     ui.add_space(6.0);
     let mut copy_key = String::new();
@@ -467,14 +468,48 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if !draft.models.is_empty() {
         ui.add_space(4.0);
-        ui.label(RichText::new(tv("{n} model(s) fetched", &[("n", &draft.models.len().to_string())])).size(11.0).color(pal.success));
+        let picked_n = draft.models.iter().filter(|m| draft.picked.contains(m)).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Available models")).size(11.0).color(pal.muted).strong());
+            ui.label(
+                RichText::new(tv(
+                    "{picked} / {total} models selected",
+                    &[("picked", &picked_n.to_string()), ("total", &draft.models.len().to_string())],
+                ))
+                .size(11.0)
+                .color(pal.success),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if crate::ui::text_button(ui, pal, &t("Clear"), Btn::Subtle, picked_n > 0).clicked() {
+                    clear_models = true;
+                }
+                if crate::ui::text_button(ui, pal, &t("Select all"), Btn::Subtle, picked_n < draft.models.len()).clicked() {
+                    select_all = true;
+                }
+            });
+        });
         ScrollArea::vertical().id_salt("fetched-models").max_height(110.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for m in draft.models.clone() {
-                    let selected = draft.model.trim() == m;
-                    let label = if selected { format!("✓ {m}") } else { m.clone() };
-                    if crate::ui::text_button(ui, pal, &label, if selected { Btn::Soft } else { Btn::Subtle }, true).clicked() {
-                        chosen_model = Some(m);
+                    let picked = draft.picked.contains(&m);
+                    let is_default = draft.model.trim() == m;
+                    // ✓ = offered in the chat model picker, ★ = default model for new sessions.
+                    // Click a chip to toggle it in/out of the provider's model list.
+                    let label = match (picked, is_default) {
+                        (true, true) => format!("✓★ {m}"),
+                        (true, false) => format!("✓ {m}"),
+                        (false, true) => format!("★ {m}"),
+                        (false, false) => m.clone(),
+                    };
+                    if crate::ui::text_button(ui, pal, &label, if picked { Btn::Soft } else { Btn::Subtle }, true).clicked() {
+                        if let Some(pos) = draft.picked.iter().position(|x| x == &m) {
+                            draft.picked.remove(pos);
+                        } else {
+                            draft.picked.push(m.clone());
+                            if draft.model.trim().is_empty() {
+                                draft.model = m.clone();
+                            }
+                        }
                     }
                 }
             });
@@ -526,9 +561,17 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             }
         }
     }
-    if let Some(m) = chosen_model {
+    if select_all {
         if let Some(d) = app.profile_draft.as_mut() {
-            d.model = m;
+            d.picked = d.models.clone();
+            if d.model.trim().is_empty() {
+                d.model = d.models.first().cloned().unwrap_or_default();
+            }
+        }
+    }
+    if clear_models {
+        if let Some(d) = app.profile_draft.as_mut() {
+            d.picked.clear();
         }
     }
     if fetch {

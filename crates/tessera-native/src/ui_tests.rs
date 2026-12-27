@@ -228,9 +228,67 @@ fn headless_ui_flow() {
     // ---- back to chat + composer input ----
     h.app.set_active_tab("agent");
     h.step(vec![]);
-    h.click(500.0, 700.0); // composer input area (main column now sits between the 240px left and 300px right sidebars)
+    h.click(500.0, 700.0); // composer input area (main column sits right of the rail + sidebar)
     h.text("hi there");
     assert_eq!(h.app.composer_text, "hi there", "typing goes into the composer");
+
+    // Enter sends: the prompt is queued (a session start is attempted; TESSERA_BIN is missing
+    // in this test so the spawn fails afterwards) and the composer is cleared / remembered.
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.app.composer_text, "", "Enter sends the message and clears the composer");
+    assert_eq!(h.app.pending_prompt.as_deref(), Some("hi there"), "Enter queues the prompt for the session");
+    assert_eq!(h.app.composer_history.last().map(String::as_str), Some("hi there"), "sent prompts are remembered for ↑ recall");
+    h.app.pending_prompt = None;
+    h.app.start_error.clear();
+
+    // ↑ / ↓ recall sent prompts; ↓ past the newest restores what was being typed.
+    h.step(vec![]);
+    h.click(500.0, 700.0);
+    h.text("draft");
+    assert_eq!(h.app.composer_text, "draft");
+    h.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(h.app.composer_text, "hi there", "↑ recalls the last sent prompt");
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.app.composer_text, "draft", "↓ restores the draft after the newest history entry");
+    h.app.composer_text.clear();
+
+    // ---- provider profiles: multi-select model list + chat model picker choices ----
+    let mut draft = crate::app::ProfileDraft::blank();
+    draft.name = "Relay Test".into();
+    draft.kind = "anthropic".into();
+    draft.auth = "bearer".into();
+    draft.base_url = "https://relay.example/v1".into();
+    draft.model = "m-default".into();
+    draft.picked = vec!["m-default".into(), "m-2".into()];
+    h.app.profile_draft = Some(draft);
+    h.app.save_profile_draft(&h.ctx);
+    let saved = h.app.profiles.iter().find(|p| p.name == "Relay Test").cloned().expect("profile saved");
+    assert_eq!(saved.models, vec!["m-default".to_string(), "m-2".to_string()], "picked models persist with the profile");
+    let pid = saved.id.clone();
+    h.app.settings.provider = format!("profile:{pid}");
+    h.app.settings.model.clear();
+    assert_eq!(crate::ui::chat::provider_model_choices(&h.app), vec!["m-default".to_string(), "m-2".to_string()], "chat model picker lists every saved model of the profile");
+    h.app.settings.model = "custom-x".into();
+    assert_eq!(crate::ui::chat::provider_model_choices(&h.app), vec!["m-default".to_string(), "m-2".to_string(), "custom-x".to_string()], "a custom model id stays listed");
+    // The model popup draws with the dropdown (no panic) and the provider combo.
+    h.app.settings.model.clear();
+    h.app.right_open = true;
+    h.app.model_popup = true;
+    h.app.model_anchor = Some(Rect::from_min_size(pos2(700.0, 720.0), vec2(140.0, 24.0)));
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.model_popup = false;
+    h.step(vec![]);
+    // Built-in providers expose their known models; bare endpoints keep the text field.
+    h.app.settings.provider = "deepseek".into();
+    h.app.settings.model.clear();
+    assert_eq!(crate::ui::chat::provider_model_choices(&h.app), vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()]);
+    h.app.settings.provider = "openai-compatible".into();
+    assert!(crate::ui::chat::provider_model_choices(&h.app).is_empty(), "bare OpenAI-compatible endpoints keep a free-text model field");
+    h.app.settings.provider = "mock".into();
+    h.app.delete_profile(&pid);
+    h.app.save_settings();
+    h.step(vec![]);
 
     // ---- right sidebar: Debug panel (default tab) — breakpoints persist, panel draws idle ----
     h.app.debug_toggle_bp("src/hello.txt", 2);

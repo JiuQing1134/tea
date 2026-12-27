@@ -199,6 +199,9 @@ pub struct ProfileView {
     pub base_url: String,
     pub auth: String,
     pub model: String,
+    /// Models selectable for this provider in the chat model picker (multi-select in the
+    /// provider editor; the default `model` is used for new sessions).
+    pub models: Vec<String>,
     pub has_key: bool,
     pub key_hint: String,
 }
@@ -214,6 +217,7 @@ impl ProfileView {
             base_url: p.base_url.clone(),
             auth: p.auth.clone(),
             model: p.model.clone(),
+            models: p.models.clone(),
             has_key: !p.api_key.trim().is_empty(),
             key_hint: p.key_hint(),
         }
@@ -237,6 +241,9 @@ pub struct ProfileDraft {
     pub busy: bool,
     pub error: Option<String>,
     pub models: Vec<String>,
+    /// Models picked (multi-select) from `models`; saved with the profile and listed in the
+    /// chat model picker. Fetched models are all picked automatically.
+    pub picked: Vec<String>,
     pub models_loading: bool,
     pub models_seq: u64,
 }
@@ -252,6 +259,8 @@ impl ProfileDraft {
             base_url: p.base_url.clone(),
             auth: if p.kind == "anthropic" && p.auth == "bearer" { "bearer".into() } else { "x-api-key".into() },
             model: p.model.clone(),
+            models: p.models.clone(),
+            picked: p.models.clone(),
             key_hint: p.key_hint.clone(),
             ..Default::default()
         }
@@ -367,6 +376,14 @@ pub struct NativeApp {
     pub ws_path_input: String,
     pub ctx_popup: bool,
     pub composer_focus: bool,
+    /// Sent prompts (oldest first) recalled with ↑ / ↓ in the composer.
+    pub composer_history: Vec<String>,
+    /// Index into `composer_history` while browsing it with ↑ / ↓ (None = editing live text).
+    pub composer_hist_idx: Option<usize>,
+    /// Text that was in the composer before history browsing started (restored on ↓ past newest).
+    pub composer_draft: Option<String>,
+    /// Move the composer caret to the end after a programmatic text change (history recall).
+    pub composer_cursor_end: bool,
     // profiles / providers
     pub profiles: Vec<ProfileView>,
     pub providers_path: String,
@@ -493,6 +510,10 @@ impl NativeApp {
             ws_path_input: settings.last_workspace.clone(),
             ctx_popup: false,
             composer_focus: false,
+            composer_history: Vec::new(),
+            composer_hist_idx: None,
+            composer_draft: None,
+            composer_cursor_end: false,
             profiles: Vec::new(),
             providers_path: String::new(),
             profile_draft: None,
@@ -651,6 +672,24 @@ impl NativeApp {
             Ok(_) => self.state.toast("error", format!("not a directory: {p}")),
             Err(e) => self.state.toast("error", format!("{p}: {e}")),
         }
+    }
+
+    /// Open the system folder picker on a background thread (the dialog is modal and
+    /// blocking); the chosen folder comes back as `UiMsg::FolderPicked` and opens as the
+    /// workspace.
+    pub fn pick_workspace_folder(&mut self) {
+        let initial = if !self.state.workspace.is_empty() {
+            Some(PathBuf::from(self.state.workspace.clone()))
+        } else if !self.ws_path_input.trim().is_empty() {
+            Some(PathBuf::from(self.ws_path_input.trim().to_string()))
+        } else {
+            None
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let picked = crate::folder_picker::pick_folder(initial.as_deref());
+            let _ = tx.send(UiMsg::FolderPicked(picked.map(|p| p.to_string_lossy().to_string())));
+        });
     }
 
     pub fn set_workspace(&mut self, root: String, ctx: &egui::Context) {
@@ -967,6 +1006,12 @@ impl NativeApp {
 
     pub fn save_profile_draft(&mut self, ctx: &egui::Context) {
         let Some(draft) = self.profile_draft.clone() else { return };
+        // Models the chat picker offers for this provider: everything ticked in the editor;
+        // if nothing was ticked, fall back to the default model so it stays selectable.
+        let mut models = draft.picked.clone();
+        if models.is_empty() && !draft.model.trim().is_empty() {
+            models.push(draft.model.trim().to_string());
+        }
         let payload = json!({
             "id": draft.editing_id.clone().unwrap_or_default(),
             "name": draft.name,
@@ -977,6 +1022,7 @@ impl NativeApp {
             "api_key": draft.api_key,
             "auth": draft.auth,
             "model": draft.model,
+            "models": models,
         });
         match providers::upsert(&self.cfg_dir, &payload) {
             Ok(_) => {
@@ -1202,23 +1248,43 @@ impl NativeApp {
             return false;
         }
         if self.composer_mode == ComposerMode::Task {
-            return self.dispatch_task(trimmed, ctx);
+            let ok = self.dispatch_task(trimmed.clone(), ctx);
+            if ok {
+                self.remember_prompt(&trimmed);
+            }
+            return ok;
         }
         if self.state.connection != Connection::Connected {
             if self.state.workspace.is_empty() {
                 self.state.toast("warn", t("Open a workspace folder first"));
                 return false;
             }
-            self.pending_prompt = Some(trimmed);
+            self.pending_prompt = Some(trimmed.clone());
             self.start_session(None, ctx);
+            self.remember_prompt(&trimmed);
             return true;
         }
         if self.state.is_busy() {
             self.state.toast("warn", t("Tessera is still working — wait or press Stop first"));
             return false;
         }
-        self.rpc_request(json!({"type": "prompt", "text": trimmed}), Pending::Prompt);
+        self.rpc_request(json!({"type": "prompt", "text": trimmed.clone()}), Pending::Prompt);
+        self.remember_prompt(&trimmed);
         true
+    }
+
+    /// Record a sent prompt for ↑/↓ recall in the composer (consecutive duplicates collapse,
+    /// history is capped at 200 entries).
+    pub fn remember_prompt(&mut self, text: &str) {
+        let t = text.trim();
+        if !t.is_empty() && self.composer_history.last().map(|s| s.as_str()) != Some(t) {
+            self.composer_history.push(t.to_string());
+            if self.composer_history.len() > 200 {
+                self.composer_history.remove(0);
+            }
+        }
+        self.composer_hist_idx = None;
+        self.composer_draft = None;
     }
 
     pub fn cancel_turn(&mut self) {
@@ -1312,6 +1378,13 @@ impl NativeApp {
                 self.expecting_exit = false;
             }
             UiMsg::Cli(c) => self.handle_cli(c, ctx),
+            UiMsg::FolderPicked(path) => {
+                if let Some(p) = path {
+                    self.open_workspace(&p, ctx);
+                    self.ws_popup = false;
+                }
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -1618,6 +1691,10 @@ impl NativeApp {
                                     .unwrap_or_default();
                                 let n = models.len();
                                 d.models = models;
+                                // Pick everything the provider offers by default; keep an explicit
+                                // earlier selection if any of it still exists in the new list.
+                                let keep: Vec<String> = d.picked.iter().filter(|m| d.models.contains(m)).cloned().collect();
+                                d.picked = if keep.is_empty() { d.models.clone() } else { keep };
                                 d.error = if n == 0 { Some(t("Fetch failed")) } else { None };
                                 if n > 0 {
                                     self.state.toast("success", tv("{n} model(s) fetched", &[("n", &n.to_string())]));

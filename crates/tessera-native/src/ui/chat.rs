@@ -2,7 +2,7 @@
 //! cards, plan, notices, streaming), composer with its popovers (workspace, context,
 //! model picker).
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
 use crate::app::{ComposerMode, ItemDraft, NativeApp, SettingsPage, TabKind};
@@ -498,9 +498,55 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     let input_rect = Rect::from_min_max(inner.min, pos2(inner.right(), input_bottom));
     let bar_top = (inner.bottom() - bottom_h).max(input_rect.bottom() + 2.0);
 
-    // Input box
+    // Input box. A stable id lets ↑/↓ recall sent prompts before the TextEdit sees the keys
+    // (and lets us move the caret to the end of a recalled prompt).
+    let composer_id = egui::Id::new("composer-input");
+    let focused_prev = ctx.memory(|m| m.has_focus(composer_id));
+    if focused_prev {
+        let (up, down) = ctx.input(|i| {
+            let plain = !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+            (plain && i.key_pressed(Key::ArrowUp), plain && i.key_pressed(Key::ArrowDown))
+        });
+        // ↑ recalls history from single-line input; multi-line drafts keep normal caret movement.
+        let single_line = app.composer_text.is_empty() || !app.composer_text.contains('\n');
+        let want_up = up && single_line && !app.composer_history.is_empty();
+        let want_down = down && app.composer_hist_idx.is_some();
+        if want_up || want_down {
+            ctx.input_mut(|i| {
+                if want_up {
+                    i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                }
+                if want_down {
+                    i.consume_key(Modifiers::NONE, Key::ArrowDown);
+                }
+            });
+            let len = app.composer_history.len();
+            if want_up {
+                let next = match app.composer_hist_idx {
+                    Some(i) => i.saturating_sub(1),
+                    None => {
+                        app.composer_draft = Some(app.composer_text.clone());
+                        len - 1
+                    }
+                };
+                app.composer_text = app.composer_history[next].clone();
+                app.composer_hist_idx = Some(next);
+                app.composer_cursor_end = true;
+            } else if let Some(i) = app.composer_hist_idx {
+                if i + 1 < len {
+                    app.composer_text = app.composer_history[i + 1].clone();
+                    app.composer_hist_idx = Some(i + 1);
+                } else {
+                    app.composer_text = app.composer_draft.take().unwrap_or_default();
+                    app.composer_hist_idx = None;
+                }
+                app.composer_cursor_end = true;
+            }
+        }
+    }
     let mut child = ui.new_child(UiBuilder::new().max_rect(input_rect));
     let input = egui::TextEdit::multiline(&mut app.composer_text)
+        .id(composer_id)
         .frame(false)
         .hint_text(RichText::new(t("Send a message… (Enter to send, Shift+Enter for newline)")).color(pal.placeholder).size(13.5))
         .desired_width(input_rect.width())
@@ -511,6 +557,19 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     if app.composer_focus {
         resp.request_focus();
         app.composer_focus = false;
+    }
+    if app.composer_cursor_end {
+        app.composer_cursor_end = false;
+        if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ctx, composer_id) {
+            let end = egui::text::CCursor::new(app.composer_text.chars().count());
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ctx, composer_id);
+        }
+    }
+    if resp.changed() && app.composer_hist_idx.is_some() {
+        // The user kept typing after recalling a prompt: leave history-browsing mode.
+        app.composer_hist_idx = None;
+        app.composer_draft = None;
     }
     let enter = resp.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.alt);
     if enter {
@@ -747,6 +806,44 @@ fn selected_model_name(app: &NativeApp) -> String {
     default_model_for_provider(&app.settings.provider).to_string()
 }
 
+/// Every model the chat model picker can offer for the currently selected provider: a
+/// provider profile's saved model list (chosen in the provider editor), or the built-in
+/// provider's known models. Empty → the picker falls back to a free-text model id field.
+/// A currently selected model id that is not in the list is appended so it stays visible.
+pub(crate) fn provider_model_choices(app: &NativeApp) -> Vec<String> {
+    fn add(out: &mut Vec<String>, m: &str) {
+        let m = m.trim();
+        if !m.is_empty() && !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+    }
+    let provider = &app.settings.provider;
+    let mut out: Vec<String> = Vec::new();
+    if let Some(id) = provider.strip_prefix("profile:") {
+        if let Some(p) = app.profiles.iter().find(|p| p.id == id) {
+            for m in &p.models {
+                add(&mut out, m);
+            }
+        }
+    } else {
+        match provider.as_str() {
+            "deepseek" => {
+                add(&mut out, "deepseek-flash");
+                add(&mut out, "deepseek-v4-pro");
+            }
+            "mock" => {
+                add(&mut out, "mock-agent");
+                add(&mut out, "mock");
+            }
+            _ => {}
+        }
+    }
+    if !out.is_empty() {
+        add(&mut out, &app.settings.model);
+    }
+    out
+}
+
 // ------------------------------------------------------------------ popups (areas)
 
 fn outside_click(ctx: &egui::Context, anchor: Option<Rect>, popup: Option<Rect>) -> (bool, Option<Pos2>) {
@@ -904,8 +1001,27 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         });
     ui.add_space(4.0);
     ui.label(RichText::new(t("Model")).size(11.0).color(pal.muted).strong());
-    let hint = default_model_for_provider(&app.settings.provider).to_string();
-    crate::ui::text_field(ui, pal, &mut app.settings.model, &hint, f32::INFINITY, true);
+    let choices = provider_model_choices(app);
+    if choices.is_empty() {
+        // No model list for this provider (e.g. a bare OpenAI-compatible / Anthropic endpoint):
+        // keep a free-text model id field.
+        let hint = default_model_for_provider(&app.settings.provider).to_string();
+        crate::ui::text_field(ui, pal, &mut app.settings.model, &hint, f32::INFINITY, true);
+    } else {
+        // Every model the provider offers: the profile's saved models (picked in the provider
+        // editor) or the built-in provider's known models — click one to select it.
+        let current_model = selected_model_name(app);
+        egui::ComboBox::from_id_salt("model-popup-model")
+            .selected_text(RichText::new(if current_model.is_empty() { t("Default") } else { current_model.clone() }).size(12.0).color(pal.text))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for m in &choices {
+                    if ui.selectable_label(*m == current_model, m).clicked() {
+                        app.settings.model = m.clone();
+                    }
+                }
+            });
+    }
     if app.settings.provider == "openai-compatible" || app.settings.provider == "anthropic" {
         ui.label(RichText::new(t("Request URL")).size(11.0).color(pal.muted).strong());
         crate::ui::text_field(ui, pal, &mut app.settings.base_url, "https://…", f32::INFINITY, true);
@@ -1001,6 +1117,10 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let p = app.ws_path_input.clone();
         app.open_workspace(&p, ctx);
         app.ws_popup = false;
+    }
+    ui.add_space(4.0);
+    if crate::ui::text_button(ui, pal, &t("Choose folder…"), Btn::Soft, true).clicked() {
+        app.pick_workspace_folder();
     }
     let recent = app.settings.recent_workspaces.clone();
     if !recent.is_empty() {

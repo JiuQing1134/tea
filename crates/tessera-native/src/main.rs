@@ -9,6 +9,7 @@
 mod app;
 mod debug;
 mod diff;
+mod folder_picker;
 mod fonts;
 mod i18n;
 mod icons;

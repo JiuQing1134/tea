@@ -37,6 +37,9 @@ pub struct ProviderProfile {
     /// Default model id for this provider (optional).
     #[serde(default)]
     pub model: String,
+    /// Selectable model ids offered for this provider (optional).
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 fn default_kind() -> String {
@@ -75,6 +78,7 @@ impl ProviderProfile {
             "base_url": self.base_url,
             "auth": self.auth,
             "model": self.model,
+            "models": self.models,
             "has_key": !self.api_key.trim().is_empty(),
             "key_hint": self.key_hint(),
         })
@@ -178,6 +182,34 @@ fn get_str(v: &Value, key: &str) -> String {
         .to_string()
 }
 
+/// Normalize a draft `models` value: keep strings only, trim, drop empties, cap each id at
+/// 200 chars, dedupe preserving order, and cap the list at 300 entries.
+fn normalize_models(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(items) = v.as_array() else {
+        return out;
+    };
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let capped: String = trimmed.chars().take(200).collect();
+        let capped = capped.trim_end().to_string();
+        if capped.is_empty() || out.iter().any(|m| m == &capped) {
+            continue;
+        }
+        out.push(capped);
+        if out.len() >= 300 {
+            break;
+        }
+    }
+    out
+}
+
 /// Load saved profiles; a missing or corrupt file yields an empty list.
 pub fn load_profiles(config_dir: &Path) -> Vec<ProviderProfile> {
     let path = providers_path(config_dir);
@@ -231,8 +263,10 @@ pub fn public_views(profiles: &[ProviderProfile]) -> Vec<Value> {
 }
 
 /// Create or update a profile from a UI draft (`{id?, name, note?, website?, kind?,
-/// base_url, api_key?, auth?, model?}`). An empty `api_key` on an existing profile keeps
-/// the stored key. Returns the full list plus the saved profile id.
+/// base_url, api_key?, auth?, model?, models?}`). An empty `api_key` on an existing
+/// profile keeps the stored key; an absent `models` key on an existing profile keeps the
+/// stored list (present-but-empty `[]` clears it). Returns the full list plus the saved
+/// profile id.
 pub fn upsert(config_dir: &Path, draft: &Value) -> Result<(Vec<ProviderProfile>, String), String> {
     let name = get_str(draft, "name");
     if name.is_empty() {
@@ -260,6 +294,14 @@ pub fn upsert(config_dir: &Path, draft: &Value) -> Result<(Vec<ProviderProfile>,
         .map(|p| p.api_key.clone())
         .unwrap_or_default();
     let effective_key = if api_key.is_empty() { existing_key } else { api_key };
+    let models = match draft.get("models") {
+        Some(v) => normalize_models(v),
+        None => profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.models.clone())
+            .unwrap_or_default(),
+    };
     let updated = ProviderProfile {
         id: id.clone(),
         name,
@@ -270,6 +312,7 @@ pub fn upsert(config_dir: &Path, draft: &Value) -> Result<(Vec<ProviderProfile>,
         api_key: effective_key,
         auth,
         model,
+        models,
     };
     match profiles.iter_mut().find(|p| p.id == id) {
         Some(slot) => *slot = updated,
@@ -444,6 +487,91 @@ mod tests {
         assert_eq!(sp2.auth, "bearer");
 
         assert!(resolve_start(&dir, "prv_missing").unwrap_err().contains("not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_round_trip_and_absent_key_preserves() {
+        let dir = tmp("models");
+
+        // Legacy persisted profile without a `models` field still deserializes.
+        let legacy: ProviderProfile =
+            serde_json::from_value(json!({"id": "prv_old", "name": "Old"})).unwrap();
+        assert!(legacy.models.is_empty());
+
+        // Create with models: trims, drops empties, ignores non-strings, dedupes in order.
+        let (list, id) = upsert(
+            &dir,
+            &json!({
+                "name": "Models",
+                "base_url": "https://api.example.com/v1",
+                "api_key": "sk-test-12345678",
+                "model": "m-default",
+                "models": [" m-1 ", "m-2", "", "   ", "m-1", 42, "m-2", " m-3 "]
+            }),
+        )
+        .unwrap();
+        assert_eq!(list[0].models, vec!["m-1", "m-2", "m-3"]);
+        assert_eq!(list[0].model, "m-default");
+
+        // public_view exposes the list alongside the default model.
+        let view = list[0].public_view();
+        assert_eq!(view["models"], json!(["m-1", "m-2", "m-3"]));
+        assert_eq!(view["model"], "m-default");
+
+        // Reload from disk keeps the list.
+        assert_eq!(load_profiles(&dir), list);
+
+        // Update without a `models` key keeps the stored list.
+        let (list2, id2) = upsert(
+            &dir,
+            &json!({"id": id, "name": "Models 2", "base_url": "https://api.example.com/v1", "model": "m-default"}),
+        )
+        .unwrap();
+        assert_eq!(id2, id);
+        assert_eq!(list2[0].name, "Models 2");
+        assert_eq!(list2[0].models, vec!["m-1", "m-2", "m-3"]);
+
+        // Update with a present-but-empty list clears it.
+        let (list3, _) = upsert(
+            &dir,
+            &json!({"id": id, "name": "Models 2", "base_url": "https://api.example.com/v1", "models": []}),
+        )
+        .unwrap();
+        assert!(list3[0].models.is_empty());
+
+        // Create with an absent `models` key yields an empty list.
+        let (list4, _) = upsert(
+            &dir,
+            &json!({"name": "Fresh", "base_url": "https://fresh.example/v1"}),
+        )
+        .unwrap();
+        assert_eq!(list4.len(), 2);
+        assert!(list4[1].models.is_empty());
+
+        // Caps: each id at 200 chars, list at 300 entries.
+        let long = "x".repeat(250);
+        let many: Vec<String> = (0..305).map(|i| format!("m-{i}")).collect();
+        let mut with_long = many.clone();
+        with_long.push(long.clone());
+        let (list5, fresh_id) = upsert(
+            &dir,
+            &json!({"name": "Fresh", "base_url": "https://fresh.example/v1", "models": with_long}),
+        )
+        .unwrap();
+        let fresh = list5.iter().find(|p| p.id == fresh_id).unwrap();
+        assert_eq!(fresh.models.len(), 300);
+        assert_eq!(fresh.models[0], "m-0");
+        assert_eq!(fresh.models[299], "m-299");
+
+        let (list6, _) = upsert(
+            &dir,
+            &json!({"id": fresh_id, "name": "Fresh", "base_url": "https://fresh.example/v1", "models": [long]}),
+        )
+        .unwrap();
+        let fresh = list6.iter().find(|p| p.id == fresh_id).unwrap();
+        assert_eq!(fresh.models, vec!["x".repeat(200)]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

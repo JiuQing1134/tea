@@ -51,6 +51,8 @@ pub enum UiMsg {
     Log { stream: String, line: String },
     Exit { pid: u32, code: Option<i32>, success: bool },
     Cli(CliResult),
+    /// Result of the native folder picker (path chosen, or None when cancelled).
+    FolderPicked(Option<String>),
 }
 
 pub struct RpcHandle {
