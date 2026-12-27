@@ -905,10 +905,10 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     ui.add_space(4.0);
     ui.label(RichText::new(t("Model")).size(11.0).color(pal.muted).strong());
     let hint = default_model_for_provider(&app.settings.provider).to_string();
-    ui.add(egui::TextEdit::singleline(&mut app.settings.model).hint_text(hint).desired_width(f32::INFINITY).font(FontId::monospace(12.0)));
+    crate::ui::text_field(ui, pal, &mut app.settings.model, &hint, f32::INFINITY, true);
     if app.settings.provider == "openai-compatible" || app.settings.provider == "anthropic" {
         ui.label(RichText::new(t("Request URL")).size(11.0).color(pal.muted).strong());
-        ui.add(egui::TextEdit::singleline(&mut app.settings.base_url).hint_text("https://…").desired_width(f32::INFINITY).font(FontId::monospace(11.5)));
+        crate::ui::text_field(ui, pal, &mut app.settings.base_url, "https://…", f32::INFINITY, true);
     }
     if let Some(id) = app.settings.provider.strip_prefix("profile:").map(str::to_string) {
         if let Some(p) = app.profiles.iter().find(|p| p.id == id).cloned() {
@@ -987,15 +987,13 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     ui.add_space(2.0);
     let mut submit = false;
     ui.horizontal(|ui| {
-        let input = egui::TextEdit::singleline(&mut app.ws_path_input)
-            .hint_text(t("Workspace folder path"))
-            .desired_width(ui.available_width() - 60.0)
-            .font(FontId::monospace(11.0));
-        let resp = ui.add(input);
+        let open_label = t("Open");
+        let w = (ui.available_width() - crate::ui::button_width(ui, &open_label) - ui.spacing().item_spacing.x - crate::ui::FIELD_PAD_X).max(40.0);
+        let resp = crate::ui::text_field(ui, pal, &mut app.ws_path_input, &t("Workspace folder path"), w, true);
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             submit = true;
         }
-        if crate::ui::text_button(ui, pal, &t("Open"), Btn::Primary, true).clicked() {
+        if crate::ui::text_button(ui, pal, &open_label, Btn::Primary, true).clicked() {
             submit = true;
         }
     });

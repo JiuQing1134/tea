@@ -73,12 +73,15 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         });
         ui.add_space(4.0);
         let h = ui.available_height().max(20.0);
-        egui::ScrollArea::vertical().id_salt(("right-body", app.right_tab.label_key())).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-            match app.right_tab {
-                RightTab::Debug => crate::ui::debug::draw(app, ui, ctx),
-                RightTab::Items => draw_items(app, ui, ctx),
-                RightTab::Activity => draw_activity(app, ui, ctx),
-            }
+        ui.scope(|ui| {
+            crate::ui::solid_scroll_style(ui);
+            egui::ScrollArea::vertical().id_salt(("right-body", app.right_tab.label_key())).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                match app.right_tab {
+                    RightTab::Debug => crate::ui::debug::draw(app, ui, ctx),
+                    RightTab::Items => draw_items(app, ui, ctx),
+                    RightTab::Activity => draw_activity(app, ui, ctx),
+                }
+            });
         });
     });
 }
@@ -97,8 +100,7 @@ fn status_tone(pal: &Palette, status: &str) -> (Color32, Color32) {
 fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     ui.horizontal(|ui| {
-        let input = egui::TextEdit::singleline(&mut app.item_search).hint_text(t("Search items and tasks…")).desired_width(ui.available_width() - 6.0).font(FontId::proportional(12.0));
-        ui.add(input);
+        crate::ui::text_field(ui, pal, &mut app.item_search, &t("Search items and tasks…"), f32::INFINITY, false);
     });
     ui.add_space(4.0);
     if app.state.connection != crate::state::Connection::Connected {

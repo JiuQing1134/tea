@@ -59,7 +59,7 @@ pub struct UiSettings {
     pub context_window: String,
     pub active_profile_id: Option<String>,
     pub prompts: Vec<PromptItem>,
-    /// Selected left-sidebar tab (`skills` / `plugins` / `files` / `changes`).
+    /// Selected left-sidebar view (`skills` / `plugins` / `files` / `changes`), chosen from the activity rail.
     pub left_view: String,
     /// Persisted layout generation; < 2 triggers the round-26 migration (right sidebar
     /// = Debug, open by default).

@@ -268,7 +268,7 @@ fn draw_branch(app: &mut NativeApp, ctx: &egui::Context) {
                 ui.label(RichText::new(format!("{} {}", t("Session"), draft.session)).font(FontId::monospace(10.5)).color(pal.muted));
                 ui.add_space(6.0);
                 ui.label(RichText::new(t("Event number")).size(11.5).color(pal.text_2));
-                let resp = ui.add(egui::TextEdit::singleline(&mut draft.seq).desired_width(120.0).font(FontId::monospace(12.0)));
+                let resp = crate::ui::text_field(ui, pal, &mut draft.seq, "", 120.0, true);
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     confirm = true;
                 }
@@ -314,7 +314,7 @@ fn draw_item_modal(app: &mut NativeApp, ctx: &egui::Context) {
                 ui.label(RichText::new(t("An item groups related tasks, their progress and delivered files.")).size(11.5).color(pal.muted));
                 ui.add_space(6.0);
                 ui.label(RichText::new(t("Title")).size(11.5).color(pal.text_2));
-                ui.add(egui::TextEdit::singleline(&mut draft.title).desired_width(f32::INFINITY));
+                crate::ui::text_field(ui, pal, &mut draft.title, "", f32::INFINITY, false);
                 ui.label(RichText::new(t("Goal")).size(11.5).color(pal.text_2));
                 ui.add(egui::TextEdit::multiline(&mut draft.goal).desired_rows(2).desired_width(f32::INFINITY));
                 ui.label(RichText::new(t("Brief")).size(11.5).color(pal.text_2));
@@ -407,7 +407,7 @@ fn draw_prompt_modal(app: &mut NativeApp, ctx: &egui::Context) {
                 ui.label(RichText::new(t(if d.index.is_some() { "Edit prompt" } else { "New prompt" })).size(15.0).color(pal.text).strong());
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("Title")).size(11.5).color(pal.text_2));
-                ui.add(egui::TextEdit::singleline(&mut d.title).desired_width(f32::INFINITY));
+                crate::ui::text_field(ui, pal, &mut d.title, "", f32::INFINITY, false);
                 ui.label(RichText::new(t("Prompt")).size(11.5).color(pal.text_2));
                 ui.add(egui::TextEdit::multiline(&mut d.text).desired_rows(6).desired_width(f32::INFINITY));
                 ui.add_space(8.0);

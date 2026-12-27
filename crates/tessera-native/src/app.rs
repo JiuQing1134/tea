@@ -23,7 +23,8 @@ use crate::settings::{self, UiSettings};
 use crate::state::{ChatState, Connection};
 use crate::theme::{Palette, ThemeId};
 
-/// The four views of the left sidebar's "extensions / workspace" area, shown as tabs.
+/// The four views of the left sidebar, picked from the activity rail at the far left
+/// (icon strip: Skills · Plugins · Files · Changes).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LeftView {
     #[default]
@@ -450,7 +451,7 @@ impl NativeApp {
         if settings.layout_version < 2 {
             settings.layout_version = 2;
             settings.right_open = true;
-            settings.right_w = Some(settings.right_w.unwrap_or(300.0).clamp(240.0, 460.0));
+            settings.right_w = Some(settings.right_w.unwrap_or(300.0).clamp(crate::ui::RIGHT_W_MIN, crate::ui::RIGHT_W_MAX));
             let _ = settings.save(&cfg_dir);
         }
         let theme = ThemeId::from_id(&settings.theme);
@@ -458,7 +459,7 @@ impl NativeApp {
         theme.palette().install(ctx);
         let (tx, rx) = channel();
         let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 360.0);
-        let right_w = settings.right_w.unwrap_or(300.0).clamp(240.0, 460.0);
+        let right_w = settings.right_w.unwrap_or(300.0).clamp(crate::ui::RIGHT_W_MIN, crate::ui::RIGHT_W_MAX);
         let left_view = LeftView::from_key(&settings.left_view);
         let mut app = Self {
             theme,
@@ -570,7 +571,7 @@ impl NativeApp {
         if !last.is_empty() && Path::new(&last).is_dir() {
             app.set_workspace(last, ctx);
         }
-        // Load the data for whichever left-sidebar tab is active on startup.
+        // Load the data for whichever left-sidebar view is active on startup.
         match app.left_view {
             LeftView::Skills => app.load_skills(ctx),
             LeftView::Plugins => app.load_plugins(ctx),

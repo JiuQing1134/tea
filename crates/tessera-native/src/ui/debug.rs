@@ -6,7 +6,7 @@
 //! worker thread in `crate::debug`; this module only reads JSON snapshots from
 //! `NativeApp::debug_state` and sends requests through `NativeApp::debug_*`.
 
-use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui};
 
 use crate::app::NativeApp;
 use crate::i18n::t;
@@ -27,13 +27,17 @@ fn section_title(ui: &mut Ui, pal: &Palette, title: &str) {
     ui.add_space(2.0);
 }
 
-fn small_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> egui::Response {
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).size(10.5).color(ui.visuals().weak_text_color()))
-            .desired_width(width.max(40.0))
-            .font(FontId::monospace(11.0)),
-    )
+/// A debug-panel input: the app-wide 28 px `text_field` in the 12 px monospace face, so the
+/// boxes line up with the 28 px buttons beside them. `width` is the inner text width; the
+/// outer box adds `FIELD_PAD_X`.
+fn field(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str, width: f32) -> egui::Response {
+    crate::ui::text_field(ui, pal, value, hint, width.max(40.0), true)
+}
+
+/// Inner width for a field that shares its row with a right-hand button labelled `label`,
+/// so the field's outer box plus the button fill `ui.available_width()` exactly.
+fn field_width(ui: &Ui, label: &str) -> f32 {
+    (ui.available_width() - crate::ui::button_width(ui, label) - ui.spacing().item_spacing.x - crate::ui::FIELD_PAD_X).max(40.0)
 }
 
 pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
@@ -105,27 +109,12 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     // ---- launch form
     section_title(ui, pal, &t("Launch"));
     ui.label(RichText::new(t("Program")).size(10.5).color(pal.text_2));
-    ui.add(
-        egui::TextEdit::singleline(&mut app.debug_program)
-            .hint_text(RichText::new(t("Program (e.g. script.py or target/debug/app)")).size(10.5))
-            .desired_width(f32::INFINITY)
-            .font(FontId::monospace(11.0)),
-    );
+    field(ui, pal, &mut app.debug_program, &t("Program (e.g. script.py or target/debug/app)"), f32::INFINITY);
     ui.label(RichText::new(t("Arguments")).size(10.5).color(pal.text_2));
-    ui.add(
-        egui::TextEdit::singleline(&mut app.debug_args)
-            .hint_text(RichText::new("--flag value").size(10.5))
-            .desired_width(f32::INFINITY)
-            .font(FontId::monospace(11.0)),
-    );
+    field(ui, pal, &mut app.debug_args, "--flag value", f32::INFINITY);
     ui.label(RichText::new(t("Adapter")).size(10.5).color(pal.text_2));
     let saved_adapter = app.debug_adapter.clone();
-    ui.add(
-        egui::TextEdit::singleline(&mut app.debug_adapter)
-            .hint_text(RichText::new(t("auto (debugpy / lldb-dap)")).size(10.5))
-            .desired_width(f32::INFINITY)
-            .font(FontId::monospace(11.0)),
-    );
+    field(ui, pal, &mut app.debug_adapter, &t("auto (debugpy / lldb-dap)"), f32::INFINITY);
     if saved_adapter != app.debug_adapter {
         app.save_settings();
     }
@@ -234,18 +223,18 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                         let mut apply = false;
                         let mut cancel = false;
                         if let Some((_, buf)) = app.debug_bp_edit.as_mut() {
-                            ui.horizontal(|ui| {
-                                let w = (ui.available_width() - 104.0).max(60.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(buf)
-                                        .hint_text(RichText::new(t("Expression")).size(10.5))
-                                        .desired_width(w)
-                                        .font(FontId::monospace(11.0)),
-                                );
-                                if crate::ui::text_button(ui, pal, &t("Save"), Btn::Soft, true).clicked() {
+                            // Wrapped so long localized button labels (e.g. German "Abbrechen")
+                            // drop to the next line in the narrowest panel instead of clipping.
+                            ui.horizontal_wrapped(|ui| {
+                                let save_label = t("Save");
+                                let cancel_label = t("Cancel");
+                                let gap = ui.spacing().item_spacing.x;
+                                let w = (ui.available_width() - crate::ui::button_width(ui, &save_label) - crate::ui::button_width(ui, &cancel_label) - 2.0 * gap - crate::ui::FIELD_PAD_X).max(40.0);
+                                crate::ui::text_field(ui, pal, buf, &t("Expression"), w, true);
+                                if crate::ui::text_button(ui, pal, &save_label, Btn::Soft, true).clicked() {
                                     apply = true;
                                 }
-                                if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::Ghost, true).clicked() {
+                                if crate::ui::text_button(ui, pal, &cancel_label, Btn::Ghost, true).clicked() {
                                     cancel = true;
                                 }
                             });
@@ -274,15 +263,20 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     if cancel_edit {
         app.debug_bp_edit = None;
     }
-    // Add-breakpoint row: path, line, optional condition.
+    // Add-breakpoint rows: path + line, then condition + Add. Every box is the same 28 px
+    // tall field as the buttons beside it, and fills the row width.
     ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        small_input(ui, &mut app.debug_bp_path, "path", 86.0);
-        small_input(ui, &mut app.debug_bp_line, "line", 34.0);
+    ui.horizontal(|ui| {
+        let line_outer = 64.0_f32; // outer box width of the line-number field
+        let path_w = (ui.available_width() - line_outer - ui.spacing().item_spacing.x - crate::ui::FIELD_PAD_X).max(40.0);
+        field(ui, pal, &mut app.debug_bp_path, "path", path_w);
+        field(ui, pal, &mut app.debug_bp_line, "line", (line_outer - crate::ui::FIELD_PAD_X).max(24.0));
     });
-    ui.horizontal_wrapped(|ui| {
-        small_input(ui, &mut app.debug_bp_cond, &t("Condition"), 112.0);
-        if crate::ui::text_button(ui, pal, &format!("+ {}", t("Add")), Btn::Ghost, true).clicked() {
+    ui.horizontal(|ui| {
+        let add_label = format!("+ {}", t("Add"));
+        let cond_w = field_width(ui, &add_label);
+        field(ui, pal, &mut app.debug_bp_cond, &t("Condition"), cond_w);
+        if crate::ui::text_button(ui, pal, &add_label, Btn::Ghost, true).clicked() {
             let line = app.debug_bp_line.trim().parse::<u32>().unwrap_or(0);
             let path = app.debug_bp_path.trim().to_string();
             let cond = if app.debug_bp_cond.trim().is_empty() { None } else { Some(app.debug_bp_cond.trim().to_string()) };
@@ -343,18 +337,14 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     // ---- evaluate
     section_title(ui, pal, &t("Evaluate"));
     let mut submit_eval = false;
-    ui.horizontal_wrapped(|ui| {
-        let w = (ui.available_width() - 70.0).max(60.0);
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut app.debug_expr)
-                .hint_text(RichText::new(t("Expression")).size(10.5))
-                .desired_width(w)
-                .font(FontId::monospace(11.0)),
-        );
+    ui.horizontal(|ui| {
+        let eval_label = t("Evaluate");
+        let w = field_width(ui, &eval_label);
+        let resp = field(ui, pal, &mut app.debug_expr, &t("Expression"), w);
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             submit_eval = true;
         }
-        if crate::ui::text_button(ui, pal, &t("Evaluate"), Btn::Soft, true).clicked() {
+        if crate::ui::text_button(ui, pal, &eval_label, Btn::Soft, true).clicked() {
             submit_eval = true;
         }
     });
@@ -396,18 +386,14 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         });
     }
     let mut add_watch = false;
-    ui.horizontal_wrapped(|ui| {
-        let w = (ui.available_width() - 50.0).max(60.0);
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut app.debug_watch_input)
-                .hint_text(RichText::new(t("Expression")).size(10.5))
-                .desired_width(w)
-                .font(FontId::monospace(11.0)),
-        );
+    ui.horizontal(|ui| {
+        let add_label = t("Add");
+        let w = field_width(ui, &add_label);
+        let resp = field(ui, pal, &mut app.debug_watch_input, &t("Expression"), w);
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             add_watch = true;
         }
-        if crate::ui::text_button(ui, pal, &t("Add"), Btn::Soft, true).clicked() {
+        if crate::ui::text_button(ui, pal, &add_label, Btn::Soft, true).clicked() {
             add_watch = true;
         }
     });

@@ -1,6 +1,10 @@
-//! Left sidebar: the extension center (Skills / Plugins) with Files and Changes as
-//! sibling tabs, the chat history anchored at the bottom (its "+" button creates a new
-//! chat) and a footer with Settings + the local-connection indicator.
+//! Left side of the window:
+//! - the **activity rail** (`draw_rail`): a narrow vertical strip pinned to the far-left edge
+//!   right under the brand tile, with the view icons Skills · Plugins · Files · Changes (the
+//!   editor "activity bar" form); it stays visible while the sidebar itself is collapsed;
+//! - the **sidebar** (`draw`): the active view (its search box + list), the chat history
+//!   anchored at the bottom (its "+" button creates a new chat) and a footer with Settings
+//!   + the local-connection indicator.
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 
@@ -10,10 +14,22 @@ use crate::i18n::t;
 use crate::theme::Palette;
 use crate::ui::Btn as BtnStyle;
 
+/// Width of the always-visible activity rail at the far left of the body.
+pub const RAIL_W: f32 = 46.0;
+/// The rail icons, top to bottom: the extension center (Skills, Plugins) then Files and Changes.
 const LEFT_TABS: [LeftView; 4] = [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::Changes];
 
-/// Switch the left sidebar to `view` (tabs in the sidebar header). Loads the data that
-/// view needs (skills/plugins catalogs, git changes, file tree).
+fn view_icon(view: LeftView) -> Icon {
+    match view {
+        LeftView::Skills => Icon::Skills,
+        LeftView::Plugins => Icon::Plugins,
+        LeftView::Files => Icon::Files,
+        LeftView::Changes => Icon::Changes,
+    }
+}
+
+/// Switch the left sidebar to `view`. Loads the data that view needs (skills/plugins
+/// catalogs, git changes, file tree).
 pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
     app.left_view = view;
     app.sidebar_open = true;
@@ -40,6 +56,50 @@ pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
         }
     }
     app.save_settings();
+}
+
+/// The activity rail: a slim rounded card at the far-left edge (directly under the brand
+/// tile) with one icon per left view. The active view gets a filled tile; clicking the
+/// active view's icon again collapses the sidebar, clicking any other icon switches to that
+/// view and opens the sidebar (editor activity-bar behaviour).
+pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    let card = rect.shrink2(vec2(4.0, 6.0));
+    if card.width() < 20.0 || card.height() < 60.0 {
+        return;
+    }
+    ui.painter().rect_filled(card, CornerRadius::same(crate::ui::R_XL), pal.rail);
+    ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    let item = 34.0_f32;
+    let pitch = 40.0_f32;
+    let mut top = card.top() + 6.0;
+    for view in LEFT_TABS {
+        let r = Rect::from_center_size(pos2(card.center().x, top + item / 2.0), vec2(item, item));
+        let resp = ui.interact(r, egui::Id::new(("tessera-rail", view.key())), Sense::click());
+        let active = app.sidebar_open && app.left_view == view;
+        let bg = if active {
+            pal.selected
+        } else if resp.hovered() {
+            pal.surface_3
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_MD), bg);
+        }
+        let col = if active { pal.primary_ink } else if resp.hovered() { pal.text } else { pal.text_2 };
+        icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), view_icon(view), col);
+        let resp = resp.on_hover_text(t(view.label_key()));
+        if resp.clicked() {
+            if active {
+                app.sidebar_open = false;
+                app.save_settings();
+            } else {
+                select_view(app, view, ctx);
+            }
+        }
+        top += pitch;
+    }
 }
 
 fn refresh_current_view(app: &mut NativeApp, ctx: &egui::Context) {
@@ -91,39 +151,16 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         return;
     }
 
-    // ---- header row: collapse-sidebar button (left) + refresh current view (right) ----
+    // ---- header row: current view title (left) + refresh current view (right) ----
+    // The view icons live on the activity rail; the sidebar header simply names the active
+    // view (like an editor's sidebar title) and offers its refresh action.
     let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
     ui.scope_builder(UiBuilder::new().max_rect(header_rect).layout(Layout::left_to_right(egui::Align::Center)), |ui| {
-        if crate::ui::icon_button(ui, pal, Icon::PanelLeft, 24.0, false, t("Collapse sidebar")).clicked() {
-            app.sidebar_open = false;
-            app.save_settings();
-        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(t(app.left_view.label_key())).size(13.0).color(pal.text).strong());
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::ui::icon_button(ui, pal, Icon::Refresh, 24.0, false, t("Refresh")).clicked() {
                 refresh_current_view(app, ctx);
-            }
-        });
-    });
-
-    // ---- view tabs: 技能 · 插件 · 文件 · 更改 ----
-    let tabs_rect = Rect::from_min_size(pos2(inner.left(), header_rect.bottom() + 2.0), vec2(inner.width(), 30.0));
-    ui.scope_builder(UiBuilder::new().max_rect(tabs_rect), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            for view in LEFT_TABS {
-                let active = app.left_view == view;
-                let label = t(view.label_key());
-                let tw = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(12.0), pal.text).size().x;
-                let w = (tw + 18.0).max(44.0);
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-                let bg = if active { pal.selected } else if resp.hovered() { pal.surface_3 } else { Color32::TRANSPARENT };
-                if bg != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_MD), bg);
-                }
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), if active { pal.primary_ink } else { pal.text_2 });
-                if resp.clicked() && !active {
-                    select_view(app, view, ctx);
-                }
             }
         });
     });
@@ -133,7 +170,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let footer_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
 
     // ---- content: the active view on top, the chat history anchored at the bottom ----
-    let content_rect = Rect::from_min_max(pos2(inner.left(), tabs_rect.bottom() + 4.0), pos2(inner.right(), footer_rect.top() - 4.0));
+    let content_rect = Rect::from_min_max(pos2(inner.left(), header_rect.bottom() + 4.0), pos2(inner.right(), footer_rect.top() - 4.0));
     if content_rect.height() >= 60.0 {
         let collapsed = app.settings.sessions_collapsed;
         let bar_h = 30.0_f32;
@@ -147,13 +184,16 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                 ui.set_width(ti.width());
                 ui.set_max_height(ti.height());
                 let avail = ui.available_height().max(20.0);
-                egui::ScrollArea::vertical().id_salt(("left-view", app.left_view.key())).max_height(avail).auto_shrink([false, false]).show(ui, |ui| {
-                    match app.left_view {
-                        LeftView::Skills => draw_skills(app, ui, ctx),
-                        LeftView::Plugins => draw_plugins(app, ui, ctx),
-                        LeftView::Files => draw_files(app, ui),
-                        LeftView::Changes => draw_changes(app, ui, ctx),
-                    }
+                ui.scope(|ui| {
+                    crate::ui::solid_scroll_style(ui);
+                    egui::ScrollArea::vertical().id_salt(("left-view", app.left_view.key())).max_height(avail).auto_shrink([false, false]).show(ui, |ui| {
+                        match app.left_view {
+                            LeftView::Skills => draw_skills(app, ui, ctx),
+                            LeftView::Plugins => draw_plugins(app, ui, ctx),
+                            LeftView::Files => draw_files(app, ui),
+                            LeftView::Changes => draw_changes(app, ui, ctx),
+                        }
+                    });
                 });
             });
         });
@@ -203,7 +243,9 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
 
 fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    ui.horizontal(|ui| {
+    // Scope filter: wraps onto a second line in long translations instead of overflowing
+    // the sidebar. Refresh lives in the sidebar header (↻ refreshes the active view).
+    ui.horizontal_wrapped(|ui| {
         for (scope, label) in [("working", "Working"), ("staged", "Staged"), ("branch", "Branch")] {
             let active = app.changes.scope == scope;
             if crate::ui::text_button(ui, pal, &t(label), if active { BtnStyle::Soft } else { BtnStyle::Subtle }, true).clicked() && !active {
@@ -213,13 +255,6 @@ fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 app.changes.last_change = Some(std::time::Instant::now());
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::ui::icon_button(ui, pal, Icon::Refresh, 22.0, false, t("Refresh")).clicked() {
-                app.changes.loading = true;
-                app.changes.pending = true;
-                app.changes.last_change = Some(std::time::Instant::now());
-            }
-        });
     });
     ui.add_space(4.0);
     if let Some(e) = &app.changes.error {
@@ -344,9 +379,15 @@ fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
         egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(egui::Margin::same(9)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&name).size(12.0).color(pal.text).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_width(ui.available_width());
+            // Name + description on top, action buttons in their own wrapping row: long
+            // skill names and long translations can never overlap the buttons.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
+                ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
+                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
                     if installed {
                         if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.skills.loading).clicked() {
                             app.skill_action(Some(&name), None, None, true, ctx);
@@ -359,7 +400,6 @@ fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     }
                 });
             });
-            ui.label(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted));
             let _ = source;
         });
         ui.add_space(3.0);
@@ -387,9 +427,15 @@ fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let enabled = r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_MD)).inner_margin(egui::Margin::same(9)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&name).size(12.0).color(pal.text).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_width(ui.available_width());
+            // Name + description on top, action buttons in their own wrapping row: three
+            // buttons (Remove / Disable / View) fit under the text instead of over it.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
+                ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
+                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
                     if installed {
                         if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.plugins.loading).clicked() {
                             app.plugin_action("remove", &name, ctx);
@@ -406,7 +452,6 @@ fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     }
                 });
             });
-            ui.label(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted));
         });
         ui.add_space(3.0);
     }

@@ -12,9 +12,10 @@
 //! - the centred **global search box** (file / symbol / content / session search with a
 //!   results dropdown; Ctrl+P or Ctrl+Shift+F focus it);
 //! - the layout toggles (right panel · terminal · sidebar) and the window controls.
-//! Everything else lives where it belongs: extensions (skills/plugins), files, changes and
-//! the chat history (+ New chat) in the left sidebar, debugging in the right sidebar,
-//! prompts & settings in the Settings sheet, model / workspace / context in the composer.
+//! Everything else lives where it belongs: the view icons (skills / plugins / files /
+//! changes) on the activity rail right under the brand tile, the active view + chat history
+//! (+ New chat) in the left sidebar, debugging in the right sidebar, prompts & settings in
+//! the Settings sheet, model / workspace / context in the composer.
 
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder, ViewportCommand};
 

@@ -211,15 +211,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
 /// Single-line form field with one consistent height (28px, like buttons / combo boxes)
 /// and font across all Settings pages.
 fn text_field(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str, width: f32, mono: bool) -> egui::Response {
-    let font = if mono { FontId::monospace(12.0) } else { FontId::proportional(12.5) };
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).size(12.0).color(pal.placeholder))
-            .desired_width(width)
-            .font(font)
-            .text_color(pal.text)
-            .margin(Margin::symmetric(8, 5)),
-    )
+    crate::ui::text_field(ui, pal, value, hint, width, mono)
 }
 
 fn section(pal: &Palette, ui: &mut Ui, title: &str, collapsed: bool, add: impl FnOnce(&mut Ui)) -> bool {
@@ -454,13 +446,18 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             if crate::ui::text_button(ui, pal, &t("Fetch model list"), Btn::Soft, !draft.models_loading).clicked() {
                 fetch = true;
             }
-            if draft.models_loading {
-                ui.spinner();
-                ui.label(RichText::new(t("Fetching models…")).size(11.0).color(pal.muted));
-            }
         });
         ui.end_row();
     });
+    // The fetch progress sits below the grid: inside the "Default model" row the spinner and
+    // the localized label overflowed the settings sheet in de / fr / ru.
+    if draft.models_loading {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(t("Fetching models…")).size(11.0).color(pal.muted));
+        });
+    }
     if copy_requested && !copy_key.trim().is_empty() {
         ctx.copy_text(copy_key.trim().to_string());
     }

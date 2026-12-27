@@ -1,8 +1,9 @@
 //! UI rendering for the native Tessera app: self-drawn title bar (brand, embedded global
-//! search box with its results dropdown, layout toggles, window controls), left sidebar
-//! (extension-center tabs: Skills / Plugins / Files / Changes + bottom chat history with
-//! its New chat "+"), chat / editor / terminal main area, right sidebar (Debug panel by
-//! default, plus Items / Activity and the terminal dock), settings hub (incl. Prompts) and modals.
+//! search box with its results dropdown, layout toggles, window controls), the left activity
+//! rail (Skills / Plugins / Files / Changes icons pinned under the brand tile), the left
+//! sidebar (active view + bottom chat history with its New chat "+"), chat / editor /
+//! terminal main area, right sidebar (Debug panel by default, plus Items / Activity and the
+//! terminal dock), settings hub (incl. Prompts) and modals.
 
 pub mod chat;
 pub mod debug;
@@ -15,7 +16,7 @@ pub mod titlebar;
 pub mod title_search;
 
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Key, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui,
+    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui,
     UiBuilder, Vec2,
 };
 use std::time::Duration;
@@ -32,6 +33,13 @@ pub const R_MD: u8 = 10;
 pub const R_LG: u8 = 12;
 pub const R_XL: u8 = 14;
 pub const R_XXL: u8 = 18;
+/// Horizontal padding a `text_field` adds around its text (8 px on each side), so callers
+/// computing a row width subtract it from the outer width they want the box to occupy.
+pub const FIELD_PAD_X: f32 = 16.0;
+/// Narrowest the right sidebar can be dragged: keeps the `Debug · Items · Activity` header
+/// (plus its close button) fitting in every language, and leaves the debug form rows room.
+pub const RIGHT_W_MIN: f32 = 280.0;
+pub const RIGHT_W_MAX: f32 = 460.0;
 
 // ------------------------------------------------------------------ small painting helpers
 
@@ -42,6 +50,40 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 pub fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// The app's standard single-line text field: 28 px tall (same as `text_button`), 8/5 px
+/// padding, 12.5 px proportional or 12 px monospace text and a matching hint. Every form
+/// input uses this so boxes, button heights and type sizes stay in proportion. The
+/// `min_size` pins the outer height to 28 px — the font row height alone would make a
+/// monospace field ~24 px, visibly shorter than the button beside it.
+pub fn text_field(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str, width: f32, mono: bool) -> Response {
+    let font = if mono { FontId::monospace(12.0) } else { FontId::proportional(12.5) };
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(RichText::new(hint).size(12.0).color(pal.placeholder))
+            .desired_width(width)
+            .font(font)
+            .text_color(pal.text)
+            .margin(Margin::symmetric(8, 5))
+            .min_size(Vec2::new(0.0, 28.0))
+            .vertical_align(egui::Align::Center),
+    )
+}
+
+/// Width a `text_button` needs for `label` (measured text + 2 × button padding; egui's
+/// Button allocates the padding but not the stroke), so a row can give the remaining width
+/// to a text field without clipping in any language.
+pub fn button_width(ui: &Ui, label: &str) -> f32 {
+    let tw = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), Color32::WHITE).size().x;
+    tw + 2.0 * ui.spacing().button_padding.x
+}
+
+/// Side-panel scroll areas use solid scroll bars: they reserve their own gutter instead of
+/// floating over the content, so right-aligned buttons and fields never sit underneath the
+/// bar (which would swallow clicks near their right edge).
+pub fn solid_scroll_style(ui: &mut Ui) {
+    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
 }
 
 /// A compact vector icon button with hover / active painting.
@@ -363,9 +405,18 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     let pal = app.theme.palette();
     let narrow = body.width() < 860.0;
     let avail = body.width();
-    let side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - 380.0).max(184.0)) } else { 0.0 };
-    let right_w = if app.right_open { app.right_w.clamp(240.0, 460.0).min((avail - side_w - 380.0).max(240.0)) } else { 0.0 };
-    let mut main_left = body.min.x;
+    // The activity rail is pinned to the far-left edge right under the brand tile (like an
+    // editor's activity bar). It stays visible when the sidebar itself is collapsed, so its
+    // icons (Skills · Plugins · Files · Changes) are always one click away.
+    let rail_w = sidebar::RAIL_W;
+    let rail_rect = Rect::from_min_max(pos2(body.min.x, body.min.y), pos2(body.min.x + rail_w, body.max.y));
+    ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
+        sidebar::draw_rail(app, ui, rail_rect, ctx);
+    });
+
+    let side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - rail_w - 380.0).max(184.0)) } else { 0.0 };
+    let right_w = if app.right_open { app.right_w.clamp(RIGHT_W_MIN, RIGHT_W_MAX).min((avail - rail_w - side_w - 380.0).max(RIGHT_W_MIN)) } else { 0.0 };
+    let mut main_left = body.min.x + rail_w;
     let mut main_right = body.max.x;
 
     if !narrow {
@@ -403,7 +454,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
                 ui.painter().rect_filled(Rect::from_min_max(pos2(rz.center().x - 0.5, rz.top()), pos2(rz.center().x + 0.5, rz.bottom())), 0, pal.primary);
             }
             if resp.dragged() {
-                app.right_w = (app.right_w - resp.drag_delta().x).clamp(240.0, 460.0);
+                app.right_w = (app.right_w - resp.drag_delta().x).clamp(RIGHT_W_MIN, RIGHT_W_MAX);
             }
             if resp.double_clicked() {
                 app.right_w = 300.0;
@@ -427,15 +478,15 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
             draw_main(app, ui, main_rect, ctx);
         });
         if app.sidebar_open {
-            let w = app.side_w.clamp(200.0, 320.0).min(body.width() - 20.0).max(200.0);
-            let sr = Rect::from_min_max(pos2(body.min.x, body.min.y), pos2(body.min.x + w, body.max.y));
-            ui.painter().rect_filled(sr.expand2(vec2(16.0, 0.0)), 0, Color32::from_black_alpha(24));
+            let w = app.side_w.clamp(200.0, 320.0).min(body.width() - rail_w - 20.0).max(200.0);
+            let sr = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_left + w, body.max.y));
+            ui.painter().rect_filled(Rect::from_min_max(pos2(body.min.x + rail_w, body.min.y), pos2((sr.right() + 16.0).min(body.max.x), body.max.y)), 0, Color32::from_black_alpha(24));
             ui.scope_builder(UiBuilder::new().max_rect(sr), |ui| {
                 sidebar::draw(app, ui, sr, ctx);
             });
         }
         if app.right_open {
-            let w = app.right_w.clamp(240.0, 420.0).min(body.width() - 20.0).max(220.0);
+            let w = app.right_w.clamp(RIGHT_W_MIN, 420.0).min(body.width() - rail_w - 20.0).max(220.0);
             let rr = Rect::from_min_max(pos2(body.max.x - w, body.min.y), body.max);
             ui.painter().rect_filled(rr.expand2(vec2(16.0, 0.0)), 0, Color32::from_black_alpha(24));
             ui.scope_builder(UiBuilder::new().max_rect(rr), |ui| {

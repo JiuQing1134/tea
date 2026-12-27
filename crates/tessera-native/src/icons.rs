@@ -51,7 +51,6 @@ pub enum Icon {
     Menu,
     More,
     Sliders,
-    Cap,
 }
 
 fn at(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -126,7 +125,14 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             seg(painter, r, &[(16.8, 16.0), (19.5, 17.5)], color, w, false);
             seg(painter, r, &[(12.0, 10.0), (12.0, 18.0)], color, w * 0.8, false);
         }
-        Icon::Skills | Icon::Sparkle => {
+        Icon::Skills => {
+            // Graduation cap ("学士帽"): mortarboard diamond, cap body and a tassel.
+            seg(painter, r, &[(12.0, 4.5), (21.0, 8.8), (12.0, 13.1), (3.0, 8.8)], color, w, true);
+            seg(painter, r, &[(6.6, 10.8), (6.6, 15.4), (9.2, 17.2), (12.0, 17.9), (14.8, 17.2), (17.4, 15.4), (17.4, 10.8)], color, w, false);
+            seg(painter, r, &[(20.6, 9.2), (20.6, 14.6)], color, w, false);
+            circle(painter, r, 20.6, 15.9, 1.3, Some(color), None);
+        }
+        Icon::Sparkle => {
             seg(painter, r, &[(11.0, 3.5), (13.3, 9.7), (19.5, 12.0), (13.3, 14.3), (11.0, 20.5), (8.7, 14.3), (2.5, 12.0), (8.7, 9.7)], color, w, true);
             circle(painter, r, 18.5, 5.5, 1.6, Some(color), None);
         }
@@ -294,13 +300,6 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             circle(painter, r, 6.0, 12.0, 1.3, Some(color), None);
             circle(painter, r, 12.0, 12.0, 1.3, Some(color), None);
             circle(painter, r, 18.0, 12.0, 1.3, Some(color), None);
-        }
-        Icon::Cap => {
-            // mortarboard: diamond top, cap body, tassel
-            seg(painter, r, &[(12.0, 4.5), (21.0, 8.8), (12.0, 13.1), (3.0, 8.8)], color, w, true);
-            seg(painter, r, &[(6.6, 10.8), (6.6, 15.4), (9.2, 17.2), (12.0, 17.9), (14.8, 17.2), (17.4, 15.4), (17.4, 10.8)], color, w, false);
-            seg(painter, r, &[(20.6, 9.2), (20.6, 14.6)], color, w, false);
-            circle(painter, r, 20.6, 15.9, 1.3, Some(color), None);
         }
         Icon::Sliders => {
             seg(painter, r, &[(4.0, 7.0), (11.0, 7.0)], color, w, false);

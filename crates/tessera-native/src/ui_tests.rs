@@ -93,7 +93,7 @@ fn headless_ui_flow() {
     assert!(h.app.sidebar_open);
     assert!(h.app.right_open, "the right sidebar (debugging) is open by default");
     assert_eq!(h.app.right_tab, crate::app::RightTab::Debug, "the right sidebar defaults to the Debug tab");
-    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "the left sidebar defaults to the Skills tab");
+    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "the left sidebar defaults to the Skills view");
 
     // ---- title bar: sidebar toggle, terminal toggle (dock in right panel), right toggle ----
     h.click(1065.0, 17.5); // PanelLeft toggle
@@ -110,40 +110,43 @@ fn headless_ui_flow() {
     h.click(1125.0, 17.5);
     assert!(h.app.right_open, "right panel toggle shows it again");
 
-    // ---- left sidebar: view tabs (技能 · 插件 · 文件 · 更改) ----
-    // Geometry: card inset (4,6) + inner pad 8 → inner top 50; header 28 + 2 = 80; tabs row 30.
-    let tab_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 13.0;
-    // Each 2-character CJK label is 24px wide + 18px padding, with a 44px minimum, 4px gaps.
-    let tab_w = 44.0_f32;
-    let tab_cx = |i: usize| 12.0 + i as f32 * (tab_w + 4.0) + tab_w / 2.0;
-    h.click(tab_cx(2), tab_y);
-    assert_eq!(h.app.left_view, crate::app::LeftView::Files, "Files tab opens the file tree");
-    h.click(tab_cx(3), tab_y);
-    assert_eq!(h.app.left_view, crate::app::LeftView::Changes, "Changes tab opens the diff view");
-    h.click(tab_cx(1), tab_y);
-    assert_eq!(h.app.left_view, crate::app::LeftView::Plugins, "Plugins tab opens the plugin list");
-    h.click(tab_cx(0), tab_y);
-    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "Skills tab opens the skill list");
+    // ---- left activity rail: view icons (技能 · 插件 · 文件 · 更改) pinned at the far left ----
+    // Rail rect width 46 inset by (4,6) → card top = TITLEBAR_H + 6, centre x = 4 + 19 = 23.
+    // Icons are 34px tiles with a 40px pitch; first centre = card top + 6 + 17.
+    let rail_x = 4.0 + (crate::ui::sidebar::RAIL_W - 8.0) / 2.0;
+    let rail_cy = |i: usize| crate::ui::TITLEBAR_H + 6.0 + 6.0 + 17.0 + i as f32 * 40.0;
+    h.click(rail_x, rail_cy(2));
+    assert_eq!(h.app.left_view, crate::app::LeftView::Files, "Files icon on the rail opens the file tree");
+    h.click(rail_x, rail_cy(3));
+    assert_eq!(h.app.left_view, crate::app::LeftView::Changes, "Changes icon on the rail opens the diff view");
+    h.click(rail_x, rail_cy(1));
+    assert_eq!(h.app.left_view, crate::app::LeftView::Plugins, "Plugins icon on the rail opens the plugin list");
+    h.click(rail_x, rail_cy(0));
+    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "Skills icon on the rail opens the skill list");
 
     // ---- chat history: the "+" next to the history title creates a new chat ----
-    // content top = inner top 50 + header 28 + 2 + tabs 30 + 4 = 114;
-    // content bottom = 800 − 6 − 8 − 28 − 4 = 754; content height 640;
-    // history height = clamp(640 × 0.30, 96, 170) = 170 → top 584 (+2 pad → header 586, centre 596).
-    let content_top = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 30.0 + 4.0;
+    // Sidebar sits right of the rail: inner left = RAIL_W + 4 + 8 = 58; header 28 → content top 82;
+    // content bottom = 800 − 6 − 8 − 28 − 4 = 754; content height 672;
+    // history height = clamp(672 × 0.30, 96, 170) = 170 → top 584 (+2 pad → header 586, centre 596).
+    let content_top = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 4.0;
     let content_bottom = 800.0 - 6.0 - 8.0 - 28.0 - 4.0;
     let content_h = content_bottom - content_top;
     let chats_h = (content_h * 0.30).clamp(96.0, 170.0).min((content_h - 100.0).max(30.0));
     let chats_header_cy = content_bottom - chats_h + 2.0 + 10.0;
-    // Right-to-left in the header: refresh (22px) at the right edge (224 → 202..224), then the
-    // "+" (22px) at 180..202 → centre x = 191.
-    h.click(191.0, chats_header_cy);
+    // Right-to-left in the history header: refresh (22px) at the inner right edge
+    // (RAIL_W + 240 − 16 = 270 → 248..270), then an 8px gap and the "+" (22px) at 218..240
+    // → centre x = 229 = inner right − 22 − 8 − 11.
+    let chats_inner_right = crate::ui::sidebar::RAIL_W + 240.0 - 4.0 - 8.0 - 4.0;
+    h.app.active_tab = "terminal".into(); // start on another tab so the click is what switches back
+    h.step(vec![]);
+    h.click(chats_inner_right - 41.0, chats_header_cy);
     assert_eq!(h.app.active_tab, "agent", "the + next to the chat history starts a new chat (agent tab)");
-    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "New chat keeps the left sidebar tab");
+    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "New chat keeps the left sidebar view");
 
     // ---- settings: two-column sheet with the category list on the left ----
     // Footer settings row (bottom of the sidebar) opens the settings hub.
     let settings_y = 800.0 - 6.0 - 8.0 - 14.0;
-    h.click(40.0, settings_y);
+    h.click(100.0, settings_y);
     assert!(h.app.settings_open, "the sidebar footer Settings row opens settings");
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
     // Nav rows: back (36) + gap + item (38) + gap … inside the nav column.
@@ -254,7 +257,7 @@ fn headless_ui_flow() {
 
     // ---- collapsible chat history: collapsed → header bar at the very bottom ----
     assert!(!h.app.settings.sessions_collapsed);
-    let chev_x = 4.0 + 8.0 + 4.0 + 10.0;
+    let chev_x = crate::ui::sidebar::RAIL_W + 4.0 + 8.0 + 4.0 + 10.0;
     h.click(chev_x, chats_header_cy);
     assert!(h.app.settings.sessions_collapsed, "the Chats header chevron collapses the history list");
     // Collapsed bar at the very bottom: content bottom 754, bar 30 tall, inner pad 2 → chevron centre y = 736.
@@ -276,10 +279,15 @@ fn headless_ui_flow() {
     h.app.set_active_tab("agent");
     h.step(vec![]);
 
-    // ---- sidebar header collapse button (top-left ◧) ----
-    h.click(24.0, crate::ui::TITLEBAR_H + 6.0 + 8.0 + 14.0);
-    assert!(!h.app.sidebar_open, "the sidebar header button collapses the sidebar");
-    h.click(1065.0, 17.5); // titlebar PanelLeft toggle brings it back
+    // ---- rail: clicking the active view icon collapses the sidebar; clicking it again reopens ----
+    assert_eq!(h.app.left_view, crate::app::LeftView::Skills);
+    h.click(rail_x, rail_cy(0));
+    assert!(!h.app.sidebar_open, "clicking the active view icon on the rail collapses the sidebar");
+    h.click(rail_x, rail_cy(0));
+    assert!(h.app.sidebar_open, "clicking the same rail icon again reopens the sidebar");
+    h.click(1065.0, 17.5); // titlebar PanelLeft toggle still collapses it too
+    assert!(!h.app.sidebar_open, "titlebar sidebar toggle collapses the sidebar");
+    h.click(1065.0, 17.5);
     assert!(h.app.sidebar_open);
 
     // ---- collapsible settings cards (persisted titles) ----
@@ -292,6 +300,18 @@ fn headless_ui_flow() {
     h.app.toggle_section("Theme");
     assert!(!h.app.settings.collapsed_sections.iter().any(|s| s == "Theme"));
     h.app.settings_open = false;
+    h.step(vec![]);
+
+    // ---- narrow layout: the rail stays pinned at the far left and opens the sidebar overlay ----
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+    h.app.sidebar_open = false;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.click(rail_x, rail_cy(2));
+    assert_eq!(h.app.left_view, crate::app::LeftView::Files, "narrow layout: the rail still switches views");
+    assert!(h.app.sidebar_open, "narrow layout: a rail icon opens the sidebar overlay next to the rail");
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+    h.step(vec![]);
     h.step(vec![]);
 
     // ---- close the workspace-tied background work quietly ----

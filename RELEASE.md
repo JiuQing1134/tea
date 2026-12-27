@@ -572,3 +572,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **清理**：`chat.rs` 顶栏搜索按钮改为聚焦标题栏搜索框；删除死代码 `field_frame` / `outline` / `mono` / `grow_text`、`draw_terminal_dock`、`new_chat_rect`；i18n 新增 `Search files, symbols, content…`（6 份词典各 **929** 键，键集合一致由测试校验）。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **440** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过、xtask 8 通过）；debug 截图核对（标题栏搜索下拉 文件 1 + 内容 3 / 文件标签 / 设置 → 提示词 / 主界面）；`cargo xtask package-installer` 重建安装包 + 静默覆盖安装 `D:\Applications\Tessera` + 截图核对。
 - **未做 / 限制**：左侧 `文件 / 更改` 放标签行是助手自行分配；标题栏搜索只有下拉（无独立分页结果页）；Linux / macOS 未真机验证。
+
+
+## 13. 第二十七轮：VS Code 式活动栏 + 统一单行输入框（2026-12-27）
+
+**用户反馈**（附三张截图：调试面板断点区 `path` / `line` / `条件` 输入框与 `+ 添加` 按钮大小比例不协调；左侧栏顶部的 `◧/↻` + 横向标签 `技能 / 插件 / 文件 / 更改` + 搜索框；标题栏左侧 Tea 图标）："你看这里框和字体大小的比例就不合适。"；"第二张图也不应该是这么画的，应该是一部分在第三张图这个图标旁边，一部分在侧边栏。"；贴出 VS Code 活动栏截图："我本质上是要你模仿这种形式"。
+
+- **左侧活动栏**（`ui/sidebar.rs::draw_rail` + `ui/mod.rs::draw_body`）：最左侧 46px 窄圆角卡片（`pal.rail` 底 + 边框，与标题栏 Tea 品牌图标同一列、紧贴其下），**始终可见**（折叠侧边栏、窄窗口 <860px 也保留）；4 个 34×34 图标块（间距 40）：**技能（新画学士帽）/ 插件 / 文件 / 更改**；悬停底色 + 视图名提示；当前打开视图 = `selected` 底 + `primary_ink` 图标；点击非当前图标切换视图并打开侧边栏，**点击当前图标折叠侧边栏**（再点重新打开）。
+- **侧边栏**：删除横向文字标签行与头部 `◧` 折叠按钮；头部 = 当前视图标题（13px 半粗）+ `↻` 刷新当前视图；内容区上移（内容高 640 → 672）；底部对话历史（`对话 · N` + `+` 新建对话 + `↻`，可折叠）与 `⚙ 设置` / `● 本地` 不变。`draw_body` 主区起点右移 46px，左/右栏宽度钳制与窄窗浮层/遮罩都让出活动栏。
+- **统一 28px 单行输入框**（`ui/mod.rs`）：`pub fn text_field(ui, pal, value, hint, width, mono)`（12.5px 比例 / 12px 等宽字、`Margin::symmetric(8,5)`、12px 提示字，总高 28px 与按钮一致）、`FIELD_PAD_X = 16.0`（TextEdit 外宽 = 内宽 + 左右内边距）、`button_width(ui, label)`（文字实测宽 + 2×button_padding + 2×描边）。`settings.rs` 本地 `text_field` 改为转调；`debug.rs` 删除 `small_input`，程序 / 参数 / 适配器、断点 path（填满）+ line（外宽 64）、条件（填满）+ `+ 添加`、条件编辑（输入框 + Save + Cancel）、求值（输入框 + 求值）、监视（输入框 + 添加）全部改用 `text_field` 并按可用宽度分配；模型弹层（模型 / 请求地址）、工作区路径输入、右侧 Items 搜索框、Item / 提示词编辑的标题一并统一。
+- **图标**：`Icon::Skills` 从与 `Sparkle` 共用的星光改为**学士帽**（帽板菱形 + 帽身折线 + 流苏）；星光保留给设置「外观与语言」。
+- **高度与溢出修正（对抗式审查）**：`text_field` 加 `.min_size((0, 28))` + `.vertical_align(Center)` 把外框真正钉到 28px（此前等宽 12px 字只有 ~24px，比按钮矮）；`button_width` = 文字实测宽 + 2×button_padding（不含描边）；断点条件编辑行 `horizontal_wrapped`；左右侧栏滚动区 `ScrollStyle::solid()`（滚动条独立占位，右侧控件不再被浮动滚动条吞点击）；右栏最小宽度 240 → **280**（`RIGHT_W_MIN`，保证三种标签 + 关闭按钮在最长语言下不重叠）；Changes 过滤行换行并去掉与头部 `↻` 重复的刷新图标；技能 / 插件卡片改为名称（像素截断）+ 描述在上、按钮另起一行 `horizontal_wrapped`；设置服务商「Fetching models…」移到表格下方；Fork/Rewind「Event number」改用 `text_field`；删 `Icon::Cap` 死变体、`Icon::Skills` 复用其学士帽坐标；窄窗右栏浮层减去活动栏宽度；更新过时注释。
+- **测试**（`ui_tests.rs`）：活动栏图标点击坐标（x=23，y=65/105/145/185）切换视图；点击当前图标折叠侧边栏 / 再点重新打开；对话历史 `+`（中心 = 历史头内侧右缘 − 22 − 8 − 11，先切到 terminal 再点以确保断言有效）、折叠箭头、底部设置行坐标随活动栏右移；窄窗（800×700）下活动栏打开侧边栏浮层。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **440** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过、xtask 8 通过）；debug 截图核对（主界面 / 文件视图 / 折叠侧边栏 / 豆沙绿 + 更改视图 / 调试面板断点区与活动栏特写）；`cargo xtask package-installer` 重建安装包 + 静默覆盖安装 `D:\Applications\Tessera` + 截图核对。
+- **未做 / 限制**：活动栏只放 4 个左侧视图（设置仍在侧边栏底部）；侧边栏折叠后活动栏不显示当前视图高亮（与 VS Code 一致）；Linux / macOS 未真机验证。
