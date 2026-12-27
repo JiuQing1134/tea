@@ -600,3 +600,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **i18n**：新增 `Choose folder…`、`Available models`、`{picked} / {total} models selected`（6 份词典各 **932** 键）。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **446** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **27** 通过、xtask 8 通过）；无头流程新增 Enter 发送 / ↑↓ 历史 / 模型列表持久化与下拉；`cargo xtask package-installer` + 静默覆盖安装 + 截图核对。
 - **未做 / 限制**：非 Windows 平台没有文件夹选择器（返回 None，仍可手输路径）；「可用模型」默认模型仍通过「默认模型」输入框修改（chip 只切换是否纳入可用列表）。
+
+
+## 15. 第二十九轮：外部审查 P0 修复（2026-12-27）
+
+按 `TESSERA-PLAN.md` §14 待办清单（外部审查 29 条经独立 agent 审计）完成 7 个 P0 项 + P2-3 小瑕疵，5 个并行 agent 分工完成：
+
+- **diff 截断 panic（#5）**：`tessera-native/src/diff.rs` 新增 `truncate_diff_text` —— 先回退到 UTF-8 char 边界，再优先在最后一个 `\n` 截断；`ChangesState.loading_since` + 30s 超时（`check_changes_timeout`），`rpc::spawn_work` 用 `catch_unwind` 捕获 worker panic，Changes 不再永久 loading。新增 3 个多字节大 diff 单测。
+- **CRLF 跨行编辑（#1）**：`tessera-tools/src/edit.rs` 新增 `Eol` / `detect_eol` / `normalize_for_match`（LF 归一化视图 + 边界映射）/ `splice_replacements`：匹配在 LF 视图上做，替换按原字节拼接并沿用文件换行（CRLF 文件保持 CRLF；pre-image 仍是原始字节）；`patch.rs` 重写 `apply_hunks`（`FileLine` + `split_lines_with_eol`，忽略行尾 `\r` 比较，上下文行保留原 EOL，新增行用主导 EOL；`Add File` 写 LF）；`read.rs` 注明 LF 显示约定。新增 5 个单测。
+- **流式 UTF-8 增量解码（#2）**：`tessera-llm/src/utf8.rs` 新增 `Utf8Stream`（`push`/`finish`，跨 chunk 残留 ≤3 字节）；`openai_compat.rs`、`anthropic.rs` 改用；`jobs.rs` 内私有 `IncrementalUtf8`。新增 10 个单测（含逐字节切分中文/emoji）。
+- **脱敏收紧（#4 / #23）**：`tessera-protocol/src/redact.rs` 重写 `value_looks_secret`（跳过 `self.` / `cfg.` / `::` / 括号 / 引号等代码表达式；只接受已知前缀 `sk-`/`ghp_`/`xoxb-`/`AKIA`/`AIza`、JWT、≥8 位纯数字、≥20 位混合、≥7 位字母+数字等）；`redact_key_values` 引号值整段替换；`redact_env_values` 只认整段凭据词名 + 高熵值（`SECRET_KEY=development`、`MONKEY_*`、`TOKENIZERS_*` 不再误伤）。新增 6 个单测。
+- **悬空 tool_calls（#7）**：`event.rs` 新增 `unknown_tool_result` 且 `orphan_calls` 同时识别 `tool/call` 与 `message/assistant` 的 tool_call；`tessera-session` 新增 `normalize_tool_results`（`derive_messages` 返回前补 `unknown` 结果）与 `fork_events` 对截断在 tool 调用对中间时补发合成 `tool/result`；`kernel.rs` `resume_turn` 调 `repair_dangling_tool_calls`，`max_tool_calls` 预算路径为被跳过调用 emit `tool/result`（error）；headless `run --resume`（`run.rs::replay_resumed_log`）调用 `mark_orphans_unknown`。新增 6 个单测。
+- **shell cwd 越界（#22）**：`tessera-policy` 新增 `shell_cwd` / `shell_resource` / `is_inside_workspace` / `check_shell_in_dir(command, cwd)` —— 工作区外 cwd 在 WorkspaceWrite/FullAccess 下 Ask 且不可记忆（优先级 76），ReadOnly 拒绝（80）；相对重定向按实际 cwd 重新分析并合并 `RedirectEscape`；持久 exact grant 绑定 cwd；`kernel.rs` 把 `cwd` 传入策略、`approval_request_for` 用 `shell_resource(command, cwd)`、新增 `debug` 分支校验 `cwd`/`program`；`shell.rs` 对显式 cwd canonicalize。新增 7 个单测。
+- **reasoning_content 回传（#8）**：`openai_compat.rs` 新增 `build_request_with_caps`：只对「最后一条 wire user 消息之后」的 assistant 输出 `reasoning_content`（纯 tool_result 的 user 消息不算 wire user，保证带 tool_calls 的 assistant 仍在同一 turn）；`caps.rs` 新增 `openai_compat_caps` / `mock_caps`，`stream()` 调 `capabilities()` 并以 `reasoning_replay` 门控；`mock.rs` 实现 `capabilities()`。新增 4 个单测。Anthropic thinking signature 回传遗留为 P1-16。
+- **小瑕疵（#29）**：`app.rs` 删除无操作 `jump.take()` 与重复 `active_tab` 赋值；`todo.rs` 锁中毒用 `into_inner`；`artifact.rs` `ReadHandleTool` 增加 50 KB 总字节上限 + 3 个单测。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **490** 通过 / 0 失败；eval 21/21；CLI 冒烟通过；`tessera-native` **29** 通过；`tessera-xtask` 8 通过）。§14 清单已勾选：14.1 全部 + P0-1…P0-7 + P2-3。

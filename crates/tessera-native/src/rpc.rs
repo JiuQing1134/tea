@@ -210,9 +210,19 @@ where
 {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let r = f();
-        let _ = tx.send(UiMsg::Cli(r));
-        ctx.request_repaint();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(r) => {
+                let _ = tx.send(UiMsg::Cli(r));
+                ctx.request_repaint();
+            }
+            Err(_) => {
+                // A panic here would otherwise kill the worker silently and leave the
+                // caller's loading spinner stuck. Log it and wake the UI once the spinner
+                // timeout (`app::CHANGES_TIMEOUT`) has elapsed so the timeout guard can clear it.
+                eprintln!("tessera-native: background worker panicked");
+                ctx.request_repaint_after(crate::app::CHANGES_TIMEOUT);
+            }
+        }
     });
 }
 

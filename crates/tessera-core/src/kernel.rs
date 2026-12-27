@@ -14,7 +14,7 @@ use tessera_context::{
     estimate_tool_specs_tokens, input_budget, PromptInputs, TokenMeter,
 };
 use tessera_llm::provider::{LlmError, ModelRequest, Provider, StreamEvent};
-use tessera_policy::{Decision, Effect, PolicyEngine};
+use tessera_policy::{Decision, Effect, PolicyEngine, PolicyMode};
 use tessera_protocol::{
     count_diagnostics, Block, DiagnosticsProvider, DiagnosticsReport, EventLog, FinishReason,
     Message, Role, ToolCall, ToolResult, ToolStatus, Usage,
@@ -192,7 +192,41 @@ fn evaluate_call_base(policy: &PolicyEngine, call: &ToolCall) -> Decision {
         }
         "shell" => {
             let cmd = call.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            policy.check_shell(cmd)
+            let cwd = call.arguments.get("cwd").and_then(|v| v.as_str());
+            policy.check_shell_in_dir(cmd, cwd)
+        }
+        // Debug launches execute a program: evaluate the mode default on a
+        // resource that includes action/program/cwd, and require any launch
+        // `cwd`/`program` outside the workspace to be explicitly approved
+        // (Ask, not rememberable; Deny in read-only) even in FullAccess.
+        "debug" => {
+            let mut decision = policy.check("tool.debug", &debug_resource(call));
+            let action = call.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if action == "launch" {
+                for field in ["cwd", "program"] {
+                    if let Some(p) = call
+                        .arguments
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        if !policy.is_inside_workspace(p) {
+                            let escape = Decision {
+                                effect: if policy.mode == PolicyMode::ReadOnly {
+                                    Effect::Deny
+                                } else {
+                                    Effect::Ask
+                                },
+                                reason: format!("debug {field} escapes workspace: {p}"),
+                                matched_rule: None,
+                                rememberable: false,
+                            };
+                            decision = combine_decisions(decision, escape);
+                        }
+                    }
+                }
+            }
+            decision
         }
         // Memory tool: fixed project memory file; `view` is read-like, all
         // mutating actions are `memory.write` (FullAccess allow, WorkspaceWrite
@@ -252,6 +286,82 @@ fn combine_decisions(a: Decision, b: Decision) -> Decision {
         return b;
     }
     a
+}
+
+/// Defensively repair a message history: every assistant message carrying
+/// `ToolCall` blocks must be immediately followed by tool results for those
+/// calls (OpenAI/Anthropic-style APIs reject assistant tool_calls without a
+/// matching tool result). Missing results get a synthetic `unknown` error
+/// block with the same text as `tessera_session::unknown_tool_result_text` /
+/// `EventLog::mark_orphans_unknown`. Existing results are left untouched.
+/// Returns the number of synthesized results.
+fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
+    let mut synthesized = 0usize;
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i].role != Role::Assistant {
+            i += 1;
+            continue;
+        }
+        let calls: Vec<(String, String)> = messages[i]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolCall { id, name, .. } => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        if calls.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut result_idx: Option<usize> = None;
+        let mut present: HashSet<String> = HashSet::new();
+        let mut j = i + 1;
+        while j < messages.len()
+            && messages[j].role == Role::User
+            && messages[j]
+                .content
+                .iter()
+                .any(|b| matches!(b, Block::ToolResult { .. }))
+        {
+            if result_idx.is_none() {
+                result_idx = Some(j);
+            }
+            for b in &messages[j].content {
+                if let Block::ToolResult { call_id, .. } = b {
+                    present.insert(call_id.clone());
+                }
+            }
+            j += 1;
+        }
+        let missing: Vec<(String, String)> = calls
+            .into_iter()
+            .filter(|(id, _)| !present.contains(id))
+            .collect();
+        if missing.is_empty() {
+            i += 1;
+            continue;
+        }
+        synthesized += missing.len();
+        let synthetic: Vec<Block> = missing
+            .iter()
+            .map(|(id, name)| Block::ToolResult {
+                call_id: id.clone(),
+                content: vec![Block::text(format!(
+                    "[{name}: Unknown]\n{}",
+                    tessera_protocol::UNKNOWN_RESULT_PREVIEW
+                ))],
+                is_error: true,
+            })
+            .collect();
+        match result_idx {
+            Some(idx) => messages[idx].content.extend(synthetic),
+            None => messages.insert(i + 1, Message::user_blocks(synthetic)),
+        }
+        i += 1;
+    }
+    synthesized
 }
 
 const SUMMARIZER_SYSTEM_PROMPT: &str = "You condense the earlier part of an AI coding-agent session so work can continue after context compaction. \
@@ -344,6 +454,15 @@ fn replace_compacted_summary(messages: &mut [Message], new_summary: &str) -> boo
     false
 }
 
+/// Stable policy/approval resource for a debug call: includes action, program
+/// and cwd so an approval granted for one launch is not shared with another.
+fn debug_resource(call: &ToolCall) -> String {
+    let action = call.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let program = call.arguments.get("program").and_then(|v| v.as_str()).unwrap_or("");
+    let cwd = call.arguments.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+    format!("{action} {program} (cwd {cwd})")
+}
+
 fn approval_request_for(call: &ToolCall, policy: &PolicyEngine) -> ApprovalRequest {
     let path = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let command = call.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -356,7 +475,14 @@ fn approval_request_for(call: &ToolCall, policy: &PolicyEngine) -> ApprovalReque
             .replace('\\', "/")
     };
     let (action, resource) = match call.name.as_str() {
-        "shell" => ("shell.exec", command.to_string()),
+        // The resource carries the effective cwd (when it differs from the
+        // workspace root) so an "always allow" for one working directory does
+        // not grant the same command in another.
+        "shell" => {
+            let cwd = call.arguments.get("cwd").and_then(|v| v.as_str());
+            ("shell.exec", policy.shell_resource(command, cwd))
+        }
+        "debug" => ("tool.debug", debug_resource(call)),
         "write" | "edit" | "revert" | "office_create" | "office_edit" => ("fs.write", norm_path()),
         "apply_patch" => {
             let patch = call.arguments.get("patch").and_then(|v| v.as_str()).unwrap_or("");
@@ -785,11 +911,15 @@ impl Runner {
     /// locally and prepended; any stale system messages in `history` are dropped.
     pub async fn resume_turn(
         &self,
-        history: Vec<Message>,
+        mut history: Vec<Message>,
         input: &str,
         cfg: &RunConfig,
         cancel: CancellationToken,
     ) -> RunOutcome {
+        // Defensive: histories not produced by derive_messages (hand-built or
+        // older logs) may still carry assistant tool_calls without results;
+        // synthesize `unknown` results so the request is protocol-valid.
+        repair_dangling_tool_calls(&mut history);
         let mut messages: Vec<Message> = Vec::with_capacity(history.len() + 2);
         messages.push(Message::system(self.build_system_prompt()));
         messages.extend(history.into_iter().filter(|m| m.role != Role::System));
@@ -1621,6 +1751,13 @@ impl Runner {
                 return RunOutcome::Finished { text };
             }
             if !budget.check_tools(&cfg.budget, calls.len() as u32) {
+                // The assistant message carrying these tool_calls is already in
+                // the log; record a result for every skipped call so the log
+                // and any resumed history never contain dangling tool_calls.
+                for c in &calls {
+                    let r = ToolResult::error(&c.id, "not executed: max tool calls budget reached");
+                    self.emit("tool/result", serde_json::to_value(r).unwrap_or_else(|_| serde_json::json!({})));
+                }
                 self.emit("error", serde_json::json!({"scope": "budget", "code": "max_tool_calls", "message": "max tool calls reached"}));
                 self.emit("turn/ended", serde_json::json!({"outcome": "max_steps", "text": last_text}));
                 return RunOutcome::MaxSteps { text: last_text };
@@ -5232,5 +5369,249 @@ mod tests {
         let derived = tessera_session::derive_messages(&events);
         assert!(derived.iter().any(|m| m.text().starts_with("[context edit] Task was to read notes.txt")));
         assert!(!derived.iter().any(|m| flat(m).contains("apples, pears")));
+    }
+
+    #[tokio::test]
+    async fn resume_turn_repairs_dangling_tool_calls_in_history() {
+        let dir = temp_dir("resume_repair");
+        let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(RecordingProvider {
+            inner: MockProvider::new(vec![MockProvider::text("resumed ok")]),
+            seen: seen.clone(),
+        });
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_resume_repair")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        // Projected history with an assistant tool_call but no matching result.
+        let history = vec![
+            Message::user("check the file"),
+            Message::assistant(vec![Block::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "missing.txt"}),
+            }]),
+            Message::user("what happened?"),
+        ];
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.resume_turn(history, "continue", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "resumed ok"), "{out:?}");
+        let reqs = seen.lock().unwrap();
+        let req = &reqs[0];
+        // system, user, assistant(tool_call), synthesized tool resultUser,
+        // "what happened?", "continue"
+        assert_eq!(req.len(), 6, "{req:#?}");
+        assert_eq!(req[2].role, Role::Assistant);
+        match &req[3].content[0] {
+            Block::ToolResult { call_id, content, is_error } => {
+                assert_eq!(call_id, "c1");
+                assert!(*is_error);
+                assert!(
+                    content[0].as_text().unwrap().contains("outcome unknown"),
+                    "synthetic unknown result expected: {:?}",
+                    content
+                );
+            }
+            other => panic!("expected synthesized tool result, got {other:?}"),
+        }
+        assert_eq!(req[4].text(), "what happened?");
+        assert_eq!(req[5].text(), "continue");
+        // Every assistant tool_call in the outgoing request is directly
+        // followed by a matching tool result.
+        for (i, m) in req.iter().enumerate() {
+            let ids: Vec<&str> = m
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ToolCall { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let next = req.get(i + 1).expect("tool result follows the tool call");
+            let results: Vec<&str> = next
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(ids.iter().all(|id| results.contains(id)), "call {ids:?} unmatched: {req:#?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn max_tool_calls_budget_records_results_for_skipped_calls() {
+        let dir = temp_dir("budget_tools");
+        std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("c1", "read", serde_json::json!({"path": "a.txt"})),
+            MockProvider::tool_call("c2", "read", serde_json::json!({"path": "a.txt"})),
+            MockProvider::tool_call("c3", "read", serde_json::json!({"path": "a.txt"})),
+        ];
+        let (r, log) = runner(script, &dir);
+        let mut cfg = RunConfig::new("mock");
+        cfg.budget.max_tool_calls = 1;
+        let out = r.run_turn("read repeatedly", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::MaxSteps { .. }), "{out:?}");
+        let events = log.lock().unwrap().events().to_vec();
+        let results: Vec<_> = events.iter().filter(|e| e.kind == "tool/result").collect();
+        assert_eq!(results.len(), 2, "c1 ran; c2 was skipped by the budget: {results:?}");
+        assert_eq!(results[0].data["call_id"], "c1");
+        assert_eq!(results[0].data["status"], "ok");
+        assert_eq!(results[1].data["call_id"], "c2");
+        assert_eq!(results[1].data["status"], "error");
+        assert!(results[1].data["preview"].as_str().unwrap_or("").contains("max tool calls budget"));
+        assert!(log.lock().unwrap().orphan_calls().is_empty());
+        let derived = tessera_session::derive_messages(&events);
+        // user, assistant(c1), result(c1), assistant(c2), result(c2)
+        assert_eq!(derived.len(), 5, "{derived:#?}");
+        let ids: Vec<&str> = derived[4]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["c2"]);
+    }
+
+    #[tokio::test]
+    async fn shell_cwd_outside_workspace_is_denied_or_asks_in_kernel() {
+        let dir = temp_dir("shell_cwd_gate");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // FullAccess with no approver: out-of-workspace cwd is Ask → fail-closed.
+        let script = vec![
+            MockProvider::tool_call("c1", "shell", serde_json::json!({"command": "echo hi", "cwd": "../"})),
+            MockProvider::tool_call("c2", "shell", serde_json::json!({"command": "echo hi", "cwd": "sub"})),
+            MockProvider::text("done"),
+        ];
+        let (r, log) = runner(script, &dir);
+        let policy = Arc::new(PolicyEngine::new(&dir, tessera_policy::PolicyMode::FullAccess, vec![]));
+        let r = r.with_policy(policy);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("run shells", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
+        let log = log.lock().unwrap();
+        let results: Vec<_> = log.events().iter().filter(|e| e.kind == "tool/result").collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(
+            results[0].data["status"], "denied",
+            "out-of-workspace cwd must not run silently even in full-access: {:?}",
+            results[0].data
+        );
+        assert!(
+            results[0].data["preview"].as_str().unwrap_or("").contains("cwd escapes workspace"),
+            "{:?}",
+            results[0].data
+        );
+        assert_eq!(results[1].data["status"], "ok", "in-workspace cwd still runs: {:?}", results[1].data);
+        let pd = log
+            .events()
+            .iter()
+            .find(|e| e.kind == "policy/decision" && e.data["call_id"] == "c1")
+            .expect("policy/decision for c1");
+        assert_eq!(pd.data["effect"], "ask");
+        assert_eq!(pd.data["rememberable"], false);
+    }
+
+    #[tokio::test]
+    async fn shell_approval_and_session_grant_are_bound_to_cwd() {
+        let dir = temp_dir("shell_cwd_grant");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let script = vec![
+            MockProvider::tool_call("c1", "shell", serde_json::json!({"command": "echo ok", "cwd": "a"})),
+            MockProvider::tool_call("c2", "shell", serde_json::json!({"command": "echo ok", "cwd": "a"})),
+            MockProvider::tool_call("c3", "shell", serde_json::json!({"command": "echo ok", "cwd": "b"})),
+            MockProvider::text("done"),
+        ];
+        let (r, log) = runner(script, &dir);
+        let policy = Arc::new(PolicyEngine::new(&dir, tessera_policy::PolicyMode::WorkspaceWrite, vec![]));
+        let stub = Arc::new(RecordingApprover {
+            decision: ApprovalDecision::AllowSession,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let approver: Arc<dyn ApprovalHandler> = stub.clone();
+        let r = r.with_policy(policy).with_approver(approver);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("run", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
+        assert_eq!(
+            stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "same command in cwd a is cached after the first grant, cwd b asks again"
+        );
+        let log = log.lock().unwrap();
+        let requested: Vec<_> = log.events().iter().filter(|e| e.kind == "approval/requested").collect();
+        assert_eq!(requested.len(), 2, "{requested:?}");
+        let res_a = requested[0].data["resource"].as_str().unwrap_or("");
+        let res_b = requested[1].data["resource"].as_str().unwrap_or("");
+        assert!(res_a.starts_with("echo ok (cwd ") && res_a.replace('\\', "/").ends_with("/a)"), "{res_a}");
+        assert!(res_b.starts_with("echo ok (cwd ") && res_b.replace('\\', "/").ends_with("/b)"), "{res_b}");
+        assert_ne!(res_a, res_b);
+        let decisions: Vec<&str> = log
+            .events()
+            .iter()
+            .filter(|e| e.kind == "approval/decided")
+            .filter_map(|e| e.data["decision"].as_str())
+            .collect();
+        assert_eq!(decisions, vec!["allow_session", "allow_session_cached", "allow_session"]);
+    }
+
+    #[test]
+    fn debug_launch_cwd_and_program_must_stay_in_workspace() {
+        let dir = temp_dir("debug_cwd");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("prog.py"), "print(1)\n").unwrap();
+        let outside_dir = dir
+            .parent()
+            .unwrap()
+            .join(format!("tessera_debug_outside_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&outside_dir);
+        let outside_s = outside_dir.to_string_lossy().to_string();
+        let mk = |args: serde_json::Value| ToolCall { id: "d1".into(), name: "debug".into(), arguments: args };
+
+        let fa = PolicyEngine::new(&dir, tessera_policy::PolicyMode::FullAccess, vec![]);
+        let d = evaluate_call_base(
+            &fa,
+            &mk(serde_json::json!({"action": "launch", "program": "prog.py", "cwd": "sub"})),
+        );
+        assert_eq!(d.effect, Effect::Allow, "in-workspace debug launch unaffected: {d:?}");
+        let d = evaluate_call_base(
+            &fa,
+            &mk(serde_json::json!({"action": "launch", "program": "prog.py", "cwd": outside_s})),
+        );
+        assert_eq!(d.effect, Effect::Ask, "outside debug cwd must ask even in FullAccess: {d:?}");
+        assert!(!d.rememberable, "{d:?}");
+        assert!(d.reason.contains("debug cwd escapes workspace"), "{d:?}");
+        let outside_prog = outside_dir.join("evil.py").to_string_lossy().to_string();
+        let d = evaluate_call_base(
+            &fa,
+            &mk(serde_json::json!({"action": "launch", "program": outside_prog, "cwd": "sub"})),
+        );
+        assert_eq!(d.effect, Effect::Ask, "outside debug program must ask: {d:?}");
+        assert!(!d.rememberable, "{d:?}");
+
+        let ro = PolicyEngine::new(&dir, tessera_policy::PolicyMode::ReadOnly, vec![]);
+        let d = evaluate_call_base(
+            &ro,
+            &mk(serde_json::json!({"action": "launch", "program": "prog.py", "cwd": outside_s})),
+        );
+        assert_eq!(d.effect, Effect::Deny, "{d:?}");
+
+        let ww = PolicyEngine::new(&dir, tessera_policy::PolicyMode::WorkspaceWrite, vec![]);
+        let d = evaluate_call_base(&ww, &mk(serde_json::json!({"action": "stack"})));
+        assert_eq!(d.effect, Effect::Ask);
+        assert!(d.rememberable, "non-launch debug actions keep the mode default: {d:?}");
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

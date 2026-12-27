@@ -247,18 +247,30 @@ pub fn git_diff_in(root: &Path, scope: Option<&str>) -> Value {
         return empty;
     }
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    let mut truncated = false;
-    const MAX_DIFF_BYTES: usize = 512 * 1024;
-    if text.len() > MAX_DIFF_BYTES {
-        let mut cut = text[..MAX_DIFF_BYTES].rfind('\n').unwrap_or(MAX_DIFF_BYTES);
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        truncated = true;
-    }
+    let truncated = truncate_diff_text(&mut text, MAX_DIFF_BYTES);
     let files = parse_unified_diff(&text);
     json!({"scope": scope, "files": files, "truncated": truncated})
+}
+
+const MAX_DIFF_BYTES: usize = 512 * 1024;
+
+/// Truncate `text` to at most `max_bytes` bytes without ever slicing inside a
+/// multi-byte UTF-8 character: first walk back from `max_bytes` to a char
+/// boundary (so the slice for `rfind` is valid), then prefer the last newline
+/// at or before that boundary. Returns `true` when anything was cut.
+fn truncate_diff_text(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(nl) = text[..cut].rfind('\n') {
+        cut = nl;
+    }
+    text.truncate(cut);
+    true
 }
 
 #[cfg(test)]
@@ -278,5 +290,54 @@ mod tests {
         assert_eq!(lines[1]["kind"], "del");
         assert_eq!(lines[1]["old_line"], 2);
         assert_eq!(lines[2]["new_line"], 2);
+    }
+
+    #[test]
+    fn truncates_large_multibyte_diff_on_char_boundary() {
+        // Build a >512 KiB diff made of Chinese lines such that byte 512*1024 lands
+        // inside a multi-byte character (the old `text[..MAX]` slice would panic here).
+        let mut text = String::new();
+        for k in 4..64 {
+            text = String::from(
+                "diff --git a/zh.txt b/zh.txt\n--- a/zh.txt\n+++ b/zh.txt\n@@ -1,1 +1,999999 @@\n",
+            );
+            let line = format!("+{}\n", "中文字符".repeat(k));
+            while text.len() <= MAX_DIFF_BYTES + 1024 {
+                text.push_str(&line);
+            }
+            if !text.is_char_boundary(MAX_DIFF_BYTES) {
+                break;
+            }
+        }
+        assert!(!text.is_char_boundary(MAX_DIFF_BYTES), "fixture must cut inside a char");
+        assert!(text.len() > MAX_DIFF_BYTES);
+
+        let mut cut = text.clone();
+        assert!(truncate_diff_text(&mut cut, MAX_DIFF_BYTES));
+        assert!(cut.len() <= MAX_DIFF_BYTES);
+        // Cut at the last newline before the limit, so the last kept line is whole.
+        assert!(cut.len() > MAX_DIFF_BYTES - 256);
+        assert!(!cut.ends_with('\n'));
+        assert!(cut.ends_with("中文字符"), "last kept line should be intact");
+
+        // The truncated text still parses into a structured diff.
+        let files = parse_unified_diff(&cut);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "zh.txt");
+        assert!(files[0]["additions"].as_u64().unwrap() > 1000);
+    }
+
+    #[test]
+    fn truncates_multibyte_without_newline_and_small_input_untouched() {
+        // No newline anywhere: cut must still land on a char boundary.
+        let mut text = "汉".repeat(200_000); // 600 KB, no newline
+        assert!(!text.is_char_boundary(MAX_DIFF_BYTES));
+        assert!(truncate_diff_text(&mut text, MAX_DIFF_BYTES));
+        assert_eq!(text.len(), MAX_DIFF_BYTES - 2); // 524288 % 3 == 2
+        assert_eq!(text.chars().count(), (MAX_DIFF_BYTES - 2) / 3);
+
+        let mut small = String::from("diff --git a/a b/a\n");
+        assert!(!truncate_diff_text(&mut small, MAX_DIFF_BYTES));
+        assert_eq!(small, "diff --git a/a b/a\n");
     }
 }

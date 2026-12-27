@@ -47,7 +47,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 
 ```bash
 cargo build --release -p tessera-native     # 产物在 C:/tessera-target/release/tessera-native.exe（约 25 MB）
-cargo test -p tessera-native                # 22 个用例
+cargo test -p tessera-native                # 29 个用例
 cargo xtask make-icon                       # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 cargo xtask release-check                   # 全量门禁（含本 crate 测试）
 ```

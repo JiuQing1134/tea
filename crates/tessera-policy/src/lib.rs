@@ -133,6 +133,44 @@ impl PolicyEngine {
         }
     }
 
+    /// Effective, normalized working directory for a shell call. Relative
+    /// paths resolve against the workspace root; an absent/empty cwd (or one
+    /// that resolves to the workspace root itself) yields `None`.
+    pub fn shell_cwd(&self, cwd: Option<&str>) -> Option<PathBuf> {
+        let raw = cwd?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let root = normalize_path(&self.workspace_root);
+        let target = normalize_path(&self.resolve_path(raw));
+        if target == root {
+            None
+        } else {
+            Some(target)
+        }
+    }
+
+    /// Canonical approval/grant resource string for a shell call: the command
+    /// plus the normalized effective cwd when it differs from the workspace
+    /// root, so an "always allow" for one working directory cannot grant the
+    /// same command in another.
+    pub fn shell_resource(&self, command: &str, cwd: Option<&str>) -> String {
+        match self.shell_cwd(cwd) {
+            Some(dir) => format!(
+                "{command} (cwd {})",
+                dir.to_string_lossy().replace('\\', "/")
+            ),
+            None => command.to_string(),
+        }
+    }
+
+    /// True when `path` (relative paths resolve against the workspace root)
+    /// normalizes to a location inside the workspace root.
+    pub fn is_inside_workspace(&self, path: &str) -> bool {
+        let root = normalize_path(&self.workspace_root);
+        normalize_path(&self.resolve_path(path)).starts_with(&root)
+    }
+
     fn best(mut candidates: Vec<Candidate>) -> Decision {
         candidates.sort_by(|a, b| b.priority.cmp(&a.priority));
         match candidates.into_iter().next() {
@@ -305,9 +343,59 @@ impl PolicyEngine {
     /// Shell command check: parsed findings (critical/privileged/destructive/
     /// irreversible/dynamic/redirect escape/unparseable) + rules + mode default.
     pub fn check_shell(&self, command: &str) -> Decision {
+        self.check_shell_in_dir(command, None)
+    }
+
+    /// Shell command check with the tool's optional `cwd` argument (resolved
+    /// against the workspace root). Relative redirect targets are analyzed
+    /// against the effective cwd, not just the workspace root; and a cwd that
+    /// escapes the workspace is escalated: Ask (not rememberable) in
+    /// workspace-write/full-access, Deny in read-only mode.
+    pub fn check_shell_in_dir(&self, command: &str, cwd: Option<&str>) -> Decision {
         use shell::FindingKind;
-        let mut cands = self.rule_candidates("shell.exec", command);
-        let analysis = shell::ShellAnalysis::analyze(command, &self.workspace_root);
+        let eff_cwd = self.shell_cwd(cwd);
+        let mut resources = vec![command.to_string()];
+        if let Some(dir) = &eff_cwd {
+            resources.push(format!(
+                "{command} (cwd {})",
+                dir.to_string_lossy().replace('\\', "/")
+            ));
+        }
+        let mut cands = self.rule_candidates_multi("shell.exec", &resources);
+        if let Some(qualified) = resources.get(1).cloned() {
+            // Persisted exact grants are bound to the cwd they were approved
+            // for: a grant for the bare command (workspace root) or another
+            // cwd must not match a cwd-specific request.
+            cands.retain(|c| match c.rule {
+                Some(i) => !(self.rules[i].exact && self.rules[i].resource != qualified),
+                None => true,
+            });
+        }
+        let mut analysis = shell::ShellAnalysis::analyze(command, &self.workspace_root);
+        if let Some(dir) = &eff_cwd {
+            // The shell resolves relative paths against its working directory,
+            // not the workspace root. Re-analyze with cwd as the base and
+            // import RedirectEscape findings for relative targets (absolute
+            // targets resolve identically and were checked against the
+            // workspace root above). Conservative: a relative redirect must
+            // stay inside the command's cwd, so `../x` from a subdirectory cwd
+            // is flagged even if it lands elsewhere in the workspace.
+            let cwd_analysis = shell::ShellAnalysis::analyze(command, dir);
+            for f in cwd_analysis.findings {
+                if f.kind != FindingKind::RedirectEscape {
+                    continue;
+                }
+                let Some(target) = redirect_detail_target(&f.detail) else {
+                    continue;
+                };
+                if is_absolute_redirect_target(target) {
+                    continue;
+                }
+                if !analysis.findings.iter().any(|x| x.kind == f.kind && x.detail == f.detail) {
+                    analysis.findings.push(f);
+                }
+            }
+        }
         for f in &analysis.findings {
             let (priority, effect) = match f.kind {
                 FindingKind::Critical | FindingKind::Privileged => (80u8, Effect::Deny),
@@ -325,9 +413,45 @@ impl PolicyEngine {
                 rememberable: f.rememberable,
             });
         }
+        if let Some(dir) = &eff_cwd {
+            let root = normalize_path(&self.workspace_root);
+            if !dir.starts_with(&root) {
+                let resource = dir.to_string_lossy().replace('\\', "/");
+                let (priority, effect) = match self.mode {
+                    PolicyMode::ReadOnly => (80u8, Effect::Deny),
+                    PolicyMode::WorkspaceWrite | PolicyMode::FullAccess => (76u8, Effect::Ask),
+                };
+                cands.push(Candidate {
+                    priority,
+                    effect,
+                    reason: format!("shell cwd escapes workspace: {resource}"),
+                    rule: None,
+                    rememberable: false,
+                });
+            }
+        }
         cands.push(self.default_candidate("shell.exec"));
         Self::best(cands)
     }
+}
+
+/// Extract the redirect target from a `ShellAnalysis` RedirectEscape detail.
+fn redirect_detail_target(detail: &str) -> Option<&str> {
+    detail
+        .strip_prefix("output redirection escapes the workspace: ")
+        .or_else(|| detail.strip_prefix("output redirection targets a protected path: "))
+}
+
+/// Absolute (rooted / drive-prefixed) redirect target: its resolution does not
+/// depend on the working directory, so the workspace-root analysis already
+/// checked it.
+fn is_absolute_redirect_target(target: &str) -> bool {
+    let p = Path::new(target);
+    p.is_absolute()
+        || matches!(
+            p.components().next(),
+            Some(Component::Prefix(_)) | Some(Component::RootDir)
+        )
 }
 
 /// Files that look like tests or assertions (edits to them need approval).
@@ -784,5 +908,147 @@ mod tests {
         let outside = root.parent().unwrap().join("escape.txt");
         let d_out = engine.check_path("fs.write", &outside);
         assert_eq!(d_out.effect, Effect::Deny, "outside workspace stays denied: {d_out:?}");
+    }
+
+    #[test]
+    fn shell_cwd_outside_workspace_asks_or_denies_and_never_allows() {
+        let root = ws("shell_cwd_outside");
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("tessera_shell_cwd_outside_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let outside_s = outside.to_string_lossy().to_string();
+
+        let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        let d = ww.check_shell_in_dir("echo hi", Some(&outside_s));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(!d.rememberable, "out-of-workspace cwd must not be rememberable: {d:?}");
+        assert!(d.reason.contains("cwd escapes workspace"), "{d:?}");
+
+        // Even FullAccess must ask for an outside cwd (never silently allow).
+        let fa = PolicyEngine::new(&root, PolicyMode::FullAccess, vec![]);
+        let d = fa.check_shell_in_dir("echo hi", Some(&outside_s));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(!d.rememberable);
+        // Relative escape from the workspace root.
+        let d = fa.check_shell_in_dir("echo hi", Some("../"));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(!d.rememberable);
+        // A config allow rule or a root-scoped exact grant cannot bypass it.
+        let allow_all = PolicyEngine::new(
+            &root,
+            PolicyMode::FullAccess,
+            vec![rule("shell.exec", "*", Effect::Allow, Scope::User)],
+        );
+        let d = allow_all.check_shell_in_dir("echo hi", Some(&outside_s));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(!d.rememberable);
+        let exact_root = PolicyEngine::new(
+            &root,
+            PolicyMode::FullAccess,
+            vec![exact_rule("shell.exec", "echo hi", Effect::Allow)],
+        );
+        let d = exact_root.check_shell_in_dir("echo hi", Some(&outside_s));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+
+        // Read-only mode denies.
+        let ro = PolicyEngine::new(&root, PolicyMode::ReadOnly, vec![]);
+        assert_eq!(ro.check_shell_in_dir("echo hi", Some(&outside_s)).effect, Effect::Deny);
+
+        // In-workspace cwd is unaffected.
+        assert_eq!(fa.check_shell_in_dir("echo hi", Some("sub")).effect, Effect::Allow);
+        assert_eq!(fa.check_shell_in_dir("echo hi", Some(".")).effect, Effect::Allow);
+        assert_eq!(fa.check_shell("echo hi").effect, Effect::Allow);
+        let ww_allow = PolicyEngine::new(
+            &root,
+            PolicyMode::WorkspaceWrite,
+            vec![rule("shell.exec", "cargo *", Effect::Allow, Scope::Project)],
+        );
+        assert_eq!(ww_allow.check_shell_in_dir("cargo test", Some("sub")).effect, Effect::Allow);
+        assert_eq!(ww.check_shell_in_dir("cargo test", Some("sub")).effect, Effect::Ask);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_redirects_from_subdirectory_cwd_resolve_against_cwd() {
+        let root = ws("shell_cwd_redirect");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let full = PolicyEngine::new(&root, PolicyMode::FullAccess, vec![]);
+
+        // `../outside.txt` from cwd=sub resolves against sub (outside the
+        // effective cwd) -> flagged, not rememberable.
+        let d = full.check_shell_in_dir("echo hi > ../outside.txt", Some("sub"));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(!d.rememberable, "{d:?}");
+        assert!(d.reason.contains("escapes the workspace"), "{d:?}");
+
+        // Relative target inside the cwd is unaffected.
+        let d = full.check_shell_in_dir("echo hi > out.txt", Some("sub"));
+        assert_eq!(d.effect, Effect::Allow, "{d:?}");
+
+        // Absolute redirect target inside the workspace is not flagged.
+        let abs = root.join("out.txt");
+        let cmd = format!("echo hi > \"{}\"", abs.display());
+        let d = full.check_shell_in_dir(&cmd, Some("sub"));
+        assert_eq!(d.effect, Effect::Allow, "absolute workspace target must stay allowed: {d:?}");
+
+        // Absolute target outside the workspace is still flagged.
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("tessera_redirect_out_{}.txt", std::process::id()));
+        let cmd = format!("echo hi > \"{}\"", outside.display());
+        let d = full.check_shell_in_dir(&cmd, Some("sub"));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(!d.rememberable);
+
+        // Without a cwd the root-based behavior is unchanged.
+        assert_eq!(full.check_shell("echo hi > out.txt").effect, Effect::Allow);
+        assert_eq!(full.check_shell("echo hi > ../outside.txt").effect, Effect::Ask);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_shell_grants_are_bound_to_cwd() {
+        let root = ws("shell_grant_cwd");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let qualified_a = {
+            let dir = normalize_path(&root.join("a")).to_string_lossy().replace('\\', "/");
+            format!("echo ok (cwd {dir})")
+        };
+        let e = PolicyEngine::new(
+            &root,
+            PolicyMode::WorkspaceWrite,
+            vec![exact_rule("shell.exec", &qualified_a, Effect::Allow)],
+        );
+        assert_eq!(e.shell_resource("echo ok", Some("a")), qualified_a);
+        assert_eq!(e.shell_resource("echo ok", None), "echo ok");
+        assert_eq!(e.shell_resource("echo ok", Some(".")), "echo ok");
+        assert_eq!(e.check_shell_in_dir("echo ok", Some("a")).effect, Effect::Allow);
+        assert_eq!(
+            e.check_shell_in_dir("echo ok", Some("b")).effect,
+            Effect::Ask,
+            "a grant for cwd a must not apply to cwd b"
+        );
+        assert_eq!(
+            e.check_shell_in_dir("echo ok", None).effect,
+            Effect::Ask,
+            "a grant for cwd a must not apply at the workspace root"
+        );
+
+        // A grant for the bare (root) command does not apply in a subdirectory.
+        let e_root = PolicyEngine::new(
+            &root,
+            PolicyMode::WorkspaceWrite,
+            vec![exact_rule("shell.exec", "echo ok", Effect::Allow)],
+        );
+        assert_eq!(e_root.check_shell_in_dir("echo ok", None).effect, Effect::Allow);
+        assert_eq!(e_root.check_shell_in_dir("echo ok", Some("a")).effect, Effect::Ask);
+        let _ = fs::remove_dir_all(&root);
     }
 }

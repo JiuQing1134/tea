@@ -45,6 +45,10 @@ impl Tool for ReadTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(2000)
             .clamp(1, 2000) as usize;
+        // Display convention: lines are shown LF-normalized (`lines()` strips
+        // `\r\n` and any trailing `\r`), so text copied from read output is LF.
+        // `edit` and `apply_patch` normalize the other way and preserve each
+        // file's on-disk newline style, so LF old_strings work on CRLF files.
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         let start = (offset - 1).min(total);

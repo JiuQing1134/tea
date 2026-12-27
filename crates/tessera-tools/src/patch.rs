@@ -31,9 +31,15 @@
 //!   for each file.
 //! - Pre-images of modified/deleted files are saved as artifacts and listed
 //!   in the result so `revert(path, handle)` can undo one file at a time.
+//! - Newline handling: patch lines are parsed with CRLF stripped, hunk
+//!   matching compares against target-file lines with trailing `\r` stripped
+//!   (the same LF view `read` shows), and updated files are written back
+//!   preserving each line's original EOL; lines added by a hunk use the
+//!   target file's dominant EOL (CRLF files stay CRLF). New files created by
+//!   `Add File` are written with LF line endings.
 
 use crate::artifact::ArtifactStore;
-use crate::edit::make_diff;
+use crate::edit::{detect_eol, make_diff};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -235,40 +241,61 @@ pub fn patch_paths(patch: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn split_keep(text: &str) -> (Vec<String>, bool) {
-    let ended = text.ends_with('\n');
-    let body = if ended { &text[..text.len() - 1] } else { text };
-    let lines = if body.is_empty() && !ended {
-        Vec::new()
-    } else {
-        body.split('\n').map(|s| s.to_string()).collect()
-    };
-    (lines, ended)
+fn strip_trailing_cr(s: &str) -> &str {
+    s.strip_suffix('\r').unwrap_or(s)
 }
 
-fn join_keep(lines: &[String], ended: bool) -> String {
-    if lines.is_empty() {
-        return String::new();
+/// One line of a file being patched: its text without the line ending, the
+/// original line ending (`"\r\n"`, `"\n"`, or `""` for a final line with no
+/// trailing newline), for byte-preserving splice on context lines.
+struct FileLine {
+    text: String,
+    eol: String,
+}
+
+fn split_lines_with_eol(text: &str) -> Vec<FileLine> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match rest.find('\n') {
+            Some(i) => {
+                let (line, eol) = if i > 0 && rest.as_bytes()[i - 1] == b'\r' {
+                    (&rest[..i - 1], "\r\n")
+                } else {
+                    (&rest[..i], "\n")
+                };
+                out.push(FileLine { text: line.to_string(), eol: eol.to_string() });
+                rest = &rest[i + 1..];
+            }
+            None => {
+                out.push(FileLine { text: rest.to_string(), eol: String::new() });
+                break;
+            }
+        }
     }
-    let mut s = lines.join("\n");
-    if ended {
-        s.push('\n');
-    }
-    s
+    out
 }
 
 /// Apply update hunks in order to `original`. Each hunk's old block (context +
 /// removed lines) is searched starting at the cursor (optionally at an `@@`
 /// anchor); the new block (context + added lines) replaces it.
+///
+/// Line matching normalizes line endings: target lines and patch lines are
+/// compared with any trailing `\r` stripped (CRLF files match LF patch text).
+/// Context lines keep their original bytes/EOL; added lines use the file's
+/// dominant newline style (`detect_eol`), so a CRLF file stays CRLF and an LF
+/// file stays LF. A missing trailing newline is preserved.
 pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
-    let (mut lines, ended) = split_keep(original);
+    let file_eol = detect_eol(original).as_str();
+    let ended = original.ends_with('\n');
+    let mut lines = split_lines_with_eol(original);
     let mut cursor = 0usize;
     for (hi, h) in hunks.iter().enumerate() {
         let old_block: Vec<&str> = h
             .lines
             .iter()
             .filter_map(|l| match l {
-                PatchLine::Context(s) | PatchLine::Remove(s) => Some(s.as_str()),
+                PatchLine::Context(s) | PatchLine::Remove(s) => Some(strip_trailing_cr(s)),
                 PatchLine::Add(_) => None,
             })
             .collect();
@@ -276,7 +303,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
             .lines
             .iter()
             .filter_map(|l| match l {
-                PatchLine::Context(s) | PatchLine::Add(s) => Some(s.clone()),
+                PatchLine::Context(s) | PatchLine::Add(s) => Some(strip_trailing_cr(s).to_string()),
                 PatchLine::Remove(_) => None,
             })
             .collect();
@@ -295,7 +322,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
         if let Some(anchor) = &h.anchor {
             let a = anchor.trim();
             if !a.is_empty() {
-                match (search_from..lines.len()).find(|&i| lines[i].trim() == a) {
+                match (search_from..lines.len()).find(|&i| lines[i].text.trim() == a) {
                     Some(i) => search_from = i,
                     None => {
                         return Err(format!(
@@ -315,7 +342,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
                 lines[i..i + old_block.len()]
                     .iter()
                     .zip(&old_block)
-                    .all(|(a, b)| a.as_str() == *b)
+                    .all(|(a, b)| a.text.as_str() == *b)
             })
         };
         let Some(pos) = found else {
@@ -326,10 +353,46 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
             ));
         };
         let n = old_block.len();
-        lines.splice(pos..pos + n, new_block.iter().cloned());
+        // Build the replacement lines: context lines keep the matched original
+        // line's EOL (byte-preserving); added lines get the file's EOL.
+        let mut replacement: Vec<FileLine> = Vec::with_capacity(new_block.len());
+        let mut old_idx = 0usize;
+        for line in &h.lines {
+            match line {
+                PatchLine::Context(_) => {
+                    let src = &lines[pos + old_idx];
+                    replacement.push(FileLine { text: src.text.clone(), eol: src.eol.clone() });
+                    old_idx += 1;
+                }
+                PatchLine::Remove(_) => {
+                    old_idx += 1;
+                }
+                PatchLine::Add(s) => {
+                    replacement.push(FileLine {
+                        text: strip_trailing_cr(s).to_string(),
+                        eol: file_eol.to_string(),
+                    });
+                }
+            }
+        }
+        lines.splice(pos..pos + n, replacement);
         cursor = pos + new_block.len();
     }
-    Ok(join_keep(&lines, ended))
+    let last = lines.len().saturating_sub(1);
+    let mut out = String::with_capacity(original.len() + 64);
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(&line.text);
+        if i == last && !ended {
+            // Preserve "no trailing newline at EOF".
+            continue;
+        }
+        if line.eol.is_empty() {
+            out.push_str(file_eol);
+        } else {
+            out.push_str(&line.eol);
+        }
+    }
+    Ok(out)
 }
 
 enum Action {
@@ -845,5 +908,98 @@ mod tests {
         assert!(r.preview.contains("duplicate path"), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(root.join("ok.txt")).unwrap(), "one\ntwo\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn crlf_file_patch_multiline_hunk_succeeds_and_stays_crlf() {
+        let (ctx, root) = ws("crlf");
+        let original = "line one\r\nline two\r\nline three\r\nline four\r\n";
+        std::fs::write(root.join("win.txt"), original).unwrap();
+        read(&ctx, "r1", "win.txt").await;
+
+        // LF patch text (what the model writes) against a CRLF file, with
+        // multi-line context and an added line.
+        let patch = "*** Begin Patch\n\
+*** Update File: win.txt\n\
+@@ line two\n\
+ line two\n\
+-line three\n\
++line 3\n\
++line 3b\n\
+ line four\n\
+*** Add File: fresh.txt\n\
++new line\n\
+*** End Patch";
+        let r = ApplyPatchTool.execute(&patch_call("p1", patch), &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(
+            std::fs::read_to_string(root.join("win.txt")).unwrap(),
+            "line one\r\nline two\r\nline 3\r\nline 3b\r\nline four\r\n"
+        );
+        // New files created by a patch use LF.
+        assert_eq!(
+            std::fs::read_to_string(root.join("fresh.txt")).unwrap(),
+            "new line\n"
+        );
+        // Pre-image keeps the original CRLF bytes and revert restores them.
+        let handle = r
+            .preview
+            .split("(pre-image: ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("pre-image handle")
+            .to_string();
+        let saved = ArtifactStore::new(&ctx.artifact_dir).load(&handle).unwrap();
+        assert_eq!(saved, original);
+        let rev = crate::revert::RevertTool
+            .execute(
+                &ToolCall { id: "rv".into(), name: "revert".into(), arguments: json!({"path": "win.txt", "handle": handle}) },
+                &ctx,
+            )
+            .await;
+        assert_eq!(rev.status, tessera_protocol::ToolStatus::Ok, "{}", rev.preview);
+        assert_eq!(std::fs::read_to_string(root.join("win.txt")).unwrap(), original);
+
+        // A patch that itself uses CRLF line endings (e.g. saved on Windows)
+        // applies to the CRLF file as well; context stays CRLF, added lines CRLF.
+        let crlf_patch = "*** Begin Patch\r\n\
+*** Update File: win.txt\r\n\
+@@ line three\r\n\
+ line three\r\n\
+-line four\r\n\
++line four v2\r\n\
+*** End Patch\r\n";
+        let r2 = ApplyPatchTool.execute(&patch_call("p2", crlf_patch), &ctx).await;
+        assert_eq!(r2.status, tessera_protocol::ToolStatus::Ok, "{}", r2.preview);
+        assert_eq!(
+            std::fs::read_to_string(root.join("win.txt")).unwrap(),
+            "line one\r\nline two\r\nline three\r\nline four v2\r\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_hunks_preserves_crlf_no_trailing_newline_and_lf() {
+        // CRLF stays CRLF; added lines get CRLF.
+        let out = apply_hunks(
+            "a\r\nb\r\nc\r\n",
+            &[Hunk { anchor: None, lines: vec![PatchLine::Context("b".into()), PatchLine::Add("b2".into())] }],
+        )
+        .unwrap();
+        assert_eq!(out, "a\r\nb\r\nb2\r\nc\r\n");
+        // CRLF without trailing newline keeps that property.
+        let out = apply_hunks(
+            "a\r\nb",
+            &[Hunk { anchor: None, lines: vec![PatchLine::Remove("b".into()), PatchLine::Add("c".into())] }],
+        )
+        .unwrap();
+        assert_eq!(out, "a\r\nc");
+        // LF behavior is unchanged (added lines LF).
+        let out = apply_hunks(
+            "a\nb\n",
+            &[Hunk { anchor: None, lines: vec![PatchLine::Context("a".into()), PatchLine::Add("a2".into())] }],
+        )
+        .unwrap();
+        assert_eq!(out, "a\na2\nb\n");
     }
 }

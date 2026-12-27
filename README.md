@@ -138,7 +138,7 @@ cargo run -p tessera-eval       # 21 个 mock 场景
 
 ```bash
 cargo build --release -p tessera-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
-cargo test -p tessera-native                 # 27 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 统一搜索排序 / 无头 UI 流程
+cargo test -p tessera-native                 # 29 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 统一搜索排序 / 无头 UI 流程
 cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```
 
@@ -179,7 +179,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第二十八轮）：Rust workspace **446** 用例（tessera-native 27：统一搜索排序 2 项 + 无头 UI 流程覆盖标题栏内嵌搜索（聚焦 / 输入 / 下拉分组 / Enter 打开）、左侧活动栏图标切换 / 折叠侧边栏 / 窄窗浮层、对话历史 `+` 新建对话、右侧默认调试标签、设置 → 提示词、终端本地化错误、Enter 发送与 ↑↓ 历史、服务商多模型与聊天模型下拉、系统文件夹选择模块 5 项；tessera-xtask 8：含安装器位图渲染 2 项；含 tessera-host 12）、`tessera-eval` **21/21**、`cargo xtask release-check` 通过（`RELEASE CHECK PASSED`）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
+- 最近一次全量验证（第二十九轮）：Rust workspace **490** 用例（tessera-native 29：统一搜索排序 2 项 + 无头 UI 流程覆盖标题栏内嵌搜索（聚焦 / 输入 / 下拉分组 / Enter 打开）、左侧活动栏图标切换 / 折叠侧边栏 / 窄窗浮层、对话历史 `+` 新建对话、右侧默认调试标签、设置 → 提示词、终端本地化错误、Enter 发送与 ↑↓ 历史、服务商多模型与聊天模型下拉、系统文件夹选择模块 5 项；tessera-xtask 8：含安装器位图渲染 2 项；含 tessera-host 12）、`tessera-eval` **21/21**、`cargo xtask release-check` 通过（`RELEASE CHECK PASSED`）。旧 React 前端与 Tauri host 的 node/host 测试已随代码删除。
 - 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 `AB-REPORT*.md` 与 [RELEASE.md](RELEASE.md)。

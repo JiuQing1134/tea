@@ -22,6 +22,93 @@ fn flush_pending(messages: &mut Vec<Message>, pending: &mut Vec<Block>) {
     }
 }
 
+/// Text of the synthetic tool result for a dangling call. Matches what
+/// `derive_messages` produces from a `mark_orphans_unknown()` event
+/// (`status: unknown` → `content_text` header + preview).
+pub fn unknown_tool_result_text(tool_name: &str) -> String {
+    format!(
+        "[{tool_name}: Unknown]\n{}",
+        tessera_protocol::UNKNOWN_RESULT_PREVIEW
+    )
+}
+
+/// Defensively repair a projected message list: every assistant message that
+/// carries `ToolCall` blocks must be immediately followed by tool results for
+/// those calls (OpenAI/Anthropic-style APIs reject assistant tool_calls with
+/// no matching tool result). Missing results are synthesized with the same
+/// `unknown` error payload as `EventLog::mark_orphans_unknown`, appended to
+/// the existing tool-result message or inserted right after the assistant
+/// message. Existing results (including stray ones) are left untouched.
+/// Returns the number of synthesized results.
+pub fn normalize_tool_results(messages: &mut Vec<Message>) -> usize {
+    let mut synthesized = 0usize;
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i].role != Role::Assistant {
+            i += 1;
+            continue;
+        }
+        let calls: Vec<(String, String)> = messages[i]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolCall { id, name, .. } => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        if calls.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Results for this assistant step live in the immediately following
+        // user message(s) carrying ToolResult blocks.
+        let mut result_indices: Vec<usize> = Vec::new();
+        let mut j = i + 1;
+        while j < messages.len()
+            && messages[j].role == Role::User
+            && messages[j]
+                .content
+                .iter()
+                .any(|b| matches!(b, Block::ToolResult { .. }))
+        {
+            result_indices.push(j);
+            j += 1;
+        }
+        let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for &idx in &result_indices {
+            for b in &messages[idx].content {
+                if let Block::ToolResult { call_id, .. } = b {
+                    present.insert(call_id.clone());
+                }
+            }
+        }
+        let missing: Vec<(String, String)> = calls
+            .into_iter()
+            .filter(|(id, _)| !present.contains(id))
+            .collect();
+        if missing.is_empty() {
+            i += 1;
+            continue;
+        }
+        synthesized += missing.len();
+        let synthetic: Vec<Block> = missing
+            .iter()
+            .map(|(id, name)| Block::ToolResult {
+                call_id: id.clone(),
+                content: vec![Block::text(unknown_tool_result_text(name))],
+                is_error: true,
+            })
+            .collect();
+        if let Some(&first) = result_indices.first() {
+            messages[first].content.extend(synthetic);
+        } else {
+            messages.insert(i + 1, Message::user_blocks(synthetic));
+        }
+        i += 1;
+    }
+    synthesized
+}
+
 /// Project events into model-facing messages (system prompt excluded; the
 /// caller prepends the current system prompt on resume).
 pub fn derive_messages(events: &[Event]) -> Vec<Message> {
@@ -93,6 +180,10 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
         }
     }
     flush_pending(&mut messages, &mut pending);
+    // Defensive normalization: a crash, hard budget stop or fork cut may leave
+    // assistant tool_calls without matching results in the log; synthesize
+    // `unknown` results so resumed history is always protocol-valid.
+    normalize_tool_results(&mut messages);
     messages
 }
 
@@ -115,8 +206,16 @@ pub fn resume_state(events: &[Event]) -> SessionState {
 
 /// Fork a session up to and including `upto_seq`. Copied events get the new
 /// session id and point `parent_id` at their original event id.
+///
+/// A fork/rewind cut can land inside an assistant tool_call / tool_result
+/// pair (e.g. on `message/assistant` or `tool/call` before its result). To
+/// keep the forked history protocol-valid, synthetic `unknown` tool results —
+/// the same event shape `EventLog::mark_orphans_unknown` writes — are appended
+/// for any call left without a result. (Alternative: round the cut back to
+/// the previous safe boundary; rejected because it would silently discard the
+/// cut-point message.)
 pub fn fork_events(events: &[Event], upto_seq: u64, new_session_id: &str) -> Vec<Event> {
-    events
+    let mut forked: Vec<Event> = events
         .iter()
         .filter(|e| e.seq <= upto_seq)
         .map(|e| {
@@ -126,7 +225,22 @@ pub fn fork_events(events: &[Event], upto_seq: u64, new_session_id: &str) -> Vec
             copied.session_id = new_session_id.to_string();
             copied
         })
-        .collect()
+        .collect();
+    let mut next_seq = forked.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+    for id in tessera_protocol::orphan_calls(&forked) {
+        forked.push(Event {
+            v: 1,
+            id: format!("evt_{}", uuid_like()),
+            seq: next_seq,
+            ts: tessera_protocol::now_rfc3339(),
+            session_id: new_session_id.to_string(),
+            parent_id: None,
+            kind: "tool/result".to_string(),
+            data: tessera_protocol::unknown_tool_result(&id),
+        });
+        next_seq += 1;
+    }
+    forked
 }
 
 fn uuid_like() -> String {
@@ -210,12 +324,170 @@ mod tests {
     fn fork_rewrites_identity_and_truncates() {
         let events = sample_events();
         let forked = fork_events(&events, 3, "ses_b");
-        assert_eq!(forked.len(), 3);
+        // Cut lands on the assistant tool_call message: the original 3 events
+        // plus one synthetic `unknown` tool/result appended by fork_events.
+        assert_eq!(forked.len(), 4);
         assert!(forked.iter().all(|e| e.session_id == "ses_b"));
         assert_eq!(forked[0].parent_id.as_deref(), Some(events[0].id.as_str()));
         assert_ne!(forked[0].id, events[0].id);
+        assert_eq!(forked[3].kind, "tool/result");
+        assert_eq!(forked[3].data["call_id"], "c1");
+        assert_eq!(forked[3].data["status"], "unknown");
+        assert!(tessera_protocol::orphan_calls(&forked).is_empty());
         let msgs = derive_messages(&forked);
-        assert_eq!(msgs.len(), 2); // user + assistant (no tool result yet)
+        assert_eq!(msgs.len(), 3, "user + assistant + repaired tool result: {msgs:?}");
+        assert_tool_pairs_balanced(&msgs);
+        match &msgs[2].content[0] {
+            Block::ToolResult { call_id, content, is_error } => {
+                assert_eq!(call_id, "c1");
+                assert!(*is_error);
+                // The cut excluded `tool/call`, so derive_messages falls back to
+                // the `tool` placeholder name (same as mark_orphans_unknown).
+                assert_eq!(content[0].as_text().unwrap(), unknown_tool_result_text("tool"));
+            }
+            other => panic!("unexpected block {other:?}"),
+        }
+
+        // Cut between `tool/call` and `tool/result` (seq 4): also repaired.
+        let forked_mid = fork_events(&events, 4, "ses_b2");
+        assert_eq!(forked_mid.len(), 5);
+        assert_eq!(forked_mid.last().unwrap().kind, "tool/result");
+        assert!(tessera_protocol::orphan_calls(&forked_mid).is_empty());
+        assert_tool_pairs_balanced(&derive_messages(&forked_mid));
+
+        // Cut after the real result (seq 5): nothing to synthesize.
+        let forked_ok = fork_events(&events, 5, "ses_b3");
+        assert_eq!(forked_ok.len(), 5);
+        assert_eq!(forked_ok.iter().filter(|e| e.kind == "tool/result").count(), 1);
+        let msgs = derive_messages(&forked_ok);
+        assert_eq!(msgs.len(), 3);
+        assert_tool_pairs_balanced(&msgs);
+    }
+
+    /// Assert every assistant ToolCall is matched by a ToolResult in the very
+    /// next message (the protocol shape OpenAI/Anthropic requests require).
+    fn assert_tool_pairs_balanced(messages: &[Message]) {
+        for (i, m) in messages.iter().enumerate() {
+            let call_ids: Vec<&str> = m
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ToolCall { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if call_ids.is_empty() {
+                continue;
+            }
+            let next = messages
+                .get(i + 1)
+                .unwrap_or_else(|| panic!("assistant tool call without a following message at #{i}: {messages:?}"));
+            assert_eq!(next.role, Role::User, "tool results must follow in a user message: {messages:?}");
+            let result_ids: Vec<&str> = next
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for id in call_ids {
+                assert!(
+                    result_ids.contains(&id),
+                    "assistant tool call `{id}` has no matching result (got {result_ids:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn derive_messages_repairs_dangling_assistant_tool_calls() {
+        let mut log = EventLog::new("ses_orphan");
+        log.emit("message/user", serde_json::json!({"content": "hi"}));
+        log.emit(
+            "message/assistant",
+            serde_json::json!({
+                "blocks": [
+                    {"type": "text", "text": "running"},
+                    {"type": "tool_call", "id": "c1", "name": "shell", "arguments": {"command": "echo hi"}}
+                ],
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+                "stop_reason": "tool_calls"
+            }),
+        );
+        // No tool/call, no tool/result: the process died (or budget stopped)
+        // right after the assistant message, then the user sent a new prompt.
+        log.emit("message/user", serde_json::json!({"content": "next"}));
+        log.emit(
+            "message/assistant",
+            serde_json::json!({"blocks": [{"type": "text", "text": "ok"}]}),
+        );
+        let msgs = derive_messages(log.events());
+        assert_eq!(msgs.len(), 5, "{msgs:?}");
+        assert_tool_pairs_balanced(&msgs);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[2].role, Role::User);
+        match &msgs[2].content[0] {
+            Block::ToolResult { call_id, content, is_error } => {
+                assert_eq!(call_id, "c1");
+                assert!(*is_error, "synthetic unknown result must be an error");
+                assert_eq!(
+                    content[0].as_text().unwrap(),
+                    "[shell: Unknown]\nno tool result recorded before crash; outcome unknown (do not assume success)"
+                );
+            }
+            other => panic!("expected synthetic tool result, got {other:?}"),
+        }
+        assert_eq!(msgs[3].text(), "next");
+        assert_eq!(msgs[4].text(), "ok");
+
+        // Idempotent: running the normalizer again inserts nothing.
+        let mut again = msgs.clone();
+        assert_eq!(normalize_tool_results(&mut again), 0);
+        assert_eq!(again, msgs);
+    }
+
+    #[test]
+    fn derive_messages_repairs_only_the_missing_results_in_a_partial_batch() {
+        let mut log = EventLog::new("ses_partial");
+        log.emit("message/user", serde_json::json!({"content": "run two"}));
+        log.emit(
+            "message/assistant",
+            serde_json::json!({
+                "blocks": [
+                    {"type": "tool_call", "id": "c1", "name": "read", "arguments": {"path": "a"}},
+                    {"type": "tool_call", "id": "c2", "name": "read", "arguments": {"path": "b"}}
+                ]
+            }),
+        );
+        log.emit("tool/call", serde_json::json!({"call_id": "c1", "name": "read", "args": {"path": "a"}}));
+        log.emit("tool/call", serde_json::json!({"call_id": "c2", "name": "read", "args": {"path": "b"}}));
+        log.emit(
+            "tool/result",
+            serde_json::json!({"call_id": "c1", "status": "ok", "preview": "file a contents"}),
+        );
+        // Crash before c2's result was recorded; user continues.
+        log.emit("message/user", serde_json::json!({"content": "next"}));
+        let msgs = derive_messages(log.events());
+        assert_tool_pairs_balanced(&msgs);
+        let results = &msgs[2].content;
+        assert_eq!(results.len(), 2, "real result + one synthetic result: {results:?}");
+        match (&results[0], &results[1]) {
+            (
+                Block::ToolResult { call_id: a, content: ca, is_error: ea },
+                Block::ToolResult { call_id: b, content: cb, is_error: eb },
+            ) => {
+                assert_eq!(a, "c1");
+                assert!(!*ea);
+                assert!(ca[0].as_text().unwrap().contains("file a contents"));
+                assert_eq!(b, "c2");
+                assert!(*eb);
+                assert_eq!(cb[0].as_text().unwrap(), unknown_tool_result_text("read"));
+            }
+            other => panic!("unexpected blocks {other:?}"),
+        }
+        assert_eq!(msgs[3].text(), "next");
     }
 
     #[test]

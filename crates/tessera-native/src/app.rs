@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tessera_host::sidecar::{self, RpcStartOptions};
 use tessera_host::{fsops, office_view, providers};
@@ -172,11 +172,18 @@ pub struct ChangesState {
     pub files: Vec<Value>,
     pub truncated: bool,
     pub loading: bool,
+    /// When the in-flight `GitDiff` request started; drives the stuck-spinner timeout
+    /// so a panicked/never-reporting worker cannot leave `loading` true forever.
+    pub loading_since: Option<Instant>,
     pub error: Option<String>,
     pub seq: u64,
     pub last_change: Option<Instant>,
     pub pending: bool,
 }
+
+/// Give up on a `GitDiff` worker after this long and surface an error instead of
+/// leaving the Changes panel stuck on "Loading".
+pub const CHANGES_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Clone)]
 pub struct CatalogState {
@@ -770,27 +777,12 @@ impl NativeApp {
             // start it on first use); it must never bounce back to the chat.
             self.ensure_terminal_running();
         }
-        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
-            if tab.kind == TabKind::File {
-                if let Some(p) = &tab.path {
-                    if let Some(buf) = self.files.get_mut(p) {
-                        if let Some(j) = buf.jump.take() {
-                            // Keep the jump on the buffer for the editor to consume this frame.
-                            buf.jump = Some(j);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     pub fn open_file(&mut self, path: &str) {
         let id = format!("file:{path}");
         if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
             self.active_tab = tab.id.clone();
-            if tab.kind == TabKind::File {
-                self.active_tab = tab.id.clone();
-            }
             return;
         }
         let title = path.replace('\\', "/").rsplit('/').next().unwrap_or(path).to_string();
@@ -1789,6 +1781,7 @@ impl NativeApp {
             }
             CliResult::GitDiff { scope, result } => {
                 self.changes.loading = false;
+                self.changes.loading_since = None;
                 if self.changes.scope == scope {
                     match result {
                         Ok(v) => {
@@ -1913,11 +1906,26 @@ impl NativeApp {
         let Some(root) = self.root_path.clone() else { return };
         let scope = self.changes.scope.clone();
         self.changes.loading = true;
+        self.changes.loading_since = Some(Instant::now());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
             CliResult::GitDiff { scope: scope.clone(), result: Ok(crate::diff::git_diff_in(&root, Some(&scope))) }
         });
+    }
+
+    /// Clear a Changes request that never reported back (worker panicked or hung).
+    /// Polled every frame via `poll_terminal`, which `ui::draw` calls unconditionally.
+    pub fn check_changes_timeout(&mut self) {
+        if !self.changes.loading || self.changes.pending {
+            return;
+        }
+        let Some(since) = self.changes.loading_since else { return };
+        if since.elapsed() >= CHANGES_TIMEOUT {
+            self.changes.loading = false;
+            self.changes.loading_since = None;
+            self.changes.error = Some(t("Changes timed out").to_string());
+        }
     }
 
     // ------------------------------------------------------------------ skills / plugins
@@ -2231,6 +2239,8 @@ impl NativeApp {
     }
 
     pub fn poll_terminal(&mut self) -> bool {
+        // `ui::draw` calls this once per frame; use it to reap a stuck Changes spinner.
+        self.check_changes_timeout();
         let s = self.terminal.shared.lock().unwrap();
         if s.seq != self.terminal_seq_seen || s.output.len() != self.terminal_output.len() {
             self.terminal_seq_seen = s.seq;

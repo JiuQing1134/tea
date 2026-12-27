@@ -1,18 +1,52 @@
 use crate::provider::*;
 use crate::sse::{close_truncated_json, SseReader};
+use crate::utf8::Utf8Stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
-use tessera_protocol::{Block, FinishReason, Role, Usage};
+use tessera_protocol::{Block, FinishReason, Message, Role, Usage};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Build an OpenAI-compatible `/chat/completions` request body.
+/// Build an OpenAI-compatible `/chat/completions` request body for `req`,
+/// selecting capabilities from the model id (DeepSeek models replay reasoning,
+/// generic compatible models do not).
 pub fn build_request(req: &ModelRequest) -> Value {
+    build_request_with_caps(req, &crate::caps::openai_compat_caps(&req.model))
+}
+
+/// True when a `Role::User` message produces a `"user"` message on the OpenAI
+/// wire. A user message that carries only tool results serializes as `"tool"`
+/// message(s) and therefore belongs to the current turn, not a new one.
+fn emits_wire_user(m: &Message) -> bool {
+    if m.role != Role::User {
+        return false;
+    }
+    let has_tool_results = m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+    !has_tool_results || !m.text().trim().is_empty()
+}
+
+/// Build an OpenAI-compatible `/chat/completions` request body using `caps`.
+///
+/// When `caps.reasoning_replay` is enabled (DeepSeek thinking mode), assistant
+/// messages positioned after the last user-role message in the serialized
+/// message list — i.e. within the current turn, including intermediate
+/// tool-call rounds whose tool results serialize as `"tool"` messages — replay
+/// their reasoning text as `reasoning_content`. Reasoning from earlier turns
+/// (assistant messages before the last user message) is omitted.
+pub fn build_request_with_caps(req: &ModelRequest, caps: &ModelCaps) -> Value {
+    let replay_from = req
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| emits_wire_user(m))
+        .map(|(i, _)| i + 1)
+        .unwrap_or(0);
     let mut messages = Vec::new();
-    for m in &req.messages {
+    for (idx, m) in req.messages.iter().enumerate() {
         match m.role {
             Role::System => messages.push(json!({"role": "system", "content": m.text()})),
             Role::User => {
@@ -54,12 +88,28 @@ pub fn build_request(req: &ModelRequest) -> Value {
                         _ => None,
                     })
                     .collect();
-                if calls.is_empty() {
-                    messages.push(json!({"role": "assistant", "content": text}));
+                let reasoning = if caps.reasoning_replay && idx >= replay_from {
+                    m.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Reasoning { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("")
+                } else {
+                    String::new()
+                };
+                let mut msg = if calls.is_empty() {
+                    json!({"role": "assistant", "content": text})
                 } else {
                     let content = if text.is_empty() { Value::Null } else { json!(text) };
-                    messages.push(json!({"role": "assistant", "content": content, "tool_calls": calls}));
+                    json!({"role": "assistant", "content": content, "tool_calls": calls})
+                };
+                if !reasoning.is_empty() {
+                    msg["reasoning_content"] = json!(reasoning);
                 }
+                messages.push(msg);
             }
         }
     }
@@ -282,7 +332,8 @@ impl OpenAiCompatProvider {
 impl Provider for OpenAiCompatProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
         let url = format!("{}/chat/completions", self.base_url);
-        let body = build_request(&req);
+        let caps = self.capabilities(&req.model);
+        let body = build_request_with_caps(&req, &caps);
         let resp = self
             .client
             .post(&url)
@@ -308,6 +359,7 @@ impl Provider for OpenAiCompatProvider {
             let mut stream = resp.bytes_stream();
             let mut reader = SseReader::new();
             let mut state = OpenAiStreamState::new();
+            let mut utf8 = Utf8Stream::new();
             let mut done = false;
             loop {
                 tokio::select! {
@@ -323,7 +375,7 @@ impl Provider for OpenAiCompatProvider {
                                 return;
                             }
                             Some(Ok(bytes)) => {
-                                let s = String::from_utf8_lossy(&bytes).to_string();
+                                let s = utf8.push(&bytes);
                                 for (_name, data) in reader.feed(&s) {
                                     for ev in state.feed_chunk(&data) {
                                         if tx.send(Ok(ev)).await.is_err() {
@@ -343,9 +395,19 @@ impl Provider for OpenAiCompatProvider {
                     }
                 }
             }
-            if let Some((_n, data)) = reader.flush() {
+            // Flush any bytes still held by the incremental UTF-8 decoder, then
+            // any trailing SSE frame that was not terminated by a blank line.
+            let tail = utf8.finish();
+            let mut frames = reader.feed(&tail);
+            if let Some(frame) = reader.flush() {
+                frames.push(frame);
+            }
+            for (_name, data) in frames {
                 for ev in state.feed_chunk(&data) {
                     let _ = tx.send(Ok(ev)).await;
+                }
+                if data.trim() == "[DONE]" {
+                    done = true;
                 }
             }
             if !done {
@@ -358,11 +420,7 @@ impl Provider for OpenAiCompatProvider {
     }
 
     fn capabilities(&self, model: &str) -> ModelCaps {
-        if model.starts_with("deepseek") {
-            crate::caps::deepseek_caps()
-        } else {
-            crate::caps::generic_openai_caps()
-        }
+        crate::caps::openai_compat_caps(model)
     }
 }
 
@@ -434,5 +492,89 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::ToolCallDone { name, arguments, .. } if name == "read" && arguments["path"] == "a.txt")));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 10 && usage.cache_read_tokens == 6 && usage.cache_creation_tokens == 4)));
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::ToolCalls, .. })));
+    }
+
+    fn reasoning_req(model: &str) -> ModelRequest {
+        ModelRequest {
+            model: model.into(),
+            messages: vec![
+                Message::system("sys"),
+                Message::user("turn one"),
+                Message::assistant(vec![
+                    Block::Reasoning { text: "old thought".into(), signature: None },
+                    Block::text("old answer"),
+                ]),
+                Message::user("turn two"),
+                // Intermediate tool-call round within the current turn: the
+                // tool result is a Role::User message carrying only ToolResult
+                // blocks, which serializes as a "tool" message (same turn).
+                Message::assistant(vec![
+                    Block::Reasoning { text: "think 1".into(), signature: None },
+                    Block::Reasoning { text: " more".into(), signature: None },
+                    Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({"path": "a"}) },
+                ]),
+                Message::user_blocks(vec![Block::ToolResult {
+                    call_id: "c1".into(),
+                    content: vec![Block::text("ok")],
+                    is_error: false,
+                }]),
+                Message::assistant(vec![
+                    Block::Reasoning { text: "think 2".into(), signature: None },
+                    Block::text("final"),
+                ]),
+            ],
+            tools: vec![],
+            max_output_tokens: Some(256),
+            temperature: None,
+        }
+    }
+
+    #[test]
+    fn reasoning_content_replayed_only_within_current_turn() {
+        let req = reasoning_req("deepseek-reasoner");
+        let body = build_request(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        // 0 system, 1 user "turn one", 2 assistant old, 3 user "turn two",
+        // 4 assistant think 1 (tool_calls), 5 tool result, 6 assistant think 2.
+        assert_eq!(msgs.len(), 7);
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert!(msgs[2].get("reasoning_content").is_none(), "earlier turn reasoning must be omitted");
+        assert_eq!(msgs[4]["role"], "assistant");
+        assert_eq!(msgs[4]["reasoning_content"], "think 1 more");
+        assert_eq!(msgs[4]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[5]["role"], "tool");
+        assert_eq!(msgs[5]["tool_call_id"], "c1");
+        assert_eq!(msgs[6]["role"], "assistant");
+        assert_eq!(msgs[6]["reasoning_content"], "think 2");
+        assert_eq!(msgs[6]["content"], "final");
+    }
+
+    #[test]
+    fn reasoning_replay_is_gated_by_capabilities() {
+        // Non-DeepSeek OpenAI-compatible models use generic caps (replay off).
+        let req = reasoning_req("gpt-4o");
+        let body = build_request(&req);
+        assert!(body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("reasoning_content").is_none()));
+        let generic = build_request_with_caps(&reasoning_req("deepseek-reasoner"), &crate::caps::generic_openai_caps());
+        assert!(generic["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("reasoning_content").is_none()));
+        // DeepSeek caps replay reasoning in the current turn.
+        let ds = build_request_with_caps(&reasoning_req("deepseek-chat"), &crate::caps::deepseek_caps());
+        assert_eq!(ds["messages"][4]["reasoning_content"], "think 1 more");
+    }
+
+    #[test]
+    fn provider_capabilities_select_reasoning_profile() {
+        let p = OpenAiCompatProvider::new("http://127.0.0.1:1", "k");
+        assert!(p.capabilities("deepseek-chat").reasoning_replay);
+        assert_eq!(p.capabilities("deepseek-chat").context_window, Some(128_000));
+        assert!(!p.capabilities("gpt-4o").reasoning_replay);
     }
 }

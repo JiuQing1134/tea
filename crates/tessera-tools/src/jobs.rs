@@ -278,40 +278,112 @@ impl JobRegistry {
     }
 }
 
+/// Incremental UTF-8 decoder for pipe reads: a multi-byte character (e.g. a
+/// Chinese character) can straddle two `read` calls, so keep up to 3 trailing
+/// incomplete bytes for the next chunk instead of lossily decoding each chunk
+/// independently (which would turn the split character into U+FFFD).
+#[derive(Default)]
+struct IncrementalUtf8 {
+    pending: Vec<u8>,
+}
+
+impl IncrementalUtf8 {
+    fn push(&mut self, chunk: &[u8]) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        if self.pending.is_empty() {
+            if let Ok(s) = std::str::from_utf8(chunk) {
+                return s.to_string();
+            }
+        }
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(chunk);
+        let mut out = String::with_capacity(buf.len());
+        let mut rest = buf.as_slice();
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    out.push_str(s);
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if let Ok(s) = std::str::from_utf8(&rest[..valid]) {
+                        out.push_str(s);
+                    }
+                    let tail = &rest[valid..];
+                    match e.error_len() {
+                        Some(bad) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            rest = &tail[bad..];
+                        }
+                        None => {
+                            self.pending.extend_from_slice(tail);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&self.pending).into_owned()
+    }
+}
+
+/// Append decoded text to the bounded per-stream capture buffer, counting
+/// `raw_bytes` new bytes against the total even when the capture is full.
+fn append_captured(output: &Mutex<JobOutput>, is_stdout: bool, chunk: &str, raw_bytes: usize) {
+    if let Ok(mut guard) = output.lock() {
+        let o = &mut *guard;
+        let (text, bytes) = if is_stdout {
+            (&mut o.stdout, &mut o.stdout_bytes)
+        } else {
+            (&mut o.stderr, &mut o.stderr_bytes)
+        };
+        *bytes += raw_bytes;
+        if text.len() < MAX_CAPTURE_PER_STREAM {
+            let room = MAX_CAPTURE_PER_STREAM - text.len();
+            let mut take = chunk.len().min(room);
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+            text.push_str(&chunk[..take]);
+            if take < chunk.len() {
+                o.truncated = true;
+            }
+        } else {
+            o.truncated = true;
+        }
+    }
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(reader: Option<R>, output: Arc<Mutex<JobOutput>>, is_stdout: bool) {
     let Some(mut r) = reader else {
         return;
     };
     let mut buf = [0u8; 8192];
+    let mut utf8 = IncrementalUtf8::default();
     loop {
         match r.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                if let Ok(mut guard) = output.lock() {
-                    let o = &mut *guard;
-                    let (text, bytes) = if is_stdout {
-                        (&mut o.stdout, &mut o.stdout_bytes)
-                    } else {
-                        (&mut o.stderr, &mut o.stderr_bytes)
-                    };
-                    *bytes += n;
-                    if text.len() < MAX_CAPTURE_PER_STREAM {
-                        let room = MAX_CAPTURE_PER_STREAM - text.len();
-                        let mut take = chunk.len().min(room);
-                        while take > 0 && !chunk.is_char_boundary(take) {
-                            take -= 1;
-                        }
-                        text.push_str(&chunk[..take]);
-                        if take < chunk.len() {
-                            o.truncated = true;
-                        }
-                    } else {
-                        o.truncated = true;
-                    }
-                }
+                let chunk = utf8.push(&buf[..n]);
+                append_captured(&output, is_stdout, &chunk, n);
             }
         }
+    }
+    // Flush a truncated trailing sequence lossily at end-of-stream; its raw
+    // bytes were already counted when they were read.
+    let tail = utf8.finish();
+    if !tail.is_empty() {
+        append_captured(&output, is_stdout, &tail, 0);
     }
 }
 
@@ -493,3 +565,86 @@ impl Tool for JobTool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    /// AsyncRead that yields the preconfigured byte chunks one poll at a time.
+    struct ChunkedReader {
+        chunks: Vec<Vec<u8>>,
+        idx: usize,
+        off: usize,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: Vec<Vec<u8>>) -> Self {
+            Self { chunks, idx: 0, off: 0 }
+        }
+    }
+
+    impl AsyncRead for ChunkedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.idx >= this.chunks.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let chunk = &this.chunks[this.idx];
+            let remaining = &chunk[this.off..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            this.off += n;
+            if this.off >= this.chunks[this.idx].len() {
+                this.idx += 1;
+                this.off = 0;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_loop_decodes_multibyte_chars_split_across_reads() {
+        let text = "后台任务输出：你好，世界！😀";
+        let bytes = text.as_bytes();
+        // One byte per read: every 2/3/4-byte character is split across reads.
+        let chunks: Vec<Vec<u8>> = bytes.iter().map(|b| vec![*b]).collect();
+        let output = Arc::new(Mutex::new(JobOutput::default()));
+        read_loop(Some(ChunkedReader::new(chunks)), output.clone(), true).await;
+        let o = output.lock().unwrap();
+        assert_eq!(o.stdout, text);
+        assert!(!o.stdout.contains('\u{FFFD}'));
+        assert_eq!(o.stdout_bytes, text.len());
+        assert!(!o.truncated);
+    }
+
+    #[tokio::test]
+    async fn read_loop_flushes_truncated_tail_lossily() {
+        let mut chunks: Vec<Vec<u8>> = "ok中".as_bytes().iter().map(|b| vec![*b]).collect();
+        chunks.push(vec![0xE4, 0xB8]); // truncated 3-byte sequence at EOF
+        let output = Arc::new(Mutex::new(JobOutput::default()));
+        read_loop(Some(ChunkedReader::new(chunks)), output.clone(), false).await;
+        let o = output.lock().unwrap();
+        assert_eq!(o.stderr, "ok中\u{FFFD}");
+        assert_eq!(o.stderr_bytes, "ok中".len() + 2);
+    }
+
+    #[tokio::test]
+    async fn read_loop_splits_stdout_and_stderr() {
+        let out_chunks: Vec<Vec<u8>> = "标准输出".as_bytes().chunks(2).map(|c| c.to_vec()).collect();
+        let err_chunks: Vec<Vec<u8>> = "错误输出".as_bytes().chunks(2).map(|c| c.to_vec()).collect();
+        let output = Arc::new(Mutex::new(JobOutput::default()));
+        read_loop(Some(ChunkedReader::new(out_chunks)), output.clone(), true).await;
+        read_loop(Some(ChunkedReader::new(err_chunks)), output.clone(), false).await;
+        let o = output.lock().unwrap();
+        assert_eq!(o.stdout, "标准输出");
+        assert_eq!(o.stderr, "错误输出");
+    }
+}
+

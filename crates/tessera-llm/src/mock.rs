@@ -64,6 +64,10 @@ impl Provider for MockProvider {
             .unwrap_or_else(|| MockProvider::text("mock done"));
         Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
     }
+
+    fn capabilities(&self, _model: &str) -> ModelCaps {
+        crate::caps::mock_caps()
+    }
 }
 
 #[cfg(test)]

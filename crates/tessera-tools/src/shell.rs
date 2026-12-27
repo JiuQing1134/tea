@@ -209,7 +209,14 @@ impl Tool for ShellTool {
                 .clamp(1, self.max_timeout_ms)
         };
         let cwd = match arg_str(&call.arguments, "cwd") {
-            Some(c) => ctx.resolve(&c),
+            Some(c) => {
+                let resolved = ctx.resolve(&c);
+                // Resolve symlinks and `..` so the working directory actually
+                // used matches the canonical path the policy gate compares
+                // against the workspace root (an outside cwd is escalated to
+                // Ask/Deny there; kernel.rs evaluates `cwd` with the policy).
+                std::fs::canonicalize(&resolved).unwrap_or(resolved)
+            }
             None => ctx.cwd.as_ref().clone(),
         };
         let started = Instant::now();
@@ -379,6 +386,24 @@ mod tests {
         assert_eq!(r.exit_code, Some(7));
         assert!(r.preview.contains("before"));
         assert_eq!(r.stderr_head.as_deref(), Some("boom"));
+    }
+
+    #[tokio::test]
+    async fn explicit_in_workspace_cwd_is_used() {
+        let dir = std::env::temp_dir().join(format!("tessera_shell_cwd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let cmd = if cfg!(windows) { "cd" } else { "pwd" };
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            arguments: json!({"command": cmd, "cwd": "sub"}),
+        };
+        let r = ShellTool::default().execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.to_lowercase().contains("sub"), "cwd subdir should be used: {}", r.preview);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

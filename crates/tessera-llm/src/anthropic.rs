@@ -1,5 +1,6 @@
 use crate::provider::*;
 use crate::sse::{close_truncated_json, SseReader};
+use crate::utf8::Utf8Stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -355,6 +356,7 @@ impl Provider for AnthropicProvider {
             let mut stream = resp.bytes_stream();
             let mut reader = SseReader::new();
             let mut state = AnthropicStreamState::new();
+            let mut utf8 = Utf8Stream::new();
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => {
@@ -369,7 +371,7 @@ impl Provider for AnthropicProvider {
                                 return;
                             }
                             Some(Ok(bytes)) => {
-                                let s = String::from_utf8_lossy(&bytes).to_string();
+                                let s = utf8.push(&bytes);
                                 for (ev_name, data) in reader.feed(&s) {
                                     for ev in state.feed_event(&ev_name, &data) {
                                         if tx.send(Ok(ev)).await.is_err() {
@@ -382,8 +384,15 @@ impl Provider for AnthropicProvider {
                     }
                 }
             }
-            if let Some((n, d)) = reader.flush() {
-                for ev in state.feed_event(&n, &d) {
+            // Flush any bytes still held by the incremental UTF-8 decoder, then
+            // any trailing SSE frame that was not terminated by a blank line.
+            let tail = utf8.finish();
+            let mut frames = reader.feed(&tail);
+            if let Some(frame) = reader.flush() {
+                frames.push(frame);
+            }
+            for (ev_name, data) in frames {
+                for ev in state.feed_event(&ev_name, &data) {
                     let _ = tx.send(Ok(ev)).await;
                 }
             }

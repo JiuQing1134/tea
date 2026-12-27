@@ -86,9 +86,11 @@ impl Tool for TodoTool {
                     format!("at most one todo can be in_progress (got {in_progress})"),
                 );
             }
-            *ctx.todos.lock().unwrap() = items;
+            // Recover from a poisoned lock instead of panicking: a previous panic while
+            // holding the list must not take the todo tool down permanently.
+            *ctx.todos.lock().unwrap_or_else(|e| e.into_inner()) = items;
         }
-        let items = ctx.todos.lock().unwrap().clone();
+        let items = ctx.todos.lock().unwrap_or_else(|e| e.into_inner()).clone();
         ToolResult::ok(&call.id, render(&items))
     }
 }
@@ -129,5 +131,27 @@ mod tests {
         // Existing list unchanged after invalid update.
         let r = TodoTool.execute(&read, &ctx).await;
         assert!(r.preview.contains("write fix"));
+    }
+
+    #[tokio::test]
+    async fn poisoned_mutex_does_not_panic() {
+        let dir = std::env::temp_dir().join(format!("tessera_todo_poison_test_{}", std::process::id()));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let todos = ctx.todos.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = todos.lock().unwrap();
+            panic!("poison the todo mutex");
+        })
+        .join();
+        assert!(ctx.todos.is_poisoned());
+
+        let call = ToolCall {
+            id: "p1".into(),
+            name: "todo".into(),
+            arguments: json!({"todos": [{"content": "still works", "status": "pending"}]}),
+        };
+        let r = TodoTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, tessera_protocol::ToolStatus::Ok);
+        assert!(r.preview.contains("[ ] still works"));
     }
 }

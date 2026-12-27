@@ -94,14 +94,7 @@ impl EventLog {
     pub fn mark_orphans_unknown(&mut self) -> Vec<String> {
         let orphans = self.orphan_calls();
         for id in &orphans {
-            self.emit(
-                "tool/result",
-                serde_json::json!({
-                    "call_id": id,
-                    "status": "unknown",
-                    "preview": "no tool result recorded before crash; outcome unknown (do not assume success)"
-                }),
-            );
+            self.emit("tool/result", unknown_tool_result(id));
         }
         orphans
     }
@@ -158,19 +151,92 @@ impl EventLog {
     }
 }
 
+/// Preview text used for synthetic `tool/result` events that stand in for a
+/// tool call whose real result was never recorded (crash, hard budget stop, or
+/// a fork/rewind cut inside a tool-call/result pair).
+pub const UNKNOWN_RESULT_PREVIEW: &str =
+    "no tool result recorded before crash; outcome unknown (do not assume success)";
+
+/// Payload of a synthetic `unknown` `tool/result` event. Shared by
+/// [`EventLog::mark_orphans_unknown`] and `tessera_session::fork_events` so
+/// both write the exact same event shape.
+pub fn unknown_tool_result(call_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "call_id": call_id,
+        "status": "unknown",
+        "preview": UNKNOWN_RESULT_PREVIEW,
+    })
+}
+
+/// Tool call ids in `events` that never received a `tool/result`, in call
+/// order.
+///
+/// A call is recognised from both `tool/call` events and the `tool_call`
+/// blocks of `message/assistant` events. The kernel writes `message/assistant`
+/// (carrying the tool_calls) before `tool/call` and `tool/result`, so a crash
+/// between them — or a hard stop before `tool/call` is emitted (budget) —
+/// leaves the assistant block without a result. (Alternative considered:
+/// emit `tool/call` before/with the assistant message; rejected because it
+/// would change the event order renderers/eval rely on and would not cover a
+/// fork/rewind cut inside the pair.)
+///
+/// A `context/snapshot` replaces the projected history: calls/results before
+/// it no longer belong to the model-facing conversation, so the scan restarts
+/// from the snapshot's own messages.
 pub fn orphan_calls(events: &[Event]) -> Vec<String> {
     let mut called: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut resulted: std::collections::HashSet<String> = std::collections::HashSet::new();
     for e in events {
         match e.kind.as_str() {
+            "message/assistant" => {
+                if let Some(blocks) = e.data.get("blocks").and_then(|v| v.as_array()) {
+                    for b in blocks {
+                        if b.get("type").and_then(|v| v.as_str()) == Some("tool_call") {
+                            if let Some(id) = b.get("id").and_then(|v| v.as_str()) {
+                                if seen.insert(id.to_string()) {
+                                    called.push(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "tool/call" => {
                 if let Some(id) = e.data.get("call_id").and_then(|v| v.as_str()) {
-                    called.push(id.to_string());
+                    if seen.insert(id.to_string()) {
+                        called.push(id.to_string());
+                    }
                 }
             }
             "tool/result" => {
                 if let Some(id) = e.data.get("call_id").and_then(|v| v.as_str()) {
                     resulted.insert(id.to_string());
+                }
+            }
+            "context/snapshot" => {
+                called.clear();
+                seen.clear();
+                resulted.clear();
+                if let Some(msgs) = e.data.get("messages").and_then(|v| v.as_array()) {
+                    for m in msgs {
+                        let Ok(msg) = serde_json::from_value::<crate::Message>(m.clone()) else {
+                            continue;
+                        };
+                        for b in msg.content {
+                            match b {
+                                crate::Block::ToolCall { id, .. } => {
+                                    if seen.insert(id.clone()) {
+                                        called.push(id);
+                                    }
+                                }
+                                crate::Block::ToolResult { call_id, .. } => {
+                                    resulted.insert(call_id);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -227,5 +293,60 @@ mod tests {
         let again = EventLog::replay(&path).unwrap();
         assert_eq!(again.len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_calls_detects_assistant_tool_calls_without_results() {
+        let mut log = EventLog::new("ses_orphan_blocks");
+        // Crash between message/assistant and tool/call: no tool/call event at all.
+        log.emit(
+            "message/assistant",
+            serde_json::json!({
+                "blocks": [
+                    {"type": "text", "text": "running"},
+                    {"type": "tool_call", "id": "c1", "name": "shell", "arguments": {"command": "echo hi"}}
+                ]
+            }),
+        );
+        assert_eq!(log.orphan_calls(), vec!["c1".to_string()]);
+        // `tool/call` for the same id must not duplicate the orphan.
+        log.emit("tool/call", serde_json::json!({"call_id": "c1", "name": "shell", "args": {}}));
+        log.emit("tool/call", serde_json::json!({"call_id": "c2", "name": "shell", "args": {}}));
+        assert_eq!(log.orphan_calls(), vec!["c1".to_string(), "c2".to_string()]);
+        // Marking appends one unknown result per orphan with the shared shape.
+        let marked = log.mark_orphans_unknown();
+        assert_eq!(marked, vec!["c1".to_string(), "c2".to_string()]);
+        assert!(log.orphan_calls().is_empty());
+        let last = log.events().last().unwrap();
+        assert_eq!(last.kind, "tool/result");
+        assert_eq!(last.data["status"], "unknown");
+        assert_eq!(last.data["preview"], UNKNOWN_RESULT_PREVIEW);
+
+        // A partial result only leaves the remaining call orphaned.
+        log.emit(
+            "message/assistant",
+            serde_json::json!({
+                "blocks": [
+                    {"type": "tool_call", "id": "c3", "name": "read", "arguments": {}},
+                    {"type": "tool_call", "id": "c4", "name": "read", "arguments": {}}
+                ]
+            }),
+        );
+        log.emit("tool/result", serde_json::json!({"call_id": "c3", "status": "ok"}));
+        assert_eq!(log.orphan_calls(), vec!["c4".to_string()]);
+
+        // A context/snapshot supersedes earlier calls: pre-snapshot orphans are
+        // dropped, while dangling calls inside the snapshot itself are seen.
+        let snapshot = vec![crate::Message {
+            role: crate::Role::Assistant,
+            content: vec![crate::Block::ToolCall {
+                id: "snap1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+            }],
+            usage: None,
+        }];
+        log.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "manual"}));
+        assert_eq!(log.orphan_calls(), vec!["snap1".to_string()]);
     }
 }

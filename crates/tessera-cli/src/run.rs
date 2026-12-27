@@ -496,6 +496,33 @@ pub(crate) fn subagent_config(eff: &tessera_config::EffectiveConfig) -> Option<t
     })
 }
 
+/// Replay an existing session log for resume: repair dangling tool calls
+/// (assistant `tool_call` blocks / `tool/call` events with no recorded
+/// `tool/result` — crash, hard budget stop, older logs) by appending explicit
+/// `unknown` results, then record `session/resumed`. Mirrors the RPC/TUI
+/// resume paths so headless `tessera run --resume` is repaired too.
+fn replay_resumed_log(
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+    model: &str,
+    provider: &str,
+    transport: &str,
+) -> anyhow::Result<EventLog> {
+    let mut log = EventLog::replay(path)?;
+    let orphans = log.mark_orphans_unknown();
+    log.emit(
+        "session/resumed",
+        serde_json::json!({
+            "cwd": cwd.display().to_string(),
+            "model": model,
+            "provider": provider,
+            "transport": transport,
+            "recovered_orphan_calls": orphans,
+        }),
+    );
+    Ok(log)
+}
+
 pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     let cwd = match args.cwd.clone() {
         Some(c) => c,
@@ -535,7 +562,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     };
     let (log, history) = match &resumed_path {
         Some(path) => {
-            let log = EventLog::replay(path)?;
+            let log = replay_resumed_log(path, &cwd, &cfg.model, &cfg.provider, "headless")?;
             let state = tessera_session::resume_state(log.events());
             let history = state.messages.clone();
             (log, Some(history))
@@ -2522,6 +2549,63 @@ mod tests {
         assert_eq!(mcps.len(), 1, "{mcps:?}");
         assert_eq!(mcps[0].name, "pfake");
         assert_eq!(mcps[0].command, "user-pfake");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_resume_repairs_orphaned_tool_calls() {
+        let root = std::env::temp_dir().join(format!("tessera_cli_resume_orphan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let path = root.join("events.jsonl");
+        {
+            let mut log = EventLog::with_file("ses_orphan", &path).unwrap();
+            log.emit(
+                "session/created",
+                serde_json::json!({"cwd": ws.display().to_string(), "model": "mock", "provider": "mock"}),
+            );
+            log.emit("message/user", serde_json::json!({"content": "run a command"}));
+            // Crash right after the assistant message: no tool/call, no tool/result.
+            log.emit(
+                "message/assistant",
+                serde_json::json!({
+                    "blocks": [
+                        {"type": "text", "text": "running"},
+                        {"type": "tool_call", "id": "c1", "name": "shell", "arguments": {"command": "echo hi"}}
+                    ]
+                }),
+            );
+        }
+        assert_eq!(EventLog::replay(&path).unwrap().orphan_calls(), vec!["c1".to_string()]);
+
+        let log = replay_resumed_log(&path, &ws, "mock", "mock", "headless").unwrap();
+        assert!(log.orphan_calls().is_empty(), "resume must repair orphaned tool calls");
+        let repaired: Vec<_> = log.events().iter().filter(|e| e.kind == "tool/result").collect();
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].data["call_id"], "c1");
+        assert_eq!(repaired[0].data["status"], "unknown");
+        let resumed = log
+            .events()
+            .iter()
+            .find(|e| e.kind == "session/resumed")
+            .expect("session/resumed event");
+        assert_eq!(resumed.data["transport"], "headless");
+        assert_eq!(resumed.data["recovered_orphan_calls"], serde_json::json!(["c1"]));
+
+        // Projected history is protocol-valid: the assistant tool_call is
+        // followed by a matching (error) tool result block.
+        let msgs = tessera_session::resume_state(log.events()).messages;
+        assert_eq!(msgs.len(), 3, "{msgs:?}");
+        match &msgs[2].content[0] {
+            tessera_protocol::Block::ToolResult { call_id, is_error, .. } => {
+                assert_eq!(call_id, "c1");
+                assert!(*is_error);
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        // The repair was persisted: replaying again finds no orphans left.
+        assert!(EventLog::replay(&path).unwrap().orphan_calls().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
