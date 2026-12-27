@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tessera_host::sidecar::{self, RpcStartOptions};
 use tessera_host::{fsops, office_view, providers};
@@ -23,37 +23,60 @@ use crate::settings::{self, UiSettings};
 use crate::state::{ChatState, Connection};
 use crate::theme::{Palette, ThemeId};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SidePanel {
-    Chats,
-    Search,
-    Changes,
-    Files,
-    Debug,
+/// The four views of the left sidebar's "extensions / workspace" area, shown as tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LeftView {
+    #[default]
     Skills,
-    Prompts,
     Plugins,
+    Files,
+    Changes,
 }
 
-impl SidePanel {
-    pub fn title_key(self) -> &'static str {
+impl LeftView {
+    pub fn key(self) -> &'static str {
         match self {
-            SidePanel::Chats => "Chats",
-            SidePanel::Search => "Search",
-            SidePanel::Changes => "Changes",
-            SidePanel::Files => "Files",
-            SidePanel::Debug => "Debug",
-            SidePanel::Skills => "Skills",
-            SidePanel::Prompts => "Prompts",
-            SidePanel::Plugins => "Plugins",
+            LeftView::Skills => "skills",
+            LeftView::Plugins => "plugins",
+            LeftView::Files => "files",
+            LeftView::Changes => "changes",
+        }
+    }
+    pub fn from_key(s: &str) -> LeftView {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plugins" => LeftView::Plugins,
+            "files" => LeftView::Files,
+            "changes" => LeftView::Changes,
+            _ => LeftView::Skills,
+        }
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            LeftView::Skills => "Skills",
+            LeftView::Plugins => "Plugins",
+            LeftView::Files => "Files",
+            LeftView::Changes => "Changes",
         }
     }
 }
 
+/// Tabs of the right sidebar. Debug is the default (the right sidebar is the debugging panel;
+/// Items and Activity share the same column as secondary tabs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RightTab {
+    Debug,
     Items,
     Activity,
+}
+
+impl RightTab {
+    pub fn label_key(self) -> &'static str {
+        match self {
+            RightTab::Debug => "Debug",
+            RightTab::Items => "Items",
+            RightTab::Activity => "Activity",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +91,7 @@ pub enum SettingsPage {
     Home,
     Appearance,
     Providers,
+    Prompts,
     SessionDefaults,
     Trust,
     About,
@@ -107,13 +131,24 @@ pub struct FileBuf {
     pub jump: Option<(usize, usize)>,
 }
 
-/// Unified sidebar search: one query, four background parts (files, symbols, text
-/// content, past sessions) merged in the UI in priority order.
+/// Title-bar global search state: one query, four background parts (files, symbols, text
+/// content, past sessions) merged in the dropdown in priority order.
 #[derive(Default)]
 pub struct SearchState {
     pub query: String,
-    /// Request keyboard focus for the search box on the next frame (used when the panel opens).
+    /// Request keyboard focus for the title-bar search box on the next frame.
     pub focus: bool,
+    /// Index of the keyboard-selected row in the flattened dropdown hit list.
+    pub active: usize,
+    /// Set when the user dismissed the dropdown (Esc / opened a result); cleared on typing.
+    pub hide_dropdown: bool,
+    /// Scroll the active row into view on the next dropdown frame (keyboard navigation).
+    pub scroll_active: bool,
+    /// Screen rects recorded by the dropdown each frame (title-bar box + dropdown panel).
+    pub anchor: Option<egui::Rect>,
+    pub dropdown: Option<egui::Rect>,
+    /// egui id of the title-bar search TextEdit (to surrender focus after opening a hit).
+    pub box_id: Option<egui::Id>,
     pub file_results: Vec<Value>,
     pub symbol_results: Vec<Value>,
     pub session_results: Vec<Value>,
@@ -128,23 +163,6 @@ pub struct SearchState {
     pub seq: u64,
     pub last_change: Option<Instant>,
     pub pending: bool,
-}
-
-#[derive(Default)]
-pub struct QuickState {
-    pub open: bool,
-    pub symbols_only: bool,
-    pub query: String,
-    pub active: usize,
-    pub files: Vec<Value>,
-    pub symbols: Vec<Value>,
-    pub error: Option<String>,
-    pub indexed: Option<u64>,
-    pub loading: bool,
-    pub seq: u64,
-    pub last_change: Option<Instant>,
-    pub pending: bool,
-    pub focus: bool,
 }
 
 #[derive(Default)]
@@ -319,7 +337,7 @@ pub struct NativeApp {
     pub right_open: bool,
     pub side_w: f32,
     pub right_w: f32,
-    pub panel: SidePanel,
+    pub left_view: LeftView,
     pub right_tab: RightTab,
     pub activity_tab: ActivityTab,
     pub settings_open: bool,
@@ -358,9 +376,8 @@ pub struct NativeApp {
     pub trust_error: Option<String>,
     pub balance: Option<Value>,
     pub balance_loading: bool,
-    // search / quick open / changes
+    // title-bar search / changes
     pub search: SearchState,
-    pub quick: QuickState,
     pub changes: ChangesState,
     pub file_index: Option<(PathBuf, Arc<SharedIndex>)>,
     pub symbol_index: Option<(PathBuf, Arc<SharedSymbolIndex>)>,
@@ -398,8 +415,6 @@ pub struct NativeApp {
     pub debug_expr: String,
     pub debug_watch_input: String,
     pub debug_frame: i64,
-    /// Screen rect of the title-bar "New chat" pill (for tests / hit checks).
-    pub new_chat_rect: Option<egui::Rect>,
     // popup anchors (per-frame screen rects)
     pub model_anchor: Option<egui::Rect>,
     pub model_popup_rect: Option<egui::Rect>,
@@ -429,13 +444,22 @@ impl NativeApp {
     pub fn with_ctx(ctx: &egui::Context) -> Self {
         crate::fonts::install(ctx);
         let cfg_dir = settings::config_dir();
-        let settings = UiSettings::load(&cfg_dir);
+        let mut settings = UiSettings::load(&cfg_dir);
+        // Layout migration (round 26): the right sidebar became the debugging panel and is
+        // open by default; existing configs (layout_version < 2) are migrated once.
+        if settings.layout_version < 2 {
+            settings.layout_version = 2;
+            settings.right_open = true;
+            settings.right_w = Some(settings.right_w.unwrap_or(300.0).clamp(240.0, 460.0));
+            let _ = settings.save(&cfg_dir);
+        }
         let theme = ThemeId::from_id(&settings.theme);
         i18n::set_lang(i18n::detect_lang(&settings.lang));
         theme.palette().install(ctx);
         let (tx, rx) = channel();
         let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 360.0);
-        let right_w = settings.right_w.unwrap_or(280.0).clamp(220.0, 420.0);
+        let right_w = settings.right_w.unwrap_or(300.0).clamp(240.0, 460.0);
+        let left_view = LeftView::from_key(&settings.left_view);
         let mut app = Self {
             theme,
             theme_applied: Some(theme),
@@ -443,8 +467,8 @@ impl NativeApp {
             right_open: settings.right_open,
             side_w,
             right_w,
-            panel: SidePanel::Chats,
-            right_tab: RightTab::Items,
+            left_view,
+            right_tab: RightTab::Debug,
             activity_tab: ActivityTab::Problems,
             settings_open: false,
             settings_page: SettingsPage::Home,
@@ -477,7 +501,6 @@ impl NativeApp {
             balance: None,
             balance_loading: false,
             search: SearchState::default(),
-            quick: QuickState::default(),
             changes: ChangesState { scope: "working".into(), ..Default::default() },
             file_index: None,
             symbol_index: None,
@@ -511,7 +534,6 @@ impl NativeApp {
             debug_expr: String::new(),
             debug_watch_input: String::new(),
             debug_frame: 0,
-            new_chat_rect: None,
             model_anchor: None,
             model_popup_rect: None,
             ws_anchor: None,
@@ -548,6 +570,12 @@ impl NativeApp {
         if !last.is_empty() && Path::new(&last).is_dir() {
             app.set_workspace(last, ctx);
         }
+        // Load the data for whichever left-sidebar tab is active on startup.
+        match app.left_view {
+            LeftView::Skills => app.load_skills(ctx),
+            LeftView::Plugins => app.load_plugins(ctx),
+            _ => {}
+        }
         app
     }
 
@@ -570,6 +598,7 @@ impl NativeApp {
         self.settings.right_open = self.right_open;
         self.settings.side_w = Some(self.side_w);
         self.settings.right_w = Some(self.right_w);
+        self.settings.left_view = self.left_view.key().to_string();
         self.settings.theme = self.theme.id().to_string();
         self.settings.debug_program = self.debug_program.clone();
         self.settings.debug_args = self.debug_args.clone();
@@ -1163,7 +1192,6 @@ impl NativeApp {
         self.state.session = None;
         self.state.connection = Connection::Disconnected;
         self.active_tab = "agent".into();
-        self.right_tab = RightTab::Items;
     }
 
     /// Returns true when the text was accepted (and the composer can be cleared).
@@ -1599,24 +1627,6 @@ impl NativeApp {
                     }
                 }
             }
-            CliResult::QuickSearch { seq, files, symbols, indexed, error } => {
-                self.quick.loading = false;
-                if self.quick.open && self.quick.seq == seq {
-                    if let Some(f) = files {
-                        self.quick.files = f;
-                    }
-                    if let Some(s) = symbols {
-                        self.quick.symbols = s;
-                    }
-                    if let Some(i) = indexed {
-                        self.quick.indexed = Some(i);
-                        self.search.indexed = Some(i);
-                    }
-                    self.quick.error = error;
-                    let n = self.quick.files.len() + self.quick.symbols.len();
-                    self.quick.active = if n == 0 { 0 } else { self.quick.active.min(n - 1) };
-                }
-            }
             CliResult::FileSearch { seq, query, result } => {
                 // Part of the unified Search panel (Quick Open uses `QuickSearch`).
                 // Stale responses (a newer query was typed) are dropped completely.
@@ -1740,58 +1750,7 @@ impl NativeApp {
         idx
     }
 
-    pub fn run_quick_search(&mut self, ctx: &egui::Context) {
-        let Some(root) = self.root_path.clone() else { return };
-        let q = self.quick.query.trim().to_string();
-        let at_prefix = q.starts_with('@');
-        let stripped = if at_prefix { q[1..].trim().to_string() } else { q.clone() };
-        let symbols_only = self.quick.symbols_only || at_prefix;
-        self.quick.seq += 1;
-        let seq = self.quick.seq;
-        self.quick.loading = true;
-        let want_files = !symbols_only;
-        let min_symbols = if symbols_only { 1 } else { 2 };
-        let want_symbols = stripped.chars().count() >= min_symbols;
-        if !want_files {
-            self.quick.files.clear();
-        }
-        if !want_symbols {
-            self.quick.symbols.clear();
-        }
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        let fidx = if want_files { Some(self.ensure_file_index(&root)) } else { None };
-        let sidx = if want_symbols { Some(self.ensure_symbol_index(&root)) } else { None };
-        rpc::spawn_work(&ctx, tx, move || {
-            let mut indexed: Option<u64> = None;
-            let files = fidx.map(|idx| {
-                let (fs, n) = idx.search(&q, 80);
-                indexed = Some(n as u64);
-                fs.iter().map(|m| json!({"path": m.path, "score": m.score, "indices": m.matched_indices})).collect::<Vec<Value>>()
-            });
-            let symbols = sidx.map(|idx| {
-                let (ss, n) = idx.search(&stripped, 40);
-                if indexed.is_none() {
-                    indexed = Some(n as u64);
-                }
-                ss.iter().map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col})).collect::<Vec<Value>>()
-            });
-            CliResult::QuickSearch { seq, files, symbols, indexed, error: None }
-        });
-    }
-
-    pub fn open_quick(&mut self, open: bool, symbols_only: bool) {
-        self.quick.open = open;
-        if open {
-            self.quick.symbols_only = symbols_only;
-            self.quick.active = 0;
-            self.quick.focus = true;
-            self.quick.last_change = Some(Instant::now() - Duration::from_secs(1));
-            self.quick.pending = true;
-        }
-    }
-
-    /// One background part of the unified search finished: clear `loading` once all
+    /// One background part of the global search finished: clear `loading` once all
     /// four parts for the current query have reported.
     fn finish_search_part(&mut self) {
         self.search.pending_parts = self.search.pending_parts.saturating_sub(1);

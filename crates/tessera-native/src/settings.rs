@@ -59,6 +59,11 @@ pub struct UiSettings {
     pub context_window: String,
     pub active_profile_id: Option<String>,
     pub prompts: Vec<PromptItem>,
+    /// Selected left-sidebar tab (`skills` / `plugins` / `files` / `changes`).
+    pub left_view: String,
+    /// Persisted layout generation; < 2 triggers the round-26 migration (right sidebar
+    /// = Debug, open by default).
+    pub layout_version: u32,
     /// Titles of settings cards collapsed by the user (remembered on this device).
     pub collapsed_sections: Vec<String>,
     /// Whether the sessions list in the left sidebar is collapsed to its header.
@@ -78,9 +83,9 @@ impl Default for UiSettings {
             theme: "light".into(),
             lang: String::new(),
             sidebar_open: true,
-            right_open: false,
+            right_open: true,
             side_w: None,
-            right_w: None,
+            right_w: Some(300.0),
             recent_workspaces: Vec::new(),
             last_workspace: String::new(),
             provider: "mock".into(),
@@ -92,6 +97,8 @@ impl Default for UiSettings {
             context_window: String::new(),
             active_profile_id: None,
             prompts: Vec::new(),
+            left_view: "skills".into(),
+            layout_version: 2,
             collapsed_sections: Vec::new(),
             sessions_collapsed: false,
             debug_program: String::new(),

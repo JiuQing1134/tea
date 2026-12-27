@@ -1,25 +1,26 @@
-//! UI rendering for the native Tessera app: self-drawn title bar (brand, New chat pill,
-//! command center, layout toggles, window controls), Goose-style single-column sidebar
-//! (navigation + bottom-anchored Chats section), chat / editor / terminal main area,
-//! right panel, settings hub, Quick Open palette and modals.
+//! UI rendering for the native Tessera app: self-drawn title bar (brand, embedded global
+//! search box with its results dropdown, layout toggles, window controls), left sidebar
+//! (extension-center tabs: Skills / Plugins / Files / Changes + bottom chat history with
+//! its New chat "+"), chat / editor / terminal main area, right sidebar (Debug panel by
+//! default, plus Items / Activity and the terminal dock), settings hub (incl. Prompts) and modals.
 
 pub mod chat;
 pub mod debug;
 pub mod editor;
 pub mod overlays;
-pub mod quick;
 pub mod right;
 pub mod settings;
 pub mod sidebar;
 pub mod titlebar;
+pub mod title_search;
 
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Key, Modifiers, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
+    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Key, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui,
     UiBuilder, Vec2,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::app::{NativeApp, SidePanel};
+use crate::app::NativeApp;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
@@ -198,13 +199,8 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
     }
-    // Debounced background searches (45 ms after the last keystroke).
-    let quick_due = app.quick.open && app.quick.pending && app.quick.last_change.map(|t| t.elapsed() >= Duration::from_millis(45)).unwrap_or(true);
-    if quick_due {
-        app.quick.pending = false;
-        app.run_quick_search(ctx);
-    }
-    let search_due = app.search.pending && app.search.last_change.map(|t| t.elapsed() >= Duration::from_millis(120)).unwrap_or(true);
+    // Debounced title-bar search (runs 100 ms after the last keystroke).
+    let search_due = app.search.pending && app.search.last_change.map(|t| t.elapsed() >= Duration::from_millis(100)).unwrap_or(true);
     if search_due {
         app.search.pending = false;
         app.run_search(ctx);
@@ -214,7 +210,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
         app.changes.pending = false;
         app.refresh_changes(ctx);
     }
-    if app.quick.open || app.search.pending || app.changes.pending {
+    if app.search.pending || app.changes.pending {
         ctx.request_repaint_after(Duration::from_millis(45));
     }
 
@@ -235,10 +231,20 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 
     overlays::draw(app, ctx);
     settings::draw(app, ctx);
-    quick::draw(app, ctx);
     overlays::draw_approval_modal(app, ctx);
     window_edges(ctx);
 
+    // Clicking outside the title-bar search box / its dropdown dismisses the dropdown.
+    if !app.search.hide_dropdown {
+        if let (Some(box_rect), Some(dd)) = (app.search.anchor, app.search.dropdown) {
+            let click = ctx.input(|i| i.pointer.any_click().then(|| i.pointer.latest_pos()).flatten());
+            if let Some(p) = click {
+                if !box_rect.expand(2.0).contains(p) && !dd.contains(p) {
+                    app.search.hide_dropdown = true;
+                }
+            }
+        }
+    }
 }
 
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
@@ -266,14 +272,10 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         )
     });
     if escape {
-        if app.quick.open {
-            app.quick.open = false;
-        } else {
-            app.model_popup = false;
-            app.ws_popup = false;
-            app.ctx_popup = false;
-            app.session_menu = None;
-        }
+        app.model_popup = false;
+        app.ws_popup = false;
+        app.ctx_popup = false;
+        app.session_menu = None;
     }
     if modal_open {
         return;
@@ -288,15 +290,11 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             app.refresh_trust();
         }
     }
-    if quick {
-        let open = !app.quick.open || app.quick.symbols_only;
-        app.open_quick(open, false);
-    }
-    if quick_sym {
-        app.open_quick(true, true);
-    }
-    if find_files {
-        sidebar::open_panel(app, SidePanel::Search, ctx);
+    // Ctrl+P (go to file), Ctrl+Shift+O (go to symbol) and Ctrl+Shift+F (find) all focus
+    // the global search box embedded in the title bar.
+    if quick || quick_sym || find_files {
+        app.search.focus = true;
+        app.search.hide_dropdown = false;
     }
     if problems {
         toggle_problems(app);
@@ -366,7 +364,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     let narrow = body.width() < 860.0;
     let avail = body.width();
     let side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - 380.0).max(184.0)) } else { 0.0 };
-    let right_w = if app.right_open { app.right_w.clamp(220.0, 420.0).min((avail - side_w - 380.0).max(220.0)) } else { 0.0 };
+    let right_w = if app.right_open { app.right_w.clamp(240.0, 460.0).min((avail - side_w - 380.0).max(240.0)) } else { 0.0 };
     let mut main_left = body.min.x;
     let mut main_right = body.max.x;
 
@@ -405,10 +403,10 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
                 ui.painter().rect_filled(Rect::from_min_max(pos2(rz.center().x - 0.5, rz.top()), pos2(rz.center().x + 0.5, rz.bottom())), 0, pal.primary);
             }
             if resp.dragged() {
-                app.right_w = (app.right_w - resp.drag_delta().x).clamp(220.0, 420.0);
+                app.right_w = (app.right_w - resp.drag_delta().x).clamp(240.0, 460.0);
             }
             if resp.double_clicked() {
-                app.right_w = 280.0;
+                app.right_w = 300.0;
             }
             if resp.drag_stopped() {
                 app.save_settings();
@@ -437,7 +435,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
             });
         }
         if app.right_open {
-            let w = app.right_w.clamp(220.0, 380.0).min(body.width() - 20.0).max(200.0);
+            let w = app.right_w.clamp(240.0, 420.0).min(body.width() - 20.0).max(220.0);
             let rr = Rect::from_min_max(pos2(body.max.x - w, body.min.y), body.max);
             ui.painter().rect_filled(rr.expand2(vec2(16.0, 0.0)), 0, Color32::from_black_alpha(24));
             ui.scope_builder(UiBuilder::new().max_rect(rr), |ui| {
@@ -527,25 +525,4 @@ fn window_edges(ctx: &egui::Context) {
     if pressed {
         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
     }
-}
-
-/// A text field with the app's rounded, bordered look (uses egui's TextEdit inside a frame).
-pub fn field_frame(pal: &Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(pal.surface_2)
-        .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(8, 5))
-}
-
-pub fn outline(ui: &Ui, rect: Rect, _pal: &Palette, color: Color32) {
-    ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, color), StrokeKind::Inside);
-}
-
-pub fn mono(text: &str, size: f32, color: Color32) -> RichText {
-    RichText::new(text).font(FontId::monospace(size)).color(color)
-}
-
-pub fn grow_text(ui: &mut Ui, text: &str, size: f32, color: Color32) {
-    ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).wrap());
 }

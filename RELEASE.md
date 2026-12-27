@@ -556,3 +556,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **i18n**：新增 12 条搜索 / 任务 / 终端 / 上下文提示词条（6 份词典各 928 键，键集合一致由测试校验）。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **440** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过、xtask 8 通过）；安装器位图肉眼检查 + 安装器可见页面截图核对（欢迎页 / 目录页 / 完成页）+ 静默安装冒烟；新界面截图核对（主界面 / 调试全高 / 统一搜索 / 主题纯色卡片 / Task 静态 Inbox / 工作区与上下文弹层 / 终端标签页与 dock）。
 - **未做 / 限制**：被移除菜单栏的专用 i18n 词条保留在词典中（未删除）；Linux / macOS 未真机验证。
+
+
+## 12. 第二十六轮：搜索移入标题栏 + 左侧扩展中心 + 右侧默认调试 + 提示词进设置 + 新建对话 `+`（2026-12-27）
+
+**用户需求**："我认为你可以把文件搜索这种移到标题栏，然后左边CS插件，然后右边侧边栏是调试。"；"提示词可以放到设置里面。"；"新建对话可以在那个对话的历史记录的旁边有一个加号点那个加号就是新建聊天"。选项确认：左侧栏 = **技能 + 插件（扩展中心）**；标题栏 = **内嵌搜索框**；右侧 = **默认显示调试**；左侧其它视图由助手自行分配（`文件 / 更改` 作为左侧标签行同级标签）。
+
+- **标题栏**（`ui/titlebar.rs`）：移除第 25 轮的「新建对话」胶囊和命令中心（工作区名 / Quick Open）；中间改为**内嵌全局搜索框**（放大镜 + 单行输入 + 占位「搜索文件、符号、内容…」，聚焦主色描边）；`Ctrl+P` / `Ctrl+Shift+F` / `Ctrl+Shift+O` 都只聚焦搜索框；Esc 清空并失焦。右侧 3 个布局开关 + 窗口按钮不变。
+- **标题栏搜索结果下拉**（新增 `ui/title_search.rs`；删除 `ui/quick.rs`、`QuickState`、`run_quick_search`、`CliResult::QuickSearch`）：一个查询并发四路（文件索引 / 符号索引 / 文本内容 / 历史会话，同 seq、`pending_parts` 计数）；下拉按 **文件（8）→ 符号（5）→ 内容（5）→ 会话（3）** 分组并显示数量；`↑/↓` 选择并居中滚动、Enter 打开（文件 / 跳行 / 恢复会话）、Esc 关闭、点击外部关闭；空态 `Searching…` / 错误 / `No matches`。
+- **修复下拉被截断**：`Area` 高度取上一帧内容，内部 `ScrollArea`（竖 `auto_shrink`）可用高度被上一帧锁死 → 文件之后才到的「内容 / 会话」分组永远看不见；现在按 `content_size.y.min(420)` 补齐高度并请求重绘。
+- **左侧栏**（`ui/sidebar.rs` 重写；`SidePanel` → `LeftView { Skills, Plugins, Files, Changes }`，持久化 `left_view`，默认 `skills`）：顶部 `◧ 折叠` + `↻ 刷新当前视图`；标签行 `技能 / 插件 / 文件 / 更改`；全高工具视图；底部 `对话 · N` 对话历史（`⌄/›` 折叠、`+` 新建对话、`↻` 刷新，展开约 30%、96–170px，会话行 `⋯` 菜单）；最底部 `⚙ 设置` / `● 本地`。删除 navigation 列表、`nav_row`、`open_panel`、`draw_prompts`、`draw_search`。
+- **右侧栏**（`ui/right.rs`；`RightTab { Debug, Items, Activity }`）：标签 `调试 / Items / Activity`，**默认 调试**；**默认打开**、默认宽 **300px**（可拖 240–460，双击复位 300）；`UiSettings { left_view, layout_version }`，`layout_version < 2` 一次性迁移为 `right_open = true` + `right_w = 300`；终端 dock 仍在右栏底部。
+- **设置 → 提示词**（`SettingsPage::Prompts`）：原侧栏提示词面板迁入——`+ 新建提示词`、模板卡片（使用 → 填入输入框并切回对话 / 编辑 / 删除）；设置分类栏 6 项（外观与语言 / 模型与 API / 提示词 / 新会话设置 / 工作区信任与配置 / Host、余额与当前会话）。
+- **新建对话**：左侧对话历史标题旁 `+`（悬停「新建对话」）→ `new_chat()`（切回对话并清空当前会话视图，不改右侧标签）。
+- **清理**：`chat.rs` 顶栏搜索按钮改为聚焦标题栏搜索框；删除死代码 `field_frame` / `outline` / `mono` / `grow_text`、`draw_terminal_dock`、`new_chat_rect`；i18n 新增 `Search files, symbols, content…`（6 份词典各 **929** 键，键集合一致由测试校验）。
+- **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **440** 通过 / 0 失败、`tessera-eval` 21/21、CLI 冒烟通过、`tessera-native` **22** 通过、xtask 8 通过）；debug 截图核对（标题栏搜索下拉 文件 1 + 内容 3 / 文件标签 / 设置 → 提示词 / 主界面）；`cargo xtask package-installer` 重建安装包 + 静默覆盖安装 `D:\Applications\Tessera` + 截图核对。
+- **未做 / 限制**：左侧 `文件 / 更改` 放标签行是助手自行分配；标题栏搜索只有下拉（无独立分页结果页）；Linux / macOS 未真机验证。

@@ -40,8 +40,6 @@ pub enum CliResult {
     PluginsChanged(Result<Value, String>),
     FetchModels { seq: u64, result: Result<Value, String> },
     FileSearch { seq: u64, query: String, result: Result<Value, String> },
-    /// Combined Quick Open result: files + symbols for one query (either may be None when not requested).
-    QuickSearch { seq: u64, files: Option<Vec<Value>>, symbols: Option<Vec<Value>>, indexed: Option<u64>, error: Option<String> },
     ContentSearch { seq: u64, query: String, result: Result<Value, String> },
     SymbolSearch { seq: u64, query: String, result: Result<Value, String> },
     SessionSearch { seq: u64, query: String, result: Result<Value, String> },

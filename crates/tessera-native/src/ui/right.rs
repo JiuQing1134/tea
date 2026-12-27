@@ -1,4 +1,6 @@
-//! Right sidebar (Items / Activity: Problems · Events · Output) and the terminal dock.
+//! Right sidebar — the debugging panel by default (Debug tab: DAP launch form, breakpoints,
+//! call stack, variables, evaluate, watch) with Items and Activity (Problems · Events ·
+//! Output) as secondary tabs, plus the terminal dock at the bottom.
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
@@ -51,11 +53,11 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
         ui.set_width(inner.width());
         ui.set_max_height(inner.height());
-        // Header tabs
+        // Header tabs: Debug (default) · Items · Activity
         ui.horizontal(|ui| {
-            for (tab, label) in [(RightTab::Items, "Items"), (RightTab::Activity, "Activity")] {
+            for tab in [RightTab::Debug, RightTab::Items, RightTab::Activity] {
                 let active = app.right_tab == tab;
-                if crate::ui::text_button(ui, pal, &t(label), if active { crate::ui::Btn::Soft } else { crate::ui::Btn::Subtle }, true).clicked() && !active {
+                if crate::ui::text_button(ui, pal, &t(tab.label_key()), if active { crate::ui::Btn::Soft } else { crate::ui::Btn::Subtle }, true).clicked() && !active {
                     app.right_tab = tab;
                     if tab == RightTab::Items {
                         app.refresh_orch();
@@ -71,8 +73,9 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         });
         ui.add_space(4.0);
         let h = ui.available_height().max(20.0);
-        egui::ScrollArea::vertical().id_salt(("right-body", app.right_tab == RightTab::Items)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("right-body", app.right_tab.label_key())).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
             match app.right_tab {
+                RightTab::Debug => crate::ui::debug::draw(app, ui, ctx),
                 RightTab::Items => draw_items(app, ui, ctx),
                 RightTab::Activity => draw_activity(app, ui, ctx),
             }
@@ -299,14 +302,6 @@ fn draw_activity(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 }
 
 // ------------------------------------------------------------------ terminal
-
-pub fn draw_terminal_dock(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
-    let pal = app.theme.palette();
-    let card = rect.shrink2(vec2(6.0, 4.0));
-    ui.painter().rect_filled(card, CornerRadius::same(crate::ui::R_XL), pal.surface_2);
-    ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-    draw_terminal(app, ui, card, ctx, true);
-}
 
 /// The terminal opened as a full main-area tab: a proper console page with a toolbar,
 /// the working directory, a large output area and a command field.

@@ -9,17 +9,16 @@
 //!
 //! What lives here (chosen for Tessera, not copied from another editor):
 //! - the green "Tea" brand tile;
-//! - a primary **New chat** pill (chat is the app's main action, reachable even when the
-//!   sidebar is collapsed or an editor tab is focused);
-//! - the centred **command center** (workspace name → Quick Open);
+//! - the centred **global search box** (file / symbol / content / session search with a
+//!   results dropdown; Ctrl+P or Ctrl+Shift+F focus it);
 //! - the layout toggles (right panel · terminal · sidebar) and the window controls.
-//! Everything else lives where it belongs: views and Settings in the sidebar, model /
-//! workspace / context in the composer, editing & debugging via their own shortcuts.
+//! Everything else lives where it belongs: extensions (skills/plugins), files, changes and
+//! the chat history (+ New chat) in the left sidebar, debugging in the right sidebar,
+//! prompts & settings in the Settings sheet, model / workspace / context in the composer.
 
-use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response, Sense, Stroke, Ui, ViewportCommand};
-use eframe::egui::Align2;
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder, ViewportCommand};
 
-use crate::app::{NativeApp, SidePanel};
+use crate::app::NativeApp;
 use crate::icons::{self, Icon};
 use crate::i18n::t;
 use crate::theme::Palette;
@@ -84,64 +83,98 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let brand_rect = Rect::from_min_size(pos2(brand_x, cy - 10.0), vec2(20.0, 20.0));
     icons::brand_tile(&painter, brand_rect.min, 20.0, pal);
 
-    // ---- left: primary "New chat" pill ----
-    let mut left_limit = brand_rect.right() + 12.0;
-    app.new_chat_rect = None;
-    {
-        let label = t("New chat");
-        let font = FontId::proportional(12.5);
-        let text_w = painter.layout_no_wrap(label.clone(), font.clone(), pal.titlebar_text).size().x;
-        let pill_h = 26.0_f32;
-        let pill_w = 10.0 + 15.0 + 6.0 + text_w + 12.0;
-        let r = Rect::from_min_size(pos2(brand_rect.right() + 10.0, cy - pill_h / 2.0), vec2(pill_w, pill_h));
-        // Only draw the pill when a usable command center still fits beside it.
-        if right_limit - r.right() >= 280.0 {
-            let resp = ui.interact(r, ui.id().with("title-new-chat"), Sense::click());
-            let fill = if resp.hovered() { pal.selected } else { pal.primary_soft };
-            let radius = CornerRadius::same((pill_h / 2.0) as u8);
-            painter.rect_filled(r, radius, fill);
-            painter.rect_stroke(r, radius, Stroke::new(1.0_f32, pal.primary_soft_2), egui::StrokeKind::Inside);
-            let fg = if resp.hovered() { pal.primary_ink } else { pal.primary_ink };
-            icons::draw(&painter, Rect::from_center_size(pos2(r.left() + 10.0 + 7.5, cy), vec2(15.0, 15.0)), Icon::ChatNew, fg);
-            painter.text(pos2(r.left() + 10.0 + 15.0 + 6.0, cy), Align2::LEFT_CENTER, label, font, fg);
-            let resp = resp.on_hover_text(t("New chat"));
-            if resp.clicked() {
-                app.new_chat();
-                app.panel = SidePanel::Chats;
-                app.sidebar_open = true;
-                app.settings_open = false;
-                app.settings.sessions_collapsed = false;
-                app.save_settings();
-            }
-            app.new_chat_rect = Some(r);
-            left_limit = r.right() + 12.0;
-        }
-    }
-
-    // ---- center: command center (workspace name → Quick Open), centred in the free space ----
-    let cc_w = (rect.width() * 0.36)
-        .clamp(220.0, 520.0)
+    // ---- center: embedded global search box (files / symbols / content / sessions) ----
+    let left_limit = brand_rect.right() + 12.0;
+    let cc_w = (rect.width() * 0.40)
+        .clamp(260.0, 560.0)
         .min((right_limit - left_limit - 24.0).max(0.0));
-    if cc_w >= 120.0 {
+    app.search.anchor = None;
+    if cc_w >= 160.0 {
         let center_x = (left_limit + right_limit) / 2.0;
         let cc_rect = Rect::from_center_size(pos2(center_x, cy), vec2(cc_w, 26.0));
         let cc = ui.interact(cc_rect, ui.id().with("cmd-center"), Sense::click());
-        let fill = if cc.hovered() { pal.command_center_hover } else { pal.command_center };
+        let box_focused = app.search.box_id.map(|id| ctx.memory(|m| m.has_focus(id))).unwrap_or(false);
+        let fill = if cc.hovered() || box_focused { pal.command_center_hover } else { pal.command_center };
         painter.rect_filled(cc_rect, CornerRadius::same(crate::ui::R_SM), fill);
         painter.rect_stroke(cc_rect, CornerRadius::same(crate::ui::R_SM), Stroke::new(1.0_f32, pal.command_center_border), egui::StrokeKind::Inside);
-        let ws = app.workspace_name();
-        let label = if ws.is_empty() { "Tessera".to_string() } else { ws };
+        app.search.anchor = Some(cc_rect);
         let text_col = if focused { pal.titlebar_text } else { pal.titlebar_muted };
-        let icon_col = pal.titlebar_muted;
-        let icon_rect = Rect::from_center_size(pos2(cc_rect.left() + 15.0, cy), vec2(12.5, 12.5));
-        icons::draw(&painter, icon_rect, Icon::Search, icon_col);
-        let galley = painter.layout(label.clone(), FontId::proportional(12.5), text_col, cc_w - 44.0);
-        let text_pos = pos2(cc_rect.left() + 27.0, cy - galley.size().y / 2.0);
-        painter.galley(text_pos, galley, text_col);
-        let cc = cc.on_hover_text(format!("{}  (Ctrl+P)", t("Quick Open")));
-        if cc.clicked() {
-            app.open_quick(true, false);
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(cc_rect.shrink2(vec2(9.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.spacing_mut().item_spacing.x = 6.0;
+        let (ir, _) = child.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
+        icons::draw(child.painter(), Rect::from_center_size(ir.center(), vec2(13.0, 13.0)), Icon::Search, pal.titlebar_muted);
+        let hint = t("Search files, symbols, content…");
+        let te = egui::TextEdit::singleline(&mut app.search.query)
+            .frame(false)
+            .hint_text(RichText::new(hint).color(pal.titlebar_muted).size(12.5))
+            .desired_width((cc_rect.width() - 48.0).max(40.0))
+            .font(FontId::proportional(12.5))
+            .text_color(text_col);
+        // A single-line TextEdit surrenders focus when Enter is pressed, so remember whether
+        // the search box was focused before this frame's widget ran (for Enter / ↑ / ↓ / Esc).
+        let focused_prev = app.search.box_id.map(|id| ctx.memory(|m| m.focused()) == Some(id)).unwrap_or(false);
+        let tresp = child.add(te);
+        app.search.box_id = Some(tresp.id);
+        if app.search.focus {
+            tresp.request_focus();
+            app.search.focus = false;
+            app.search.hide_dropdown = false;
+            app.search.active = 0;
         }
+        if cc.clicked() {
+            tresp.request_focus();
+            app.search.hide_dropdown = false;
+        }
+        if tresp.changed() {
+            app.search.pending = true;
+            app.search.last_change = Some(std::time::Instant::now());
+            app.search.active = 0;
+            app.search.hide_dropdown = false;
+        }
+        if tresp.has_focus() || focused_prev {
+            let (down, up, enter, esc) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            let rows = crate::ui::title_search::hits(app);
+            let n = rows.len();
+            if down && n > 0 {
+                app.search.active = (app.search.active + 1) % n;
+                app.search.scroll_active = true;
+                app.search.hide_dropdown = false;
+            }
+            if up && n > 0 {
+                app.search.active = if app.search.active == 0 { n - 1 } else { app.search.active - 1 };
+                app.search.scroll_active = true;
+                app.search.hide_dropdown = false;
+            }
+            if enter && n > 0 && !app.search.hide_dropdown {
+                if let Some(h) = rows.get(app.search.active.min(n - 1)).cloned() {
+                    crate::ui::title_search::open(app, &h, ctx);
+                }
+            }
+            if esc {
+                app.search.query.clear();
+                app.search.hide_dropdown = true;
+                app.search.pending = false;
+                app.search.loading = false;
+                app.search.pending_parts = 0;
+                app.search.file_results.clear();
+                app.search.symbol_results.clear();
+                app.search.content_results.clear();
+                app.search.session_results.clear();
+                tresp.surrender_focus();
+            }
+        }
+        crate::ui::title_search::draw(app, ctx, cc_rect, rect.bottom());
     }
 
     // ---- right: layout toggles + window controls ----

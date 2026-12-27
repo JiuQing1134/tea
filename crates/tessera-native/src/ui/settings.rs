@@ -1,10 +1,10 @@
 //! Settings hub overlay: category home + sub-pages (Appearance & language, Models &
-//! API provider profiles, New session settings, Workspace trust, Host/balance/session).
+//! API provider profiles, Prompts, New session settings, Workspace trust, Host/balance/session).
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{NativeApp, ProfileDraft, SettingsPage};
+use crate::app::{ComposerMode, NativeApp, ProfileDraft, PromptDraft, SettingsPage};
 use crate::icons::{self, Icon};
 use crate::i18n::{self, t, tv, Lang};
 use crate::theme::{Palette, ThemeId};
@@ -15,6 +15,7 @@ fn page_title(p: SettingsPage) -> &'static str {
         SettingsPage::Home => "Settings",
         SettingsPage::Appearance => "Appearance & language",
         SettingsPage::Providers => "Models & API",
+        SettingsPage::Prompts => "Prompts",
         SettingsPage::SessionDefaults => "New session settings",
         SettingsPage::Trust => "Workspace trust & configuration",
         SettingsPage::About => "Host, balance & session",
@@ -26,6 +27,7 @@ fn page_sub(p: SettingsPage) -> &'static str {
         SettingsPage::Home => "",
         SettingsPage::Appearance => "Theme palette and interface language",
         SettingsPage::Providers => "OpenAI-compatible and Anthropic endpoints with their API keys",
+        SettingsPage::Prompts => "Saved prompt templates — click one to insert it into the composer",
         SettingsPage::SessionDefaults => "Defaults applied when a new session starts",
         SettingsPage::Trust => "Workspace trust, project configuration and effective settings",
         SettingsPage::About => "Desktop host info, provider balance and the running session",
@@ -106,6 +108,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                         match page {
                             SettingsPage::Appearance => appearance(app, ui, ctx),
                             SettingsPage::Providers => providers(app, ui, ctx),
+                            SettingsPage::Prompts => prompts(app, ui),
                             SettingsPage::SessionDefaults => session_defaults(app, ui),
                             SettingsPage::Trust => trust(app, ui),
                             SettingsPage::About => about(app, ui, ctx),
@@ -134,9 +137,10 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
             app.settings_open = false;
         }
         ui.add_space(10.0);
-        let items: [(SettingsPage, Icon, &str); 5] = [
+        let items: [(SettingsPage, Icon, &str); 6] = [
             (SettingsPage::Appearance, Icon::Sparkle, "Appearance & language"),
             (SettingsPage::Providers, Icon::Settings, "Models & API"),
+            (SettingsPage::Prompts, Icon::Prompts, "Prompts"),
             (SettingsPage::SessionDefaults, Icon::Sliders, "New session settings"),
             (SettingsPage::Trust, Icon::Shield, "Workspace trust & configuration"),
             (SettingsPage::About, Icon::Info, "Host, balance & session"),
@@ -540,6 +544,66 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if save {
         app.save_profile_draft(ctx);
+    }
+}
+
+/// Prompt templates (moved here from the left sidebar): create / edit / delete reusable
+/// prompts and insert one into the composer with a click.
+fn prompts(app: &mut NativeApp, ui: &mut Ui) {
+    let pal = app.theme.palette();
+    ui.horizontal(|ui| {
+        if crate::ui::text_button(ui, pal, &format!("+ {}", t("New prompt")), Btn::Primary, true).clicked() {
+            app.prompt_draft = Some(PromptDraft { index: None, title: String::new(), text: String::new() });
+        }
+    });
+    ui.add_space(8.0);
+    if app.settings.prompts.is_empty() {
+        ui.label(RichText::new(t("No prompts yet. Save reusable prompts and click one to insert it into the composer.")).size(12.0).color(pal.muted));
+    }
+    let mut use_idx: Option<usize> = None;
+    let mut edit_idx: Option<usize> = None;
+    let mut del_idx: Option<usize> = None;
+    for (i, p) in app.settings.prompts.iter().enumerate() {
+        egui::Frame::new().fill(pal.surface_2).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(crate::ui::R_LG)).inner_margin(Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if p.title.is_empty() { t("(untitled)") } else { p.title.clone() }).size(13.0).color(pal.text).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::ui::icon_button(ui, pal, Icon::Trash, 22.0, false, t("Delete")).clicked() {
+                            del_idx = Some(i);
+                        }
+                        if crate::ui::icon_button(ui, pal, Icon::Edit, 22.0, false, t("Edit prompt")).clicked() {
+                            edit_idx = Some(i);
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&p.text, 220)).size(11.5).color(pal.muted)).wrap());
+                ui.add_space(4.0);
+                if crate::ui::text_button(ui, pal, &t("Use prompt"), Btn::Soft, true).clicked() {
+                    use_idx = Some(i);
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+    if let Some(i) = use_idx {
+        if let Some(p) = app.settings.prompts.get(i).cloned() {
+            app.composer_mode = ComposerMode::Chat;
+            app.composer_text = p.text;
+            app.composer_focus = true;
+            app.active_tab = "agent".into();
+            app.settings_open = false;
+        }
+    }
+    if let Some(i) = edit_idx {
+        if let Some(p) = app.settings.prompts.get(i).cloned() {
+            app.prompt_draft = Some(PromptDraft { index: Some(i), title: p.title, text: p.text });
+        }
+    }
+    if let Some(i) = del_idx {
+        app.settings.prompts.remove(i);
+        let _ = app.settings.save(&app.cfg_dir);
     }
 }
 

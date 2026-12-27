@@ -179,8 +179,8 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let r = Rect::from_center_size(pos2(rx - 13.0, cy), vec2(28.0, 28.0));
         let resp = ui.interact(r, ui.id().with("top-quick-open"), Sense::click());
         crate::ui::paint_icon_button(ui, pal, r, &resp, Icon::Search, false);
-        if resp.on_hover_text(t("Quick Open (Ctrl+P)")).clicked() {
-            app.open_quick(true, false);
+        if resp.on_hover_text(format!("{}  (Ctrl+P)", t("Search"))).clicked() {
+            app.search.focus = true;
         }
         rx -= 32.0;
     }

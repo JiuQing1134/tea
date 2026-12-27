@@ -89,41 +89,56 @@ fn headless_ui_flow() {
     let full = h.app.state.workspace.clone();
     assert!(full.is_empty(), "no workspace should be remembered in a fresh config dir");
 
-    // ---- title bar: sidebar toggle, terminal toggle (dock in right panel), right toggle ----
+    // ---- initial layout: right sidebar open with the Debug tab; left sidebar on Skills ----
     assert!(h.app.sidebar_open);
+    assert!(h.app.right_open, "the right sidebar (debugging) is open by default");
+    assert_eq!(h.app.right_tab, crate::app::RightTab::Debug, "the right sidebar defaults to the Debug tab");
+    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "the left sidebar defaults to the Skills tab");
+
+    // ---- title bar: sidebar toggle, terminal toggle (dock in right panel), right toggle ----
     h.click(1065.0, 17.5); // PanelLeft toggle
     assert!(!h.app.sidebar_open, "titlebar sidebar toggle collapses the sidebar");
     h.click(1065.0, 17.5);
     assert!(h.app.sidebar_open);
 
-    assert!(!h.app.terminal_open && !h.app.right_open);
     h.click(1095.0, 17.5); // Terminal toggle
-    assert!(h.app.terminal_open, "terminal dock opens");
-    assert!(h.app.right_open, "opening the terminal dock reveals the right panel it lives in");
+    assert!(h.app.terminal_open, "terminal dock opens in the right panel");
     h.click(1095.0, 17.5);
     assert!(!h.app.terminal_open, "terminal toggle closes the dock");
-    assert!(h.app.right_open, "the right panel stays open after closing the dock");
     h.click(1125.0, 17.5); // PanelRight toggle
     assert!(!h.app.right_open, "right panel toggle hides the right panel");
+    h.click(1125.0, 17.5);
+    assert!(h.app.right_open, "right panel toggle shows it again");
 
-    // ---- title-bar "New chat" pill (the app's primary action lives in the title bar) ----
-    let pill = h.app.new_chat_rect.expect("the New chat pill is drawn in the title bar");
-    assert!(pill.width() > 40.0 && pill.height() >= 24.0, "pill has a sensible size: {pill:?}");
+    // ---- left sidebar: view tabs (技能 · 插件 · 文件 · 更改) ----
+    // Geometry: card inset (4,6) + inner pad 8 → inner top 50; header 28 + 2 = 80; tabs row 30.
+    let tab_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 13.0;
+    // Each 2-character CJK label is 24px wide + 18px padding, with a 44px minimum, 4px gaps.
+    let tab_w = 44.0_f32;
+    let tab_cx = |i: usize| 12.0 + i as f32 * (tab_w + 4.0) + tab_w / 2.0;
+    h.click(tab_cx(2), tab_y);
+    assert_eq!(h.app.left_view, crate::app::LeftView::Files, "Files tab opens the file tree");
+    h.click(tab_cx(3), tab_y);
+    assert_eq!(h.app.left_view, crate::app::LeftView::Changes, "Changes tab opens the diff view");
+    h.click(tab_cx(1), tab_y);
+    assert_eq!(h.app.left_view, crate::app::LeftView::Plugins, "Plugins tab opens the plugin list");
+    h.click(tab_cx(0), tab_y);
+    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "Skills tab opens the skill list");
 
-    // ---- Goose-style sidebar: nav rows, New chat row, footer Settings row ----
-    let row_x = 100.0;
-    let nav0_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 34.0 + 4.0 + 15.0; // first nav row (Search) center
-    let files_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 34.0 + 4.0 + 2.0 * 32.0 + 15.0; // Files row center
-    h.click(row_x, files_y);
-    assert_eq!(h.app.panel, crate::app::SidePanel::Files, "clicking the Files nav row opens the Files view");
-    assert!(h.app.settings.sessions_collapsed, "opening a tool view folds the Chats list into its bottom bar");
-    assert!(h.app.sidebar_open);
-    h.click(pill.center().x, pill.center().y);
-    assert_eq!(h.app.panel, crate::app::SidePanel::Chats, "the title-bar New chat pill returns to the chats view");
-    assert!(h.app.sidebar_open);
-    let new_chat_y = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 17.0; // New chat nav row center
-    h.click(row_x, new_chat_y);
-    assert_eq!(h.app.panel, crate::app::SidePanel::Chats, "clicking New chat returns to the chats view");
+    // ---- chat history: the "+" next to the history title creates a new chat ----
+    // content top = inner top 50 + header 28 + 2 + tabs 30 + 4 = 114;
+    // content bottom = 800 − 6 − 8 − 28 − 4 = 754; content height 640;
+    // history height = clamp(640 × 0.30, 96, 170) = 170 → top 584 (+2 pad → header 586, centre 596).
+    let content_top = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 30.0 + 4.0;
+    let content_bottom = 800.0 - 6.0 - 8.0 - 28.0 - 4.0;
+    let content_h = content_bottom - content_top;
+    let chats_h = (content_h * 0.30).clamp(96.0, 170.0).min((content_h - 100.0).max(30.0));
+    let chats_header_cy = content_bottom - chats_h + 2.0 + 10.0;
+    // Right-to-left in the header: refresh (22px) at the right edge (224 → 202..224), then the
+    // "+" (22px) at 180..202 → centre x = 191.
+    h.click(191.0, chats_header_cy);
+    assert_eq!(h.app.active_tab, "agent", "the + next to the chat history starts a new chat (agent tab)");
+    assert_eq!(h.app.left_view, crate::app::LeftView::Skills, "New chat keeps the left sidebar tab");
 
     // ---- settings: two-column sheet with the category list on the left ----
     // Footer settings row (bottom of the sidebar) opens the settings hub.
@@ -131,11 +146,13 @@ fn headless_ui_flow() {
     h.click(40.0, settings_y);
     assert!(h.app.settings_open, "the sidebar footer Settings row opens settings");
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
-    // Nav rows: back (36) + 10 gap, item (38) + 2 … inside nav at (298..522) × (116..)
+    // Nav rows: back (36) + gap + item (38) + gap … inside the nav column.
     let nav_x = 300.0;
-    let nav_y0 = 84.0 + 36.0 + 8.0 + 10.0; // back row + item spacing + add_space
+    let nav_y0 = 84.0 + 36.0 + 8.0 + 10.0;
     h.click(nav_x, nav_y0 + 38.0 + 8.0 + 2.0 + 19.0);
     assert_eq!(h.app.settings_page, SettingsPage::Providers, "second nav row selects Models & API");
+    h.click(nav_x, nav_y0 + 2.0 * 48.0 + 19.0);
+    assert_eq!(h.app.settings_page, SettingsPage::Prompts, "third nav row selects Prompts (moved into Settings)");
     h.click(nav_x, nav_y0 + 19.0);
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
     h.click(nav_x, nav_y0 - 30.0); // Back row
@@ -150,7 +167,7 @@ fn headless_ui_flow() {
         h.step(vec![]);
     }
 
-    // ---- workspace + quick open (Ctrl+P) + editor ----
+    // ---- workspace + title-bar global search (Ctrl+P focuses it) + editor ----
     let ws_str = ws.to_string_lossy().to_string();
     h.app.set_workspace(ws_str.clone(), &h.ctx);
     h.step(vec![]);
@@ -158,18 +175,45 @@ fn headless_ui_flow() {
     assert!(h.app.tree_children.get("").map(|v| v.len()).unwrap_or(0) >= 2, "explorer lists workspace entries");
 
     h.key(Key::P, Modifiers::COMMAND);
-    assert!(h.app.quick.open, "Ctrl+P opens Quick Open");
+    h.step(vec![]);
+    let box_focused = h.app.search.box_id.map(|id| h.ctx.memory(|m| m.focused()) == Some(id)).unwrap_or(false);
+    assert!(box_focused, "Ctrl+P focuses the title-bar search box");
     h.text("hello");
-    assert_eq!(h.app.quick.query, "hello");
-    // Wait until the debounced search for the typed query has replaced the initial list.
-    let found = h.wait_for(200, |a| !a.quick.loading && a.quick.files.len() == 1 && a.quick.files[0]["path"] == "src/hello.txt");
-    assert!(found, "fuzzy search finds src/hello.txt for the query: {:?}", h.app.quick.files);
+    assert_eq!(h.app.search.query, "hello", "typing goes into the title-bar search box");
+    let found = h.wait_for(250, |a| {
+        !a.search.loading && a.search.file_results.iter().any(|f| f["path"] == "src/hello.txt")
+    });
+    assert!(found, "title-bar search returns files: {:?}", h.app.search.file_results);
+    assert_eq!(h.app.search.file_results[0]["path"], "src/hello.txt", "an exact name match ranks first: {:?}", h.app.search.file_results);
+    h.step(vec![]);
+    assert!(h.app.search.dropdown.is_some(), "the results dropdown opens below the title-bar search box");
+    assert!(
+        h.app.search.content_results.iter().any(|m| m["path"] == "src/hello.txt"),
+        "the same query also returns text-content matches: {:?}",
+        h.app.search.content_results
+    );
+    // All four groups are laid out in the dropdown: file hits come first, then
+    // content hits, so the dropdown must be tall enough to contain both.
+    let all_hits = crate::ui::title_search::hits(&h.app);
+    assert!(
+        all_hits.iter().any(|x| matches!(x, crate::ui::title_search::Hit::Content { path, .. } if path == "src/hello.txt")),
+        "content hits are part of the keyboard-navigable dropdown list: {all_hits:?}"
+    );
+    let dd = h.app.search.dropdown.expect("dropdown rect is recorded every frame");
+    let files_only_h = 6.0 + 6.0 + 24.0 + 26.0; // frame margin + header + one file row
+    assert!(
+        dd.height() > files_only_h + 40.0,
+        "dropdown renders the content group below the file group (height {}, hits {})",
+        dd.height(),
+        all_hits.len()
+    );
     h.key(Key::Enter, Modifiers::NONE);
-    assert!(!h.app.quick.open, "Enter closes the palette");
+    h.step(vec![]);
+    assert!(h.app.search.hide_dropdown, "Enter dismisses the dropdown");
     assert_eq!(h.app.active_tab, "file:src/hello.txt");
     assert!(h.app.files.get("src/hello.txt").map(|b| b.content.contains("hello world")).unwrap_or(false), "file loaded into the editor");
 
-    // Ctrl+S saves nothing when not dirty; editing marks dirty and Ctrl+S writes to disk.
+    // Ctrl+S writes the active file to disk.
     if let Some(b) = h.app.files.get_mut("src/hello.txt") {
         b.content.push_str("edited\n");
         b.dirty = true;
@@ -181,33 +225,16 @@ fn headless_ui_flow() {
     // ---- back to chat + composer input ----
     h.app.set_active_tab("agent");
     h.step(vec![]);
-    h.click(500.0, 700.0); // composer input area
+    h.click(500.0, 700.0); // composer input area (main column now sits between the 240px left and 300px right sidebars)
     h.text("hi there");
     assert_eq!(h.app.composer_text, "hi there", "typing goes into the composer");
 
-    // ---- unified sidebar Search: one box, all result kinds, priority order ----
-    h.click(row_x, nav0_y); // Search nav row
-    assert_eq!(h.app.panel, crate::app::SidePanel::Search, "Search nav row opens the unified search");
-    h.step(vec![]);
-    h.text("hello");
-    assert_eq!(h.app.search.query, "hello", "typing goes into the search box");
-    let got = h.wait_for(250, |a| {
-        !a.search.loading
-            && a.search.file_results.iter().any(|f| f["path"] == "src/hello.txt")
-            && a.search.content_results.iter().any(|m| m["path"] == "src/hello.txt")
-    });
-    assert!(got, "unified search returns files {:?} and content {:?}", h.app.search.file_results, h.app.search.content_results);
-    h.app.search.query.clear();
-    h.app.search.pending = false;
-    h.click(row_x, new_chat_y);
-    assert_eq!(h.app.panel, crate::app::SidePanel::Chats);
-
-    // ---- debug (DAP) panel: breakpoints persist, panel draws in idle state ----
+    // ---- right sidebar: Debug panel (default tab) — breakpoints persist, panel draws idle ----
     h.app.debug_toggle_bp("src/hello.txt", 2);
     assert_eq!(h.app.debug_bps.len(), 1);
     assert_eq!(h.app.debug_bps[0].line, 2);
-    h.app.sidebar_open = true;
-    h.app.panel = crate::app::SidePanel::Debug;
+    h.app.right_open = true;
+    h.app.right_tab = crate::app::RightTab::Debug;
     h.step(vec![]);
     h.step(vec![]);
     h.app.debug_add_bp("src/hello.txt".into(), 2, Some("x > 0".into()));
@@ -217,34 +244,23 @@ fn headless_ui_flow() {
     assert!(h.app.debug_bps[0].condition.is_none());
     h.app.debug_remove_bp(0);
     assert!(h.app.debug_bps.is_empty());
+    // Items and Activity remain reachable as secondary right-sidebar tabs.
+    h.app.right_tab = crate::app::RightTab::Items;
+    h.step(vec![]);
+    h.app.right_tab = crate::app::RightTab::Activity;
+    h.step(vec![]);
+    h.app.right_tab = crate::app::RightTab::Debug;
+    h.step(vec![]);
 
-    // ---- collapsible sessions: collapsed → header bar at the very bottom of the sidebar ----
+    // ---- collapsible chat history: collapsed → header bar at the very bottom ----
     assert!(!h.app.settings.sessions_collapsed);
-    // Sidebar geometry: card inset (4,6) + inner pad 8 → inner top 50; header 28 + 2 = 80;
-    // New chat row 34+4 → 118; 7 nav rows × 32 → 342; content top +4 → 346.
-    // Content bottom = 800 − 6 − 8 (card/inner) − 28 (footer) − 4 = 754.
     let chev_x = 4.0 + 8.0 + 4.0 + 10.0;
-    let content_top = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 2.0 + 34.0 + 4.0 + 7.0 * 32.0 + 4.0;
-    let content_bottom = 800.0 - 6.0 - 8.0 - 28.0 - 4.0;
-    // With a tool view open (Debug) and Chats expanded, the Chats section is anchored to the
-    // bottom: height = clamp(content_h * 0.36, 120, 240).
-    let content_h = content_bottom - content_top;
-    let chats_h = (content_h * 0.32).clamp(100.0, 200.0).min((content_h - 120.0).max(30.0));
-    let tool_chats_chev_y = content_bottom - chats_h + 2.0 + 10.0;
-    h.click(chev_x, tool_chats_chev_y);
-    assert!(h.app.settings.sessions_collapsed, "the Chats header chevron collapses the sessions list");
-    // Collapsed bar at the very bottom: content bottom 754, bar 30 tall, inner pad 2 → chevron centre y ≈ 736.
+    h.click(chev_x, chats_header_cy);
+    assert!(h.app.settings.sessions_collapsed, "the Chats header chevron collapses the history list");
+    // Collapsed bar at the very bottom: content bottom 754, bar 30 tall, inner pad 2 → chevron centre y = 736.
     let bar_chev_y = content_bottom - 30.0 + 2.0 + 10.0;
     h.click(chev_x, bar_chev_y);
-    assert!(!h.app.settings.sessions_collapsed, "clicking the bottom bar expands the sessions list again");
-    h.app.panel = crate::app::SidePanel::Chats;
-    h.step(vec![]);
-    // In the Chats view (expanded) the header is at the top (content top + sessions pad 2 + 10).
-    let chats_view_chev_y = content_top + 2.0 + 10.0;
-    h.click(chev_x, chats_view_chev_y);
-    assert!(h.app.settings.sessions_collapsed, "collapsing in the Chats view moves the header to the bottom");
-    h.click(chev_x, bar_chev_y);
-    assert!(!h.app.settings.sessions_collapsed, "the Chats view collapses to the very bottom too");
+    assert!(!h.app.settings.sessions_collapsed, "clicking the bottom bar expands the history again");
 
     // ---- terminal tab: full-page terminal draws its toolbar, empty state and command field ----
     // (Without a workspace so no real shell process is spawned by the test.)
@@ -260,7 +276,7 @@ fn headless_ui_flow() {
     h.app.set_active_tab("agent");
     h.step(vec![]);
 
-    // ---- sidebar header collapse button (Goose-style top-left control) ----
+    // ---- sidebar header collapse button (top-left ◧) ----
     h.click(24.0, crate::ui::TITLEBAR_H + 6.0 + 8.0 + 14.0);
     assert!(!h.app.sidebar_open, "the sidebar header button collapses the sidebar");
     h.click(1065.0, 17.5); // titlebar PanelLeft toggle brings it back
