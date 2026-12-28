@@ -67,6 +67,9 @@ jobs:
           # released accesskit_unix 0.24.2 (used through accesskit_winit
           # 0.34.3 / eframe 0.38.1) still requires zbus ^5.19. RUSTSEC-2026-0724
           # is only fixed in zbus >= 6.9.0 (local D-Bus denial of service on
-          # Linux; zbus is not compiled on Windows/macOS). Remove this
-          # exception as soon as accesskit_unix accepts zbus >= 6.9.
+          # Linux; zbus is not compiled on Windows/macOS). zbus 6 is a runtime
+          # rewrite and the AccessKit migration is tracked in
+          # https://github.com/AccessKit/accesskit/issues/881 and
+          # https://github.com/AccessKit/accesskit/issues/927 (both open).
+          # Remove this exception as soon as accesskit_unix accepts zbus >= 6.9.
           ignore: RUSTSEC-2026-0724

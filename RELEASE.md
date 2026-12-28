@@ -24,7 +24,7 @@
 - Task 支持 Diff / Apply / Cleanup / Steer；编辑器关闭确认、外部修改冲突保护和草稿恢复；助手 Markdown/代码块、范围搜索、Esc 与窄窗布局修复。
 - AccessKit、默认配色 WCAG AA 对比度、CI fmt/clippy/test/audit 与 macOS 测试门禁已配置。
 
-**基准口径警告**：§3 与 `docs/reports/` 中 2026-12-28 之前的结果由旧 usage 代码生成，DeepSeek 的 token 总量、缓存命中率和费用不可作为新口径依据；旧 paired 统计也把同任务重复运行当作独立样本。详见 `docs/reports/README.md`。本轮不编造或回写真实模型结果。
+**基准口径警告**：§3 与 `docs/reports/` 中 2026-12-28 之前的结果由旧 usage 代码生成，DeepSeek 的 token 总量、缓存命中率和费用不可作为新口径依据；旧 paired 统计也把同任务重复运行当作独立样本。详见 `docs/reports/README.md`。本轮不编造或回写真实模型结果。 **第 31 轮新口径实测**：已用真实模型重跑并归档 [docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md](docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md)（42 次/臂）与 [AB-REPORT-r31-gemini-4-neon.md](docs/reports/AB-REPORT-r31-gemini-4-neon.md)（前沿档 `google/gemini-4-neon`，14 次/臂、1 次重复）：两臂成功率差均为 +0.0%，没有成功率提升的证据；前沿档 claude / gpt 模型因中转 `insufficient credits` 或端点限制不可用，不宣称「媲美前沿模型」。
 
 **安装包状态**：第三十一轮已用包含上述修复与第 31 轮界面重构的源码重新执行 `cargo xtask package-installer` 并更新 `release/SHA256SUMS.txt`（产物哈希见下方验证记录与 §17）；此前的修复前产物已被覆盖。代码签名仍因没有可信证书而属于外部阻塞。
 
@@ -677,3 +677,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **测试**：`tessera-native` 38 项（`ui_tests::headless_ui_flow` 重写为第 31 轮流程：无右栏 / 无内置终端 / `layout_version 3` / 6 图标 + 齿轮 / 四菜单打开·悬停·Esc·溢出 / File→Settings·SessionDefaults / Edit→Find in Files / Run→Debug 窗口·Problems·Events / Help→Host status / Ctrl+Shift+M / 记忆读写 / Items 视图 / 主题圆点切换并持久化 / 调试窗口绘制 / 窄窗 `…`）；新增 `settings::tests::old_layout_keys_are_ignored_and_layout_version_defaults_to_3`、`ui::menu::tests::top_level_menus_have_expected_entries`、`app::round31_tests::project_command_detects_common_project_types`；状态诊断钩子 `TESSERA_UI_STATE`（仅设置时生效，供自动截图：`left=` / `menu=` / `settings=` / `dialog=` / `debugwin=1`）。
 - **验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **566** / 0 失败、`tessera-eval` **22/22**、CLI 冒烟通过、`tessera-native` **38**、`tessera-xtask` 8）；`cargo fmt --all -- --check`、`cargo clippy -p tessera-native --all-targets -- -D warnings` 通过；安装包重建 + 静默覆盖安装 `D:\Applications\Tessera`；截图核对（主界面 / 文件·编辑·运行·帮助四菜单 / 设置 3 页 / 5 个小弹窗 / 源代码管理 / Items / 记忆 / 独立调试窗口 / 逆时针刷新图标特写）。
 - **未实跑 / 限制**：外部终端与编译 / 运行 / 测试只做了 `project_command` 单测与代码审查（自动化测试不弹出真实控制台窗口，避免抢占前台焦点）；独立调试窗口已确认作为第二个 OS 窗口独立渲染（PrintWindow 截图），拖动与关闭按钮由 eframe 原生标题栏提供、未做人工拖动验证；Linux / macOS 的外部终端与窗口行为未真机验证。
+- **新 usage 口径真实模型基准（2026-12-28 追加，`docs/reports/` 两份新报告）**：经 Command Code 中转重跑 `tessera ab --full-guard`（planner on、verify gate on、baseline prompt-matched）。
+  - `deepseek/deepseek-v4.1-flash`（Anthropic 端点，`--repeat 3`，42 次/臂）：baseline 40/42（95%）vs tessera 40/42（95%），task-macro 差 +0.0%（CI [−11.9%, +9.5%]，McNemar p=1.0）；tessera 步数 7.38 vs 4.88、未缓存输入 146,979 vs 41,395（3.55×）、缓存读 1,952,256 vs 1,106,688、输出 84,760 vs 43,158（+96%）、缓存命中率 93.0% vs 96.4%、平均耗时 36.5 s vs 15.9 s（2.29×）；定价表未收录中转模型 → 费用 n/a。
+  - `google/gemini-4-neon`（前沿档，OpenAI 兼容端点，`--repeat 1`，14 次/臂）：baseline 11/14（79%）vs tessera 11/14（79%），task-macro 差 +0.0%（CI [−21.4%, +21.4%]）；步数 4.86 vs 5.21、未缓存输入 183,357 vs 188,379、输出 16,868 vs 21,267、缓存命中 50.0% vs 53.5%、平均耗时 104.8 s vs 42.4 s；仅 1 次重复，仅作初步信号。
+  - 如实结论：两模型均**没有成功率提升的证据**；同一 14 任务集上 DeepSeek 基线 95% 高于 gemini-4-neon 基线 79%（不同端点形态、样本小），既不能证明也不能反驳「媲美前沿模型」，文档不做此类宣称；中转的 `claude-fable-5-2` / `gpt-6.3-astra` 返回 `insufficient credits`，`claude-sonnet-5-6` 被拒。

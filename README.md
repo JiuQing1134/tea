@@ -35,7 +35,7 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 - **调试（DAP）**：`tessera-dap` 客户端 + `debug` 工具 + `tessera debug` CLI + 原生桌面 Debug 面板；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件 `condition`、命中次数 `hitCondition`、日志点 `logMessage`）、步进、栈帧、Locals、Evaluate；桌面面板另有断点 gutter / 条件编辑 / F5·Shift+F5·F10·F11 / 监视表达式（持久化、每次停下自动求值）/ 多会话 / 断点实时同步。
 - **编排（Items / Tasks）**：持久化 Item / Task，每个 Task 独立会话 + 审批 + 验证报告；跨线程/进程文件锁与唯一原子临时文件；信号量并发；git 仓库自动 worktree 隔离（`task diff` / `task apply` / `task cleanup`），Apply 要求主工作区 tracked 状态干净且先做 `git apply --check`；`pause` / `cancel` / `steer`。
 - **IDE 工作区能力**：Everything 风格文件索引（watcher 增量）、内容搜索、tree-sitter 精确符号索引（Rust / Python / JS / TS / C / C++ / Go，其余语言正则回退）、历史会话全文搜索。
-- **评测**：`tessera-eval` 22 个 mock 场景；`tessera ab` 真实模型 A/B（14 任务、`--repeat`、同任务聚类 bootstrap / task-macro 主指标、每成功成本与耗时、保留 run-level McNemar 并明确相关性 caveat、`--full-guard`、weak-mock）。
+- **评测**：`tessera-eval` 22 个 mock 场景；`tessera ab` 真实模型 A/B（14 任务、`--repeat`、同任务聚类 bootstrap / task-macro 主指标、每成功成本与耗时、保留 run-level McNemar 并明确相关性 caveat、`--full-guard`、weak-mock）。新 usage 口径下的真实模型报告见 [docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md](docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md)（`deepseek/deepseek-v4.1-flash`，42 次/臂）与 [AB-REPORT-r31-gemini-4-neon.md](docs/reports/AB-REPORT-r31-gemini-4-neon.md)（前沿档 `google/gemini-4-neon`，14 次/臂，1 次重复）：两臂成功率差均为 +0.0%，不宣称「媲美前沿模型」。
 
 ### 桌面端 IDE（`crates/tessera-native`，纯 Rust 原生界面）
 
@@ -185,8 +185,8 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 - 最近一次全量验证（第三十一轮界面重构 + 同工作区并行完成的外部审计 R1–R12 修复，2026-12-28）：Rust workspace **566** 用例（tessera-native 38、tessera-xtask 8、tessera-host 12）全部通过，`tessera-eval` **22/22**；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --all-targets --locked` 与 `cargo xtask release-check` 均通过；安装包重建并静默覆盖安装 `D:\Applications\Tessera`。第 31 轮界面改动见 [RELEASE.md](RELEASE.md) §17；R1–R12 的修复范围、验收项与记录见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。
 - 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
-- 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计）；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
-- 如实结论：DeepSeek 上 baseline 与 tessera 在 14 任务中均为 42/42（天花板效应），`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本；无 approver 的 guard-off 轮次因 Ask fail-closed 反而更低；真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）——不宣称通用成功率提升。详见 [docs/reports/README.md](docs/reports/README.md) 与 [RELEASE.md](RELEASE.md)。
+- 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计，旧 usage 口径，仅作历史记录）；新 usage 口径下经 Command Code 中转重跑 `deepseek/deepseek-v4.1-flash`（14 任务 × 2 臂 × 3 次）与前沿档 `google/gemini-4-neon`（14 任务 × 2 臂 × 1 次）真实 A/B；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
+- 如实结论：新口径 `deepseek/deepseek-v4.1-flash` 上 baseline **40/42（95%）** vs tessera **40/42（95%）**（task-macro 差 +0.0%，CI [−11.9%, +9.5%]）；前沿档 `google/gemini-4-neon`（1 次重复，n=14）baseline **11/14（79%）** vs tessera **11/14（79%）**（task-macro 差 +0.0%，CI [−21.4%, +21.4%]）——均**没有成功率提升的证据**；`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本（DeepSeek 未缓存输入 3.55×、输出 +96%、平均耗时 2.29×；缓存命中 93.0% vs 96.4%）。旧口径（2026-12-28 之前）的 DeepSeek 42/42 与无 approver guard-off 失败等只作历史记录，token/缓存/成本不可与新口径比较。真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）；本机中转上 Claude/GPT 前沿模型返回 `insufficient credits`，未做更多前沿模型重复——不宣称任何「媲美前沿模型」结论。详见 [docs/reports/README.md](docs/reports/README.md)。
 
 ## 已知限制
 

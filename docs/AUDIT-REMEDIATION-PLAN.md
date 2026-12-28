@@ -64,10 +64,27 @@ exception, and `cargo audit --ignore RUSTSEC-2026-0724` exits successfully.
 `RUSTSEC-2026-0724` is `zbus 5.19.0` on Linux through
 `eframe -> egui-winit -> accesskit_winit -> accesskit_unix`. The newest
 `accesskit_unix` (0.24.2, checked 2026-12-28) and AccessKit `main` still require
-`zbus ^5.19`; the fix exists only in `zbus >=6.9.0`. Disabling AccessKit would
-remove the dependency but would violate R10, so CI keeps AccessKit and passes
-the single advisory ID to the audit action. The workflow comment requires
-removing the exception as soon as AccessKit adopts `zbus >=6.9`.
+`zbus ^5.19`; the fix exists only in `zbus >=6.9.0` (z-galaxy/zbus PR #2251).
+Disabling AccessKit would remove the dependency but would violate R10, and
+disabling it on Linux only still leaves zbus 5.19.0 in Cargo.lock (verified
+with a probe project), so cargo-audit would still flag it. CI therefore keeps
+AccessKit and passes the single advisory ID to the audit action; the workflow
+comment requires removing the exception as soon as AccessKit adopts
+`zbus >=6.9`.
+
+Upstream status checked 2026-12-28: AccessKit issues
+[#881](https://github.com/AccessKit/accesskit/issues/881) ("`accesskit_unix`
+dep migration zbus6", opened 2026-12-01) and
+[#927](https://github.com/AccessKit/accesskit/issues/927) (AT-SPI Cache on
+zbus 6, opened 2026-12-24) remain open; released `atspi 0.30.0` and
+`atspi-common 0.9.0` still require `zbus ^5.5`, and zbus 6 is a runtime
+rewrite (`zoter` / `zocket` / `zruntime`). A backport into zbus 5.19.0 would
+still be flagged by cargo-audit because the advisory's patched range is
+`>= 6.9.0`, and the fix only affects the Linux AT-SPI/D-Bus backend: the
+shipped Windows release binaries do not compile zbus. `ttf-parser 0.25.1`
+(via `epaint 0.33.3 -> ab_glyph 0.2.33`) is also unmaintained upstream with
+no fixed release (newer `epaint 0.38.1` uses `skrifa`, but upgrading egui does
+not change the AccessKit/zbus pin).
 
 Current warnings are informational/unmaintained notices without a fix:
 `ttf-parser`, `zbus_names`, `zvariant`, and `zvariant_derive`. The latter three
@@ -76,6 +93,17 @@ the `zbus` upgrade.
 
 Real DeepSeek/frontier-model benchmark runs still require credentials and
 private task data; no result was fabricated or copied into this remediation.
+
+Round 31 follow-up (2026-12-28): real-model A/B runs were executed with the
+normalized usage accounting through the local Command Code relay and archived
+as `docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md` (42 runs/arm,
+baseline 40/42 vs tessera 40/42, task-macro difference +0.0%, CI
+[-11.9%, +9.5%]) and `docs/reports/AB-REPORT-r31-gemini-4-neon.md` (frontier
+`google/gemini-4-neon`, 14 runs/arm, 11/14 vs 11/14, task-macro difference
++0.0%, CI [-21.4%, +21.4%]). Neither shows a success-rate gain for the harness;
+the full-guard arm spends more tokens and time (see reports). The relay
+rejected other frontier models (`claude-fable-5-2`, `gpt-6.3-astra`) with
+`insufficient credits`, so no broader frontier comparison is claimed.
 
 Release status (updated 2026-12-28, round 31): the release installer and both
 portable binaries were rebuilt with `cargo xtask package-installer` from this
