@@ -1,0 +1,28 @@
+[package]
+name = "tea-tools"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tea-protocol = { path = "../tea-protocol" }
+tea-context = { path = "../tea-context" }
+tea-runner = { path = "../tea-runner" }
+tea-office = { path = "../tea-office" }
+tea-dap = { path = "../tea-dap" }
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+# Already in Cargo.lock (used by tea-workspace); linear-time regex engine
+# for grep's opt-in `regex: true` mode.
+regex = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"

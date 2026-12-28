@@ -5,7 +5,7 @@
 /release/
 
 # Local runtime state
-.tessera/
+.tea/
 *.log
 
 # OS / editor

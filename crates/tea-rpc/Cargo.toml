@@ -1,0 +1,23 @@
+[package]
+name = "tea-rpc"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tea-protocol = { path = "../tea-protocol" }
+tea-llm = { path = "../tea-llm" }
+tea-core = { path = "../tea-core" }
+tea-orchestrator = { path = "../tea-orchestrator" }
+tea-tools = { path = "../tea-tools" }
+tea-policy = { path = "../tea-policy" }
+tea-session = { path = "../tea-session" }
+tea-config = { path = "../tea-config" }
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true

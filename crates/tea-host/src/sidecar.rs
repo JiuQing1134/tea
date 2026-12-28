@@ -1,0 +1,310 @@
+//! Locating the `te` CLI binary and building `te rpc` argv.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Parameters from the UI for launching a `te rpc` session.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RpcStartOptions {
+    pub cwd: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub policy_mode: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// Per-turn step budget passed as `--max-steps` (absent/0 → CLI default 128).
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    /// Reasoning effort passed as `--reasoning-effort` (`""`/`default`/`auto` → omitted;
+    /// `none` → `off`; any safe level such as `xhigh`/`max`/`ultrahigh` forwarded).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub no_verify: bool,
+    #[serde(default)]
+    pub no_plan: bool,
+    #[serde(default)]
+    pub resume: Option<String>,
+    /// Saved provider profile id (Settings → 模型与 API). When set, the host resolves the
+    /// profile's kind / base URL / model / API key itself and passes the key to the sidecar
+    /// through its environment (`TEA_API_KEY`) — never through argv.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+}
+
+fn clean_opt(v: &Option<String>) -> Option<String> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Build `te rpc ...` arguments. Arguments are passed as separate argv
+/// entries (never through a shell), so values cannot inject extra arguments.
+pub fn build_rpc_args(opts: &RpcStartOptions) -> Result<Vec<String>, String> {
+    if opts.cwd.trim().is_empty() {
+        return Err("cwd is required".into());
+    }
+    for (name, val) in [
+        ("cwd", Some(opts.cwd.clone())),
+        ("provider", opts.provider.clone()),
+        ("model", opts.model.clone()),
+        ("base_url", opts.base_url.clone()),
+        ("policy_mode", opts.policy_mode.clone()),
+        ("resume", opts.resume.clone()),
+    ] {
+        if let Some(v) = val {
+            if v.contains('\0') || v.contains('\n') || v.contains('\r') {
+                return Err(format!("invalid control character in `{name}`"));
+            }
+        }
+    }
+    if let Some(mode) = clean_opt(&opts.policy_mode) {
+        if !matches!(mode.as_str(), "read-only" | "workspace-write" | "full-access") {
+            return Err(format!("unknown policy mode `{mode}` (use read-only | workspace-write | full-access)"));
+        }
+    }
+    let mut args: Vec<String> = vec!["rpc".into(), "--cwd".into(), opts.cwd.clone()];
+    if let Some(v) = clean_opt(&opts.provider) {
+        args.push("--provider".into());
+        args.push(v);
+    }
+    if let Some(v) = clean_opt(&opts.model) {
+        args.push("--model".into());
+        args.push(v);
+    }
+    if let Some(v) = clean_opt(&opts.base_url) {
+        args.push("--base-url".into());
+        args.push(v);
+    }
+    if let Some(v) = clean_opt(&opts.policy_mode) {
+        args.push("--policy-mode".into());
+        args.push(v);
+    }
+    if let Some(n) = opts.context_window {
+        if n > 0 {
+            args.push("--context-window".into());
+            args.push(n.to_string());
+        }
+    }
+    if let Some(n) = opts.max_steps {
+        if n > 0 {
+            args.push("--max-steps".into());
+            args.push(n.clamp(1, 2000).to_string());
+        }
+    }
+    if let Some(v) = clean_opt(&opts.reasoning_effort) {
+        // Single canonical validator (tea-config): provider default is
+        // omitted, every accepted level (standard or custom) is forwarded.
+        match tea_config::normalize_reasoning_effort(&v) {
+            Ok(None) => {}
+            Ok(Some(level)) => {
+                args.push("--reasoning-effort".into());
+                args.push(level);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if opts.no_verify {
+        args.push("--no-verify".into());
+    }
+    if opts.no_plan {
+        args.push("--no-plan".into());
+    }
+    if let Some(v) = clean_opt(&opts.resume) {
+        args.push("--resume".into());
+        args.push(v);
+    }
+    Ok(args)
+}
+
+fn is_tea_exe(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// Find the `te` binary:
+/// 1. `TEA_BIN` env var (explicit override; must exist)
+/// 2. next to the running desktop executable (bundled sidecar / manual copy)
+/// 3. build directory (`CARGO_TARGET_DIR` captured at build time, or
+///    `<repo>/target/{debug,release}`) for development
+/// 4. `PATH`
+pub fn resolve_tea_bin() -> Result<PathBuf, String> {
+    if let Ok(p) = std::env::var("TEA_BIN") {
+        let p = PathBuf::from(&p);
+        if is_tea_exe(&p) {
+            return Ok(p);
+        }
+        return Err(format!("TEA_BIN points to a missing file: {}", p.display()));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in [
+                "te",
+                "te-x86_64-pc-windows-gnu",
+                "te-x86_64-pc-windows-msvc",
+                "te-aarch64-pc-windows-msvc",
+                "te-x86_64-apple-darwin",
+                "te-aarch64-apple-darwin",
+                "te-x86_64-unknown-linux-gnu",
+            ] {
+                let cand = dir.join(exe_name(name));
+                if is_tea_exe(&cand) {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(t) = option_env!("CARGO_TARGET_DIR") {
+        roots.push(PathBuf::from(t));
+    }
+    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target"));
+    for root in roots {
+        for profile in ["debug", "release"] {
+            let cand = root.join(profile).join(exe_name("te"));
+            if is_tea_exe(&cand) {
+                return Ok(cand);
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(exe_name("te"));
+            if is_tea_exe(&cand) {
+                return Ok(cand);
+            }
+        }
+    }
+    Err("te binary not found: set TEA_BIN, place te.exe next to the desktop app, or build `cargo build -p tea-cli`".into())
+}
+
+/// Look up a program on PATH (used by `app_info` to report optional tools).
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let cand = dir.join(exe_name(name));
+        if cand.is_file() {
+            return Some(cand);
+        }
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_minimal_rpc_args() {
+        let opts = RpcStartOptions { cwd: "/w".into(), ..Default::default() };
+        assert_eq!(build_rpc_args(&opts).unwrap(), vec!["rpc", "--cwd", "/w"]);
+    }
+
+    #[test]
+    fn builds_full_rpc_args_and_validates() {
+        let opts = RpcStartOptions {
+            cwd: "/w".into(),
+            provider: Some(" deepseek ".into()),
+            model: Some("deepseek-reasoner".into()),
+            base_url: None,
+            policy_mode: Some("workspace-write".into()),
+            context_window: Some(64000),
+            max_steps: None,
+            reasoning_effort: None,
+            no_verify: true,
+            no_plan: true,
+            resume: Some("ses_abc".into()),
+            profile_id: Some("prv_test".into()),
+        };
+        let args = build_rpc_args(&opts).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "rpc",
+                "--cwd",
+                "/w",
+                "--provider",
+                "deepseek",
+                "--model",
+                "deepseek-reasoner",
+                "--policy-mode",
+                "workspace-write",
+                "--context-window",
+                "64000",
+                "--no-verify",
+                "--no-plan",
+                "--resume",
+                "ses_abc"
+            ]
+        );
+        let bad = RpcStartOptions { cwd: "   ".into(), ..Default::default() };
+        assert!(build_rpc_args(&bad).is_err());
+        let bad_mode = RpcStartOptions { cwd: "/w".into(), policy_mode: Some("yolo".into()), ..Default::default() };
+        assert!(build_rpc_args(&bad_mode).is_err());
+        let inject = RpcStartOptions { cwd: "/w".into(), model: Some("m\n--no-verify".into()), ..Default::default() };
+        assert!(build_rpc_args(&inject).is_err());
+    }
+
+    #[test]
+    fn builds_rpc_args_with_budget_and_reasoning_effort() {
+        let opts = RpcStartOptions {
+            cwd: "/w".into(),
+            context_window: Some(64000),
+            max_steps: Some(256),
+            reasoning_effort: Some(" HIGH ".into()),
+            ..Default::default()
+        };
+        let args = build_rpc_args(&opts).unwrap();
+        assert_eq!(args, vec!["rpc", "--cwd", "/w", "--context-window", "64000", "--max-steps", "256", "--reasoning-effort", "high"]);
+
+        // Zero / absent max_steps and default/auto reasoning effort are omitted.
+        for (steps, effort) in [(None, None), (Some(0), Some("default".to_string())), (Some(0), Some(" auto ".to_string())), (None, Some("".to_string()))] {
+            let opts = RpcStartOptions { cwd: "/w".into(), max_steps: steps, reasoning_effort: effort, ..Default::default() };
+            assert_eq!(build_rpc_args(&opts).unwrap(), vec!["rpc", "--cwd", "/w"]);
+        }
+        for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultrahigh"] {
+            let opts = RpcStartOptions { cwd: "/w".into(), reasoning_effort: Some(level.to_ascii_uppercase()), ..Default::default() };
+            assert_eq!(build_rpc_args(&opts).unwrap(), vec!["rpc", "--cwd", "/w", "--reasoning-effort", level]);
+        }
+        // "none" is normalized to "off"; custom safe tokens are forwarded.
+        let none = RpcStartOptions { cwd: "/w".into(), reasoning_effort: Some("none".into()), ..Default::default() };
+        assert_eq!(build_rpc_args(&none).unwrap(), vec!["rpc", "--cwd", "/w", "--reasoning-effort", "off"]);
+        let custom = RpcStartOptions { cwd: "/w".into(), reasoning_effort: Some(" Tier_2 ".into()), ..Default::default() };
+        assert_eq!(build_rpc_args(&custom).unwrap(), vec!["rpc", "--cwd", "/w", "--reasoning-effort", "tier_2"]);
+        // Malformed levels and injection-shaped strings are rejected.
+        let too_long = "a".repeat(33);
+        for bad in ["bad level", "high\n--no-verify", "--high", "4x", "high;rm", too_long.as_str()] {
+            let opts = RpcStartOptions { cwd: "/w".into(), reasoning_effort: Some(bad.into()), ..Default::default() };
+            let err = build_rpc_args(&opts).expect_err("must be rejected").to_string();
+            assert!(err.contains("invalid reasoning effort"), "{bad:?}: {err}");
+        }
+        // Out-of-range budgets are clamped to the same 1..=2000 window as set_max_steps.
+        let huge = RpcStartOptions { cwd: "/w".into(), max_steps: Some(50_000), ..Default::default() };
+        assert_eq!(build_rpc_args(&huge).unwrap(), vec!["rpc", "--cwd", "/w", "--max-steps", "2000"]);
+    }
+
+    #[test]
+    fn env_override_for_binary_resolution() {
+        // Serialize with other env-reading tests by using a path that exists.
+        let exe = std::env::current_exe().unwrap();
+        std::env::set_var("TEA_BIN", &exe);
+        assert_eq!(resolve_tea_bin().unwrap(), exe);
+        std::env::set_var("TEA_BIN", "C:/definitely/missing/te.exe");
+        assert!(resolve_tea_bin().unwrap_err().contains("TEA_BIN"));
+        std::env::remove_var("TEA_BIN");
+    }
+}

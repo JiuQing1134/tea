@@ -1,0 +1,21 @@
+[package]
+name = "tea-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tea-protocol = { path = "../tea-protocol" }
+tea-llm = { path = "../tea-llm" }
+tea-tools = { path = "../tea-tools" }
+tea-context = { path = "../tea-context" }
+tea-policy = { path = "../tea-policy" }
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tea-session = { path = "../tea-session" }

@@ -3685,20 +3685,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom",
- "once_cell",
- "rustix 1.1.6",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tessera-cli"
+name = "tea-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -3708,27 +3695,27 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
- "tessera-config",
- "tessera-core",
- "tessera-dap",
- "tessera-llm",
- "tessera-lsp",
- "tessera-mcp",
- "tessera-orchestrator",
- "tessera-policy",
- "tessera-protocol",
- "tessera-rpc",
- "tessera-runner",
- "tessera-session",
- "tessera-tools",
- "tessera-workspace",
+ "tea-config",
+ "tea-core",
+ "tea-dap",
+ "tea-llm",
+ "tea-lsp",
+ "tea-mcp",
+ "tea-orchestrator",
+ "tea-policy",
+ "tea-protocol",
+ "tea-rpc",
+ "tea-runner",
+ "tea-session",
+ "tea-tools",
+ "tea-workspace",
  "tokio",
  "tokio-util",
  "uuid",
 ]
 
 [[package]]
-name = "tessera-config"
+name = "tea-config"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -3737,34 +3724,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-context"
+name = "tea-context"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tessera-protocol",
+ "tea-protocol",
 ]
 
 [[package]]
-name = "tessera-core"
+name = "tea-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
  "serde",
  "serde_json",
- "tessera-context",
- "tessera-llm",
- "tessera-policy",
- "tessera-protocol",
- "tessera-session",
- "tessera-tools",
+ "tea-context",
+ "tea-llm",
+ "tea-policy",
+ "tea-protocol",
+ "tea-session",
+ "tea-tools",
  "tokio",
  "tokio-util",
 ]
 
 [[package]]
-name = "tessera-dap"
+name = "tea-dap"
 version = "0.1.0"
 dependencies = [
  "serde_json",
@@ -3772,35 +3759,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-eval"
+name = "tea-eval"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
  "serde",
  "serde_json",
- "tessera-context",
- "tessera-core",
- "tessera-llm",
- "tessera-policy",
- "tessera-protocol",
- "tessera-tools",
+ "tea-context",
+ "tea-core",
+ "tea-llm",
+ "tea-policy",
+ "tea-protocol",
+ "tea-tools",
  "tokio",
  "tokio-util",
 ]
 
 [[package]]
-name = "tessera-host"
+name = "tea-host"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tessera-config",
- "tessera-office",
+ "tea-config",
+ "tea-office",
 ]
 
 [[package]]
-name = "tessera-llm"
+name = "tea-llm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3808,30 +3795,31 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "tessera-protocol",
+ "tea-config",
+ "tea-protocol",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
 ]
 
 [[package]]
-name = "tessera-lsp"
+name = "tea-lsp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde",
  "serde_json",
- "tessera-core",
- "tessera-llm",
- "tessera-protocol",
- "tessera-runner",
- "tessera-tools",
+ "tea-core",
+ "tea-llm",
+ "tea-protocol",
+ "tea-runner",
+ "tea-tools",
  "tokio",
  "tokio-util",
 ]
 
 [[package]]
-name = "tessera-mcp"
+name = "tea-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3840,37 +3828,38 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tessera-config",
- "tessera-core",
- "tessera-llm",
- "tessera-policy",
- "tessera-protocol",
- "tessera-tools",
+ "tea-config",
+ "tea-core",
+ "tea-llm",
+ "tea-policy",
+ "tea-protocol",
+ "tea-tools",
  "tokio",
  "tokio-util",
  "uuid",
 ]
 
 [[package]]
-name = "tessera-native"
+name = "tea-native"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "clipboard-win",
  "eframe",
  "image",
  "raw-window-handle",
  "serde",
  "serde_json",
- "tessera-config",
- "tessera-dap",
- "tessera-host",
- "tessera-office",
- "tessera-workspace",
+ "tea-config",
+ "tea-dap",
+ "tea-host",
+ "tea-office",
+ "tea-workspace",
  "tokio",
 ]
 
 [[package]]
-name = "tessera-office"
+name = "tea-office"
 version = "0.1.0"
 dependencies = [
  "quick-xml",
@@ -3880,7 +3869,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-orchestrator"
+name = "tea-orchestrator"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3888,26 +3877,26 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
- "tessera-core",
- "tessera-llm",
- "tessera-policy",
- "tessera-protocol",
- "tessera-session",
- "tessera-tools",
+ "tea-core",
+ "tea-llm",
+ "tea-policy",
+ "tea-protocol",
+ "tea-session",
+ "tea-tools",
  "tokio",
  "tokio-util",
  "uuid",
 ]
 
 [[package]]
-name = "tessera-policy"
+name = "tea-policy"
 version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "tessera-protocol"
+name = "tea-protocol"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3918,43 +3907,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-rpc"
+name = "tea-rpc"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
  "serde",
  "serde_json",
- "tessera-config",
- "tessera-core",
- "tessera-llm",
- "tessera-orchestrator",
- "tessera-policy",
- "tessera-protocol",
- "tessera-session",
- "tessera-tools",
+ "tea-config",
+ "tea-core",
+ "tea-llm",
+ "tea-orchestrator",
+ "tea-policy",
+ "tea-protocol",
+ "tea-session",
+ "tea-tools",
  "tokio",
  "tokio-util",
 ]
 
 [[package]]
-name = "tessera-runner"
+name = "tea-runner"
 version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "tessera-session"
+name = "tea-session"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tessera-protocol",
+ "tea-protocol",
 ]
 
 [[package]]
-name = "tessera-tools"
+name = "tea-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -3964,18 +3953,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tessera-context",
- "tessera-dap",
- "tessera-office",
- "tessera-protocol",
- "tessera-runner",
+ "tea-context",
+ "tea-dap",
+ "tea-office",
+ "tea-protocol",
+ "tea-runner",
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "tessera-workspace"
+name = "tea-workspace"
 version = "0.1.0"
 dependencies = [
  "flate2",
@@ -3987,7 +3976,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "tessera-context",
+ "tea-context",
  "tokio",
  "tree-sitter",
  "tree-sitter-c",
@@ -4000,13 +3989,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-xtask"
+name = "tea-xtask"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "image",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom",
+ "once_cell",
+ "rustix 1.1.6",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

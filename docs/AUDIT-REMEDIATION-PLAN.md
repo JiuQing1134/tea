@@ -1,4 +1,4 @@
-# Tessera Audit Remediation Plan
+# Tea Audit Remediation Plan
 
 Date: 2026-12-28
 
@@ -38,7 +38,7 @@ cargo xtask release-check
 - `cargo +stable fmt --all -- --check`: passed.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
 - `cargo test --workspace --all-targets --locked`: 566 passed, 0 failed.
-- `tessera-eval`: 22/22 mock scenarios passed.
+- `tea-eval`: 22/22 mock scenarios passed.
 - `cargo xtask release-check`: `RELEASE CHECK PASSED` (566 workspace tests,
   22 eval scenarios, CLI smoke, and 38 native tests).
 - `git diff --check`: passed.
@@ -97,7 +97,7 @@ private task data; no result was fabricated or copied into this remediation.
 Round 31 follow-up (2026-12-28): real-model A/B runs were executed with the
 normalized usage accounting through the local Command Code relay and archived
 as `docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md` (42 runs/arm,
-baseline 40/42 vs tessera 40/42, task-macro difference +0.0%, CI
+baseline 40/42 vs tea 40/42, task-macro difference +0.0%, CI
 [-11.9%, +9.5%]) and `docs/reports/AB-REPORT-r31-gemini-4-neon.md` (frontier
 `google/gemini-4-neon`, 14 runs/arm, 11/14 vs 11/14, task-macro difference
 +0.0%, CI [-21.4%, +21.4%]). Neither shows a success-rate gain for the harness;
@@ -110,13 +110,13 @@ portable binaries were rebuilt with `cargo xtask package-installer` from this
 remediation plus the round 31 UI changes (commit `e941400`) and published to
 GitHub Release 498174532. The uploaded artifacts match `release/SHA256SUMS.txt`:
 
-- `Tessera_0.1.0_x64-setup.exe` — 12,439,800 bytes, SHA-256
+- `Tea_0.1.0_x64-setup.exe` — 12,439,800 bytes, SHA-256
   `a5490d07e2a4f537020e65bd5f82318a03cac03947da2e076d89b3cbf56dc701`
-- `tessera-x86_64-pc-windows-gnu.exe` — SHA-256
+- `te-x86_64-pc-windows-gnu.exe` — SHA-256
   `3d8fdfab3fdfdf4aace6a129471ea6ad7972f2e9f8567d37801e245f1ff92b66`
-- `tessera-native-x86_64-pc-windows-gnu.exe` — SHA-256
+- `tea-native-x86_64-pc-windows-gnu.exe` — SHA-256
   `58660c58fd0cb02be3d46088fdbe6fcdb7948551e5ae9a8876039438c01d13bc`
 
-The copy installed at `D:\Applications\Tessera` matches the native and CLI
+The copy installed at `D:\Applications\Tea` matches the native and CLI
 hashes. Code signing remains externally blocked because no trusted certificate
 is available.

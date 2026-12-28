@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "sync", "time", "fs", "net"] }
@@ -24,7 +24,7 @@ time = { version = "0.3", features = ["formatting"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
 
 # Native desktop UI: optimise for size + speed (release only; does not affect other crates).
-[profile.release.package.tessera-native]
+[profile.release.package.tea-native]
 opt-level = 3
 codegen-units = 1
 strip = true

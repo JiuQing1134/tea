@@ -1,0 +1,16 @@
+[package]
+name = "tea-host"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Shared desktop host helpers: workspace-contained fs ops, sidecar argv, provider profiles, office previews"
+
+[lib]
+name = "tea_host"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tea-config = { path = "../tea-config" }
+tea-office = { path = "../tea-office" }

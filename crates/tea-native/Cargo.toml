@@ -1,0 +1,33 @@
+[package]
+name = "tea-native"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Tea native desktop app — Rust + egui (GPU-light glow renderer), no WebView/JS"
+
+[[bin]]
+name = "tea-native"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "glow", "default_fonts", "x11", "wayland"] }
+serde.workspace = true
+serde_json.workspace = true
+tea-config = { path = "../tea-config" }
+tea-host = { path = "../tea-host" }
+tea-office = { path = "../tea-office" }
+tea-workspace = { path = "../tea-workspace" }
+tea-dap = { path = "../tea-dap" }
+raw-window-handle = "0.6"
+tokio.workspace = true
+# Image attachments: read screenshots/images from the clipboard and encode/decode PNG.
+# Both crates are already in the workspace lock file (egui-winit uses arboard too).
+arboard = "3.7.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+# Windows clipboard image paste: arboard's `get_image` only reads the registered "PNG"
+# format or CF_DIBV5, while many Windows apps publish only CF_DIB. Reading the clipboard
+# directly lets us handle PNG / CF_DIBV5 / CF_DIB ourselves. Already in Cargo.lock via
+# arboard.
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.5.1"

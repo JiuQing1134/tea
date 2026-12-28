@@ -1,10 +1,12 @@
-# Tessera
+# Tea
 
 **用 Rust 实现的编码与办公 Agent Harness + 纯 Rust 原生桌面 IDE（无 WebView / JavaScript）。**
 
-Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界面」做在一起：内核负责上下文工程、工具调度、权限审批、验证门禁、安全隔离与事件日志；桌面端是纯 Rust 的原生图形界面（eframe / egui + OpenGL），通过 JSONL RPC 驱动同一个 `tessera` sidecar，提供聊天、文件编辑、终端、搜索与任务编排。仓库里**只有 Rust 代码**（加少量构建脚本）；旧的 React / TypeScript / Tauri 桌面端已整体删除。面向 Rust / Python / C / C++ 项目以及 docx / pptx / xlsx 办公文档；模型侧主适配 DeepSeek，也支持任意 OpenAI-compatible 端点、Anthropic Messages API 与离线 Mock。
+Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界面」做在一起：内核负责上下文工程、工具调度、权限审批、验证门禁、安全隔离与事件日志；桌面端是纯 Rust 的原生图形界面（eframe / egui + OpenGL），通过 JSONL RPC 驱动同一个 `te` sidecar，提供聊天、文件编辑、终端、搜索与任务编排。仓库里**只有 Rust 代码**（加少量构建脚本）；旧的 React / TypeScript / Tauri 桌面端已整体删除。面向 Rust / Python / C / C++ 项目以及 docx / pptx / xlsx 办公文档；模型侧主适配 DeepSeek，也支持任意 OpenAI-compatible 端点、Anthropic Messages API 与离线 Mock（Mock 仅用于 CLI/测试，桌面端不提供）。
 
-> 当前状态：桌面端为纯 Rust 原生界面（`crates/tessera-native`，eframe/egui，无 WebView/JS）；Windows NSIS 安装包由 `cargo xtask package-installer` 生成（见 [RELEASE.md](RELEASE.md) §8–§10）。完整验证记录、配置与已知限制见 [RELEASE.md](RELEASE.md)。
+> 当前状态：桌面端为纯 Rust 原生界面（`crates/tea-native`，eframe/egui，无 WebView/JS）；Windows NSIS 安装包由 `cargo xtask package-installer` 生成（见 [RELEASE.md](RELEASE.md) §8–§10）。完整验证记录、配置与已知限制见 [RELEASE.md](RELEASE.md)。
+>
+> **更名说明**：项目现名 **Tea**（桌面端 `tea-native.exe`，CLI 命令 `te`，安装包 `Tea_0.1.0_x64-setup.exe`）。配置目录 `%APPDATA%\tea`（Linux/macOS `~/.config/tea`）、环境变量前缀 `TEA_`、工作区状态 `.tea/`；更名前的旧目录与旧前缀环境变量不再读取（本机已迁移数据）。
 
 ## 目录
 
@@ -20,164 +22,164 @@ Tessera 把「可靠执行任务的 agent 内核」与「日常可用的编辑�
 
 ### Agent Harness（Rust 内核）
 
-- **多 provider**：DeepSeek（`deepseek-flash` / `deepseek-v4-pro`）主适配，另支持 OpenAI-compatible、Anthropic Messages API 与 Mock；`preset = fast | balanced | ultimate | custom` 角色预设；DeepSeek 余额查询（`tessera balance`）。
-- **上下文工程**：缓存稳定的分层 system prompt（L0 静态 → L1 `AGENTS.md` → L1.5 `.tessera/MEMORY.md` → L2 skills 索引 → L3 易变尾部）；token 估算 + usage 校准；结构化压缩（9 段 checkpoint + 证据账本 + 可选 LLM 摘要），支持自动压缩（`auto` / `overflow`）与手动立即压缩（RPC `compact`），`context/snapshot` 让压缩结果跨轮持久；**模型自管上下文**（借鉴 microsoft/FreeHand 的 editable transcript）：`context` 工具让模型 `view` 自己的消息窗口（1-based 编号 / 估算 tokens / 预览 / 受保护标记），用 `drop` 或 `replace`（附摘要）删改旧消息——当前回合受保护、工具调用与结果必须成对编辑、drop 后须保留用户指令，内核二次校验后生效并落 `context/edit` + `context/snapshot{reason:"model"}`，跨 resume / fork 持久。
+- **多 provider**：DeepSeek（`deepseek-flash` / `deepseek-v4-pro`）主适配，另支持 OpenAI-compatible、Anthropic Messages API 与 Mock（CLI/测试用；桌面端不提供）；`preset = fast | balanced | ultimate | custom` 角色预设；DeepSeek 余额查询（`te balance`）。
+- **上下文工程**：缓存稳定的分层 system prompt（L0 静态 → L1 `AGENTS.md` → L1.5 `.tea/MEMORY.md` → L2 skills 索引 → L3 易变尾部）；token 估算 + usage 校准；结构化压缩（9 段 checkpoint + 证据账本 + 可选 LLM 摘要），支持自动压缩（`auto` / `overflow`）与手动立即压缩（RPC `compact`），`context/snapshot` 让压缩结果跨轮持久；**模型自管上下文**（借鉴 microsoft/FreeHand 的 editable transcript）：`context` 工具让模型 `view` 自己的消息窗口（1-based 编号 / 估算 tokens / 预览 / 受保护标记），用 `drop` 或 `replace`（附摘要）删改旧消息——当前回合受保护、工具调用与结果必须成对编辑、drop 后须保留用户指令，内核二次校验后生效并落 `context/edit` + `context/snapshot{reason:"model"}`，跨 resume / fork 持久。
 - **会话**：只追加事件日志 `events.jsonl`（逐事件 `sync_data`；首次写失败即粘滞并阻止后续模型/工具副作用，`replay` 崩溃恢复、孤儿工具调用标记）；`sessions list / show / fork / rewind / export / search`（`export` 输出单文件、离线、自包含、无脚本的 HTML 会话报告，本地链接只保留文字）；桌面端会话右键菜单 Fork / Rewind。
 - **工具集**：`read` / `write` / `edit` / `apply_patch`（V4A 多文件补丁，先全量校验再落盘，失败回滚）/ `revert`（pre-image 快照）/ `read_handle` / `glob` / `grep` / `shell`（超时杀进程树、输出脱敏、`background=true` 后台任务）+ `job` / `verify` / `memory` / `skill` / `todo` / `web_fetch` / `office_read | create | edit | check` / `debug` / `subagent` / `context`（模型自管上下文：`view` / `drop` / `replace`）。
 - **完成门禁与自动验证**：改过文件后 harness 自动调用 `verify`（自动探测 Rust / Python / C / C++ 的 build / test 计划），失败输出回灌模型继续修（每轮 ≤2 次）；另有 `[verify gate]`、可选 LLM verifier 角色、引用存在性检查、scope 审计与循环守卫。
-- **权限与审批**：`full-access` / `workspace-write` / `read-only` 三档策略；`[[permissions]]` 规则（allow / ask / deny、`exact`、优先级）；shell 静态解析（危险命令 Deny、动态 / 不可逆 Ask）；测试 / 断言文件写入强制审批；交互审批（once / session / always / deny + feedback）；`approvals.toml` 持久化授权与 TTL；不可记忆请求降级。桌面设置可查看/逐项撤销/清空持久授权，撤销立即替换运行中策略并清除 session grant。
-- **安全（prompt injection 防护）**：外部内容（`web_fetch`、MCP、命中注入特征的文件读取）包裹不可信信封并触发 **taint**，后续副作用工具升级为一次性审批；注入检测覆盖覆盖式短语、Unicode 双向 / 标签 / 零宽字符与 base64 混淆；桌面可在无活动回合时明确清理 taint；工具结果写入日志 / 上下文前做 secret 脱敏。
-- **沙箱**：Windows Job Object 杀进程树；Linux `bwrap` 与 Landlock（WSL 实测）；macOS Seatbelt profile（仅单测）；Windows lowbox 低完整性写沙箱（opt-in，`TESSERA_SANDBOX=lowbox`）。
+- **权限与审批**：`full-access` / `workspace-write` / `read-only` 三档策略（**Full access**：无内置授权提示、无工作区包含约束，仅保留灾难性/提权 shell 命令 Deny 与显式配置的 deny/ask 规则；**Smart authorization** `workspace-write` 保留全部内置守卫；**Read only** 拒绝写与副作用）；`[[permissions]]` 规则（allow / ask / deny、`exact`、优先级）；shell 静态解析（危险命令 Deny、动态 / 不可逆 Ask）；测试 / 断言文件写入强制审批；交互审批（once / session / always / deny + feedback）；`approvals.toml` 持久化授权与 TTL；不可记忆请求降级。桌面设置可查看/逐项撤销/清空持久授权，撤销立即替换运行中策略并清除 session grant。
+- **安全（prompt injection 防护）**：外部内容（`web_fetch`、MCP、命中注入特征的文件读取）包裹不可信信封并触发 **taint**，后续副作用工具在 `workspace-write` / `read-only` 升级为一次性审批（Full access 仍包裹信封、记录 `taint/raised` 并支持清除，但不弹审批）；注入检测覆盖覆盖式短语、Unicode 双向 / 标签 / 零宽字符与 base64 混淆；桌面可在无活动回合时明确清理 taint；工具结果写入日志 / 上下文前做 secret 脱敏。
+- **沙箱**：Windows Job Object 杀进程树；Linux `bwrap` 与 Landlock（WSL 实测）；macOS Seatbelt profile（仅单测）；Windows lowbox 低完整性写沙箱（opt-in，`TEA_SANDBOX=lowbox`）。
 - **LSP 诊断**：rust-analyzer / pyright / clangd 懒启动诊断接入内核（改动文件后发布诊断、错误注入反馈、finalize 拦截）。
 - **MCP 客户端**：stdio 与 Streamable HTTP / SSE；OAuth 2.1（PKCE + 动态客户端注册 + 0600 原子 token 缓存刷新）；`notifications/tools/list_changed` 热更新；崩溃重启与健康熔断；stdio 子进程最小环境白名单（`pass_env` / `env` / `inherit_env`）。
-- **扩展机制**：`[[hooks]]`（`pre_tool` / `post_tool` / `turn_end`，可阻断工具调用；子进程只继承最小确定性环境与用户显式 `pass_env`）；Skills（内置 catalog + 项目 / 全局 / 插件技能，`.tessera/skills/*/SKILL.md`；`skill` 工具按同样的优先级查找项目 → 全局 `<配置目录>/skills` → 已启用插件技能）；第三方 Plugins 安装后默认停用，审查后显式启用才会加载 skills / hooks / MCP；`web_fetch`（私网 / 回环地址拦截与 DNS 钉扎）。
-- **Claude Code / Codex / DeepSeek 生态接入**：连接技能与插件仓库（`<配置目录>/sources.json` + 浅克隆/压缩包/稀疏技能下载缓存；**批量并行接入**：一次可接入多个仓库（UI 预设多选 / 多行输入，CLI `tessera sources add a b c`），最多 4 个并行抓取 + 单次注册表写入；抓取加速：GitHub API 一次取大小与默认分支、压缩包优先试默认分支、稀疏技能下载 24 并发、`catalog()` 进程内扫描缓存（按源 id/路径/更新时间/目录 mtime，增删刷新即失效）；预设 `anthropics/claude-plugins-official`、`anthropics/skills`、`openai/skills`、`deepseek-ai/deepseek-harness`，也可接任意 git URL / 本地文件夹）——Claude Code（`.claude-plugin/marketplace.json`、`plugin.json`、`skills/`、`commands/*.md`、`agents/*.md`、`hooks/hooks.json`、`.mcp.json`）、Codex（`.agents/plugins/marketplace.json`、`.codex-plugin/plugin.json`、`skills/**`）、DeepSeek Harness（`.dsh/skills`、`.agents/skills`）仓库统一解析；技能整目录安装到 `<配置目录>/skills/`；插件一键转换为 Tessera 插件格式（技能、commands/agents → 技能、`PreToolUse`/`PostToolUse`/`Stop` → `pre_tool`/`post_tool`/`turn_end` 并替换 `${CLAUDE_PLUGIN_ROOT}`、MCP 服务器，默认停用待启用）。本机 `~/.claude/skills`、`~/.agents/skills`、`~/.codex/skills`、`~/.dsh/skills`、Claude/Codex 已安装插件中的技能与插件自动发现（只读列出 / 可一键导入）；`tessera sources` 管理仓库。
+- **扩展机制**：`[[hooks]]`（`pre_tool` / `post_tool` / `turn_end`，可阻断工具调用；子进程只继承最小确定性环境与用户显式 `pass_env`）；Skills（内置 catalog + 项目 / 全局 / 插件技能，`.tea/skills/*/SKILL.md`；`skill` 工具按同样的优先级查找项目 → 全局 `<配置目录>/skills` → 已启用插件技能）；第三方 Plugins 安装后默认停用，审查后显式启用才会加载 skills / hooks / MCP；`web_fetch`（私网 / 回环地址拦截与 DNS 钉扎）。
+- **Claude Code / Codex / DeepSeek 生态接入**：连接技能与插件仓库（`<配置目录>/sources.json` + 浅克隆/压缩包/稀疏技能下载缓存；**批量并行接入**：一次可接入多个仓库（UI 预设多选 / 多行输入，CLI `te sources add a b c`），最多 4 个并行抓取 + 单次注册表写入；抓取加速：GitHub API 一次取大小与默认分支、压缩包优先试默认分支、稀疏技能下载 24 并发、`catalog()` 进程内扫描缓存（按源 id/路径/更新时间/目录 mtime，增删刷新即失效）；预设 `anthropics/claude-plugins-official`、`anthropics/skills`、`openai/skills`、`deepseek-ai/deepseek-harness`，也可接任意 git URL / 本地文件夹）——Claude Code（`.claude-plugin/marketplace.json`、`plugin.json`、`skills/`、`commands/*.md`、`agents/*.md`、`hooks/hooks.json`、`.mcp.json`）、Codex（`.agents/plugins/marketplace.json`、`.codex-plugin/plugin.json`、`skills/**`）、DeepSeek Harness（`.dsh/skills`、`.agents/skills`）仓库统一解析；技能整目录安装到 `<配置目录>/skills/`；插件一键转换为 Tea 插件格式（技能、commands/agents → 技能、`PreToolUse`/`PostToolUse`/`Stop` → `pre_tool`/`post_tool`/`turn_end` 并替换 `${CLAUDE_PLUGIN_ROOT}`、MCP 服务器，默认停用待启用）。本机 `~/.claude/skills`、`~/.agents/skills`、`~/.codex/skills`、`~/.dsh/skills`、Claude/Codex 已安装插件中的技能与插件自动发现（只读列出 / 可一键导入）；`te sources` 管理仓库。
 - **子代理**：嵌套 `Runner`、独立上下文 / 预算 / 超时 / 子日志、只读默认、深度上限可配；子事件经父日志实时推送（`subagent/event`）；`subagent/ended` 带 token 用量供桌面端展示。
-- **调试（DAP）**：`tessera-dap` 客户端 + `debug` 工具 + `tessera debug` CLI + 原生桌面 Debug 面板；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件 `condition`、命中次数 `hitCondition`、日志点 `logMessage`）、步进、栈帧、Locals、Evaluate；桌面面板另有断点 gutter / 条件编辑 / F5·Shift+F5·F10·F11 / 监视表达式（持久化、每次停下自动求值）/ 多会话 / 断点实时同步。
+- **调试（DAP）**：`tea-dap` 客户端 + `debug` 工具 + `te debug` CLI + 原生桌面 Debug 面板；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件 `condition`、命中次数 `hitCondition`、日志点 `logMessage`）、步进、栈帧、Locals、Evaluate；桌面面板另有断点 gutter / 条件编辑 / F5·Shift+F5·F10·F11 / 监视表达式（持久化、每次停下自动求值）/ 多会话 / 断点实时同步。
 - **编排（Items / Tasks）**：持久化 Item / Task，每个 Task 独立会话 + 审批 + 验证报告；跨线程/进程文件锁与唯一原子临时文件；信号量并发；git 仓库自动 worktree 隔离（`task diff` / `task apply` / `task cleanup`），Apply 要求主工作区 tracked 状态干净且先做 `git apply --check`；`pause` / `cancel` / `steer`。
 - **IDE 工作区能力**：Everything 风格文件索引（watcher 增量）、内容搜索、tree-sitter 精确符号索引（Rust / Python / JS / TS / C / C++ / Go，其余语言正则回退）、历史会话全文搜索。
-- **评测**：`tessera-eval` 22 个 mock 场景；`tessera ab` 真实模型 A/B（14 任务、`--repeat`、同任务聚类 bootstrap / task-macro 主指标、每成功成本与耗时、保留 run-level McNemar 并明确相关性 caveat、`--full-guard`、weak-mock）。新 usage 口径下的真实模型报告见 [docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md](docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md)（`deepseek/deepseek-v4.1-flash`，42 次/臂）与 [AB-REPORT-r31-gemini-4-neon.md](docs/reports/AB-REPORT-r31-gemini-4-neon.md)（前沿档 `google/gemini-4-neon`，14 次/臂，1 次重复）：两臂成功率差均为 +0.0%，不宣称「媲美前沿模型」。
+- **评测**：`tea-eval` 22 个 mock 场景；`te ab` 真实模型 A/B（14 任务、`--repeat`、同任务聚类 bootstrap / task-macro 主指标、每成功成本与耗时、保留 run-level McNemar 并明确相关性 caveat、`--full-guard`、weak-mock）。新 usage 口径下的真实模型报告见 [docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md](docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md)（`deepseek/deepseek-v4.1-flash`，42 次/臂）与 [AB-REPORT-r31-gemini-4-neon.md](docs/reports/AB-REPORT-r31-gemini-4-neon.md)（前沿档 `google/gemini-4-neon`，14 次/臂，1 次重复）：两臂成功率差均为 +0.0%，不宣称「媲美前沿模型」。
 
-### 桌面端 IDE（`crates/tessera-native`，纯 Rust 原生界面）
+### 桌面端 IDE（`crates/tea-native`，纯 Rust 原生界面）
 
-> 本节是桌面端 UI 布局与功能的**单一来源**：[RELEASE.md](RELEASE.md) §8–§17 只保留逐轮变更记录，[crates/tessera-native/README.md](crates/tessera-native/README.md) 只保留 crate 结构、构建测试与实测数据。
+> 本节是桌面端 UI 布局与功能的**单一来源**：[RELEASE.md](RELEASE.md) §8–§17 只保留逐轮变更记录，[crates/tea-native/README.md](crates/tea-native/README.md) 只保留 crate 结构、构建测试与实测数据。
 
-**全部用 Rust 重写**：eframe / egui + glow（OpenGL）原生渲染。没有 WebView、HTML、CSS、JavaScript、TypeScript 或 React——应用本体只有一个 Rust 二进制（`tessera-native`），通过 JSONL RPC 驱动 `tessera rpc` sidecar。
+**全部用 Rust 重写**：eframe / egui + glow（OpenGL）原生渲染。没有 WebView、HTML、CSS、JavaScript、TypeScript 或 React——应用本体只有一个 Rust 二进制（`tea-native`），通过 JSONL RPC 驱动 `te rpc` sidecar。
 
-- **自绘标题栏（跨平台，按 Tessera 自身功能取舍）**：Windows / Linux 使用无边框窗口，标题栏完全由应用自己绘制——左侧无框手写体 Tea 品牌艺术字与 `File / Edit / Run / Help` 菜单、居中的**内嵌全局搜索框**（`Ctrl+P` 限文件、`Ctrl+Shift+O` 限符号、`Ctrl+Shift+F` 限内容；输入后 100ms 防抖，`↑/↓` 选择、Enter 打开、Esc 只由搜索框消费、点击外部关闭）、右侧主侧栏开关与最小化 / 最大化 / 关闭按钮。窄窗口将尾部菜单收进 `…`。拖拽移动、双击最大化、窗口边缘缩放通过 egui / winit 视口命令；不使用 Windows 原生标题栏着色，macOS 保留系统红绿灯。四套主题同时作用于标题栏与全部界面。
+- **自绘标题栏（跨平台，按 Tea 自身功能取舍）**：Windows / Linux 使用无边框窗口，标题栏完全由应用自己绘制——左侧无框手写体 Tea 品牌艺术字与 `File / Edit / Run / Help` 菜单、居中的**内嵌全局搜索框**（`Ctrl+P` 限文件、`Ctrl+Shift+O` 限符号、`Ctrl+Shift+F` 限内容；输入后 100ms 防抖，`↑/↓` 选择、Enter 打开、Esc 只由搜索框消费、点击外部关闭）、右侧主侧栏开关与最小化 / 最大化 / 关闭按钮。窄窗口将尾部菜单收进 `…`。拖拽移动、双击最大化、窗口边缘缩放通过 egui / winit 视口命令；不使用 Windows 原生标题栏着色，macOS 保留系统红绿灯。四套主题同时作用于标题栏与全部界面。
 - **窗口行为**：首次打开按所在显示器**工作区**（扣除任务栏 / Dock）的约 86% 尺寸并居中（Windows 用 `SystemParametersInfo(SPI_GETWORKAREA)` + DPI 换算；其它平台回退到后端居中），聊天输入框不会沉到 Windows 任务栏下面；窗口图标使用应用自带图标；Windows 11 通过 DWM 圆角偏好请求圆角窗口（其它系统由窗口管理器决定）；普通 Z 序（不置顶、不抢前台、不锁定鼠标）。
-- **布局**：最左侧 46px 活动栏常驻，依次是 **Skills / Plugins / Files / Source Control / Items / Memory** 六个视图，底部固定设置齿轮；当前视图高亮，再次点击可折叠侧边栏。侧边栏默认宽 240px（可拖 184–360），包含当前视图和底部对话历史（`+` 新建对话、折叠与刷新；**工具区 / 对话历史之间的分隔缝可拖拽调整高度**，双击复位）。主列只有聊天与文件标签页/编辑器（**聊天记录与输入框之间的边界可拖拽调整输入区高度**，双击复位）；**调试器是独立 OS 窗口**，可从 `Run` 菜单打开；`Problems / Events / Output`、新会话默认值、工作区信任与安全区、Host/余额/会话均使用轻量浮层或小对话框。**所有浮窗（设置面板、技能/插件仓库、新会话设置、信任、Host、Problems/Events、Fork/Rewind、Task diff/Steer、Item/提示词编辑器、技能/插件详情、未保存确认、审批）都可以拖动标题栏移动**，位置在当前会话内按窗口记忆并钳制回屏幕；**除 fail-closed 的审批门禁（保留遮罩、拖动仍可用）外全部非模态**：没有全屏遮罩，不因点击外部关闭，点击/输入/滚轮直接作用于下方主界面（可一边打开仓库导入窗口一边操作主界面）；新增 × 关闭按钮，Esc 可关闭全部浮窗。窗口达到 1000×640 最小宽度时侧边栏改为抽屉，聊天和输入框保持全宽。面板、输入框与按钮统一使用圆角和 28px 控件基线，四套主题均覆盖完整窗口。
-- **聊天与 Composer**：助手回答用安全 Markdown 渲染（标题、列表、引用、表格、行内代码、横向滚动且语法高亮的 fenced code，HTML 仅作为文本）；流式回答、**气泡内折叠的推理**（展开在气泡内显示完整推理文本；纯推理消息不再出现空白气泡）、工具卡、Plan、通知、Outcome；用量脚注使用互斥的未缓存/缓存读/缓存写字段计算命中率与费用；工作区 chip 使用**文件夹图标**并可打开系统文件夹对话框（Windows `IFileOpenDialog`、macOS AppleScript、Linux zenity/kdialog）；Composer 支持 Chat / Task、**agent 权限 chip**（Shield 图标 + Smart authorization / Read only / Full access，弹层即时切换并持久化）、上下文分类弹层（**Compact now 随时可点：空闲立即压缩，运行中在回合结束时立即执行**）、子代理/活动任务 chip、模型与服务商选择（含 **Reasoning effort：Default / Off / Low / Medium / High**，发送给 Anthropic `thinking.budget_tokens` / OpenAI-compatible `reasoning_effort`）；输入框左对齐，`Enter` 直接发送（不会先插入换行）、`Shift+Enter` 换行、`↑/↓` 回填最多 200 条历史；**回合运行中仍可发送：新消息进入队列（输入框上方队列条 `Send now` / `Clear`），回合结束自动发出，Esc 终止当前回合或立即发送排队消息**；每回合默认最多 128 步（可调），到达上限时自动续跑最多 2 次并在时间线提示；**对话框支持粘贴图片**：输入框聚焦时 `Ctrl+V` 读取剪贴板图片（自动编码 PNG 保存到 `.tessera/attachments/`）或拖放图片文件，输入框上方显示可移除的缩略图（每条消息最多 8 张，可只发图片），图片随提示词发送给 Anthropic（base64 image 块）或 OpenAI-compatible（`image_url` data URL）模型，并在用户气泡内以缩略图显示、随会话历史恢复。
-- **设置与安全工作区**：设置中心 **8 个页面**——外观与语言（四套主题 + 7 语言）、模型与 API（掩码 Key、模型多选、快速填入；公网只允许 HTTPS，明文 HTTP 仅限 loopback/RFC1918/`.local`）、提示词、**Skills**、**Plugins**、**Agent & session**（权限、Plan、Reasoning effort、每回合最大步数与自动续跑、上下文窗口、Provider）、**Workspace trust**（信任与生效配置 + **会话安全区**：taint 来源与清除、持久授权列表、逐项撤销、两步确认清空全部）、**Host, balance & session**（sidecar、会话状态、余额）；新会话设置 / 信任 / Host 的小对话框仍可从菜单快捷打开并复用同一内容。配置与授权文件用 fsync 临时文件原子替换。
+- **布局**：最左侧 46px 活动栏常驻，依次是 **Skills / Plugins / Files / Source Control / Items / Memory** 六个视图，底部固定设置齿轮；当前视图高亮，再次点击可折叠侧边栏。侧边栏默认宽 240px（可拖 184–360），包含当前视图和底部对话历史（`+` 新建对话、折叠与刷新；**工具区 / 对话历史之间的分隔缝可拖拽调整高度**，双击复位）。主列只有聊天与文件标签页/编辑器（**聊天记录与输入框之间的边界可拖拽调整输入区高度**，双击复位）；**调试器是独立 OS 窗口**，可从 `Run` 菜单打开；`Problems / Events / Output`、新会话默认值、工作区信任与安全区、Host/余额/会话均使用轻量浮层或小对话框。**所有浮窗（设置面板、技能/插件仓库、新会话设置、信任、Host、Problems/Events、Fork/Rewind、Task diff/Steer、Item/提示词编辑器、技能/插件详情、未保存确认、审批）都可以拖动标题栏移动（拖动条覆盖卡片顶部，拖最顶边也生效）**，位置在当前会话内按窗口记忆并钳制回屏幕；**主界面与浮窗同为可重排窗口（同一层）**：点击可见主界面会把浮窗盖到后面（浮窗保持打开），点击浮窗或从入口打开/聚焦则置前，审批遮罩+卡片始终最上（fail-closed）；菜单/弹层在 Foreground、toast 在 Tooltip；主窗口顶部整条留给标题栏拖动/双击最大化，窗口边缘缩放仅在左/右/下 5px（左上→West、右上→East）；**除 fail-closed 的审批门禁（保留遮罩、拖动仍可用）外全部非模态**：没有全屏遮罩，不因点击外部关闭，点击/输入/滚轮直接作用于下方主界面（可一边打开仓库导入窗口一边操作主界面）；新增 × 关闭按钮，Esc 可关闭全部浮窗。窗口达到 1000×640 最小宽度时侧边栏改为抽屉，聊天和输入框保持全宽。面板、输入框与按钮统一使用圆角和 28px 控件基线，四套主题均覆盖完整窗口。
+- **聊天与 Composer**：助手回答用安全 Markdown 渲染（标题、列表、引用、表格、行内代码、横向滚动且语法高亮的 fenced code，HTML 仅作为文本）；流式回答、**气泡内折叠的推理**（展开在气泡内显示完整推理文本；纯推理消息不再出现空白气泡）、工具卡、Plan、通知、Outcome；用量脚注使用互斥的未缓存/缓存读/缓存写字段计算命中率与费用；工作区 chip 使用**文件夹图标**并可打开系统文件夹对话框（Windows `IFileOpenDialog`、macOS AppleScript、Linux zenity/kdialog）；Composer 支持 Chat / Task、**agent 权限 chip**（Shield 图标 + Smart authorization / Read only / Full access，弹层即时切换并持久化）、上下文分类弹层（**Compact now 随时可点：空闲立即压缩，运行中在回合结束时立即执行**）、子代理/活动任务 chip、模型与服务商选择（**Reasoning effort 按模型挡位**：Default / Off + 本机 Codex 模型目录（`commandcode-models.json`/`models_cache.json`/`models.json` 与 `config.toml` 的 `model_catalog_json`）中该模型的 `supported_reasoning_levels`，如 low/high/max、low/medium/high/xhigh/max；未知模型回退 minimal/low/medium/high/xhigh/max/ultra/ultrahigh；Anthropic 映射 `thinking.budget_tokens`（minimal|low 1024、medium 4096、high 8192、xhigh 16384、max 32768、ultra|ultrahigh 49152，high 及以上默认 `max_tokens` 预留 4096 输出余量），OpenAI-compatible 任意挡位原样透传 `reasoning_effort`）；输入框左对齐，`Enter` 直接发送（不会先插入换行）、`Shift+Enter` 换行、`↑/↓` 回填最多 200 条历史；**回合运行中仍可发送：新消息进入队列（输入框上方队列条 `Send now` / `Clear`），回合结束自动发出，Esc 终止当前回合或立即发送排队消息**；桌面端单次任务时间上限默认 **30 分钟**（可调 0–1440 分钟，0 = 不限；超时自动停止当前回合并提示；桌面端内部仍传 CLI 步数上限 2000，CLI `--max-steps` 默认 128 不变）；**对话框支持粘贴图片**：输入框聚焦时 `Ctrl+V` / Windows `Shift+Insert` / `Edit → Paste` 读取剪贴板图片——包含纯图片剪贴板（如截图）与文本+图片剪贴板，兼容 Ctrl 先松再松 V、长按不重复、普通输入 `v` 不误触；Windows 直读注册 `PNG` / `CF_DIBV5` / `CF_DIB`（24/32bpp、BI_RGB/BI_BITFIELDS、含 V5 alpha；arboard 兜底），自动编码 PNG 保存到 `.tea/attachments/`；也支持拖放图片文件，输入框上方显示可移除的缩略图（每条消息最多 8 张，可只发图片），图片随提示词发送给 Anthropic（base64 image 块）或 OpenAI-compatible（`image_url` data URL）模型，并在用户气泡内以缩略图显示、随会话历史恢复。
+- **设置与安全工作区**：设置中心 **8 个页面**——外观与语言（四套主题 + 7 语言）、模型与 API（服务商预设 DeepSeek/Anthropic/OpenAI/OpenRouter/Command Code/自定义一键配置；掩码 Key、模型多选、快速填入；公网只允许 HTTPS，明文 HTTP 仅限 loopback/RFC1918/`.local`）、提示词、**Skills**、**Plugins**、**Agent & session**（权限、Plan、推理强度、单次任务时间上限、上下文窗口、Provider 仅列已配置 API 的服务商）、**Workspace trust**（信任与生效配置 + **会话安全区**：taint 来源与清除、持久授权列表、逐项撤销、两步确认清空全部）、**Host, balance & session**（sidecar、会话状态、余额）；新会话设置 / 信任 / Host 的小对话框仍可从菜单快捷打开并复用同一内容。配置与授权文件用 fsync 临时文件原子替换。
 - **编辑器**：Rust 原生文本编辑器（只读截断保护、语法高亮、断点 gutter、Office 预览）；保存前重读磁盘，外部修改与内存版本不同则拒绝覆盖；关闭 dirty tab / 窗口必须确认，手动编辑草稿按 workspace+path 原子持久化并在重开时恢复。
-- **Debug 窗口（DAP）**：Program / Args / Adapter（留空自动推断 debugpy / lldb-dap）与「启动时暂停」；启动 / 停止、暂停 / 继续 / 单步跳过 / 单步进入 / 单步跳出；断点列表（条件编辑、删除、按路径:行:条件添加）；调用栈（点击切换帧并跳到源码，同时刷新 Locals）；Variables；Evaluate；Watch 监视表达式（随 `native-ui.json` 持久化，每次停下自动求值）；多会话切换；断点修改实时同步到活动会话。DAP 会话在独立的调试工作线程中运行（tokio + `tessera-dap`），不阻塞界面。
+- **Debug 窗口（DAP）**：Program / Args / Adapter（留空自动推断 debugpy / lldb-dap）与「启动时暂停」；启动 / 停止、暂停 / 继续 / 单步跳过 / 单步进入 / 单步跳出；断点列表（条件编辑、删除、按路径:行:条件添加）；调用栈（点击切换帧并跳到源码，同时刷新 Locals）；Variables；Evaluate；Watch 监视表达式（随 `native-ui.json` 持久化，每次停下自动求值）；多会话切换；断点修改实时同步到活动会话。DAP 会话在独立的调试工作线程中运行（tokio + `tea-dap`），不阻塞界面。
 - **标题栏全局搜索**：一个查询并发四路，但结果与键盘导航按打开快捷键限定（`Ctrl+P`=文件、`Ctrl+Shift+O`=符号、`Ctrl+Shift+F`=内容）；图标按钮进入 All 模式。`↑↓` 选择、Enter 打开、Esc 清空并关闭；其他弹窗按优先级消费 Esc，不再被全局快捷键抢先吞掉。
-- **Source Control / 扩展 / Items / Memory**：活动栏直接进入文件树、Source Control（Working / Staged / Branch diff）、Skills、Plugins、Items/Tasks 与工作区 `.tessera/MEMORY.md`；**Skills / Plugins 面板的「仓库」按钮行与搜索框固定在顶部**，只滚动下方结果卡片（换搜索词自动回滚到顶部；设置页内嵌模式沿用外层滚动）；「仓库」对话框打开「技能与插件仓库」：自定义多行输入（每行一个 URL / `owner/repo` / 本地文件夹，按行去重后批量「接入 / 接入 {n}」）、官方 Claude Code / Codex / DeepSeek 仓库多选（`选择 / 已选`、`全选 / 取消选择`、`接入已选 ({n})`、逐项 `接入`、`连接中…` 状态徽标）、已接入仓库刷新 / 移除、进度计数 `Working… (n)` 与逐项错误；列表卡片显示生态徽标（Claude Code / Codex / DeepSeek），外部已安装技能只读列出，仓库条目可安装；Items 提供打开、取消、暂停、Steer、Diff、Apply 与 Cleanup，提示词在设置中心维护。
+- **Source Control / 扩展 / Items / Memory**：活动栏直接进入文件树、Source Control（Working / Staged / Branch diff）、Skills、Plugins、Items/Tasks 与工作区 `.tea/MEMORY.md`；**Skills / Plugins 面板的「仓库」按钮行与搜索框固定在顶部**，只滚动下方结果卡片（换搜索词自动回滚到顶部；设置页内嵌模式沿用外层滚动）；「仓库」对话框打开「技能与插件仓库」：自定义多行输入（每行一个 URL / `owner/repo` / 本地文件夹，按行去重后批量「接入 / 接入 {n}」）、官方 Claude Code / Codex / DeepSeek 仓库多选（`选择 / 已选`、`全选 / 取消选择`、`接入已选 ({n})`、逐项 `接入`、`连接中…` 状态徽标）、已接入仓库刷新 / 移除、进度计数 `Working… (n)` 与逐项错误；列表卡片显示生态徽标（Claude Code / Codex / DeepSeek），外部已安装技能只读列出，仓库条目可安装；Items 提供打开、取消、暂停、Steer、Diff、Apply 与 Cleanup，提示词在设置中心维护。
 - **终端**：`Run → Open external terminal`（及 `Ctrl+反引号`）在系统终端中打开工作区，Windows 使用 PowerShell / cmd，macOS 使用 Terminal，Linux 用 `$TERMINAL` 或常见终端模拟器；不再维护容易抢占界面空间的内嵌终端 dock。
 - **审批**：收到 `approval_request` 弹出模态框（工具、动作、资源、原因、预览），Deny / Deny with feedback / Allow once / Allow for session / Always allow，fail-closed；持久授权及 taint 状态可在设置中治理。
 - **无障碍**：启用 AccessKit；自绘标题栏按钮、活动栏、标签、搜索结果与折叠控件发布 Button 角色/名称；四套默认配色普通文字达到 WCAG AA 4.5:1，并有对比度单元测试。
 - **性能（本机 release 构建实测）**：启动到窗口可见 **~0.5 s**（旧 Tauri 版 ~1.8 s）；**单进程约 190 MB 工作集**（旧 Tauri 版：主进程 + 6 个 WebView2 进程合计 ~392 MB）；可执行文件 25 MB（旧版 38 MB + WebView2 运行时）；界面事件驱动重绘。
-- **已知局限**：编辑器有轻量词法语法高亮与断点 gutter，但无 LSP 补全 / 跳转；Debug 面板的条件编辑覆盖 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `tessera debug --break PATH:LINE[,hit=…|log=…]` 中可用）；变量只展开一层；Linux 与 macOS 尚未真机验证（仅在 Windows 11 上测试过）。
+- **已知局限**：编辑器有轻量词法语法高亮与断点 gutter，但无 LSP 补全 / 跳转；Debug 面板的条件编辑覆盖 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `te debug --break PATH:LINE[,hit=…|log=…]` 中可用）；变量只展开一层；Linux 与 macOS 尚未真机验证（仅在 Windows 11 上测试过）。
 
 ### CLI 一览
 
 | 命令 | 说明 |
 |---|---|
-| `tessera run` | 无头运行单个任务（`--json` 输出 NDJSON 事件；`--provider` / `--model` / `--policy-mode` / `--resume` 等） |
-| `tessera tui` | 全屏 ratatui TUI（非 TTY 自动回退行式） |
-| `tessera rpc` | JSONL RPC 控制面（桌面端入口） |
-| `tessera sessions` | `list / show / fork / rewind / export / search`（`export` 单文件离线 HTML 会话报告） |
-| `tessera item` / `tessera task` | 编排 Items / Tasks（`dispatch / list / show / cancel / pause / steer / cleanup / diff`） |
-| `tessera debug` | DAP 调试（debugpy / lldb-dap） |
-| `tessera search` | `files / content / symbols` 快速搜索 |
-| `tessera skills` / `tessera plugins` | `search / list / install / remove`（plugins 另有 `enable / disable`） |
-| `tessera sources` | `list / add <target…>（一次多个目标并行批量接入） / remove / refresh / catalog`（Claude Code / Codex / DeepSeek 技能与插件仓库接入） |
-| `tessera trust` | `status / allow / revoke` 工作区信任 |
-| `tessera approvals` | `list / revoke / clear` 持久化授权 |
-| `tessera taint` | `status / clear` 会话 taint 标记 |
-| `tessera mcp` | `list` 连接配置的 MCP 服务器并列出工具 |
-| `tessera balance` | DeepSeek 账户余额 |
-| `tessera models` | 列出 OpenAI 兼容 / Anthropic Messages 端点暴露的模型（Key 取自环境变量；桌面端「获取模型列表」即调用它） |
-| `tessera ab` | 真实模型 / 弱模型 A/B 基准 |
-| `tessera doctor` | 环境探针（配置、信任、沙箱、MCP、hooks、LSP、工具链） |
+| `te run` | 无头运行单个任务（`--json` 输出 NDJSON 事件；`--provider` / `--model` / `--policy-mode` / `--resume` 等） |
+| `te tui` | 全屏 ratatui TUI（非 TTY 自动回退行式） |
+| `te rpc` | JSONL RPC 控制面（桌面端入口） |
+| `te sessions` | `list / show / fork / rewind / export / search`（`export` 单文件离线 HTML 会话报告） |
+| `te item` / `te task` | 编排 Items / Tasks（`dispatch / list / show / cancel / pause / steer / cleanup / diff`） |
+| `te debug` | DAP 调试（debugpy / lldb-dap） |
+| `te search` | `files / content / symbols` 快速搜索 |
+| `te skills` / `te plugins` | `search / list / install / remove`（plugins 另有 `enable / disable`） |
+| `te sources` | `list / add <target…>（一次多个目标并行批量接入） / remove / refresh / catalog`（Claude Code / Codex / DeepSeek 技能与插件仓库接入） |
+| `te trust` | `status / allow / revoke` 工作区信任 |
+| `te approvals` | `list / revoke / clear` 持久化授权 |
+| `te taint` | `status / clear` 会话 taint 标记 |
+| `te mcp` | `list` 连接配置的 MCP 服务器并列出工具 |
+| `te balance` | DeepSeek 账户余额 |
+| `te models` | 列出 OpenAI 兼容 / Anthropic Messages 端点暴露的模型（Key 取自环境变量；桌面端「获取模型列表」即调用它） |
+| `te ab` | 真实模型 / 弱模型 A/B 基准 |
+| `te doctor` | 环境探针（配置、信任、沙箱、MCP、hooks、LSP、工具链） |
 
 ## 快速上手
 
 ```bash
 # 1) 无需 API Key：Mock 模型跑一轮
-cargo run -p tessera-cli -- run --provider mock --task "hello"
+cargo run -p tea-cli -- run --provider mock --task "hello"
 
 # 2) DeepSeek（OpenAI-compatible；密钥只从环境变量读取）
-export DEEPSEEK_API_KEY=sk-...          # 或 TESSERA_API_KEY
-cargo run -p tessera-cli -- run --provider deepseek --model deepseek-flash --task "修复 src/lib.rs 的测试失败"
-cargo run -p tessera-cli -- tui --provider deepseek
+export DEEPSEEK_API_KEY=sk-...          # 或 TEA_API_KEY
+cargo run -p tea-cli -- run --provider deepseek --model deepseek-flash --task "修复 src/lib.rs 的测试失败"
+cargo run -p tea-cli -- tui --provider deepseek
 
 # 3) Anthropic Messages API
 export ANTHROPIC_API_KEY=...
-cargo run -p tessera-cli -- run --provider anthropic --model <model-id> --task "..."
+cargo run -p tea-cli -- run --provider anthropic --model <model-id> --task "..."
 
 # 4) 任意 OpenAI-compatible 端点
-cargo run -p tessera-cli -- run --provider openai-compatible --base-url http://127.0.0.1:8000 --task "..."
+cargo run -p tea-cli -- run --provider openai-compatible --base-url http://127.0.0.1:8000 --task "..."
 
 # 5) 环境探针 / 账户余额
-cargo run -p tessera-cli -- doctor
-cargo run -p tessera-cli -- balance --provider deepseek
+cargo run -p tea-cli -- doctor
+cargo run -p tea-cli -- balance --provider deepseek
 ```
 
-- 会话日志默认写入 `<workspace>/.tessera/sessions/<session_id>/events.jsonl`，artifact 写入 `<workspace>/.tessera/artifacts`。
-- 用户配置位于 Windows `%APPDATA%\tessera\config.toml`、Linux / macOS `~/.config/tessera/config.toml`（可用 `TESSERA_CONFIG_DIR` 覆盖）；项目 `.tessera/config.toml` 只在 `tessera trust allow` 信任工作区后生效。配置项（角色模型、`[[permissions]]`、`[[mcp.servers]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等）见 [RELEASE.md](RELEASE.md)。
+- 会话日志默认写入 `<workspace>/.tea/sessions/<session_id>/events.jsonl`，artifact 写入 `<workspace>/.tea/artifacts`。
+- 用户配置位于 Windows `%APPDATA%\tea\config.toml`、Linux / macOS `~/.config/tea/config.toml`（可用 `TEA_CONFIG_DIR` 覆盖）；项目 `.tea/config.toml` 只在 `te trust allow` 信任工作区后生效。配置项（角色模型、`[[permissions]]`、`[[mcp.servers]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等）见 [RELEASE.md](RELEASE.md)。
 
 ## 构建
 
 ### 环境要求
 
 - **Rust**：仓库不再内置任何机器相关的工具链/路径配置——`.cargo/config.toml` 只保留可移植的 `xtask` 别名，仓库也没有 `rust-toolchain.toml` 钉死版本；任何装了 stable Rust（MSVC 或 GNU 工具链）的机器都可直接 `cargo build` / `cargo test` / `cargo xtask`。
-  - **Windows GNU 逃生门（作者本机，不在仓库里）**：没有 MSVC Build Tools 的 Windows 机器把机器相关设置放进用户级 `$CARGO_HOME/config.toml`（例如 `[build] target-dir = "E:/tessera-build/target"`、`rustflags = ["--sysroot=C:/rust-gnu", "-L", "C:/rust-dlltool/winapi-libs"]`、`[env] CC_x86_64_pc_windows_gnu` / `AR_x86_64_pc_windows_gnu` 指向 zig 包装器），并用 `rustup override set 1.99.1-x86_64-pc-windows-gnu` 为仓库目录指定 GNU 工具链、把 `C:/rust-dlltool` 与 `C:/rust-gnu/bin` 加入 `PATH`（`dlltool.exe` 链接时需要用）。这些改动只影响本机用户配置，不影响仓库可移植性。**本机规则（C12）**：编译放在 E 盘（源码副本 `E:\tessera-build\src` + 用户级 `target-dir = E:/tessera-build/target`），编译完成后的可执行文件与安装包复制到 D 盘（仓库 `release/`、`D:\Applications\Tessera`）。
-- **Python 3**（仅 `tessera ab` 的 Python 任务目标需要 `python` 在 PATH；构建、测试、打包、发布工具全部是 Rust）。
+  - **Windows GNU 逃生门（作者本机，不在仓库里）**：没有 MSVC Build Tools 的 Windows 机器把机器相关设置放进用户级 `$CARGO_HOME/config.toml`（例如 `[build] target-dir = "E:/tea-build/target"`、`rustflags = ["--sysroot=C:/rust-gnu", "-L", "C:/rust-dlltool/winapi-libs"]`、`[env] CC_x86_64_pc_windows_gnu` / `AR_x86_64_pc_windows_gnu` 指向 zig 包装器），并用 `rustup override set 1.99.1-x86_64-pc-windows-gnu` 为仓库目录指定 GNU 工具链、把 `C:/rust-dlltool` 与 `C:/rust-gnu/bin` 加入 `PATH`（`dlltool.exe` 链接时需要用）。这些改动只影响本机用户配置，不影响仓库可移植性。**本机规则（C12）**：编译放在 E 盘（源码副本 `E:\tea-build\src` + 用户级 `target-dir = E:/tea-build/target`），编译完成后的可执行文件与安装包复制到 D 盘（仓库 `release/`、`D:\Applications\Tea`）。
+- **Python 3**（仅 `te ab` 的 Python 任务目标需要 `python` 在 PATH；构建、测试、打包、发布工具全部是 Rust）。
 - **不再需要 Node.js / WebView2**：桌面端是纯 Rust 原生应用（eframe / egui + glow / OpenGL）。运行需要可用的 OpenGL 驱动与系统字体（Windows 微软雅黑 + Malgun Gothic + Segoe Script；macOS PingFang + AppleSDGothicNeo；Linux Noto CJK —— 启动时探测系统字体文件，缺失时退回 egui 内置字体）。
-- 仓库里**没有 shell / PowerShell / Python 脚本**：开发者与 CI 任务全部由 `cargo xtask`（`crates/tessera-xtask`）提供（`.cargo/config.toml` 已配置 `xtask` 别名）。Windows GNU 工具链需要的 `dlltool` 等目录由 xtask 自动加入子进程 PATH。
+- 仓库里**没有 shell / PowerShell / Python 脚本**：开发者与 CI 任务全部由 `cargo xtask`（`crates/tea-xtask`）提供（`.cargo/config.toml` 已配置 `xtask` 别名）。Windows GNU 工具链需要的 `dlltool` 等目录由 xtask 自动加入子进程 PATH。
 
 ### 快速构建（TL;DR）
 
 ```bash
-cargo build --release -p tessera-cli          # -> E:/tessera-build/target/release/tessera.exe
-cargo build --release -p tessera-native       # -> E:/tessera-build/target/release/tessera-native.exe
-cargo xtask package-installer                 # 生成 release/Tessera_0.1.0_x64-setup.exe + SHA256SUMS.txt（需 NSIS makensis）
+cargo build --release -p tea-cli          # -> E:/tea-build/target/release/te.exe
+cargo build --release -p tea-native       # -> E:/tea-build/target/release/tea-native.exe
+cargo xtask package-installer                 # 生成 release/Tea_0.1.0_x64-setup.exe + SHA256SUMS.txt（需 NSIS makensis）
 cargo xtask release-check                     # 一键离线门禁：workspace 测试 / eval / CLI 冒烟 / 原生 UI 测试
 cargo xtask weak-proxy 11435                  # 弱模型工具调用格式修复代理（A/B 用）
 
-# 运行原生桌面端（sidecar 解析顺序：TESSERA_BIN > 可执行文件同目录 > target/{debug,release} > PATH）
-TESSERA_BIN=E:/tessera-build/target/release/tessera.exe E:/tessera-build/target/release/tessera-native.exe
+# 运行原生桌面端（sidecar 解析顺序：TEA_BIN > 可执行文件同目录 > target/{debug,release} > PATH）
+TEA_BIN=E:/tea-build/target/release/te.exe E:/tea-build/target/release/tea-native.exe
 ```
 
 ### 1. 构建 CLI / Rust workspace
 
 ```bash
-cargo build --release -p tessera-cli
-cargo test --workspace          # 566 个用例（含 tessera-host 12、tessera-native 38、tessera-xtask 8）
-cargo run -p tessera-eval       # 22 个 mock 场景
+cargo build --release -p tea-cli
+cargo test --workspace          # 566 个用例（含 tea-host 12、tea-native 38、tea-xtask 8）
+cargo run -p tea-eval       # 22 个 mock 场景
 ```
 
 依赖已在本机缓存时可加 `--offline`。
 
-### 2. 构建原生桌面端（`crates/tessera-native`）
+### 2. 构建原生桌面端（`crates/tea-native`）
 
 ```bash
-cargo build --release -p tessera-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
-cargo test -p tessera-native                 # 38 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tessera-fake-dap 端到端）/ 统一搜索排序 / Markdown / 安全区 / 无头 UI 流程
+cargo build --release -p tea-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
+cargo test -p tea-native                 # 38 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tea-fake-dap 端到端）/ 统一搜索排序 / Markdown / 安全区 / 无头 UI 流程
 cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```
 
-- `tessera-native` 通过 `tessera-host` 复用桌面宿主能力（工作区文件读写、`tessera rpc` 参数构建、服务商档案、Office 预览）。
-- 无头 UI 测试（`ui_tests.rs`）用合成的 egui 事件驱动真实 `ui::draw`，覆盖菜单、范围搜索与 Esc 优先级、六项活动栏视图、侧边栏/历史、设置、编辑器保存与冲突/草稿恢复、Composer、独立 Debug 窗口、Items/Activity 对话框及最小宽度抽屉，**不移动系统鼠标、不抢焦点**；`debug.rs` 单元测试用 `tessera-fake-dap` 跑通启动 → 命中断点 → 帧 / Locals / Watch → Evaluate → 单步 → 实时断点同步 → 终止。
-- 运行数据：主题 / 语言 / 面板宽度 / 最近工作区 / 服务商状态保存在 `<配置目录>/native-ui.json`；服务商档案在 `<配置目录>/providers.json`（与 CLI 共用配置目录，可用 `TESSERA_CONFIG_DIR` 覆盖）。
-- 图标：全幅不透明正方形薄荷绿渐变瓦片（顶 `#C2E9CF` → 底 `#86CEA1`、无边框环、无透明角、alpha 全 255）+ 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等，按墨迹包围盒居中）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成：ICO 共 10 帧（256 PNG + 128/96/64/48/40/32/24/20/16 经典 32 位 BMP/DIB 帧），每帧从 1024px 矢量母版精确面积降采样（16–24px 用更大字宽比例），exe 资源 / 窗口 / 安装器 / exe 与快捷方式图标共用；界面内品牌字（标题栏 20pt、欢迎页 60pt）与安装器头部/欢迎位图是**无框手写 Tea 艺术字**（无底色块、无描边、按墨迹框适配居中）。安装器升级时会清理旧 Tauri 版留下的 `tessera-desktop.exe` / `WebView2Loader.dll` / 旧开始菜单快捷方式，并（重新）创建指向 `tessera-native.exe` 与 `tessera.ico` 的桌面与开始菜单快捷方式——从旧版升级后桌面图标即变为绿色 Tea。安装器界面本身也做了绿色主题美化（mint 头部条 + 手写 Tea 品牌位图、渐变欢迎/完成侧栏、本地化欢迎/完成文案、完成页「立即运行 Tessera」+ 仓库链接、HiDPI 清单）；位图由 `cargo xtask make-installer-art` 用 Rust 生成。
+- `tea-native` 通过 `tea-host` 复用桌面宿主能力（工作区文件读写、`te rpc` 参数构建、服务商档案、Office 预览）。
+- 无头 UI 测试（`ui_tests.rs`）用合成的 egui 事件驱动真实 `ui::draw`，覆盖菜单、范围搜索与 Esc 优先级、六项活动栏视图、侧边栏/历史、设置、编辑器保存与冲突/草稿恢复、Composer、独立 Debug 窗口、Items/Activity 对话框及最小宽度抽屉，**不移动系统鼠标、不抢焦点**；`debug.rs` 单元测试用 `tea-fake-dap` 跑通启动 → 命中断点 → 帧 / Locals / Watch → Evaluate → 单步 → 实时断点同步 → 终止。
+- 运行数据：主题 / 语言 / 面板宽度 / 最近工作区 / 服务商状态保存在 `<配置目录>/native-ui.json`；服务商档案在 `<配置目录>/providers.json`（与 CLI 共用配置目录，可用 `TEA_CONFIG_DIR` 覆盖）。
+- 图标：全幅不透明正方形薄荷绿渐变瓦片（顶 `#C2E9CF` → 底 `#86CEA1`、无边框环、无透明角、alpha 全 255）+ 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等，按墨迹包围盒居中）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成：ICO 共 10 帧（256 PNG + 128/96/64/48/40/32/24/20/16 经典 32 位 BMP/DIB 帧），每帧从 1024px 矢量母版精确面积降采样（16–24px 用更大字宽比例），exe 资源 / 窗口 / 安装器 / exe 与快捷方式图标共用；界面内品牌字（标题栏 20pt、欢迎页 60pt）与安装器头部/欢迎位图是**无框手写 Tea 艺术字**（无底色块、无描边、按墨迹框适配居中）。安装器升级时会清理旧 Tauri 版留下的 `tea-desktop.exe` / `WebView2Loader.dll` / 旧开始菜单快捷方式，并（重新）创建指向 `tea-native.exe` 与 `tea.ico` 的桌面与开始菜单快捷方式——从旧版升级后桌面图标即变为绿色 Tea。安装器界面本身也做了绿色主题美化（mint 头部条 + 手写 Tea 品牌位图、渐变欢迎/完成侧栏、本地化欢迎/完成文案、完成页「立即运行 Tea」+ 仓库链接、HiDPI 清单）；位图由 `cargo xtask make-installer-art` 用 Rust 生成。
 
 ## 项目结构
 
 ```
 crates/
-  tessera-protocol      消息 / 工具 / 事件 / Usage 类型，事件日志与脱敏
-  tessera-llm           Provider trait；DeepSeek / OpenAI-compatible、Anthropic、Mock；SSE、余额
-  tessera-tools         内置工具（read / write / edit / apply_patch / shell / verify / web_fetch / office / debug / memory / job…）与沙箱
-  tessera-policy        权限策略引擎与 shell 静态分析
-  tessera-context       系统提示组装、规则 / 记忆 / 技能发现、token 计量、压缩与 checkpoint
-  tessera-session       derive_messages / resume_state / fork
-  tessera-core          Runner 内核（工具调度、门禁、审批、taint、hooks、子代理、压缩）
-  tessera-runner        Rust / Python / C / C++ verify 计划探测
-  tessera-lsp           LSP 客户端与诊断提供者（含测试替身 tessera-fake-lsp）
-  tessera-dap           DAP 客户端与测试替身 tessera-fake-dap
-  tessera-mcp           MCP stdio / Streamable HTTP / OAuth 2.1 客户端（含测试替身 tessera-fake-mcp）
-  tessera-office        docx / pptx / xlsx 原生读写与结构校验
-  tessera-orchestrator  Items / Tasks 编排与 git worktree 隔离
-  tessera-workspace     文件 / 内容 / 符号 / 会话索引、Skills 与 Plugins 管理
-  tessera-config        分层配置、工作区信任、持久化授权
-  tessera-rpc           JSONL RPC 服务
-  tessera-eval          mock 场景评测
-  tessera-cli           CLI：run / rpc / tui / sessions / item / task / debug / search / ab / doctor …
-crates/tessera-host    桌面宿主共享模块（工作区 fs、sidecar 参数、服务商档案、Office 预览）
-crates/tessera-native  纯 Rust 原生桌面 UI（eframe/egui，自绘标题栏，无 WebView/JS）
-crates/tessera-xtask   Rust 开发/CI 任务：release-check / package-installer / weak-proxy / make-icon
+  tea-protocol      消息 / 工具 / 事件 / Usage 类型，事件日志与脱敏
+  tea-llm           Provider trait；DeepSeek / OpenAI-compatible、Anthropic、Mock；SSE、余额
+  tea-tools         内置工具（read / write / edit / apply_patch / shell / verify / web_fetch / office / debug / memory / job…）与沙箱
+  tea-policy        权限策略引擎与 shell 静态分析
+  tea-context       系统提示组装、规则 / 记忆 / 技能发现、token 计量、压缩与 checkpoint
+  tea-session       derive_messages / resume_state / fork
+  tea-core          Runner 内核（工具调度、门禁、审批、taint、hooks、子代理、压缩）
+  tea-runner        Rust / Python / C / C++ verify 计划探测
+  tea-lsp           LSP 客户端与诊断提供者（含测试替身 tea-fake-lsp）
+  tea-dap           DAP 客户端与测试替身 tea-fake-dap
+  tea-mcp           MCP stdio / Streamable HTTP / OAuth 2.1 客户端（含测试替身 tea-fake-mcp）
+  tea-office        docx / pptx / xlsx 原生读写与结构校验
+  tea-orchestrator  Items / Tasks 编排与 git worktree 隔离
+  tea-workspace     文件 / 内容 / 符号 / 会话索引、Skills 与 Plugins 管理
+  tea-config        分层配置、工作区信任、持久化授权
+  tea-rpc           JSONL RPC 服务
+  tea-eval          mock 场景评测
+  tea-cli           CLI：run / rpc / tui / sessions / item / task / debug / search / ab / doctor …
+crates/tea-host    桌面宿主共享模块（工作区 fs、sidecar 参数、服务商档案、Office 预览）
+crates/tea-native  纯 Rust 原生桌面 UI（eframe/egui，自绘标题栏，无 WebView/JS）
+crates/tea-xtask   Rust 开发/CI 任务：release-check / package-installer / weak-proxy / make-icon
 fixtures/rust-app       Rust 样例项目（LSP 测试）
 docs/reports/           A/B 实测报告归档与索引（docs/reports/README.md）
 RELEASE.md              发布说明、配置速查、验证清单、已知限制、故障排查
@@ -185,10 +187,10 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第三十二轮桌面端 bug 修复，2026-12-28）：Rust workspace **578** 用例（tessera-native 39、tessera-xtask 8、tessera-host 14）全部通过，`tessera-eval` **22/22**；`cargo fmt --all -- --check`、`cargo clippy --offline -p tessera-native -p tessera-host -p tessera-llm -p tessera-rpc -p tessera-core -p tessera-cli --all-targets -- -D warnings`、`cargo test --offline --workspace` 与 `cargo xtask release-check` 均通过；RPC 冒烟 12/12。第 32 轮修复见 [RELEASE.md](RELEASE.md) §18；第 31 轮界面改动见 §17；R1–R12 的修复范围、验收项与记录见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。主体已在本地 commit `7c1c9fc`（未推送），独立审查修复尚未提交；安装包未重建。
+- 最近一次全量验证（第三十二轮桌面端 bug 修复，2026-12-28）：Rust workspace **578** 用例（tea-native 39、tea-xtask 8、tea-host 14）全部通过，`tea-eval` **22/22**；`cargo fmt --all -- --check`、`cargo clippy --offline -p tea-native -p tea-host -p tea-llm -p tea-rpc -p tea-core -p tea-cli --all-targets -- -D warnings`、`cargo test --offline --workspace` 与 `cargo xtask release-check` 均通过；RPC 冒烟 12/12。第 32 轮修复见 [RELEASE.md](RELEASE.md) §18；第 31 轮界面改动见 §17；R1–R12 的修复范围、验收项与记录见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。主体已在本地 commit `7c1c9fc`（未推送），独立审查修复尚未提交；安装包未重建。
 - 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计，旧 usage 口径，仅作历史记录）；新 usage 口径下经 Command Code 中转重跑 `deepseek/deepseek-v4.1-flash`（14 任务 × 2 臂 × 3 次）与前沿档 `google/gemini-4-neon`（14 任务 × 2 臂 × 1 次）真实 A/B；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
-- 如实结论：新口径 `deepseek/deepseek-v4.1-flash` 上 baseline **40/42（95%）** vs tessera **40/42（95%）**（task-macro 差 +0.0%，CI [−11.9%, +9.5%]）；前沿档 `google/gemini-4-neon`（1 次重复，n=14）baseline **11/14（79%）** vs tessera **11/14（79%）**（task-macro 差 +0.0%，CI [−21.4%, +21.4%]）——均**没有成功率提升的证据**；`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本（DeepSeek 未缓存输入 3.55×、输出 +96%、平均耗时 2.29×；缓存命中 93.0% vs 96.4%）。旧口径（2026-12-28 之前）的 DeepSeek 42/42 与无 approver guard-off 失败等只作历史记录，token/缓存/成本不可与新口径比较。真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）；本机中转上 Claude/GPT 前沿模型返回 `insufficient credits`，未做更多前沿模型重复——不宣称任何「媲美前沿模型」结论。详见 [docs/reports/README.md](docs/reports/README.md)。
+- 如实结论：新口径 `deepseek/deepseek-v4.1-flash` 上 baseline **40/42（95%）** vs tea **40/42（95%）**（task-macro 差 +0.0%，CI [−11.9%, +9.5%]）；前沿档 `google/gemini-4-neon`（1 次重复，n=14）baseline **11/14（79%）** vs tea **11/14（79%）**（task-macro 差 +0.0%，CI [−21.4%, +21.4%]）——均**没有成功率提升的证据**；`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本（DeepSeek 未缓存输入 3.55×、输出 +96%、平均耗时 2.29×；缓存命中 93.0% vs 96.4%）。旧口径（2026-12-28 之前）的 DeepSeek 42/42 与无 approver guard-off 失败等只作历史记录，token/缓存/成本不可与新口径比较。真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）；本机中转上 Claude/GPT 前沿模型返回 `insufficient credits`，未做更多前沿模型重复——不宣称任何「媲美前沿模型」结论。详见 [docs/reports/README.md](docs/reports/README.md)。
 
 ## 已知限制
 
@@ -203,14 +205,18 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 - 主题：4 套内置配色（默认 / 米黄 / 豆沙绿 / 纯黑）；豆沙绿为绿阶调色（画布 `#C7EDCC`）；纯黑为深色主题；所有界面（含标题栏）由 Rust 原生界面按主题自绘，不使用 Windows 原生标题栏着色；窗口圆角在 Windows 11 由 DWM 圆角偏好请求、macOS 由系统提供、其它平台取决于窗口管理器；Windows 10 下为直角窗口。主题与界面状态保存在本机 `<配置目录>/native-ui.json`。
 - 模型与 API：服务商档案保存在本机 `providers.json`（原子写、Unix 0600；尚未接系统凭据库，文件本身仍含密钥）；API Key 不经 IPC 回传，也不在编辑时回显；公网明文 HTTP 与重定向被拒绝，只有 loopback/RFC1918/显式 `.local` 地址允许 HTTP；Anthropic Bearer 认证经环境变量传给 sidecar。
 - 模型自管上下文 `context` 工具只编辑模型可见的消息范围（系统提示不可改；当前回合受保护；每步最多一次编辑；节省 tokens 为估算；被删消息仍留在事件日志中，仅通过 `context/snapshot` 改变后续投影）；桌面模型选择器的参考价为手工维护的 CNY 参考值（未知模型不显示价格）；「应用到此会话」以同一会话 id 重启 sidecar 恢复（历史保留，旧进程内后台 job / 调试会话不保留，运行中的回合会拒绝切换）；`sessions export` 为静态页面（不含子代理子日志）。
-- 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [crates/tessera-native/README.md](crates/tessera-native/README.md)。
+- 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [crates/tea-native/README.md](crates/tea-native/README.md)。
 
 ## 文档
 
 - [RELEASE.md](RELEASE.md) — 快速上手、配置速查、A/B 实测结果、RC 检查表、打包 / 签名 / 校验、已知限制、故障排查
-- [crates/tessera-native/README.md](crates/tessera-native/README.md) — 原生桌面端架构、模块、验证记录
+- [crates/tea-native/README.md](crates/tea-native/README.md) — 原生桌面端架构、模块、验证记录
 - [docs/reports/README.md](docs/reports/README.md) — 真实模型 / 弱模型 A/B 实测报告索引（7 份报告归档于 `docs/reports/`：`AB-REPORT-run1.md`、`AB-REPORT-run2.md`、`AB-REPORT.md`、`AB-REPORT-weak-run1.md`、`AB-REPORT-weak.md`、`AB-REPORT-r10.md`、`AB-REPORT-r10-noguard.md`）
 
 ## 许可证
 
-MIT（见 [LICENSE](LICENSE)）。
+**MIT + NO CLAUDE License (MITNC-1.0) + 非商用限制（自定义修改版）**（SPDX：`LicenseRef-MITNC-1.0-NC`，见 [LICENSE](LICENSE)）。
+
+- 基于社区协议 **MIT + NO CLAUDE License (MITNC-1.0)**（`https://github.com/the-shop/mitnc`）：MIT 式宽松授权，但明确把 **Anthropic, PBC 及其关联方（>50% 控制或实际控制）、代表其行事的员工/代理，以及 Claude、Claude Code、ClaudeBot 等由 Anthropic 拥有/运营/控制或为其运行的模型、抓取器与自动化系统** 列为 Excluded Party，不授予任何权利（访问、复制、抓取、训练/微调/蒸馏、评测、修改、分发、商用等一律禁止；向 Excluded Party 的转授权无效）。
+- **非商用限制（第 3 节，新增）**：在所有被许可方（含非 Excluded Party）之上额外限制——仅允许 **Noncommercial Purposes**（个人学习/研究/实验/测试、教育、学术与公共研究、慈善、公共安全/卫生、环保、政府机构、业余项目等，且无预期商业应用或报酬）；不得出售、授权、出租或用于商业产品、服务及营收活动。商业使用需另行取得版权持有者书面许可。
+- 这是 **source-available 非商业许可**（非 OSI 开源；原 MIT 许可已替换）。说明：MITNC 原文的 NC 指 **No Claude / No Capture**；本项目按你的要求在其上叠加了“全员不可商用”条款，因此 LICENSE 头部标注为自定义修改版并使用 `LicenseRef-MITNC-1.0-NC`。

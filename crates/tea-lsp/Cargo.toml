@@ -1,0 +1,26 @@
+[package]
+name = "tea-lsp"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tea-runner = { path = "../tea-runner" }
+tea-protocol = { path = "../tea-protocol" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tea-core = { path = "../tea-core" }
+tea-llm = { path = "../tea-llm" }
+tea-tools = { path = "../tea-tools" }
+tokio-util.workspace = true
+
+# Deterministic LSP test double used by tests/lsp_diagnostics.rs (spawns this
+# binary as a fake language server that publishes diagnostics for files that
+# contain the LSP_ERROR / LSP_WARN markers).
+[[bin]]
+name = "tea-fake-lsp"
+path = "src/bin/tea-fake-lsp.rs"

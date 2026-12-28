@@ -1,0 +1,17 @@
+[package]
+name = "tea-llm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tea-config = { path = "../tea-config" }
+tea-protocol = { path = "../tea-protocol" }
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+reqwest.workspace = true

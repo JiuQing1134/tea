@@ -1,0 +1,3928 @@
+//! Native Tea desktop application state + actions (no WebView, no JS).
+//!
+//! The UI thread owns this struct. Background threads (sidecar readers, CLI helpers,
+//! search workers) send `UiMsg` values through a channel drained at the top of every
+//! frame; each message requests a repaint so the UI reacts immediately.
+
+use eframe::egui;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tea_host::sidecar::{self, RpcStartOptions};
+use tea_host::{fsops, office_view, providers};
+use tea_workspace::index::SharedIndex;
+use tea_workspace::symbols::SharedSymbolIndex;
+
+use crate::i18n::{self, t, tv, Lang};
+use crate::rpc::{self, CliResult, RpcHandle, UiMsg};
+use crate::settings::{self, UiSettings};
+use crate::state::{ChatState, Connection};
+use crate::theme::{Palette, ThemeId};
+
+/// The six views of the left sidebar, picked from the activity rail at the far left
+/// (icon strip: Skills · Plugins · Files · Source Control · Items · Memory).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LeftView {
+    #[default]
+    Skills,
+    Plugins,
+    Files,
+    SourceControl,
+    Items,
+    Memory,
+}
+
+impl LeftView {
+    pub fn key(self) -> &'static str {
+        match self {
+            LeftView::Skills => "skills",
+            LeftView::Plugins => "plugins",
+            LeftView::Files => "files",
+            LeftView::SourceControl => "source_control",
+            LeftView::Items => "items",
+            LeftView::Memory => "memory",
+        }
+    }
+    /// Parse a persisted view key. The old `"changes"` value (round ≤ 30) maps to the
+    /// renamed Source Control view; unknown values fall back to Skills.
+    pub fn from_key(s: &str) -> LeftView {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plugins" => LeftView::Plugins,
+            "files" => LeftView::Files,
+            "changes" | "source_control" => LeftView::SourceControl,
+            "items" => LeftView::Items,
+            "memory" => LeftView::Memory,
+            _ => LeftView::Skills,
+        }
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            LeftView::Skills => "Skills",
+            LeftView::Plugins => "Plugins",
+            LeftView::Files => "Files",
+            LeftView::SourceControl => "Source Control",
+            LeftView::Items => "Items",
+            LeftView::Memory => "Memory",
+        }
+    }
+}
+
+/// Tabs of the Problems / Events / Output dialog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActivityTab {
+    Problems,
+    Events,
+    Output,
+}
+
+/// Small centered dialogs (round 31: the former right-panel Activity tabs and the former
+/// Settings pages for session defaults / workspace trust / host status).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dialog {
+    SessionDefaults,
+    Trust,
+    HostStatus,
+    Problems,
+    EventsOutput,
+    Sources,
+}
+
+impl Dialog {
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Dialog::SessionDefaults => "New session settings",
+            Dialog::Trust => "Workspace trust & configuration",
+            Dialog::HostStatus => "Host, balance & session",
+            Dialog::Problems => "Problems",
+            Dialog::EventsOutput => "Events & output",
+            Dialog::Sources => "Skill & plugin repositories",
+        }
+    }
+}
+
+/// Top-level title-bar menus (plus the `…` overflow holding the trailing menus when the
+/// window is too narrow to show them all).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    File,
+    Edit,
+    Run,
+    Help,
+    Overflow,
+}
+
+impl Menu {
+    pub fn key(self) -> &'static str {
+        match self {
+            Menu::File => "file",
+            Menu::Edit => "edit",
+            Menu::Run => "run",
+            Menu::Help => "help",
+            Menu::Overflow => "overflow",
+        }
+    }
+}
+
+/// Commands in the Run menu: compile / run / test the detected workspace project in an
+/// external terminal window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProjectAction {
+    Build,
+    Run,
+    Test,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SettingsPage {
+    Home,
+    Appearance,
+    Providers,
+    Prompts,
+    Skills,
+    Plugins,
+    AgentSession,
+    Trust,
+    Host,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ComposerMode {
+    Chat,
+    Task,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TabKind {
+    Agent,
+    File,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tab {
+    pub id: String,
+    pub kind: TabKind,
+    pub title: String,
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct FileBuf {
+    pub content: String,
+    pub original: String,
+    pub dirty: bool,
+    pub truncated: bool,
+    pub size: u64,
+    pub error: Option<String>,
+    pub office: Option<Value>,
+    /// 1-based (line, column) jump target coming from Quick Open / Problems / Search.
+    pub jump: Option<(usize, usize)>,
+}
+
+/// Title-bar global search state: one query, four background parts (files, symbols, text
+/// content, past sessions) merged in the dropdown in priority order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    All,
+    Files,
+    Symbols,
+    Content,
+}
+
+impl SearchScope {
+    pub fn hint_key(self) -> &'static str {
+        match self {
+            SearchScope::All => "Search files, symbols, content…",
+            SearchScope::Files => "Jump to file…",
+            SearchScope::Symbols => "Go to symbol…",
+            SearchScope::Content => "Search file content…",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SearchState {
+    pub query: String,
+    /// Scope selected by the shortcut that opened the command box. Background
+    /// searches may still complete for every part, but only this scope is
+    /// displayed/navigable until the user invokes a different shortcut.
+    pub scope: SearchScope,
+    /// Request keyboard focus for the title-bar search box on the next frame.
+    pub focus: bool,
+    /// Last observed focus state. Kept separately because egui may process
+    /// Escape and clear the live TextEdit focus before the frame closure runs.
+    pub focused: bool,
+    /// Index of the keyboard-selected row in the flattened dropdown hit list.
+    pub active: usize,
+    /// Set when the user dismissed the dropdown (Esc / opened a result); cleared on typing.
+    pub hide_dropdown: bool,
+    /// Scroll the active row into view on the next dropdown frame (keyboard navigation).
+    pub scroll_active: bool,
+    /// Screen rects recorded by the dropdown each frame (title-bar box + dropdown panel).
+    pub anchor: Option<egui::Rect>,
+    pub dropdown: Option<egui::Rect>,
+    /// egui id of the title-bar search TextEdit (to surrender focus after opening a hit).
+    pub box_id: Option<egui::Id>,
+    pub file_results: Vec<Value>,
+    pub symbol_results: Vec<Value>,
+    pub session_results: Vec<Value>,
+    pub content_results: Vec<Value>,
+    pub content_files_scanned: u64,
+    pub content_truncated: bool,
+    pub indexed: Option<u64>,
+    pub error: Option<String>,
+    pub loading: bool,
+    /// Background parts still in flight for the current query (0..=4).
+    pub pending_parts: u8,
+    pub seq: u64,
+    pub last_change: Option<Instant>,
+    pub pending: bool,
+}
+
+#[derive(Default)]
+pub struct ChangesState {
+    pub scope: String,
+    pub files: Vec<Value>,
+    pub truncated: bool,
+    pub loading: bool,
+    /// When the in-flight `GitDiff` request started; drives the stuck-spinner timeout
+    /// so a panicked/never-reporting worker cannot leave `loading` true forever.
+    pub loading_since: Option<Instant>,
+    pub error: Option<String>,
+    pub last_change: Option<Instant>,
+    pub pending: bool,
+}
+
+/// Give up on a `GitDiff` worker after this long and surface an error instead of
+/// leaving the Changes panel stuck on "Loading".
+pub const CHANGES_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default, Clone)]
+pub struct CatalogState {
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub query: String,
+    pub results: Vec<Value>,
+    pub installed: Vec<Value>,
+    pub detail: Option<Value>,
+}
+
+/// A prompt queued client-side (sent while a turn is running / connecting, or
+/// kept for retry when the sidecar rejected it). Images travel with the prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub images: Vec<crate::images::PendingImage>,
+}
+
+impl QueuedPrompt {
+    /// RPC `prompt` command with optional image attachments.
+    pub fn command(&self) -> Value {
+        let mut v = json!({"type": "prompt", "text": self.text});
+        if !self.images.is_empty() {
+            let imgs: Vec<Value> = self.images.iter().map(|i| json!({"path": i.path, "media_type": i.media_type})).collect();
+            v["images"] = json!(imgs);
+        }
+        v
+    }
+}
+
+/// Connected skill / plugin repositories (sources) shown in the Sources dialog.
+#[derive(Default, Clone)]
+pub struct SourcesState {
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Connected sources (`SourceRecord` JSON).
+    pub list: Vec<Value>,
+    /// Built-in presets with their connected flag (`PresetInfo` JSON).
+    pub presets: Vec<Value>,
+    /// Free-form repository URL or local folder input (one target per line).
+    pub add_input: String,
+    /// Preset ids checked (multi-select) for the next batch connect.
+    pub selected: std::collections::BTreeSet<String>,
+    /// Targets currently being fetched / connected by a running batch.
+    pub in_flight: Vec<String>,
+    /// Screen rects of the dialog's buttons recorded each frame (`connect`,
+    /// `select-all`, `connect-selected`, `preset-select:<id>`, `preset-connect:<id>`).
+    /// Used by the headless UI tests to click the batch-connect controls.
+    pub action_rects: HashMap<String, egui::Rect>,
+}
+
+#[derive(Clone)]
+pub struct ProfileView {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    pub website: String,
+    pub kind: String,
+    pub base_url: String,
+    pub auth: String,
+    pub model: String,
+    /// Models selectable for this provider in the chat model picker (multi-select in the
+    /// provider editor; the default `model` is used for new sessions).
+    pub models: Vec<String>,
+    pub has_key: bool,
+    pub key_hint: String,
+}
+
+impl ProfileView {
+    fn from_profile(p: &providers::ProviderProfile) -> Self {
+        Self {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            note: p.note.clone(),
+            website: p.website.clone(),
+            kind: p.kind.clone(),
+            base_url: p.base_url.clone(),
+            auth: p.auth.clone(),
+            model: p.model.clone(),
+            models: p.models.clone(),
+            has_key: !p.api_key.trim().is_empty(),
+            key_hint: p.key_hint(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ProfileDraft {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub note: String,
+    pub website: String,
+    pub kind: String,
+    pub base_url: String,
+    pub auth: String,
+    pub model: String,
+    pub api_key: String,
+    /// Masked hint of the already-saved key (shown while editing; blank input keeps it).
+    pub key_hint: String,
+    pub show_key: bool,
+    pub error: Option<String>,
+    pub models: Vec<String>,
+    /// Models picked (multi-select) from `models`; saved with the profile and listed in the
+    /// chat model picker. Fetched models are all picked automatically.
+    pub picked: Vec<String>,
+    pub models_loading: bool,
+    pub models_seq: u64,
+}
+
+impl ProfileDraft {
+    pub fn from_view(p: &ProfileView) -> Self {
+        Self {
+            editing_id: Some(p.id.clone()),
+            name: p.name.clone(),
+            note: p.note.clone(),
+            website: p.website.clone(),
+            kind: p.kind.clone(),
+            base_url: p.base_url.clone(),
+            auth: if p.kind == "anthropic" && p.auth == "bearer" { "bearer".into() } else { "x-api-key".into() },
+            model: p.model.clone(),
+            models: p.models.clone(),
+            picked: p.models.clone(),
+            key_hint: p.key_hint.clone(),
+            ..Default::default()
+        }
+    }
+    pub fn blank() -> Self {
+        Self { kind: "anthropic".into(), auth: "x-api-key".into(), ..Default::default() }
+    }
+}
+
+#[derive(Clone)]
+pub struct ItemDraft {
+    pub editing_id: Option<String>,
+    pub title: String,
+    pub goal: String,
+    pub brief: String,
+    pub project: String,
+}
+
+#[derive(Clone)]
+pub struct PromptDraft {
+    pub index: Option<usize>,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub struct BranchDraft {
+    pub session: String,
+    pub mode: String,
+    pub seq: String,
+}
+
+#[derive(Clone)]
+pub struct SessionMenu {
+    pub id: String,
+    pub last_seq: u64,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Continuation for a pending RPC response, keyed by request id (`c1`, `c2`, …).
+pub enum Pending {
+    GetState,
+    GetEvents,
+    /// Page in the window of events older than the currently loaded history.
+    GetEventsOlder,
+    Prompt {
+        /// Prompt text, kept so a rejected request can be re-queued instead of lost.
+        text: String,
+        /// Image attachments of the prompt (also re-queued on rejection).
+        images: Vec<crate::images::PendingImage>,
+    },
+    Approval {
+        id: String,
+        decision: String,
+        feedback: Option<String>,
+    },
+    /// Live policy mode switch sent to the running sidecar.
+    SetPolicyMode {
+        mode: String,
+    },
+    /// Live reasoning-effort switch (applies to the next turn of the running sidecar).
+    SetReasoningEffort {
+        effort: String,
+    },
+    ClearTaint,
+    ApprovalsList,
+    ApprovalRevoke,
+    Compact,
+    ItemList,
+    TaskList,
+    Dispatch,
+    TaskAction {
+        verb: String,
+    },
+    ItemSave {
+        editing_id: Option<String>,
+    },
+    ItemDelete {
+        id: String,
+    },
+    TaskDiff {
+        id: String,
+    },
+    TaskApply,
+    TaskSteer,
+    Other,
+}
+
+struct PendingRpcStart {
+    resume: Option<String>,
+    since: Instant,
+    force_killed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseIntent {
+    Tab(String),
+    App,
+}
+
+pub struct CloseConfirm {
+    pub intent: CloseIntent,
+    pub paths: Vec<String>,
+}
+
+pub struct NativeApp {
+    pub settings: UiSettings,
+    pub cfg_dir: PathBuf,
+    pub theme: ThemeId,
+    pub theme_applied: Option<ThemeId>,
+    pub state: ChatState,
+    pub tx: Sender<UiMsg>,
+    pub rx: Receiver<UiMsg>,
+    pub rpc: Option<RpcHandle>,
+    pending_rpc_start: Option<PendingRpcStart>,
+    pub pending: HashMap<String, Pending>,
+    pub next_req_id: u64,
+    pub expecting_exit: bool,
+    pub start_in_flight: u8,
+    pub pending_prompt: Option<QueuedPrompt>,
+    pub pending_dispatch: Option<(String, Option<String>)>,
+    /// Session history events loaded for this session (the newest window plus
+    /// any older pages paged in). Kept separate from `state.events`, which is
+    /// capped at `MAX_EVENTS` and also holds live events.
+    pub history_events: Vec<Value>,
+    pub started_resumed: bool,
+    pub connecting: bool,
+    pub start_error: String,
+    // chrome
+    pub sidebar_open: bool,
+    pub side_w: f32,
+    pub left_view: LeftView,
+    pub dialog: Option<Dialog>,
+    /// Remembered top-left positions of floating (draggable, non-modal) windows, keyed by
+    /// window id (`dialog-sources`, `settings-sheet`, `item`, `catalog-detail`, …). Positions
+    /// start centered and are clamped back into the screen on every draw.
+    pub floating_positions: HashMap<String, egui::Pos2>,
+    /// Screen rects of the floating windows drawn in the last frame (used by headless tests
+    /// to hit-test title rows and buttons).
+    pub window_rects: HashMap<String, egui::Rect>,
+    /// Screen rects and scroll state recorded by the pinned Skills/Plugins toolbars
+    /// (headless tests verify the search box stays fixed while the list scrolls).
+    pub skills_search_rect: Option<egui::Rect>,
+    pub skills_list_rect: Option<egui::Rect>,
+    pub skills_scroll_offset: f32,
+    pub plugins_search_rect: Option<egui::Rect>,
+    pub plugins_list_rect: Option<egui::Rect>,
+    pub plugins_scroll_offset: f32,
+    pub dialog_tab: ActivityTab,
+    pub settings_open: bool,
+    /// Whether the settings sheet was the front-most window just before the current pointer
+    /// press (captured at frame start, before the click on the main UI raises the main
+    /// window). The rail gear closes settings when it was already in front, otherwise it
+    /// brings it back to the front.
+    pub settings_front_on_press: bool,
+    pub settings_page: SettingsPage,
+    // title-bar menus
+    pub menu_open: Option<Menu>,
+    pub menu_title_rects: Vec<(Menu, egui::Rect)>,
+    pub menu_popup_rect: Option<egui::Rect>,
+    pub menu_item_hits: Vec<(Option<crate::ui::menu::MenuAction>, egui::Rect)>,
+    /// Last focused widget, so Edit-menu commands (Undo / Cut / Copy / Paste / …) can
+    /// restore the editor focus that the menu click surrendered.
+    pub last_text_focus: Option<egui::Id>,
+    /// One-shot: restore `last_text_focus` at the start of the next frame.
+    pub focus_restore: bool,
+    /// Key events queued by Edit-menu commands, injected into the input at the next frame.
+    pub pending_edit_keys: Vec<egui::Event>,
+    /// Independent OS debug window (eframe immediate viewport); closed → false, re-open
+    /// from Run → Open debug window.
+    pub debug_window_open: bool,
+    /// Screen rects of the theme-dot options drawn by Settings → Appearance (used by the
+    /// headless UI tests to click a theme).
+    pub theme_item_rects: Vec<(crate::theme::ThemeId, egui::Rect)>,
+    // tabs & files
+    pub tabs: Vec<Tab>,
+    pub active_tab: String,
+    pub files: HashMap<String, FileBuf>,
+    pub close_confirm: Option<CloseConfirm>,
+    // explorer
+    pub root_path: Option<PathBuf>,
+    pub tree_children: HashMap<String, Vec<fsops::DirEntryInfo>>,
+    pub tree_expanded: HashSet<String>,
+    pub tree_error: Option<String>,
+    // sessions
+    pub sessions: Vec<Value>,
+    pub sessions_error: Option<String>,
+    pub session_menu: Option<SessionMenu>,
+    pub branch_dialog: Option<BranchDraft>,
+    // composer
+    pub composer_text: String,
+    pub composer_mode: ComposerMode,
+    pub task_item_id: Option<String>,
+    pub model_popup: bool,
+    pub ws_popup: bool,
+    pub ws_path_input: String,
+    pub ctx_popup: bool,
+    pub composer_focus: bool,
+    /// Sent prompts (oldest first) recalled with ↑ / ↓ in the composer.
+    pub composer_history: Vec<String>,
+    /// Index into `composer_history` while browsing it with ↑ / ↓ (None = editing live text).
+    pub composer_hist_idx: Option<usize>,
+    /// Text that was in the composer before history browsing started (restored on ↓ past newest).
+    pub composer_draft: Option<String>,
+    /// Move the composer caret to the end after a programmatic text change (history recall).
+    pub composer_cursor_end: bool,
+    /// True while an IME preedit (composition) is active in the composer, so plain Enter
+    /// only confirms the composition instead of sending the message.
+    pub composer_ime_active: bool,
+    /// Soft "turn is about to start" latch between sending a prompt and `turn/started`,
+    /// so a second Enter in that window queues instead of racing the sidecar.
+    pub awaiting_turn_start: bool,
+    /// Start of the current turn (or the prompt that is about to start one), for the
+    /// per-turn wall-clock time limit (`settings.turn_timeout_min`).
+    pub turn_started_at: Option<Instant>,
+    /// Set once the current turn has been cancelled by the time limit (prevents repeats).
+    pub turn_timed_out: bool,
+    /// Messages submitted while a turn is running; sent automatically when it ends
+    /// (or immediately with Esc when idle).
+    pub queued_prompts: Vec<QueuedPrompt>,
+    /// Images attached to the next prompt (pasted from the clipboard or dropped
+    /// onto the window). Cleared when the prompt is accepted/queued.
+    pub pending_images: Vec<crate::images::PendingImage>,
+    /// Decoded textures for thumbnails, keyed by attachment path (composer + timeline).
+    pub image_textures: HashMap<String, egui::TextureHandle>,
+    /// Attachment paths whose texture could not be decoded (avoid retrying every frame).
+    pub image_texture_failed: HashSet<String>,
+    /// Connected repositories dialog state (Skills / Plugins views).
+    pub sources: SourcesState,
+    /// A manual "Compact now" requested while a turn was running: runs on turn end.
+    pub pending_compact: bool,
+    /// When the last queued/deferred request was rejected with "turn already running"
+    /// (the sidecar was still finishing turn-end hooks), retry draining at this instant.
+    pub drain_retry_at: Option<Instant>,
+    /// Composer agent-permissions popover (opened from the shield chip).
+    pub policy_popup: bool,
+    pub policy_anchor: Option<egui::Rect>,
+    pub policy_popup_rect: Option<egui::Rect>,
+    // profiles / providers
+    pub profiles: Vec<ProfileView>,
+    pub providers_path: String,
+    pub profile_draft: Option<ProfileDraft>,
+    pub fetch_seq: u64,
+    // trust / balance
+    pub trust: Option<Value>,
+    pub trust_error: Option<String>,
+    pub balance: Option<Value>,
+    pub balance_loading: bool,
+    // title-bar search / changes
+    pub search: SearchState,
+    pub changes: ChangesState,
+    pub file_index: Option<(PathBuf, Arc<SharedIndex>)>,
+    pub symbol_index: Option<(PathBuf, Arc<SharedSymbolIndex>)>,
+    // catalogs
+    pub skills: CatalogState,
+    pub plugins: CatalogState,
+    // items & tasks (left sidebar Items view)
+    pub item_search: String,
+    pub item_modal: Option<ItemDraft>,
+    pub task_diff: Option<(String, String)>,
+    pub task_steer: Option<(String, String)>,
+    // agent memory (`<workspace>/.tea/MEMORY.md`)
+    pub memory_text: String,
+    pub memory_loaded: bool,
+    pub memory_error: Option<String>,
+    // debug (DAP) — worker thread snapshot + panel form state (persisted in UiSettings)
+    pub debug: crate::debug::DebugBridge,
+    pub debug_seq_seen: u64,
+    pub debug_state: Value,
+    pub debug_error: Option<String>,
+    pub debug_program: String,
+    pub debug_args: String,
+    pub debug_adapter: String,
+    pub debug_stop_on_entry: bool,
+    pub debug_bps: Vec<settings::DebugBp>,
+    pub debug_bp_path: String,
+    pub debug_bp_line: String,
+    pub debug_bp_cond: String,
+    pub debug_bp_edit: Option<(usize, String)>,
+    pub debug_expr: String,
+    pub debug_watch_input: String,
+    pub debug_frame: i64,
+    // popup anchors (per-frame screen rects)
+    pub model_anchor: Option<egui::Rect>,
+    pub model_popup_rect: Option<egui::Rect>,
+    pub ws_anchor: Option<egui::Rect>,
+    pub ws_popup_rect: Option<egui::Rect>,
+    pub ctx_anchor: Option<egui::Rect>,
+    pub ctx_popup_rect: Option<egui::Rect>,
+    pub subagent_anchor: Option<egui::Rect>,
+    pub subagent_popup_rect: Option<egui::Rect>,
+    pub subagent_popup: bool,
+    // prompt template editor
+    pub prompt_draft: Option<PromptDraft>,
+    // approvals
+    pub approval_feedback: String,
+    pub approval_busy: bool,
+    /// Persisted always-allow grants for the current workspace.
+    pub persisted_approvals: Vec<Value>,
+    pub persisted_approvals_loading: bool,
+    pub persisted_approvals_error: Option<String>,
+    pub approval_clear_confirm: bool,
+    // misc
+}
+
+impl NativeApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::platform::round_corners(cc);
+        Self::with_ctx(&cc.egui_ctx)
+    }
+
+    /// Build the app state against an egui context (used by `new` and by headless UI tests).
+    pub fn with_ctx(ctx: &egui::Context) -> Self {
+        crate::fonts::install(ctx);
+        let cfg_dir = settings::config_dir();
+        let mut settings = UiSettings::load(&cfg_dir);
+        // Layout migration (round 31): the right sidebar is gone (old `right_open` /
+        // `right_w` keys are ignored by serde). Bump the layout generation once; the old
+        // `left_view` string `"changes"` is mapped to Source Control by `LeftView::from_key`.
+        if settings.layout_version < 3 {
+            settings.layout_version = 3;
+            let _ = settings.save(&cfg_dir);
+        }
+        let theme = ThemeId::from_id(&settings.theme);
+        i18n::set_lang(i18n::detect_lang(&settings.lang));
+        theme.palette().install(ctx);
+        let (tx, rx) = channel();
+        let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 360.0);
+        let left_view = LeftView::from_key(&settings.left_view);
+        let mut app = Self {
+            theme,
+            theme_applied: Some(theme),
+            sidebar_open: settings.sidebar_open,
+            side_w,
+            left_view,
+            dialog: None,
+            floating_positions: HashMap::new(),
+            window_rects: HashMap::new(),
+            skills_search_rect: None,
+            skills_list_rect: None,
+            skills_scroll_offset: 0.0,
+            plugins_search_rect: None,
+            plugins_list_rect: None,
+            plugins_scroll_offset: 0.0,
+            dialog_tab: ActivityTab::Problems,
+            settings_open: false,
+            settings_front_on_press: false,
+            settings_page: SettingsPage::Home,
+            menu_open: None,
+            menu_title_rects: Vec::new(),
+            theme_item_rects: Vec::new(),
+            menu_popup_rect: None,
+            menu_item_hits: Vec::new(),
+            last_text_focus: None,
+            focus_restore: false,
+            pending_edit_keys: Vec::new(),
+            debug_window_open: false,
+            tabs: vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }],
+            active_tab: "agent".into(),
+            files: HashMap::new(),
+            close_confirm: None,
+            root_path: None,
+            tree_children: HashMap::new(),
+            tree_expanded: HashSet::new(),
+            tree_error: None,
+            sessions: Vec::new(),
+            sessions_error: None,
+            session_menu: None,
+            branch_dialog: None,
+            composer_text: String::new(),
+            composer_mode: ComposerMode::Chat,
+            task_item_id: None,
+            model_popup: false,
+            ws_popup: false,
+            ws_path_input: settings.last_workspace.clone(),
+            ctx_popup: false,
+            composer_focus: false,
+            composer_history: Vec::new(),
+            composer_hist_idx: None,
+            composer_draft: None,
+            composer_cursor_end: false,
+            composer_ime_active: false,
+            awaiting_turn_start: false,
+            turn_started_at: None,
+            turn_timed_out: false,
+            queued_prompts: Vec::new(),
+            pending_images: Vec::new(),
+            image_textures: HashMap::new(),
+            image_texture_failed: HashSet::new(),
+            sources: SourcesState::default(),
+            pending_compact: false,
+            drain_retry_at: None,
+            policy_popup: false,
+            policy_anchor: None,
+            policy_popup_rect: None,
+            profiles: Vec::new(),
+            providers_path: String::new(),
+            profile_draft: None,
+            fetch_seq: 0,
+            trust: None,
+            trust_error: None,
+            balance: None,
+            balance_loading: false,
+            search: SearchState::default(),
+            changes: ChangesState { scope: "working".into(), ..Default::default() },
+            file_index: None,
+            symbol_index: None,
+            skills: CatalogState::default(),
+            plugins: CatalogState::default(),
+            item_search: String::new(),
+            item_modal: None,
+            task_diff: None,
+            task_steer: None,
+            memory_text: String::new(),
+            memory_loaded: false,
+            memory_error: None,
+            debug: crate::debug::DebugBridge::spawn(),
+            debug_seq_seen: 0,
+            debug_state: crate::debug::idle_value(),
+            debug_error: None,
+            debug_program: settings.debug_program.clone(),
+            debug_args: settings.debug_args.clone(),
+            debug_adapter: settings.debug_adapter.clone(),
+            debug_stop_on_entry: settings.debug_stop_on_entry,
+            debug_bps: settings.debug_bps.clone(),
+            debug_bp_path: String::new(),
+            debug_bp_line: String::new(),
+            debug_bp_cond: String::new(),
+            debug_bp_edit: None,
+            debug_expr: String::new(),
+            debug_watch_input: String::new(),
+            debug_frame: 0,
+            model_anchor: None,
+            model_popup_rect: None,
+            ws_anchor: None,
+            ws_popup_rect: None,
+            ctx_anchor: None,
+            ctx_popup_rect: None,
+            subagent_anchor: None,
+            subagent_popup_rect: None,
+            subagent_popup: false,
+            prompt_draft: None,
+            approval_feedback: String::new(),
+            approval_busy: false,
+            persisted_approvals: Vec::new(),
+            persisted_approvals_loading: false,
+            persisted_approvals_error: None,
+            approval_clear_confirm: false,
+            state: ChatState::new(),
+            tx,
+            rx,
+            rpc: None,
+            pending_rpc_start: None,
+            pending: HashMap::new(),
+            next_req_id: 0,
+            expecting_exit: false,
+            start_in_flight: 0,
+            pending_prompt: None,
+            pending_dispatch: None,
+            history_events: Vec::new(),
+            started_resumed: false,
+            connecting: false,
+            start_error: String::new(),
+            settings,
+            cfg_dir,
+        };
+        app.refresh_profiles();
+        app.debug.set_watch(app.settings.debug_watch.clone());
+        // Restore the last workspace if it still exists.
+        let last = app.settings.last_workspace.clone();
+        if !last.is_empty() && Path::new(&last).is_dir() {
+            app.set_workspace(last, ctx);
+        }
+        // Load the data for whichever left-sidebar view is active on startup.
+        match app.left_view {
+            LeftView::Skills => app.load_skills(ctx),
+            LeftView::Plugins => app.load_plugins(ctx),
+            LeftView::Files => app.refresh_explorer(),
+            LeftView::Memory => app.load_memory(),
+            _ => {}
+        }
+        app.apply_shot_state(ctx);
+        app
+    }
+
+    /// Diagnostic hook for automated screenshots (headless CI / release review): when
+    /// `TEA_UI_STATE` is set, apply a comma-separated list of UI states once at
+    /// startup, e.g. `left=memory,menu=run`, `settings=appearance`, `dialog=trust`,
+    /// `debugwin=1`. Never set during normal use, so it has no effect on the app.
+    fn apply_shot_state(&mut self, ctx: &egui::Context) {
+        let Ok(raw) = std::env::var("TEA_UI_STATE") else { return };
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (key, value) = token.split_once('=').unwrap_or((token, "1"));
+            match key {
+                "left" => crate::ui::sidebar::select_view(self, LeftView::from_key(value), ctx),
+                "sidebar" => self.sidebar_open = value != "0",
+                "menu" => {
+                    self.menu_open = match value {
+                        "file" => Some(Menu::File),
+                        "edit" => Some(Menu::Edit),
+                        "run" => Some(Menu::Run),
+                        "help" => Some(Menu::Help),
+                        _ => None,
+                    }
+                }
+                "settings" => {
+                    self.settings_open = true;
+                    self.settings_page = match value {
+                        "providers" => SettingsPage::Providers,
+                        "prompts" => SettingsPage::Prompts,
+                        "skills" => SettingsPage::Skills,
+                        "plugins" => SettingsPage::Plugins,
+                        "agent" => SettingsPage::AgentSession,
+                        "trust" => SettingsPage::Trust,
+                        "host" => SettingsPage::Host,
+                        _ => SettingsPage::Appearance,
+                    };
+                    self.refresh_trust();
+                    if self.settings_page == SettingsPage::Providers {
+                        self.refresh_profiles();
+                    }
+                }
+                "dialog" => {
+                    let (dlg, tab) = match value {
+                        "session" => (Dialog::SessionDefaults, ActivityTab::Problems),
+                        "trust" => (Dialog::Trust, ActivityTab::Problems),
+                        "host" => (Dialog::HostStatus, ActivityTab::Problems),
+                        "events" => (Dialog::EventsOutput, ActivityTab::Events),
+                        "output" => (Dialog::EventsOutput, ActivityTab::Output),
+                        _ => (Dialog::Problems, ActivityTab::Problems),
+                    };
+                    self.dialog = Some(dlg);
+                    self.dialog_tab = tab;
+                    if matches!(dlg, Dialog::Trust) {
+                        self.refresh_trust();
+                        self.refresh_persisted_approvals();
+                    }
+                }
+                "debugwin" => self.debug_window_open = true,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn pal(&self) -> &'static Palette {
+        self.theme.palette()
+    }
+
+    /// Collapse/expand a settings card header, remembered across restarts.
+    pub fn toggle_section(&mut self, title: &str) {
+        if let Some(i) = self.settings.collapsed_sections.iter().position(|s| s == title) {
+            self.settings.collapsed_sections.remove(i);
+        } else {
+            self.settings.collapsed_sections.push(title.to_string());
+        }
+        self.save_settings();
+    }
+
+    pub fn save_settings(&mut self) {
+        self.settings.sidebar_open = self.sidebar_open;
+        self.settings.side_w = Some(self.side_w);
+        self.settings.left_view = self.left_view.key().to_string();
+        self.settings.theme = self.theme.id().to_string();
+        self.settings.debug_program = self.debug_program.clone();
+        self.settings.debug_args = self.debug_args.clone();
+        self.settings.debug_adapter = self.debug_adapter.clone();
+        self.settings.debug_stop_on_entry = self.debug_stop_on_entry;
+        self.settings.debug_bps = self.debug_bps.clone();
+        let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    pub fn set_theme(&mut self, id: ThemeId, ctx: &egui::Context) {
+        self.theme = id;
+        id.palette().install(ctx);
+        self.theme_applied = Some(id);
+        self.settings.theme = id.id().to_string();
+        let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    pub fn set_lang(&mut self, l: Lang, ctx: &egui::Context) {
+        i18n::set_lang(l);
+        self.settings.lang = l.code().to_string();
+        let _ = self.settings.save(&self.cfg_dir);
+        ctx.request_repaint();
+    }
+
+    pub fn workspace_name(&self) -> String {
+        let ws = &self.state.workspace;
+        if ws.is_empty() {
+            return String::new();
+        }
+        let p = ws.replace('\\', "/");
+        let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+        if name.is_empty() {
+            ws.clone()
+        } else {
+            name
+        }
+    }
+
+    // ------------------------------------------------------------------ workspace
+
+    pub fn open_workspace(&mut self, path: &str, ctx: &egui::Context) {
+        let p = path.trim().to_string();
+        if p.is_empty() {
+            self.state.toast("warn", t("Enter a workspace folder path"));
+            return;
+        }
+        match std::fs::canonicalize(&p) {
+            Ok(c) if c.is_dir() => self.set_workspace(display_path(&c), ctx),
+            Ok(_) => self.state.toast("error", format!("not a directory: {p}")),
+            Err(e) => self.state.toast("error", format!("{p}: {e}")),
+        }
+    }
+
+    /// Open the system folder picker on a background thread (the dialog is modal and
+    /// blocking); the chosen folder comes back as `UiMsg::FolderPicked` and opens as the
+    /// workspace.
+    pub fn pick_workspace_folder(&mut self) {
+        let initial = if !self.state.workspace.is_empty() {
+            Some(PathBuf::from(self.state.workspace.clone()))
+        } else if !self.ws_path_input.trim().is_empty() {
+            Some(PathBuf::from(self.ws_path_input.trim().to_string()))
+        } else {
+            None
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let picked = crate::folder_picker::pick_folder(initial.as_deref());
+            let _ = tx.send(UiMsg::FolderPicked(picked.map(|p| p.to_string_lossy().to_string())));
+        });
+    }
+
+    pub fn set_workspace(&mut self, root: String, ctx: &egui::Context) {
+        let dirty = self.dirty_file_paths();
+        if !dirty.is_empty() {
+            self.state.toast("warn", tv("Save or discard {count} unsaved editor file(s) before switching workspaces.", &[("count", &dirty.len().to_string())]));
+            return;
+        }
+        self.state.workspace = root.clone();
+        self.settings.last_workspace = root.clone();
+        self.settings.recent_workspaces.retain(|x| x != &root);
+        self.settings.recent_workspaces.insert(0, root.clone());
+        self.settings.recent_workspaces.truncate(6);
+        let _ = self.settings.save(&self.cfg_dir);
+        self.ws_path_input = root.clone();
+        self.root_path = Path::new(&root).canonicalize().ok();
+        self.load_persisted_approvals_local();
+        self.tabs.retain(|t| t.kind == TabKind::Agent);
+        self.active_tab = "agent".into();
+        self.files.clear();
+        self.tree_children.clear();
+        self.tree_expanded.clear();
+        self.tree_error = None;
+        self.file_index = None;
+        self.symbol_index = None;
+        self.bulk_refresh(&root);
+        self.restore_editor_drafts();
+        self.refresh_trust();
+        self.refresh_sessions(ctx);
+        self.refresh_balance(ctx);
+        self.refresh_changes(ctx);
+        self.memory_text.clear();
+        self.memory_loaded = false;
+        self.memory_error = None;
+        self.load_memory();
+    }
+
+    fn bulk_refresh(&mut self, root: &str) {
+        let p = PathBuf::from(root);
+        match fsops::list_dir(&p, None) {
+            Ok(entries) => {
+                self.tree_children.insert(String::new(), entries);
+            }
+            Err(e) => self.tree_error = Some(e),
+        }
+    }
+
+    pub fn refresh_explorer(&mut self) {
+        let root = match &self.root_path {
+            Some(r) => r.clone(),
+            None => return,
+        };
+        let expanded: Vec<String> = self.tree_expanded.iter().cloned().collect();
+        self.tree_children.clear();
+        self.tree_error = None;
+        match fsops::list_dir(&root, None) {
+            Ok(e) => {
+                self.tree_children.insert(String::new(), e);
+            }
+            Err(e) => self.tree_error = Some(e),
+        }
+        for rel in expanded {
+            if let Ok(e) = fsops::list_dir(&root, Some(&rel)) {
+                self.tree_children.insert(rel, e);
+            }
+        }
+    }
+
+    pub fn toggle_dir(&mut self, rel: &str) {
+        if self.tree_expanded.contains(rel) {
+            self.tree_expanded.remove(rel);
+            return;
+        }
+        let Some(root) = self.root_path.clone() else { return };
+        if !self.tree_children.contains_key(rel) {
+            match fsops::list_dir(&root, Some(rel)) {
+                Ok(e) => {
+                    self.tree_children.insert(rel.to_string(), e);
+                }
+                Err(e) => self.tree_error = Some(e),
+            }
+        }
+        self.tree_expanded.insert(rel.to_string());
+    }
+
+    // ------------------------------------------------------------------ tabs / files
+
+    pub fn set_active_tab(&mut self, id: &str) {
+        self.active_tab = id.to_string();
+    }
+
+    pub fn open_file(&mut self, path: &str) {
+        let id = format!("file:{path}");
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            self.active_tab = tab.id.clone();
+            return;
+        }
+        let title = path.replace('\\', "/").rsplit('/').next().unwrap_or(path).to_string();
+        self.tabs.push(Tab { id: id.clone(), kind: TabKind::File, title, path: Some(path.to_string()) });
+        self.active_tab = id;
+        self.load_file(path);
+    }
+
+    /// Normalise a path for tabs/files: absolute paths inside the workspace
+    /// become workspace-relative (`/`-separated) so `fsops` can read them;
+    /// everything else is returned with forward slashes.
+    pub fn workspace_rel(&self, path: &str) -> String {
+        let p = Path::new(path);
+        if let Some(root) = &self.root_path {
+            if let Ok(rel) = p.strip_prefix(root) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+            if let (Ok(rp), Ok(rr)) = (p.canonicalize(), root.canonicalize()) {
+                if let Ok(rel) = rp.strip_prefix(&rr) {
+                    return rel.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+        path.replace('\\', "/")
+    }
+
+    pub fn open_file_at(&mut self, path: &str, line: usize, col: usize) {
+        // Paths from debug frames (DAP) and diagnostics may be absolute.
+        let path = self.workspace_rel(path);
+        let path = path.as_str();
+        self.open_file(path);
+        if let Some(buf) = self.files.get_mut(path) {
+            buf.jump = Some((line.max(1), col.max(1)));
+        }
+        self.active_tab = format!("file:{path}");
+    }
+
+    fn load_file(&mut self, path: &str) {
+        let Some(root) = self.root_path.clone() else {
+            self.files.insert(path.to_string(), FileBuf { error: Some("no workspace is open".into()), ..Default::default() });
+            return;
+        };
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "docx" | "pptx" | "xlsx") {
+            let buf = match office_view::preview(&root, path) {
+                Ok(view) => FileBuf { office: Some(view), ..Default::default() },
+                Err(e) => FileBuf { error: Some(e), ..Default::default() },
+            };
+            self.files.insert(path.to_string(), buf);
+            return;
+        }
+        let buf = match fsops::read_text(&root, path) {
+            Ok(r) => FileBuf { content: r.content.clone(), original: r.content, dirty: false, truncated: r.truncated, size: r.size, ..Default::default() },
+            Err(e) => FileBuf { error: Some(e), ..Default::default() },
+        };
+        self.files.insert(path.to_string(), buf);
+    }
+
+    pub fn dirty_file_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.files.iter().filter(|(_, b)| b.dirty && !b.truncated && b.office.is_none()).map(|(p, _)| p.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Close a tab unless it contains an unsaved manual edit.
+    pub fn close_tab(&mut self, id: &str) {
+        if id == "agent" {
+            return;
+        }
+        let dirty = self.tabs.iter().find(|t| t.id == id).and_then(|t| {
+            if t.kind != TabKind::File {
+                return None;
+            }
+            let p = t.path.as_ref()?;
+            self.files.get(p).filter(|b| b.dirty && !b.truncated && b.office.is_none()).map(|_| p.clone())
+        });
+        if let Some(path) = dirty {
+            self.close_confirm = Some(CloseConfirm { intent: CloseIntent::Tab(id.to_string()), paths: vec![path] });
+            return;
+        }
+        self.force_close_tab(id);
+    }
+
+    fn force_close_tab(&mut self, id: &str) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let gone = self.tabs.remove(idx);
+        if gone.kind == TabKind::File {
+            if let Some(p) = &gone.path {
+                self.files.remove(p);
+            }
+        }
+        if self.active_tab == id {
+            let next = self.tabs.get(idx.saturating_sub(1)).map(|t| t.id.clone()).unwrap_or_else(|| "agent".into());
+            self.active_tab = next;
+        }
+    }
+
+    /// Request closing the application; manual edits are never discarded
+    /// without an explicit Save/Discard decision.
+    pub fn request_window_close(&mut self, ctx: &egui::Context) {
+        let dirty = self.dirty_file_paths();
+        if dirty.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.close_confirm = Some(CloseConfirm { intent: CloseIntent::App, paths: dirty });
+            crate::ui::overlays::raise_window(ctx, "close-confirm");
+        }
+    }
+
+    pub fn save_and_confirm_close(&mut self, ctx: &egui::Context) {
+        let Some((intent, paths)) = self.close_confirm.as_ref().map(|c| (c.intent.clone(), c.paths.clone())) else {
+            return;
+        };
+        let result = match &intent {
+            CloseIntent::Tab(_) => paths.first().map(|p| self.save_file(p)).unwrap_or(Ok(())),
+            CloseIntent::App => self.save_all_dirty(),
+        };
+        if let Err(e) = result {
+            self.state.toast("error", tv("Save failed: {error}", &[("error", &e)]));
+            return;
+        }
+        self.close_confirm = None;
+        match intent {
+            CloseIntent::Tab(id) => self.force_close_tab(&id),
+            CloseIntent::App => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    pub fn discard_and_confirm_close(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = self.close_confirm.take() else { return };
+        for path in &confirm.paths {
+            if let Some(root) = &self.root_path {
+                settings::clear_editor_draft(&self.cfg_dir, root, path);
+            }
+            if let Some(buf) = self.files.get_mut(path) {
+                buf.dirty = false;
+            }
+        }
+        match confirm.intent {
+            CloseIntent::Tab(id) => self.force_close_tab(&id),
+            CloseIntent::App => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    pub fn cancel_close_confirm(&mut self) {
+        self.close_confirm = None;
+    }
+
+    fn restore_editor_drafts(&mut self) {
+        let Some(root) = self.root_path.clone() else { return };
+        let drafts = settings::load_editor_drafts(&self.cfg_dir, &root);
+        for draft in drafts {
+            if draft.content == draft.original {
+                settings::clear_editor_draft(&self.cfg_dir, &root, &draft.path);
+                continue;
+            }
+            self.open_file(&draft.path);
+            let path = self.workspace_rel(&draft.path);
+            if let Some(buf) = self.files.get_mut(&path) {
+                buf.content = draft.content;
+                buf.original = draft.original;
+                buf.dirty = buf.content != buf.original;
+                buf.size = buf.content.len() as u64;
+                buf.error = None;
+                buf.office = None;
+                buf.truncated = false;
+            }
+        }
+    }
+
+    fn save_file(&mut self, path: &str) -> Result<(), String> {
+        let Some(root) = self.root_path.clone() else {
+            return Err("no workspace is open".into());
+        };
+        let Some(buf) = self.files.get(path) else {
+            return Ok(());
+        };
+        if buf.truncated || buf.office.is_some() {
+            return Err("truncated/Office buffers are read-only".into());
+        }
+        if !buf.dirty {
+            return Ok(());
+        }
+        let content = buf.content.clone();
+        let original = buf.original.clone();
+        let disk = fsops::read_text(&root, path).map_err(|e| format!("cannot verify the file on disk before saving: {e}"))?;
+        if disk.content != original {
+            return Err("file changed on disk since it was opened; reopen it to load the external version or discard your local edits".into());
+        }
+        fsops::write_text(&root, path, &content)?;
+        if let Some(buf) = self.files.get_mut(path) {
+            buf.original = content;
+            buf.dirty = false;
+            buf.size = buf.original.len() as u64;
+        }
+        settings::clear_editor_draft(&self.cfg_dir, &root, path);
+        Ok(())
+    }
+
+    fn save_all_dirty(&mut self) -> Result<(), String> {
+        for path in self.dirty_file_paths() {
+            self.save_file(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_active_file(&mut self) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File) else { return };
+        let Some(path) = tab.path.clone() else { return };
+        match self.save_file(&path) {
+            Ok(()) => self.state.toast("success", tv("Saved {path}", &[("path", &path)])),
+            Err(e) => self.state.toast("error", tv("Save failed: {error}", &[("error", &e)])),
+        }
+    }
+
+    // ------------------------------------------------------------------ sessions
+
+    pub fn refresh_sessions(&mut self, ctx: &egui::Context) {
+        if self.state.workspace.is_empty() {
+            self.sessions.clear();
+            return;
+        }
+        let root = self.state.workspace.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tea_bin()?;
+                let args: Vec<String> = vec!["sessions".into(), "list".into(), "--json".into(), "--cwd".into(), root];
+                rpc::run_cli_json(&bin, &args)
+            })();
+            CliResult::Sessions(res)
+        });
+    }
+
+    pub fn branch_session(&mut self, session: &str, upto: u64, mode: &str, ctx: &egui::Context) {
+        let root = self.state.workspace.clone();
+        let session = session.to_string();
+        let mode = mode.to_string();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tea_bin()?;
+                let mut args: Vec<String> = vec!["sessions".into()];
+                match mode.as_str() {
+                    "fork" => args.extend(["fork".into(), session.clone(), "--upto".into(), upto.to_string()]),
+                    "rewind" => args.extend(["rewind".into(), session.clone(), "--to".into(), upto.to_string()]),
+                    other => return Err(format!("unknown mode `{other}` (use fork | rewind)")),
+                }
+                args.extend(["--json".into(), "--cwd".into(), root]);
+                rpc::run_cli_json(&bin, &args)
+            })();
+            CliResult::Branch(res)
+        });
+    }
+
+    // ------------------------------------------------------------------ trust / balance
+
+    pub fn refresh_trust(&mut self) {
+        match &self.root_path {
+            Some(root) => {
+                self.trust = Some(trust_view(root));
+                self.trust_error = None;
+            }
+            None => self.trust = None,
+        }
+    }
+
+    pub fn set_trust(&mut self, trusted: bool) {
+        let Some(root) = self.root_path.clone() else { return };
+        let cfg = self.cfg_dir.clone();
+        let r = if trusted {
+            tea_config::allow_workspace(&root, &cfg).map_err(|e| format!("failed to trust workspace: {e}"))
+        } else {
+            tea_config::revoke_workspace(&root, &cfg).map(|_| ()).map_err(|e| format!("failed to revoke trust: {e}"))
+        };
+        match r {
+            Ok(_) => {
+                self.refresh_trust();
+                self.state
+                    .toast("success", t(if trusted { "Workspace trusted — project config will load for new sessions" } else { "Workspace trust revoked" }));
+            }
+            Err(e) => self.state.toast("error", tv("Trust update failed: {error}", &[("error", &e)])),
+        }
+    }
+
+    pub fn refresh_balance(&mut self, ctx: &egui::Context) {
+        if self.state.workspace.is_empty() {
+            return;
+        }
+        let root = self.state.workspace.clone();
+        self.balance_loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tea_bin()?;
+                let args: Vec<String> = vec!["balance".into(), "--json".into(), "--cwd".into(), root];
+                rpc::run_cli_json_lenient(&bin, &args)
+            })();
+            CliResult::Balance(res)
+        });
+    }
+
+    // ------------------------------------------------------------------ provider profiles
+
+    pub fn refresh_profiles(&mut self) {
+        let list = providers::load_profiles(&self.cfg_dir);
+        self.profiles = list.iter().map(ProfileView::from_profile).collect();
+        self.providers_path = providers::providers_path(&self.cfg_dir).display().to_string();
+    }
+
+    pub fn save_profile_draft(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.profile_draft.clone() else { return };
+        // Models the chat picker offers for this provider: everything ticked in the editor;
+        // if nothing was ticked, fall back to the default model so it stays selectable.
+        let mut models = draft.picked.clone();
+        if models.is_empty() && !draft.model.trim().is_empty() {
+            models.push(draft.model.trim().to_string());
+        }
+        let payload = json!({
+            "id": draft.editing_id.clone().unwrap_or_default(),
+            "name": draft.name,
+            "note": draft.note,
+            "website": draft.website,
+            "kind": draft.kind,
+            "base_url": draft.base_url,
+            "api_key": draft.api_key,
+            "auth": draft.auth,
+            "model": draft.model,
+            "models": models,
+        });
+        match providers::upsert(&self.cfg_dir, &payload) {
+            Ok(_) => {
+                self.refresh_profiles();
+                self.profile_draft = None;
+                self.state.toast("success", t("Provider saved"));
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                if let Some(d) = self.profile_draft.as_mut() {
+                    d.error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Save a provider profile built by the Models & API preset quick setup (`payload`
+    /// is a `providers::upsert` draft). Refreshes the saved list; when no real provider
+    /// is configured yet (unconfigured, legacy `mock`, or pointing at a deleted profile) the
+    /// saved profile becomes the active provider and its default model is selected.
+    /// `set_provider` clears the explicit model first so the profile default applies;
+    /// the default is then written explicitly. Shows a success toast.
+    pub fn save_preset_profile(&mut self, payload: &Value, ctx: &egui::Context) -> Result<String, String> {
+        let (_, id) = providers::upsert(&self.cfg_dir, payload)?;
+        self.refresh_profiles();
+        let saved = self.profiles.iter().find(|p| p.id == id).cloned();
+        let has_key = saved.as_ref().map(|p| p.has_key).unwrap_or(false);
+        let provider_ref = format!("profile:{id}");
+        let active_missing = self.settings.provider.strip_prefix("profile:").map(|pid| !self.profiles.iter().any(|p| p.id == pid)).unwrap_or(false);
+        let unconfigured = self.settings.provider.trim().is_empty() || self.settings.provider == "mock";
+        if has_key && (unconfigured || active_missing) && self.settings.provider != provider_ref {
+            crate::settings::set_provider(&mut self.settings, &provider_ref);
+            self.settings.model = saved.map(|p| p.model).unwrap_or_default();
+            self.save_settings();
+        }
+        self.state.toast("success", t("Provider saved"));
+        ctx.request_repaint();
+        Ok(id)
+    }
+
+    pub fn delete_profile(&mut self, id: &str) {
+        match providers::delete(&self.cfg_dir, id) {
+            Ok(_) => {
+                self.refresh_profiles();
+                if self.settings.provider == format!("profile:{id}") {
+                    // Fall back to another configured profile (if any) or to "unconfigured";
+                    // the desktop app has no local mock provider any more.
+                    if let Some(next) = self.profiles.iter().find(|p| p.has_key).map(|p| (p.id.clone(), p.model.clone())) {
+                        crate::settings::set_provider(&mut self.settings, &format!("profile:{}", next.0));
+                        self.settings.model = next.1;
+                    } else {
+                        self.settings.provider.clear();
+                        self.settings.model.clear();
+                        self.settings.active_profile_id = None;
+                    }
+                    let _ = self.settings.save(&self.cfg_dir);
+                }
+                self.state.toast("success", t("Provider deleted"));
+            }
+            Err(e) => self.state.toast("error", tv("Delete failed: {error}", &[("error", &e)])),
+        }
+    }
+
+    pub fn fetch_models_for_draft(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.profile_draft.clone() else { return };
+        let kind = if draft.kind == "openai" { "openai" } else { "anthropic" };
+        let base_url = draft.base_url.trim().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            self.state.toast("warn", t("Enter the request URL first"));
+            return;
+        }
+        let mut key = draft.api_key.trim().to_string();
+        if key.is_empty() {
+            if let Some(id) = &draft.editing_id {
+                key = providers::load_profiles(&self.cfg_dir).into_iter().find(|p| &p.id == id).map(|p| p.api_key).unwrap_or_default();
+            }
+        }
+        if key.is_empty() {
+            self.state.toast("warn", t("Enter the API key first"));
+            return;
+        }
+        let auth = providers::normalize_auth(kind, &draft.auth);
+        self.fetch_seq += 1;
+        let seq = self.fetch_seq;
+        if let Some(d) = self.profile_draft.as_mut() {
+            d.models_loading = true;
+            d.models_seq = seq;
+            d.error = None;
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tea_bin()?;
+                let mut args: Vec<String> = vec!["models".into(), "--kind".into(), kind.into(), "--base-url".into(), base_url];
+                if kind == "anthropic" && auth == "bearer" {
+                    args.push("--bearer".into());
+                }
+                let out = rpc::hidden_command(&bin)
+                    .args(&args)
+                    .env("TEA_API_KEY", &key)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let msg: String = stderr.trim().chars().take(300).collect();
+                    return Err(if msg.is_empty() { "te models failed".into() } else { msg });
+                }
+                serde_json::from_slice::<Value>(&out.stdout).map_err(|e| format!("te models returned invalid JSON: {e}"))
+            })();
+            CliResult::FetchModels { seq, result: res }
+        });
+    }
+
+    // ------------------------------------------------------------------ RPC requests
+
+    pub fn rpc_request(&mut self, mut cmd: Value, pending: Pending) -> Option<String> {
+        self.next_req_id += 1;
+        let id = format!("c{}", self.next_req_id);
+        if let Some(o) = cmd.as_object_mut() {
+            o.insert("id".into(), Value::String(id.clone()));
+        }
+        let Some(rpc) = self.rpc.as_mut() else {
+            self.state.toast("error", "no rpc session is running");
+            return None;
+        };
+        if let Err(e) = rpc.send_line(&cmd.to_string()) {
+            self.state.toast("error", e);
+            return None;
+        }
+        self.pending.insert(id.clone(), pending);
+        Some(id)
+    }
+
+    // ------------------------------------------------------------------ session control
+
+    pub fn start_session(&mut self, resume: Option<String>, ctx: &egui::Context) {
+        // A new/resumed/restarted session does not inherit the previous session's
+        // queued chat messages, pending retry, or deferred compaction. This also
+        // applies when a click coalesces with a session that is already shutting down.
+        self.queued_prompts.clear();
+        self.pending_compact = false;
+        self.drain_retry_at = None;
+        self.turn_started_at = None;
+        self.turn_timed_out = false;
+        self.awaiting_turn_start = false;
+        if self.pending_rpc_start.is_some() {
+            // Coalesce rapid session/model clicks while the old sidecar is
+            // shutting down; the last requested target wins.
+            if let Some(p) = self.pending_rpc_start.as_mut() {
+                p.resume = resume;
+            }
+            return;
+        }
+        let ws = self.state.workspace.clone();
+        if ws.is_empty() {
+            self.start_error = t("Open a workspace folder first (use the workspace button in the composer).");
+            return;
+        }
+        if self.rpc.is_some() {
+            // Never start a second sidecar against the same workspace while
+            // the old one may still be inside a foreground tool. Wait for the
+            // cooperative `shutdown` response (with a bounded force-kill
+            // fallback) and continue in `handle_msg(UiMsg::Exit)`.
+            self.connecting = true;
+            self.shutdown_rpc();
+            self.pending_rpc_start = Some(PendingRpcStart { resume, since: Instant::now(), force_killed: false });
+            ctx.request_repaint_after(std::time::Duration::from_secs(8));
+            return;
+        }
+        if self.connecting {
+            return;
+        }
+        self.spawn_session_now(resume, ctx);
+    }
+
+    fn spawn_session_now(&mut self, resume: Option<String>, ctx: &egui::Context) {
+        let ws = self.state.workspace.clone();
+        self.connecting = true;
+        self.start_error.clear();
+        self.active_tab = "agent".into();
+        self.state.reset_timeline();
+        // The sidecar's `get_state` response is the source of truth for the
+        // policy label; until it arrives, fall back to the saved setting.
+        self.state.policy_mode.clear();
+        self.history_events.clear();
+        self.state.connection = Connection::Starting;
+
+        self.started_resumed = resume.is_some();
+        let mut envs: Vec<(String, String)> = Vec::new();
+        let provider = self.settings.provider.clone();
+        if provider.trim().is_empty() || provider == "mock" {
+            self.connecting = false;
+            self.state.connection = Connection::Disconnected;
+            self.pending_prompt = None;
+            self.pending_dispatch = None;
+            self.start_error = t("No providers yet. Add one to use OpenAI / Anthropic endpoints with your own API key.");
+            self.state.toast("warn", self.start_error.clone());
+            return;
+        }
+        let profile_id = provider.strip_prefix("profile:").map(str::to_string);
+        let mut provider_arg = provider.clone();
+        let mut base_url: Option<String> = None;
+        let mut model: Option<String> = if self.settings.model.trim().is_empty() { None } else { Some(self.settings.model.trim().to_string()) };
+        if let Some(pid) = &profile_id {
+            match providers::resolve_start(&self.cfg_dir, pid) {
+                Ok(sp) => {
+                    provider_arg = sp.provider.clone();
+                    base_url = Some(sp.base_url.clone());
+                    if model.is_none() && !sp.model.trim().is_empty() {
+                        model = Some(sp.model.clone());
+                    }
+                    if !sp.api_key.trim().is_empty() {
+                        envs.push(("TEA_API_KEY".into(), sp.api_key.clone()));
+                    }
+                    envs.push(("TEA_ANTHROPIC_AUTH".into(), if sp.auth == "bearer" { "bearer".into() } else { "x-api-key".into() }));
+                }
+                Err(e) => {
+                    self.connecting = false;
+                    self.state.connection = Connection::Disconnected;
+                    self.start_error = e.clone();
+                    self.state.toast("error", tv("Failed to start session: {error}", &[("error", &e)]));
+                    return;
+                }
+            }
+        } else if !self.settings.base_url.trim().is_empty() {
+            base_url = Some(self.settings.base_url.trim().to_string());
+        }
+        let opts = RpcStartOptions {
+            cwd: ws,
+            provider: Some(provider_arg),
+            model,
+            base_url,
+            policy_mode: Some(self.settings.policy_mode.clone()),
+            context_window: crate::settings::parse_context_window(&self.settings.context_window),
+            // The desktop app now bounds turns by wall-clock time (settings.turn_timeout_min)
+            // instead of exposing a user step budget; pass the CLI's own ceiling silently.
+            max_steps: Some(2000),
+            reasoning_effort: if self.settings.reasoning_effort.is_empty() { None } else { Some(self.settings.reasoning_effort.clone()) },
+            no_verify: !self.settings.verify_gate,
+            no_plan: !self.settings.plan_first,
+            resume,
+            profile_id: None,
+        };
+        self.expecting_exit = false;
+        match rpc::spawn_rpc(&opts, &envs, ctx, self.tx.clone()) {
+            Ok(handle) => {
+                self.rpc = Some(handle);
+                self.state.connection = Connection::Connected;
+                self.start_in_flight = 2;
+                self.rpc_request(json!({"type": "get_state"}), Pending::GetState);
+                // Load the NEWEST window of the session history (`latest: true`):
+                // long sessions can have far more than 4000 events, and the
+                // legacy get_events returns the oldest slice first. Older pages
+                // are paged in on demand from the "older events omitted" strip.
+                self.rpc_request(json!({"type": "get_events", "after_seq": 0, "limit": 4000, "latest": true}), Pending::GetEvents);
+                self.refresh_orch();
+                self.refresh_sessions(ctx);
+            }
+            Err(e) => {
+                self.connecting = false;
+                self.state.connection = Connection::Disconnected;
+                self.start_error = e.clone();
+                self.state.toast("error", tv("Failed to start session: {error}", &[("error", &e)]));
+            }
+        }
+    }
+
+    /// Ask the sidecar to shut down and close its stdin; the exit notice arrives via `UiMsg::Exit`.
+    pub fn shutdown_rpc(&mut self) {
+        if let Some(rpc) = self.rpc.as_mut() {
+            self.expecting_exit = true;
+            let _ = rpc.send_line("{\"type\":\"shutdown\"}");
+            rpc.stdin.take(); // closing stdin lets `te rpc` exit cleanly on EOF
+        }
+    }
+
+    pub fn stop_session(&mut self) {
+        self.pending_rpc_start = None;
+        self.shutdown_rpc();
+        self.state.connection = Connection::Disconnected;
+        self.state.busy = false;
+        self.state.stream.clear();
+        self.state.pending_approvals.clear();
+        self.connecting = false;
+        self.awaiting_turn_start = false;
+        self.queued_prompts.clear();
+        self.pending_compact = false;
+        self.drain_retry_at = None;
+        self.turn_started_at = None;
+        self.turn_timed_out = false;
+    }
+
+    pub fn new_chat(&mut self) {
+        if self.connecting {
+            return;
+        }
+        self.stop_session();
+        self.state.reset_timeline();
+        self.history_events.clear();
+        self.state.session_id = None;
+        self.state.session = None;
+        self.state.connection = Connection::Disconnected;
+        self.active_tab = "agent".into();
+    }
+
+    // ------------------------------------------------------------------ image attachments
+
+    /// Save PNG bytes into the workspace attachment folder and add it to the composer's
+    /// pending images. Returns true when attached.
+    pub fn attach_image_png(&mut self, png: &[u8], width: u32, height: u32, ctx: &egui::Context) -> bool {
+        if self.pending_images.len() >= crate::images::MAX_PENDING_IMAGES {
+            self.state.toast("warn", tv("Up to {n} images per message.", &[("n", &crate::images::MAX_PENDING_IMAGES.to_string())]));
+            return false;
+        }
+        let ws = self.root_path.clone();
+        let path = match crate::images::save_png(ws.as_deref(), png) {
+            Ok(p) => p,
+            Err(e) => {
+                self.state.toast("error", format!("{}: {e}", t("Could not attach image")));
+                return false;
+            }
+        };
+        let key = path.display().to_string();
+        self.pending_images.push(crate::images::PendingImage { path: key.clone(), media_type: "image/png".into(), width, height });
+        self.ensure_image_texture(&key, png, ctx);
+        true
+    }
+
+    fn ensure_image_texture(&mut self, key: &str, png_bytes: &[u8], ctx: &egui::Context) {
+        if self.image_textures.contains_key(key) {
+            return;
+        }
+        if self.image_texture_failed.contains(key) {
+            return;
+        }
+        match crate::images::texture_from_png_bytes(ctx, key, png_bytes) {
+            Some(tex) => {
+                self.image_textures.insert(key.to_string(), tex);
+            }
+            None => {
+                self.image_texture_failed.insert(key.to_string());
+            }
+        }
+    }
+
+    /// Try to attach an image from the system clipboard (Ctrl+V). Returns true when an
+    /// image was attached (the caller should swallow the text paste).
+    pub fn attach_clipboard_image(&mut self, ctx: &egui::Context) -> bool {
+        if self.pending_images.len() >= crate::images::MAX_PENDING_IMAGES {
+            self.state.toast("warn", tv("Up to {n} images per message.", &[("n", &crate::images::MAX_PENDING_IMAGES.to_string())]));
+            return false;
+        }
+        let Some((png, w, h)) = crate::images::read_clipboard_image_png() else { return false };
+        if self.attach_image_png(&png, w, h, ctx) {
+            self.state.toast("info", tv("Image attached ({w}×{h})", &[("w", &w.to_string()), ("h", &h.to_string())]));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Attach an image file (e.g. dropped onto the window). The original file is
+    /// referenced in place (not copied). Returns true when attached.
+    pub fn attach_image_file(&mut self, path: &Path, ctx: &egui::Context) -> bool {
+        if self.pending_images.len() >= crate::images::MAX_PENDING_IMAGES {
+            self.state.toast("warn", tv("Up to {n} images per message.", &[("n", &crate::images::MAX_PENDING_IMAGES.to_string())]));
+            return false;
+        }
+        if !path.is_file() || !crate::images::is_image_path(path) {
+            return false;
+        }
+        if self.pending_images.iter().any(|i| Path::new(&i.path) == path) {
+            return false;
+        }
+        let media_type = crate::images::media_type_for(path).to_string();
+        let (w, h) = if media_type == "image/png" { crate::images::png_dimensions(path) } else { (0, 0) };
+        let key = path.display().to_string();
+        self.pending_images.push(crate::images::PendingImage { path: key.clone(), media_type, width: w, height: h });
+        if let Ok(bytes) = std::fs::read(path) {
+            self.ensure_image_texture(&key, &bytes, ctx);
+        }
+        true
+    }
+
+    /// Remove a pending image (before sending). Files saved into the attachments folder
+    /// are deleted; referenced original files are left alone.
+    pub fn remove_pending_image(&mut self, idx: usize) {
+        if idx >= self.pending_images.len() {
+            return;
+        }
+        let img = self.pending_images.remove(idx);
+        let attachments = crate::images::attachments_dir(self.root_path.as_deref());
+        if Path::new(&img.path).starts_with(&attachments) {
+            let _ = std::fs::remove_file(&img.path);
+        }
+        self.image_textures.remove(&img.path);
+        self.image_texture_failed.remove(&img.path);
+    }
+
+    /// Cached thumbnail texture for an image path (used by the timeline user bubbles).
+    pub fn texture_for_image(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.image_textures.get(path) {
+            return Some(t.clone());
+        }
+        if self.image_texture_failed.contains(path) || path.is_empty() {
+            return None;
+        }
+        match crate::images::texture_from_file(ctx, path, Path::new(path)) {
+            Some(tex) => {
+                self.image_textures.insert(path.to_string(), tex.clone());
+                Some(tex)
+            }
+            None => {
+                self.image_texture_failed.insert(path.to_string());
+                None
+            }
+        }
+    }
+
+    /// Returns true when the text was accepted (and the composer can be cleared).
+    /// While a turn is running (or a session is still starting) the message is queued and
+    /// sent automatically when the turn ends (also triggered with Esc).
+    /// Any images attached to the composer (`pending_images`) travel with the prompt.
+    /// True when the active provider is not usable yet (unconfigured, legacy `mock`, a
+    /// missing profile, or a profile with no saved API key).
+    pub fn provider_needs_setup(&self) -> bool {
+        let p = self.settings.provider.trim();
+        if p.is_empty() || p == "mock" {
+            return true;
+        }
+        if let Some(id) = p.strip_prefix("profile:") {
+            return !self.profiles.iter().any(|x| x.id == id && x.has_key);
+        }
+        false
+    }
+
+    pub fn send_prompt(&mut self, text: String, ctx: &egui::Context) -> bool {
+        let trimmed = text.trim().to_string();
+        let images = std::mem::take(&mut self.pending_images);
+        if trimmed.is_empty() && images.is_empty() {
+            return false;
+        }
+        if self.provider_needs_setup() {
+            self.pending_images = images;
+            self.state.toast("warn", t("No providers yet. Add one to use OpenAI / Anthropic endpoints with your own API key."));
+            return false;
+        }
+        if self.composer_mode == ComposerMode::Task {
+            if !images.is_empty() {
+                self.pending_images = images;
+                self.state.toast("warn", t("Images are only supported in Chat mode"));
+                return false;
+            }
+            if self.connecting {
+                self.pending_images = images;
+                return false;
+            }
+            let ok = self.dispatch_task(trimmed.clone(), ctx);
+            if ok {
+                self.remember_prompt(&trimmed);
+            }
+            return ok;
+        }
+        let prompt = QueuedPrompt { text: trimmed.clone(), images };
+        if self.state.connection != Connection::Connected {
+            if self.state.workspace.is_empty() {
+                self.pending_images = prompt.images;
+                self.state.toast("warn", t("Open a workspace folder first"));
+                return false;
+            }
+            if self.connecting || self.pending_rpc_start.is_some() {
+                self.queued_prompts.push(prompt);
+                self.remember_prompt(&trimmed);
+                return true;
+            }
+            self.pending_prompt = Some(prompt);
+            self.start_session(None, ctx);
+            self.remember_prompt(&trimmed);
+            return true;
+        }
+        if self.state.is_busy() || self.awaiting_turn_start || self.connecting {
+            self.queued_prompts.push(prompt);
+            self.remember_prompt(&trimmed);
+            let n = self.queued_prompts.len();
+            self.state.toast("info", tv("Queued ({n}) — it will be sent when the current turn ends.", &[("n", &n.to_string())]));
+            return true;
+        }
+        let cmd = prompt.command();
+        let pending = Pending::Prompt { text: prompt.text.clone(), images: prompt.images.clone() };
+        if self.rpc_request(cmd, pending).is_some() {
+            self.awaiting_turn_start = true;
+            self.turn_started_at = Some(Instant::now());
+            self.turn_timed_out = false;
+        }
+        self.remember_prompt(&trimmed);
+        true
+    }
+
+    /// Send the next queued message (or deferred manual compaction) when the session is
+    /// idle and connected. Called on `turn/ended`, after session start, and on Esc.
+    /// Returns true when a queued prompt was sent.
+    pub fn drain_queued(&mut self) -> bool {
+        if self.state.connection != Connection::Connected || self.state.is_busy() || self.awaiting_turn_start || self.connecting || self.rpc.is_none() {
+            return false;
+        }
+        if self.pending_compact && self.compact_context() {
+            self.pending_compact = false;
+        }
+        let Some(item) = self.queued_prompts.first().cloned() else { return false };
+        let pending = Pending::Prompt { text: item.text.clone(), images: item.images.clone() };
+        if self.rpc_request(item.command(), pending).is_some() {
+            self.queued_prompts.remove(0);
+            self.awaiting_turn_start = true;
+            self.turn_started_at = Some(Instant::now());
+            self.turn_timed_out = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Schedule a retry of `drain_queued` shortly (used when the sidecar rejects the
+    /// next request with "turn already running" because turn-end hooks are still running).
+    fn schedule_drain_retry(&mut self, ctx: &egui::Context) {
+        if self.drain_retry_at.is_none() {
+            self.drain_retry_at = Some(Instant::now() + Duration::from_millis(300));
+        }
+        ctx.request_repaint_after(Duration::from_millis(300));
+    }
+
+    /// After a turn ends: honor a deferred manual compaction / send the next queued chat
+    /// message. (The desktop app bounds a turn by wall-clock time instead of auto-continuing
+    /// past a step budget.)
+    fn on_turn_ended(&mut self) {
+        self.awaiting_turn_start = false;
+        // `drain_queued` runs a pending manual compaction first, then the head of the
+        // queue, so both happen in the requested order when the session is idle.
+        let _ = self.drain_queued();
+    }
+
+    /// Record a sent prompt for ↑/↓ recall in the composer (consecutive duplicates collapse,
+    /// history is capped at 200 entries).
+    pub fn remember_prompt(&mut self, text: &str) {
+        let t = text.trim();
+        if !t.is_empty() && self.composer_history.last().map(|s| s.as_str()) != Some(t) {
+            self.composer_history.push(t.to_string());
+            if self.composer_history.len() > 200 {
+                self.composer_history.remove(0);
+            }
+        }
+        self.composer_hist_idx = None;
+        self.composer_draft = None;
+    }
+
+    pub fn cancel_turn(&mut self) {
+        self.rpc_request(json!({"type": "cancel"}), Pending::Other);
+    }
+
+    /// Enforce the per-turn wall-clock limit (`settings.turn_timeout_min`, 0 = no limit).
+    /// Called once per UI frame; cancels the active turn when the limit is reached and
+    /// posts a notice explaining why it stopped.
+    pub fn check_turn_timeout(&mut self, ctx: &egui::Context) {
+        let mins = self.settings.turn_timeout_min;
+        if mins == 0 {
+            return;
+        }
+        let Some(start) = self.turn_started_at else { return };
+        let active = self.state.is_busy() || self.awaiting_turn_start;
+        if !active {
+            self.turn_started_at = None;
+            self.turn_timed_out = false;
+            return;
+        }
+        let limit = Duration::from_secs(mins as u64 * 60);
+        let elapsed = start.elapsed();
+        if elapsed >= limit {
+            if !self.turn_timed_out {
+                self.turn_timed_out = true;
+                if self.rpc.is_some() {
+                    self.cancel_turn();
+                } else {
+                    self.state.busy = false;
+                    self.awaiting_turn_start = false;
+                }
+                let title = t("Time limit reached");
+                self.state.notice(crate::state::NoticeLevel::Warn, &title, tv("Stopping the current turn ({n} min)", &[("n", &mins.to_string())]));
+                self.state.toast("warn", format!("{title}: {mins} min"));
+            }
+        } else {
+            ctx.request_repaint_after((limit - elapsed).min(Duration::from_secs(1)));
+        }
+    }
+
+    pub fn respond_approval(&mut self, id: &str, decision: &str, feedback: &str) {
+        if self.approval_busy || id.is_empty() {
+            return;
+        }
+        let fb = if decision == "deny_with_feedback" { feedback.trim().to_string() } else { String::new() };
+        let mut cmd = json!({"type": "approval_response", "request_id": id, "decision": decision});
+        if !fb.is_empty() {
+            cmd["feedback"] = json!(fb);
+        }
+        self.approval_busy = true;
+        let norm = if decision.starts_with("deny") { "deny" } else { decision }.to_string();
+        let pending = Pending::Approval { id: id.to_string(), decision: norm, feedback: if fb.is_empty() { None } else { Some(fb) } };
+        self.rpc_request(cmd, pending);
+    }
+
+    /// "Compact now": compacts immediately when the session is idle; while a turn is
+    /// running the request is remembered and executed as soon as the turn ends.
+    /// Returns true when the compaction is in flight or has been deferred.
+    pub fn compact_context(&mut self) -> bool {
+        if self.state.connection != Connection::Connected || self.rpc.is_none() {
+            self.state.toast("error", "no rpc session is running");
+            return false;
+        }
+        if self.state.is_busy() || self.connecting || self.awaiting_turn_start {
+            self.pending_compact = true;
+            self.state.toast("info", t("Context will be compacted as soon as the current turn ends."));
+            return true;
+        }
+        self.rpc_request(json!({"type": "compact"}), Pending::Compact).is_some()
+    }
+
+    /// Persist the reasoning-effort level ("" = provider default) and, when a session is
+    /// connected, switch it live for the next turn (`set_reasoning_effort`).
+    pub fn set_reasoning_effort(&mut self, level: &str) {
+        let level = tea_config::normalize_reasoning_effort(level).ok().flatten().unwrap_or_default();
+        if self.settings.reasoning_effort == level {
+            return;
+        }
+        self.settings.reasoning_effort = level.clone();
+        let _ = self.settings.save(&self.cfg_dir);
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            let effort = if level.is_empty() { Value::Null } else { json!(level) };
+            self.rpc_request(json!({"type": "set_reasoning_effort", "effort": effort}), Pending::SetReasoningEffort { effort: level });
+        }
+    }
+
+    /// Policy mode actually enforced by the running sidecar (server state from
+    /// `get_state` / the `set_policy_mode` response). Falls back to the saved
+    /// setting when no session is connected.
+    pub fn active_policy_mode(&self) -> &str {
+        if self.state.connection == Connection::Connected && !self.state.policy_mode.is_empty() {
+            &self.state.policy_mode
+        } else {
+            &self.settings.policy_mode
+        }
+    }
+
+    /// Change the permission policy: persists it as the new session default and,
+    /// when a session is running, asks the sidecar to switch the live policy for
+    /// subsequent turns (`set_policy_mode`). The UI keeps showing the confirmed
+    /// server mode (`state.policy_mode`) until the sidecar answers.
+    pub fn set_policy_mode(&mut self, mode: &str) {
+        if self.settings.policy_mode == mode {
+            return;
+        }
+        self.settings.policy_mode = mode.to_string();
+        let _ = self.settings.save(&self.cfg_dir);
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(json!({"type": "set_policy_mode", "mode": mode}), Pending::SetPolicyMode { mode: mode.to_string() });
+        }
+    }
+
+    fn load_persisted_approvals_local(&mut self) {
+        let Some(root) = self.root_path.as_ref() else {
+            self.persisted_approvals.clear();
+            self.persisted_approvals_error = None;
+            self.persisted_approvals_loading = false;
+            return;
+        };
+        let workspace = tea_config::normalize_workspace(root);
+        match tea_config::load_grants_checked(&self.cfg_dir) {
+            Ok(grants) => {
+                self.persisted_approvals = grants
+                    .into_iter()
+                    .filter(|grant| tea_config::normalize_workspace(Path::new(&grant.workspace)) == workspace)
+                    .filter_map(|grant| serde_json::to_value(grant).ok())
+                    .collect();
+                self.persisted_approvals_error = None;
+            }
+            Err(error) => {
+                self.persisted_approvals.clear();
+                self.persisted_approvals_error = Some(error.to_string());
+            }
+        }
+        self.persisted_approvals_loading = false;
+    }
+
+    /// List workspace-scoped always-allow grants. With a live sidecar this
+    /// goes through RPC so the UI and the authority process observe the same
+    /// revoke/refresh transaction.
+    pub fn refresh_persisted_approvals(&mut self) {
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.persisted_approvals_loading = true;
+            self.persisted_approvals_error = None;
+            self.rpc_request(json!({"type": "approvals_list"}), Pending::ApprovalsList);
+        } else {
+            self.load_persisted_approvals_local();
+        }
+    }
+
+    pub fn clear_taint(&mut self) {
+        if !self.state.tainted {
+            self.state.toast("info", t("No taint flag is set."));
+            return;
+        }
+        if self.state.is_busy() || self.connecting {
+            self.state.toast("warn", t("Stop the current turn before clearing taint."));
+            return;
+        }
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(json!({"type": "clear_taint"}), Pending::ClearTaint);
+        } else {
+            self.state.toast("warn", t("Start a session to clear its taint state."));
+        }
+    }
+
+    /// Revoke one grant (1-based workspace index) or every grant for this
+    /// workspace. Revocation is effective before the next tool call.
+    pub fn revoke_persisted_approval(&mut self, index: Option<usize>) {
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            let command = match index {
+                Some(index) => json!({"type": "approval_revoke", "index": index}),
+                None => json!({"type": "approval_revoke"}),
+            };
+            self.rpc_request(command, Pending::ApprovalRevoke);
+            return;
+        }
+        let Some(root) = self.root_path.clone() else { return };
+        let result = match index {
+            Some(index) => tea_config::revoke_grant_at(&self.cfg_dir, &root, index).map(|grant| usize::from(grant.is_some())),
+            None => tea_config::revoke_grants_for_workspace(&self.cfg_dir, &root),
+        };
+        match result {
+            Ok(removed) => {
+                self.load_persisted_approvals_local();
+                self.state.toast("success", tv("Revoked {n} persisted grant(s).", &[("n", &removed.to_string())]));
+            }
+            Err(error) => {
+                self.state.toast("error", tv("Approval revoke failed: {error}", &[("error", &error.to_string())]));
+            }
+        }
+    }
+
+    /// Lowest event seq among the loaded history and live events (for paging
+    /// older events with `get_events` + `before_seq`).
+    fn oldest_loaded_seq(&self) -> Option<u64> {
+        self.history_events.iter().chain(self.state.events.iter()).filter_map(|e| e.get("seq").and_then(|v| v.as_u64())).min()
+    }
+
+    /// Ask the sidecar for the page of events just older than the loaded window.
+    pub fn request_older_events(&mut self) {
+        if self.state.connection != Connection::Connected || !self.state.has_older {
+            return;
+        }
+        let Some(first) = self.oldest_loaded_seq() else { return };
+        self.rpc_request(json!({"type": "get_events", "limit": 4000, "before_seq": first}), Pending::GetEventsOlder);
+    }
+
+    pub fn refresh_orch(&mut self) {
+        if self.state.connection != Connection::Connected {
+            return;
+        }
+        self.rpc_request(json!({"type": "item_list"}), Pending::ItemList);
+        self.rpc_request(json!({"type": "task_list"}), Pending::TaskList);
+    }
+
+    pub fn dispatch_task(&mut self, prompt: String, ctx: &egui::Context) -> bool {
+        if self.state.connection != Connection::Connected {
+            if self.state.workspace.is_empty() {
+                self.state.toast("warn", t("Open a workspace folder first"));
+                return false;
+            }
+            self.pending_dispatch = Some((prompt, self.task_item_id.clone()));
+            self.start_session(None, ctx);
+            return true;
+        }
+        let mut cmd = json!({"type": "task_dispatch", "prompt": prompt});
+        if let Some(id) = &self.task_item_id {
+            cmd["item_id"] = json!(id);
+        }
+        self.rpc_request(cmd, Pending::Dispatch);
+        true
+    }
+
+    pub fn task_action(&mut self, verb: &str, task_id: &str) {
+        if verb == "diff" {
+            self.rpc_request(json!({"type": "task_diff", "task_id": task_id}), Pending::TaskDiff { id: task_id.to_string() });
+            return;
+        }
+        if verb == "apply" {
+            self.rpc_request(json!({"type": "task_apply", "task_id": task_id}), Pending::TaskApply);
+            return;
+        }
+        let cmd = json!({"type": format!("task_{verb}"), "task_id": task_id});
+        self.rpc_request(cmd, Pending::TaskAction { verb: verb.to_string() });
+    }
+
+    pub fn steer_task(&mut self, task_id: &str, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.rpc_request(json!({"type": "task_steer", "task_id": task_id, "text": text}), Pending::TaskSteer);
+    }
+
+    pub fn save_item_draft(&mut self, draft: ItemDraft) {
+        let editing = draft.editing_id.clone();
+        let cmd = if let Some(id) = &editing {
+            json!({"type": "item_update", "item_id": id, "title": draft.title, "goal": draft.goal, "brief": draft.brief, "projects": project_list(&draft.project)})
+        } else {
+            json!({"type": "item_create", "title": draft.title, "goal": draft.goal, "brief": draft.brief, "projects": project_list(&draft.project)})
+        };
+        self.rpc_request(cmd, Pending::ItemSave { editing_id: editing });
+    }
+
+    pub fn delete_item(&mut self, id: &str) {
+        self.rpc_request(json!({"type": "item_delete", "item_id": id}), Pending::ItemDelete { id: id.to_string() });
+    }
+
+    // ------------------------------------------------------------------ RPC / background messages
+
+    pub fn handle_msg(&mut self, msg: UiMsg, ctx: &egui::Context) {
+        match msg {
+            UiMsg::Record(v) => self.handle_record(v, ctx),
+            UiMsg::Log { stream, line } => self.state.push_log(&stream, &line),
+            UiMsg::Exit { pid, code, success } => {
+                let was_current = self.rpc.as_ref().map(|r| r.pid) == Some(pid);
+                if was_current {
+                    self.rpc = None;
+                    self.pending.clear();
+                    self.state.rpc_exit();
+                    self.connecting = false;
+                    if self.start_in_flight > 0 {
+                        self.start_in_flight = 0;
+                    }
+                    if !self.expecting_exit && code.is_some() && code != Some(0) {
+                        self.state.toast("warn", tv("Sidecar exited with code {code}", &[("code", &code.unwrap_or(0).to_string())]));
+                    }
+                    self.expecting_exit = false;
+                    if let Some(next) = self.pending_rpc_start.take() {
+                        self.spawn_session_now(next.resume, ctx);
+                    }
+                    // A dead sidecar can never finish the turn that kept these latches
+                    // set; release them so the queue / UI are usable again.
+                    self.awaiting_turn_start = false;
+                    self.drain_retry_at = None;
+                    self.turn_started_at = None;
+                    self.turn_timed_out = false;
+                }
+                let _ = success;
+            }
+            UiMsg::Cli(c) => self.handle_cli(c, ctx),
+            UiMsg::FolderPicked(path) => {
+                if let Some(p) = path {
+                    self.open_workspace(&p, ctx);
+                    self.ws_popup = false;
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn handle_record(&mut self, record: Value, ctx: &egui::Context) {
+        let rtype = record.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        self.state.apply_record(&record);
+        if rtype == "event" {
+            let etype = record.pointer("/event/type").and_then(|v| v.as_str()).unwrap_or("");
+            if etype == "turn/started" {
+                self.awaiting_turn_start = false;
+                if self.turn_started_at.is_none() {
+                    self.turn_started_at = Some(Instant::now());
+                    self.turn_timed_out = false;
+                }
+            }
+            if etype == "turn/ended" {
+                self.refresh_sessions(ctx);
+                self.turn_started_at = None;
+                self.turn_timed_out = false;
+                self.on_turn_ended();
+            }
+            return;
+        }
+        if rtype == "response" {
+            let id = record.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if let Some(p) = self.pending.remove(&id) {
+                self.handle_response(p, &record, ctx);
+            }
+        }
+    }
+
+    /// Insert or replace an orchestration task by id in `state.orch.tasks`.
+    fn upsert_orch_task(&mut self, task: &Value) {
+        let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !id.is_empty() {
+            if let Some(slot) = self.state.orch.tasks.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                *slot = task.clone();
+            } else {
+                self.state.orch.tasks.push(task.clone());
+            }
+        }
+    }
+
+    /// Insert or replace an orchestration item by id in `state.orch.items`.
+    fn upsert_orch_item(&mut self, item: &Value) {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !id.is_empty() {
+            if let Some(slot) = self.state.orch.items.iter_mut().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                *slot = item.clone();
+            } else {
+                self.state.orch.items.push(item.clone());
+            }
+        }
+    }
+
+    /// Apply a `FetchModels` CLI result to the profile draft when it is still
+    /// the latest request (`seq` matches).
+    fn apply_fetch_models(&mut self, seq: u64, result: Result<Value, String>) {
+        if let Some(d) = self.profile_draft.as_mut() {
+            if d.models_seq == seq {
+                d.models_loading = false;
+                match result {
+                    Ok(v) => {
+                        let models: Vec<String> = v
+                            .get("models")
+                            .and_then(|m| m.as_array())
+                            .map(|arr| arr.iter().filter_map(|m| m.get("id").and_then(|x| x.as_str()).or_else(|| m.as_str()).map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        let n = models.len();
+                        d.models = models;
+                        // Pick everything the provider offers by default; keep an explicit
+                        // earlier selection if any of it still exists in the new list.
+                        let keep: Vec<String> = d.picked.iter().filter(|m| d.models.contains(m)).cloned().collect();
+                        d.picked = if keep.is_empty() { d.models.clone() } else { keep };
+                        d.error = if n == 0 { Some(t("Fetch failed")) } else { None };
+                        if n > 0 {
+                            self.state.toast("success", tv("{n} model(s) fetched", &[("n", &n.to_string())]));
+                        }
+                    }
+                    Err(e) => d.error = Some(e),
+                }
+            }
+        }
+    }
+
+    /// Shared stale-response guard for the four search-panel result arms:
+    /// returns false when a newer query has superseded `seq` (caller drops the
+    /// response completely), otherwise marks this search part finished.
+    fn accept_search_response(&mut self, seq: u64) -> bool {
+        if self.search.seq != seq {
+            return false;
+        }
+        self.finish_search_part();
+        true
+    }
+
+    fn handle_response(&mut self, pending: Pending, resp: &Value, ctx: &egui::Context) {
+        let ok = resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+        let data = resp.get("data").cloned().unwrap_or(Value::Null);
+        match pending {
+            Pending::GetState => {
+                if ok && !data.is_null() {
+                    self.state.session_from_state(&data);
+                }
+                self.finish_start_step();
+            }
+            Pending::GetEvents => {
+                if ok {
+                    if let Some(events) = data.get("events").and_then(|v| v.as_array()) {
+                        let has_older = data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+                        self.history_events = events.clone();
+                        if !events.is_empty() {
+                            // Only the newest window was fetched; `has_older` drives the
+                            // "older events omitted" strip above the timeline.
+                            self.state.hydrate_window(events, has_older);
+                        } else {
+                            self.state.has_older = false;
+                        }
+                    }
+                }
+                self.finish_start_step();
+            }
+            Pending::GetEventsOlder => {
+                if ok {
+                    let older: Vec<Value> = data.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let more = data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !older.is_empty() {
+                        // Prepend the older page to the loaded history and re-fold
+                        // history + live events so the timeline stays chronological.
+                        let mut all: Vec<Value> = Vec::with_capacity(older.len() + self.history_events.len() + self.state.events.len());
+                        all.extend(older);
+                        all.append(&mut self.history_events);
+                        self.history_events = all.clone();
+                        all.extend(self.state.events.iter().cloned());
+                        self.state.hydrate_window(&all, more);
+                    } else if !more {
+                        self.state.has_older = false;
+                    }
+                } else if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
+                    self.state.toast("error", err.to_string());
+                }
+            }
+            Pending::SetPolicyMode { mode } => {
+                if ok {
+                    if let Some(pm) = data.get("policy_mode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        self.state.policy_mode = pm.to_string();
+                    }
+                    self.state.toast("success", tv("Policy mode: {mode}", &[("mode", &mode)]));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error").to_string();
+                    // Sidecars that cannot switch the policy mid-session: restart the
+                    // session with the same id so the new mode takes effect (the same
+                    // path as "Apply to this session").
+                    let sid = self.state.session_id.clone();
+                    if !self.connecting && !self.state.is_busy() {
+                        if let Some(sid) = sid {
+                            self.start_session(Some(sid), ctx);
+                        } else {
+                            self.state.toast("error", tv("Policy mode change failed: {error}", &[("error", &err)]));
+                        }
+                    } else {
+                        self.state.toast("error", tv("Policy mode change failed: {error}", &[("error", &err)]));
+                    }
+                }
+            }
+            Pending::ClearTaint => {
+                if ok {
+                    self.state.tainted = false;
+                    self.state.taint_reason = None;
+                    self.state.toast("success", t("Taint cleared. Earlier untrusted content remains untrusted."));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Clear taint failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::ApprovalsList => {
+                self.persisted_approvals_loading = false;
+                if ok {
+                    self.persisted_approvals = data.get("grants").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    self.persisted_approvals_error = None;
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error").to_string();
+                    self.persisted_approvals_error = Some(err);
+                }
+            }
+            Pending::ApprovalRevoke => {
+                if ok {
+                    let removed = data.get("removed").and_then(|v| v.as_u64()).unwrap_or(0);
+                    self.state.toast("success", tv("Revoked {n} persisted grant(s).", &[("n", &removed.to_string())]));
+                    self.refresh_persisted_approvals();
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Approval revoke failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::Prompt { text, images } => {
+                if !ok {
+                    // The prompt was rejected: release the soft busy latch so the next
+                    // message is not queued forever.
+                    self.awaiting_turn_start = false;
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                    if err.contains("turn already running") {
+                        // The sidecar forwarded `turn/ended` before its own turn-end
+                        // hooks/done bookkeeping released the active turn. Put the
+                        // message back at the head of the queue and retry shortly
+                        // instead of silently losing it.
+                        if !text.trim().is_empty() || !images.is_empty() {
+                            self.queued_prompts.insert(0, QueuedPrompt { text, images });
+                            self.schedule_drain_retry(ctx);
+                        }
+                    } else if !err.is_empty() {
+                        // A real synchronous rejection (e.g. missing image attachment):
+                        // surface the reason instead of failing silently.
+                        self.state.toast("error", err.to_string());
+                    }
+                }
+            }
+            Pending::SetReasoningEffort { effort } => {
+                if ok {
+                    let confirmed = data
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| if effort.is_empty() { None } else { Some(effort.clone()) })
+                        .unwrap_or_default();
+                    self.settings.reasoning_effort = confirmed.clone();
+                    let _ = self.settings.save(&self.cfg_dir);
+                    let label = crate::reasoning::effort_label(&confirmed);
+                    self.state.toast("success", format!("{}: {}", t("Reasoning effort"), label));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Reasoning effort change failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::Approval { id, decision, feedback } => {
+                self.approval_busy = false;
+                if ok {
+                    self.state.answer_approval(&id, &decision, feedback.as_deref());
+                    self.approval_feedback.clear();
+                }
+            }
+            Pending::Compact => {
+                if ok {
+                    let compacted = data.get("compacted").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if compacted {
+                        let dropped = data.get("dropped_messages").and_then(|v| v.as_u64()).unwrap_or(0);
+                        self.state.toast(
+                            "success",
+                            tv("Context compacted — {dropped} messages folded; usage refreshes on the next model call.", &[("dropped", &dropped.to_string())]),
+                        );
+                    } else {
+                        self.state.toast("info", t("Nothing to compact yet."));
+                    }
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    if err.contains("turn already running") {
+                        // Same turn-end race as Pending::Prompt: retry shortly.
+                        self.pending_compact = true;
+                        self.schedule_drain_retry(ctx);
+                    } else {
+                        self.state.toast("error", tv("Compact failed: {error}", &[("error", err)]));
+                    }
+                }
+            }
+            Pending::ItemList => {
+                if ok {
+                    if let Some(items) = data.get("items").and_then(|v| v.as_array()) {
+                        self.state.orch.items = items.clone();
+                    }
+                }
+            }
+            Pending::TaskList => {
+                if ok {
+                    if let Some(tasks) = data.get("tasks").and_then(|v| v.as_array()) {
+                        self.state.orch.tasks = tasks.clone();
+                    }
+                }
+            }
+            Pending::Dispatch => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        self.upsert_orch_task(task);
+                    }
+                    if let Some(item) = data.get("item") {
+                        self.upsert_orch_item(item);
+                    }
+                }
+            }
+            Pending::TaskAction { verb } => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        self.upsert_orch_task(task);
+                    }
+                    let _ = verb;
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task action failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::TaskDiff { id } => {
+                if ok {
+                    let diff = data.get("diff").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    self.task_diff = Some((id, diff));
+                    crate::ui::overlays::raise_window(ctx, "task-diff");
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task diff failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::TaskApply => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        self.upsert_orch_task(task);
+                    }
+                    self.state.toast("success", t("Task applied to the main workspace (changes are unstaged)."));
+                    self.refresh_changes(ctx);
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task apply failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::TaskSteer => {
+                if ok {
+                    if let Some(task) = data.get("task") {
+                        self.upsert_orch_task(task);
+                    }
+                    self.task_steer = None;
+                    self.state.toast("success", t("Steering instruction queued."));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Task steer failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::ItemSave { editing_id } => {
+                if ok {
+                    if let Some(item) = data.get("item") {
+                        self.upsert_orch_item(item);
+                    }
+                    self.item_modal = None;
+                    self.state.toast("success", t(if editing_id.is_some() { "Item saved" } else { "Item created" }));
+                }
+            }
+            Pending::ItemDelete { id } => {
+                if ok {
+                    self.state.orch.items.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+                    self.state.toast("success", t("Item deleted"));
+                }
+            }
+            Pending::Other => {}
+        }
+        ctx.request_repaint();
+    }
+
+    fn finish_start_step(&mut self) {
+        if self.start_in_flight == 0 {
+            return;
+        }
+        self.start_in_flight -= 1;
+        if self.start_in_flight == 0 {
+            self.connecting = false;
+            self.start_error.clear();
+            let pid = self.rpc.as_ref().map(|r| r.pid).unwrap_or(0);
+            let resumed = self.started_resumed;
+            let mut msg = t("Session started");
+            if resumed {
+                if let Some(sid) = &self.state.session_id {
+                    msg.push_str(&tv(" (resumed {session})", &[("session", sid)]));
+                }
+            }
+            if pid > 0 {
+                msg.push_str(&tv(" — pid {pid}", &[("pid", &pid.to_string())]));
+            }
+            self.state.toast("success", msg);
+            if let Some(p) = self.pending_prompt.take() {
+                let pending = Pending::Prompt { text: p.text.clone(), images: p.images.clone() };
+                if self.rpc_request(p.command(), pending).is_some() {
+                    self.awaiting_turn_start = true;
+                    self.turn_started_at = Some(Instant::now());
+                    self.turn_timed_out = false;
+                }
+            }
+            if let Some((prompt, item_id)) = self.pending_dispatch.take() {
+                let mut cmd = json!({"type": "task_dispatch", "prompt": prompt});
+                if let Some(id) = item_id {
+                    cmd["item_id"] = json!(id);
+                }
+                self.rpc_request(cmd, Pending::Dispatch);
+            }
+            // Messages queued while the session was connecting go out as soon as it is ready.
+            self.drain_queued();
+        }
+    }
+
+    fn handle_cli(&mut self, c: CliResult, ctx: &egui::Context) {
+        match c {
+            CliResult::Sessions(res) => match res {
+                Ok(v) => {
+                    let list = if let Some(arr) = v.as_array() {
+                        arr.clone()
+                    } else if let Some(arr) = v.get("sessions").and_then(|x| x.as_array()) {
+                        arr.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    self.sessions = list;
+                    self.sessions_error = None;
+                }
+                Err(e) => self.sessions_error = Some(e),
+            },
+            CliResult::Balance(res) => {
+                self.balance_loading = false;
+                self.balance = Some(match res {
+                    Ok(v) => v,
+                    Err(e) => json!({"supported": false, "error": e}),
+                });
+            }
+            CliResult::Branch(res) => match res {
+                Ok(v) => {
+                    let sid = v.get("session").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let events = v.get("events").and_then(|x| x.as_u64()).unwrap_or(0);
+                    self.state.toast("success", format!("{} → {sid} ({events} events)", t("Forked")));
+                    self.refresh_sessions(ctx);
+                }
+                Err(e) => self.state.toast("error", e),
+            },
+            CliResult::SkillsList(res) => {
+                self.skills.loading = false;
+                self.skills.loaded = true;
+                match res {
+                    Ok(v) => {
+                        self.skills.installed = v.get("skills").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        // Listing also refreshes the catalog results (bundled, installed,
+                        // external Claude Code / Codex / DeepSeek skills and connected repos).
+                        self.skills.results = if let Some(results) = v.get("results").and_then(|x| x.as_array()) {
+                            results.clone()
+                        } else {
+                            self.skills
+                                .installed
+                                .iter()
+                                .map(|s| {
+                                    let mut o = s.clone();
+                                    o["source"] = json!("installed");
+                                    o["installed"] = json!(true);
+                                    o
+                                })
+                                .collect()
+                        };
+                        self.skills.error = None;
+                    }
+                    Err(e) => self.skills.error = Some(e),
+                }
+            }
+            CliResult::SkillsSearch { query, result } => {
+                self.skills.loading = false;
+                if self.skills.query == query {
+                    match result {
+                        Ok(v) => {
+                            self.skills.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.skills.error = None;
+                        }
+                        Err(e) => self.skills.error = Some(e),
+                    }
+                }
+            }
+            CliResult::SkillsChanged(res) => {
+                self.skills.loading = false;
+                match res {
+                    Ok(_) => {
+                        self.state.toast("success", t("Done"));
+                        self.load_skills(ctx);
+                    }
+                    Err(e) => self.state.toast("error", e),
+                }
+            }
+            CliResult::PluginsList(res) => {
+                self.plugins.loading = false;
+                self.plugins.loaded = true;
+                match res {
+                    Ok(v) => {
+                        self.plugins.installed = v.get("plugins").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.plugins.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_else(|| self.plugins.installed.clone());
+                        self.plugins.error = None;
+                    }
+                    Err(e) => self.plugins.error = Some(e),
+                }
+            }
+            CliResult::SourcesList(res) => {
+                self.sources.loading = false;
+                self.sources.loaded = true;
+                match res {
+                    Ok(v) => {
+                        self.sources.list = v.get("sources").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.sources.presets = v.get("presets").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        // Selection only keeps preset ids that still exist and are not connected.
+                        // `sources.error` is cleared by `load_sources` up front, so the per-item
+                        // failure lines restored by `SourcesBatchDone` survive this refresh.
+                        let unconnected: HashSet<String> = self
+                            .sources
+                            .presets
+                            .iter()
+                            .filter(|p| !p.get("connected").and_then(|c| c.as_bool()).unwrap_or(false))
+                            .filter_map(|p| p.get("id").and_then(|x| x.as_str()).map(str::to_string))
+                            .collect();
+                        self.sources.selected.retain(|id| unconnected.contains(id));
+                    }
+                    Err(e) => self.sources.error = Some(e),
+                }
+            }
+            CliResult::SourcesProgress { index, target, started, ok, error } => {
+                // `index`/`ok` are part of the progress payload (kept for future per-row state).
+                let _ = (index, ok);
+                if started {
+                    if !self.sources.in_flight.contains(&target) {
+                        self.sources.in_flight.push(target);
+                    }
+                } else {
+                    self.sources.in_flight.retain(|t| t != &target);
+                    if let Some(e) = error {
+                        let line = format!("{target}: {e}");
+                        match self.sources.error.as_mut() {
+                            Some(existing) if !existing.is_empty() => {
+                                existing.push('\n');
+                                existing.push_str(&line);
+                            }
+                            _ => self.sources.error = Some(line),
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            CliResult::SourcesBatchDone(res) => {
+                self.sources.loading = false;
+                self.sources.in_flight.clear();
+                match res {
+                    Ok(v) => {
+                        let ok = v.get("ok").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        let failed = v.get("failed").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        if failed == 0 && total > 1 {
+                            self.state.toast("success", tv("Connected {n} repositories", &[("n", &total.to_string())]));
+                        } else if failed == 0 {
+                            self.state.toast("success", t("Repository connected"));
+                        } else if ok > 0 {
+                            let ok_s = ok.to_string();
+                            let total_s = total.to_string();
+                            self.state.toast("warn", tv("Connected {ok} of {total} repositories", &[("ok", &ok_s), ("total", &total_s)]));
+                        } else {
+                            self.state.toast("error", t("No repository could be connected"));
+                        }
+                        if ok > 0 {
+                            self.sources.add_input.clear();
+                        }
+                        // Keep the per-item failure lines visible across the list refresh.
+                        let err_lines = self.sources.error.take();
+                        self.load_sources(ctx);
+                        self.sources.error = err_lines;
+                        // Connected repositories change the Skills/Plugins catalogs.
+                        self.load_skills(ctx);
+                        self.load_plugins(ctx);
+                    }
+                    Err(e) => {
+                        self.state.toast("error", e.clone());
+                        self.load_sources(ctx);
+                        self.sources.error = Some(e);
+                        self.load_skills(ctx);
+                        self.load_plugins(ctx);
+                    }
+                }
+            }
+            CliResult::SourcesChanged { verb, result } => {
+                self.sources.loading = false;
+                match result {
+                    Ok(_) => {
+                        self.state.toast("success", verb);
+                        self.load_sources(ctx);
+                        // Connected repositories change the Skills/Plugins catalogs.
+                        self.load_skills(ctx);
+                        self.load_plugins(ctx);
+                    }
+                    Err(e) => {
+                        self.sources.error = Some(e.clone());
+                        self.state.toast("error", e);
+                    }
+                }
+            }
+            CliResult::PluginsSearch { query, result } => {
+                self.plugins.loading = false;
+                if self.plugins.query == query {
+                    match result {
+                        Ok(v) => {
+                            self.plugins.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.plugins.error = None;
+                        }
+                        Err(e) => self.plugins.error = Some(e),
+                    }
+                }
+            }
+            CliResult::PluginsChanged(res) => {
+                self.plugins.loading = false;
+                match res {
+                    Ok(_) => {
+                        self.state.toast("success", t("Done"));
+                        self.load_plugins(ctx);
+                    }
+                    Err(e) => self.state.toast("error", e),
+                }
+            }
+            CliResult::FetchModels { seq, result } => {
+                self.apply_fetch_models(seq, result);
+            }
+            CliResult::FileSearch { seq, query, result } => {
+                // Part of the unified Search panel (Quick Open uses `QuickSearch`).
+                // Stale responses (a newer query was typed) are dropped completely.
+                if !self.accept_search_response(seq) {
+                    return;
+                }
+                match result {
+                    Ok(v) => {
+                        let files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.search.indexed = v.get("indexed").and_then(|x| x.as_u64());
+                        if self.search.query.trim() == query {
+                            self.search.file_results = files;
+                        }
+                    }
+                    Err(e) => {
+                        if self.search.error.is_none() {
+                            self.search.error = Some(e);
+                        }
+                    }
+                }
+            }
+            CliResult::SymbolSearch { seq, query, result } => {
+                if !self.accept_search_response(seq) {
+                    return;
+                }
+                match result {
+                    Ok(v) => {
+                        let syms = v.get("symbols").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        if self.search.indexed.is_none() {
+                            self.search.indexed = v.get("indexed").and_then(|x| x.as_u64());
+                        }
+                        if self.search.query.trim() == query {
+                            self.search.symbol_results = syms;
+                        }
+                    }
+                    Err(e) => {
+                        if self.search.error.is_none() {
+                            self.search.error = Some(e);
+                        }
+                    }
+                }
+            }
+            CliResult::ContentSearch { seq, query, result } => {
+                if !self.accept_search_response(seq) {
+                    return;
+                }
+                let _ = query;
+                match result {
+                    Ok(v) => {
+                        self.search.content_results = v.get("matches").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.search.content_truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+                        self.search.content_files_scanned = v.get("files_scanned").and_then(|x| x.as_u64()).unwrap_or(0);
+                    }
+                    Err(e) => {
+                        self.search.content_results.clear();
+                        if self.search.error.is_none() {
+                            self.search.error = Some(e);
+                        }
+                    }
+                }
+            }
+            CliResult::SessionSearch { seq, query, result } => {
+                if !self.accept_search_response(seq) {
+                    return;
+                }
+                let _ = query;
+                match result {
+                    Ok(v) => {
+                        self.search.session_results = v.get("hits").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    }
+                    Err(e) => {
+                        self.search.session_results.clear();
+                        if self.search.error.is_none() {
+                            self.search.error = Some(e);
+                        }
+                    }
+                }
+            }
+            CliResult::GitDiff { scope, result } => {
+                self.changes.loading = false;
+                self.changes.loading_since = None;
+                if self.changes.scope == scope {
+                    match result {
+                        Ok(v) => {
+                            self.changes.files = v.get("files").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            self.changes.truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+                            self.changes.error = None;
+                        }
+                        Err(e) => self.changes.error = Some(e),
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    // ------------------------------------------------------------------ search / quick open / changes
+
+    fn ensure_file_index(&mut self, root: &Path) -> Arc<SharedIndex> {
+        if let Some((r, idx)) = &self.file_index {
+            if r == root {
+                return idx.clone();
+            }
+        }
+        let idx = Arc::new(SharedIndex::with_watch(root));
+        self.file_index = Some((root.to_path_buf(), idx.clone()));
+        idx
+    }
+
+    fn ensure_symbol_index(&mut self, root: &Path) -> Arc<SharedSymbolIndex> {
+        if let Some((r, idx)) = &self.symbol_index {
+            if r == root {
+                return idx.clone();
+            }
+        }
+        let idx = Arc::new(SharedSymbolIndex::with_watch(root));
+        self.symbol_index = Some((root.to_path_buf(), idx.clone()));
+        idx
+    }
+
+    /// One background part of the global search finished: clear `loading` once all
+    /// four parts for the current query have reported.
+    fn finish_search_part(&mut self) {
+        self.search.pending_parts = self.search.pending_parts.saturating_sub(1);
+        self.search.loading = self.search.pending_parts > 0;
+    }
+
+    pub fn run_search(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.root_path.clone() else { return };
+        let query = self.search.query.trim().to_string();
+        self.search.seq += 1;
+        let seq = self.search.seq;
+        if query.is_empty() {
+            self.search.file_results.clear();
+            self.search.symbol_results.clear();
+            self.search.content_results.clear();
+            self.search.session_results.clear();
+            self.search.error = None;
+            self.search.pending_parts = 0;
+            self.search.loading = false;
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        // Kick off all four parts with the same sequence number; each result is merged
+        // into its own list and the UI renders them in priority order
+        // (files → symbols → text content → past sessions).
+        self.search.pending_parts = 4;
+        self.search.loading = true;
+        self.search.error = None;
+        self.search.file_results.clear();
+        self.search.symbol_results.clear();
+        self.search.content_results.clear();
+        self.search.session_results.clear();
+        // 1) files: index fuzzy search, re-ranked (exact name > prefix > contains > path > fuzzy)
+        {
+            let idx = self.ensure_file_index(&root);
+            let q = query.clone();
+            rpc::spawn_work(&ctx, tx.clone(), move || {
+                let (files, indexed) = idx.search(&q, 80);
+                let mut list: Vec<Value> = files.iter().map(|m| json!({"path": m.path, "score": m.score, "indices": m.matched_indices})).collect();
+                rank_file_hits(&mut list, &q);
+                CliResult::FileSearch { seq, query: q, result: Ok(json!({"files": list, "indexed": indexed})) }
+            });
+        }
+        // 2) symbols
+        {
+            let sidx = self.ensure_symbol_index(&root);
+            let q = query.clone();
+            rpc::spawn_work(&ctx, tx.clone(), move || {
+                let (syms, indexed) = sidx.search(&q, 40);
+                let mut list: Vec<Value> = syms.iter().map(|s| json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "col": s.col})).collect();
+                rank_symbol_hits(&mut list, &q);
+                CliResult::SymbolSearch { seq, query: q, result: Ok(json!({"symbols": list, "indexed": indexed})) }
+            });
+        }
+        // 3) text content (case-insensitive literal search across workspace files)
+        {
+            let q = query.clone();
+            let root_c = root.clone();
+            rpc::spawn_work(&ctx, tx.clone(), move || {
+                let res = tea_workspace::index::search_content(&root_c, &q, false, false, 120).map(|r| {
+                    let matches: Vec<Value> = r.matches.iter().map(|m| json!({"path": m.path, "line": m.line, "col": m.col, "preview": m.preview})).collect();
+                    json!({"matches": matches, "truncated": r.truncated, "files_scanned": r.files_scanned})
+                });
+                CliResult::ContentSearch { seq, query: q, result: res }
+            });
+        }
+        // 4) past sessions
+        {
+            let q = query.clone();
+            rpc::spawn_work(&ctx, tx, move || {
+                let hits = tea_workspace::sessions::search_sessions(&root, &q, 30);
+                CliResult::SessionSearch { seq, query: q, result: Ok(json!({"hits": hits})) }
+            });
+        }
+    }
+
+    pub fn refresh_changes(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.root_path.clone() else { return };
+        let scope = self.changes.scope.clone();
+        self.changes.loading = true;
+        self.changes.loading_since = Some(Instant::now());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || CliResult::GitDiff { scope: scope.clone(), result: Ok(crate::diff::git_diff_in(&root, Some(&scope))) });
+    }
+
+    /// Clear a Changes request that never reported back (worker panicked or hung).
+    /// Polled every frame via `pump`, which `ui::draw` calls unconditionally.
+    pub fn check_changes_timeout(&mut self) {
+        if !self.changes.loading || self.changes.pending {
+            return;
+        }
+        let Some(since) = self.changes.loading_since else { return };
+        if since.elapsed() >= CHANGES_TIMEOUT {
+            self.changes.loading = false;
+            self.changes.loading_since = None;
+            self.changes.error = Some(t("Changes timed out").to_string());
+        }
+    }
+
+    // ------------------------------------------------------------------ skills / plugins
+
+    pub fn load_skills(&mut self, ctx: &egui::Context) {
+        self.skills.loading = true;
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tea_workspace::config_dir();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let list = tea_workspace::skills::list_installed(&root, &cfg);
+            let results = tea_workspace::skills::search_all(&root, &cfg, "", tea_workspace::home_dir().as_deref());
+            CliResult::SkillsList(serde_json::to_value(json!({"skills": list, "results": results})).map_err(|e| e.to_string()))
+        });
+    }
+
+    pub fn search_skills(&mut self, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tea_workspace::config_dir();
+        let q = self.skills.query.clone();
+        self.skills.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tea_workspace::skills::search_all(&root, &cfg, &q, tea_workspace::home_dir().as_deref());
+            CliResult::SkillsSearch { query: q, result: serde_json::to_value(json!({"results": res})).map_err(|e| e.to_string()) }
+        });
+    }
+
+    pub fn skill_action(&mut self, name: Option<&str>, path: Option<&str>, url: Option<&str>, remove: bool, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tea_workspace::config_dir();
+        let name = name.map(str::to_string);
+        let path = path.map(str::to_string);
+        let url = url.map(str::to_string);
+        self.skills.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = if remove {
+                tea_workspace::skills::remove(&root, &cfg, name.as_deref().unwrap_or("")).map(|_| json!({}))
+            } else {
+                tea_workspace::skills::install(&root, &cfg, name.as_deref(), path.as_deref(), url.as_deref()).map(|_| json!({}))
+            };
+            CliResult::SkillsChanged(res.map_err(|e| e.to_string()))
+        });
+    }
+
+    pub fn load_plugins(&mut self, ctx: &egui::Context) {
+        self.plugins.loading = true;
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tea_workspace::config_dir();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let list = tea_workspace::plugins::list(&root, &cfg);
+            let results = tea_workspace::plugins::search_all(&root, &cfg, "", tea_workspace::home_dir().as_deref());
+            CliResult::PluginsList(serde_json::to_value(json!({"plugins": list, "results": results})).map_err(|e| e.to_string()))
+        });
+    }
+
+    pub fn search_plugins(&mut self, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tea_workspace::config_dir();
+        let q = self.plugins.query.clone();
+        self.plugins.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tea_workspace::plugins::search_all(&root, &cfg, &q, tea_workspace::home_dir().as_deref());
+            CliResult::PluginsSearch { query: q, result: serde_json::to_value(json!({"results": res})).map_err(|e| e.to_string()) }
+        });
+    }
+
+    // ------------------------------------------------------------------ skill / plugin repositories
+
+    pub fn load_sources(&mut self, ctx: &egui::Context) {
+        let cfg = tea_workspace::config_dir();
+        self.sources.loading = true;
+        self.sources.error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let list = tea_workspace::sources::list_sources(&cfg);
+            let presets = tea_workspace::sources::presets(&cfg);
+            let v = serde_json::to_value(json!({"sources": list, "presets": presets})).map_err(|e| e.to_string());
+            CliResult::SourcesList(v)
+        });
+    }
+
+    /// Connect one or more repositories (URL / owner/repo / preset id / local folder) as a
+    /// batch. Runs in the background because remote sources are fetched with git; per-item
+    /// progress streams back as `CliResult::SourcesProgress` and the summary as
+    /// `CliResult::SourcesBatchDone`.
+    pub fn add_sources(&mut self, targets: Vec<String>, ctx: &egui::Context) {
+        let mut clean: Vec<String> = Vec::new();
+        for target in targets {
+            let target = target.trim().to_string();
+            if target.is_empty() || clean.contains(&target) {
+                continue;
+            }
+            clean.push(target);
+        }
+        if clean.is_empty() {
+            return;
+        }
+        let cfg = tea_workspace::config_dir();
+        let total = clean.len();
+        self.sources.loading = true;
+        self.sources.error = None;
+        self.sources.in_flight = clean.clone();
+        let tx = self.tx.clone();
+        let work_ctx = ctx.clone();
+        let events_tx = self.tx.clone();
+        let events_ctx = ctx.clone();
+        rpc::spawn_work(&work_ctx, tx, move || {
+            let on_event = move |ev: tea_workspace::sources::SourceBatchEvent| {
+                use tea_workspace::sources::SourceBatchEvent;
+                let msg = match ev {
+                    SourceBatchEvent::Started { index, target } => {
+                        UiMsg::Cli(CliResult::SourcesProgress { index, target, started: true, ok: None, error: None })
+                    }
+                    SourceBatchEvent::Finished { index, target, result } => match result {
+                        Ok(_) => UiMsg::Cli(CliResult::SourcesProgress { index, target, started: false, ok: Some(true), error: None }),
+                        Err(e) => UiMsg::Cli(CliResult::SourcesProgress { index, target, started: false, ok: Some(false), error: Some(e) }),
+                    },
+                };
+                let _ = events_tx.send(msg);
+                events_ctx.request_repaint();
+            };
+            let results = tea_workspace::sources::add_sources(&cfg, &clean, None, &on_event);
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for r in &results {
+                if r.is_ok() {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            let payload = json!({"ok": ok, "failed": failed, "total": total});
+            CliResult::SourcesBatchDone(serde_json::to_value(payload).map_err(|e| e.to_string()))
+        });
+    }
+
+    /// Connect a single repository (URL / owner/repo / preset id / local folder); thin
+    /// wrapper around `add_sources` (kept for callers/tests that connect one target).
+    #[allow(dead_code)]
+    pub fn add_source(&mut self, target: &str, ctx: &egui::Context) {
+        self.add_sources(vec![target.to_string()], ctx);
+    }
+
+    pub fn remove_source(&mut self, id: &str, ctx: &egui::Context) {
+        let cfg = tea_workspace::config_dir();
+        let id = id.to_string();
+        self.sources.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tea_workspace::sources::remove_source(&cfg, &id).map(|_| json!({}));
+            CliResult::SourcesChanged { verb: t("Repository removed").to_string(), result: res.map_err(|e| e.to_string()) }
+        });
+    }
+
+    pub fn refresh_source(&mut self, id: &str, ctx: &egui::Context) {
+        let cfg = tea_workspace::config_dir();
+        let id = id.to_string();
+        self.sources.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tea_workspace::sources::refresh_source(&cfg, &id).map(|rec| json!({"source": rec}));
+            CliResult::SourcesChanged { verb: t("Repository refreshed").to_string(), result: res.map_err(|e| e.to_string()) }
+        });
+    }
+
+    pub fn plugin_action(&mut self, verb: &str, name: &str, ctx: &egui::Context) {
+        let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cfg = tea_workspace::config_dir();
+        let verb = verb.to_string();
+        let name = name.to_string();
+        self.plugins.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = match verb.as_str() {
+                "remove" => tea_workspace::plugins::remove(&root, &cfg, &name).map(|_| json!({})),
+                "enable" => tea_workspace::plugins::set_enabled(&cfg, &name, true).map(|_| json!({})),
+                "disable" => tea_workspace::plugins::set_enabled(&cfg, &name, false).map(|_| json!({})),
+                _ => tea_workspace::plugins::install(&root, &cfg, Some(&name), None, None).map(|_| json!({})),
+            };
+            CliResult::PluginsChanged(res.map_err(|e| e.to_string()))
+        });
+    }
+
+    // ------------------------------------------------------------------ debug (DAP)
+
+    /// Copy the worker snapshot into the app when it changed. Returns true when
+    /// a repaint is needed soon (changed, or a request is still in flight).
+    pub fn poll_debug(&mut self) -> bool {
+        let (seq, busy, state, err) = {
+            let s = self.debug.snapshot.lock().unwrap();
+            (s.seq, s.busy, s.state.clone(), s.error.clone())
+        };
+        let changed = seq != self.debug_seq_seen;
+        if changed {
+            self.debug_seq_seen = seq;
+            self.debug_state = state;
+            self.debug_error = err;
+            let top = self.debug_state.pointer("/stopped/frame/id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let still = self
+                .debug_state
+                .get("frames")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|f| f.get("id").and_then(|v| v.as_i64()) == Some(self.debug_frame)))
+                .unwrap_or(false);
+            if !still {
+                self.debug_frame = top;
+            }
+        }
+        changed || busy
+    }
+
+    pub fn debug_active_session(&self) -> Option<String> {
+        self.debug_state.get("active_id").and_then(|v| v.as_str()).map(str::to_string)
+    }
+
+    pub fn debug_launch(&mut self) {
+        let root = self.root_path.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
+        let program = self.debug_program.trim().to_string();
+        if program.is_empty() {
+            self.debug_error = Some(t("Program is required"));
+            return;
+        }
+        let bps = self.debug_bps.iter().map(|b| (b.path.clone(), b.line, b.condition.clone())).collect();
+        self.debug_error = None;
+        self.debug.launch(
+            root,
+            crate::debug::DebugLaunchParams {
+                program,
+                args: crate::debug::split_args(&self.debug_args),
+                cwd: None,
+                adapter: if self.debug_adapter.trim().is_empty() { None } else { Some(self.debug_adapter.clone()) },
+                breakpoints: bps,
+                stop_on_entry: self.debug_stop_on_entry,
+            },
+        );
+        self.save_settings();
+    }
+
+    /// Drive the active (or given) debug session.
+    pub fn debug_action(&mut self, action: &str, session_id: Option<String>) {
+        let fid = if self.debug_frame > 0 { Some(self.debug_frame) } else { None };
+        self.debug.action(action, None, fid, None, session_id);
+    }
+
+    pub fn debug_select_session(&mut self, id: &str) {
+        self.debug.action("select", None, None, None, Some(id.to_string()));
+    }
+
+    pub fn debug_eval(&mut self, expr: String) {
+        let expr = expr.trim().to_string();
+        if expr.is_empty() {
+            return;
+        }
+        let fid = if self.debug_frame > 0 { Some(self.debug_frame) } else { None };
+        let sid = self.debug_active_session();
+        self.debug.action("eval", Some(expr), fid, None, sid);
+    }
+
+    pub fn debug_toggle_bp(&mut self, path: &str, line: u32) {
+        if let Some(i) = self.debug_bps.iter().position(|b| b.path == path && b.line == line) {
+            self.debug_bps.remove(i);
+        } else {
+            self.debug_bps.push(settings::DebugBp { path: path.to_string(), line, condition: None });
+        }
+        self.debug_sync_bps();
+    }
+
+    pub fn debug_remove_bp(&mut self, idx: usize) {
+        if idx < self.debug_bps.len() {
+            self.debug_bps.remove(idx);
+            if let Some((edit_idx, _)) = self.debug_bp_edit.take() {
+                if edit_idx < idx {
+                    self.debug_bp_edit = Some((edit_idx, String::new()));
+                }
+            }
+            self.debug_sync_bps();
+        }
+    }
+
+    pub fn debug_set_bp_condition(&mut self, idx: usize, cond: String) {
+        if let Some(b) = self.debug_bps.get_mut(idx) {
+            let c = cond.trim().to_string();
+            b.condition = if c.is_empty() { None } else { Some(c) };
+        }
+        self.debug_sync_bps();
+    }
+
+    pub fn debug_add_bp(&mut self, path: String, line: u32, cond: Option<String>) {
+        let path = path.trim().to_string();
+        if path.is_empty() || line == 0 {
+            return;
+        }
+        let cond = cond.and_then(|c| {
+            let c = c.trim().to_string();
+            if c.is_empty() {
+                None
+            } else {
+                Some(c)
+            }
+        });
+        if let Some(b) = self.debug_bps.iter_mut().find(|b| b.path == path && b.line == line) {
+            b.condition = cond;
+        } else {
+            self.debug_bps.push(settings::DebugBp { path, line, condition: cond });
+        }
+        self.debug_sync_bps();
+    }
+
+    /// Persist breakpoints and push them to the active debug session (if any)
+    /// so toggling a gutter breakpoint while stopped updates the adapter live.
+    pub fn debug_sync_bps(&mut self) {
+        self.save_settings();
+        let has_active = self.debug_state.get("active_id").and_then(|v| v.as_str()).is_some();
+        if has_active {
+            if let Some(root) = self.root_path.clone() {
+                let bps = self.debug_bps.iter().map(|b| (b.path.clone(), b.line, b.condition.clone())).collect();
+                self.debug.set_breakpoints(root, self.debug_active_session(), bps);
+            }
+        }
+    }
+
+    pub fn debug_set_watch(&mut self, exprs: Vec<String>) {
+        let cleaned: Vec<String> = exprs.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        self.settings.debug_watch = cleaned.clone();
+        let _ = self.settings.save(&self.cfg_dir);
+        self.debug.set_watch(cleaned);
+    }
+
+    // ------------------------------------------------------------------ per-frame pump
+
+    /// Called once per frame from `ui::draw`: reaps a stuck Changes spinner and
+    /// force-kills a sidecar that ignored the shutdown grace period.
+    pub fn pump(&mut self) {
+        self.check_changes_timeout();
+        self.check_pending_rpc_shutdown();
+    }
+
+    // ------------------------------------------------------------------ external terminal / run menu
+
+    /// `Run → Open external terminal`: open a new terminal window at the workspace folder
+    /// (Windows: PowerShell `-NoExit`, fallback `cmd.exe /K`; macOS: Terminal.app; Unix:
+    /// `$TERMINAL` / `x-terminal-emulator` / `gnome-terminal` / `konsole` / `xterm`).
+    pub fn open_external_terminal(&mut self) {
+        let Some(root) = self.root_path.clone() else {
+            self.state.toast("warn", t("Open a workspace folder first"));
+            return;
+        };
+        let ws = display_path(&root);
+        if let Err(e) = open_terminal_with_command(&ws, None) {
+            self.state.toast("error", tv("Terminal failed to start: {error}", &[("error", &e)]));
+        }
+    }
+
+    /// `Run → Compile / Run / Test`: detect the workspace project type (see
+    /// [`project_command`]) and run its command in a new external terminal window opened
+    /// at the workspace folder.
+    pub fn run_project_action(&mut self, action: ProjectAction) {
+        let Some(root) = self.root_path.clone() else {
+            self.state.toast("warn", t("Open a workspace folder first"));
+            return;
+        };
+        match project_command(&root, action) {
+            Ok(cmd) => {
+                let ws = display_path(&root);
+                if let Err(e) = open_terminal_with_command(&ws, Some(&cmd)) {
+                    self.state.toast("error", tv("Terminal failed to start: {error}", &[("error", &e)]));
+                }
+            }
+            Err(key) => self.state.toast("warn", t(key)),
+        }
+    }
+
+    // ------------------------------------------------------------------ agent memory
+
+    /// Path of the workspace agent memory file (`<workspace>/.tea/MEMORY.md`).
+    pub fn memory_path(&self) -> Option<PathBuf> {
+        if !self.state.workspace.is_empty() {
+            return Some(PathBuf::from(&self.state.workspace).join(".tea").join("MEMORY.md"));
+        }
+        self.root_path.as_ref().map(|r| r.join(".tea").join("MEMORY.md"))
+    }
+
+    /// Read `<workspace>/.tea/MEMORY.md` into `memory_text` (a missing file is an
+    /// empty memory, not an error).
+    pub fn load_memory(&mut self) {
+        self.memory_error = None;
+        let Some(path) = self.memory_path() else {
+            self.memory_text.clear();
+            self.memory_loaded = false;
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                self.memory_text = text;
+                self.memory_loaded = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.memory_text.clear();
+                self.memory_loaded = true;
+            }
+            Err(e) => {
+                self.memory_loaded = false;
+                self.memory_error = Some(format!("{e}"));
+            }
+        }
+    }
+
+    /// Write `memory_text` back to `<workspace>/.tea/MEMORY.md`, creating the
+    /// `.tea` directory when needed. Toasts the outcome.
+    pub fn save_memory(&mut self) {
+        let Some(path) = self.memory_path() else {
+            self.state.toast("warn", t("Open a workspace folder first"));
+            return;
+        };
+        let res = (|| -> Result<(), String> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, self.memory_text.as_bytes()).map_err(|e| e.to_string())
+        })();
+        match res {
+            Ok(()) => {
+                self.memory_error = None;
+                self.memory_loaded = true;
+                self.state.toast("success", t("Memory saved"));
+            }
+            Err(e) => {
+                self.memory_error = Some(e.clone());
+                self.state.toast("error", tv("Save failed: {error}", &[("error", &e)]));
+            }
+        }
+    }
+
+    fn check_pending_rpc_shutdown(&mut self) {
+        let Some(pending) = self.pending_rpc_start.as_ref() else { return };
+        if pending.force_killed || pending.since.elapsed() < std::time::Duration::from_secs(8) {
+            return;
+        }
+        let pid = self.rpc.as_ref().map(|r| r.pid);
+        if let Some(pid) = pid {
+            rpc::terminate_process_tree(pid);
+        }
+        if let Some(pending) = self.pending_rpc_start.as_mut() {
+            pending.force_killed = true;
+        }
+    }
+
+    /// Copy text to the system clipboard (through egui's clipboard integration).
+    pub fn copy_text(&mut self, ctx: &egui::Context, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        ctx.copy_text(text.to_string());
+        self.state.toast("info", tv("Copied {text}", &[("text", text)]));
+    }
+}
+
+/// Command run by `Run → Compile / Run / Test` for the project detected in `root`:
+/// - `Cargo.toml` → `cargo build` / `cargo run` / `cargo test`
+/// - `package.json` → `npm run build` / `npm start` / `npm test`
+/// - `CMakeLists.txt` → `cmake --build build` for Build and Run, `ctest --test-dir build` for Test
+/// - `main.py` / `pyproject.toml` → Build: no build command (toast); Run: `python main.py`
+///   (only when `main.py` exists, otherwise toast); Test: `pytest`
+///
+/// Returns `Err(i18n_key)` when the project type is unknown or has no command for the
+/// requested action (the caller shows it as a warning toast).
+pub fn project_command(root: &Path, action: ProjectAction) -> Result<String, &'static str> {
+    let has = |name: &str| root.join(name).is_file();
+    if has("Cargo.toml") {
+        return Ok(match action {
+            ProjectAction::Build => "cargo build",
+            ProjectAction::Run => "cargo run",
+            ProjectAction::Test => "cargo test",
+        }
+        .to_string());
+    }
+    if has("package.json") {
+        return Ok(match action {
+            ProjectAction::Build => "npm run build",
+            ProjectAction::Run => "npm start",
+            ProjectAction::Test => "npm test",
+        }
+        .to_string());
+    }
+    if has("CMakeLists.txt") {
+        return Ok(match action {
+            ProjectAction::Build | ProjectAction::Run => "cmake --build build",
+            ProjectAction::Test => "ctest --test-dir build",
+        }
+        .to_string());
+    }
+    if has("main.py") || has("pyproject.toml") {
+        return match action {
+            ProjectAction::Build => Err("No build command for this project"),
+            ProjectAction::Run if has("main.py") => Ok("python main.py".to_string()),
+            ProjectAction::Run => Err("No run command for this project"),
+            ProjectAction::Test => Ok("pytest".to_string()),
+        };
+    }
+    Err("No project type detected")
+}
+
+/// Open a new external terminal window at `ws`, optionally running `command` in it.
+///
+/// - Windows: `powershell.exe -NoExit -Command "Set-Location -LiteralPath '<ws>'; <cmd>"`
+///   in a new console (`CREATE_NEW_CONSOLE`), falling back to `cmd.exe /K "cd /d <ws> && <cmd>"`.
+/// - macOS: `open -a Terminal <ws>` (or `osascript` telling Terminal to `do script` the command).
+/// - Unix: `$TERMINAL`, `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xterm`.
+pub fn open_terminal_with_command(ws: &str, command: Option<&str>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let script = match command {
+            Some(cmd) => format!("Set-Location -LiteralPath '{}'; {cmd}", ws.replace('\'', "''")),
+            None => format!("Set-Location -LiteralPath '{}'", ws.replace('\'', "''")),
+        };
+        let mut ps = std::process::Command::new("powershell.exe");
+        ps.args(["-NoExit", "-Command", &script]).creation_flags(CREATE_NEW_CONSOLE);
+        if ps.spawn().is_ok() {
+            return Ok(());
+        }
+        let mut line = format!("cd /d \"{ws}\"");
+        if let Some(cmd) = command {
+            line.push_str(" && ");
+            line.push_str(cmd);
+        }
+        let mut c = std::process::Command::new("cmd.exe");
+        c.args(["/K", &line]).creation_flags(CREATE_NEW_CONSOLE);
+        c.spawn().map(|_| ()).map_err(|e| format!("cmd.exe: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match command {
+            None => std::process::Command::new("open").args(["-a", "Terminal", ws]).spawn().map(|_| ()).map_err(|e| format!("open: {e}")),
+            Some(cmd) => {
+                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                let script = format!("cd \"{}\" && {}", esc(ws), esc(cmd));
+                std::process::Command::new("osascript")
+                    .args(["-e", &format!("tell application \"Terminal\" to do script \"{script}\"")])
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("osascript: {e}"))
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let q = |s: &str| s.replace('\'', "'\\''");
+        let shell_cmd = match command {
+            Some(cmd) => format!("cd '{}' && {cmd}; exec sh", q(ws)),
+            None => format!("cd '{}' && exec sh", q(ws)),
+        };
+        let inner = match command {
+            Some(cmd) => format!("{cmd}; exec sh"),
+            None => "exec sh".to_string(),
+        };
+        let mut attempts: Vec<std::process::Command> = Vec::new();
+        if let Ok(term) = std::env::var("TERMINAL") {
+            let term = term.trim().to_string();
+            if !term.is_empty() {
+                let mut c = std::process::Command::new(term);
+                c.args(["-e", "sh", "-c", &shell_cmd]);
+                attempts.push(c);
+            }
+        }
+        for (bin, args) in [
+            ("x-terminal-emulator", vec!["-e".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd.clone()]),
+            ("gnome-terminal", vec!["--working-directory".to_string(), ws.to_string(), "--".to_string(), "sh".to_string(), "-c".to_string(), inner.clone()]),
+            ("konsole", vec!["--workdir".to_string(), ws.to_string(), "-e".to_string(), "sh".to_string(), "-c".to_string(), inner.clone()]),
+            ("xterm", vec!["-e".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd.clone()]),
+        ] {
+            let mut c = std::process::Command::new(bin);
+            c.args(&args);
+            attempts.push(c);
+        }
+        let mut last = String::from("no terminal emulator found (set $TERMINAL)");
+        for mut c in attempts {
+            match c.spawn() {
+                Ok(_) => return Ok(()),
+                Err(e) => last = format!("{e}"),
+            }
+        }
+        Err(last)
+    }
+}
+
+pub fn display_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+pub fn project_list(s: &str) -> Vec<String> {
+    s.split('\n').map(|x| x.trim()).filter(|x| !x.is_empty()).map(str::to_string).collect()
+}
+
+/// Trust / effective-config view shown in Settings → Workspace trust (port of the host's `trust_view`).
+pub fn trust_view(root: &Path) -> Value {
+    let config_dir = tea_config::default_config_dir();
+    let eff = tea_config::load_effective_in(root, &config_dir);
+    json!({
+        "root": display_path(root),
+        "config_dir": config_dir.display().to_string(),
+        "user_config_path": eff.user_config_path.display().to_string(),
+        "project_config_path": eff.project_config_path.display().to_string(),
+        "trusted": eff.trusted,
+        "project_config_loaded": eff.project_config_loaded,
+        "warnings": eff.warnings,
+        "effective": {
+            "provider": eff.config.provider,
+            "model": eff.config.model,
+            "planner_model": eff.config.planner_model,
+            "verifier_model": eff.config.verifier_model,
+            "policy_mode": eff.config.policy_mode,
+            "context_window": eff.config.context_window,
+            "plan_first": eff.config.plan_first,
+            "no_verify": eff.config.no_verify,
+            "scope_allow": eff.config.scope_allow,
+            "verify_commands": eff.verify_commands(),
+            "lsp_enabled": eff.config.lsp_enabled,
+        },
+    })
+}
+
+// ------------------------------------------------------------------ unified search ranking
+
+/// Relevance tier of a search hit: exact name (0) > name prefix (1) > name contains (2)
+/// > path contains (3) > other fuzzy match (4).
+fn hit_tier(query: &str, name: &str, path: &str) -> u8 {
+    let q = query.to_lowercase();
+    let n = name.to_lowercase();
+    if q.is_empty() {
+        4
+    } else if n == q {
+        0
+    } else if n.starts_with(&q) {
+        1
+    } else if n.contains(&q) {
+        2
+    } else if path.to_lowercase().contains(&q) {
+        3
+    } else {
+        4
+    }
+}
+
+/// Re-rank file hits by [`hit_tier`] (file name, then stem, then path), tie-broken by
+/// the index score (higher first) and then by path length (shorter first).
+fn rank_file_hits(hits: &mut [Value], query: &str) {
+    hits.sort_by_key(|v| {
+        let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        let score = v.get("score").and_then(|x| x.as_i64()).unwrap_or(0);
+        let tier = hit_tier(query, name, path).min(hit_tier(query, stem, path));
+        (tier, -score, path.len())
+    });
+}
+
+/// Re-rank symbol hits by [`hit_tier`] on the symbol name, then by name length.
+fn rank_symbol_hits(hits: &mut [Value], query: &str) {
+    hits.sort_by_key(|v| {
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        (hit_tier(query, name, path), name.chars().count())
+    });
+}
+
+#[cfg(test)]
+mod search_rank_tests {
+    use super::*;
+
+    #[test]
+    fn file_hits_ranked_by_name_then_score() {
+        let mut hits = vec![
+            json!({"path": "src/other.rs", "score": 40}),
+            json!({"path": "src/mailer.rs", "score": 5}),
+            json!({"path": "src/email_list.rs", "score": 30}),
+            json!({"path": "docs/mail.txt", "score": 10}),
+        ];
+        rank_file_hits(&mut hits, "mail");
+        let order: Vec<&str> = hits.iter().map(|v| v["path"].as_str().unwrap()).collect();
+        // exact stem "mail" > stem prefix ("mailer") > name contains ("email_list") > fuzzy-only
+        assert_eq!(order, vec!["docs/mail.txt", "src/mailer.rs", "src/email_list.rs", "src/other.rs"]);
+    }
+
+    #[test]
+    fn symbol_hits_ranked_by_tier_then_length() {
+        let mut hits = vec![
+            json!({"name": "handle_mail", "kind": "fn", "path": "a.rs", "line": 1, "col": 1}),
+            json!({"name": "mailer", "kind": "fn", "path": "a.rs", "line": 2, "col": 1}),
+            json!({"name": "mail", "kind": "fn", "path": "a.rs", "line": 3, "col": 1}),
+        ];
+        rank_symbol_hits(&mut hits, "mail");
+        let order: Vec<&str> = hits.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(order, vec!["mail", "mailer", "handle_mail"]);
+    }
+}
+
+#[cfg(test)]
+mod round31_tests {
+    use super::*;
+
+    #[test]
+    fn left_view_keys_round_trip_and_legacy_changes_maps_to_source_control() {
+        for v in [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory] {
+            assert_eq!(LeftView::from_key(v.key()), v);
+        }
+        assert_eq!(LeftView::SourceControl.key(), "source_control");
+        assert_eq!(LeftView::from_key("changes"), LeftView::SourceControl, "round-30 persisted `changes` maps to Source Control");
+        assert_eq!(LeftView::from_key(" CHANGES "), LeftView::SourceControl);
+        assert_eq!(LeftView::from_key("items"), LeftView::Items);
+        assert_eq!(LeftView::from_key("memory"), LeftView::Memory);
+        assert_eq!(LeftView::from_key("nonsense"), LeftView::Skills);
+        assert_eq!(LeftView::default(), LeftView::Skills);
+        assert_eq!(LeftView::Memory.label_key(), "Memory");
+        assert_eq!(LeftView::SourceControl.label_key(), "Source Control");
+    }
+
+    #[test]
+    fn project_command_detects_common_project_types() {
+        let tmp = |tag: &str| {
+            let d = std::env::temp_dir().join(format!("tea_native_proj_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        // Unknown project type.
+        let empty = tmp("empty");
+        assert_eq!(project_command(&empty, ProjectAction::Build), Err("No project type detected"));
+        assert_eq!(project_command(&empty, ProjectAction::Run), Err("No project type detected"));
+        let _ = std::fs::remove_dir_all(&empty);
+
+        // Cargo.toml.
+        let rust = tmp("rust");
+        std::fs::write(rust.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert_eq!(project_command(&rust, ProjectAction::Build).as_deref(), Ok("cargo build"));
+        assert_eq!(project_command(&rust, ProjectAction::Run).as_deref(), Ok("cargo run"));
+        assert_eq!(project_command(&rust, ProjectAction::Test).as_deref(), Ok("cargo test"));
+        let _ = std::fs::remove_dir_all(&rust);
+
+        // package.json.
+        let node = tmp("node");
+        std::fs::write(node.join("package.json"), "{}").unwrap();
+        assert_eq!(project_command(&node, ProjectAction::Build).as_deref(), Ok("npm run build"));
+        assert_eq!(project_command(&node, ProjectAction::Run).as_deref(), Ok("npm start"));
+        assert_eq!(project_command(&node, ProjectAction::Test).as_deref(), Ok("npm test"));
+        let _ = std::fs::remove_dir_all(&node);
+
+        // CMakeLists.txt.
+        let cmake = tmp("cmake");
+        std::fs::write(cmake.join("CMakeLists.txt"), "project(x)\n").unwrap();
+        assert_eq!(project_command(&cmake, ProjectAction::Build).as_deref(), Ok("cmake --build build"));
+        assert_eq!(project_command(&cmake, ProjectAction::Run).as_deref(), Ok("cmake --build build"));
+        assert_eq!(project_command(&cmake, ProjectAction::Test).as_deref(), Ok("ctest --test-dir build"));
+        let _ = std::fs::remove_dir_all(&cmake);
+
+        // main.py only.
+        let py = tmp("py_main");
+        std::fs::write(py.join("main.py"), "print('hi')\n").unwrap();
+        assert_eq!(project_command(&py, ProjectAction::Build), Err("No build command for this project"));
+        assert_eq!(project_command(&py, ProjectAction::Run).as_deref(), Ok("python main.py"));
+        assert_eq!(project_command(&py, ProjectAction::Test).as_deref(), Ok("pytest"));
+        let _ = std::fs::remove_dir_all(&py);
+
+        // pyproject.toml without main.py.
+        let pyproj = tmp("py_pyproject");
+        std::fs::write(pyproj.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+        assert_eq!(project_command(&pyproj, ProjectAction::Build), Err("No build command for this project"));
+        assert_eq!(project_command(&pyproj, ProjectAction::Run), Err("No run command for this project"));
+        assert_eq!(project_command(&pyproj, ProjectAction::Test).as_deref(), Ok("pytest"));
+        let _ = std::fs::remove_dir_all(&pyproj);
+    }
+}

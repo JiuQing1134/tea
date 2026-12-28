@@ -1,0 +1,767 @@
+mod ab;
+mod config;
+mod debug_cli;
+mod export;
+mod ide;
+mod orchestrate;
+mod run;
+mod tui;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "te", version, about = "Tea — a reliable coding agent harness (M0)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run one task (headless). Use --json for NDJSON events.
+    Run(RunCli),
+    /// Start the JSONL RPC server on stdin/stdout (for GUI/IDE integrations).
+    Rpc(RpcCli),
+    /// Interactive terminal session (streaming output, approval prompts, slash commands).
+    Tui(TuiCli),
+    /// Inspect sessions (list/show/fork/rewind) under .tea/sessions.
+    Sessions(SessionsCli),
+    /// Manage workspace trust for project config/skills (status/allow/revoke).
+    Trust(TrustCli),
+    /// Query the provider account balance / remaining quota (DeepSeek).
+    Balance(BalanceCli),
+    /// List models exposed by an OpenAI-compatible or Anthropic Messages endpoint.
+    Models(ModelsCli),
+    /// Inspect or revoke persisted "always allow" approval grants.
+    Approvals(ApprovalsCli),
+    /// Inspect or clear the taint flag of a session (untrusted-content gate).
+    Taint(TaintCli),
+    /// Inspect configured MCP servers and the tools they expose.
+    Mcp(McpCli),
+    /// Run the real-model A/B benchmark (bare loop vs full harness).
+    Ab(AbCli),
+    /// Manage orchestration items (durable work themes: goal, brief, projects).
+    Item(ItemCli),
+    /// Manage orchestrated tasks (dispatch/list/show/cancel/pause/steer) and materials.
+    Task(TaskCli),
+    /// Fast workspace file/content search (in-memory index, Everything-style).
+    Search(ide::SearchCli),
+    /// Search/install/remove skills (bundled catalog, local path, or git URL).
+    Skills(ide::SkillsCli),
+    /// Search/install/enable/remove plugins (bundled catalog, local path, or git URL).
+    Plugins(ide::PluginsCli),
+    /// Connect Claude Code / Codex / DeepSeek skill & plugin repositories
+    /// (list, add, remove, refresh, catalog).
+    Sources(ide::SourcesCli),
+    /// Debug a program with a DAP adapter (debugpy for Python; lldb-dap for Rust/C/C++).
+    Debug(debug_cli::DebugCli),
+    /// Print environment probe (config, keys, sandbox availability).
+    Doctor,
+}
+
+#[derive(clap::Args)]
+struct ItemCli {
+    #[command(subcommand)]
+    cmd: ItemCmd,
+    /// Workspace directory (default: current directory)
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum ItemCmd {
+    /// List items
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one item
+    Show {
+        item_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an item
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        goal: String,
+        #[arg(long, default_value = "")]
+        brief: String,
+        /// Project path to associate (repeatable)
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an item (only the given fields change)
+    Update {
+        item_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        brief: Option<String>,
+        /// Project path to associate (repeatable; pass to replace the list)
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete an item and its tasks (refused while tasks are active)
+    Delete {
+        item_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args, Clone, Default)]
+struct ExecCli {
+    /// mock | deepseek | openai-compatible | anthropic (overrides config)
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Policy mode: read-only | workspace-write | full-access
+    #[arg(long)]
+    policy_mode: Option<String>,
+    #[arg(long)]
+    no_verify: bool,
+    #[arg(long)]
+    no_plan: bool,
+    #[arg(long)]
+    max_steps: Option<u32>,
+}
+
+impl From<ExecCli> for orchestrate::ExecOpts {
+    fn from(e: ExecCli) -> Self {
+        orchestrate::ExecOpts {
+            provider: e.provider,
+            model: e.model,
+            base_url: e.base_url,
+            policy_mode: e.policy_mode,
+            no_verify: e.no_verify,
+            no_plan: e.no_plan,
+            max_steps: e.max_steps,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct TaskCli {
+    #[command(subcommand)]
+    cmd: TaskCmd,
+    /// Workspace directory (default: current directory)
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum TaskCmd {
+    /// List tasks (optionally for one item)
+    List {
+        #[arg(long)]
+        item: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one task including its report / materials
+    Show {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dispatch a task into an item. With --wait it runs now in this process;
+    /// without --wait it stays queued for the next desktop/RPC session.
+    Dispatch {
+        prompt: String,
+        /// Target item id
+        #[arg(long)]
+        item: Option<String>,
+        /// Target item title (created on demand); default Inbox
+        #[arg(long)]
+        item_title: Option<String>,
+        /// Task title (default: derived from the prompt)
+        #[arg(long)]
+        title: Option<String>,
+        /// Run the task to completion in this process (streams text + line-mode approvals)
+        #[arg(long)]
+        wait: bool,
+        /// Force git-worktree isolation (default: auto when the workspace is a git repo with a commit)
+        #[arg(long, conflicts_with = "no_isolate")]
+        isolate: bool,
+        /// Disable git-worktree isolation even in a git repository
+        #[arg(long)]
+        no_isolate: bool,
+        #[command(flatten)]
+        exec: ExecCli,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a queued/paused task (tasks running in another process must be cancelled from desktop/RPC)
+    Cancel {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a queued task (tasks running in another process must be paused from desktop/RPC)
+    Pause {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send follow-up text to a paused/done/failed task (--wait runs a new turn on the same session)
+    Steer {
+        task_id: String,
+        text: String,
+        #[arg(long)]
+        wait: bool,
+        #[command(flatten)]
+        exec: ExecCli,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the git worktree created for an isolated task
+    Cleanup {
+        task_id: String,
+        /// Remove even with uncommitted changes / cancel a running task first
+        #[arg(long)]
+        force: bool,
+        /// Also delete the task branch (tea/<task_id>)
+        #[arg(long)]
+        delete_branch: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the unified diff of a task's worktree (or the main workspace)
+    Diff {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply an isolated task's worktree changes to the clean main workspace
+    Apply {
+        task_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct BalanceCli {
+    /// mock | deepseek | openai-compatible | anthropic (overrides config)
+    #[arg(long)]
+    provider: Option<String>,
+    /// Override the provider base URL
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Print a JSON object
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct ModelsCli {
+    /// Wire format: openai (OpenAI-compatible /models) or anthropic (Messages /v1/models)
+    #[arg(long, default_value = "openai")]
+    kind: String,
+    /// Provider base URL (e.g. https://api.openai.com/v1 or https://api.anthropic.com)
+    #[arg(long)]
+    base_url: String,
+    /// Use `Authorization: Bearer` instead of `x-api-key` for Anthropic-style endpoints
+    #[arg(long)]
+    bearer: bool,
+    /// Print a JSON object
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct AbCli {
+    /// mock | weak-mock | deepseek | openai-compatible | anthropic (default deepseek);
+    /// weak-mock = deterministic scripted weak-model simulation (not a real model)
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+    /// Write the report to a file (Markdown, or JSON with --json)
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Max model steps per task and arm
+    #[arg(long, default_value_t = 12)]
+    max_steps: u32,
+    /// Run every task N times per arm (for success-rate variance)
+    #[arg(long, default_value_t = 1)]
+    repeat: u32,
+    /// Run the tea arm with the full guard stack (WorkspaceWrite policy +
+    /// test-file protection + headless approver). Planner and verify gate
+    /// follow the product defaults (on) unless --no-plan / --no-verify.
+    /// `--provider weak-mock` runs deterministic scripted weak-model behaviours
+    /// (not a real model) for offline mechanism regression.
+    #[arg(long)]
+    full_guard: bool,
+    /// Disable the planner pre-pass on the tea arm (product default: on)
+    #[arg(long)]
+    no_plan: bool,
+    /// Disable the verify-on-stop gate on the tea arm (product default: on)
+    #[arg(long)]
+    no_verify: bool,
+    /// Use the legacy bare 2-sentence baseline prompt instead of tea's
+    /// SYSTEM_PROMPT (default: prompt-matched baseline)
+    #[arg(long)]
+    plain_baseline_prompt: bool,
+}
+
+#[derive(clap::Args)]
+struct McpCli {
+    #[command(subcommand)]
+    cmd: McpCmd,
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum McpCmd {
+    /// Connect to configured MCP servers and list their tools.
+    List {
+        /// Print a JSON array
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct ApprovalsCli {
+    #[command(subcommand)]
+    cmd: ApprovalsCmd,
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum ApprovalsCmd {
+    /// List persisted grants for this workspace.
+    List {
+        /// Print a JSON array
+        #[arg(long)]
+        json: bool,
+        /// Show grants for every workspace
+        #[arg(long)]
+        all: bool,
+    },
+    /// Revoke one persisted grant for this workspace by its list number.
+    Revoke {
+        /// 1-based number shown by `te approvals list`
+        index: usize,
+    },
+    /// Revoke all persisted grants for this workspace.
+    Clear,
+}
+
+#[derive(clap::Args)]
+struct TaintCli {
+    #[command(subcommand)]
+    cmd: TaintCmd,
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum TaintCmd {
+    /// Show whether a session is currently tainted (last taint/raised vs taint/cleared event).
+    Status {
+        /// Session id or path to events.jsonl (default: most recently updated session in this workspace)
+        #[arg(long)]
+        session: Option<String>,
+        /// Print a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the session's taint (appends a `taint/cleared` event; takes effect on the next run/resume of that session).
+    Clear {
+        /// Session id or path to events.jsonl (default: most recently updated session in this workspace)
+        #[arg(long)]
+        session: Option<String>,
+        /// Reason recorded in the taint/cleared event
+        #[arg(long)]
+        reason: Option<String>,
+        /// Print a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct TrustCli {
+    #[command(subcommand)]
+    cmd: TrustCmd,
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum TrustCmd {
+    /// Show trust status and config paths for the current workspace.
+    Status,
+    /// Trust the current workspace (or a given path).
+    Allow { path: Option<PathBuf> },
+    /// Remove trust for the current workspace (or a given path).
+    Revoke { path: Option<PathBuf> },
+}
+
+#[derive(clap::Args)]
+struct SessionsCli {
+    #[command(subcommand)]
+    cmd: SessionsCmd,
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum SessionsCmd {
+    /// List sessions in the workspace.
+    List {
+        /// Print a JSON array
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show session metadata and event summary.
+    Show {
+        /// Session id or path to events.jsonl
+        session: String,
+        /// Print events as NDJSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fork a session into a new branch up to and including --upto seq.
+    Fork {
+        session: String,
+        #[arg(long)]
+        upto: u64,
+        /// Print the result as a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rewind: create a new branch keeping events up to and including --to seq.
+    Rewind {
+        session: String,
+        #[arg(long)]
+        to: u64,
+        /// Print the result as a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a session as one self-contained, offline HTML page.
+    Export {
+        /// Session id or path to events.jsonl
+        session: String,
+        /// Output HTML file (default: .tea/exports/<session>.html)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the result as a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Full-text search across all session event logs (user/assistant/tool text)
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct RpcCli {
+    /// mock | deepseek | openai-compatible | anthropic (overrides config)
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    #[arg(long)]
+    policy_mode: Option<String>,
+    #[arg(long)]
+    context_window: Option<u64>,
+    /// Per-turn step budget (default 128)
+    #[arg(long)]
+    max_steps: Option<u32>,
+    /// Reasoning effort: default | auto | off | none | minimal | low | medium | high | xhigh | max | ultra | ultrahigh (or a custom level)
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    #[arg(long)]
+    no_verify: bool,
+    #[arg(long)]
+    no_plan: bool,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Resume an existing session (id or events.jsonl path); events append to it
+    #[arg(long)]
+    resume: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct TuiCli {
+    /// mock | deepseek | openai-compatible | anthropic (overrides config)
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    #[arg(long)]
+    policy_mode: Option<String>,
+    #[arg(long)]
+    context_window: Option<u64>,
+    #[arg(long)]
+    no_verify: bool,
+    #[arg(long)]
+    no_plan: bool,
+    #[arg(long)]
+    compact_llm: bool,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Resume an existing session (id or events.jsonl path); new events append to it
+    #[arg(long)]
+    resume: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct RunCli {
+    /// mock | deepseek | openai-compatible | anthropic (overrides config)
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    task: String,
+    /// Print NDJSON events to stdout
+    #[arg(long)]
+    json: bool,
+    /// Path for the event log (default: .tea/sessions/<id>/events.jsonl)
+    #[arg(long)]
+    events: Option<PathBuf>,
+    /// Override provider base URL
+    #[arg(long)]
+    base_url: Option<String>,
+    #[arg(long)]
+    temperature: Option<f32>,
+    #[arg(long)]
+    max_output_tokens: Option<u32>,
+    #[arg(long, default_value_t = 32)]
+    max_steps: u32,
+    /// Model context window in tokens (enables evidence-preserving compaction)
+    #[arg(long)]
+    context_window: Option<u64>,
+    /// Resume a previous session from its events.jsonl (appends new events to it)
+    #[arg(long)]
+    resume: Option<PathBuf>,
+    /// Permission policy mode: full-access (default) | workspace-write | read-only
+    #[arg(long)]
+    policy_mode: Option<String>,
+    /// Disable the verify-on-stop completion gate (explicitly marked in events)
+    #[arg(long)]
+    no_verify: bool,
+    /// Disable the planner pre-pass (skips Done checklist generation)
+    #[arg(long)]
+    no_plan: bool,
+    /// Use the summarizer role for an LLM narrative summary during compaction
+    #[arg(long)]
+    compact_llm: bool,
+    /// Reasoning effort: default | auto | off | none | minimal | low | medium | high | xhigh | max | ultra | ultrahigh (or a custom level)
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() {
+    // Hidden mode used by the Windows lowbox sandbox (`TEA_SANDBOX=lowbox`):
+    // `te __sandbox-exec --workspace <dir> --cmdline-hex <hex>` launches
+    // the decoded command line under a Low-integrity restricted token.
+    if let Some(code) = tea_tools::sandbox::run_lowbox_helper_from_args(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
+    let cli = Cli::parse();
+    let code = match cli.cmd {
+        Cmd::Run(a) => {
+            run::run(run::RunArgs {
+                provider: a.provider,
+                model: a.model,
+                task: a.task,
+                json: a.json,
+                events: a.events,
+                base_url: a.base_url,
+                temperature: a.temperature,
+                max_output_tokens: a.max_output_tokens,
+                max_steps: a.max_steps,
+                context_window: a.context_window,
+                resume: a.resume,
+                policy_mode: a.policy_mode,
+                no_verify: a.no_verify,
+                no_plan: a.no_plan,
+                compact_llm: a.compact_llm,
+                reasoning_effort: a.reasoning_effort,
+                cwd: a.cwd,
+            })
+            .await
+        }
+        Cmd::Rpc(a) => {
+            run::rpc(run::RpcArgs {
+                provider: a.provider,
+                model: a.model,
+                base_url: a.base_url,
+                policy_mode: a.policy_mode,
+                context_window: a.context_window,
+                no_verify: a.no_verify,
+                no_plan: a.no_plan,
+                cwd: a.cwd,
+                resume: a.resume,
+                max_steps: a.max_steps,
+                reasoning_effort: a.reasoning_effort,
+            })
+            .await
+        }
+        Cmd::Tui(a) => {
+            run::tui(run::TuiArgs {
+                provider: a.provider,
+                model: a.model,
+                base_url: a.base_url,
+                policy_mode: a.policy_mode,
+                context_window: a.context_window,
+                no_verify: a.no_verify,
+                no_plan: a.no_plan,
+                compact_llm: a.compact_llm,
+                cwd: a.cwd,
+                resume: a.resume,
+            })
+            .await
+        }
+        Cmd::Sessions(a) => {
+            if let SessionsCmd::Search { query, limit, json } = a.cmd {
+                ide::sessions_search(a.cwd, &query, limit, json)
+            } else {
+                let cmd = match a.cmd {
+                    SessionsCmd::List { json } => run::SessionsAction::List { json },
+                    SessionsCmd::Show { session, json } => run::SessionsAction::Show { session, json },
+                    SessionsCmd::Fork { session, upto, json } => run::SessionsAction::Fork { session, upto, json },
+                    SessionsCmd::Rewind { session, to, json } => run::SessionsAction::Rewind { session, to, json },
+                    SessionsCmd::Export { session, out, json } => run::SessionsAction::Export { session, out, json },
+                    SessionsCmd::Search { .. } => unreachable!(),
+                };
+                run::sessions(run::SessionsArgs { cmd, cwd: a.cwd })
+            }
+        }
+        Cmd::Trust(a) => {
+            let cmd = match a.cmd {
+                TrustCmd::Status => run::TrustAction::Status,
+                TrustCmd::Allow { path } => run::TrustAction::Allow { path },
+                TrustCmd::Revoke { path } => run::TrustAction::Revoke { path },
+            };
+            run::trust(run::TrustArgs { cmd, cwd: a.cwd })
+        }
+        Cmd::Balance(a) => run::balance(run::BalanceArgs { provider: a.provider, base_url: a.base_url, json: a.json, cwd: a.cwd }).await,
+        Cmd::Models(a) => run::models(a.kind, a.base_url, a.bearer).await,
+        Cmd::Approvals(a) => {
+            let cmd = match a.cmd {
+                ApprovalsCmd::List { json, all } => run::ApprovalsAction::List { json, all },
+                ApprovalsCmd::Revoke { index } => run::ApprovalsAction::Revoke { index },
+                ApprovalsCmd::Clear => run::ApprovalsAction::Clear,
+            };
+            run::approvals(run::ApprovalsArgs { cmd, cwd: a.cwd })
+        }
+        Cmd::Taint(a) => {
+            let cmd = match a.cmd {
+                TaintCmd::Status { session, json } => run::TaintAction::Status { session, json },
+                TaintCmd::Clear { session, reason, json } => run::TaintAction::Clear { session, reason, json },
+            };
+            run::taint(run::TaintArgs { cmd, cwd: a.cwd })
+        }
+        Cmd::Mcp(a) => {
+            let cmd = match a.cmd {
+                McpCmd::List { json } => run::McpAction::List { json },
+            };
+            run::mcp(run::McpArgs { cmd, cwd: a.cwd }).await
+        }
+        Cmd::Ab(a) => {
+            ab::ab(ab::AbArgs {
+                provider: a.provider,
+                model: a.model,
+                base_url: a.base_url,
+                json: a.json,
+                out: a.out,
+                max_steps: a.max_steps,
+                repeat: a.repeat,
+                full_guard: a.full_guard,
+                no_plan: a.no_plan,
+                no_verify: a.no_verify,
+                plain_baseline_prompt: a.plain_baseline_prompt,
+            })
+            .await
+        }
+        Cmd::Item(a) => {
+            let action = match a.cmd {
+                ItemCmd::List { json } => orchestrate::ItemAction::List { json },
+                ItemCmd::Show { item_id, json } => orchestrate::ItemAction::Show { item_id, json },
+                ItemCmd::Create { title, goal, brief, projects, json } => orchestrate::ItemAction::Create { title, goal, brief, projects, json },
+                ItemCmd::Update { item_id, title, goal, brief, projects, json } => {
+                    orchestrate::ItemAction::Update { item_id, title, goal, brief, projects, json }
+                }
+                ItemCmd::Delete { item_id, json } => orchestrate::ItemAction::Delete { item_id, json },
+            };
+            orchestrate::item(orchestrate::ItemArgs { action, cwd: a.cwd }).await
+        }
+        Cmd::Task(a) => {
+            let action = match a.cmd {
+                TaskCmd::List { item, json } => orchestrate::TaskAction::List { item, json },
+                TaskCmd::Show { task_id, json } => orchestrate::TaskAction::Show { task_id, json },
+                TaskCmd::Dispatch { prompt, item, item_title, title, wait, isolate, no_isolate, exec, json } => {
+                    let isolate = if isolate {
+                        Some(true)
+                    } else if no_isolate {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    orchestrate::TaskAction::Dispatch { prompt, item, item_title, title, wait, isolate, exec: exec.into(), json }
+                }
+                TaskCmd::Cancel { task_id, json } => orchestrate::TaskAction::Cancel { task_id, json },
+                TaskCmd::Pause { task_id, json } => orchestrate::TaskAction::Pause { task_id, json },
+                TaskCmd::Steer { task_id, text, wait, exec, json } => orchestrate::TaskAction::Steer { task_id, text, wait, exec: exec.into(), json },
+                TaskCmd::Cleanup { task_id, force, delete_branch, json } => orchestrate::TaskAction::Cleanup { task_id, force, delete_branch, json },
+                TaskCmd::Diff { task_id, json } => orchestrate::TaskAction::Diff { task_id, json },
+                TaskCmd::Apply { task_id, json } => orchestrate::TaskAction::Apply { task_id, json },
+            };
+            orchestrate::task(orchestrate::TaskArgs { action, cwd: a.cwd }).await
+        }
+        Cmd::Search(a) => ide::search(a),
+        Cmd::Skills(a) => ide::skills_cmd(a),
+        Cmd::Plugins(a) => ide::plugins_cmd(a),
+        Cmd::Sources(a) => ide::sources_cmd(a),
+        Cmd::Debug(a) => debug_cli::run(a).await,
+        Cmd::Doctor => run::doctor(),
+    };
+    match code {
+        Ok(c) => std::process::exit(c),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(2);
+        }
+    }
+}

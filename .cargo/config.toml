@@ -6,4 +6,4 @@
 #   cargo xtask release-check | package-installer | weak-proxy [port] | make-icon |
 #   make-installer-art [dir] | help
 [alias]
-xtask = "run --quiet --offline --package tessera-xtask --"
+xtask = "run --quiet --offline --package tea-xtask --"

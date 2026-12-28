@@ -1,0 +1,17 @@
+[package]
+name = "tea-dap"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lib]
+name = "tea_dap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tea-fake-dap"
+path = "src/bin/tea-fake-dap.rs"
+
+[dependencies]
+tokio.workspace = true
+serde_json.workspace = true

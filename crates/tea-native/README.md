@@ -1,0 +1,114 @@
+# tea-native — 纯 Rust 原生桌面 IDE
+
+Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL）原生渲染，没有 WebView、HTML、CSS、JavaScript、TypeScript 或 React。
+应用本体是一个 Rust 二进制，通过 JSONL RPC 驱动 `te rpc` sidecar（与 CLI / TUI 共用同一内核）。
+
+> **UI 布局总览以 [README.md](../../README.md) 的「桌面端 IDE」一节为准（单一来源）**；本文件只记录 crate 结构、跨平台窗口行为、构建测试与实测数据，避免重复维护 UI 描述。
+
+## 模块
+
+| 文件 | 作用 |
+|---|---|
+| `src/main.rs` | 入口：窗口选项（自绘标题栏 / macOS 原生红绿灯）、初始尺寸与位置（工作区居中）、应用图标、`eframe::App` |
+| `src/app.rs` | 应用状态与动作：会话启动、RPC 请求 / 响应、工作区、文件、标题栏统一搜索（四路并发 + 分层排序）、服务商档案、审批、任务编排、Debug 动作；`LeftView` / `Menu` / `Dialog` / `SettingsPage` 枚举 |
+| `src/state.rs` | 聊天状态机（RPC 记录 / 会话事件 → 时间线条目，含用量 / 子代理 tokens / `read_only` / 回答耗时）；单元测试 |
+| `src/theme.rs` | 4 套配色（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）、绿色系品牌令牌、语法高亮色 `syn_*`、egui `Visuals`、圆角、间距 |
+| `src/i18n.rs` + `i18n/*.json` | 7 种语言（zh 为源字典，另含 ja / ko / ru / fr / de，同为 963 键）；首次启动跟随系统语言（Windows `GetUserDefaultUILanguage`，其它平台 `LANG`） |
+| `src/icons.rs` | 用 egui `Painter` 直接绘制的矢量图标（`Skills` 学士帽、`Plugins`、`Files`、`GitBranch`、`Items`、`Memory`、`Settings`、`Search`）与**无框手写体 "Tea" 品牌艺术字**（`brand_wordmark` / `brand_wordmark_size`：按墨迹包围盒实测并居中，无底色块、无描边，不溢出预留区域） |
+| `src/fonts.rs` | 启动时探测系统字体（CJK / 韩文 / 等宽 / 手写体品牌字族），不内嵌字体文件 |
+| `src/folder_picker.rs` | 系统文件夹选择对话框：Windows `IFileOpenDialog`（raw-dylib FFI）、macOS `osascript`、Linux `zenity`→`kdialog` 回退；外部程序只接收 argv，不经过 shell |
+| `src/platform.rs` | 初始窗口放置（Windows 工作区 `SPI_GETWORKAREA` + DPI；其它平台回退）、Windows 11 圆角偏好（DWM corner preference）、Windows 系统 UI 语言 |
+| `src/rpc.rs` | sidecar 进程管理（stdin / stdout / stderr 线程 + `UiMsg` 通道）、后台 CLI 调用 |
+| `src/diff.rs` | 统一 diff → 结构化 JSON（Changes 视图） |
+| `src/debug.rs` | 进程内 DAP 引擎：独立工作线程（tokio + `tea-dap`）持有 `DebugRegistry`（多会话、条件断点、实时断点同步、监视表达式），UI 读 JSON 快照；含 `tea-fake-dap` 端到端测试 |
+| `src/pricing.rs` | 模型参考价（CNY / 1M tokens）、上下文窗口、token / 耗时 / 费用格式化；单元测试 |
+| `src/reasoning.rs` | 推理强度挡位：只读发现本机 Codex 模型目录（`model_catalog_json` / `commandcode-models.json` / `models_cache.json` / `models.json`，mtime+size 失效缓存）读取每模型 `supported_reasoning_levels`；未知模型回退 `minimal/low/medium/high/xhigh/max/ultra/ultrahigh`；`effort_choices` / `effort_label`；单元测试 |
+| `src/images.rs` | 剪贴板图片读取与 PNG 编解码：`PasteSignals` / `PasteTracker` 粘贴和弦状态机；Windows 直读注册 PNG / CF_DIBV5 / CF_DIB（纯函数 `decode_dib_to_rgba`，arboard 兜底）；附件保存、缩略图纹理；单元测试 |
+| `src/syntax.rs` | 轻量词法语法高亮（Rust / Python / JS / TS / C / C++ / JSON / Markdown）；单元测试 |
+| `src/settings.rs` | `<配置目录>/native-ui.json`（原子私有写）与编辑器恢复草稿（按 workspace+path 哈希、Unix 0600） |
+| `src/ui/mod.rs` | 根布局（`main-window` 全屏 `Order::Middle` Area + 可重排浮窗；常驻活动栏 + 可折叠侧边栏 / 聊天与编辑器主列，窄窗抽屉；独立 Debug 窗口；设置浮层与小对话框）、快捷键（含 Ctrl+P 聚焦标题栏搜索、Ctrl+, 设置、Ctrl+反引号 打开外部终端、F5 / Shift+F5 / F10 / F11 / Shift+F11）、搜索防抖与点击外部关闭下拉、28px 控件基线、面板拖拽调宽、`edge_resize_dir` 仅左/右/下 5px 缩放（顶部留给标题栏 StartDrag） |
+| `src/ui/titlebar.rs` | 自绘标题栏：无框手写体 Tea 品牌艺术字（20pt 墨迹高，约 59pt 宽）、`File / Edit / Run / Help` 菜单与窄窗 `…` 溢出、内嵌全局搜索框、主侧栏开关、窗口控制按钮、拖拽 / 双击最大化；自绘按钮发布 AccessKit 名称 |
+| `src/ui/menu.rs` | 标题栏菜单动作：新建对话/工作区、设置、编辑、构建/运行/测试、外部终端、Debug 窗口、Problems、Events & Output；按上下文禁用不可执行动作 |
+| `src/ui/title_search.rs` | 标题栏搜索结果下拉；`Ctrl+P` 仅文件、`Ctrl+Shift+O` 仅符号、`Ctrl+Shift+F` 仅内容，按钮进入 All；键盘导航、打开与空态 |
+| `src/ui/sidebar.rs` | 左侧 **活动栏**（46px 常驻竖条：Skills / Plugins / Files / Source Control / Items / Memory，底部设置齿轮；当前视图高亮；点击当前图标折叠侧边栏）+ **侧边栏**（当前视图、Source Control diff、Items/Tasks、`.tea/MEMORY.md` 与底部对话历史 / `+` 新建对话） |
+| `src/ui/debug.rs` | 独立 Debug（DAP）窗口：Program / Args / Adapter、启动 / 停止、传输控制、断点（条件编辑 / 添加 / 删除）、调用栈、Variables、Evaluate、Watch；输入框与按钮统一为 28px 高 |
+| `src/ui/chat.rs` | 顶栏、时间线、Markdown 助手回复（推理折叠在气泡内）、工具卡、回答用量脚注、Composer（左对齐输入、Enter 直接发送、权限/工作区/模型 chip、队列条、可拖拽输入区边界、按模型挡位的推理强度下拉、PasteTracker 图片粘贴）与底边弹层 |
+| `src/ui/markdown.rs` | 无 HTML/JS 执行的助手 Markdown：标题、段落、列表、引用、表格、行内代码、横向滚动且语法高亮的 fenced code；解析与安全文本单测 |
+| `src/ui/editor.rs` | 文本编辑器（行号、语法高亮、断点 gutter 点击切换、跳转 / 保存）与 Office 结构预览（docx / pptx / xlsx） |
+| `src/ui/settings.rs` | 设置中心 8 页（外观与语言 / 模型与 API / 提示词 / Skills / Plugins / Agent & session / Workspace trust / Host, balance & session）及可复用的安全区（taint 清除、持久授权撤销与两步清空）；卡片折叠持久化 |
+| `src/ui/overlays.rs` | Toast（Tooltip）、审批模态框（每帧置顶 fail-closed）、全部浮窗（`Order::Middle`，与主界面同层点击置前，`raise_window` / `window_is_front`；拖动条覆盖卡片顶部 20px 内边距）：会话菜单、Fork/Rewind、Item/Prompt 编辑、Task Diff/Steer、未保存关闭确认，以及新会话设置 / 工作区信任与安全区 / Host / Problems / Events & Output 小对话框 |
+| `src/ui_tests.rs` | 61 项测试的一部分：自绘控件、菜单与搜索/快捷键、窄窗抽屉、设置 8 页与安全区、编辑器保存/冲突/草稿恢复、Composer（入队 / Esc / 推理 / 权限 / 拖拽调整大小）、模型与独立调试窗口、窗口层叠与顶边拖动（`ViewportCommand` 捕获）、按模型推理挡位 |
+| `build.rs` + `tea.rc` | Windows 下用 `windres` 把 `icons/icon.ico` 编译为 exe 资源（图标）；找不到 windres 时跳过并警告 |
+
+## 跨平台与窗口行为
+
+- **自绘标题栏**：Windows / Linux 为无边框窗口，标题栏与窗口控制按钮由 egui 绘制；移动 / 最大化通过 `ViewportCommand::StartDrag` / `Maximized`，缩放通过边缘 `BeginResize`。**不使用任何 OS 原生标题栏着色 API**（Windows DWM caption 着色等）；macOS 保留系统红绿灯。
+- **窗口放置**：Windows 下用 `SystemParametersInfoW(SPI_GETWORKAREA)` 取工作区（不含任务栏），按 DPI 换算后取 86% 尺寸并居中；其它平台回退到 eframe 居中。窗口不置顶、不改变 Z 序、不锁定鼠标。
+- **启动不闪黑框**：eframe 先以隐藏窗口创建并渲染首帧，再显示窗口。
+- **圆角**：Windows 11 通过 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, ROUND)` 请求系统圆角；macOS 用系统装饰窗口；Windows 10 / 其它 Linux 窗口管理器下为直角。
+- **图标**：`icons/icon.ico`（exe 资源，**10 帧：256/128/96/64/48/40/32/24/20/16** —— 256 为 PNG，其余为经典 32 位 BMP/DIB 帧 + 全不透明 AND mask，经典 GDI+ 也能读取；每帧从 1024px 矢量母版按面积精确降采样，16–24px 用更大的字宽比例）、`icons/icon-128.png`（窗口 / 任务栏）、`icons/icon.png`（256px）为**全幅不透明正方形**薄荷绿渐变瓦片（顶 `#C2E9CF` → 底 `#86CEA1`，alpha 全 255、无边框环、无透明角）＋手写体 "Tea"（按墨迹包围盒居中、留在瓦片内）。顶部渐变刻意不接近白色，避免在 Windows 11 浅色/绿色主题开始菜单上「融化」成白边。由 `cargo xtask make-icon` 生成。**界面内品牌字**不是图片：`icons::brand_wordmark` 用同一系统脚本字体（Segoe Script Bold 等）实时绘制**无框艺术字**（标题栏 20pt 墨迹高、欢迎页 60pt 墨迹高，颜色用主题 `brand_ink`），无底色块与描边，按墨迹包围盒适配居中，修复了旧 `brand_tile` 因 egui FontId=em 与 ab_glyph PxScale=行高口径不一致导致 "Tea" 超框、整体像长方形的问题。**安装器插画**（`cargo xtask make-installer-art`）头部条与欢迎侧栏同样改画无框手写 Tea 艺术字。
+
+## 构建与测试
+
+```bash
+cargo build --release -p tea-native     # 产物在 E:/tea-build/target/release/tea-native.exe（按规则 C12 在 E 盘编译，复制到 D 盘）（约 25 MB）
+cargo test -p tea-native                # 61 个用例
+cargo xtask make-icon                       # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
+cargo xtask release-check                   # 全量门禁（含本 crate 测试）
+```
+
+`Cargo.toml` 开启 eframe AccessKit feature；release profile 开启 `opt-level=3`、`codegen-units=1`、`strip=true`。Windows 下 `build.rs` 用 `windres` 编译 `icons/icon.ico`，找不到时仍可构建但无非图标资源。
+
+**Windows GNU 工具链注意事项**：本仓库的 `.cargo/config.toml` 不含机器相关路径——需要 `--sysroot` / `-L C:/rust-dlltool/winapi-libs` / 自定义 `CC_*` 的机器请把这些写进用户级 `$CARGO_HOME/config.toml`（见主 README「构建 → 环境要求」）。egui/winit 依赖的 `windows-sys` 0.52/0.48 import 库（`libwindows.0.52.0.a` / `libwindows.0.48.5.a`）需放在 ASCII 路径（如 `C:/rust-dlltool/winapi-libs`），否则 GNU ld 无法从含中文的用户目录读取。
+
+## 测试覆盖
+
+- 单元测试：主题、状态机、i18n（6 份词典键集合与 zh 完全一致、无空译文）、diff、pricing、语法高亮、平台语言映射、DAP 引擎（`tea-fake-dap` 端到端：启动 → 断点 → 帧 / Locals / Watch → Evaluate → 单步 → 带条件断点实时同步 → 终止）。
+- 无头 UI 测试用合成的 egui 事件覆盖菜单、范围搜索与 Esc 优先级、活动栏六项视图、侧边栏与历史、设置及安全区、编辑器保存/冲突/恢复、Composer、独立 Debug 窗口、Items/Activity 对话框和最小宽度抽屉；测试不移动系统鼠标，也不抢系统焦点。
+- 搜索排序单元测试（`app.rs`）：文件命中按 名称精确 > 词干前缀 > 名称包含 > 模糊 排序；符号命中按分层与名称长度排序。
+
+## 实测（Windows 11 / 1920×1080 @125%，release 构建）
+
+| 指标 | tea-native | 旧版 Tauri（对照，同为 release） |
+|---|---|---|
+| 启动到窗口可见 | ~536 ms | ~1801 ms |
+| 空闲工作集 | 189.7 MB（1 个进程，22 线程） | 392.5 MB（主进程 + 6 个 WebView2 进程） |
+| 私有内存 | 244.2 MB | 251 MB |
+| 可执行文件 | 25.4 MB | 38.1 MB（另需 WebView2 运行时） |
+| 窗口矩形 | 135,71–1786,949（底边高于任务栏） | 125,26–1794,1002 |
+
+## 第三十三轮（2026-12-28）：生态仓库接入 + 对话框粘贴图片
+
+- **Sources 对话框**（`src/ui/sources.rs`）：Skills / Plugins 面板顶部「Repositories」按钮打开 `Dialog::Sources`：接入 Claude Code / Codex / DeepSeek 技能与插件仓库（官方预设一键接入、自定义 URL / `owner/repo` / 本地文件夹、已接入列表刷新 / 移除、Working… 与错误提示）；列表卡片显示生态徽标（`eco_label`: Claude Code / Codex / DeepSeek / Generic）；外部已安装技能只读（`managed:false` 不显示 Remove）。
+- **图片附件**（`src/images.rs` + `ui/chat.rs` + `app.rs`）：`arboard` + `image`（png）依赖；输入框 Ctrl+V 读剪贴板图片（PNG 存 `.tea/attachments/`）、拖放图片文件、48px 缩略图条（✕ 移除并删文件）、可空文本只发图、`QueuedPrompt{text,images}` 队列与重试保留、用户气泡缩略图（纹理按路径缓存）、`Item::User.images` 从 `turn/started.images` 解析；每条消息最多 8 张。
+- **i18n**：remediation overlay 各语言 77 → 99 键。
+- **测试**：native 41 passed（images 2 + 无头流程追加图片与 Sources 两段）。
+
+## 第三十四轮（2026-12-28）：浮窗可拖动/非模态 + 固定搜索栏 + 仓库批量接入
+
+- **非模态可拖动浮窗**（`src/ui/overlays.rs`、`ui/settings.rs`、`ui/mod.rs`、`app.rs`）：移除 `backdrop()` 全屏遮罩与点击外部关闭；`Dialog::*`（会话默认/信任/Host/Problems/Events/Sources）、设置面板、Fork/Rewind、Task diff/Steer、Item 编辑器、技能/插件详情、提示词编辑器、未保存确认全部改为拖动标题行（`window_header` / `drag_region` + `float_pos` / `commit_window`，按窗口 id 记忆在 `NativeApp::floating_positions`，钳制回屏幕）并可点击穿透操作下方主界面；审批门禁仍保留 fail-closed 遮罩但也可拖动。补齐 × 关闭按钮；Esc 链新增提示词编辑器与技能/插件详情；快捷键 `modal_open` 仅在审批/未保存确认时挂起。`NativeApp::window_rects` 记录每帧浮窗矩形供无头测试命中。
+- **Skills/Plugins 固定工具栏**（`ui/sidebar.rs`）：顶部「仓库」行 + 搜索框固定在面板上方，结果列表在内部 `ScrollArea` 滚动（id_salt 含 query，搜索词变化回到顶部）；设置页内嵌使用 `draw_skills_embedded` / `draw_plugins_embedded`。无头测试用滚轮滚动列表后断言搜索框矩形不变且仍可点击输入。
+- **仓库批量接入 UI**（`ui/sources.rs`、`app.rs`、`rpc.rs`）：多行输入（`parse_targets` 按行去重）+「接入 {n}」；预设多选（选择/已选、全选/取消选择、接入已选 ({n})、逐项接入、连接中… 徽标）；后台并发 `add_sources` 经 `CliResult::SourcesProgress`（Started/Finished 更新 `in_flight` 与逐项错误）/ `SourcesBatchDone`（汇总 toast、重载 sources/skills/plugins）回报进度；`sources.action_rects` 记录按钮矩形供无头测试点击 `Select all` → `Connect selected` 完成本地双仓批量接入。
+- **速度**：GitHub API 单次取 size + default_branch；压缩包先试默认分支；稀疏下载 24 并发；`catalog()` 扫描缓存（增删刷新失效）。实测 4 个官方预设并行批量接入 17.7 s（逐个串行约 44–48 s）；单仓 claude-skills 9.8 s、codex-skills 3.7 s、deepseek-harness 5.9 s（原 19.7 s）。
+- **i18n**：remediation overlay 各语言 99 → 110 键（11 个新增批量/多行输入键）。
+- **测试**：native 41 passed（无头流程新增拖拽/非模态/输入、固定搜索滚轮、批量点击与进度事件断言）；workspace 602 passed。
+
+## 第三十五轮（2026-12-28）：窗口层叠/顶部拖动 + 推理强度挡位 + 粘贴图片 + 完全访问 + 更名 Tea
+
+- **窗口层叠与顶边拖动**（`b9389cc` + 本轮补齐）：主界面改为全屏 `Order::Middle` Area `"main-window"`，与设置/全部浮窗同层按点击置前；审批遮罩+卡片始终最上；菜单 Foreground、toast Tooltip；所有入口 `raise_window`；浮窗拖动条覆盖卡片顶部 20px 内边距（`window_header` / 设置标题区 / 审批头部）。主窗口 `window_edges()` 顶部 5px 不再做 `BeginResize(North)`（winit 0.30 无边框窗口无 NCHITTEST 边框），新增 `edge_resize_dir()` 仅左/右/下 5px 缩放，顶部整条留给 `StartDrag`/双击最大化；无头测试断言 y=2 拖出 `StartDrag` 且无 North resize、左边缘/左上角仍 `BeginResize(West)`。
+- **推理强度按模型挡位**（`src/reasoning.rs`、`ui/chat.rs`、`ui/settings.rs`、`settings.rs`、`app.rs`、`i18n`）：从本机 Codex 模型目录读取每模型 `supported_reasoning_levels`（`config.toml` 的 `model_catalog_json`、`commandcode-models.json`、`models_cache.json`、`models.json`，mtime+size 失效缓存），模型弹层与设置共用；未知模型回退 Default/Off + `minimal/low/medium/high/xhigh/max/ultra/ultrahigh`；`UiSettings::sanitized` / `set_reasoning_effort` 使用 `tea_config::normalize_reasoning_effort`；i18n remediation +5 键×6 语言（各 115）。
+- **粘贴图片**（`src/images.rs`、`ui/chat.rs`、`ui/menu.rs`、`Cargo.toml`）：修复 egui-winit 在 press 阶段吞掉 Ctrl/Cmd+V 导致的粘贴永不触发；`PasteSignals` + `PasteTracker` 处理 `Event::Paste`、release 回退、Ctrl 先松（1s 和弦锁存）、长按 auto-repeat 只附一次、按 Ctrl 连按 V 每次触发、普通输入 `v` 不误触；Windows `clipboard-win` 直读注册 PNG / CF_DIBV5 / CF_DIB（DIB 解码 24/32bpp、BI_RGB/BI_BITFIELDS、top-down/bottom-up、V5 BI_RGB alpha 掩码且全 0 回退不透明），arboard 兜底；Edit→Paste 输入框聚焦时先尝试附图片。
+- **完全访问 / 工具层**（`tea-policy`、`tea-core`、`tea-tools`、`tea-orchestrator`）：FullAccess 下不产生内置 Ask 且无工作区包含限制（保留 Critical/Privileged Deny 与显式配置规则）；工具层 `ToolCtx::workspace_contained` 每步按实时策略设置；worktree 任务读取共享 policy 的实时 `active_mode()`/`rules()`。
+- **更名 Tea**：crate/包 `tea-*`、桌面端二进制 `tea-native`、CLI 命令 **`te`**（sidecar 查找 `te.exe`/`te-<triple>`，`TEA_BIN`）、数据目录 `.tea` 与 `%APPDATA%\tea`、环境变量 `TEA_*`、app id `dev.tea.desktop`、i18n 文案、安装器与产物（`Tea_0.1.0_x64-setup.exe`、`te-x86_64-pc-windows-gnu.exe`、`tea-native-x86_64-pc-windows-gnu.exe`、`tea.ico`）；项目目录 `D:\My agent\tea`。
+- **测试**：native **61 passed**（images/reasoning/settings/ui_tests 新增覆盖）；workspace **633 passed**；eval 22/22；`cargo xtask release-check` PASSED。
+
+## 已知限制
+
+- 编辑器是轻量词法语法高亮（无 LSP 补全 / 跳转）；Debug 面板变量只展开一层，界面只编辑 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `te debug --break` 中可用）。
+- 不含内嵌终端；`Run → Open external terminal` 会启动系统终端，不再占用主界面空间。
+- 标题栏搜索只有下拉结果（分组上限 文件 8 / 符号 5 / 内容 5 / 会话 3），没有独立的结果分页；Quick Open 已并入该搜索框。
+- 左侧活动栏放 6 个左侧视图（Skills / Plugins / Files / Source Control / Items / Memory），设置齿轮固定在活动栏底部；设置中心包含外观与语言、模型与 API、提示词、Skills、Plugins、Agent & session、Workspace trust、Host, balance & session 共 8 页（新会话设置 / 信任 / Host 的小对话框仍可从菜单快捷打开）。
+- 聊天队列与自动续跑在桌面客户端侧实现（sidecar 的 `prompt` 仍一次只接受一个回合）；手动压缩在运行中会延迟到回合结束执行。若 sidecar 在 `turn/ended` 之后仍在收尾（turn-end hooks），紧随其后的 prompt/compact 可能收到 `turn already running`：客户端把消息放回队首并在 300ms 后自动重试。推理强度按模型挡位提供（Default/Off + 本机 Codex 目录该模型的 `supported_reasoning_levels`，未知模型回退 minimal/low/medium/high/xhigh/max/ultra/ultrahigh 及自定义安全 token），映射为 Anthropic `thinking.budget_tokens`（high 及以上预留 4096 输出余量；未知自定义走 high 档）/ OpenAI-compatible `reasoning_effort`（`off`/`none` 分别为 disabled / `"none"`），其实际效果取决于上游模型/中转是否支持。
+- 侧边栏内容区使用 solid 滚动条（占 10px 槽，静止时几乎不可见）；窄窗口使用抽屉，避免压缩聊天与编辑区。
+- Linux / macOS 未经真机验证（字体回退、圆角与交通灯布局仅按平台分支实现）。
+- 恢复草稿只覆盖手动编辑器内容；截断文件与 Office 只读预览不会写入草稿。清理 taint 只在没有活动回合时允许。
