@@ -422,6 +422,10 @@ Section "Tessera" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 62000
+  ; Tell the shell that file associations/icons changed so cached icons in Explorer and the
+  ; Start menu reload the new tessera.ico (a pinned taskbar button can keep its cached
+  ; bitmap until Explorer restarts or the app is re-pinned).
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 Section "Uninstall"
@@ -440,6 +444,7 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\Tessera"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "Software\Tessera"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 "#;
 

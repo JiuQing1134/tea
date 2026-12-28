@@ -8,7 +8,7 @@
 //! active Tessera palette, so every platform gets the same themed chrome.
 //!
 //! What lives here (chosen for Tessera, not copied from another editor):
-//! - the green "Tea" brand tile;
+//! - the borderless hand-written "Tea" brand wordmark;
 //! - the text menus **File · Edit · Run · Help** right of the brand (the trailing menus
 //!   collapse into a `…` overflow menu when the window is narrow; the open drop-down is
 //!   drawn by `ui::menu`);
@@ -18,7 +18,7 @@
 //!
 //! Everything else lives where it belongs: the view icons (skills / plugins / files /
 //! source control / items / memory + settings gear) on the activity rail right under the
-//! brand tile, the active view + chat history (+ New chat) in the left sidebar, the debug
+//! brand wordmark, the active view + chat history (+ New chat) in the left sidebar, the debug
 //! panel in its own OS window, and the small dialogs (session defaults / trust / host /
 //! problems / events & output) floating over the main window.
 
@@ -104,10 +104,14 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         right_limit -= 3.0 * 44.0;
     }
 
-    // ---- left: brand tile (after the macOS traffic lights) ----
+    // ---- left: borderless "Tea" brand wordmark (after the macOS traffic lights) ----
+    // 20 pt ink height; the script's natural aspect makes it ~59 pt wide. The menus sit
+    // right of the measured ink rect.
+    const BRAND_H: f32 = 20.0;
+    let brand_size = icons::brand_wordmark_size(&painter, BRAND_H);
     let brand_x = rect.left() + TRAFFIC_LIGHTS_PAD + 10.0;
-    let brand_rect = Rect::from_min_size(pos2(brand_x, cy - 10.0), vec2(20.0, 20.0));
-    icons::brand_tile(&painter, brand_rect.min, 20.0, pal);
+    let brand_rect = Rect::from_min_size(pos2(brand_x, cy - brand_size.y / 2.0), brand_size);
+    icons::brand_wordmark(&painter, brand_rect.center(), BRAND_H, pal);
 
     // ---- left: text menus File · Edit · Run · Help (trailing menus collapse into `…`) ----
     let menu_font = FontId::proportional(12.0);

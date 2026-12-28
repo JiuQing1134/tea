@@ -2,11 +2,11 @@
 //! `ab_glyph` for text, hand-written 24-bit BMP writer, no external image tools):
 //!
 //! - `installer-header.bmp`  (300x114, shown at 150x57 logical px) — mint header strip
-//!   with the green script-"Tea" tile and the Tessera wordmark, used on every page of
-//!   the installer and uninstaller.
+//!   with the borderless green script-"Tea" wordmark and the Tessera wordmark, used on
+//!   every page of the installer and uninstaller.
 //! - `installer-welcome.bmp` (328x628, shown at 164x314 logical px) — green gradient
-//!   side panel for the Welcome and Finish pages: Tea tile, wordmark, tagline, version
-//!   and project URL, with soft tea-leaf decorations.
+//!   side panel for the Welcome and Finish pages: borderless script "Tea" wordmark,
+//!   product name, tagline, version and project URL, with soft tea-leaf decorations.
 //!
 //! The bitmaps are rendered at 2x so they stay crisp on 125%/150% HiDPI displays
 //! (MUI2 stretches them to the header / welcome control with `FitControl`).
@@ -16,9 +16,6 @@ use std::path::Path;
 
 // Palette (matches the app's green "Tea" brand tokens).
 const PAGE_BG: [u8; 3] = [0xea, 0xf8, 0xed];
-const TILE_TOP: [u8; 3] = [0xea, 0xf8, 0xed];
-const TILE_BOTTOM: [u8; 3] = [0x9f, 0xd9, 0xb2];
-const BORDER: [u8; 3] = [0x3f, 0x8f, 0x5c];
 const INK: [u8; 3] = [0x14, 0x53, 0x2d];
 const PRIMARY: [u8; 3] = [0x25, 0x6b, 0x41];
 const LEAF: [u8; 3] = [0x6f, 0xb8, 0x8a];
@@ -178,57 +175,6 @@ fn lerp3(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     ]
 }
 
-/// Signed distance to a rounded square of half-size `half` and corner radius `r`
-/// (negative inside); `(px, py)` is relative to the tile centre.
-fn sd_round_rect(px: f32, py: f32, half: f32, r: f32) -> f32 {
-    let qx = px.abs() - (half - r);
-    let qy = py.abs() - (half - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-/// Paint the green "Tea" tile (rounded square, vertical gradient, border, soft
-/// shadow; the script word is added separately with [`draw_tea_tile`]).
-fn paint_tile(canvas: &mut Canvas, x0: f32, y0: f32, size: f32) {
-    let cx = x0 + size / 2.0;
-    let cy = y0 + size / 2.0;
-    let half = size / 2.0;
-    let radius = size * 0.215;
-    let border_w = (size * 0.028).max(1.2);
-    let blur = size * 0.12;
-    let sh_dy = size * 0.035;
-    let lo_x = ((cx - half - blur).floor() as i32).max(0);
-    let hi_x = ((cx + half + blur).ceil() as i32).min(canvas.w as i32 - 1);
-    let lo_y = ((cy - half - blur + sh_dy).floor() as i32).max(0);
-    let hi_y = ((cy + half + blur + sh_dy).ceil() as i32).min(canvas.h as i32 - 1);
-    // Soft shadow first.
-    for y in lo_y..=hi_y {
-        for x in lo_x..=hi_x {
-            let d = sd_round_rect(x as f32 + 0.5 - cx, y as f32 + 0.5 - (cy + sh_dy), half, radius);
-            if d > 0.0 && d < blur {
-                let t = 1.0 - d / blur;
-                canvas.blend(x, y, INK, 0.16 * t * t);
-            }
-        }
-    }
-    // Tile body + border ring.
-    for y in lo_y..=hi_y {
-        for x in lo_x..=hi_x {
-            let d = sd_round_rect(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, half, radius);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let t = ((y as f32 + 0.5 - y0) / size).clamp(0.0, 1.0);
-                canvas.blend(x, y, lerp3(TILE_TOP, TILE_BOTTOM, t), cov);
-                let ring = (d + border_w).clamp(0.0, 1.0);
-                if ring > 0.0 {
-                    canvas.blend(x, y, BORDER, cov * ring * 0.95);
-                }
-            }
-        }
-    }
-}
-
 // ------------------------------------------------------------------ text
 
 /// Ink bounding box `(min_x, min_y, max_x, max_y)` of `text` laid out from `(0, 0)`
@@ -322,12 +268,18 @@ fn draw_text_left(canvas: &mut Canvas, font: &FontVec, text: &str, x: f32, cy: f
     max_x - min_x
 }
 
-/// Draw the script "Tea" word centred inside the tile at `(x0, y0, size)`.
-fn draw_tea_tile(canvas: &mut Canvas, script: &FontVec, x0: f32, y0: f32, size: f32) {
-    paint_tile(canvas, x0, y0, size);
-    let cx = x0 + size / 2.0;
-    let cy = y0 + size / 2.0;
-    draw_text_centered(canvas, script, "Tea", cx, cy + size * 0.015, size * 0.50, INK, 1.0, size * 0.007);
+/// Draw the borderless script "Tea" wordmark with its ink box centred on `(cx, cy)` and
+/// its ink width equal to `ink_width` px (no tile, no border ring — matches the in-app
+/// brand wordmark). Returns the rendered ink width.
+fn draw_tea_wordmark(canvas: &mut Canvas, script: &FontVec, cx: f32, cy: f32, ink_width: f32) -> f32 {
+    // Extra letter spacing proportional to the px scale (same ratio as the app icon).
+    const SPACING_RATIO: f32 = 1.5 / 128.0;
+    const PROBE: f32 = 100.0;
+    let px = match ink_bounds(script, "Tea", PROBE, PROBE * SPACING_RATIO) {
+        Some((min_x, _, max_x, _)) if max_x > min_x => PROBE * ink_width / (max_x - min_x),
+        _ => PROBE,
+    };
+    draw_text_centered(canvas, script, "Tea", cx, cy, px, INK, 1.0, px * SPACING_RATIO)
 }
 
 /// Shrink `px` until `text` fits into `max_w` (never below 60% of the original size).
@@ -397,11 +349,10 @@ fn render_header(script: &FontVec, bold: &FontVec, regular: &FontVec) -> Canvas 
     c.leaf(286.0, 82.0, 18.0, 6.2, 28.0, LEAF, 0.22);
     c.disc(250.0, 100.0, 3.0, LEAF, 0.28);
     c.disc(294.0, 16.0, 2.2, LEAF, 0.35);
-    // Tea tile + wordmark + tagline.
-    let tile = 66.0;
-    let ty = (h as f32 - tile) / 2.0;
-    draw_tea_tile(&mut c, script, 16.0, ty, tile);
-    let tx = 16.0 + tile + 12.0;
+    // Borderless script "Tea" wordmark + product name + tagline.
+    let tea_w = 92.0;
+    draw_tea_wordmark(&mut c, script, 16.0 + tea_w / 2.0, h as f32 / 2.0, tea_w);
+    let tx = 16.0 + tea_w + 14.0;
     let max_w = w as f32 - tx - 12.0;
     let px_title = fit_px(bold, "Tessera", 38.0, 0.4, max_w);
     let px_tag = fit_px(regular, "Coding agent harness", 18.0, 0.2, max_w);
@@ -422,9 +373,8 @@ fn render_welcome(script: &FontVec, bold: &FontVec, regular: &FontVec, version: 
     c.disc(296.0, 186.0, 5.0, [0xff, 0xff, 0xff], 0.35);
     c.disc(26.0, 58.0, 4.0, [0xff, 0xff, 0xff], 0.30);
     let cx = w as f32 / 2.0;
-    // Tea tile.
-    let tile = 150.0;
-    draw_tea_tile(&mut c, script, cx - tile / 2.0, 118.0, tile);
+    // Borderless script "Tea" wordmark (centred in the band the old rounded tile used).
+    draw_tea_wordmark(&mut c, script, cx, 196.0, 224.0);
     // Wordmark + tagline.
     let max_w = w as f32 - 36.0;
     let px_brand = fit_px(bold, "Tessera", 62.0, 0.8, max_w);
@@ -506,5 +456,35 @@ mod tests {
             assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 24, "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tea_wordmark_is_borderless() {
+        let script = match super::super::make_icon::load_font() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("skipping installer art wordmark test: {e}");
+                return;
+            }
+        };
+        let bold_opt = load_first(BOLD_CANDIDATES).or_else(|| load_first(REGULAR_CANDIDATES));
+        let regular_opt = load_first(REGULAR_CANDIDATES).or_else(|| load_first(BOLD_CANDIDATES));
+        let bold: &FontVec = bold_opt.as_ref().unwrap_or(&script);
+        let regular: &FontVec = regular_opt.as_ref().unwrap_or(&script);
+        let dark = |c: &Canvas, x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
+            (y0..y1.min(c.h)).flat_map(|y| (x0..x1.min(c.w)).map(move |x| (x, y))).filter(|&(x, y)| c.rgb[(y * c.w + x) * 3] < 100).count()
+        };
+        // Header: "Tea" ink sits in the left band, and the old tile's top-left corner is
+        // still plain page background (no filled tile, no border ring).
+        let header = render_header(&script, bold, regular);
+        assert!(dark(&header, 16, 108, 24, 90) > 60, "header carries the script Tea wordmark");
+        let i = (26 * header.w + 18) * 3;
+        assert_eq!(&header.rgb[i..i + 3], &PAGE_BG, "header has no tile behind the wordmark");
+        // Welcome: ink above the product name, and the old tile band stays background.
+        let welcome = render_welcome(&script, bold, regular, "0.1.0");
+        assert!(dark(&welcome, 40, 288, 120, 260) > 200, "welcome carries the script Tea wordmark");
+        let band = (125 * welcome.w + 94) * 3;
+        let bg = (125 * welcome.w + 4) * 3;
+        assert_eq!(&welcome.rgb[band..band + 3], &welcome.rgb[bg..bg + 3], "welcome has no tile in the old tile band");
     }
 }

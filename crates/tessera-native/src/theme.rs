@@ -89,9 +89,7 @@ pub struct Palette {
     // chat bubbles
     pub user_bubble: Color32,
     pub assistant_bubble: Color32,
-    // brand tile ("Tea")
-    pub brand_1: Color32,
-    pub brand_border: Color32,
+    // brand wordmark ("Tea")
     pub brand_ink: Color32,
     // VS Code-style window chrome
     pub titlebar: Color32,
@@ -149,8 +147,6 @@ pub static LIGHT: Palette = Palette {
     violet_soft: rgb(0xf0eefe),
     user_bubble: rgb(0x1768c4),
     assistant_bubble: rgb(0xf1f4f8),
-    brand_1: rgb(0xecf8ef),
-    brand_border: rgb(0x9fcdac),
     brand_ink: rgb(0x1d6b41),
     titlebar: rgb(0xeff3f8),
     titlebar_hover: rgb(0xdfe8f2),
@@ -202,8 +198,6 @@ pub static CREAM: Palette = Palette {
     violet_soft: rgb(0xece5f2),
     user_bubble: rgb(0x8a5a1e),
     assistant_bubble: rgb(0xf1e8d5),
-    brand_1: rgb(0xeef6e6),
-    brand_border: rgb(0xaecb98),
     brand_ink: rgb(0x2f5a27),
     titlebar: rgb(0xeee3cc),
     titlebar_hover: rgb(0xe0d2b4),
@@ -256,8 +250,6 @@ pub static GREEN: Palette = Palette {
     violet_soft: rgb(0xc8cae8),
     user_bubble: rgb(0x256b41),
     assistant_bubble: rgb(0xd9f2dc),
-    brand_1: rgb(0xe3f5e4),
-    brand_border: rgb(0x8cc697),
     brand_ink: rgb(0x195a34),
     titlebar: rgb(0xb6e0bb),
     titlebar_hover: rgb(0xa3d3a9),
@@ -309,8 +301,6 @@ pub static BLACK: Palette = Palette {
     violet_soft: rgb(0x1f1a38),
     user_bubble: rgb(0x2563eb),
     assistant_bubble: rgb(0x151515),
-    brand_1: rgb(0x0f2417),
-    brand_border: rgb(0x2f5f42),
     brand_ink: rgb(0x8fe0ab),
     titlebar: rgb(0x000000),
     titlebar_hover: rgb(0x1f1f1f),

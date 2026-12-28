@@ -1,8 +1,12 @@
 //! Small vector icons painted directly with the egui painter (no image assets, no
 //! font dependencies). Every icon is authored on a 24×24 grid and scaled into the
 //! square `rect` passed by the caller.
+//!
+//! Also paints the borderless hand-written "Tea" brand wordmark (`brand_wordmark`) used
+//! by the title bar and the welcome page — the script font's ink box is measured and
+//! fitted, so the word never spills past its bounds.
 
-use eframe::egui::{emath::Rect, Color32, Painter, Pos2, Stroke};
+use eframe::egui::{emath::Rect, Color32, Painter, Pos2, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // complete vector icon catalog; not every glyph is on a live surface
@@ -343,20 +347,41 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
-/// Paint the rounded green "Tea" brand tile (size × size) with its top-left at `min`.
-/// The wordmark uses the script-style `brand` font family (see `fonts::brand_family`).
-pub fn brand_tile(painter: &Painter, min: Pos2, size: f32, pal: &crate::theme::Palette) {
-    let rect = eframe::egui::Rect::from_min_size(min, eframe::egui::vec2(size, size));
-    let cr = (size * 0.26).round() as u8;
-    painter.rect_filled(rect, cr, pal.brand_1);
-    // subtle bottom tint + border ring
-    painter.rect_filled(rect.shrink(size * 0.03), cr.saturating_sub(1), pal.brand_1);
-    painter.rect_stroke(rect, cr, Stroke::new((size * 0.045).clamp(1.0, 3.0), pal.brand_border), eframe::egui::StrokeKind::Inside);
-    painter.text(
-        rect.center() + eframe::egui::vec2(0.0, size * 0.01),
-        eframe::egui::Align2::CENTER_CENTER,
-        "Tea",
-        eframe::egui::FontId::new(size * 0.52, crate::fonts::brand_family()),
-        pal.brand_ink,
-    );
+/// Borderless hand-written "Tea" brand wordmark: size of its painted **ink box** when the
+/// ink is `height` points tall (measured from the live script font layout, so platforms
+/// that fall back to a different font adapt automatically).
+pub fn brand_wordmark_size(painter: &Painter, height: f32) -> Vec2 {
+    let probe = brand_galley(painter, 100.0, Color32::PLACEHOLDER);
+    let ink = probe.mesh_bounds;
+    if !height.is_finite() || height <= 0.0 || ink.height() <= 0.0 {
+        return Vec2::ZERO;
+    }
+    ink.size() * (height / ink.height())
+}
+
+/// Paint the borderless hand-written "Tea" brand wordmark — no background tile, no border
+/// ring — with its ink box centred on `center`, `height` points tall, in the theme's brand
+/// ink colour (`pal.brand_ink`). Placement uses the glyph **ink box** (`mesh_bounds`, which
+/// includes the script's overhangs), not the advance box, so the word stays centred and
+/// never crosses the edge of its reserved rect. Returns the painted ink rect.
+pub fn brand_wordmark(painter: &Painter, center: Pos2, height: f32, pal: &crate::theme::Palette) -> Rect {
+    let probe = brand_galley(painter, 100.0, pal.brand_ink);
+    let ink = probe.mesh_bounds;
+    if !height.is_finite() || height <= 0.0 || ink.height() <= 0.0 {
+        return Rect::from_center_size(center, Vec2::ZERO);
+    }
+    let em = 100.0 * height / ink.height();
+    let galley = brand_galley(painter, em, pal.brand_ink);
+    let laid_out = galley.mesh_bounds;
+    // `Painter::galley` positions the galley's layout origin; shift it so the ink box is
+    // centred on `center`.
+    let origin = center - laid_out.center().to_vec2();
+    let rect = laid_out.translate(origin.to_vec2());
+    painter.galley(origin, galley, pal.brand_ink);
+    rect
+}
+
+/// Lay out the "Tea" wordmark at `em` px (egui font size = em) in the script `brand` font.
+fn brand_galley(painter: &Painter, em: f32, color: Color32) -> std::sync::Arc<eframe::egui::Galley> {
+    painter.layout_no_wrap("Tea".to_owned(), eframe::egui::FontId::new(em, crate::fonts::brand_family()), color)
 }

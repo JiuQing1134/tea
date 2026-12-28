@@ -360,8 +360,10 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
     let connected = app.state.connection == crate::state::Connection::Connected;
     ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)), |ui| {
         ui.add_space((rect.height() * 0.16).clamp(12.0, 90.0));
-        let (r, _) = ui.allocate_exact_size(vec2(60.0, 60.0), Sense::hover());
-        icons::brand_tile(ui.painter(), pos2(r.center().x - 30.0, r.center().y - 30.0), 60.0, pal);
+        // Borderless hand-written "Tea" wordmark, 60 pt ink height (~174 pt wide).
+        let brand_size = icons::brand_wordmark_size(ui.painter(), 60.0);
+        let (r, _) = ui.allocate_exact_size(brand_size, Sense::hover());
+        icons::brand_wordmark(ui.painter(), r.center(), 60.0, pal);
         ui.add_space(10.0);
         ui.label(RichText::new(t("Tessera makes work reliable.")).size(21.0).color(pal.text).strong());
         ui.add_space(4.0);
