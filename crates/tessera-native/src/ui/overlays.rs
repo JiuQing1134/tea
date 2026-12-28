@@ -6,6 +6,11 @@
 //! backdrop) is **non-modal and draggable**: it has no full-screen backdrop, clicks outside
 //! its card reach the main UI underneath, and its title row moves the window (positions are
 //! remembered per window id in `NativeApp::floating_positions`).
+//!
+//! The main desktop surface and every floating window are `Order::Middle` areas — egui's
+//! reorderable *normal window* layer (popups/menus stay `Order::Foreground`, toasts
+//! `Order::Tooltip`). Clicking a window's visible area raises it above the others, and
+//! `raise_window` brings a window to the front when an entry point opens/focuses it.
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke};
 use serde_json::Value;
@@ -91,14 +96,61 @@ pub(crate) fn drag_region(ui: &mut egui::Ui, id: &str, rect: Rect) -> bool {
     }
 }
 
+/// Area id of floating window `window_id` (the same key used by `floating_positions` /
+/// `window_rects`; the approval card uses its `approval-modal` area id).
+fn window_area_id(window_id: &str) -> &str {
+    match window_id {
+        "settings" => "settings-sheet",
+        "branch" => "branch-dialog",
+        "task-diff" => "task-diff-modal",
+        "task-steer" => "task-steer-modal",
+        "close-confirm" => "unsaved-close-modal",
+        "item" => "item-modal",
+        "catalog-detail" => "catalog-detail",
+        "prompt" => "prompt-modal",
+        "approval" => "approval-modal",
+        id if id.starts_with("dialog-") => "tessera-dialog",
+        other => other,
+    }
+}
+
+/// Layer id of floating window `window_id`. The main desktop surface ("main-window") and all
+/// floating windows live in `Order::Middle`, so egui raises whichever window is clicked.
+pub(crate) fn window_layer_id(window_id: &str) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, egui::Id::new(window_area_id(window_id)))
+}
+
+/// Layer id of the main desktop surface (a full-screen `Order::Middle` window too).
+#[cfg(test)]
+pub(crate) fn main_window_layer_id() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, egui::Id::new("main-window"))
+}
+
+/// Raise floating window `window_id` above the main desktop surface and every other floating
+/// window. Called whenever an entry point opens or focuses a window — including when the
+/// window is already open but currently covered by the main window or another dialog.
+pub(crate) fn raise_window(ctx: &egui::Context, window_id: &str) {
+    ctx.move_to_top(window_layer_id(window_id));
+}
+
+/// Is floating window `window_id` currently the top-most window at its own centre (not
+/// covered by the main desktop surface or another floating window)? Reads the layer order
+/// from the previous frame, i.e. the state before this frame's pointer press can reorder it.
+pub(crate) fn window_is_front(app: &NativeApp, ctx: &egui::Context, window_id: &str) -> bool {
+    let Some(rect) = app.window_rects.get(window_id) else { return false };
+    ctx.layer_id_at(rect.center()) == Some(window_layer_id(window_id))
+}
+
 /// Draggable title row of floating window `id`: title on the left, optional × on the right.
 /// Returns true when the close button was clicked.
 fn window_header(ui: &mut egui::Ui, pal: &Palette, id: &str, title: &str, close_button: bool) -> bool {
     let width = ui.available_width().max(40.0);
     let top_left = ui.cursor().min;
     // Register the drag handle BEFORE the row content so the close button (drawn later) wins
-    // pointer clicks on its own rect while the rest of the row drags the window.
-    let _ = drag_region(ui, id, Rect::from_min_size(top_left, vec2(width, 28.0)));
+    // pointer clicks on its own rect while the rest of the strip drags the window. The strip
+    // covers the whole card top — including the frame's 20 px inner top/side margin above
+    // the title row — so grabbing the very top edge of the window moves it too.
+    let _ = drag_region(ui, id, Rect::from_min_size(pos2(top_left.x - 20.0, top_left.y - 20.0), vec2(width + 40.0, 20.0 + 28.0)));
     let mut close = false;
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(RichText::new(title).size(15.0).color(pal.text).strong()).selectable(false));
@@ -161,18 +213,27 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let screen = ctx.content_rect();
     let count = app.state.pending_approvals.len();
-    // Backdrop (the approval is fail-closed; clicking outside does NOT dismiss it).
+    // Fail-closed approval gate: the full-screen backdrop and the approval card are kept at
+    // the top of the normal-window stack (Order::Middle) for as long as a request is pending —
+    // even a raised main window or dialog stays below the backdrop and cannot be clicked.
+    // The backdrop is moved to the top first so the card always stays above it.
+    let backdrop_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("approval-backdrop"));
+    ctx.move_to_top(backdrop_layer);
     egui::Area::new(egui::Id::new("approval-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(30, 41, 59, 70));
     });
     let w = (screen.width() - 40.0).clamp(320.0, 600.0);
     let (pos, dragging) = float_pos(app, ctx, "approval", w, 420.0);
-    let area = egui::Area::new(egui::Id::new("approval-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    ctx.move_to_top(window_layer_id("approval"));
+    let area = egui::Area::new(egui::Id::new("approval-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                let header_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(40.0), 40.0));
+                // Cover the whole card top strip (frame inner top/side margin included) so
+                // dragging anywhere at the very top of the approval card moves it.
+                let cursor_min = ui.cursor().min;
+                let header_rect = Rect::from_min_size(pos2(cursor_min.x - 20.0, cursor_min.y - 20.0), vec2(ui.available_width().max(40.0) + 40.0, 20.0 + 40.0));
                 let _ = drag_region(ui, "approval", header_rect);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
@@ -340,8 +401,14 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
                 let id = menu.id.clone();
                 app.start_session(Some(id), ctx);
             }
-            "fork" => app.branch_dialog = Some(BranchDraft { session: menu.id.clone(), mode: "fork".into(), seq: menu.last_seq.max(1).to_string() }),
-            "rewind" => app.branch_dialog = Some(BranchDraft { session: menu.id.clone(), mode: "rewind".into(), seq: menu.last_seq.max(1).to_string() }),
+            "fork" => {
+                app.branch_dialog = Some(BranchDraft { session: menu.id.clone(), mode: "fork".into(), seq: menu.last_seq.max(1).to_string() });
+                raise_window(ctx, "branch");
+            }
+            "rewind" => {
+                app.branch_dialog = Some(BranchDraft { session: menu.id.clone(), mode: "rewind".into(), seq: menu.last_seq.max(1).to_string() });
+                raise_window(ctx, "branch");
+            }
             _ => app.copy_text(ctx, &menu.id),
         }
     } else if click.is_some() && !inside {
@@ -355,7 +422,7 @@ fn draw_branch(app: &mut NativeApp, ctx: &egui::Context) {
     let (pos, dragging) = float_pos(app, ctx, "branch", 420.0, 180.0);
     let mut confirm = false;
     let mut cancel = false;
-    let area = egui::Area::new(egui::Id::new("branch-dialog")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("branch-dialog")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(384.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -402,7 +469,7 @@ fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
     let (pos, dragging) = float_pos(app, ctx, "task-diff", w, h);
     let mut close = false;
     let mut apply = false;
-    let area = egui::Area::new(egui::Id::new("task-diff-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("task-diff-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.set_max_height(h - 36.0);
@@ -459,7 +526,7 @@ fn draw_task_steer(app: &mut NativeApp, ctx: &egui::Context) {
     let (pos, dragging) = float_pos(app, ctx, "task-steer", 480.0, 280.0);
     let mut send = false;
     let mut cancel = false;
-    let area = egui::Area::new(egui::Id::new("task-steer-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("task-steer-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(444.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -507,7 +574,7 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
     let mut save = false;
     let mut discard = false;
     let mut cancel = false;
-    let area = egui::Area::new(egui::Id::new("unsaved-close-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("unsaved-close-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -567,7 +634,7 @@ fn draw_item_modal(app: &mut NativeApp, ctx: &egui::Context) {
     let (pos, dragging) = float_pos(app, ctx, "item", 520.0, 380.0);
     let mut save = false;
     let mut cancel = false;
-    let area = egui::Area::new(egui::Id::new("item-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("item-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(484.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -617,7 +684,7 @@ fn draw_catalog_detail(app: &mut NativeApp, ctx: &egui::Context) {
     let content = d.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let (pos, dragging) = float_pos(app, ctx, "catalog-detail", 600.0, 460.0);
     let mut close = false;
-    let area = egui::Area::new(egui::Id::new("catalog-detail")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("catalog-detail")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(564.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -661,7 +728,7 @@ fn draw_prompt_modal(app: &mut NativeApp, ctx: &egui::Context) {
     let (pos, dragging) = float_pos(app, ctx, "prompt", 480.0, 320.0);
     let mut save = false;
     let mut cancel = false;
-    let area = egui::Area::new(egui::Id::new("prompt-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("prompt-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(444.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -710,7 +777,7 @@ fn draw_prompt_modal(app: &mut NativeApp, ctx: &egui::Context) {
 // ------------------------------------------------------------------ small dialogs (round 31)
 
 /// Window id used for a dialog's remembered position / drag state.
-fn dialog_window_id(dlg: Dialog) -> &'static str {
+pub(crate) fn dialog_window_id(dlg: Dialog) -> &'static str {
     match dlg {
         Dialog::SessionDefaults => "dialog-session",
         Dialog::Trust => "dialog-trust",
@@ -738,7 +805,7 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
     let max_h = (screen.height() - 120.0).clamp(220.0, if is_activity { 480.0 } else { 560.0 });
     let (pos, dragging) = float_pos(app, ctx, win_id, w, if is_activity { max_h } else { max_h.min(420.0) });
     let mut close = false;
-    let area = egui::Area::new(egui::Id::new("tessera-dialog")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("tessera-dialog")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(inner_w);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {

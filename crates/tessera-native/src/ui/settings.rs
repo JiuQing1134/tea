@@ -51,7 +51,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     // Floating, draggable, non-modal sheet: no backdrop, clicks outside reach the main UI.
     let (pos, dragging) = crate::ui::overlays::float_pos(app, ctx, "settings", sheet_w, sheet_h);
     let page = if app.settings_page == SettingsPage::Home { SettingsPage::Appearance } else { app.settings_page };
-    let area = egui::Area::new(egui::Id::new("settings-sheet")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("settings-sheet")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         egui::Frame::new()
             .fill(pal.surface)
             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -84,9 +84,13 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                     ui.set_width(cr.width());
                     ui.set_max_height(cr.height());
                     ui.horizontal(|ui| {
-                        // Drag handle: the title block (right side keeps the close/refresh buttons).
-                        let handle_w = (ui.available_width() - 76.0).max(60.0);
-                        let _ = crate::ui::overlays::drag_region(ui, "settings", Rect::from_min_size(ui.cursor().min, vec2(handle_w, 40.0)));
+                        // Drag handle: the whole top strip of the content column, from the
+                        // card's very top edge (including the 16 px frame margin above the
+                        // header) down past the title row. The close/refresh buttons are
+                        // registered afterwards and win clicks on their own rects.
+                        let cursor_min = ui.cursor().min;
+                        let strip = Rect::from_min_max(pos2(total.left() + nav_w, total.top()), pos2(total.right(), cursor_min.y + 40.0));
+                        let _ = crate::ui::overlays::drag_region(ui, "settings", strip);
                         ui.vertical(|ui| {
                             ui.add(egui::Label::new(RichText::new(t(page_title(page))).size(16.5).color(pal.text).strong()).selectable(false));
                             if !page_sub(page).is_empty() {
@@ -115,7 +119,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                     ScrollArea::vertical().id_salt(("settings-scroll", page_title(page))).max_height(h).auto_shrink([false, false]).show(ui, |ui| match page {
                         SettingsPage::Appearance => appearance(app, ui, ctx),
                         SettingsPage::Providers => providers(app, ui, ctx),
-                        SettingsPage::Prompts => prompts(app, ui),
+                        SettingsPage::Prompts => prompts(app, ui, ctx),
                         SettingsPage::Skills => {
                             if !app.skills.loaded && !app.skills.loading {
                                 app.load_skills(ctx);
@@ -662,11 +666,12 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 
 /// Prompt templates (moved here from the left sidebar): create / edit / delete reusable
 /// prompts and insert one into the composer with a click.
-fn prompts(app: &mut NativeApp, ui: &mut Ui) {
+fn prompts(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     ui.horizontal(|ui| {
         if crate::ui::text_button(ui, pal, &format!("+ {}", t("New prompt")), Btn::Primary, true).clicked() {
             app.prompt_draft = Some(PromptDraft { index: None, title: String::new(), text: String::new() });
+            crate::ui::overlays::raise_window(ctx, "prompt");
         }
     });
     ui.add_space(8.0);
@@ -717,6 +722,7 @@ fn prompts(app: &mut NativeApp, ui: &mut Ui) {
     if let Some(i) = edit_idx {
         if let Some(p) = app.settings.prompts.get(i).cloned() {
             app.prompt_draft = Some(PromptDraft { index: Some(i), title: p.title, text: p.text });
+            crate::ui::overlays::raise_window(ctx, "prompt");
         }
     }
     if let Some(i) = del_idx {

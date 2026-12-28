@@ -397,6 +397,14 @@ fn headless_ui_flow() {
     assert!((moved.top() - rect0.top() - 70.0).abs() < 3.0, "title-row drag moves the dialog vertically: {rect0:?} -> {moved:?}");
     assert_eq!(h.app.dialog, Some(Dialog::SessionDefaults), "dragging keeps the dialog open");
     assert!(h.app.floating_positions.contains_key("dialog-session"), "dragged position is remembered");
+    // Round 35: dragging the very top edge (inside the card's 20 px top margin) moves the
+    // window too — not only the title row a little lower.
+    let top_from = pos2(moved.left() + 70.0, moved.top() + 3.0);
+    h.drag_steps(top_from, pos2(top_from.x + 50.0, top_from.y + 20.0), 4);
+    let moved_top = h.app.window_rects.get("dialog-session").copied().expect("dialog rect after top-edge drag");
+    assert!((moved_top.left() - moved.left() - 50.0).abs() < 3.0, "dragging the very top edge of a dialog moves it horizontally: {moved:?} -> {moved_top:?}");
+    assert!((moved_top.top() - moved.top() - 20.0).abs() < 3.0, "dragging the very top edge of a dialog moves it vertically: {moved:?} -> {moved_top:?}");
+    let moved = moved_top;
     // Clicking the activity rail outside the dialog reaches the main UI (switch to Files)
     // and the dialog stays open (non-modal, no click-outside close).
     h.click(rail_x, rail_cy(2));
@@ -433,6 +441,93 @@ fn headless_ui_flow() {
     h.app.floating_positions.clear();
     h.app.window_rects.clear();
     h.app.left_view = LeftView::Skills;
+
+    // ---- round 35: the main desktop surface is a real window in the stack ----
+    // Main window + settings + every floating window are reorderable Middle-order windows:
+    // clicking the visible desktop raises it in front of settings/other windows; clicking a
+    // floating window or reopening it from an entry point raises it back to the front.
+    let main_layer = crate::ui::overlays::main_window_layer_id();
+    let settings_layer = crate::ui::overlays::window_layer_id("settings");
+    let prompt_layer = crate::ui::overlays::window_layer_id("prompt");
+    let main_spot = pos2(1240.0, 420.0);
+    h.app.settings_open = false;
+    h.app.window_rects.clear();
+    h.step(vec![]);
+    h.click(rail_x, gear_y);
+    assert!(h.app.settings_open, "gear opens settings");
+    h.step(vec![]);
+    h.step(vec![]);
+    let srect = h.app.window_rects.get("settings").copied().expect("settings rect");
+    assert!(!srect.contains(main_spot), "test point lies on the visible main window: {srect:?}");
+    assert_eq!(h.ctx.layer_id_at(srect.center()), Some(settings_layer), "settings is in front after opening");
+    // Dragging the very top edge (inside the card's top margin) moves the settings sheet.
+    let top_from = pos2(srect.left() + 260.0, srect.top() + 3.0);
+    h.drag_steps(top_from, pos2(top_from.x - 40.0, top_from.y + 30.0), 4);
+    let srect_top = h.app.window_rects.get("settings").copied().expect("settings rect after top-edge drag");
+    assert!((srect_top.left() - srect.left() + 40.0).abs() < 3.0, "dragging the settings sheet's top edge moves it horizontally: {srect:?} -> {srect_top:?}");
+    assert!((srect_top.top() - srect.top() - 30.0).abs() < 3.0, "dragging the settings sheet's top edge moves it vertically: {srect:?} -> {srect_top:?}");
+    // Put the sheet back at its centred default for the click-layout tests below.
+    h.app.floating_positions.clear();
+    h.step(vec![]);
+    h.step(vec![]);
+    let srect = h.app.window_rects.get("settings").copied().expect("settings rect re-centred");
+    // Clicking a visible part of the main window raises the main window in front of settings.
+    h.click(main_spot.x, main_spot.y);
+    h.step(vec![]);
+    assert_eq!(h.ctx.layer_id_at(srect.center()), Some(main_layer), "clicking the desktop window raises it in front of settings");
+    assert!(h.app.settings_open, "settings stays open behind the main window");
+    // Clicking the gear while settings is covered by the main window brings it back to the
+    // front in one click (does not close it).
+    h.click(rail_x, gear_y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.settings_open, "gear raises buried settings instead of closing it");
+    assert_eq!(h.ctx.layer_id_at(srect.center()), Some(settings_layer), "gear brings settings back in front of the main window");
+    // With settings already in front, the gear toggles it closed again.
+    h.click(rail_x, gear_y);
+    h.step(vec![]);
+    assert!(!h.app.settings_open, "gear closes settings when it was already in front");
+
+    // A child window opened from settings (prompt editor) appears in front of settings;
+    // clicking the desktop covers it too, and reopening it from its entry raises it again.
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Prompts;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.prompt_draft = None;
+    h.click(430.0, 150.0); // "+ New prompt" button in Settings → Prompts
+    assert!(h.app.prompt_draft.is_some(), "clicking + New prompt opens the prompt editor");
+    for _ in 0..3 {
+        h.step(vec![]);
+    }
+    let prect = h.app.window_rects.get("prompt").copied().expect("prompt rect");
+    assert_eq!(h.ctx.layer_id_at(prect.center()), Some(prompt_layer), "prompt editor opens in front of settings");
+    h.click(main_spot.x, main_spot.y);
+    h.step(vec![]);
+    assert_eq!(h.ctx.layer_id_at(prect.center()), Some(main_layer), "clicking the desktop window covers the prompt editor");
+    assert_eq!(h.ctx.layer_id_at(srect.center()), Some(main_layer), "clicking the desktop window covers settings too");
+    assert!(h.app.prompt_draft.is_some(), "the prompt editor stays open behind the desktop window");
+    // Bring settings back with the gear, then click + New prompt again: the already-open
+    // prompt editor is raised in front of settings instead of staying buried.
+    h.click(rail_x, gear_y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.ctx.layer_id_at(srect.center()), Some(settings_layer), "gear brings settings back in front");
+    h.click(430.0, 150.0);
+    for _ in 0..3 {
+        h.step(vec![]);
+    }
+    assert_eq!(h.ctx.layer_id_at(prect.center()), Some(prompt_layer), "reopening a buried window from its entry raises it in front of settings");
+    // Esc closes the prompt editor first; settings stays open.
+    h.key(Key::Escape, Modifiers::NONE);
+    h.step(vec![]);
+    assert!(h.app.prompt_draft.is_none(), "Esc closes the prompt editor");
+    assert!(h.app.settings_open, "Esc on the prompt editor leaves settings open");
+    h.app.settings_open = false;
+    h.app.floating_positions.clear();
+    h.app.window_rects.clear();
+    h.step(vec![]);
+    h.step(vec![]);
 
     // Run → Compile without a workspace only toasts a warning.
     h.app.run_project_action(crate::app::ProjectAction::Build);

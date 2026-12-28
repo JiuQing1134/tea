@@ -292,7 +292,7 @@ fn queue_edit_key(app: &mut NativeApp, key: egui::Key, modifiers: Modifiers) {
     app.pending_edit_keys.push(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
 }
 
-fn open_settings(app: &mut NativeApp) {
+fn open_settings(app: &mut NativeApp, ctx: &egui::Context) {
     app.settings_open = true;
     app.settings_page = SettingsPage::Appearance;
     app.refresh_profiles();
@@ -300,15 +300,17 @@ fn open_settings(app: &mut NativeApp) {
     app.model_popup = false;
     app.ws_popup = false;
     app.ctx_popup = false;
+    crate::ui::overlays::raise_window(ctx, "settings");
 }
 
-fn open_dialog(app: &mut NativeApp, dlg: Dialog, tab: ActivityTab) {
+fn open_dialog(app: &mut NativeApp, ctx: &egui::Context, dlg: Dialog, tab: ActivityTab) {
     app.settings_open = false;
     app.model_popup = false;
     app.ws_popup = false;
     app.ctx_popup = false;
     app.dialog_tab = tab;
     app.dialog = Some(dlg);
+    crate::ui::overlays::raise_window(ctx, crate::ui::overlays::dialog_window_id(dlg));
 }
 
 /// Open `url` in the system default browser.
@@ -340,11 +342,11 @@ pub fn execute(app: &mut NativeApp, action: MenuAction, ctx: &egui::Context) {
             app.model_popup = false;
             app.ctx_popup = false;
         }
-        MenuAction::SessionDefaults => open_dialog(app, Dialog::SessionDefaults, ActivityTab::Problems),
+        MenuAction::SessionDefaults => open_dialog(app, ctx, Dialog::SessionDefaults, ActivityTab::Problems),
         MenuAction::WorkspaceTrust => {
             app.refresh_trust();
             app.refresh_persisted_approvals();
-            open_dialog(app, Dialog::Trust, ActivityTab::Problems);
+            open_dialog(app, ctx, Dialog::Trust, ActivityTab::Problems);
         }
         MenuAction::Save => app.save_active_file(),
         MenuAction::CloseTab => {
@@ -353,7 +355,7 @@ pub fn execute(app: &mut NativeApp, action: MenuAction, ctx: &egui::Context) {
                 app.close_tab(&id);
             }
         }
-        MenuAction::Settings => open_settings(app),
+        MenuAction::Settings => open_settings(app, ctx),
         MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         MenuAction::Undo => queue_edit_key(app, egui::Key::Z, Modifiers::COMMAND),
         MenuAction::Redo => queue_edit_key(app, egui::Key::Y, Modifiers::COMMAND),
@@ -386,15 +388,15 @@ pub fn execute(app: &mut NativeApp, action: MenuAction, ctx: &egui::Context) {
         MenuAction::DebugStepOut => crate::ui::debug_shortcut(app, false, false, false, false, true),
         MenuAction::OpenDebugWindow => app.debug_window_open = true,
         MenuAction::OpenExternalTerminal => app.open_external_terminal(),
-        MenuAction::OpenProblems => open_dialog(app, Dialog::Problems, ActivityTab::Problems),
-        MenuAction::OpenEventsOutput => open_dialog(app, Dialog::EventsOutput, ActivityTab::Events),
-        MenuAction::HostStatus => open_dialog(app, Dialog::HostStatus, ActivityTab::Problems),
+        MenuAction::OpenProblems => open_dialog(app, ctx, Dialog::Problems, ActivityTab::Problems),
+        MenuAction::OpenEventsOutput => open_dialog(app, ctx, Dialog::EventsOutput, ActivityTab::Events),
+        MenuAction::HostStatus => open_dialog(app, ctx, Dialog::HostStatus, ActivityTab::Problems),
         MenuAction::GitHubRepo => {
             if let Err(e) = open_url("https://github.com/JiuQing1134/tessera") {
                 app.state.toast("error", e);
             }
         }
-        MenuAction::About => open_dialog(app, Dialog::HostStatus, ActivityTab::Problems),
+        MenuAction::About => open_dialog(app, ctx, Dialog::HostStatus, ActivityTab::Problems),
     }
 }
 

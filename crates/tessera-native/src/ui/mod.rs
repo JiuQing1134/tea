@@ -216,6 +216,13 @@ pub fn short_id(id: &str, n: usize) -> String {
 // ------------------------------------------------------------------ top-level frame
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    // Before this frame draws/raises any window: on a pointer press remember whether the
+    // settings sheet was in front. Pressing anything in the main window raises the main
+    // window, so the rail gear must know the pre-press order to decide between closing
+    // settings (it was already in front) and bringing it back to the front.
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        app.settings_front_on_press = app.settings_open && overlays::window_is_front(app, ctx, "settings");
+    }
     // Used to decide whether a click this frame lands outside an already-open title-bar menu.
     let menu_was_open = app.menu_open.is_some();
     // Menus must not steal keyboard focus from the editor: egui surrenders TextEdit focus
@@ -267,6 +274,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if app.close_confirm.is_none() {
                 app.close_confirm = Some(crate::app::CloseConfirm { intent: crate::app::CloseIntent::App, paths: dirty });
+                overlays::raise_window(ctx, "close-confirm");
             }
         }
     }
@@ -300,8 +308,16 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     handle_shortcuts(app, ctx);
 
     let pal = app.theme.palette();
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.canvas)).show(ctx, |ui| {
-        let full = ui.max_rect();
+    // The main desktop surface is itself a reorderable window (`Order::Middle`), just like
+    // the settings sheet and the floating dialogs: clicking any visible part of the main UI
+    // raises it above the floating windows (which stay open underneath), and clicking a
+    // floating window (or opening/focusing it from an entry point) raises that window back
+    // above the main surface.
+    let screen = ctx.content_rect();
+    let full = Rect::from_min_size(screen.min, screen.size());
+    egui::Area::new(egui::Id::new("main-window")).order(egui::Order::Middle).fixed_pos(screen.min).movable(false).constrain(false).show(ctx, |ui| {
+        ui.set_min_size(full.size());
+        ui.painter().rect_filled(full, 0.0, pal.canvas);
         let title_rect = Rect::from_min_size(full.min, vec2(full.width(), TITLEBAR_H));
         ui.scope_builder(UiBuilder::new().max_rect(title_rect), |ui| {
             titlebar::draw(app, ui, title_rect, ctx);
@@ -445,13 +461,16 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         return;
     }
     if settings_key {
-        if app.settings_open {
+        if app.settings_open && overlays::window_is_front(app, ctx, "settings") {
             app.settings_open = false;
         } else {
+            if !app.settings_open {
+                app.settings_page = crate::app::SettingsPage::Appearance;
+            }
             app.settings_open = true;
-            app.settings_page = crate::app::SettingsPage::Appearance;
             app.refresh_profiles();
             app.refresh_trust();
+            overlays::raise_window(ctx, "settings");
         }
     }
     // Ctrl+P (go to file), Ctrl+Shift+O (go to symbol) and Ctrl+Shift+F (find) all focus
@@ -469,7 +488,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         app.search.active = 0;
     }
     if problems {
-        toggle_problems(app);
+        toggle_problems(app, ctx);
     }
     if save {
         app.save_active_file();
@@ -530,13 +549,19 @@ pub(crate) fn dragging_pointer(ctx: &egui::Context, handle_id: egui::Id) -> Opti
 }
 
 /// Ctrl+Shift+M / Run → Problems…: toggle the Problems dialog.
-pub fn toggle_problems(app: &mut NativeApp) {
+pub fn toggle_problems(app: &mut NativeApp, ctx: &egui::Context) {
     use crate::app::{ActivityTab, Dialog};
     if app.dialog == Some(Dialog::Problems) {
-        app.dialog = None;
+        if overlays::window_is_front(app, ctx, "dialog-problems") {
+            app.dialog = None;
+        } else {
+            // Open but covered by the main window / another window: bring it back to front.
+            overlays::raise_window(ctx, "dialog-problems");
+        }
     } else {
         app.dialog = Some(Dialog::Problems);
         app.dialog_tab = ActivityTab::Problems;
+        overlays::raise_window(ctx, "dialog-problems");
     }
 }
 

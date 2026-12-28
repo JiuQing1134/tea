@@ -218,7 +218,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         ui.painter().rect_stroke(r, CornerRadius::same(255), Stroke::new(1.0_f32, alpha(col, 90)), egui::StrokeKind::Inside);
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.5), col);
         if resp.on_hover_text(t("Open Problems")).clicked() {
-            crate::ui::toggle_problems(app);
+            crate::ui::toggle_problems(app, ctx);
         }
         rx -= w + 8.0;
     }
@@ -405,6 +405,7 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
                             app.settings_open = true;
                             app.settings_page = SettingsPage::Providers;
                             app.refresh_profiles();
+                            crate::ui::overlays::raise_window(ctx, "settings");
                         }
                     });
                 });
@@ -973,6 +974,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 });
             if new_item {
                 app.item_modal = Some(ItemDraft { editing_id: None, title: String::new(), goal: String::new(), brief: String::new(), project: String::new() });
+                crate::ui::overlays::raise_window(ctx, "item");
             }
         }
     }
@@ -1547,12 +1549,14 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             app.settings_open = true;
             app.settings_page = SettingsPage::Providers;
             app.refresh_profiles();
+            crate::ui::overlays::raise_window(ctx, "settings");
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if crate::ui::text_button(ui, pal, &t("All settings…"), Btn::Subtle, true).clicked() {
                 app.model_popup = false;
                 app.settings_open = false;
                 app.dialog = Some(crate::app::Dialog::SessionDefaults);
+                crate::ui::overlays::raise_window(ctx, "dialog-session");
             }
         });
     });

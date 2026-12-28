@@ -144,13 +144,20 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), Icon::Settings, col);
         let resp = resp.on_hover_text(t("Settings"));
         if resp.clicked() {
-            if app.settings_open {
+            if app.settings_open && app.settings_front_on_press {
+                // The sheet was in front before this click (the press itself raised the main
+                // window): toggle it closed.
                 app.settings_open = false;
             } else {
+                // Closed, or open but covered by the main window / another dialog: open it
+                // and bring it back to the front.
+                if !app.settings_open {
+                    app.settings_page = SettingsPage::Appearance;
+                }
                 app.settings_open = true;
-                app.settings_page = SettingsPage::Appearance;
                 app.refresh_profiles();
                 app.refresh_trust();
+                crate::ui::overlays::raise_window(ctx, "settings");
             }
         }
     }
@@ -456,6 +463,7 @@ fn skills_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             if crate::ui::text_button(ui, pal, &t("Repositories"), BtnStyle::Soft, true).clicked() {
                 app.dialog = Some(crate::app::Dialog::Sources);
                 app.load_sources(ctx);
+                crate::ui::overlays::raise_window(ctx, "dialog-sources");
             }
         });
     });
@@ -512,6 +520,7 @@ fn skills_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                         }
                         if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
                             app.skills.detail = Some(r.clone());
+                            crate::ui::overlays::raise_window(ctx, "catalog-detail");
                         }
                     });
                 });
@@ -560,6 +569,7 @@ fn plugins_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             if crate::ui::text_button(ui, pal, &t("Repositories"), BtnStyle::Soft, true).clicked() {
                 app.dialog = Some(crate::app::Dialog::Sources);
                 app.load_sources(ctx);
+                crate::ui::overlays::raise_window(ctx, "dialog-sources");
             }
         });
     });
@@ -626,6 +636,7 @@ fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                         }
                         if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
                             app.plugins.detail = Some(r.clone());
+                            crate::ui::overlays::raise_window(ctx, "catalog-detail");
                         }
                     });
                 });
@@ -694,6 +705,7 @@ fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     ui.horizontal(|ui| {
         if crate::ui::text_button(ui, pal, &format!("+ {}", t("New item")), crate::ui::Btn::Soft, true).clicked() {
             app.item_modal = Some(ItemDraft { editing_id: None, title: String::new(), goal: String::new(), brief: String::new(), project: String::new() });
+            crate::ui::overlays::raise_window(ctx, "item");
         }
         if crate::ui::icon_button(ui, pal, crate::icons::Icon::Refresh, 22.0, false, t("Refresh")).clicked() {
             app.refresh_orch();
@@ -759,7 +771,7 @@ fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     }
                     ui.label(RichText::new(format!("{}: {}", t("Tasks"), my_tasks.len())).size(11.0).color(pal.muted));
                     for task in my_tasks {
-                        draw_task_row(app, ui, task, &mut task_action);
+                        draw_task_row(app, ui, ctx, task, &mut task_action);
                     }
                 });
             });
@@ -773,11 +785,12 @@ fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         .collect();
     if !loose.is_empty() && items.is_empty() {
         for task in loose {
-            draw_task_row(app, ui, task, &mut task_action);
+            draw_task_row(app, ui, ctx, task, &mut task_action);
         }
     }
     if let Some(d) = edit_item {
         app.item_modal = Some(d);
+        crate::ui::overlays::raise_window(ctx, "item");
     }
     if let Some(id) = del_item {
         app.delete_item(&id);
@@ -788,7 +801,7 @@ fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let _ = ctx;
 }
 
-fn draw_task_row(app: &mut NativeApp, ui: &mut Ui, task: &Value, action: &mut Option<(String, String)>) {
+fn draw_task_row(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, task: &Value, action: &mut Option<(String, String)>) {
     let pal = app.theme.palette();
     let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let title = task.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -832,10 +845,12 @@ fn draw_task_row(app: &mut NativeApp, ui: &mut Ui, task: &Value, action: &mut Op
                         }
                         if crate::ui::text_button(ui, pal, &t("Steer"), crate::ui::Btn::Ghost, true).clicked() {
                             app.task_steer = Some((id.clone(), String::new()));
+                            crate::ui::overlays::raise_window(ctx, "task-steer");
                         }
                     } else if status == "paused" {
                         if crate::ui::text_button(ui, pal, &t("Steer"), crate::ui::Btn::Soft, true).clicked() {
                             app.task_steer = Some((id.clone(), String::new()));
+                            crate::ui::overlays::raise_window(ctx, "task-steer");
                         }
                         if crate::ui::text_button(ui, pal, &t("Cancel"), crate::ui::Btn::DangerGhost, true).clicked() {
                             *action = Some(("cancel".into(), id.clone()));

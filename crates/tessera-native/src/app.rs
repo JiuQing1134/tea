@@ -546,6 +546,11 @@ pub struct NativeApp {
     pub plugins_scroll_offset: f32,
     pub dialog_tab: ActivityTab,
     pub settings_open: bool,
+    /// Whether the settings sheet was the front-most window just before the current pointer
+    /// press (captured at frame start, before the click on the main UI raises the main
+    /// window). The rail gear closes settings when it was already in front, otherwise it
+    /// brings it back to the front.
+    pub settings_front_on_press: bool,
     pub settings_page: SettingsPage,
     // title-bar menus
     pub menu_open: Option<Menu>,
@@ -734,6 +739,7 @@ impl NativeApp {
             plugins_scroll_offset: 0.0,
             dialog_tab: ActivityTab::Problems,
             settings_open: false,
+            settings_front_on_press: false,
             settings_page: SettingsPage::Home,
             menu_open: None,
             menu_title_rects: Vec::new(),
@@ -1217,6 +1223,7 @@ impl NativeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
             self.close_confirm = Some(CloseConfirm { intent: CloseIntent::App, paths: dirty });
+            crate::ui::overlays::raise_window(ctx, "close-confirm");
         }
     }
 
@@ -2568,6 +2575,7 @@ impl NativeApp {
                 if ok {
                     let diff = data.get("diff").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     self.task_diff = Some((id, diff));
+                    crate::ui::overlays::raise_window(ctx, "task-diff");
                 } else {
                     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
                     self.state.toast("error", tv("Task diff failed: {error}", &[("error", err)]));
