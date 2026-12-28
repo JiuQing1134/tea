@@ -61,7 +61,12 @@ jobs:
         uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # AccessKit 0.25 / accesskit_unix 0.24.2 still pins zbus 5.19 on
-          # Linux, while the fix exists only in zbus >= 6.9. Remove this
-          # exception as soon as AccessKit adopts the fixed major version.
+          # AccessKit's Linux backend still depends on zbus ^5.19: this
+          # workspace (eframe 0.33.3 -> accesskit_winit 0.29.2 ->
+          # accesskit_unix 0.17.2) resolves zbus 5.19.0, and the newest
+          # released accesskit_unix 0.24.2 (used through accesskit_winit
+          # 0.34.3 / eframe 0.38.1) still requires zbus ^5.19. RUSTSEC-2026-0724
+          # is only fixed in zbus >= 6.9.0 (local D-Bus denial of service on
+          # Linux; zbus is not compiled on Windows/macOS). Remove this
+          # exception as soon as accesskit_unix accepts zbus >= 6.9.
           ignore: RUSTSEC-2026-0724

@@ -76,6 +76,19 @@ the `zbus` upgrade.
 
 Real DeepSeek/frontier-model benchmark runs still require credentials and
 private task data; no result was fabricated or copied into this remediation.
-Existing release installers predate these source changes and must be rebuilt
-before distribution. Code signing remains externally blocked because no trusted
-certificate is available.
+
+Release status (updated 2026-12-28, round 31): the release installer and both
+portable binaries were rebuilt with `cargo xtask package-installer` from this
+remediation plus the round 31 UI changes (commit `e941400`) and published to
+GitHub Release 498174532. The uploaded artifacts match `release/SHA256SUMS.txt`:
+
+- `Tessera_0.1.0_x64-setup.exe` — 12,439,800 bytes, SHA-256
+  `a5490d07e2a4f537020e65bd5f82318a03cac03947da2e076d89b3cbf56dc701`
+- `tessera-x86_64-pc-windows-gnu.exe` — SHA-256
+  `3d8fdfab3fdfdf4aace6a129471ea6ad7972f2e9f8567d37801e245f1ff92b66`
+- `tessera-native-x86_64-pc-windows-gnu.exe` — SHA-256
+  `58660c58fd0cb02be3d46088fdbe6fcdb7948551e5ae9a8876039438c01d13bc`
+
+The copy installed at `D:\Applications\Tessera` matches the native and CLI
+hashes. Code signing remains externally blocked because no trusted certificate
+is available.
