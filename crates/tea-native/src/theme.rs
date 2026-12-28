@@ -344,8 +344,13 @@ impl Palette {
         v.hyperlink_color = self.primary_ink;
         v.warn_fg_color = self.warning;
         v.error_fg_color = self.danger;
-        v.selection.bg_fill = self.primary_soft_2;
-        v.selection.stroke = Stroke::new(1.0_f32, self.primary);
+        // Selected-text highlight: a deep, saturated block with white glyphs (like a code
+        // editor selection). Light/cream/green use their primary accent (blue / deep beige
+        // / deep bean green); the pure-black theme uses black + white text. This gives a
+        // much clearer contrast than the old pale tint + colored text (where selected text
+        // barely differed from unselected text).
+        v.selection.bg_fill = if self.dark { Color32::BLACK } else { self.primary };
+        v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
         v.widgets.noninteractive.bg_fill = self.surface;
         v.widgets.noninteractive.weak_bg_fill = self.surface;
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
@@ -450,6 +455,18 @@ mod tests {
     fn contrast(a: Color32, b: Color32) -> f64 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn selection_highlight_is_a_deep_block_with_white_text() {
+        for theme in ThemeId::ALL {
+            let pal = theme.palette();
+            let v = pal.visuals();
+            let expected_bg = if pal.dark { Color32::BLACK } else { pal.primary };
+            assert_eq!(v.selection.bg_fill, expected_bg, "{theme:?} selection background");
+            assert_eq!(v.selection.stroke.color, Color32::WHITE, "{theme:?} selected text is white");
+            assert!(contrast(Color32::WHITE, expected_bg) >= 4.5, "{theme:?} selection contrast");
+        }
     }
 
     #[test]

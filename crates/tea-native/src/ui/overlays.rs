@@ -27,6 +27,7 @@ use crate::ui::Btn;
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     draw_toasts(app, ctx);
     draw_session_menu(app, ctx);
+    draw_delete_session_confirm(app, ctx);
     draw_branch(app, ctx);
     draw_task_diff(app, ctx);
     draw_task_steer(app, ctx);
@@ -189,9 +190,22 @@ fn window_header(ui: &mut egui::Ui, pal: &Palette, id: &str, title: &str, close_
     // covers the whole card top — including the frame's 20 px inner top/side margin above
     // the title row — so grabbing the very top edge of the window moves it too.
     let _ = drag_region(ui, id, Rect::from_min_size(pos2(top_left.x - 20.0, top_left.y - 20.0), vec2(width + 40.0, 20.0 + 28.0)));
+    // Truncate the title to the room left beside the × button: in a plain horizontal row a
+    // long title (task id, catalog name) would otherwise push the close button out of the
+    // card or overlap it.
+    let title_show = if close_button {
+        let reserved = 24.0 + ui.spacing().item_spacing.x + 4.0;
+        crate::ui::truncate_width(ui.painter(), title, FontId::proportional(15.0), (width - reserved).max(40.0))
+    } else {
+        title.to_string()
+    };
+    let title_truncated = title_show != title;
     let mut close = false;
     ui.horizontal(|ui| {
-        ui.add(egui::Label::new(RichText::new(title).size(15.0).color(pal.text).strong()).selectable(false));
+        let lr = ui.add(egui::Label::new(RichText::new(title_show).size(15.0).color(pal.text).strong()).selectable(false));
+        if title_truncated {
+            lr.on_hover_text(title);
+        }
         if close_button {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if crate::ui::icon_button(ui, pal, Icon::Close, 24.0, false, t("Close")).clicked() {
@@ -210,8 +224,11 @@ fn draw_toasts(app: &mut NativeApp, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let screen = ctx.content_rect();
     let mut dismiss: Vec<u64> = Vec::new();
-    egui::Area::new(egui::Id::new("toasts")).order(egui::Order::Tooltip).fixed_pos(pos2(screen.right() - 380.0, screen.top() + 44.0)).show(ctx, |ui| {
-        ui.set_width(360.0);
+    // Clamp the strip into the screen so narrow windows do not push toasts off the left edge.
+    let area_w = 360.0_f32.min((screen.width() - 16.0).max(200.0));
+    let area_x = (screen.right() - area_w - 20.0).max(screen.left() + 8.0);
+    egui::Area::new(egui::Id::new("toasts")).order(egui::Order::Tooltip).fixed_pos(pos2(area_x, screen.top() + 44.0)).show(ctx, |ui| {
+        ui.set_width(area_w);
         ui.with_layout(Layout::top_down(Align::Max), |ui| {
             for toast in app.state.toasts.clone() {
                 let (col, icon) = match toast.level.as_str() {
@@ -313,6 +330,14 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                     ("Resource", req.resource.clone()),
                     ("Why", if req.reason.is_empty() { t("policy requires confirmation") } else { req.reason.clone() }),
                 ];
+                // Size the key column to the widest localized label so labels never clip and
+                // the values stay aligned across rows (with a sane cap; very long labels wrap
+                // in the wrapped row layout).
+                let key_w = rows
+                    .iter()
+                    .map(|(k, _)| ui.painter().layout_no_wrap(t(*k), FontId::proportional(11.5), pal.muted).size().x)
+                    .fold(58.0_f32, f32::max)
+                    .min(120.0);
                 egui::Frame::new()
                     .fill(pal.surface_2)
                     .stroke(Stroke::new(1.0_f32, pal.border))
@@ -323,7 +348,7 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             for (k, v) in rows {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.add_sized(vec2(58.0, 18.0), egui::Label::new(RichText::new(t(k)).size(11.5).color(pal.muted)));
+                                    ui.add_sized(vec2(key_w, 18.0), egui::Label::new(RichText::new(t(k)).size(11.5).color(pal.muted)));
                                     ui.add(egui::Label::new(RichText::new(v).size(12.0).color(pal.text)).wrap());
                                 });
                             }
@@ -338,6 +363,7 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let preview = if req.preview.is_empty() { t("(no preview)") } else { req.preview.clone() };
+                        crate::ui::solid_scroll_style(ui);
                         egui::ScrollArea::vertical().id_salt("approval-preview").max_height(140.0).show(ui, |ui| {
                             ui.add(egui::Label::new(RichText::new(preview).font(FontId::monospace(11.0)).color(pal.text_2)).wrap());
                         });
@@ -368,28 +394,30 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                 let busy = app.approval_busy;
                 let fb = app.approval_feedback.clone();
                 let has_fb = !fb.trim().is_empty();
-                let mut decision: Option<&str> = None;
-                ui.horizontal_wrapped(|ui| {
-                    if crate::ui::text_button(ui, pal, &t("Deny"), Btn::DangerGhost, !busy).clicked() {
-                        decision = Some("deny");
-                    }
-                    if crate::ui::text_button(ui, pal, &t("Deny with feedback"), Btn::DangerGhost, !busy)
-                        .on_hover_text(if has_fb { t("Deny and send the feedback to Tea") } else { t("Deny and send the (optional) feedback") })
-                        .clicked()
-                    {
-                        decision = Some("deny_with_feedback");
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui::text_button(ui, pal, &t("Always allow"), Btn::Primary, !busy && req.rememberable).clicked() {
-                            decision = Some("allow_always");
-                        }
-                        if crate::ui::text_button(ui, pal, &t("Allow for session"), Btn::Soft, !busy && req.rememberable).clicked() {
-                            decision = Some("allow_session");
-                        }
-                        if crate::ui::text_button(ui, pal, &t("Allow once"), Btn::Ghost, !busy).clicked() {
-                            decision = Some("allow_once");
-                        }
-                    });
+                // Measured button row: Deny actions left, Allow actions right when every
+                // localized label fits, wrapping onto a second line instead of overlapping
+                // when the card is narrow (long de / fr / ru labels).
+                let deny_label = t("Deny");
+                let deny_fb_label = t("Deny with feedback");
+                let allow_once_label = t("Allow once");
+                let allow_session_label = t("Allow for session");
+                let allow_always_label = t("Always allow");
+                let deny_tip = if has_fb { t("Deny and send the feedback to Tea") } else { t("Deny and send the (optional) feedback") };
+                let leading = [
+                    crate::ui::RowButton::new(&deny_label, Btn::DangerGhost, !busy),
+                    crate::ui::RowButton::new(&deny_fb_label, Btn::DangerGhost, !busy).tip(&deny_tip),
+                ];
+                let trailing = [
+                    crate::ui::RowButton::new(&allow_once_label, Btn::Ghost, !busy),
+                    crate::ui::RowButton::new(&allow_session_label, Btn::Soft, !busy && req.rememberable),
+                    crate::ui::RowButton::new(&allow_always_label, Btn::Primary, !busy && req.rememberable),
+                ];
+                let decision = crate::ui::split_button_row(ui, pal, &leading, &trailing).map(|i| match i {
+                    0 => "deny",
+                    1 => "deny_with_feedback",
+                    2 => "allow_once",
+                    3 => "allow_session",
+                    _ => "allow_always",
                 });
                 ui.add_space(4.0);
                 ui.label(
@@ -422,8 +450,10 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
             .show(ui, |ui| {
                 ui.set_width(176.0);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    for (key, label) in [("resume", "Resume"), ("fork", "Fork…"), ("rewind", "Rewind…"), ("copy", "Copy session id")] {
-                        let states = crate::ui::row_button_states(pal, pal.text);
+                    for (key, label) in [("resume", "Resume"), ("fork", "Fork…"), ("rewind", "Rewind…"), ("copy", "Copy session id"), ("delete", "Delete chat")]
+                    {
+                        let color = if key == "delete" { pal.danger } else { pal.text };
+                        let states = crate::ui::row_button_states(pal, color);
                         let row_w = ui.available_width();
                         let text = RichText::new(t(label)).size(12.0);
                         let resp = crate::ui::state_button(ui, true, pal.muted, states, |ui| {
@@ -435,6 +465,7 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
                                 "resume" => "resume",
                                 "fork" => "fork",
                                 "rewind" => "rewind",
+                                "delete" => "delete",
                                 _ => "copy",
                             });
                         }
@@ -458,10 +489,57 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
                 app.branch_dialog = Some(BranchDraft { session: menu.id.clone(), mode: "rewind".into(), seq: menu.last_seq.max(1).to_string() });
                 raise_window(ctx, "branch");
             }
+            "delete" => app.request_delete_session(&menu.id, ctx),
             _ => app.copy_text(ctx, &menu.id),
         }
     } else if click.is_some() && !inside {
         app.session_menu = None;
+    }
+}
+
+fn draw_delete_session_confirm(app: &mut NativeApp, ctx: &egui::Context) {
+    let Some(sid) = app.delete_session_confirm.clone() else { return };
+    let pal = app.theme.palette();
+    let (pos, dragging) = float_pos(app, ctx, "delete-session-confirm", 400.0, 168.0);
+    let mut confirm = false;
+    let mut cancel = false;
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        cancel = true;
+    }
+    let area = egui::Area::new(egui::Id::new("delete-session-confirm-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+        overlay_frame(pal).show(ui, |ui| {
+            ui.set_width(360.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                if window_header(ui, pal, "delete-session-confirm", &t("Delete chat"), true) {
+                    cancel = true;
+                }
+                let show = crate::ui::truncate_width(ui.painter(), &sid, FontId::monospace(10.5), (ui.available_width() - 4.0).max(40.0));
+                let resp = ui.label(RichText::new(show.clone()).font(FontId::monospace(10.5)).color(pal.muted));
+                if show != sid {
+                    resp.on_hover_text(&sid);
+                }
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(RichText::new(t("Delete this chat and all of its messages? This cannot be undone.")).size(12.0).color(pal.text_2)).wrap(),
+                );
+                ui.add_space(10.0);
+                let cancel_label = t("Cancel");
+                let delete_label = t("Delete");
+                let leading = [crate::ui::RowButton::new(&cancel_label, Btn::Ghost, true)];
+                let trailing = [crate::ui::RowButton::new(&delete_label, Btn::Danger, true)];
+                match crate::ui::split_button_row(ui, pal, &leading, &trailing) {
+                    Some(0) => cancel = true,
+                    Some(1) => confirm = true,
+                    _ => {}
+                }
+            });
+        });
+    });
+    commit_window(app, "delete-session-confirm", pos, dragging, area.response.rect);
+    if confirm {
+        app.confirm_delete_session(ctx);
+    } else if cancel {
+        app.cancel_delete_session();
     }
 }
 
@@ -478,7 +556,12 @@ fn draw_branch(app: &mut NativeApp, ctx: &egui::Context) {
                 if window_header(ui, pal, "branch", &t(if draft.mode == "fork" { "Fork session" } else { "Rewind session" }), true) {
                     cancel = true;
                 }
-                ui.label(RichText::new(format!("{} {}", t("Session"), draft.session)).font(FontId::monospace(10.5)).color(pal.muted));
+                let session_line = format!("{} {}", t("Session"), draft.session);
+                let session_show = crate::ui::truncate_width(ui.painter(), &session_line, FontId::monospace(10.5), (ui.available_width() - 4.0).max(40.0));
+                let session_resp = ui.label(RichText::new(session_show.clone()).font(FontId::monospace(10.5)).color(pal.muted));
+                if session_show != session_line {
+                    session_resp.on_hover_text(&session_line);
+                }
                 ui.add_space(6.0);
                 ui.label(RichText::new(t("Event number")).size(11.5).color(pal.text_2));
                 let resp = crate::ui::text_field(ui, pal, &mut draft.seq, "", 120.0, true);
@@ -486,11 +569,13 @@ fn draw_branch(app: &mut NativeApp, ctx: &egui::Context) {
                     confirm = true;
                 }
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::Ghost, true).clicked() {
+                let cancel_label = t("Cancel");
+                let confirm_label = t(if draft.mode == "fork" { "Fork" } else { "Rewind" });
+                ui.horizontal_wrapped(|ui| {
+                    if crate::ui::text_button(ui, pal, &cancel_label, Btn::Ghost, true).clicked() {
                         cancel = true;
                     }
-                    if crate::ui::text_button(ui, pal, &t(if draft.mode == "fork" { "Fork" } else { "Rewind" }), Btn::Primary, true).clicked() {
+                    if crate::ui::text_button(ui, pal, &confirm_label, Btn::Primary, true).clicked() {
                         confirm = true;
                     }
                 });
@@ -535,6 +620,7 @@ fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        crate::ui::solid_scroll_style(ui);
                         egui::ScrollArea::both().id_salt(("task-diff-scroll", &task_id)).max_height(h - 150.0).auto_shrink([false, false]).show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -547,16 +633,15 @@ fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
                         });
                     });
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::text_button(ui, pal, &t("Close"), Btn::Ghost, true).clicked() {
-                        close = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui::text_button(ui, pal, &t("Apply"), Btn::Primary, !diff.is_empty()).clicked() {
-                            apply = true;
-                        }
-                    });
-                });
+                let close_label = t("Close");
+                let apply_label = t("Apply");
+                let leading = [crate::ui::RowButton::new(&close_label, Btn::Ghost, true)];
+                let trailing = [crate::ui::RowButton::new(&apply_label, Btn::Primary, !diff.is_empty())];
+                match crate::ui::split_button_row(ui, pal, &leading, &trailing) {
+                    Some(0) => close = true,
+                    Some(1) => apply = true,
+                    _ => {}
+                }
             });
         });
     });
@@ -588,16 +673,15 @@ fn draw_task_steer(app: &mut NativeApp, ctx: &egui::Context) {
                     egui::TextEdit::multiline(&mut text).desired_rows(5).desired_width(f32::INFINITY).hint_text(t("Tell the task what to change or continue…")),
                 );
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::Ghost, true).clicked() {
-                        cancel = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui::text_button(ui, pal, &t("Steer"), Btn::Primary, !text.trim().is_empty()).clicked() {
-                            send = true;
-                        }
-                    });
-                });
+                let cancel_label = t("Cancel");
+                let steer_label = t("Steer");
+                let leading = [crate::ui::RowButton::new(&cancel_label, Btn::Ghost, true)];
+                let trailing = [crate::ui::RowButton::new(&steer_label, Btn::Primary, !text.trim().is_empty())];
+                match crate::ui::split_button_row(ui, pal, &leading, &trailing) {
+                    Some(0) => cancel = true,
+                    Some(1) => send = true,
+                    _ => {}
+                }
             });
         });
     });
@@ -643,26 +727,25 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        crate::ui::solid_scroll_style(ui);
                         egui::ScrollArea::vertical().id_salt("unsaved-paths").max_height((h - 170.0).max(70.0)).show(ui, |ui| {
                             for path in &paths {
-                                ui.label(RichText::new(path).font(FontId::monospace(11.0)).color(pal.text));
+                                ui.add(egui::Label::new(RichText::new(path).font(FontId::monospace(11.0)).color(pal.text)).wrap());
                             }
                         });
                     });
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::Ghost, true).clicked() {
-                        cancel = true;
-                    }
-                    if crate::ui::text_button(ui, pal, &t("Discard"), Btn::DangerGhost, true).clicked() {
-                        discard = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui::text_button(ui, pal, &t("Save & close"), Btn::Primary, true).clicked() {
-                            save = true;
-                        }
-                    });
-                });
+                let cancel_label = t("Cancel");
+                let discard_label = t("Discard");
+                let save_label = t("Save & close");
+                let leading = [crate::ui::RowButton::new(&cancel_label, Btn::Ghost, true), crate::ui::RowButton::new(&discard_label, Btn::DangerGhost, true)];
+                let trailing = [crate::ui::RowButton::new(&save_label, Btn::Primary, true)];
+                match crate::ui::split_button_row(ui, pal, &leading, &trailing) {
+                    Some(0) => cancel = true,
+                    Some(1) => discard = true,
+                    Some(2) => save = true,
+                    _ => {}
+                }
                 ui.label(RichText::new(t("Recovery drafts remain until saved or explicitly discarded.")).size(11.0).color(pal.muted));
             });
         });
@@ -701,11 +784,13 @@ fn draw_item_modal(app: &mut NativeApp, ctx: &egui::Context) {
                 ui.label(RichText::new(t("Projects (one path per line)")).size(11.5).color(pal.text_2));
                 ui.add(egui::TextEdit::multiline(&mut draft.project).desired_rows(2).desired_width(f32::INFINITY).font(FontId::monospace(11.5)));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::Ghost, true).clicked() {
+                let cancel_label = t("Cancel");
+                let save_label = t("Save");
+                ui.horizontal_wrapped(|ui| {
+                    if crate::ui::text_button(ui, pal, &cancel_label, Btn::Ghost, true).clicked() {
                         cancel = true;
                     }
-                    if crate::ui::text_button(ui, pal, &t("Save"), Btn::Primary, !draft.title.trim().is_empty()).clicked() {
+                    if crate::ui::text_button(ui, pal, &save_label, Btn::Primary, !draft.title.trim().is_empty()).clicked() {
                         save = true;
                     }
                 });
@@ -750,6 +835,7 @@ fn draw_catalog_detail(app: &mut NativeApp, ctx: &egui::Context) {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        crate::ui::solid_scroll_style(ui);
                         egui::ScrollArea::vertical().id_salt("catalog-content").max_height(300.0).show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -790,11 +876,13 @@ fn draw_prompt_modal(app: &mut NativeApp, ctx: &egui::Context) {
                 ui.label(RichText::new(t("Prompt")).size(11.5).color(pal.text_2));
                 ui.add(egui::TextEdit::multiline(&mut d.text).desired_rows(6).desired_width(f32::INFINITY));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::Ghost, true).clicked() {
+                let cancel_label = t("Cancel");
+                let save_label = t("Save");
+                ui.horizontal_wrapped(|ui| {
+                    if crate::ui::text_button(ui, pal, &cancel_label, Btn::Ghost, true).clicked() {
                         cancel = true;
                     }
-                    if crate::ui::text_button(ui, pal, &t("Save"), Btn::Primary, !d.text.trim().is_empty()).clicked() {
+                    if crate::ui::text_button(ui, pal, &save_label, Btn::Primary, !d.text.trim().is_empty()).clicked() {
                         save = true;
                     }
                 });
@@ -862,6 +950,9 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                     close = true;
                 }
                 ui.add_space(4.0);
+                // Reserve a scrollbar gutter so the floating bar never covers right-aligned
+                // buttons in the reused settings bodies (same reason as the settings sheet).
+                crate::ui::solid_scroll_style(ui);
                 match dlg {
                     Dialog::SessionDefaults => {
                         egui::ScrollArea::vertical().id_salt("dialog-session-defaults").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {

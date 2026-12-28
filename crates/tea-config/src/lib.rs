@@ -475,27 +475,120 @@ fn mcp_env_entry_valid(key: &str, value: &str) -> bool {
     mcp_env_key_valid(key) && !value.contains('\0')
 }
 
-/// Resolve the user config directory:
-/// `TEA_CONFIG_DIR` override > `%APPDATA%\tea` (Windows) >
-/// `$XDG_CONFIG_HOME/tea` > `~/.config/tea`.
+fn non_empty_var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Resolve the Tea home directory (`~/.tea`, like `~/.claude` / `~/.codex`)
+/// from explicit inputs. Pure and testable.
+///
+/// Precedence:
+/// 1. `TEA_CONFIG_DIR` — the exact directory (tests / custom installs);
+/// 2. `TEA_HOME` — a home directory whose `.tea` subfolder is used
+///    (`$TEA_HOME/.tea`, mainly for isolation in tests);
+/// 3. `home` (`HOME`, else `USERPROFILE`) → `<home>/.tea`;
+/// 4. `.tea` in the current directory when no home is known.
+fn nonempty(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub fn resolve_config_dir(config_override: Option<&str>, tea_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    if nonempty(config_override).is_some() {
+        // Keep the exact override value for backwards compatibility.
+        return PathBuf::from(config_override.unwrap_or(""));
+    }
+    if let Some(h) = nonempty(tea_home) {
+        return PathBuf::from(h).join(".tea");
+    }
+    if let Some(h) = nonempty(home) {
+        return PathBuf::from(h).join(".tea");
+    }
+    PathBuf::from(".tea")
+}
+
+/// Legacy config directory used before Tea moved to `~/.tea`:
+/// `%APPDATA%\tea` on Windows, else `$XDG_CONFIG_HOME/tea` or
+/// `~/.config/tea`. Pure and testable.
+pub fn legacy_config_dir_from(appdata: Option<&str>, xdg: Option<&str>, home: Option<&str>, windows: bool) -> Option<PathBuf> {
+    if windows {
+        if let Some(a) = nonempty(appdata) {
+            return Some(PathBuf::from(a).join("tea"));
+        }
+    }
+    if let Some(x) = nonempty(xdg) {
+        return Some(PathBuf::from(x).join("tea"));
+    }
+    nonempty(home).map(|h| PathBuf::from(h).join(".config").join("tea"))
+}
+
+/// Legacy config directory on this machine (see [`legacy_config_dir_from`]).
+pub fn legacy_config_dir() -> Option<PathBuf> {
+    let appdata = non_empty_var("APPDATA");
+    let xdg = non_empty_var("XDG_CONFIG_HOME");
+    let home = non_empty_var("HOME").or_else(|| non_empty_var("USERPROFILE"));
+    legacy_config_dir_from(appdata.as_deref(), xdg.as_deref(), home.as_deref(), cfg!(windows))
+}
+
+/// Best-effort one-time copy of missing entries from the legacy config
+/// directory into the new Tea home directory.
+///
+/// Existing files in `new_dir` are never overwritten, legacy files are never
+/// deleted, and all I/O errors are ignored (migration must not break startup).
+pub fn migrate_legacy_config_dir(new_dir: &Path, legacy_dir: &Path) {
+    if !legacy_dir.is_dir() || new_dir == legacy_dir {
+        return;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(new_dir), std::fs::canonicalize(legacy_dir)) {
+        if a == b {
+            return;
+        }
+    }
+    copy_missing_entries(legacy_dir, new_dir);
+}
+
+fn copy_missing_entries(src: &Path, dst: &Path) {
+    if std::fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(src) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let to = dst.join(entry.file_name());
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if meta.is_dir() {
+            if to.exists() && !to.is_dir() {
+                continue;
+            }
+            copy_missing_entries(&path, &to);
+        } else if meta.is_file() && !to.exists() {
+            let _ = std::fs::copy(&path, &to);
+        }
+    }
+}
+
+/// Resolve the user's Tea home directory:
+/// `TEA_CONFIG_DIR` override > `$TEA_HOME/.tea` > `~/.tea` (`HOME` /
+/// `USERPROFILE`).
+///
+/// On the real home path (`~/.tea`, no overrides) the first call lazily copies
+/// missing entries from the legacy directory (`%APPDATA%\tea` on Windows,
+/// `$XDG_CONFIG_HOME/tea` or `~/.config/tea` elsewhere) into `~/.tea`, so
+/// existing settings and API-key profiles survive the move. The legacy
+/// directory is left untouched; entries already in `~/.tea` win.
 pub fn default_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("TEA_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    let config_override = non_empty_var("TEA_CONFIG_DIR");
+    let tea_home = non_empty_var("TEA_HOME");
+    let home = non_empty_var("HOME").or_else(|| non_empty_var("USERPROFILE"));
+    let dir = resolve_config_dir(config_override.as_deref(), tea_home.as_deref(), home.as_deref());
+    if config_override.is_none() && tea_home.is_none() {
+        static LEGACY_MIGRATED: std::sync::Once = std::sync::Once::new();
+        LEGACY_MIGRATED.call_once(|| {
+            if let Some(legacy) = legacy_config_dir() {
+                migrate_legacy_config_dir(&dir, &legacy);
+            }
+        });
     }
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("tea");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("tea");
-        }
-    }
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config").join("tea")
+    dir
 }
 
 pub fn user_config_path(config_dir: &Path) -> PathBuf {
@@ -1312,6 +1405,73 @@ mod tests {
         };
         assert!(add_grant(&cfg_dir, &grant).is_err());
         assert_eq!(std::fs::read(&approvals).unwrap(), approvals_before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_config_dir_prefers_override_then_tea_home_then_home_tea() {
+        // TEA_CONFIG_DIR wins over everything and is used verbatim.
+        assert_eq!(resolve_config_dir(Some("/custom/cfg"), Some("/h"), Some("/home/u")), PathBuf::from("/custom/cfg"));
+        // TEA_HOME maps to $TEA_HOME/.tea.
+        assert_eq!(resolve_config_dir(None, Some("/isolated"), Some("/home/u")), PathBuf::from("/isolated").join(".tea"));
+        // Default: ~/.tea (no APPDATA / XDG involvement).
+        assert_eq!(resolve_config_dir(None, None, Some("/home/u")), PathBuf::from("/home/u").join(".tea"));
+        // Empty / whitespace overrides are ignored.
+        assert_eq!(resolve_config_dir(Some("  "), Some(""), Some("/home/u")), PathBuf::from("/home/u").join(".tea"));
+        assert_eq!(resolve_config_dir(None, None, None), PathBuf::from(".tea"));
+    }
+
+    #[test]
+    fn legacy_config_dir_matches_old_platform_layouts() {
+        // Windows: %APPDATA%\tea first.
+        assert_eq!(
+            legacy_config_dir_from(Some("C:/Users/u/AppData/Roaming"), Some("C:/xdg"), Some("C:/Users/u"), true),
+            Some(PathBuf::from("C:/Users/u/AppData/Roaming").join("tea"))
+        );
+        // Windows without APPDATA falls back to XDG / ~/.config/tea.
+        assert_eq!(legacy_config_dir_from(None, Some("C:/xdg"), Some("C:/Users/u"), true), Some(PathBuf::from("C:/xdg").join("tea")));
+        assert_eq!(legacy_config_dir_from(Some("C:/appdata"), None, Some("C:/Users/u"), true), Some(PathBuf::from("C:/appdata").join("tea")));
+        // Unix: XDG_CONFIG_HOME/tea, else ~/.config/tea; APPDATA is ignored.
+        assert_eq!(legacy_config_dir_from(Some("ignored"), Some("/xdg"), Some("/home/u"), false), Some(PathBuf::from("/xdg").join("tea")));
+        assert_eq!(legacy_config_dir_from(Some("ignored"), None, Some("/home/u"), false), Some(PathBuf::from("/home/u").join(".config").join("tea")));
+        assert_eq!(legacy_config_dir_from(None, None, None, false), None);
+    }
+
+    #[test]
+    fn legacy_migration_copies_only_missing_entries_and_keeps_legacy() {
+        let root = tmp("legacy_migration");
+        let legacy = root.join("legacy");
+        let new = root.join("home").join(".tea");
+        std::fs::create_dir_all(legacy.join("plugins").join("p1")).unwrap();
+        std::fs::create_dir_all(legacy.join("sources")).unwrap();
+        std::fs::write(legacy.join("config.toml"), "model = \"old\"\n").unwrap();
+        std::fs::write(legacy.join("providers.json"), "{\"providers\":[]}").unwrap();
+        std::fs::write(legacy.join("approvals.toml"), "grants = []\n").unwrap();
+        std::fs::write(legacy.join("plugins").join("p1").join("plugin.json"), "{}").unwrap();
+        std::fs::write(legacy.join("plugins").join("p2.json"), "{\"legacy\":true}").unwrap();
+
+        // New dir already has config.toml (must win) and one plugin file,
+        // while missing another plugin entry in an existing subdirectory.
+        std::fs::create_dir_all(new.join("plugins").join("p1")).unwrap();
+        std::fs::write(new.join("config.toml"), "model = \"new\"\n").unwrap();
+        std::fs::write(new.join("plugins").join("p1").join("plugin.json"), "{\"new\":true}").unwrap();
+
+        migrate_legacy_config_dir(&new, &legacy);
+
+        assert_eq!(std::fs::read_to_string(new.join("config.toml")).unwrap(), "model = \"new\"\n", "existing file must not be overwritten");
+        assert_eq!(std::fs::read_to_string(new.join("providers.json")).unwrap(), "{\"providers\":[]}");
+        assert_eq!(std::fs::read_to_string(new.join("approvals.toml")).unwrap(), "grants = []\n");
+        assert_eq!(std::fs::read_to_string(new.join("plugins/p1/plugin.json")).unwrap(), "{\"new\":true}");
+        assert_eq!(std::fs::read_to_string(new.join("plugins/p2.json")).unwrap(), "{\"legacy\":true}");
+        // Legacy directory is untouched.
+        assert!(legacy.join("config.toml").is_file() && legacy.join("plugins/p1/plugin.json").is_file());
+        // Running again is a no-op / idempotent.
+        migrate_legacy_config_dir(&new, &legacy);
+        assert_eq!(std::fs::read_to_string(new.join("config.toml")).unwrap(), "model = \"new\"\n");
+        // Missing legacy dir is fine and does not create the new dir.
+        let fresh = root.join("fresh");
+        migrate_legacy_config_dir(&fresh, &root.join("missing-legacy"));
+        assert!(!fresh.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

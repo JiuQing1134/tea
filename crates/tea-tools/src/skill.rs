@@ -52,26 +52,9 @@ impl Tool for SkillTool {
     }
 }
 
-/// Config directory for global skills and plugins. Mirrors
-/// `tea_config::default_config_dir` / `prompt.rs::skills_config_dir`.
+/// Config directory for global skills and plugins (shared `~/.tea` home).
 fn skills_config_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("TEA_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return std::path::PathBuf::from(dir);
-        }
-    }
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return std::path::PathBuf::from(appdata).join("tea");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return std::path::PathBuf::from(xdg).join("tea");
-        }
-    }
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".config").join("tea")
+    tea_context::prompt::skills_config_dir()
 }
 
 /// Frontmatter `name:` of a SKILL.md body, if any.

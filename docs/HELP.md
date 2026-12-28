@@ -22,7 +22,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 - **Agent 内核（`te` CLI / sidecar）**：负责上下文工程（分层系统提示词、自动 / 手动压缩、模型自管上下文）、工具调度（读写文件、补丁、shell、搜索、web_fetch、Office 文档、子代理等）、权限审批、停止前验证门禁、安全隔离（沙箱、taint 防护）与只追加的事件日志。
 - **桌面端（`tea-native`）**：原生图形界面，通过 JSONL RPC 驱动 `te rpc` sidecar，提供聊天、文件编辑器、全局搜索、Source Control、Items / Tasks 编排、Skills / Plugins / Memory、独立调试窗口与外部终端。
 - **模型服务商**：DeepSeek（默认，`deepseek-flash` / `deepseek-v4-pro`）、Anthropic Messages API、任意 OpenAI-compatible 端点；CLI 另有离线 `mock`（仅用于测试与演示，桌面端不提供）。
-- **会话持久化**：每个会话的事件写入工作区 `.tea/sessions/<会话 id>/events.jsonl`，产物写入 `.tea/artifacts`，可随时 resume、fork、rewind 或 export。
+- **会话持久化**：Tea 的主目录是用户文件夹下的 `~/.tea`（与 `~/.claude`、`~/.codex` 同级，Windows 为 `C:\Users\<用户名>\.tea`），配置文件与聊天记录都放在这里。每个工作区的会话事件写入 `~/.tea/projects/<项目键>/sessions/<会话 id>/events.jsonl`（项目键 = 工作区文件夹名 + 8 位路径哈希，例如 `tea-a1b2c3d4`），产物仍写入工作区 `.tea/artifacts`。会话可随时 resume、fork、rewind、export 或删除；旧版工作区 `.tea/sessions/` 中的会话仍可见，并会在首次访问时自动迁移到 `~/.tea`。
 - **适用范围**：Rust / Python / C / C++ 项目，以及 docx / pptx / xlsx 办公文档。
 
 ## 2. 界面与工作区
@@ -146,7 +146,8 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 | `TEA_ANTHROPIC_BASE_URL` | Anthropic 端点（默认 `https://api.anthropic.com`） |
 | `TEA_ANTHROPIC_AUTH` | 设为 `bearer` 时 Anthropic 端点改用 `Authorization: Bearer` |
 | `TEA_MODEL` | 未传 `--model` 时的默认模型 |
-| `TEA_CONFIG_DIR` | 用户配置目录（默认 Windows `%APPDATA%\tea`，Linux / macOS `~/.config/tea`） |
+| `TEA_CONFIG_DIR` | Tea 主目录（配置 + 会话记录），默认 `~/.tea`（旧版 `%APPDATA%\tea` 或 `~/.config/tea` 会在首次使用时自动迁移缺失项）；设置后不再读写 `~/.tea` |
+| `TEA_HOME` | 自定义用户主目录（实际使用 `$TEA_HOME/.tea`，主要用于测试 / 隔离）；设置后不做旧目录迁移 |
 | `TEA_BIN` | 桌面端查找 `te` sidecar 的显式路径 |
 | `TEA_TUI_PLAIN` | 设置后强制 `te tui` 走行式回退（非全屏） |
 | `TEA_DAP_ADAPTER` | 调试适配器命令（覆盖按扩展名自动推断） |
@@ -163,7 +164,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 | `te run --task <文本>` | 无头运行单个任务；`--json` 输出 NDJSON 事件；正常结束退出码 0，其他结果 1，出错 2 |
 | `te rpc` | stdin / stdout JSONL RPC 服务（桌面端与 IDE 集成入口） |
 | `te tui` | 交互式终端会话（全屏 TUI；非 TTY 或设置了 `TEA_TUI_PLAIN` 时回退为行式） |
-| `te sessions list / show / fork / rewind / export / search` | 查看、分支、回溯、导出（单文件离线 HTML）与全文搜索会话 |
+| `te sessions list / show / fork / rewind / export / search / delete` | 查看、分支、回溯、导出（单文件离线 HTML）、全文搜索与删除会话 |
 | `te doctor` | 环境探针：版本、配置目录、信任、权限规则、验证计划、LSP、工具链、API Key、沙箱、MCP、hooks |
 | `te models --base-url <URL>` | 列出端点暴露的模型（`--kind openai` 为 OpenAI-compatible，默认；`--kind anthropic` 为 Anthropic） |
 | `te balance` | 查询服务商账户余额（DeepSeek） |
@@ -184,7 +185,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 
 ### 6.3 运行任务、RPC 与 TUI
 
-`te run` 选项：`--provider`、`--model`、`--base-url`、`--task <文本>`（必填）、`--json`、`--events <文件>`（事件日志路径，默认 `.tea/sessions/<id>/events.jsonl`）、`--temperature <浮点>`、`--max-output-tokens <N>`、`--max-steps <N>`（默认 32）、`--step-timeout <秒>`（0 = 不限；不传时不限制）、`--context-window <tokens>`、`--resume <events.jsonl>`、`--policy-mode <full-access / workspace-write / read-only>`（默认 `full-access`）、`--no-verify`、`--no-plan`、`--compact-llm`、`--reasoning-effort <挡位>`、`--cwd <目录>`。
+`te run` 选项：`--provider`、`--model`、`--base-url`、`--task <文本>`（必填）、`--json`、`--events <文件>`（事件日志路径，默认 `~/.tea/projects/<项目键>/sessions/<id>/events.jsonl`；相对路径相对 `--cwd`）、`--temperature <浮点>`、`--max-output-tokens <N>`、`--max-steps <N>`（默认 32）、`--step-timeout <秒>`（0 = 不限；不传时不限制）、`--context-window <tokens>`、`--resume <events.jsonl>`、`--policy-mode <full-access / workspace-write / read-only>`（默认 `full-access`）、`--no-verify`、`--no-plan`、`--compact-llm`、`--reasoning-effort <挡位>`、`--cwd <目录>`。
 
 `te rpc` 选项：`--provider`、`--model`、`--base-url`、`--policy-mode`、`--context-window`、`--max-steps <N>`（默认 128）、`--step-timeout <秒>`（0 = 不限）、`--reasoning-effort <挡位>`、`--no-verify`、`--no-plan`、`--cwd <目录>`、`--resume <会话 id 或 events.jsonl>`。
 
@@ -194,13 +195,14 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 
 ### 6.4 会话、信任与诊断
 
-- `te sessions list [--json]`：列出 `.tea/sessions` 下的会话（会话 id、事件数、最后序号、最后结果、模型、服务商、首条提示）。
+- `te sessions list [--json]`：列出 `~/.tea/projects/<项目键>/sessions` 下的会话（会话 id、事件数、最后序号、最后结果、模型、服务商、首条提示）；旧版 `<工作区>/.tea/sessions` 会话会先尽力迁移到 `~/.tea` 并合并显示（迁移失败则继续就地读取）。
 - `te sessions show <会话> [--json]`：显示会话摘要与各类事件计数；`--json` 逐行输出事件 NDJSON。
-- `te sessions fork <会话> --upto <SEQ>`：在 `--upto` 处（含）分支出新会话。
-- `te sessions rewind <会话> --to <SEQ>`：回溯到 `--to`（含）并创建新分支。
-- `te sessions export <会话> [--out <文件>]`：导出为单文件、离线、自包含的 HTML 会话报告（默认 `.tea/exports/<会话>.html`）。
-- `te sessions search <查询> [--limit 50] [--json]`：在所有会话事件日志中全文搜索。
-- `<会话>` 可以是会话 id、`events.jsonl` 路径或相对路径。
+- `te sessions fork <会话> --upto <SEQ>`：在 `--upto` 处（含）分支出新会话（写入 `~/.tea/projects/<项目键>/sessions/<新 id>/`）。
+- `te sessions rewind <会话> --to <SEQ>`：回溯到 `--to`（含）并创建新分支（写入 `~/.tea`）。
+- `te sessions export <会话> [--out <文件>]`：导出为单文件、离线、自包含的 HTML 会话报告（默认输出到工作区 `.tea/exports/<会话>.html`）。
+- `te sessions search <查询> [--limit 50] [--json]`：在所有会话事件日志（`~/.tea` 与旧版工作区 `.tea/sessions`）中全文搜索。
+- `te sessions delete <会话> [--json]`：删除 `~/.tea/projects/<项目键>/sessions/<会话>` 目录及其中的全部事件日志（若旧版 `<工作区>/.tea/sessions/<会话>` 仍存在也一并删除）；仅接受单个会话 id（不含路径分隔符，不能是 `.` / `..` 或以 `.` 开头）；`--json` 输出 `{"ok": true, "session": "<id>", "deleted": "<path>"}`。
+- `<会话>` 可以是会话 id、`events.jsonl` 路径或相对路径；按 id 解析时先查 `~/.tea/projects/<项目键>/sessions/<id>`，再查旧版 `<工作区>/.tea/sessions/<id>` 并在首次访问时迁移到 `~/.tea`（`delete` 只接受会话 id）。
 - `te doctor`：输出配置目录、是否信任、生效的 provider / model / policy_mode、权限规则与持久授权、verify 命令、角色模型、LSP 与工具链可用性、各 API Key 是否已设置、沙箱后端、MCP 服务器与 hooks 等。
 - `te trust status`、`te trust allow [PATH]`、`te trust revoke [PATH]`：管理受信任工作区列表。
 - `te approvals list [--json] [--all]`、`te approvals revoke <编号>`、`te approvals clear`：管理持久授权。
@@ -228,7 +230,7 @@ te run --provider openai-compatible --base-url http://127.0.0.1:8000 --policy-mo
 te run --provider mock --task "hello"
 
 # 继续上次的会话（te run 的 --resume 接收 events.jsonl 路径）
-te run --provider deepseek --resume .tea/sessions/ses_abc123/events.jsonl --task "继续修复"
+te run --provider deepseek --resume ~/.tea/projects/tea-a1b2c3d4/sessions/ses_abc123/events.jsonl --task "继续修复"
 
 # 交互式终端 / 恢复已有会话
 te tui --provider deepseek
@@ -244,6 +246,7 @@ te sessions show ses_abc123
 te sessions fork ses_abc123 --upto 12
 te sessions export ses_abc123 --out report.html
 te sessions search "测试失败" --limit 20
+te sessions delete ses_abc123
 
 # 模型列表、余额、信任与调试
 te models --base-url https://api.deepseek.com
@@ -259,9 +262,13 @@ te run --help
 
 ### 6.6 配置文件与目录
 
-- **用户配置**：Windows `%APPDATA%\tea\config.toml`，Linux / macOS `~/.config/tea/config.toml`，可用 `TEA_CONFIG_DIR` 覆盖。包含 provider、model、角色模型（planner / verifier / summarizer / subagent）、`[[permissions]]`、`[[mcp.servers]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等。
-- **桌面端设置**（主题、语言、服务商 profile、新会话默认值、提示词、调试断点与监视表达式等）保存在同一配置目录的 `native-ui.json` 中。
-- **工作区**：`.tea/config.toml`（信任后生效）、`.tea/sessions/<id>/events.jsonl`、`.tea/artifacts`、`.tea/exports`、`.tea/attachments`、`.tea/MEMORY.md`、`.tea/skills/`。
+- **Tea 主目录 `~/.tea`**：与 `~/.claude`、`~/.codex` 同级的用户目录（Windows `C:\Users\<用户名>\.tea`，Linux / macOS `$HOME/.tea`），可用 `TEA_CONFIG_DIR` 直接覆盖整个目录，或设置 `TEA_HOME` 使用 `$TEA_HOME/.tea`（测试 / 隔离用）。目录内容：
+  - `config.toml`：用户配置（provider、model、角色模型 planner / verifier / summarizer / subagent、`[[permissions]]`、`[[mcp.servers]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等）。
+  - `native-ui.json`：桌面端设置（主题、语言、服务商 profile、新会话默认值、提示词、调试断点与监视表达式等）。
+  - `providers.json`、`approvals.toml`（持久「总是允许」授权）、`skills/`、`plugins/`、`sources/`（技能 / 插件仓库）、`native-drafts/`（编辑器草稿）等。
+  - `projects/<项目键>/project.json`：记录该键对应的规范化工作区绝对路径与键名；`projects/<项目键>/sessions/<会话 id>/events.jsonl`：该工作区的全部会话事件日志。项目键由工作区文件夹名（清洗为小写字母、数字、`-`、`_`，最多 40 字符）与规范化路径（canonical、斜杠分隔、Windows 下小写）的 8 位十六进制稳定 FNV-1a 哈希组成，例如 `tea-a1b2c3d4`。
+- **旧目录迁移**：首次使用 `~/.tea` 时，会把旧版配置目录（Windows `%APPDATA%\tea`，Linux / macOS `$XDG_CONFIG_HOME/tea` 或 `~/.config/tea`）中缺失的文件 / 子目录一次性复制到 `~/.tea`（不覆盖 `~/.tea` 已有文件，不删除旧目录；设置 `TEA_CONFIG_DIR` / `TEA_HOME` 时不迁移）。旧版会话 `<工作区>/.tea/sessions/<id>` 仍可列出、查看、搜索与 resume，并在首次访问时尽力迁移到 `~/.tea/projects/<项目键>/sessions/`（复制成功后清理旧目录；工作区只读或迁移失败时退回读取旧路径）。
+- **工作区 `.tea`**（按项目保留，不随会话迁移）：`.tea/config.toml`（信任后生效）、`.tea/artifacts`、`.tea/exports`（`te sessions export` 默认输出目录）、`.tea/attachments`、`.tea/MEMORY.md`、`.tea/skills/`、`.tea/orchestrator.json`、`.tea/worktrees/`。
 - **sidecar 查找顺序**（桌面端）：`TEA_BIN` → 桌面程序同目录下的 `te`（或 `te-<triple>`）→ 构建目录 `target/debug/te` 或 `target/release/te` → `PATH`。
 
 <!-- lang:en -->
@@ -274,7 +281,7 @@ Tea is a pure-Rust coding and office agent harness plus a native desktop IDE (`t
 - **Agent harness (`te` CLI / sidecar)** — context engineering (layered system prompt, automatic / manual compaction, model-managed context), tool dispatch (file read/write, patches, shell, search, web_fetch, Office documents, subagents, …), permission approvals, a verify-on-stop gate, isolation (sandbox, taint protection) and an append-only event log.
 - **Desktop app (`tea-native`)** — a native GUI that drives the `te rpc` sidecar over JSONL RPC: chat, file editor, global search, Source Control, Items / Tasks orchestration, Skills / Plugins / Memory, a separate debug window and an external terminal.
 - **Providers** — DeepSeek (default; `deepseek-flash` / `deepseek-v4-pro`), Anthropic Messages API, any OpenAI-compatible endpoint; the CLI also has an offline `mock` provider (tests and demos only, not offered in the desktop app).
-- **Sessions** — each session appends events to `.tea/sessions/<session id>/events.jsonl`; artifacts go to `.tea/artifacts`. Sessions can be resumed, forked, rewound and exported.
+- **Sessions** — Tea's home is `~/.tea` in your user folder (same location as `~/.claude` and `~/.codex`; Windows `C:\Users\<name>\.tea`), holding configuration files and chat history. Each workspace's session events append to `~/.tea/projects/<project-key>/sessions/<session id>/events.jsonl` (project key = sanitized workspace folder name + 8-hex path hash, e.g. `tea-a1b2c3d4`); artifacts still go to workspace `.tea/artifacts`. Sessions can be resumed, forked, rewound, exported and deleted; legacy `<workspace>/.tea/sessions/` logs stay visible and are migrated automatically on first access.
 - **Targets** — Rust / Python / C / C++ projects and docx / pptx / xlsx office documents.
 
 ## 2. Interface and workspaces
@@ -398,7 +405,8 @@ Notes:
 | `TEA_ANTHROPIC_BASE_URL` | Anthropic endpoint (default `https://api.anthropic.com`) |
 | `TEA_ANTHROPIC_AUTH` | Set to `bearer` to use `Authorization: Bearer` for Anthropic endpoints |
 | `TEA_MODEL` | Default model when `--model` is not passed |
-| `TEA_CONFIG_DIR` | User config directory (default Windows `%APPDATA%\tea`, Linux / macOS `~/.config/tea`) |
+| `TEA_CONFIG_DIR` | Tea home directory (config + session logs), default `~/.tea` (legacy `%APPDATA%\tea` or `~/.config/tea` missing entries are migrated on first use); when set, `~/.tea` is not read or written |
+| `TEA_HOME` | Custom user home directory whose `.tea` subfolder is used (`$TEA_HOME/.tea`, for tests / isolation); disables legacy migration |
 | `TEA_BIN` | Explicit path the desktop app uses to find the `te` sidecar |
 | `TEA_TUI_PLAIN` | When set, forces `te tui` to use the line-oriented fallback |
 | `TEA_DAP_ADAPTER` | Debug adapter command (overrides extension-based detection) |
@@ -415,7 +423,7 @@ Default models: DeepSeek `deepseek-flash`, Anthropic `claude-sonnet-4-5`, mock `
 | `te run --task <TEXT>` | Run one task headless; `--json` prints NDJSON events; exit code 0 when finished, 1 for other outcomes, 2 on errors |
 | `te rpc` | JSONL RPC server on stdin / stdout (the entry point for the desktop app and IDE integrations) |
 | `te tui` | Interactive terminal session (full-screen TUI; line-oriented fallback when not a TTY or when `TEA_TUI_PLAIN` is set) |
-| `te sessions list / show / fork / rewind / export / search` | Inspect, branch, rewind, export (single-file offline HTML) and full-text search sessions |
+| `te sessions list / show / fork / rewind / export / search / delete` | Inspect, branch, rewind, export (single-file offline HTML), full-text search and delete sessions |
 | `te doctor` | Environment probe: version, config dir, trust, permission rules, verify plan, LSP, toolchain, API keys, sandbox, MCP, hooks |
 | `te models --base-url <URL>` | List models an endpoint exposes (`--kind openai` is OpenAI-compatible, the default; `--kind anthropic` is Anthropic) |
 | `te balance` | Query the provider account balance (DeepSeek) |
@@ -436,7 +444,7 @@ Most commands accept `--cwd <DIR>` (default: current directory; for `sessions`, 
 
 ### 6.3 Running tasks, RPC and TUI
 
-`te run` options: `--provider`, `--model`, `--base-url`, `--task <TEXT>` (required), `--json`, `--events <FILE>` (event log path; default `.tea/sessions/<id>/events.jsonl`), `--temperature <FLOAT>`, `--max-output-tokens <N>`, `--max-steps <N>` (default 32), `--step-timeout <SECS>` (0 = no limit; no limit when omitted), `--context-window <TOKENS>`, `--resume <events.jsonl>`, `--policy-mode <full-access / workspace-write / read-only>` (default `full-access`), `--no-verify`, `--no-plan`, `--compact-llm`, `--reasoning-effort <LEVEL>`, `--cwd <DIR>`.
+`te run` options: `--provider`, `--model`, `--base-url`, `--task <TEXT>` (required), `--json`, `--events <FILE>` (event log path; default `~/.tea/projects/<project-key>/sessions/<id>/events.jsonl`; relative paths resolve against `--cwd`), `--temperature <FLOAT>`, `--max-output-tokens <N>`, `--max-steps <N>` (default 32), `--step-timeout <SECS>` (0 = no limit; no limit when omitted), `--context-window <TOKENS>`, `--resume <events.jsonl>`, `--policy-mode <full-access / workspace-write / read-only>` (default `full-access`), `--no-verify`, `--no-plan`, `--compact-llm`, `--reasoning-effort <LEVEL>`, `--cwd <DIR>`.
 
 `te rpc` options: `--provider`, `--model`, `--base-url`, `--policy-mode`, `--context-window`, `--max-steps <N>` (default 128), `--step-timeout <SECS>` (0 = no limit), `--reasoning-effort <LEVEL>`, `--no-verify`, `--no-plan`, `--cwd <DIR>`, `--resume <SESSION ID OR events.jsonl>`.
 
@@ -446,13 +454,14 @@ Most commands accept `--cwd <DIR>` (default: current directory; for `sessions`, 
 
 ### 6.4 Sessions, trust and diagnostics
 
-- `te sessions list [--json]`: list the sessions under `.tea/sessions` (session id, event count, last seq, last outcome, model, provider, first prompt).
+- `te sessions list [--json]`: list the sessions under `~/.tea/projects/<project-key>/sessions` (session id, event count, last seq, last outcome, model, provider, first prompt); legacy `<workspace>/.tea/sessions` sessions are migrated best-effort into `~/.tea` and merged (if migration fails they remain readable in place).
 - `te sessions show <SESSION> [--json]`: session summary and event counts per kind; `--json` prints the events as NDJSON lines.
-- `te sessions fork <SESSION> --upto <SEQ>`: create a new branch up to and including `--upto`.
-- `te sessions rewind <SESSION> --to <SEQ>`: create a new branch keeping events up to and including `--to`.
-- `te sessions export <SESSION> [--out <FILE>]`: export a single-file, offline, self-contained HTML session report (default `.tea/exports/<SESSION>.html`).
-- `te sessions search <QUERY> [--limit 50] [--json]`: full-text search across all session event logs.
-- `<SESSION>` may be a session id, a path to `events.jsonl`, or a relative path.
+- `te sessions fork <SESSION> --upto <SEQ>`: create a new branch up to and including `--upto` (written under `~/.tea/projects/<project-key>/sessions/<new id>/`).
+- `te sessions rewind <SESSION> --to <SEQ>`: create a new branch keeping events up to and including `--to` (written under `~/.tea`).
+- `te sessions export <SESSION> [--out <FILE>]`: export a single-file, offline, self-contained HTML session report (default output: workspace `.tea/exports/<SESSION>.html`).
+- `te sessions search <QUERY> [--limit 50] [--json]`: full-text search across all session event logs (`~/.tea` and legacy workspace `.tea/sessions`).
+- `te sessions delete <SESSION> [--json]`: delete the `~/.tea/projects/<project-key>/sessions/<SESSION>` directory and all of its events (a legacy `<workspace>/.tea/sessions/<SESSION>` copy is removed too when present); accepts only a single session id (no path separators, not `.` / `..`, must not start with `.`); `--json` prints `{"ok": true, "session": "<id>", "deleted": "<path>"}`.
+- `<SESSION>` may be a session id, a path to `events.jsonl`, or a relative path; ids resolve in `~/.tea/projects/<project-key>/sessions/<id>` first, then legacy `<workspace>/.tea/sessions/<id>` (migrated into `~/.tea` on first access; `delete` accepts only a session id).
 - `te doctor`: prints the config dir, trust state, effective provider / model / policy_mode, permission rules and persisted grants, verify commands, role models, LSP and toolchain availability, whether each API key is set, the sandbox backend, MCP servers and hooks.
 - `te trust status`, `te trust allow [PATH]`, `te trust revoke [PATH]`: manage the trusted workspace list.
 - `te approvals list [--json] [--all]`, `te approvals revoke <INDEX>`, `te approvals clear`: manage persisted grants.
@@ -480,7 +489,7 @@ te run --provider openai-compatible --base-url http://127.0.0.1:8000 --policy-mo
 te run --provider mock --task "hello"
 
 # Continue a previous session (te run --resume takes an events.jsonl path)
-te run --provider deepseek --resume .tea/sessions/ses_abc123/events.jsonl --task "Continue the fix"
+te run --provider deepseek --resume ~/.tea/projects/tea-a1b2c3d4/sessions/ses_abc123/events.jsonl --task "Continue the fix"
 
 # Interactive terminal / resume a session
 te tui --provider deepseek
@@ -496,6 +505,7 @@ te sessions show ses_abc123
 te sessions fork ses_abc123 --upto 12
 te sessions export ses_abc123 --out report.html
 te sessions search "failing test" --limit 20
+te sessions delete ses_abc123
 
 # Models, balance, trust and debugging
 te models --base-url https://api.deepseek.com
@@ -511,7 +521,11 @@ te run --help
 
 ### 6.6 Config files and directories
 
-- **User config**: Windows `%APPDATA%\tea\config.toml`, Linux / macOS `~/.config/tea/config.toml`, overridable with `TEA_CONFIG_DIR`. It holds provider, model, role models (planner / verifier / summarizer / subagent), `[[permissions]]`, `[[mcp.servers]]`, `[[hooks]]`, `[subagent]`, `[verify]`, and more.
-- **Desktop settings** (theme, language, provider profiles, new-session defaults, prompts, debug breakpoints and watch expressions, …) live in `native-ui.json` in the same config directory.
-- **Workspace**: `.tea/config.toml` (effective once trusted), `.tea/sessions/<id>/events.jsonl`, `.tea/artifacts`, `.tea/exports`, `.tea/attachments`, `.tea/MEMORY.md`, `.tea/skills/`.
+- **Tea home `~/.tea`** — a user-folder directory next to `~/.claude` and `~/.codex` (Windows `C:\Users\<name>\.tea`, Linux / macOS `$HOME/.tea`). Override the whole directory with `TEA_CONFIG_DIR`, or set `TEA_HOME` to use `$TEA_HOME/.tea` (tests / isolation). Contents:
+  - `config.toml` — user config (provider, model, role models planner / verifier / summarizer / subagent, `[[permissions]]`, `[[mcp.servers]]`, `[[hooks]]`, `[subagent]`, `[verify]`, …).
+  - `native-ui.json` — desktop settings (theme, language, provider profiles, new-session defaults, prompts, debug breakpoints and watch expressions, …).
+  - `providers.json`, `approvals.toml` (persisted "always allow" grants), `skills/`, `plugins/`, `sources/` (skill / plugin repositories), `native-drafts/` (editor drafts), ….
+  - `projects/<project-key>/project.json` (normalized absolute workspace path + key) and `projects/<project-key>/sessions/<session id>/events.jsonl` (all session event logs for that workspace). The project key is the workspace folder name (sanitized to lowercase letters, digits, `-`, `_`, at most 40 chars) plus 8 hex digits of a stable FNV-1a hash of the normalized path (canonical, slash-separated, lowercased on Windows), e.g. `tea-a1b2c3d4`.
+- **Legacy migration**: the first time `~/.tea` is used, missing files / subdirectories from the legacy config directory (Windows `%APPDATA%\tea`; Linux / macOS `$XDG_CONFIG_HOME/tea` or `~/.config/tea`) are copied once into `~/.tea` (existing `~/.tea` files are never overwritten and the legacy directory is kept; skipped when `TEA_CONFIG_DIR` / `TEA_HOME` is set). Legacy sessions `<workspace>/.tea/sessions/<id>` stay listable, viewable, searchable and resumable, and are migrated best-effort into `~/.tea/projects/<project-key>/sessions/` on first access (the legacy directory is removed after a complete copy; if the workspace or home is read-only the legacy path keeps being read).
+- **Workspace `.tea`** (kept per project, not moved with sessions): `.tea/config.toml` (effective once trusted), `.tea/artifacts`, `.tea/exports` (default output of `te sessions export`), `.tea/attachments`, `.tea/MEMORY.md`, `.tea/skills/`, `.tea/orchestrator.json`, `.tea/worktrees/`.
 - **Sidecar lookup order** (desktop): `TEA_BIN` → `te` (or `te-<triple>`) next to the desktop executable → `target/debug/te` or `target/release/te` → `PATH`.

@@ -482,14 +482,12 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
     let events_path = match &resumed_path {
         Some(p) => p.clone(),
-        None => {
-            let events_rel = args.events.clone().unwrap_or_else(|| PathBuf::from(".tea/sessions").join(&session_id).join("events.jsonl"));
-            if events_rel.is_absolute() {
-                events_rel
-            } else {
-                cwd.join(events_rel)
-            }
-        }
+        None => match &args.events {
+            Some(rel) if rel.is_absolute() => rel.clone(),
+            Some(rel) => cwd.join(rel),
+            // Default: `~/.tea/projects/<project-key>/sessions/<id>/events.jsonl`.
+            None => tea_workspace::sessions::new_session_events_path(&cwd, &session_id),
+        },
     };
     let (log, history) = match &resumed_path {
         Some(path) => {
@@ -639,7 +637,7 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     let provider = cfg.build_provider()?;
     let policy_mode = parse_policy_mode(args.policy_mode.clone().or_else(|| eff.config.policy_mode.clone()).as_deref())?;
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-    let events_path = cwd.join(".tea/sessions").join(&session_id).join("events.jsonl");
+    let events_path = tea_workspace::sessions::new_session_events_path(&cwd, &session_id);
     let log = match &args.resume {
         Some(session) => {
             let path = resolve_session_path(&cwd, session)?;
@@ -738,6 +736,7 @@ pub enum SessionsAction {
     Fork { session: String, upto: u64, json: bool },
     Rewind { session: String, to: u64, json: bool },
     Export { session: String, out: Option<PathBuf>, json: bool },
+    Delete { session: String, json: bool },
 }
 
 pub struct SessionsArgs {
@@ -757,11 +756,13 @@ pub(crate) fn resolve_session_path(cwd: &std::path::Path, session: &str) -> anyh
         }
         anyhow::bail!("session file not found: {}", cand.display());
     }
-    let cand = cwd.join(".tea/sessions").join(session).join("events.jsonl");
-    if cand.is_file() {
-        Ok(cand)
-    } else {
-        anyhow::bail!("session `{session}` not found under {}", cwd.join(".tea/sessions").display())
+    match tea_workspace::sessions::resolve_session_path(cwd, session) {
+        Some(path) => Ok(path),
+        None => anyhow::bail!(
+            "session `{session}` not found under {} (or legacy {})",
+            tea_workspace::sessions::sessions_root(cwd).display(),
+            tea_workspace::sessions::legacy_sessions_root(cwd).display()
+        ),
     }
 }
 
@@ -775,22 +776,12 @@ pub struct TaintArgs {
     pub cwd: Option<PathBuf>,
 }
 
-/// Most recently modified `events.jsonl` under `<cwd>/.tea/sessions`.
+/// Most recently modified `events.jsonl` for this workspace in the Tea home
+/// (`~/.tea/projects/<project-key>/sessions/...`), migrating legacy
+/// `<cwd>/.tea/sessions` sessions best-effort first.
 fn latest_session_events(cwd: &std::path::Path) -> anyhow::Result<PathBuf> {
-    let root = cwd.join(".tea/sessions");
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        for entry in rd.flatten() {
-            let path = entry.path().join("events.jsonl");
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let t = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
-                    best = Some((t, path));
-                }
-            }
-        }
-    }
-    best.map(|(_, p)| p).ok_or_else(|| anyhow::anyhow!("no sessions found under {}", root.display()))
+    tea_workspace::sessions::most_recent_session(cwd)
+        .ok_or_else(|| anyhow::anyhow!("no sessions found under {}", tea_workspace::sessions::sessions_root(cwd).display()))
 }
 
 /// Taint state derived from the event log: the LAST `taint/raised` or
@@ -894,9 +885,10 @@ fn branch_session(cwd: &std::path::Path, session: &str, upto: u64, label: &str, 
     let log = EventLog::replay(&path)?;
     let new_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
     let forked = tea_session::fork_events(log.events(), upto, &new_id);
-    let out_dir = cwd.join(".tea/sessions").join(&new_id);
-    std::fs::create_dir_all(&out_dir)?;
-    let out_path = out_dir.join("events.jsonl");
+    let out_path = tea_workspace::sessions::new_session_events_path(cwd, &new_id);
+    if let Some(out_dir) = out_path.parent() {
+        std::fs::create_dir_all(out_dir)?;
+    }
     let mut content = String::new();
     for ev in &forked {
         content.push_str(&serde_json::to_string(ev)?);
@@ -922,7 +914,7 @@ fn branch_session(cwd: &std::path::Path, session: &str, upto: u64, label: &str, 
     Ok(0)
 }
 
-/// `te sessions list|show|fork|rewind`.
+/// `te sessions list|show|fork|rewind|export|search|delete`.
 pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
     let cwd = match args.cwd {
         Some(c) => c,
@@ -930,59 +922,60 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
     };
     match args.cmd {
         SessionsAction::List { json } => {
-            let root = cwd.join(".tea/sessions");
+            // Consolidate legacy `<workspace>/.tea/sessions` into the Tea home
+            // (best effort; sessions that could not be moved stay visible).
+            let _ = tea_workspace::sessions::migrate_legacy_sessions(&cwd);
+            let entries = tea_workspace::sessions::list_session_dirs(&cwd);
             let mut rows: Vec<serde_json::Value> = Vec::new();
-            if let Ok(rd) = std::fs::read_dir(&root) {
-                for e in rd.flatten() {
-                    let f = e.path().join("events.jsonl");
-                    if !f.is_file() {
-                        continue;
-                    }
-                    let events = match EventLog::replay(&f) {
-                        Ok(l) => l.events().to_vec(),
-                        Err(_) => Vec::new(),
-                    };
-                    let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
-                    let outcome = events
-                        .iter()
-                        .rev()
-                        .find(|e| e.kind == "turn/ended")
-                        .map(|e| e.data.get("outcome").and_then(|v| v.as_str()).unwrap_or("?").to_string())
-                        .unwrap_or_else(|| "-".to_string());
-                    let created = events.iter().find(|e| e.kind == "session/created").or_else(|| events.first());
-                    let created_ts = created.map(|e| e.ts.clone()).unwrap_or_default();
-                    let mut model = String::new();
-                    let mut provider = String::new();
-                    for ev in &events {
-                        if ev.kind == "session/created" || ev.kind == "session/resumed" {
-                            if let Some(m) = ev.data.get("model").and_then(|v| v.as_str()) {
-                                model = m.to_string();
-                            }
-                            if let Some(p) = ev.data.get("provider").and_then(|v| v.as_str()) {
-                                provider = p.to_string();
-                            }
+            for e in entries {
+                let f = e.events;
+                if !f.is_file() {
+                    continue;
+                }
+                let events = match EventLog::replay(&f) {
+                    Ok(l) => l.events().to_vec(),
+                    Err(_) => Vec::new(),
+                };
+                let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+                let outcome = events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == "turn/ended")
+                    .map(|e| e.data.get("outcome").and_then(|v| v.as_str()).unwrap_or("?").to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let created = events.iter().find(|e| e.kind == "session/created").or_else(|| events.first());
+                let created_ts = created.map(|e| e.ts.clone()).unwrap_or_default();
+                let mut model = String::new();
+                let mut provider = String::new();
+                for ev in &events {
+                    if ev.kind == "session/created" || ev.kind == "session/resumed" {
+                        if let Some(m) = ev.data.get("model").and_then(|v| v.as_str()) {
+                            model = m.to_string();
+                        }
+                        if let Some(p) = ev.data.get("provider").and_then(|v| v.as_str()) {
+                            provider = p.to_string();
                         }
                     }
-                    let first_user = events
-                        .iter()
-                        .find(|e| e.kind == "message/user")
-                        .and_then(|e| e.data.get("content").and_then(|v| v.as_str()))
-                        .map(|s| {
-                            let t: String = s.chars().take(120).collect();
-                            t
-                        })
-                        .unwrap_or_default();
-                    rows.push(serde_json::json!({
-                        "session": e.file_name().to_string_lossy().to_string(),
-                        "events": events.len(),
-                        "last_seq": last_seq,
-                        "last_outcome": outcome,
-                        "created_at": created_ts,
-                        "model": model,
-                        "provider": provider,
-                        "first_prompt": first_user,
-                    }));
                 }
+                let first_user = events
+                    .iter()
+                    .find(|e| e.kind == "message/user")
+                    .and_then(|e| e.data.get("content").and_then(|v| v.as_str()))
+                    .map(|s| {
+                        let t: String = s.chars().take(120).collect();
+                        t
+                    })
+                    .unwrap_or_default();
+                rows.push(serde_json::json!({
+                    "session": e.id,
+                    "events": events.len(),
+                    "last_seq": last_seq,
+                    "last_outcome": outcome,
+                    "created_at": created_ts,
+                    "model": model,
+                    "provider": provider,
+                    "first_prompt": first_user,
+                }));
             }
             rows.sort_by(|a, b| {
                 let ka = a["session"].as_str().unwrap_or("");
@@ -1054,6 +1047,23 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                 );
             } else {
                 println!("exported session {} ({} events) -> {} ({} bytes)", log.session_id, log.events().len(), out_path.display(), html.len());
+            }
+            Ok(0)
+        }
+        SessionsAction::Delete { session, json } => {
+            let deleted = tea_workspace::sessions::delete_session(&cwd, &session).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "session": session,
+                        "deleted": deleted.display().to_string(),
+                    })
+                );
+            } else {
+                println!("deleted session {session}");
+                println!("path: {}", deleted.display());
             }
             Ok(0)
         }
@@ -1280,7 +1290,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     let rules = build_policy_rules(&cwd, &config_dir, &eff);
     let policy = Arc::new(tea_policy::PolicyEngine::new(&cwd, policy_mode, rules));
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-    let events_path = cwd.join(".tea/sessions").join(&session_id).join("events.jsonl");
+    let events_path = tea_workspace::sessions::new_session_events_path(&cwd, &session_id);
     let (log, has_history) = match &args.resume {
         Some(session) => {
             let path = resolve_session_path(&cwd, session)?;
@@ -1869,6 +1879,7 @@ pub fn doctor() -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn policy_rules_merge_user_config_trusted_project_and_exact_grants() {
@@ -2318,5 +2329,118 @@ mod tests {
         assert!(!cfg_summary.contains("cfg-secret"), "diagnostics must never print env values: {cfg_summary}");
         assert_eq!(mcp_env_cwd_summary(&Default::default(), false, &[], None), " [env: baseline only]");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    #[test]
+    fn sessions_delete_removes_session_and_errors_on_missing_or_traversal() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tea_cli_sessions_delete_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        // Isolate the Tea home so nothing touches the real `~/.tea`.
+        std::env::set_var("TEA_CONFIG_DIR", &cfg);
+        let new_root = tea_workspace::sessions::sessions_root_in(&cfg, &ws);
+        let legacy_root = tea_workspace::sessions::legacy_sessions_root(&ws);
+        assert_ne!(new_root, legacy_root);
+        assert!(new_root.ends_with("sessions"));
+
+        for sid in ["ses_keep", "ses_del_json", "ses_del_text"] {
+            let dir = new_root.join(sid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("events.jsonl"), "{}\n").unwrap();
+        }
+        std::fs::create_dir_all(new_root.join("ses_del_json/nested")).unwrap();
+        std::fs::write(new_root.join("ses_del_json/nested/artifact.txt"), "x").unwrap();
+        // A legacy-only session and a stale legacy duplicate.
+        for sid in ["ses_del_legacy", "ses_keep"] {
+            let dir = legacy_root.join(sid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("events.jsonl"), "{}\n").unwrap();
+        }
+
+        // JSON mode: removes the directory tree from the Tea home and keeps other sessions.
+        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_del_json".to_string(), json: true }, cwd: Some(ws.clone()) }).unwrap();
+        assert_eq!(code, 0);
+        assert!(!new_root.join("ses_del_json").exists(), "delete must remove the session directory");
+        assert!(new_root.join("ses_keep/events.jsonl").is_file(), "other sessions stay intact");
+
+        // Human mode also succeeds.
+        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_del_text".to_string(), json: false }, cwd: Some(ws.clone()) }).unwrap();
+        assert_eq!(code, 0);
+        assert!(!new_root.join("ses_del_text").exists());
+
+        // Legacy fallback: deletes the session from `<workspace>/.tea/sessions`.
+        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_del_legacy".to_string(), json: true }, cwd: Some(ws.clone()) }).unwrap();
+        assert_eq!(code, 0);
+        assert!(!legacy_root.join("ses_del_legacy").exists(), "legacy-only session must be deleted too");
+
+        // Deleting a new-root session also clears a stale legacy duplicate.
+        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_keep".to_string(), json: true }, cwd: Some(ws.clone()) }).unwrap();
+        assert_eq!(code, 0);
+        assert!(!new_root.join("ses_keep").exists());
+        assert!(!legacy_root.join("ses_keep").exists(), "stale legacy duplicate must not resurface");
+        for dir in [&new_root, &legacy_root] {
+            let dir = dir.join("ses_keep");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("events.jsonl"), "{}\n").unwrap();
+        }
+
+        // Missing and traversal ids surface as errors (main exits non-zero).
+        let missing = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_missing".to_string(), json: false }, cwd: Some(ws.clone()) });
+        assert!(missing.is_err());
+        let traversal =
+            sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "../sessions/ses_keep".to_string(), json: true }, cwd: Some(ws.clone()) });
+        assert!(traversal.is_err());
+        assert!(new_root.join("ses_keep/events.jsonl").is_file(), "failed deletes must not touch files");
+        let _ = std::fs::remove_dir_all(&root);
+        std::env::remove_var("TEA_CONFIG_DIR");
+    }
+
+    #[test]
+    fn resolve_session_path_reads_new_root_migrates_legacy_and_honors_explicit_paths() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tea_cli_sessions_resolve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::env::set_var("TEA_CONFIG_DIR", &cfg);
+        let new_root = tea_workspace::sessions::sessions_root_in(&cfg, &ws);
+        let legacy_root = tea_workspace::sessions::legacy_sessions_root(&ws);
+
+        // New-root session.
+        let new_events = new_root.join("ses_new").join("events.jsonl");
+        std::fs::create_dir_all(new_events.parent().unwrap()).unwrap();
+        std::fs::write(&new_events, "{}\n").unwrap();
+        assert_eq!(resolve_session_path(&ws, "ses_new").unwrap(), new_events);
+
+        // Legacy-only session resolves and is migrated into the Tea home.
+        let legacy_dir = legacy_root.join("ses_legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("events.jsonl"), "{}\n").unwrap();
+        let resolved = resolve_session_path(&ws, "ses_legacy").unwrap();
+        assert_eq!(resolved, new_root.join("ses_legacy").join("events.jsonl"));
+        assert!(resolved.is_file());
+        assert!(!legacy_dir.exists(), "legacy session directory is moved to the home");
+
+        // Explicit events.jsonl path (absolute or relative to cwd) still works.
+        let explicit = root.join("explicit.jsonl");
+        std::fs::write(&explicit, "{}\n").unwrap();
+        assert_eq!(resolve_session_path(&ws, explicit.to_str().unwrap()).unwrap(), explicit);
+        let rel = ws.join("sub/events.jsonl");
+        std::fs::create_dir_all(rel.parent().unwrap()).unwrap();
+        std::fs::write(&rel, "{}\n").unwrap();
+        assert_eq!(resolve_session_path(&ws, "sub/events.jsonl").unwrap(), rel);
+
+        let err = resolve_session_path(&ws, "ses_missing").unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+        std::env::remove_var("TEA_CONFIG_DIR");
     }
 }

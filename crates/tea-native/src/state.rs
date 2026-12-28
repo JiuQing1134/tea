@@ -484,6 +484,11 @@ impl ChatState {
             }
             "turn/started" => {
                 self.busy = true;
+                // Keep the last `get_state` snapshot in sync so `is_busy()` (which also
+                // reads `session.active_turn`) never stays latched after the turn ends.
+                if let Some(s) = self.session.as_mut().and_then(|v| v.as_object_mut()) {
+                    s.insert("active_turn".into(), Value::Bool(true));
+                }
                 self.turn_seq = seq;
                 self.step = 0;
                 self.outcome = None;
@@ -730,6 +735,9 @@ impl ChatState {
             }
             "turn/ended" => {
                 self.busy = false;
+                if let Some(s) = self.session.as_mut().and_then(|v| v.as_object_mut()) {
+                    s.insert("active_turn".into(), Value::Bool(false));
+                }
                 self.stream.clear();
                 self.pending_approvals.clear();
                 self.outcome = Some(json!({

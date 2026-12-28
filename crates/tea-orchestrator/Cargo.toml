@@ -11,6 +11,7 @@ tea-core = { path = "../tea-core" }
 tea-tools = { path = "../tea-tools" }
 tea-policy = { path = "../tea-policy" }
 tea-session = { path = "../tea-session" }
+tea-workspace = { path = "../tea-workspace" }
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true

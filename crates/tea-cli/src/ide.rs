@@ -121,10 +121,13 @@ pub fn search(a: SearchCli) -> anyhow::Result<i32> {
     }
 }
 
-/// `te sessions search <query>`: full-text search across all session event
-/// logs under `<workspace>/.tea/sessions/*/events.jsonl`.
+/// `te sessions search <query>`: full-text search across session event logs
+/// in the Tea home (`~/.tea/projects/<project-key>/sessions/*/events.jsonl`)
+/// and legacy `<workspace>/.tea/sessions/*/events.jsonl`.
 pub fn sessions_search(cwd: Option<PathBuf>, query: &str, limit: usize, json: bool) -> anyhow::Result<i32> {
     let cwd = workspace_dir(cwd)?;
+    // Consolidate legacy workspace sessions into the Tea home (best effort).
+    let _ = tea_workspace::sessions::migrate_legacy_sessions(&cwd);
     let hits = tea_workspace::sessions::search_sessions(&cwd, query, limit);
     if json {
         println!("{}", serde_json::json!({"hits": hits}));

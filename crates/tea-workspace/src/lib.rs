@@ -18,27 +18,13 @@ pub fn home_dir() -> Option<PathBuf> {
     tea_context::prompt::default_home_dir()
 }
 
-/// Config directory used for installed skills/plugins. Same resolution order
-/// as `tea_config::default_config_dir` (kept local so this crate stays
-/// lightweight for the desktop host).
+/// The user's Tea home directory (`~/.tea`, like `~/.claude` / `~/.codex`),
+/// holding `config.toml`, `providers.json`, `native-ui.json`,
+/// `approvals.toml`, `skills/`, `plugins/`, `sources/` and `projects/` (session
+/// logs). Delegates to [`tea_config::default_config_dir`] so every crate
+/// resolves (and migrates the legacy config dir) identically.
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("TEA_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("tea");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("tea");
-        }
-    }
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config").join("tea")
+    tea_config::default_config_dir()
 }
 
 /// Validate a skill / plugin identifier (`[a-z0-9][a-z0-9_-]*`, max 64 chars).

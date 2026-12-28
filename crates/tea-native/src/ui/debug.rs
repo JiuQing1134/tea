@@ -6,7 +6,7 @@
 //! worker thread in `crate::debug`; this module only reads JSON snapshots from
 //! `NativeApp::debug_state` and sends requests through `NativeApp::debug_*`.
 
-use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, Ui};
 
 use crate::app::NativeApp;
 use crate::i18n::t;
@@ -61,7 +61,10 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             ui.spinner();
         }
         if let Some(p) = st.get("program").and_then(|v| v.as_str()) {
-            ui.label(RichText::new(crate::ui::truncate(&file_name(p), 18)).size(11.0).color(pal.muted));
+            // Truncate by measured width to the room left beside the pill/spinner.
+            let prog = file_name(p);
+            let prog_show = crate::ui::truncate_width(ui.painter(), &prog, FontId::proportional(11.0), (ui.available_width() - 4.0).max(40.0));
+            ui.label(RichText::new(prog_show).size(11.0).color(pal.muted));
         }
     });
 
@@ -183,12 +186,14 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
                         ui.painter().circle_filled(dot.center(), 3.5, if b.condition.is_some() { pal.warning } else { pal.danger });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(crate::ui::truncate(&format!("{}:{}", file_name(&b.path), b.line), 20)).size(11.0).color(pal.text).monospace(),
-                            )
-                            .selectable(false),
-                        );
+                        // Truncate to the room left beside the two 18 px icon buttons instead
+                        // of a fixed 20-character cut that could still overlap them.
+                        let spacing = ui.spacing().item_spacing.x;
+                        let icons_w = 18.0 * 2.0 + spacing;
+                        let label_max = (ui.available_width() - icons_w - spacing - 4.0).max(40.0);
+                        let label = format!("{}:{}", file_name(&b.path), b.line);
+                        let label_show = crate::ui::truncate_width(ui.painter(), &label, FontId::monospace(11.0), label_max);
+                        ui.add(egui::Label::new(RichText::new(label_show).size(11.0).color(pal.text).monospace()).selectable(false));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if crate::ui::icon_button(ui, pal, crate::icons::Icon::Trash, 18.0, false, t("Remove")).clicked() {
                                 remove_idx = Some(i);
@@ -298,7 +303,11 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 crate::ui::row_button_states(pal, pal.text_2)
             };
             let row_w = ui.available_width();
-            let label = RichText::new(crate::ui::truncate(&text, 30)).size(11.0);
+            // Measured truncation inside the button's padding so the label never makes the
+            // button grow past the panel width.
+            let label_text =
+                crate::ui::truncate_width(ui.painter(), &text, FontId::proportional(11.0), (row_w - 2.0 * ui.spacing().button_padding.x - 4.0).max(40.0));
+            let label = RichText::new(label_text).size(11.0);
             let resp = crate::ui::state_button(ui, true, pal.muted, states, |ui| {
                 let b = egui::Button::new(label).corner_radius(CornerRadius::same(crate::ui::R_XS)).min_size(vec2(row_w, 22.0));
                 ui.add(b)

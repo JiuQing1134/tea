@@ -16,6 +16,9 @@ struct Headless {
     screen: Rect,
     /// Viewport commands emitted by the most recent frame (StartDrag / BeginResize / …).
     commands: Vec<egui::ViewportCommand>,
+    /// Cursor icon requested by the most recent frame (platform output is moved into the
+    /// `FullOutput` returned by `Context::run`, so it is captured here).
+    cursor_icon: egui::CursorIcon,
 }
 
 impl Headless {
@@ -23,7 +26,8 @@ impl Headless {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
         let app = NativeApp::with_ctx(&ctx);
-        let mut h = Self { ctx, app, time: 0.0, screen: Rect::from_min_size(Pos2::ZERO, vec2(w, h)), commands: Vec::new() };
+        let mut h =
+            Self { ctx, app, time: 0.0, screen: Rect::from_min_size(Pos2::ZERO, vec2(w, h)), commands: Vec::new(), cursor_icon: egui::CursorIcon::Default };
         h.step(vec![]);
         h.step(vec![]);
         h
@@ -32,6 +36,7 @@ impl Headless {
         self.time += 1.0 / 60.0;
         let input = RawInput { screen_rect: Some(self.screen), time: Some(self.time), events, ..Default::default() };
         let output = self.ctx.run(input, |ctx| ui::draw(&mut self.app, ctx));
+        self.cursor_icon = output.platform_output.cursor_icon;
         self.commands.clear();
         for viewport in output.viewport_output.values() {
             self.commands.extend(viewport.commands.iter().cloned());
@@ -1243,6 +1248,348 @@ fn headless_ui_flow() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// Multi-tasking: switching chats / starting a new chat detaches the running sidecar
+/// into the background registry instead of shutting it down. Records from background
+/// pids never touch the active chat, background turn ends update the background state
+/// and chat list, re-selecting a background chat re-attaches its existing sidecar, and
+/// background exits only drop that registry entry.
+#[test]
+fn switching_chats_keeps_running_sidecars_alive_in_background() {
+    use crate::app::{Pending, QueuedPrompt};
+    use crate::rpc::{RpcHandle, UiMsg};
+    use crate::state::{Connection, Item};
+    use serde_json::json;
+
+    // Deterministic: never let `start_session` resolve/spawn a real `te` binary here.
+    std::env::set_var("TEA_BIN", "C:/definitely/missing/te.exe");
+    let ws = temp_dir("multitask_ws");
+    let ws_str = ws.to_string_lossy().to_string();
+
+    let mut h = Headless::new(1280.0, 800.0);
+    // Isolate from whatever config the shared process environment loaded (other tests
+    // run in parallel): reset to a clean single-session state in our own workspace.
+    h.app.background.clear();
+    h.app.rpc = None;
+    h.app.pending.clear();
+    h.app.queued_prompts.clear();
+    h.app.pending_prompt = None;
+    h.app.pending_dispatch = None;
+    h.app.connecting = false;
+    h.app.awaiting_turn_start = false;
+    h.app.state.reset_timeline();
+    h.app.state.workspace = ws_str.clone();
+    h.app.state.toasts.clear();
+    h.app.settings.provider = "deepseek".into();
+    h.app.settings.model.clear();
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // ---- chat A is active, connected and in the middle of a turn (pid 101) ----
+    h.app.rpc = Some(RpcHandle { pid: 101, stdin: None });
+    h.app.state.connection = Connection::Connected;
+    h.app.state.session_id = Some("ses_A".into());
+    h.app.state.busy = true;
+    h.app.awaiting_turn_start = true;
+    h.app.state.items.push(Item::User { seq: 1, text: "long task".into(), ts: None, images: vec![] });
+    h.app.queued_prompts.push(QueuedPrompt { text: "follow-up".into(), images: vec![] });
+    h.app.pending_prompt = Some(QueuedPrompt { text: "startup prompt".into(), images: vec![] });
+    h.app.pending_dispatch = Some(("bg task".into(), None));
+    h.app.pending.insert("c-old".into(), Pending::GetState);
+
+    // ---- switch to chat B: A's sidecar is detached (kept alive), never shut down ----
+    h.app.start_session(Some("ses_B".into()), &h.ctx);
+    assert!(h.app.rpc.is_none(), "the old sidecar no longer owns the active slot");
+    let bg_a = h.app.background.get("ses_A").expect("chat A's sidecar is retained in the background registry");
+    assert_eq!(bg_a.handle.pid, 101, "the same child process is kept alive (no shutdown / respawn)");
+    assert!(bg_a.handle.stdin.is_none(), "detach never closes anything on the retained handle");
+    assert!(bg_a.busy, "a running turn stays marked busy in the background");
+    assert_eq!(bg_a.session_id.as_deref(), Some("ses_A"));
+    assert_eq!(
+        bg_a.queued_prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+        vec!["startup prompt", "follow-up"],
+        "queued / pending prompts stay with the chat they were written for"
+    );
+    assert!(h.app.pending_prompt.is_none() && h.app.pending_dispatch.is_none(), "the next chat never inherits the old pending prompt / task dispatch");
+    assert!(h.app.pending.is_empty(), "in-flight requests of the detached sidecar are dropped");
+    assert!(!h.app.connecting, "starting B failed (missing te binary) without disturbing the background chat");
+    assert!(h.app.state.session_id.is_none(), "the active view no longer shows chat A");
+    assert!(h.app.state.items.is_empty(), "the active timeline was reset for chat B");
+    assert!(h.app.background_busy("ses_A"), "the chat list can show A as still running");
+    assert!(!h.app.background_busy("ses_B"));
+
+    // ---- chat B is active (pid 202); records from A's pid must not reach it ----
+    h.app.rpc = Some(RpcHandle { pid: 202, stdin: None });
+    h.app.state.connection = Connection::Connected;
+    h.app.state.session_id = Some("ses_B".into());
+    h.app.state.busy = true;
+    h.app.handle_msg(UiMsg::RpcRecord { pid: 101, record: json!({"type": "stream_delta", "item_id": "a-stream", "kind": "text", "delta": "from A"}) }, &h.ctx);
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "approval_request", "id": "apr-1", "call_id": "c1", "tool": "shell", "action": "run", "resource": "rm -rf x", "rememberable": false}),
+        },
+        &h.ctx,
+    );
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "event", "event": {"seq": 2, "ts": "2026-12-28T00:00:00Z", "session_id": "ses_A", "type": "message/assistant", "data": {"blocks": [{"type": "text", "text": "A done"}]}}}),
+        },
+        &h.ctx,
+    );
+    assert!(h.app.state.stream.is_empty(), "background stream deltas never leak into the active chat");
+    assert!(h.app.state.items.is_empty(), "background events never leak into the active timeline");
+    assert!(h.app.state.pending_approvals.is_empty(), "background approval requests never pop up in the active chat");
+    assert_eq!(h.app.background["ses_A"].pending_approvals.len(), 1, "the background approval request is stashed for when the user returns");
+    // Active records still apply normally.
+    h.app.handle_msg(UiMsg::RpcRecord { pid: 202, record: json!({"type": "stream_delta", "item_id": "b-stream", "kind": "text", "delta": "from B"}) }, &h.ctx);
+    assert_eq!(h.app.state.stream.get("b-stream").map(|s| s.text.as_str()), Some("from B"), "records of the active pid still apply");
+
+    // ---- background turn/ended: marks A idle, clears its approvals, refreshes the list ----
+    // Let any CLI work started by the initial setup drain first so `sessions_error` is a
+    // clean signal for the refresh triggered by the background turn end.
+    std::thread::sleep(Duration::from_millis(60));
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.sessions_error = None;
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "event", "event": {"seq": 3, "ts": "2026-12-28T00:00:01Z", "session_id": "ses_A", "type": "turn/ended", "data": {"outcome": "finished"}}}),
+        },
+        &h.ctx,
+    );
+    let bg_a = &h.app.background["ses_A"];
+    assert!(!bg_a.busy, "turn/ended marks the background chat idle");
+    assert!(bg_a.pending_approvals.is_empty(), "approvals of the ended background turn are cleared");
+    assert!(!h.app.background_busy("ses_A"));
+    assert!(h.app.state.busy, "a background turn ending must not clear the active chat's busy state");
+    assert_eq!(h.app.state.session_id.as_deref(), Some("ses_B"));
+    assert_eq!(h.app.state.stream.get("b-stream").map(|s| s.text.as_str()), Some("from B"));
+    assert_eq!(h.app.state.toasts.iter().filter(|t| t.text.contains("Sidecar exited")).count(), 0);
+    assert_eq!(h.app.rpc.as_ref().map(|r| r.pid), Some(202));
+    assert!(h.wait_for(300, |a| a.sessions_error.is_some()), "a background turn/ended refreshes the chat list (CLI fails here because TEA_BIN is missing)");
+
+    // ---- early-exit outcome (cancelled) also marks idle; a new turn can start again ----
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "event", "event": {"seq": 4, "ts": "2026-12-28T00:00:02Z", "session_id": "ses_A", "type": "turn/started", "data": {"input": "second"}}}),
+        },
+        &h.ctx,
+    );
+    assert!(h.app.background_busy("ses_A"), "turn/started marks the background chat busy again");
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "event", "event": {"seq": 5, "ts": "2026-12-28T00:00:03Z", "session_id": "ses_A", "type": "turn/ended", "data": {"outcome": "cancelled"}}}),
+        },
+        &h.ctx,
+    );
+    assert!(!h.app.background_busy("ses_A"), "an early-exit turn/ended also marks the background chat idle");
+    assert!(h.app.state.busy, "still no effect on the active chat");
+    // Third turn running in the background with a pending approval, for the re-attach.
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "event", "event": {"seq": 6, "ts": "2026-12-28T00:00:04Z", "session_id": "ses_A", "type": "turn/started", "data": {"input": "long task"}}}),
+        },
+        &h.ctx,
+    );
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "approval_request", "id": "apr-2", "call_id": "c2", "tool": "shell", "action": "run", "resource": "cargo test", "rememberable": true}),
+        },
+        &h.ctx,
+    );
+    assert_eq!(h.app.background["ses_A"].pending_approvals.len(), 1);
+
+    // ---- switch back to A: B is detached, A's existing sidecar (pid 101) is promoted ----
+    h.app.start_session(Some("ses_A".into()), &h.ctx);
+    assert_eq!(h.app.rpc.as_ref().map(|r| r.pid), Some(101), "selecting A re-attaches its existing sidecar (no duplicate spawn)");
+    assert!(!h.app.background.contains_key("ses_A"), "A was promoted out of the background registry");
+    let bg_b = h.app.background.get("ses_B").expect("the chat we just left stays alive in the background");
+    assert_eq!(bg_b.handle.pid, 202, "chat B's sidecar is retained when switching away from it");
+    assert_eq!(h.app.state.session_id.as_deref(), Some("ses_A"), "the active view is A again");
+    assert_eq!(h.app.state.connection, Connection::Connected);
+    assert!(h.app.connecting, "startup hydration requests are in flight for the promoted chat");
+    assert_eq!(h.app.start_in_flight, 2);
+    assert_eq!(
+        h.app.queued_prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+        vec!["startup prompt", "follow-up"],
+        "A's queued prompts are restored with it"
+    );
+    assert_eq!(h.app.state.pending_approvals.len(), 1, "the stashed approval card is shown again right away");
+    assert_eq!(h.app.state.pending_approvals[0].id, "apr-2");
+    assert!(h.app.background_busy("ses_B"), "B's running state is tracked while detached");
+
+    // Simulate the sidecar answering the hydration requests (the fake handle has no stdin,
+    // so the sends themselves failed; register the pending requests and feed the answers).
+    h.app.pending.insert("gs".into(), Pending::GetState);
+    h.app.pending.insert("ge".into(), Pending::GetEvents);
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({
+                "type": "response", "id": "gs", "command": "get_state", "success": true,
+                "data": {"session_id": "ses_A", "workspace": ws_str, "provider": "deepseek", "model": "m", "policy_mode": "workspace-write", "active_turn": true}
+            }),
+        },
+        &h.ctx,
+    );
+    assert!(h.app.state.is_busy(), "get_state restores the running-turn busy state");
+    assert_eq!(h.app.state.policy_mode, "workspace-write");
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({
+                "type": "response", "id": "ge", "command": "get_events", "success": true,
+                "data": {"events": [
+                    {"seq": 10, "ts": "2026-12-28T00:00:00Z", "session_id": "ses_A", "type": "turn/started", "data": {"input": "long task"}},
+                    {"seq": 11, "ts": "2026-12-28T00:00:01Z", "session_id": "ses_A", "type": "message/assistant", "data": {"blocks": [{"type": "text", "text": "working"}]}}
+                ], "has_more": false}
+            }),
+        },
+        &h.ctx,
+    );
+    assert!(!h.app.connecting, "both hydration responses complete the re-attach");
+    assert_eq!(h.app.start_in_flight, 0);
+    assert!(h.app.state.is_busy(), "the re-attached chat still shows its in-flight turn as busy");
+    assert_eq!(h.app.history_events.len(), 2);
+    assert!(matches!(h.app.state.items.first(), Some(Item::User { text, .. }) if text == "long task"), "history is rehydrated from the sidecar log");
+    assert!(matches!(h.app.state.items.get(1), Some(Item::Assistant { text, .. }) if text == "working"));
+    assert_eq!(h.app.state.pending_approvals.len(), 1, "the pending approval survives the get_events hydration");
+    assert_eq!(h.app.state.pending_approvals[0].id, "apr-2");
+    assert!(
+        !h.app.state.toasts.iter().any(|t| t.text.contains("Session started")),
+        "re-attaching a background chat does not show a 'Session started' toast: {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+
+    // Live records from the re-attached sidecar flow into the active chat again.
+    h.app.handle_msg(
+        UiMsg::RpcRecord { pid: 101, record: json!({"type": "stream_delta", "item_id": "a-live", "kind": "text", "delta": "still working"}) },
+        &h.ctx,
+    );
+    assert_eq!(h.app.state.stream.get("a-live").map(|s| s.text.as_str()), Some("still working"));
+
+    // Clicking the already-active chat while it runs is a no-op (never cancel / restart).
+    let items_before = h.app.state.items.len();
+    let queued_before = h.app.queued_prompts.len();
+    h.app.start_session(Some("ses_A".into()), &h.ctx);
+    assert_eq!(h.app.rpc.as_ref().map(|r| r.pid), Some(101), "the active sidecar stays attached");
+    assert!(!h.app.expecting_exit, "clicking the active chat never requests a shutdown");
+    assert_eq!(h.app.state.session_id.as_deref(), Some("ses_A"));
+    assert_eq!(h.app.state.items.len(), items_before);
+    assert_eq!(h.app.queued_prompts.len(), queued_before);
+    assert!(!h.app.background.contains_key("ses_A"));
+    assert!(h.app.background.contains_key("ses_B"));
+
+    // The still-running turn finishes live on the active sidecar.
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "event", "event": {"seq": 12, "ts": "2026-12-28T00:00:05Z", "session_id": "ses_A", "type": "turn/ended", "data": {"outcome": "finished"}}}),
+        },
+        &h.ctx,
+    );
+    assert!(!h.app.state.busy, "the live turn/ended finishes the active turn");
+    assert_eq!(h.app.state.outcome.as_ref().and_then(|o| o.get("outcome")).and_then(|v| v.as_str()), Some("finished"));
+
+    // ---- new_chat while a chat is running detaches it instead of cancelling it ----
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 101,
+            record: json!({"type": "event", "event": {"seq": 13, "ts": "2026-12-28T00:00:06Z", "session_id": "ses_A", "type": "turn/started", "data": {"input": "another"}}}),
+        },
+        &h.ctx,
+    );
+    assert!(h.app.state.busy);
+    h.app.new_chat();
+    assert!(h.app.rpc.is_none(), "the new chat starts without an active sidecar");
+    assert!(h.app.state.session_id.is_none());
+    assert!(h.app.state.session.is_none());
+    assert_eq!(h.app.state.connection, Connection::Disconnected);
+    assert!(h.app.state.items.is_empty());
+    assert!(h.app.queued_prompts.is_empty(), "queued prompts moved to the detached chat");
+    assert_eq!(h.app.active_tab, "agent");
+    let bg_a = h.app.background.get("ses_A").expect("new_chat keeps the previous chat alive in the background");
+    assert_eq!(bg_a.handle.pid, 101, "the same sidecar handles chat A after new_chat");
+    assert!(bg_a.busy, "the running turn of the detached chat is still marked busy");
+    assert_eq!(bg_a.queued_prompts.len(), queued_before, "A's queued prompts travel with it into the background");
+    assert_eq!(h.app.background.get("ses_B").map(|b| b.handle.pid), Some(202), "older background chats are untouched by new_chat");
+    assert!(h.app.background_busy("ses_A"));
+
+    // ---- Exit for a background pid only drops that entry; active Exit behavior is unchanged ----
+    h.app.rpc = Some(RpcHandle { pid: 303, stdin: None });
+    h.app.state.connection = Connection::Connected;
+    h.app.state.session_id = Some("ses_C".into());
+    h.app.state.busy = true;
+    h.app.awaiting_turn_start = true;
+    h.app.pending.insert("c-9".into(), Pending::Other);
+    h.app.state.toasts.clear();
+    h.app.handle_msg(UiMsg::Exit { pid: 101, code: Some(1), success: false }, &h.ctx);
+    assert!(!h.app.background.contains_key("ses_A"), "the exited background pid is removed from the registry");
+    assert!(h.app.background.values().all(|b| b.handle.pid != 101));
+    assert!(h.app.background.contains_key("ses_B"), "other background chats stay registered");
+    assert_eq!(h.app.rpc.as_ref().map(|r| r.pid), Some(303), "the active sidecar is unaffected");
+    assert_eq!(h.app.state.connection, Connection::Connected);
+    assert!(h.app.state.busy && h.app.awaiting_turn_start);
+    assert!(h.app.pending.contains_key("c-9"));
+    assert!(!h.app.state.toasts.iter().any(|t| t.text.contains("Sidecar exited")), "a background exit does not toast on the active chat");
+
+    h.app.handle_msg(UiMsg::Exit { pid: 303, code: Some(0), success: true }, &h.ctx);
+    assert!(h.app.rpc.is_none(), "the active sidecar is dropped on its own Exit");
+    assert!(h.app.pending.is_empty());
+    assert_eq!(h.app.state.connection, Connection::Exited);
+    assert!(!h.app.state.busy);
+    assert!(!h.app.awaiting_turn_start);
+    assert!(!h.app.connecting);
+    assert!(!h.app.expecting_exit);
+    assert!(h.app.background.contains_key("ses_B"), "an active exit leaves background conversations untouched");
+
+    // ---- shutdown_rpc / stop_session close the active sidecar and every background handle ----
+    h.app.rpc = Some(RpcHandle { pid: 404, stdin: None });
+    h.app.shutdown_rpc();
+    assert!(h.app.background.is_empty(), "shutdown_rpc (app exit path) closes every background handle");
+    assert!(h.app.expecting_exit, "shutdown_rpc marks the active sidecar as exiting");
+    h.app.stop_session();
+    assert!(h.app.rpc.is_none());
+    assert!(h.app.background.is_empty());
+
+    // ---- a brand-new sidecar (no session id yet) is re-keyed once get_state answers ----
+    h.app.state.session_id = None;
+    h.app.rpc = Some(RpcHandle { pid: 505, stdin: None });
+    h.app.new_chat();
+    assert!(h.app.background.contains_key("pid:505"), "a brand-new chat without an id is kept under a provisional key");
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 505,
+            record: json!({"type": "response", "id": "bg-probe", "command": "get_state", "success": true, "data": {"session_id": "ses_D", "workspace": ws_str}}),
+        },
+        &h.ctx,
+    );
+    assert!(!h.app.background.contains_key("pid:505"), "the provisional key is replaced once the session id is known");
+    let bg_d = h.app.background.get("ses_D").expect("the sidecar is indexed by its real session id");
+    assert_eq!(bg_d.handle.pid, 505);
+    assert_eq!(bg_d.session_id.as_deref(), Some("ses_D"));
+    // Its live events are now routed by pid to the background (not to the active state).
+    h.app.handle_msg(
+        UiMsg::RpcRecord {
+            pid: 505,
+            record: json!({"type": "event", "event": {"seq": 1, "ts": "2026-12-28T00:00:07Z", "session_id": "ses_D", "type": "turn/started", "data": {"input": "brand new"}}}),
+        },
+        &h.ctx,
+    );
+    assert!(h.app.background_busy("ses_D"));
+    assert!(h.app.state.items.is_empty(), "events of the detached brand-new chat do not touch the blank active chat");
+    h.app.handle_msg(UiMsg::Exit { pid: 505, code: Some(0), success: true }, &h.ctx);
+    assert!(h.app.background.is_empty());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 #[test]
 fn edge_resize_bands_skip_top_for_titlebar_drag() {
     use crate::ui::edge_resize_dir;
@@ -1653,4 +2000,182 @@ fn settings_os_window_native_viewport_flow() {
     assert!(n.app.window_rects.contains_key("settings"), "window rect record stays available to tests");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Split view (default) vs tabs file opening, the Settings → Appearance choice, and
+/// clickable file references in assistant Markdown.
+#[test]
+fn split_and_tabs_file_opening_and_clickable_chat_links() {
+    use crate::app::{Tab, TabKind};
+
+    let ws = temp_dir("split_ws");
+    std::fs::create_dir_all(ws.join("docs")).unwrap();
+    std::fs::write(ws.join("README.md"), "# demo\nline two\n").unwrap();
+    std::fs::write(ws.join("docs/HELP.md"), "# help\n").unwrap();
+    let ws_canon = ws.canonicalize().unwrap();
+
+    let mut h = Headless::new(1280.0, 800.0);
+    // Isolate from whatever settings/workspace the shared config dir loaded (tests run in
+    // parallel): reset the file/tab/mode state for our own workspace.
+    h.app.settings.file_open_mode = "split".into();
+    h.app.root_path = Some(ws_canon.clone());
+    h.app.state.workspace = ws_canon.to_string_lossy().to_string();
+    h.app.tabs = vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }];
+    h.app.active_tab = "agent".into();
+    h.app.split_file = None;
+    h.app.files.clear();
+    h.app.close_confirm = None;
+    h.app.sidebar_open = true;
+    h.app.side_w = 240.0;
+    h.app.settings.composer_h = None;
+    h.app.settings.sessions_h = None;
+    h.app.settings.collapsed_sections.clear();
+    h.app.state.reset_timeline();
+    h.app.state.toasts.clear();
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.settings.file_open_mode, "split", "split is the default file opening mode");
+
+    // ---- assistant Markdown: inline code and Markdown links naming a workspace file are
+    //      clickable; commands and external URLs stay plain ----
+    h.app.state.items.push(crate::state::Item::Assistant {
+        seq: 1,
+        text:
+            "已写入 `README.md`（5109 字节），运行 `cargo test`，另见 [帮助](docs/HELP.md#L2) 与 [web](https://example.test)。\n\n- 列表里的 `docs/HELP.md:1`\n"
+                .into(),
+        reasoning: String::new(),
+        usage: None,
+        stop_reason: None,
+        elapsed_ms: 0,
+    });
+    h.step(vec![]);
+    h.step(vec![]);
+    let links: Vec<(String, Option<usize>, Option<usize>)> = h.app.link_rects.iter().map(|(l, _)| (l.path.clone(), l.line, l.col)).collect();
+    assert!(links.contains(&("README.md".to_string(), None, None)), "inline-code file reference is recorded: {links:?}");
+    assert!(links.contains(&("docs/HELP.md".to_string(), Some(2), None)), "Markdown link with #L2 records its line: {links:?}");
+    assert!(links.contains(&("docs/HELP.md".to_string(), Some(1), None)), "list-item file reference with :1 records its line: {links:?}");
+    assert!(!links.iter().any(|(p, _, _)| p.contains("cargo") || p.contains("example")), "commands and external URLs stay plain: {links:?}");
+    let readme_rect = h.app.link_rects.iter().find(|(l, _)| l.path == "README.md").map(|(_, r)| *r).expect("README.md link rect");
+    let center = readme_rect.center();
+
+    // Hovering the file reference shows the pointing-hand cursor.
+    h.step(vec![Event::PointerMoved(center)]);
+    assert!(matches!(h.cursor_icon, egui::CursorIcon::PointingHand), "hovering a file reference shows the pointing hand");
+    h.step(vec![]);
+
+    // A drag-select across the reference selects text and must NOT open the file.
+    h.drag_steps(pos2(readme_rect.left() + 4.0, center.y), pos2(readme_rect.right() + 30.0, center.y), 5);
+    assert_eq!(h.app.split_file, None, "drag-selecting text does not open the file link");
+    assert!(h.app.files.is_empty(), "drag-selecting does not load any file");
+
+    // A plain click opens the file in the right-hand split pane while the chat stays active.
+    h.click(center.x, center.y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.split_file.as_deref(), Some("README.md"), "clicking the reference opens the right-hand split pane");
+    assert_eq!(h.app.active_tab, "file:README.md");
+    assert!(h.app.files.get("README.md").map(|b| b.content.contains("# demo")).unwrap_or(false), "the referenced file is loaded");
+    assert!(h.app.tabs.iter().any(|t| t.id == "file:README.md"), "the open file is tracked as a tab");
+    assert_eq!(h.app.split_file_path(), Some("README.md"));
+
+    // Clicking another file (file tree / search) swaps the right pane content.
+    h.app.open_file("docs/HELP.md");
+    assert_eq!(h.app.split_file.as_deref(), Some("docs/HELP.md"), "another file replaces the split pane content");
+    assert!(h.app.files.contains_key("docs/HELP.md"));
+    // Line jumps work in split mode (the jump target is stored on the buffer).
+    h.app.open_file_at("docs/HELP.md", 4, 2);
+    assert_eq!(h.app.files.get("docs/HELP.md").and_then(|b| b.jump), Some((4, 2)));
+    assert_eq!(h.app.split_file.as_deref(), Some("docs/HELP.md"));
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Closing the split file (editor × / Ctrl+W / tab ×) returns to the full-width chat.
+    h.app.close_tab("file:docs/HELP.md");
+    assert_eq!(h.app.split_file, None, "closing the split file closes the right pane");
+    assert_eq!(h.app.active_tab, "agent");
+    assert!(!h.app.files.contains_key("docs/HELP.md"));
+    h.step(vec![]);
+
+    // A modified split file asks before closing; Discard closes the pane.
+    h.app.open_file("README.md");
+    assert_eq!(h.app.split_file.as_deref(), Some("README.md"), "reopening README shows it in the split pane");
+    if let Some(buf) = h.app.files.get_mut("README.md") {
+        buf.content.push_str("edited\n");
+        buf.dirty = true;
+    }
+    h.app.close_tab("file:README.md");
+    assert!(h.app.close_confirm.is_some(), "closing a dirty split file asks for confirmation");
+    assert_eq!(h.app.split_file.as_deref(), Some("README.md"), "the pane stays open until the confirm dialog is answered");
+    h.step(vec![]);
+    h.app.discard_and_confirm_close(&h.ctx);
+    assert_eq!(h.app.split_file, None);
+    assert_eq!(h.app.active_tab, "agent");
+    assert!(!h.app.files.contains_key("README.md"));
+    h.step(vec![]);
+
+    // ---- Settings → Appearance: "File opening" offers split view / tabs; clicking applies
+    //      immediately and persists ----
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Appearance;
+    h.step(vec![]);
+    h.step(vec![]);
+    let mode_ids: Vec<String> = h.app.file_mode_item_rects.iter().map(|(m, _)| m.clone()).collect();
+    assert_eq!(mode_ids, vec!["split".to_string(), "tabs".to_string()], "Settings → Appearance lists both file opening modes");
+    assert!(h.app.file_mode_item_rects.windows(2).all(|w| w[1].1.top() >= w[0].1.bottom()), "the option cards stack top to bottom");
+    let tabs_rect = h.app.file_mode_item_rects.iter().find(|(m, _)| m.as_str() == "tabs").map(|(_, r)| *r).expect("tabs option rect");
+    h.click(tabs_rect.center().x, tabs_rect.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.settings.file_open_mode, "tabs", "clicking Tabs applies immediately");
+    let split_rect = h.app.file_mode_item_rects.iter().find(|(m, _)| m.as_str() == "split").map(|(_, r)| *r).expect("split option rect");
+    h.click(split_rect.center().x, split_rect.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.settings.file_open_mode, "split", "clicking Split view switches back");
+    h.app.settings_open = false;
+    h.step(vec![]);
+
+    // ---- tabs mode preserves the original browser-tab behavior ----
+    h.app.set_file_open_mode("tabs");
+    assert_eq!(h.app.settings.file_open_mode, "tabs");
+    assert_eq!(h.app.split_file_path(), None, "no right-hand split pane in tabs mode");
+    h.app.open_file("README.md");
+    assert_eq!(h.app.active_tab, "file:README.md", "tabs mode activates the opened file's tab in the main column");
+    assert_eq!(h.app.split_file, None, "tabs mode does not set a split file");
+    h.step(vec![]);
+    h.step(vec![]);
+    // Closing the active file tab returns to the chat tab.
+    h.app.close_tab("file:README.md");
+    assert_eq!(h.app.active_tab, "agent");
+    assert!(!h.app.files.contains_key("README.md"));
+    h.step(vec![]);
+
+    // Open a file tab, then switch tabs → split: the chat stays left and the active file
+    // moves into the right pane.
+    h.app.open_file("README.md");
+    assert_eq!(h.app.active_tab, "file:README.md");
+    h.app.set_file_open_mode("split");
+    assert_eq!(h.app.settings.file_open_mode, "split");
+    assert_eq!(h.app.split_file.as_deref(), Some("README.md"), "tabs → split moves the active file into the right pane");
+    assert_eq!(h.app.active_tab, "file:README.md");
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Split → tabs activates the split file's tab in the main column.
+    h.app.set_file_open_mode("tabs");
+    assert_eq!(h.app.active_tab, "file:README.md", "split → tabs activates the split file tab");
+    assert_eq!(h.app.split_file_path(), None);
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Switching workspaces clears the split file state.
+    h.app.set_file_open_mode("split");
+    assert_eq!(h.app.split_file.as_deref(), Some("README.md"));
+    h.app.set_workspace(ws_canon.to_string_lossy().to_string(), &h.ctx);
+    assert_eq!(h.app.split_file, None, "switching workspaces clears the split pane");
+    assert_eq!(h.app.active_tab, "agent");
+    h.step(vec![]);
+
+    h.app.stop_session();
+    let _ = std::fs::remove_dir_all(&ws);
 }

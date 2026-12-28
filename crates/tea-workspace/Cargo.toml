@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+tea-config = { path = "../tea-config" }
 tea-context = { path = "../tea-context" }
 reqwest.workspace = true
 flate2 = "1"

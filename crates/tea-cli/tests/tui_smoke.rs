@@ -45,9 +45,13 @@ fn tui_smoke_mock_provider_commands_and_status() {
     assert!(stdout.contains("session: ses_"), "/status output: {stdout}");
     assert!(stdout.contains("/status"), "/help output: {stdout}");
     assert!(stdout.contains("bye"), "clean exit: {stdout}");
-    // The session event log was written under .tea/sessions/<id>/events.jsonl.
-    let sessions = dir.join(".tea").join("sessions");
+    // The session event log was written under the Tea home:
+    // <TEA_CONFIG_DIR>/projects/<key>/sessions/<id>/events.jsonl.
+    let cfg = dir.join("cfg");
+    let sessions = tea_workspace::sessions::sessions_root_in(&cfg, &dir);
     let has_events = std::fs::read_dir(&sessions).map(|rd| rd.flatten().any(|e| e.path().join("events.jsonl").is_file())).unwrap_or(false);
     assert!(has_events, "session event log written under {}", sessions.display());
+    assert!(sessions.parent().unwrap().join("project.json").is_file(), "project metadata written next to sessions");
+    assert!(!dir.join(".tea").join("sessions").exists(), "no session log may be written into the workspace");
     let _ = std::fs::remove_dir_all(&dir);
 }

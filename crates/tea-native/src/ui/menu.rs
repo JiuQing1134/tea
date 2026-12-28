@@ -218,14 +218,20 @@ pub fn draw_popup(app: &mut NativeApp, ctx: &egui::Context, bar_rect: Rect) {
     let font = FontId::proportional(12.5);
     let sfont = FontId::proportional(11.0);
     let mut content_w = 196.0_f32;
+    // Measured shortcut width per entry (0 for separators / shortcut-less rows) so the
+    // render loop can truncate a too-long label before it collides with its shortcut when
+    // the popup hits the 460 px cap (long translations).
+    let mut shortcut_ws: Vec<f32> = Vec::with_capacity(list.len());
     for e in &list {
         if e.separator {
+            shortcut_ws.push(0.0);
             continue;
         }
         let lw = ctx.fonts_mut(|f| f.layout_no_wrap(e.label.clone(), font.clone(), Color32::WHITE).size().x);
-        let sw =
-            if e.shortcut.is_empty() { 0.0 } else { ctx.fonts_mut(|f| f.layout_no_wrap(e.shortcut.clone(), sfont.clone(), Color32::WHITE).size().x) + 26.0 };
-        content_w = content_w.max(lw + sw + 28.0);
+        let sw = if e.shortcut.is_empty() { 0.0 } else { ctx.fonts_mut(|f| f.layout_no_wrap(e.shortcut.clone(), sfont.clone(), Color32::WHITE).size().x) };
+        shortcut_ws.push(sw);
+        let sw_gap = if sw > 0.0 { sw + 26.0 } else { 0.0 };
+        content_w = content_w.max(lw + sw_gap + 28.0);
     }
     let w = content_w.min(460.0);
     let x = anchor.left().min(bar_rect.right() - w - 6.0).max(bar_rect.left() + 6.0);
@@ -243,7 +249,7 @@ pub fn draw_popup(app: &mut NativeApp, ctx: &egui::Context, bar_rect: Rect) {
             .show(ui, |ui| {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                for e in &list {
+                for (idx, e) in list.iter().enumerate() {
                     if e.separator {
                         ui.add_space(4.0);
                         let (r, _) = ui.allocate_exact_size(vec2(w, 1.0), egui::Sense::hover());
@@ -267,13 +273,21 @@ pub fn draw_popup(app: &mut NativeApp, ctx: &egui::Context, bar_rect: Rect) {
                     } else {
                         pal.text
                     };
-                    ui.painter().text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, e.label.clone(), font.clone(), fg);
+                    // Truncate the label to the room left beside the measured shortcut so a
+                    // long translation can never paint over it when the popup hits its cap.
+                    let sw = shortcut_ws.get(idx).copied().unwrap_or(0.0);
+                    let label_reserve = if sw > 0.0 { sw + 18.0 } else { 0.0 };
+                    let label_max = (w - 20.0 - label_reserve).max(40.0);
+                    let label_show = crate::ui::truncate_width(ui.painter(), &e.label, font.clone(), label_max);
+                    let label_truncated = label_show != e.label;
+                    ui.painter().text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, label_show, font.clone(), fg);
                     if !e.shortcut.is_empty() {
                         ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, e.shortcut.clone(), sfont.clone(), pal.muted);
                     }
                     if hover || pressed {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
+                    let resp = if label_truncated { resp.on_hover_text(&e.label) } else { resp };
                     if resp.clicked() && e.enabled {
                         if let Some(m) = e.switch_to {
                             switch = Some(m);

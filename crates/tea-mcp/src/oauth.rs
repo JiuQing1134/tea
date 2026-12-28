@@ -150,25 +150,7 @@ pub fn token_file_path(server_name: &str, token_file: &Option<String>) -> PathBu
 }
 
 fn config_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("TEA_CONFIG_DIR") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            if !appdata.trim().is_empty() {
-                return PathBuf::from(appdata).join("tea");
-            }
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("tea");
-        }
-    }
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
-    PathBuf::from(home).join(".config").join("tea")
+    tea_config::default_config_dir()
 }
 
 pub fn load_token(path: &PathBuf) -> Option<Token> {

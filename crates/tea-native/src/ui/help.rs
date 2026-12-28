@@ -17,7 +17,7 @@
 //! 2. a Help-menu action whose handler calls [`open`],
 //! 3. an Esc branch in `ui::handle_shortcuts` that calls [`close`] when [`is_open`].
 
-use eframe::egui::{self, pos2, vec2, Align, CornerRadius, Layout, Margin, Rect, RichText, Stroke};
+use eframe::egui::{self, pos2, vec2, Align, CornerRadius, FontId, Layout, Margin, Rect, RichText, Stroke};
 
 use crate::app::NativeApp;
 use crate::i18n::{self, Lang};
@@ -149,7 +149,11 @@ pub(crate) fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                     let strip = Rect::from_min_size(pos2(top_left.x - 20.0, top_left.y - 20.0), vec2(inner_w + 40.0, 20.0 + 32.0));
                     let _ = crate::ui::overlays::drag_region(ui, WINDOW_ID, strip);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(window_title()).size(15.5).color(pal.text).strong()).selectable(false));
+                        // Keep a long localized title clear of the right-aligned × button.
+                        let spacing = ui.spacing().item_spacing.x;
+                        let title_max = (ui.available_width() - 24.0 - spacing - 4.0).max(60.0);
+                        let title = crate::ui::truncate_width(ui.painter(), &window_title(), FontId::proportional(15.5), title_max);
+                        ui.add(egui::Label::new(RichText::new(title).size(15.5).color(pal.text).strong()).selectable(false));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if crate::ui::icon_button(ui, pal, crate::icons::Icon::Close, 24.0, false, i18n::t("Close")).clicked() {
                                 close_clicked = true;
@@ -157,6 +161,9 @@ pub(crate) fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                         });
                     });
                     ui.add_space(2.0);
+                    // Solid scrollbar: reserve a gutter so the bar never overlays wide tables or
+                    // code lines in the help document.
+                    crate::ui::solid_scroll_style(ui);
                     let mut scroll = egui::ScrollArea::vertical().id_salt("help-doc-scroll").max_height(body_h).auto_shrink([false, false]);
                     if reset_scroll {
                         scroll = scroll.vertical_scroll_offset(0.0);

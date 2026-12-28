@@ -891,7 +891,7 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
     let rules = crate::run::build_policy_rules(&cwd, &config_dir, &eff);
     let policy = Arc::new(tea_policy::PolicyEngine::new(&cwd, policy_mode, rules));
     let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-    let events_path = cwd.join(".tea/sessions").join(&session_id).join("events.jsonl");
+    let events_path = tea_workspace::sessions::new_session_events_path(&cwd, &session_id);
     let (log, has_history) = match &args.resume {
         Some(session) => {
             let path = resolve_session_path(&cwd, session)?;

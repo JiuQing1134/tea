@@ -25,7 +25,7 @@ enum Cmd {
     Rpc(RpcCli),
     /// Interactive terminal session (streaming output, approval prompts, slash commands).
     Tui(TuiCli),
-    /// Inspect sessions (list/show/fork/rewind) under .tea/sessions.
+    /// Inspect sessions (list/show/fork/rewind/export/search/delete) stored under ~/.tea/projects/<project>/sessions.
     Sessions(SessionsCli),
     /// Manage workspace trust for project config/skills (status/allow/revoke).
     Trust(TrustCli),
@@ -432,7 +432,7 @@ struct SessionsCli {
 
 #[derive(clap::Subcommand)]
 enum SessionsCmd {
-    /// List sessions in the workspace.
+    /// List sessions for this workspace (under ~/.tea/projects/<project>/sessions; legacy workspace sessions are migrated/merged).
     List {
         /// Print a JSON array
         #[arg(long)]
@@ -468,7 +468,7 @@ enum SessionsCmd {
     Export {
         /// Session id or path to events.jsonl
         session: String,
-        /// Output HTML file (default: .tea/exports/<session>.html)
+        /// Output HTML file (default: .tea/exports/<session>.html in the workspace)
         #[arg(long)]
         out: Option<PathBuf>,
         /// Print the result as a JSON object
@@ -480,6 +480,14 @@ enum SessionsCmd {
         query: String,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a session directory (and all its events) under ~/.tea/projects/<project>/sessions (or legacy <workspace>/.tea/sessions).
+    Delete {
+        /// Session id (a single directory name under the sessions root)
+        session: String,
+        /// Print the result as a JSON object
         #[arg(long)]
         json: bool,
     },
@@ -556,7 +564,7 @@ struct RunCli {
     /// Print NDJSON events to stdout
     #[arg(long)]
     json: bool,
-    /// Path for the event log (default: .tea/sessions/<id>/events.jsonl)
+    /// Path for the event log (default: ~/.tea/projects/<project>/sessions/<id>/events.jsonl)
     #[arg(long)]
     events: Option<PathBuf>,
     /// Override provider base URL
@@ -671,6 +679,7 @@ async fn main() {
                     SessionsCmd::Fork { session, upto, json } => run::SessionsAction::Fork { session, upto, json },
                     SessionsCmd::Rewind { session, to, json } => run::SessionsAction::Rewind { session, to, json },
                     SessionsCmd::Export { session, out, json } => run::SessionsAction::Export { session, out, json },
+                    SessionsCmd::Delete { session, json } => run::SessionsAction::Delete { session, json },
                     SessionsCmd::Search { .. } => unreachable!(),
                 };
                 run::sessions(run::SessionsArgs { cmd, cwd: a.cwd })
@@ -796,5 +805,32 @@ mod cli_tests {
             Cmd::Run(a) => assert_eq!(a.step_timeout, None),
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn sessions_delete_parses_session_json_and_global_cwd() {
+        let cli = Cli::try_parse_from(["te", "sessions", "delete", "ses_abc", "--json"]).expect("parse sessions delete");
+        match cli.cmd {
+            Cmd::Sessions(a) => match a.cmd {
+                SessionsCmd::Delete { session, json } => {
+                    assert_eq!(session, "ses_abc");
+                    assert!(json);
+                }
+                _ => panic!("expected sessions delete"),
+            },
+            _ => panic!("expected sessions command"),
+        }
+        let cli = Cli::try_parse_from(["te", "sessions", "delete", "ses_abc", "--json", "--cwd", "/tmp/ws"]).expect("parse sessions delete with --cwd");
+        match cli.cmd {
+            Cmd::Sessions(a) => {
+                assert_eq!(a.cwd.as_deref(), Some(std::path::Path::new("/tmp/ws")));
+                assert!(matches!(a.cmd, SessionsCmd::Delete { json: true, .. }));
+            }
+            _ => panic!("expected sessions command"),
+        }
+        // `te sessions --help` lists the delete subcommand.
+        use clap::CommandFactory;
+        let help = Cli::command().find_subcommand_mut("sessions").expect("sessions subcommand").render_help().to_string();
+        assert!(help.contains("delete"), "{help}");
     }
 }

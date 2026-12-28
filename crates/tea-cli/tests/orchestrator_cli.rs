@@ -192,11 +192,13 @@ fn wait_dispatch_runs_mock_task_and_steer_resumes_session() {
     assert_eq!(v["task"]["status"], "done");
     assert_eq!(v["task"]["steps"], 2);
     assert_eq!(v["task"]["session_id"], session_id.as_str());
-    // Both turns are in the same session event log.
-    let log_path = root.join("ws/.tea/sessions").join(&session_id).join("events.jsonl");
+    // Both turns are in the same session event log in the Tea home
+    // (`TEA_CONFIG_DIR/projects/<key>/sessions/<session_id>/events.jsonl`).
+    let log_path = tea_workspace::sessions::sessions_root_in(&root.join("cfg"), &root.join("ws")).join(&session_id).join("events.jsonl");
     let log = std::fs::read_to_string(&log_path).expect("session log");
     assert_eq!(log.matches("\"type\":\"turn/started\"").count(), 2, "{log}");
     assert!(log.contains("\"type\":\"session/created\""), "{log}");
+    assert!(!root.join("ws/.tea/sessions").exists(), "session logs live in the Tea home, not the workspace");
 
     // The store file is written under .tea/orchestrator.json and survives restarts.
     assert!(root.join("ws/.tea/orchestrator.json").exists());

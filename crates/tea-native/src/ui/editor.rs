@@ -8,10 +8,20 @@ use crate::app::NativeApp;
 use crate::i18n::{t, tv};
 use crate::ui::Btn;
 
+/// Editor shown for the active file tab (tabs mode: the file replaces the chat in the main
+/// column).
 pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
-    let pal = app.theme.palette();
     let Some(tab) = app.tabs.iter().find(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File).cloned() else { return };
     let Some(path) = tab.path.clone() else { return };
+    draw_editor_for(app, ui, rect, ctx, &path, false);
+}
+
+/// Editor for an explicit workspace-relative file `path`. `closable` adds a × button in
+/// the header: used by the right-hand split pane, where the file is shown beside the chat
+/// (closing asks before discarding unsaved edits, exactly like closing a file tab).
+pub fn draw_editor_for(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context, path: &str, closable: bool) {
+    let path = path.to_string();
+    let pal = app.theme.palette();
     if !app.files.contains_key(&path) {
         return;
     }
@@ -25,7 +35,6 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let dirty = app.files.get(&path).map(|b| b.dirty).unwrap_or(false);
     let truncated = app.files.get(&path).map(|b| b.truncated).unwrap_or(false);
     let size = app.files.get(&path).map(|b| b.size).unwrap_or(0);
-    ui.painter().text(pos2(head.left() + 14.0, head.center().y), Align2::LEFT_CENTER, crate::ui::truncate(&path, 70), FontId::proportional(12.5), pal.text);
     let status = if is_office {
         "preview".to_string()
     } else if dirty {
@@ -33,22 +42,69 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     } else {
         t("saved")
     };
-    let sgal = ui.painter().layout_no_wrap(status.clone(), FontId::proportional(10.5), if dirty { pal.warning } else { pal.success });
+    let status_col = if dirty { pal.warning } else { pal.success };
+    let status_bg = if dirty { pal.warning_soft } else { pal.success_soft };
+    let sgal = ui.painter().layout_no_wrap(status.clone(), FontId::proportional(10.5), status_col);
     let sw = sgal.size().x;
-    let pill_rect = Rect::from_min_size(
-        pos2(head.left() + 24.0 + (path.chars().count().min(70) as f32 * 7.2).min(head.width() - 260.0), head.center().y - 10.0),
-        vec2(sw + 16.0, 20.0),
+    let pill_w = sw + 16.0;
+
+    // Save button (right aligned). Measure its label first so long localized captions grow
+    // the button instead of clipping, and so the header text reserves its real width.
+    let save_label = format!("{}  Ctrl+S", t("Save"));
+    let save_text_w = ui.painter().layout_no_wrap(save_label.clone(), FontId::proportional(11.5), Color32::WHITE).size().x;
+    let save_w = (save_text_w + 24.0).max(92.0);
+    // Split pane: a close × sits to the right of Save and closes the file pane.
+    let close_size = 26.0;
+    let close_rect =
+        closable.then(|| Rect::from_min_size(pos2(head.right() - 10.0 - close_size, head.center().y - close_size / 2.0), vec2(close_size, close_size)));
+    let save_right_pad = if close_rect.is_some() { 10.0 + close_size + 6.0 } else { 12.0 };
+    let save_rect = Rect::from_min_size(pos2(head.right() - save_right_pad - save_w, head.center().y - 13.0), vec2(save_w, 26.0));
+
+    // Header left block: path (measured galley width, truncated to the room left beside the
+    // status pill), then the pill, then the size/truncation hint when there is still space
+    // before the Save button. Measuring the actual galleys keeps CJK / long / monospace paths
+    // from running under the pill or pushing the hint beneath the button.
+    let path_font = FontId::proportional(12.5);
+    let hint_font = FontId::proportional(10.5);
+    let text_left = head.left() + 14.0;
+    let gap = 10.0;
+    let right_limit = save_rect.left() - 10.0;
+    let hint = if is_office {
+        String::new()
+    } else if truncated {
+        format!("{} · {}", fmt_bytes(size), t("truncated read, editing disabled"))
+    } else {
+        fmt_bytes(size)
+    };
+    let hint_w = if hint.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(hint.clone(), hint_font.clone(), pal.muted).size().x };
+    // Reserve a slice for the hint only when the header has room for it; on narrow headers
+    // the path keeps the space and the hint is truncated to whatever room remains.
+    let hint_reserve = if hint.is_empty() { 0.0 } else { (hint_w.min(180.0) + gap).min(((right_limit - text_left) * 0.4).max(0.0)) };
+    let path_max = (right_limit - text_left - gap - pill_w - hint_reserve).max(40.0);
+    let path_show = crate::ui::truncate_width(ui.painter(), &path, path_font.clone(), path_max);
+    let path_w = ui.painter().layout_no_wrap(path_show.clone(), path_font.clone(), pal.text).size().x;
+    let path_resp = ui.interact(
+        Rect::from_min_size(pos2(text_left, head.center().y - 10.0), vec2(path_w.max(8.0), 20.0)),
+        ui.id().with(("editor-path", &path)),
+        Sense::hover(),
     );
-    ui.painter().rect_filled(pill_rect, CornerRadius::same(255), if dirty { pal.warning_soft } else { pal.success_soft });
-    ui.painter().text(pill_rect.center(), Align2::CENTER_CENTER, status, FontId::proportional(10.5), if dirty { pal.warning } else { pal.success });
-    if !is_office {
-        let hint = if truncated { format!("{} · {}", fmt_bytes(size), t("truncated read, editing disabled")) } else { fmt_bytes(size) };
-        ui.painter().text(pos2(pill_rect.right() + 10.0, head.center().y), Align2::LEFT_CENTER, hint, FontId::proportional(10.5), pal.muted);
+    if path_show != path {
+        let _ = path_resp.on_hover_text(&path);
     }
-    // Save button (right aligned)
-    let save_w = 92.0;
-    let save_rect = Rect::from_min_size(pos2(head.right() - save_w - 12.0, head.center().y - 13.0), vec2(save_w, 26.0));
+    ui.painter().text(pos2(text_left, head.center().y), Align2::LEFT_CENTER, &path_show, path_font, pal.text);
+    let pill_rect = Rect::from_min_size(pos2(text_left + path_w + gap, head.center().y - 10.0), vec2(pill_w, 20.0));
+    ui.painter().rect_filled(pill_rect, CornerRadius::same(255), status_bg);
+    ui.painter().text(pill_rect.center(), Align2::CENTER_CENTER, status, FontId::proportional(10.5), status_col);
+    if !hint.is_empty() {
+        let hint_x = pill_rect.right() + gap;
+        let hint_room = right_limit - hint_x;
+        if hint_room >= 24.0 {
+            let hint_show = crate::ui::truncate_width(ui.painter(), &hint, hint_font.clone(), hint_room);
+            ui.painter().text(pos2(hint_x, head.center().y), Align2::LEFT_CENTER, hint_show, hint_font, pal.muted);
+        }
+    }
     let sresp = ui.interact(save_rect, ui.id().with(("save", &path)), Sense::click());
+    crate::ui::accessible_button(&sresp, t("Save"));
     let enabled = dirty && !truncated && !is_office;
     let save_press = enabled && sresp.is_pointer_button_down_on();
     let sfill = if !enabled {
@@ -61,18 +117,37 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         pal.primary
     };
     ui.painter().rect_filled(save_rect, CornerRadius::same(8), sfill);
-    ui.painter().text(
-        save_rect.center(),
-        Align2::CENTER_CENTER,
-        format!("{}  Ctrl+S", t("Save")),
-        FontId::proportional(11.5),
-        if enabled { Color32::WHITE } else { pal.muted },
-    );
+    ui.painter().text(save_rect.center(), Align2::CENTER_CENTER, &save_label, FontId::proportional(11.5), if enabled { Color32::WHITE } else { pal.muted });
     if enabled {
         crate::ui::hand_cursor(ui, &sresp);
     }
     if sresp.clicked() && enabled {
-        app.save_active_file();
+        app.save_file_path(&path);
+    }
+    if let Some(crect) = close_rect {
+        let cresp = ui.interact(crect, ui.id().with(("editor-close", &path)), Sense::click());
+        crate::ui::accessible_button(&cresp, t("Close"));
+        let cpress = cresp.is_pointer_button_down_on();
+        if cpress {
+            ui.painter().rect_filled(crect, CornerRadius::same(8), pal.primary_soft_2);
+        } else if cresp.hovered() {
+            ui.painter().rect_filled(crect, CornerRadius::same(8), pal.selected);
+        }
+        let ccol = if cpress {
+            pal.primary_ink
+        } else if cresp.hovered() {
+            pal.text
+        } else {
+            pal.muted
+        };
+        crate::icons::draw(ui.painter(), Rect::from_center_size(crect.center(), vec2(12.0, 12.0)), crate::icons::Icon::Close, ccol);
+        if cresp.hovered() || cpress {
+            crate::ui::hand_cursor(ui, &cresp);
+        }
+        let cresp = cresp.on_hover_text(t("Close"));
+        if cresp.clicked() {
+            app.close_split_file();
+        }
     }
 
     let body = Rect::from_min_max(pos2(rect.left(), rect.top() + head_h), rect.max);
@@ -105,6 +180,8 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     // The scroll area lives in its own child UI restricted to `body`, so it never
     // overlaps the header (which must stay clickable).
     let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body));
+    // Reserve a gutter for the scrollbars instead of letting them float over the code text.
+    crate::ui::solid_scroll_style(&mut body_ui);
     let font = FontId::monospace(12.5);
     let row_h = body_ui.fonts_mut(|f| f.row_height(&font));
     let line_count = buf.content.lines().count().max(1);
@@ -128,9 +205,10 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(body_inner.min, vec2(body_inner.width(), 1.0))), |_ui| {});
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            // Gutter
+            // Gutter: wide enough to keep the breakpoint dot (left) and line-number digits
+            // (right-aligned at right - 8) separated for any digit count.
             let digits = line_count.to_string().len().max(3) as f32;
-            let gw = digits * 7.6 + 20.0;
+            let gw = digits * 7.6 + 26.0;
             let total_h = (line_count as f32 * row_h).max(body_inner.height());
             let (grect, gresp) = ui.allocate_exact_size(vec2(gw, total_h), Sense::click());
             let gp = ui.painter().clone();
@@ -242,6 +320,7 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
     ui.painter().rect_filled(card, CornerRadius::same(crate::ui::R_XL), pal.canvas);
     ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     ui.scope_builder(UiBuilder::new().max_rect(card), |ui| {
+        crate::ui::solid_scroll_style(ui);
         egui::ScrollArea::vertical().id_salt("office-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(14.0);
             ui.vertical_centered(|ui| {
@@ -312,17 +391,20 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
                             for (ti, tbl) in tables.iter().enumerate() {
                                 ui.add_space(8.0);
                                 let rows = tbl.as_array().cloned().unwrap_or_default();
-                                egui::Grid::new(("docx-table", ti)).striped(true).show(ui, |ui| {
-                                    for (ri, row) in rows.iter().enumerate() {
-                                        if let Some(cells) = row.as_array() {
-                                            for c in cells {
-                                                let txt = c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string());
-                                                ui.label(RichText::new(txt).size(12.0).color(pal.text).strong());
+                                // Wide tables scroll horizontally instead of spilling past the card.
+                                egui::ScrollArea::horizontal().id_salt(("docx-table-scroll", ti)).show(ui, |ui| {
+                                    egui::Grid::new(("docx-table", ti)).striped(true).show(ui, |ui| {
+                                        for (ri, row) in rows.iter().enumerate() {
+                                            if let Some(cells) = row.as_array() {
+                                                for c in cells {
+                                                    let txt = c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string());
+                                                    ui.label(RichText::new(txt).size(12.0).color(pal.text).strong());
+                                                }
+                                                ui.end_row();
                                             }
-                                            ui.end_row();
+                                            let _ = ri;
                                         }
-                                        let _ = ri;
-                                    }
+                                    });
                                 });
                             }
                         }

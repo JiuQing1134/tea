@@ -13,7 +13,7 @@ use crate::i18n::{t, tv};
 use crate::icons::{self, Icon};
 use crate::state::{ChatState, Item, NoticeLevel, Plan};
 use crate::theme::Palette;
-use crate::ui::{alpha, btn_state_colors, deepen, row_button_states, state_button, Btn};
+use crate::ui::{alpha, btn_state_colors, deepen, markdown, row_button_states, state_button, Btn};
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
@@ -58,8 +58,11 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let mut x = rect.left() + CHAT_PAD_X;
     let active_tab = app.tabs.iter().find(|t| t.id == app.active_tab).cloned();
     let is_file = active_tab.as_ref().map(|t| t.kind == TabKind::File).unwrap_or(false);
+    let split_mode = app.file_mode_split();
 
-    if !is_file {
+    // In split mode the chat always stays visible on the left (even while a file is shown
+    // in the right pane), so the session chip stays reachable.
+    if split_mode || !is_file {
         if let Some(sid) = app.state.session_id.clone() {
             if app.state.connection == crate::state::Connection::Connected {
                 let short = crate::ui::short_id(&sid, 16);
@@ -102,13 +105,40 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         }
     }
 
-    // Tabs (hidden while the lone agent tab is the only tab; shown again for file tabs)
+    // Measure the right-side controls (approval bell + problems pill) up front so the tab
+    // strip reserves their real width instead of a hard-coded 150 px that large counts could
+    // overflow and run underneath.
+    let pending = app.state.pending_approvals.len();
+    let errors = app.state.problems.iter().filter(|p| p.severity == "error").count();
+    let warns = app.state.problems.iter().filter(|p| p.severity == "warning").count();
+    let has_problems = app.state.problem_info.is_some() || app.state.problem_unavailable.is_some();
+    let text_w = |s: &str| ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(11.5), Color32::WHITE).size().x;
+    let bell_label = (pending > 0).then(|| format!("{pending}"));
+    // 7 px left pad + 13 px bell + 3 px gap + label + 7 px right pad.
+    let bell_w = bell_label.as_deref().map(|l| 30.0 + text_w(l)).unwrap_or(0.0);
+    let prob_label = has_problems.then(|| if errors == 0 && warns == 0 { "✓ 0".to_string() } else { format!("✕ {errors}  ▲ {warns}") });
+    // 10 px pad each side around the measured label.
+    let prob_w = prob_label.as_deref().map(|l| text_w(l) + 20.0).unwrap_or(0.0);
+    let mut right_reserved = CHAT_PAD_X;
+    if pending > 0 {
+        right_reserved += bell_w + 8.0;
+    }
+    if has_problems {
+        right_reserved += prob_w;
+    }
+
+    // Tabs. Tabs mode: browser-style tabs including the Chat tab (hidden while the lone
+    // agent tab is the only tab). Split mode: the chat lives in the left pane, so only the
+    // open file tabs are listed and clicking one swaps the right-hand file pane.
     let tabs = app.tabs.clone();
-    let show_tabs = tabs.len() > 1;
+    let show_tabs = if split_mode { tabs.iter().any(|t| t.kind == TabKind::File) } else { tabs.len() > 1 };
     let mut switch_to: Option<String> = None;
     let mut close_id: Option<String> = None;
     let tab_font = FontId::proportional(12.5);
     for tab in tabs.iter().filter(|_| show_tabs) {
+        if split_mode && tab.kind == TabKind::Agent {
+            continue;
+        }
         let label = if tab.kind == TabKind::Agent { t("Chat") } else { tab.title.clone() };
         let marker_w = match tab.kind {
             TabKind::Agent => 8.0,
@@ -126,10 +156,10 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let tail_w = if has_close { 6.0 + if dirty { 12.0 } else { 0.0 } + 20.0 } else { 0.0 };
         let w = (10.0 + marker_w + 6.0 + text_w + tail_w + 4.0).max(64.0);
         let tr = Rect::from_min_size(pos2(x, cy - 15.0), vec2(w, 30.0));
-        if tr.right() > rect.right() - 150.0 {
+        if tr.right() > rect.right() - right_reserved - 8.0 {
             break;
         }
-        let active = app.active_tab == tab.id;
+        let active = if split_mode { tab.path.is_some() && app.split_file.as_deref() == tab.path.as_deref() } else { app.active_tab == tab.id };
         let resp = ui.interact(tr, ui.id().with(("tab", &tab.id)), Sense::click());
         crate::ui::accessible_button(&resp, format!("{} {label}", t("Switch to")));
         let pressed = resp.is_pointer_button_down_on();
@@ -213,10 +243,8 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
 
     // ---- right: approval bell, problems ----
     let mut rx = rect.right() - CHAT_PAD_X;
-    let pending = app.state.pending_approvals.len();
-    if pending > 0 {
-        let label = format!("{pending}");
-        let w = 26.0 + label.chars().count() as f32 * 7.0;
+    if let Some(label) = bell_label.as_deref() {
+        let w = bell_w;
         let r = Rect::from_center_size(pos2(rx - w / 2.0, cy), vec2(w, 24.0));
         let resp = ui.interact(r, ui.id().with("top-bell"), Sense::click());
         crate::ui::accessible_button(&resp, t("Pending approvals"));
@@ -236,8 +264,10 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             Stroke::new(1.0_f32, alpha(pal.warning, if hovered || pressed { 170 } else { 90 })),
             egui::StrokeKind::Inside,
         );
-        icons::draw(ui.painter(), Rect::from_center_size(pos2(r.left() + 13.0, cy), vec2(13.0, 13.0)), Icon::Bell, pal.warning);
-        ui.painter().text(r.center() + vec2(7.0, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(11.5), pal.warning);
+        // Leading bell glyph + measured count laid out from the pill's left pad (no manual
+        // centre offset that undersized multi-digit / wide counts).
+        icons::draw(ui.painter(), Rect::from_center_size(pos2(r.left() + 7.0 + 6.5, r.center().y), vec2(13.0, 13.0)), Icon::Bell, pal.warning);
+        ui.painter().text(pos2(r.left() + 7.0 + 13.0 + 3.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), pal.warning);
         if hovered || pressed {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -246,10 +276,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         }
         rx -= w + 8.0;
     }
-    let errors = app.state.problems.iter().filter(|p| p.severity == "error").count();
-    let warns = app.state.problems.iter().filter(|p| p.severity == "warning").count();
-    if app.state.problem_info.is_some() || app.state.problem_unavailable.is_some() {
-        let label = if errors == 0 && warns == 0 { "✓ 0".to_string() } else { format!("✕ {errors}  ▲ {warns}") };
+    if let Some(label) = prob_label {
         let col = if errors > 0 {
             pal.danger
         } else if warns > 0 {
@@ -257,7 +284,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         } else {
             pal.success
         };
-        let w = 22.0 + label.chars().count() as f32 * 7.5;
+        let w = prob_w;
         let r = Rect::from_center_size(pos2(rx - w / 2.0, cy), vec2(w, 24.0));
         let resp = ui.interact(r, ui.id().with("top-problems"), Sense::click());
         crate::ui::accessible_button(&resp, t("Open Problems"));
@@ -292,6 +319,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
 // ------------------------------------------------------------------ chat view
 
 pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+    app.link_rects.clear();
     if rect.width() < 140.0 || rect.height() < 90.0 {
         return; // too small to lay out (e.g. while the window is being minimized/resized)
     }
@@ -351,22 +379,44 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             let _ = app.texture_for_image(ctx, &path);
         }
         let pal_t = app.theme.palette();
-        let textures = &app.image_textures;
-        let timeline_state = &app.state;
         let model = app.settings.model.clone();
-        ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-            // Long histories are virtualized: only the items intersecting the scroll viewport
-            // (plus an overscan margin) are laid out each frame, positioned from cached item
-            // heights. Short chats and the welcome screen keep the simple full layout.
-            if timeline_state.items.len() >= TIMELINE_VIRTUALIZE_MIN {
-                draw_timeline_virtual(ui, pal_t, timeline_state, &model, textures);
+        // Clickable file references inside assistant Markdown: the resolver canonicalizes
+        // the workspace root once per frame; clicked links are collected locally (the
+        // timeline borrows `app.state` immutably) and opened after the draw scope ends.
+        let mut opened_link: Option<markdown::FileLink> = None;
+        let mut link_rects: Vec<(markdown::FileLink, Rect)> = Vec::new();
+        {
+            let link_resolver = markdown::FileLinkResolver::new(app.root_path.as_deref());
+            let textures = &app.image_textures;
+            let timeline_state = &app.state;
+            let mut on_open = |link: markdown::FileLink| {
+                opened_link = Some(link);
+            };
+            let mut link_ctx = markdown::LinkCtx { resolver: Some(&link_resolver), on_open: &mut on_open, rects: Some(&mut link_rects) };
+            ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+                // Long histories are virtualized: only the items intersecting the scroll viewport
+                // (plus an overscan margin) are laid out each frame, positioned from cached item
+                // heights. Short chats and the welcome screen keep the simple full layout.
+                if timeline_state.items.len() >= TIMELINE_VIRTUALIZE_MIN {
+                    draw_timeline_virtual(ui, pal_t, timeline_state, &model, textures, &mut link_ctx);
+                } else {
+                    egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        draw_timeline(ui, pal_t, timeline_state, &model, textures, &mut link_ctx);
+                    });
+                }
+            });
+        }
+        app.link_rects = link_rects;
+        if let Some(link) = opened_link {
+            if link.line.is_some() {
+                let (line, col) = link.line_col();
+                app.open_file_at(&link.path, line, col);
             } else {
-                egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    draw_timeline(ui, pal_t, timeline_state, &model, textures);
-                });
+                app.open_file(&link.path);
             }
-        });
+            ctx.request_repaint();
+        }
     }
     // Queued messages strip sits between the timeline and the composer.
     if queue_h > 0.0 {
@@ -453,14 +503,24 @@ fn draw_queue_strip(app: &mut NativeApp, ui: &mut Ui, rect: Rect) {
     let mut send_now = false;
     let mut clear = false;
     ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
+        // Reserve the measured widths of the right-aligned buttons so the queued summary is
+        // truncated to the actual space left (never a fixed 150 px guess that long localized
+        // labels could overflow).
+        let gap = ui.spacing().item_spacing.x;
+        let clear_label = t("Clear");
+        let send_label = t("Send now");
+        let mut buttons_w = crate::ui::button_width(ui, &clear_label) + gap;
+        if !busy {
+            buttons_w += crate::ui::button_width(ui, &send_label) + gap;
+        }
         let summary = format!("{} ({n}) · {first}{more}", t("Queued"));
-        let summary = crate::ui::truncate_width(ui.painter(), &summary, FontId::proportional(11.5), (inner.width() - 150.0).max(60.0));
+        let summary = crate::ui::truncate_width(ui.painter(), &summary, FontId::proportional(11.5), (inner.width() - buttons_w - 4.0).max(60.0));
         ui.label(RichText::new(summary).size(11.5).color(pal.primary_ink).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if crate::ui::text_button(ui, pal, &t("Clear"), Btn::Subtle, true).clicked() {
+            if crate::ui::text_button(ui, pal, &clear_label, Btn::Subtle, true).clicked() {
                 clear = true;
             }
-            if !busy && crate::ui::text_button(ui, pal, &t("Send now"), Btn::Soft, true).clicked() {
+            if !busy && crate::ui::text_button(ui, pal, &send_label, Btn::Soft, true).clicked() {
                 send_now = true;
             }
         });
@@ -510,7 +570,7 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(t("Configure a provider in Settings → Models & API")).size(12.0).color(pal.text),
                         );
@@ -953,6 +1013,7 @@ fn draw_item_at(
     st: &ChatState,
     fallback_model: &str,
     textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    links: &mut markdown::LinkCtx<'_>,
     left: f32,
     top: f32,
     width: f32,
@@ -961,18 +1022,18 @@ fn draw_item_at(
     let rect = Rect::from_min_size(pos2(left, top), vec2(width, max_h));
     let resp = ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)).id_salt(item_scope_salt(item)), |item_ui| {
         item_ui.set_width(width);
-        draw_timeline_item(item_ui, pal, item, st, fallback_model, textures);
+        draw_timeline_item(item_ui, pal, item, st, fallback_model, textures, links);
     });
     resp.response.rect.height().max(1.0)
 }
 
 /// Child-UI scope for the streaming / busy / outcome tail below the recorded items. Returns
 /// its height (0 when nothing trails the items).
-fn draw_tail_at(ui: &mut Ui, pal: &Palette, st: &ChatState, left: f32, top: f32, width: f32) -> f32 {
+fn draw_tail_at(ui: &mut Ui, pal: &Palette, st: &ChatState, links: &mut markdown::LinkCtx<'_>, left: f32, top: f32, width: f32) -> f32 {
     let rect = Rect::from_min_size(pos2(left, top), vec2(width, 0.0));
     let resp = ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)).id_salt("chat-timeline-tail"), |tui| {
         tui.set_width(width);
-        draw_timeline_tail(tui, pal, st);
+        draw_timeline_tail(tui, pal, st, links);
     });
     let height = resp.response.rect.height();
     if height.is_finite() && height > 0.0 {
@@ -985,7 +1046,14 @@ fn draw_tail_at(ui: &mut Ui, pal: &Palette, st: &ChatState, left: f32, top: f32,
 /// Full sequential timeline: plan card, every item, then the streaming / busy / outcome tail.
 /// Used for short histories; each entry is laid out in a child UI at its computed offset so
 /// widget ids and spacing match the windowed renderer exactly.
-fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str, textures: &std::collections::HashMap<String, egui::TextureHandle>) {
+fn draw_timeline(
+    ui: &mut Ui,
+    pal: &Palette,
+    st: &ChatState,
+    fallback_model: &str,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    links: &mut markdown::LinkCtx<'_>,
+) {
     let width = ui.available_width();
     let left = ui.max_rect().left();
     let top = ui.max_rect().top();
@@ -995,9 +1063,9 @@ fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &st
         y += draw_plan_at(ui, pal, plan, left, top + y, width);
     }
     for item in &st.items {
-        y += draw_item_at(ui, pal, item, st, fallback_model, textures, left, top + y, width, 0.0);
+        y += draw_item_at(ui, pal, item, st, fallback_model, textures, links, left, top + y, width, 0.0);
     }
-    y += draw_tail_at(ui, pal, st, left, top + y, width);
+    y += draw_tail_at(ui, pal, st, links, left, top + y, width);
     ui.expand_to_include_y(top + y);
 }
 
@@ -1007,7 +1075,14 @@ fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &st
 /// measuring pass; every following frame only draws the visible window plus an overscan
 /// margin. Appends and in-place item updates are reconciled incrementally, so streaming at
 /// the bottom of a long session never triggers another full pass.
-fn draw_timeline_virtual(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str, textures: &std::collections::HashMap<String, egui::TextureHandle>) {
+fn draw_timeline_virtual(
+    ui: &mut Ui,
+    pal: &Palette,
+    st: &ChatState,
+    fallback_model: &str,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    links: &mut markdown::LinkCtx<'_>,
+) {
     let ctx = ui.ctx().clone();
     let lang = crate::i18n::lang().code();
     let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
@@ -1028,11 +1103,11 @@ fn draw_timeline_virtual(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_mo
                     y = plan_h;
                 }
                 for item in &st.items {
-                    let height = draw_item_at(ui, pal, item, st, fallback_model, textures, content_left, content_top + y, width, 0.0);
+                    let height = draw_item_at(ui, pal, item, st, fallback_model, textures, links, content_left, content_top + y, width, 0.0);
                     entries.push(TimelineEntry { sig: item_sig(item), height, measured: true });
                     y += height;
                 }
-                let tail_h = draw_tail_at(ui, pal, st, content_left, content_top + y, width);
+                let tail_h = draw_tail_at(ui, pal, st, links, content_left, content_top + y, width);
                 ui.expand_to_include_y(content_top + y + tail_h);
                 ctx.data_mut(|d| {
                     d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).commit_measured(entries, plan_h, width, lang, model);
@@ -1056,13 +1131,13 @@ fn draw_timeline_virtual(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_mo
                 let mut items_total = plan.items_total;
                 for (offset, (&cached, item)) in plan.heights.iter().zip(&st.items[plan.start..plan.end]).enumerate() {
                     let index = plan.start + offset;
-                    let actual = draw_item_at(ui, pal, item, st, fallback_model, textures, content_left, content_top + y, width, cached);
+                    let actual = draw_item_at(ui, pal, item, st, fallback_model, textures, links, content_left, content_top + y, width, cached);
                     items_total += actual - cached;
                     y += actual;
                     updates.push((index, actual));
                 }
                 let items_total = items_total.max(0.0);
-                let tail_h = draw_tail_at(ui, pal, st, content_left, content_top + plan_h + items_total, width);
+                let tail_h = draw_tail_at(ui, pal, st, links, content_left, content_top + plan_h + items_total, width);
                 ui.expand_to_include_y(content_top + plan_h + items_total + tail_h);
                 ctx.data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).record_visible(&updates));
             }
@@ -1096,9 +1171,10 @@ fn draw_timeline_item(
     ui: &mut Ui,
     pal: &Palette,
     item: &Item,
-    st: &ChatState,
-    fallback_model: &str,
+    _st: &ChatState,
+    _fallback_model: &str,
     textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    links: &mut markdown::LinkCtx<'_>,
 ) {
     match item {
         Item::User { text, images, .. } => {
@@ -1136,12 +1212,10 @@ fn draw_timeline_item(
             });
             ui.add_space(6.0);
         }
-        Item::Assistant { seq, text, reasoning, usage, elapsed_ms, .. } => {
-            draw_assistant(ui, pal, Id::new(("reasoning", *seq)), text, reasoning, false);
-            if let Some(u) = usage {
-                let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
-                answer_stats(ui, pal, u, model, *elapsed_ms);
-            }
+        Item::Assistant { seq, text, reasoning, .. } => {
+            // Per-answer stats (tokens/cache/speed/elapsed) are not repeated under every
+            // bubble: they are shown once beside the completion status in the tail line.
+            draw_assistant(ui, pal, Id::new(("reasoning", *seq)), text, reasoning, false, links);
             ui.add_space(6.0);
         }
         Item::Tool { name, args, status, preview, duration_ms, .. } => {
@@ -1170,7 +1244,7 @@ fn draw_timeline_item(
 
 /// Streaming buffers (assistant text still arriving), busy spinner and outcome line trailing
 /// the recorded timeline items.
-fn draw_timeline_tail(ui: &mut Ui, pal: &Palette, st: &ChatState) {
+fn draw_timeline_tail(ui: &mut Ui, pal: &Palette, st: &ChatState, links: &mut markdown::LinkCtx<'_>) {
     let mut keys: Vec<&String> = st.stream.keys().collect();
     keys.sort();
     for k in keys {
@@ -1179,7 +1253,7 @@ fn draw_timeline_tail(ui: &mut Ui, pal: &Palette, st: &ChatState) {
                 continue;
             }
             let stream_text = if buf.text.is_empty() { String::new() } else { format!("{}▌", buf.text) };
-            draw_assistant(ui, pal, Id::new(("reasoning-stream", st.turn_seq, k.as_str())), &stream_text, &buf.reasoning, true);
+            draw_assistant(ui, pal, Id::new(("reasoning-stream", st.turn_seq, k.as_str())), &stream_text, &buf.reasoning, true, links);
             ui.add_space(6.0);
         }
     }
@@ -1198,17 +1272,25 @@ fn draw_timeline_tail(ui: &mut Ui, pal: &Palette, st: &ChatState) {
     if let Some(out) = &st.outcome {
         let outcome = out.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
         if !outcome.is_empty() && !st.is_busy() {
-            let text = out.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let col = match outcome {
                 "finished" => pal.success,
                 "cancelled" => pal.muted,
                 _ => pal.warning,
             };
-            ui.horizontal(|ui| {
+            // Only the completion status is shown (no truncated answer text after it);
+            // the latest answer's token/cache/speed/elapsed stats sit on the same line to
+            // save vertical room in the conversation.
+            let stats = st.items.iter().rev().find_map(|it| match it {
+                Item::Assistant { usage: Some(u), elapsed_ms, .. } => Some((u, *elapsed_ms)),
+                _ => None,
+            });
+            let bits = stats.map(|(u, elapsed)| answer_stats_bits(u, &st.model_name, elapsed)).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new("●").size(9.0).color(col));
-                ui.label(RichText::new(outcome).size(11.5).color(col).strong());
-                if !text.is_empty() {
-                    ui.label(RichText::new(crate::ui::truncate(text, 160)).size(11.0).color(pal.muted));
+                ui.label(RichText::new(t(outcome)).size(11.5).color(col).strong());
+                if !bits.is_empty() {
+                    ui.label(RichText::new(bits.join(" · ")).size(11.0).color(pal.muted));
                 }
             });
         }
@@ -1218,7 +1300,7 @@ fn draw_timeline_tail(ui: &mut Ui, pal: &Palette, st: &ChatState) {
 /// One assistant message bubble. Reasoning lives INSIDE the bubble behind a collapsible
 /// "Reasoning" header: collapsed it is just a compact header (never an empty bubble), and
 /// expanding it shows the full reasoning text inside the bubble above the answer.
-fn draw_assistant(ui: &mut Ui, pal: &Palette, reasoning_id: Id, text: &str, reasoning: &str, streaming: bool) {
+fn draw_assistant(ui: &mut Ui, pal: &Palette, reasoning_id: Id, text: &str, reasoning: &str, streaming: bool, links: &mut markdown::LinkCtx<'_>) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - 34.0).max(180.0));
@@ -1240,7 +1322,11 @@ fn draw_assistant(ui: &mut Ui, pal: &Palette, reasoning_id: Id, text: &str, reas
                     );
                 }
                 if has_text {
-                    crate::ui::markdown::draw(ui, pal, text);
+                    if links.resolver.is_some() {
+                        markdown::draw_with_links(ui, pal, text, links.resolver, &mut *links.on_open, links.rects.as_deref_mut());
+                    } else {
+                        markdown::draw(ui, pal, text);
+                    }
                 } else if streaming && !has_reasoning {
                     ui.spinner();
                 }
@@ -1249,9 +1335,10 @@ fn draw_assistant(ui: &mut Ui, pal: &Palette, reasoning_id: Id, text: &str, reas
     });
 }
 
-/// Per-answer stats line under an assistant bubble: prompt/output tokens, cache-hit %,
-/// speed (tok/s), elapsed time and the ≈ CNY cost estimate (reference pricing table).
-fn answer_stats(ui: &mut Ui, pal: &Palette, usage: &Value, model: &str, elapsed_ms: u64) {
+/// Per-answer stats bits: prompt/output tokens, cache-hit %, speed (tok/s), elapsed time
+/// and the ≈ CNY cost estimate (reference pricing table). Rendered inline beside the
+/// completion status instead of on its own line under each assistant bubble.
+fn answer_stats_bits(usage: &Value, model: &str, elapsed_ms: u64) -> Vec<String> {
     use crate::pricing;
     let n = |k: &str| usage.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
     let inp = n("input_tokens");
@@ -1260,7 +1347,7 @@ fn answer_stats(ui: &mut Ui, pal: &Palette, usage: &Value, model: &str, elapsed_
     let out = n("output_tokens");
     let prompt_tokens = inp + cr + cw;
     if prompt_tokens + out <= 0.0 {
-        return;
+        return Vec::new();
     }
     let cache_pct = if prompt_tokens > 0.0 { (cr / prompt_tokens * 100.0).round() as i64 } else { 0 };
     let mut bits: Vec<String> = vec![
@@ -1279,10 +1366,7 @@ fn answer_stats(ui: &mut Ui, pal: &Palette, usage: &Value, model: &str, elapsed_
     if let Some(cost) = pricing::estimate_cost_cny(usage, model) {
         bits.push(format!("≈{}", pricing::fmt_cny(cost)));
     }
-    ui.horizontal(|ui| {
-        ui.add_space(32.0);
-        ui.add(egui::Label::new(RichText::new(bits.join(" · ")).size(11.5).color(pal.muted)).wrap());
-    });
+    bits
 }
 
 fn draw_tool_card(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, status: &str, preview: &str, duration_ms: u64) {
@@ -1303,12 +1387,29 @@ fn draw_tool_card(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, status: 
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                icons::draw(ui.painter(), Rect::from_center_size(ui.cursor().left_center() + vec2(8.0, 9.0), vec2(14.0, 14.0)), Icon::Code, pal.text_2);
-                ui.add_space(16.0);
-                ui.label(RichText::new(name).size(12.5).color(pal.text).strong());
+                // Allocate the leading icon slot through egui's layout (instead of painting at
+                // a hand-computed cursor offset + add_space) so the name starts after the icon
+                // with the normal item spacing and every widget shares the row's centre line.
+                crate::ui::icon_slot(ui, Icon::Code, pal.text_2, vec2(16.0, 18.0), 14.0);
+                // Reserve the measured pill and duration widths so a long tool name truncates
+                // instead of pushing the pill/duration outside the card or over them.
+                let spacing = ui.spacing().item_spacing.x;
+                let pill_w = crate::ui::pill_width(ui, &label);
+                let duration_text = (duration_ms > 0).then(|| format!("{duration_ms} ms"));
+                let duration_w =
+                    duration_text.as_ref().map(|s| ui.painter().layout_no_wrap(s.clone(), FontId::proportional(11.0), Color32::WHITE).size().x).unwrap_or(0.0);
+                let duration_reserve = if duration_text.is_some() { spacing + duration_w } else { 0.0 };
+                let reserved = pill_w + duration_reserve + spacing;
+                let name_max = (ui.available_width() - reserved).max(40.0);
+                let name_show = crate::ui::truncate_width(ui.painter(), name, FontId::proportional(12.5), name_max);
+                let name_truncated = name_show != name;
+                let name_resp = ui.label(RichText::new(name_show).size(12.5).color(pal.text).strong());
+                if name_truncated {
+                    name_resp.on_hover_text(name);
+                }
                 crate::ui::pill(ui, pal, &label, col, alpha(col, 24), alpha(col, 60));
-                if duration_ms > 0 {
-                    ui.label(RichText::new(format!("{duration_ms} ms")).size(11.0).color(pal.muted));
+                if let Some(dur) = duration_text {
+                    ui.label(RichText::new(dur).size(11.0).color(pal.muted));
                 }
             });
             let brief = summarize_args(args);
@@ -1661,10 +1762,15 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             .and_then(|i| i.get("title").and_then(|v| v.as_str()).map(str::to_string));
         let label = current.unwrap_or_else(|| t("Inbox"));
         let mut new_item = false;
+        // Keep the selected item title inside the 128 px combo's text area (measured width,
+        // not a char count that CJK / long titles overflow).
+        let label_show = crate::ui::truncate_width(bui.painter(), &label, FontId::proportional(11.5), 88.0);
         let combo = egui::ComboBox::from_id_salt("task-item-combo")
-            .selected_text(RichText::new(crate::ui::truncate(&label, 16)).size(11.5).color(pal.text_2))
-            .width(120.0)
-            .height(24.0)
+            .selected_text(RichText::new(label_show).size(11.5).color(pal.text_2))
+            .width(128.0)
+            // `height` is the popup's max outer height (not the button height): 24 px
+            // clipped the Inbox row / menu; allow the list to open fully above the bar.
+            .height(220.0)
             .show_ui(&mut bui, |ui| {
                 let inbox = ui
                     .selectable_label(app.task_item_id.is_none(), t("Inbox"))
@@ -1787,6 +1893,10 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
 
     // Right side: model button + send/stop
     bui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Width left for this right-aligned group (after the left-hand chips). The model
+        // label is truncated to what remains beside the 30 px send/stop buttons so it never
+        // overlaps them or spills out of the composer on a narrow window.
+        let right_avail = ui.available_width().max(0.0);
         let show_stop = app.state.is_busy() || app.connecting;
         let queue_mode = show_stop || app.awaiting_turn_start;
         if show_stop {
@@ -1834,6 +1944,10 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
         // Model button: provider · model
         let model_label = model_button_label(app);
+        let btn_gap = ui.spacing().item_spacing.x;
+        let buttons_w = if show_stop { 60.0 + 2.0 * btn_gap } else { 30.0 + btn_gap };
+        let fixed_w = buttons_w + 4.0;
+        let model_label = crate::ui::truncate_width(ui.painter(), &model_label, FontId::proportional(11.5), (right_avail - fixed_w).max(72.0));
         let states = row_button_states(pal, pal.text_2);
         let label = RichText::new(model_label).size(11.5);
         let mresp = state_button(ui, true, pal.muted, states, |ui| {
@@ -2535,29 +2649,33 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     ui.label(RichText::new(t("Workspace")).size(11.5).color(pal.text).strong());
     if !app.state.workspace.is_empty() {
-        ui.label(RichText::new(crate::ui::truncate(&app.state.workspace, 52)).font(FontId::monospace(10.5)).color(pal.muted));
+        // Measure the path so long / CJK folder paths truncate inside the popup instead of
+        // spilling past its right edge.
+        let path_show = crate::ui::truncate_width(ui.painter(), &app.state.workspace, FontId::monospace(10.5), (ui.available_width() - 4.0).max(40.0));
+        let path_resp = ui.label(RichText::new(path_show.clone()).font(FontId::monospace(10.5)).color(pal.muted));
+        if path_show != app.state.workspace {
+            path_resp.on_hover_text(&app.state.workspace);
+        }
     }
     ui.add_space(2.0);
     let mut submit = false;
     ui.horizontal(|ui| {
-        let open_label = t("Open");
-        let w = (ui.available_width() - crate::ui::button_width(ui, &open_label) - ui.spacing().item_spacing.x - crate::ui::FIELD_PAD_X).max(40.0);
+        // The button beside the path field is the native "choose folder" picker (label
+        // shortened to "Select"); typing a path still works and Enter opens it.
+        let select_label = t("Select");
+        let w = (ui.available_width() - crate::ui::button_width(ui, &select_label) - ui.spacing().item_spacing.x - crate::ui::FIELD_PAD_X).max(40.0);
         let resp = crate::ui::text_field(ui, pal, &mut app.ws_path_input, &t("Workspace folder path"), w, true);
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             submit = true;
         }
-        if crate::ui::text_button(ui, pal, &open_label, Btn::Primary, true).clicked() {
-            submit = true;
+        if crate::ui::text_button(ui, pal, &select_label, Btn::Primary, true).clicked() {
+            app.pick_workspace_folder();
         }
     });
     if submit {
         let p = app.ws_path_input.clone();
         app.open_workspace(&p, ctx);
         app.ws_popup = false;
-    }
-    ui.add_space(4.0);
-    if crate::ui::text_button(ui, pal, &t("Choose folder…"), Btn::Soft, true).clicked() {
-        app.pick_workspace_folder();
     }
     let recent = app.settings.recent_workspaces.clone();
     if !recent.is_empty() {
@@ -2567,7 +2685,12 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             let active = r == app.state.workspace;
             let name = r.replace('\\', "/").rsplit('/').next().unwrap_or(&r).to_string();
             let label_raw = format!("{name}    {r}");
-            let label = crate::ui::truncate_width(ui.painter(), &label_raw, FontId::proportional(11.5), (ui.available_width() - 16.0).max(40.0));
+            let row_w = ui.available_width();
+            // The row button adds `button_padding` on both sides and its 1 px border; keep
+            // the truncated label inside that content box so the button never grows past the
+            // popup width.
+            let label_max = (row_w - 2.0 * ui.spacing().button_padding.x - 4.0).max(40.0);
+            let label_show = crate::ui::truncate_width(ui.painter(), &label_raw, FontId::proportional(11.5), label_max);
             let states = if active {
                 // Already-open workspace: static selected row.
                 let sel = (pal.selected, pal.primary_ink, Color32::TRANSPARENT);
@@ -2575,8 +2698,7 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             } else {
                 row_button_states(pal, pal.text)
             };
-            let row_w = ui.available_width();
-            let label = RichText::new(label).size(11.5);
+            let label = RichText::new(label_show).size(11.5);
             let resp = state_button(ui, true, pal.muted, states, |ui| {
                 let b = egui::Button::new(label).corner_radius(CornerRadius::same(6)).min_size(vec2(row_w, 22.0));
                 ui.add(b)
@@ -2650,7 +2772,8 @@ fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
     }
     let model = if !app.state.model_name.is_empty() { app.state.model_name.clone() } else { selected_model_name(app) };
     if !model.is_empty() {
-        ui.label(RichText::new(crate::ui::truncate(&model, 48)).font(FontId::monospace(10.5)).color(pal.muted));
+        let model_show = crate::ui::truncate_width(ui.painter(), &model, FontId::monospace(10.5), (ui.available_width() - 4.0).max(40.0));
+        ui.label(RichText::new(model_show).font(FontId::monospace(10.5)).color(pal.muted));
     }
     let tt = crate::pricing::fmt_tokens(total_f);
     let wt = crate::pricing::fmt_tokens(window as f64);
@@ -2721,6 +2844,8 @@ fn draw_subagent_popup(app: &mut NativeApp, ui: &mut Ui) {
     let pal = app.theme.palette();
     ui.label(RichText::new(t("Subagents")).size(12.0).color(pal.text).strong());
     let subs = app.state.subagents.clone();
+    // Solid scrollbar: the floating one overlaid the status pills at the right of each row.
+    crate::ui::solid_scroll_style(ui);
     egui::ScrollArea::vertical().id_salt("subagent-list").max_height(300.0).show(ui, |ui| {
         for s in &subs {
             let (col, bg) = if s.status == "running" {

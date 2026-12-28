@@ -18,7 +18,9 @@
 //! Storage: `<workspace>/.tea/orchestrator.json` (atomic save; each
 //! operation re-reads the file so a CLI process and an RPC/desktop process see
 //! each other's items/tasks). Each task's conversation lives in its own
-//! session log `<workspace>/.tea/sessions/<session_id>/events.jsonl`.
+//! session log in the user's Tea home:
+//! `~/.tea/projects/<project-key>/sessions/<session_id>/events.jsonl`
+//! (see the `tea_workspace::sessions` module).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -1086,7 +1088,7 @@ impl ApprovalHandler for TaskApprover {
 
 impl Inner {
     fn session_events_path(&self, session_id: &str) -> PathBuf {
-        self.workspace.join(".tea").join("sessions").join(session_id).join("events.jsonl")
+        tea_workspace::sessions::new_session_events_path(&self.workspace, session_id)
     }
 
     fn emit_task(&self, task: &Task) {
@@ -1343,7 +1345,22 @@ mod tests {
     use tea_llm::provider::{EventStream, LlmError, ModelRequest, StreamEvent};
     use tea_policy::PolicyMode;
 
+    /// Isolated Tea home for this test binary: session logs are written under
+    /// `projects/<key>/sessions/...` here instead of the real `~/.tea`.
+    fn test_config_root() -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("tea_orch_cfg_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("TEA_CONFIG_DIR", &dir);
+            dir
+        })
+        .clone()
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
+        let _ = test_config_root();
         let dir = std::env::temp_dir().join(format!(
             "tea_orch_{name}_{}_{}",
             std::process::id(),
@@ -1473,9 +1490,10 @@ mod tests {
         assert!(report.files.iter().any(|f| f.ends_with("note.txt")), "{:?}", report.files);
         assert!(report.verification.iter().any(|v| v.starts_with("PASS verify:")), "{:?}", report.verification);
         assert!(report.risks.is_empty(), "{:?}", report.risks);
-        // Session events were written to the task's own session log.
+        // Session events were written to the task's own session log under the
+        // Tea home (`~/.tea/projects/<key>/sessions/<id>/events.jsonl`).
         let sid = done.session_id.clone();
-        let events_path = dir.join(".tea/sessions").join(&sid).join("events.jsonl");
+        let events_path = tea_workspace::sessions::session_events_path(&dir, &sid);
         let log = EventLog::replay(&events_path).unwrap();
         assert!(log.events().iter().any(|e| e.kind == "session/created"));
         assert!(log.events().iter().any(|e| e.kind == "file/changed"));
@@ -1636,7 +1654,7 @@ mod tests {
         let done2 = wait_for(&orch, &task.id, "done again", |t| t.status == TaskStatus::Done && t.steps == 2).await;
         assert_eq!(done2.summary.as_deref(), Some("second answer"));
         assert_eq!(done2.session_id, done.session_id);
-        let events = EventLog::replay(dir.join(".tea/sessions").join(&done.session_id).join("events.jsonl")).unwrap();
+        let events = EventLog::replay(tea_workspace::sessions::session_events_path(&dir, &done.session_id)).unwrap();
         // Two turns were started in one session log.
         assert_eq!(events.events().iter().filter(|e| e.kind == "turn/started").count(), 2);
         let _ = std::fs::remove_dir_all(&dir);

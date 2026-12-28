@@ -135,7 +135,15 @@
     "Bell": "铃铛",
     "Ping": "叮声",
     "Success": "成功",
-    "Alert": "警示"
+    "Alert": "警示",
+    "File opening": "文件打开方式",
+    "Split view": "分栏视图",
+    "Files open in a pane beside the chat; the conversation stays visible.": "文件在聊天旁边的窗格中打开，对话保持可见。",
+    "Tabs": "标签页",
+    "Files open in a tab in the same pane, like browser tabs.": "文件在同一窗格的标签页中打开，类似浏览器的标签页。",
+    "Delete chat": "删除聊天",
+    "Delete this chat and all of its messages? This cannot be undone.": "删除这个聊天及其全部消息？此操作无法撤销。",
+    "Chat deleted": "聊天已删除"
   },
   "ja": {
     "No taint flag is set.": "taint フラグは設定されていません。",
@@ -273,7 +281,15 @@
     "Bell": "ベル",
     "Ping": "ピン",
     "Success": "成功",
-    "Alert": "警告"
+    "Alert": "警告",
+    "File opening": "ファイルの開き方",
+    "Split view": "分割ビュー",
+    "Files open in a pane beside the chat; the conversation stays visible.": "ファイルはチャットの横のペインで開き、会話は表示されたままになります。",
+    "Tabs": "タブ",
+    "Files open in a tab in the same pane, like browser tabs.": "ファイルは同じペインのタブで開きます（ブラウザのタブのように）。",
+    "Delete chat": "チャットを削除",
+    "Delete this chat and all of its messages? This cannot be undone.": "このチャットとすべてのメッセージを削除しますか？この操作は元に戻せません。",
+    "Chat deleted": "チャットを削除しました"
   },
   "ko": {
     "No taint flag is set.": "taint 플래그가 설정되어 있지 않습니다.",
@@ -411,7 +427,15 @@
     "Bell": "벨",
     "Ping": "핑",
     "Success": "성공",
-    "Alert": "경고"
+    "Alert": "경고",
+    "File opening": "파일 열기 방식",
+    "Split view": "분할 보기",
+    "Files open in a pane beside the chat; the conversation stays visible.": "파일이 채팅 옆 창에서 열리며 대화가 계속 보입니다.",
+    "Tabs": "탭",
+    "Files open in a tab in the same pane, like browser tabs.": "파일이 브라우저 탭처럼 같은 창의 탭에서 열립니다.",
+    "Delete chat": "채팅 삭제",
+    "Delete this chat and all of its messages? This cannot be undone.": "이 채팅과 모든 메시지를 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
+    "Chat deleted": "채팅이 삭제되었습니다"
   },
   "ru": {
     "No taint flag is set.": "Флаг taint не установлен.",
@@ -549,7 +573,15 @@
     "Bell": "Колокол",
     "Ping": "Пинг",
     "Success": "Успех",
-    "Alert": "Оповещение"
+    "Alert": "Оповещение",
+    "File opening": "Открытие файлов",
+    "Split view": "Раздельный вид",
+    "Files open in a pane beside the chat; the conversation stays visible.": "Файлы открываются в панели рядом с чатом, переписка остаётся видимой.",
+    "Tabs": "Вкладки",
+    "Files open in a tab in the same pane, like browser tabs.": "Файлы открываются во вкладке той же области, как в браузере.",
+    "Delete chat": "Удалить чат",
+    "Delete this chat and all of its messages? This cannot be undone.": "Удалить этот чат и все его сообщения? Это действие нельзя отменить.",
+    "Chat deleted": "Чат удалён"
   },
   "fr": {
     "No taint flag is set.": "Aucun indicateur taint n’est défini.",
@@ -687,7 +719,15 @@
     "Bell": "Cloche",
     "Ping": "Ping",
     "Success": "Succès",
-    "Alert": "Alerte"
+    "Alert": "Alerte",
+    "File opening": "Ouverture des fichiers",
+    "Split view": "Vue partagée",
+    "Files open in a pane beside the chat; the conversation stays visible.": "Les fichiers s’ouvrent dans un volet à côté du chat ; la conversation reste visible.",
+    "Tabs": "Onglets",
+    "Files open in a tab in the same pane, like browser tabs.": "Les fichiers s’ouvrent dans un onglet du même volet, comme dans un navigateur.",
+    "Delete chat": "Supprimer la discussion",
+    "Delete this chat and all of its messages? This cannot be undone.": "Supprimer cette discussion et tous ses messages ? Cette action est irréversible.",
+    "Chat deleted": "Discussion supprimée"
   },
   "de": {
     "No taint flag is set.": "Kein taint-Flag ist gesetzt.",
@@ -825,6 +865,14 @@
     "Bell": "Glocke",
     "Ping": "Ping",
     "Success": "Erfolg",
-    "Alert": "Alarm"
+    "Alert": "Alarm",
+    "File opening": "Dateien öffnen",
+    "Split view": "Geteilte Ansicht",
+    "Files open in a pane beside the chat; the conversation stays visible.": "Dateien werden in einem Bereich neben dem Chat geöffnet; das Gespräch bleibt sichtbar.",
+    "Tabs": "Tabs",
+    "Files open in a tab in the same pane, like browser tabs.": "Dateien werden in einem Tab im selben Bereich geöffnet, wie Browser-Tabs.",
+    "Delete chat": "Chat löschen",
+    "Delete this chat and all of its messages? This cannot be undone.": "Diesen Chat und alle seine Nachrichten löschen? Dies kann nicht rückgängig gemacht werden.",
+    "Chat deleted": "Chat gelöscht"
   }
 }

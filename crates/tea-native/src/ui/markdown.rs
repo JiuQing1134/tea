@@ -5,13 +5,22 @@
 //! assistants use most often (paragraphs, headings, lists, quotes, tables,
 //! inline code, fenced code) and keeps long code lines horizontally scrollable
 //! instead of wrapping their indentation into an unreadable block.
+//!
+//! Inline code spans (`` `src/foo.rs` ``) and Markdown links (`[label](docs/HELP.md)`)
+//! that resolve to an existing file inside the workspace become clickable when drawn via
+//! [`draw_with_links`]: hover shows a pointing hand plus a tooltip, a plain click (never a
+//! drag-selection) opens the file, and `:line` / `:line:col` / `#Lline` suffixes jump to a
+//! line. Everything else (`cargo test`, URLs, missing paths) stays plain text.
 
 use eframe::egui;
 use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{Align, Color32, CornerRadius, FontId, Grid, Label, Margin, RichText, ScrollArea, Stroke, Ui};
+use eframe::egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Galley, Grid, Label, Margin, Pos2, Rect, RichText, ScrollArea, Stroke, Ui};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
+use crate::i18n::t;
 use crate::theme::Palette;
 
 const BODY_SIZE: f32 = 13.5;
@@ -31,10 +40,172 @@ fn append_plain(job: &mut LayoutJob, text: &str, font: &FontId, pal: &Palette) {
     }
 }
 
-/// Styled inline text with only visual formatting. Links remain inert strings;
-/// HTML tags are displayed literally and are never interpreted.
-fn inline_job(text: &str, font: FontId, pal: &Palette) -> LayoutJob {
+// ------------------------------------------------------------------ file references
+
+/// A workspace file referenced from assistant Markdown (an inline code span such as
+/// `` `src/foo.rs` `` or a Markdown link `[label](docs/HELP.md)`), resolved to the
+/// normalized workspace-relative path used by `NativeApp::files`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    /// Workspace-relative, `/`-separated path (as stored in `NativeApp::files`).
+    pub path: String,
+    /// Optional 1-based line number (`path:12`, `path:12:4`, `path#L12`).
+    pub line: Option<usize>,
+    /// Optional 1-based column (`path:12:4`, `path#L12C4`).
+    pub col: Option<usize>,
+    /// Human-readable target shown in the hover tooltip (`docs/HELP.md:12`).
+    pub display: String,
+}
+
+impl FileLink {
+    /// 1-based `(line, column)` jump target (defaults to the top of the file).
+    pub fn line_col(&self) -> (usize, usize) {
+        (self.line.unwrap_or(1).max(1), self.col.unwrap_or(1).max(1))
+    }
+}
+
+/// Resolves inline-code / Markdown-link file references against a workspace root.
+/// Built once per chat draw pass (the root is canonicalized once); every `resolve`
+/// call canonicalizes the candidate path to prove it is an existing regular file inside
+/// the workspace, so symlinks or `..` escaping the root are never accepted.
+pub struct FileLinkResolver {
+    root: Option<PathBuf>,
+}
+
+impl FileLinkResolver {
+    pub fn new(root: Option<&Path>) -> Self {
+        let root = root.and_then(|r| r.canonicalize().ok()).filter(|r| r.is_dir());
+        Self { root }
+    }
+
+    /// Resolve a raw reference (inline code content or Markdown link URL). Returns
+    /// `None` for anything that is not an existing file inside the workspace.
+    pub fn resolve(&self, raw: &str) -> Option<FileLink> {
+        resolve_in_canonical_root(self.root.as_deref()?, raw)
+    }
+}
+
+/// True for tokens that could plausibly be a path: no control characters (newlines/tabs)
+/// and no URL scheme. Spaces are allowed so files such as `my notes.md` work; the
+/// filesystem existence check is the real gate, so shell commands like `cargo test` still
+/// never resolve unless a workspace file literally has that name.
+fn plausible_path_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 1024 && !token.contains("://") && !token.chars().any(|c| c.is_control())
+}
+
+fn strip_wrapping_quotes(s: &str) -> &str {
+    for q in ['"', '\'', '`'] {
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
+}
+
+/// Candidate `(path, line, col)` splits for a token: the whole token first, then with a
+/// `#L12` / `#L12C4` / `#L12-L20` fragment removed, then with a trailing `:line` /
+/// `:line:col` removed. Only numeric suffixes are split off, so Windows drive letters
+/// (`C:\...`) stay intact; the caller checks each candidate against the filesystem.
+fn ref_candidates(token: &str) -> Vec<(&str, Option<usize>, Option<usize>)> {
+    let mut out: Vec<(&str, Option<usize>, Option<usize>)> = vec![(token, None, None)];
+    if let Some((path, frag)) = token.rsplit_once('#') {
+        if !path.is_empty() {
+            let frag = frag.strip_prefix(['L', 'l']).unwrap_or(frag);
+            let (line_part, rest) = match frag.find(['C', 'c', '-']) {
+                Some(i) => (&frag[..i], Some(&frag[i..])),
+                None => (frag, None),
+            };
+            if let Ok(line) = line_part.parse::<usize>() {
+                if line > 0 {
+                    let col = rest
+                        .and_then(|r| r.strip_prefix(['C', 'c']))
+                        .and_then(|c| c.split('-').next())
+                        .and_then(|c| c.parse::<usize>().ok())
+                        .filter(|c| *c > 0);
+                    out.push((path, Some(line), col));
+                }
+            }
+        }
+    }
+    if let Some((head, tail)) = token.rsplit_once(':') {
+        if let Ok(last) = tail.parse::<usize>() {
+            if !head.is_empty() {
+                if last > 0 {
+                    out.push((head, Some(last), None));
+                }
+                if let Some((head2, mid)) = head.rsplit_once(':') {
+                    if let Ok(line) = mid.parse::<usize>() {
+                        if !head2.is_empty() && line > 0 && last > 0 {
+                            out.push((head2, Some(line), Some(last)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// If `candidate` names an existing file inside `root` (canonical), return its
+/// workspace-relative `/`-separated path.
+fn workspace_file(root: &Path, candidate: &str) -> Option<String> {
+    let normalized = candidate.replace('\\', "/");
+    let p = Path::new(&normalized);
+    let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    let resolved = joined.canonicalize().ok()?;
+    if !resolved.is_file() {
+        return None;
+    }
+    let rel = resolved.strip_prefix(root).ok()?;
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    (!rel.is_empty()).then_some(rel)
+}
+
+fn resolve_in_canonical_root(root: &Path, raw: &str) -> Option<FileLink> {
+    let token = raw.trim();
+    if !plausible_path_token(token) {
+        return None;
+    }
+    for (candidate, line, col) in ref_candidates(token) {
+        let candidate = strip_wrapping_quotes(candidate.trim());
+        if candidate.is_empty() || candidate.contains("://") {
+            continue;
+        }
+        if let Some(path) = workspace_file(root, candidate) {
+            let display = match (line, col) {
+                (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
+                (Some(l), None) => format!("{path}:{l}"),
+                _ => path.clone(),
+            };
+            return Some(FileLink { path, line, col, display });
+        }
+    }
+    None
+}
+
+/// A clickable range inside the laid-out inline job text (char indices, matching
+/// `epaint::text::CCursor::index` and `Galley` row char counts).
+#[derive(Clone, Debug)]
+struct LinkSpan {
+    range: Range<usize>,
+    link: FileLink,
+}
+
+/// Resolver + click sink threaded through one Markdown draw pass (and through the chat
+/// timeline's helper functions).
+pub struct LinkCtx<'a> {
+    pub resolver: Option<&'a FileLinkResolver>,
+    /// Invoked with the resolved target when a link is clicked (not when text is dragged).
+    pub on_open: &'a mut dyn FnMut(FileLink),
+    /// When set, every rendered file link records its screen rect (headless UI tests).
+    pub rects: Option<&'a mut Vec<(FileLink, Rect)>>,
+}
+
+// ------------------------------------------------------------------ inline parser
+
+fn inline_job_links(text: &str, font: FontId, pal: &Palette, resolver: Option<&FileLinkResolver>) -> (LayoutJob, Vec<LinkSpan>) {
     let mut job = LayoutJob::default();
+    let mut links: Vec<LinkSpan> = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix('\\') {
@@ -47,9 +218,22 @@ fn inline_job(text: &str, font: FontId, pal: &Palette) -> LayoutJob {
         }
         if let Some(after) = rest.strip_prefix('`') {
             if let Some(end) = after.find('`') {
+                let code = &after[..end];
                 let mut format = plain_format(FontId::monospace(INLINE_CODE_SIZE), pal.primary_ink);
                 format.background = pal.code_bg;
-                job.append(&after[..end], 0.0, format);
+                let link = resolver.and_then(|r| r.resolve(code));
+                if link.is_some() {
+                    // File references keep the inline-code background and gain a link underline.
+                    format.underline = Stroke::new(1.0_f32, pal.primary_ink);
+                }
+                let start = job.text.chars().count();
+                job.append(code, 0.0, format);
+                if let Some(link) = link {
+                    let len = code.chars().count();
+                    if len > 0 {
+                        links.push(LinkSpan { range: start..start + len, link });
+                    }
+                }
                 rest = &after[end + 1..];
                 continue;
             }
@@ -65,9 +249,21 @@ fn inline_job(text: &str, font: FontId, pal: &Palette) -> LayoutJob {
             if let (Some(label_end), Some(url_start)) = (after.find(']'), after.find("](")) {
                 if label_end == url_start {
                     if let Some(url_end) = after[url_start + 2..].find(')') {
+                        let label = &after[..label_end];
+                        let url = &after[url_start + 2..url_start + 2 + url_end];
                         let mut format = plain_format(font.clone(), pal.primary_ink);
                         format.underline = Stroke::new(1.0_f32, pal.primary_ink);
-                        job.append(&after[..label_end], 0.0, format);
+                        // External links stay inert like before; a Markdown link that points at a
+                        // workspace file becomes clickable across its label.
+                        let link = resolver.and_then(|r| r.resolve(url));
+                        let start = job.text.chars().count();
+                        job.append(label, 0.0, format);
+                        if let Some(link) = link {
+                            let len = label.chars().count();
+                            if len > 0 {
+                                links.push(LinkSpan { range: start..start + len, link });
+                            }
+                        }
                         rest = &after[url_start + 2 + url_end + 1..];
                         continue;
                     }
@@ -79,17 +275,122 @@ fn inline_job(text: &str, font: FontId, pal: &Palette) -> LayoutJob {
         append_plain(&mut job, &rest[..next], &font, pal);
         rest = &rest[next..];
     }
-    job
+    (job, links)
 }
 
-fn paragraph(ui: &mut Ui, pal: &Palette, lines: &[String], size: f32) {
+/// Styled inline text with only visual formatting (no file links).
+#[cfg(test)]
+fn inline_job(text: &str, font: FontId, pal: &Palette) -> LayoutJob {
+    inline_job_links(text, font, pal, None).0
+}
+
+// ------------------------------------------------------------------ link hit testing
+
+/// Char index under `pos` (galley-local) with glyph precision: the pointer over either
+/// half of a glyph maps to that glyph (unlike `Galley::cursor_from_pos`, which maps to
+/// the nearest caret boundary and would miss the right half of a link's last character).
+fn char_index_at(galley: &Galley, pos: egui::Vec2) -> Option<usize> {
+    let mut base = 0usize;
+    for placed in &galley.rows {
+        let rect = placed.rect();
+        if pos.y >= rect.top() && pos.y <= rect.bottom() {
+            for (i, glyph) in placed.glyphs.iter().enumerate() {
+                let x0 = placed.pos.x + glyph.pos.x;
+                let x1 = x0 + glyph.advance_width;
+                if pos.x >= x0 - 0.5 && pos.x <= x1 + 0.5 {
+                    return Some(base + i);
+                }
+            }
+            return None;
+        }
+        base += placed.char_count_including_newline();
+    }
+    None
+}
+
+/// The link span under `pos` (galley-local), if any.
+fn hit_link<'a>(galley: &Galley, links: &'a [LinkSpan], pos: egui::Vec2) -> Option<&'a LinkSpan> {
+    let index = char_index_at(galley, pos)?;
+    links.iter().find(|span| span.range.contains(&index))
+}
+
+/// Screen rect covering `range` (char indices) of an already laid-out galley.
+fn span_screen_rect(galley: &Galley, galley_pos: Pos2, range: &Range<usize>) -> Option<Rect> {
+    let offset = galley_pos.to_vec2();
+    let mut base = 0usize;
+    let mut out: Option<Rect> = None;
+    for placed in &galley.rows {
+        for (i, glyph) in placed.glyphs.iter().enumerate() {
+            let index = base + i;
+            if index >= range.start && index < range.end {
+                let r = glyph.logical_rect().translate(placed.pos.to_vec2() + offset);
+                out = Some(match out {
+                    Some(prev) => prev.union(r),
+                    None => r,
+                });
+            }
+        }
+        base += placed.char_count_including_newline();
+        if base >= range.end {
+            break;
+        }
+    }
+    out
+}
+
+/// Draw a wrapped, selectable label exactly like `Label::new(job).wrap().selectable(true)`
+/// (same layout, painting and text-selection/copy behaviour), while keeping the laid-out
+/// galley for link hover/click hit testing. A click on a link span is only reported when
+/// egui registers a click (a drag-selection never does); drag selection/copy keeps working.
+fn link_label(ui: &mut Ui, job: LayoutJob, links: &[LinkSpan], ctx: &mut LinkCtx<'_>) {
+    let label = Label::new(job).wrap().selectable(true);
+    let (galley_pos, galley, response) = label.layout_in_ui(ui);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text()));
+
+    if ui.is_rect_visible(response.rect) {
+        let response_color = ui.style().visuals.text_color();
+        let underline = if response.has_focus() || response.highlighted() { Stroke::new(1.0_f32, response_color) } else { Stroke::NONE };
+        egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, galley_pos, galley.clone(), response_color, underline);
+    }
+
+    if links.is_empty() {
+        return;
+    }
+    if let Some(rects) = ctx.rects.as_deref_mut() {
+        for span in links {
+            if let Some(rect) = span_screen_rect(&galley, galley_pos, &span.range) {
+                rects.push((span.link.clone(), rect));
+            }
+        }
+    }
+
+    // Hover feedback only while not drag-selecting text over the link.
+    if !response.dragged() {
+        if let Some(span) = response.hover_pos().and_then(|pointer| hit_link(&galley, links, pointer - galley_pos)) {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let text = format!("{}\n{}", t("Open file"), span.link.display);
+            let _ = egui::Tooltip::for_widget(&response).at_pointer().show(|ui| {
+                ui.label(text);
+            });
+        }
+    }
+    if response.clicked() {
+        if let Some(span) = response.interact_pointer_pos().and_then(|pointer| hit_link(&galley, links, pointer - galley_pos)) {
+            (ctx.on_open)(span.link.clone());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ block renderer
+
+fn paragraph(ui: &mut Ui, pal: &Palette, lines: &[String], size: f32, ctx: &mut LinkCtx<'_>) {
     if lines.is_empty() {
         return;
     }
     let joined = lines.join("\n");
-    let mut job = inline_job(&joined, FontId::proportional(size), pal);
+    let (mut job, spans) = inline_job_links(&joined, FontId::proportional(size), pal, ctx.resolver);
     job.wrap.max_width = ui.available_width().max(80.0);
-    ui.add(Label::new(job).wrap().selectable(true));
+    link_label(ui, job, &spans, ctx);
     ui.add_space(7.0);
 }
 
@@ -109,28 +410,28 @@ fn heading(ui: &mut Ui, pal: &Palette, level: usize, text: &str) {
     }
 }
 
-fn list_item(ui: &mut Ui, pal: &Palette, marker: &str, text: &str, indent: usize) {
+fn list_item(ui: &mut Ui, pal: &Palette, marker: &str, text: &str, indent: usize, ctx: &mut LinkCtx<'_>) {
     ui.horizontal(|ui| {
         ui.add_space((indent.min(4) * 14) as f32 + 4.0);
         ui.add_sized([22.0, 18.0], Label::new(RichText::new(marker).size(12.5).color(pal.primary_ink)).halign(Align::Min));
         let width = (ui.available_width() - 4.0).max(80.0);
-        let mut job = inline_job(text, FontId::proportional(BODY_SIZE), pal);
+        let (mut job, spans) = inline_job_links(text, FontId::proportional(BODY_SIZE), pal, ctx.resolver);
         job.wrap.max_width = width;
-        ui.add(Label::new(job).wrap().selectable(true));
+        link_label(ui, job, &spans, ctx);
     });
     ui.add_space(3.0);
 }
 
-fn quote(ui: &mut Ui, pal: &Palette, lines: &[String]) {
+fn quote(ui: &mut Ui, pal: &Palette, lines: &[String], ctx: &mut LinkCtx<'_>) {
     egui::Frame::new()
         .fill(pal.surface_2)
         .stroke(Stroke::new(1.0_f32, pal.border))
         .corner_radius(CornerRadius::same(crate::ui::R_MD))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            let mut job = inline_job(&lines.join("\n"), FontId::proportional(12.8), pal);
+            let (mut job, spans) = inline_job_links(&lines.join("\n"), FontId::proportional(12.8), pal, ctx.resolver);
             job.wrap.max_width = ui.available_width().max(80.0);
-            ui.add(Label::new(job).wrap().selectable(true));
+            link_label(ui, job, &spans, ctx);
         });
     ui.add_space(7.0);
 }
@@ -180,7 +481,7 @@ fn is_table_separator(line: &str) -> bool {
         })
 }
 
-fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str) {
+fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str, ctx: &mut LinkCtx<'_>) {
     if rows.is_empty() {
         return;
     }
@@ -196,9 +497,9 @@ fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str) {
                     if row_index == 0 {
                         ui.add(Label::new(RichText::new(value).size(12.2).color(pal.text).strong()).selectable(true));
                     } else {
-                        let mut job = inline_job(value, FontId::proportional(12.2), pal);
+                        let (mut job, spans) = inline_job_links(value, FontId::proportional(12.2), pal, ctx.resolver);
                         job.wrap.max_width = 230.0;
-                        ui.add(Label::new(job).wrap().selectable(true));
+                        link_label(ui, job, &spans, ctx);
                     }
                 }
                 ui.end_row();
@@ -232,8 +533,30 @@ fn list_parts(line: &str) -> Option<(usize, String, String)> {
     None
 }
 
-/// Render assistant Markdown into `ui` using the active palette.
+/// Render assistant Markdown into `ui` using the active palette (no clickable file links;
+/// used by the Help window and other plain Markdown surfaces).
 pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
+    draw_with_links(ui, pal, text, None, &mut |_: FileLink| {}, None);
+}
+
+/// Render assistant Markdown where inline code spans and Markdown links that resolve to
+/// an existing workspace file via `resolver` are clickable: pointing-hand cursor, tooltip
+/// (`Open file` + target path), link underline, and a click (never a drag-selection)
+/// invokes `on_open`. Text selection/copy keeps working. When `rects` is given, every
+/// visible link span's screen rect is recorded there (hover/click hit-testing + tests).
+pub fn draw_with_links(
+    ui: &mut Ui,
+    pal: &Palette,
+    text: &str,
+    resolver: Option<&FileLinkResolver>,
+    on_open: &mut dyn FnMut(FileLink),
+    rects: Option<&mut Vec<(FileLink, Rect)>>,
+) {
+    let mut ctx = LinkCtx { resolver, on_open, rects };
+    draw_markdown(ui, pal, text, &mut ctx);
+}
+
+fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>) {
     let lines: Vec<&str> = text.split('\n').collect();
     let id = stable_id(text);
     let mut index = 0usize;
@@ -244,7 +567,7 @@ pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
         let trimmed = line.trim();
 
         if trimmed.starts_with("```") {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
             paragraph_lines.clear();
             let language = trimmed.trim_start_matches('`').trim().to_string();
             index += 1;
@@ -261,7 +584,7 @@ pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
         }
 
         if trimmed.is_empty() {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
             paragraph_lines.clear();
             index += 1;
             continue;
@@ -269,7 +592,7 @@ pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
 
         let heading_level = trimmed.chars().take_while(|ch| *ch == '#').count();
         if (1..=6).contains(&heading_level) && trimmed.chars().nth(heading_level) == Some(' ') {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
             paragraph_lines.clear();
             heading(ui, pal, heading_level, trimmed.trim_start_matches('#').trim());
             index += 1;
@@ -277,28 +600,28 @@ pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
         }
 
         if let Some(item) = list_parts(line) {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
             paragraph_lines.clear();
             let (indent, marker, item_text) = item;
-            list_item(ui, pal, &marker, &item_text, indent);
+            list_item(ui, pal, &marker, &item_text, indent, ctx);
             index += 1;
             continue;
         }
 
         if trimmed.starts_with('>') {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
             paragraph_lines.clear();
             let mut quoted = Vec::new();
             while index < lines.len() && lines[index].trim_start().starts_with('>') {
                 quoted.push(lines[index].trim_start().trim_start_matches('>').trim_start().to_string());
                 index += 1;
             }
-            quote(ui, pal, &quoted);
+            quote(ui, pal, &quoted, ctx);
             continue;
         }
 
         if index + 1 < lines.len() && line.contains('|') && is_table_separator(lines[index + 1]) {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
             paragraph_lines.clear();
             let mut rows = vec![split_table_row(line)];
             index += 2;
@@ -306,12 +629,12 @@ pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
                 rows.push(split_table_row(lines[index]));
                 index += 1;
             }
-            table(ui, pal, &rows, &format!("{id}-{index}"));
+            table(ui, pal, &rows, &format!("{id}-{index}"), ctx);
             continue;
         }
 
         if matches!(trimmed, "---" | "***" | "___") {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
             paragraph_lines.clear();
             ui.separator();
             ui.add_space(5.0);
@@ -322,7 +645,7 @@ pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
         paragraph_lines.push(line.to_string());
         index += 1;
     }
-    paragraph(ui, pal, &paragraph_lines, BODY_SIZE);
+    paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
 }
 
 #[cfg(test)]
@@ -332,6 +655,17 @@ mod tests {
 
     fn job_text(job: &LayoutJob) -> String {
         job.sections.iter().map(|section| job.text[section.byte_range.clone()].to_string()).collect()
+    }
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tea_md_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("README.md"), "# demo\nline two\n").unwrap();
+        std::fs::write(d.join("docs/HELP.md"), "# help\n").unwrap();
+        std::fs::write(d.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        d
     }
 
     #[test]
@@ -350,5 +684,125 @@ mod tests {
         assert!(!is_table_separator("| a | b |"));
         assert_eq!(list_parts("  - nested"), Some((1, "•".to_string(), "nested".to_string())));
         assert_eq!(list_parts("12. twelfth"), Some((0, "12.".to_string(), "twelfth".to_string())));
+    }
+
+    #[test]
+    fn file_reference_resolver_accepts_workspace_files_and_rejects_commands_urls_and_escapes() {
+        let ws = temp_ws("resolve");
+        let parent_file = ws.parent().unwrap().join(format!("tea_md_outside_{}.txt", std::process::id()));
+        std::fs::write(&parent_file, "outside").unwrap();
+        let resolver = FileLinkResolver::new(Some(&ws));
+
+        // Plain, relative, dot-relative, nested and absolute paths inside the workspace.
+        assert_eq!(resolver.resolve("README.md").map(|l| (l.path, l.line, l.col)), Some(("README.md".into(), None, None)));
+        assert_eq!(resolver.resolve("docs/HELP.md").map(|l| l.path), Some("docs/HELP.md".into()));
+        assert_eq!(resolver.resolve("./src/lib.rs").map(|l| l.path), Some("src/lib.rs".into()));
+        assert_eq!(resolver.resolve("src\\lib.rs").map(|l| l.path), Some("src/lib.rs".into()));
+        let abs = ws.join("docs").join("HELP.md");
+        assert_eq!(resolver.resolve(&abs.to_string_lossy()).map(|l| l.path), Some("docs/HELP.md".into()));
+        // Line suffixes: :line, :line:col and #Lline / #LlineCcol.
+        let at = resolver.resolve("docs/HELP.md:12").expect("line suffix");
+        assert_eq!((at.path.as_str(), at.line, at.col, at.display.as_str()), ("docs/HELP.md", Some(12), None, "docs/HELP.md:12"));
+        let at = resolver.resolve("src/lib.rs:3:7").expect("line:col suffix");
+        assert_eq!((at.path.as_str(), at.line, at.col), ("src/lib.rs", Some(3), Some(7)));
+        let at = resolver.resolve("docs/HELP.md#L8").expect("#L suffix");
+        assert_eq!((at.line, at.col), (Some(8), None));
+        let at = resolver.resolve("docs/HELP.md#L8C4").expect("#L..C suffix");
+        assert_eq!((at.line, at.col), (Some(8), Some(4)));
+        // Quoted reference inside inline code.
+        assert_eq!(resolver.resolve("\"README.md\"").map(|l| l.path), Some("README.md".into()));
+        // Non-files stay non-clickable.
+        for raw in [
+            "cargo test",
+            "git log --oneline",
+            "https://example.com/docs",
+            "mailto:a@b.test",
+            "missing.rs",
+            "docs",
+            "src/../../etc/passwd",
+            "",
+            "   ",
+            "README.md:0",
+        ] {
+            assert_eq!(resolver.resolve(raw), None, "{raw:?} must not resolve");
+        }
+        // A path that escapes the workspace (even if the file exists) is rejected.
+        let escape = format!("../{}", parent_file.file_name().unwrap().to_string_lossy());
+        assert_eq!(resolver.resolve(&escape), None, "paths outside the workspace are rejected");
+        assert_eq!(resolver.resolve(&parent_file.to_string_lossy()), None, "absolute paths outside the workspace are rejected");
+        let _ = std::fs::remove_file(&parent_file);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inline_job_links_marks_only_existing_file_references() {
+        let ws = temp_ws("inline");
+        let resolver = FileLinkResolver::new(Some(&ws));
+        let pal = ThemeId::Light.palette();
+        let (job, links) = inline_job_links(
+            "已写入 `README.md`（5109 字节），运行 `cargo test`，见 [帮助](docs/HELP.md#L2) 与 [web](https://example.test)",
+            FontId::proportional(BODY_SIZE),
+            pal,
+            Some(&resolver),
+        );
+        let texts: Vec<(String, String)> = links
+            .iter()
+            .map(|span| {
+                let text: String = job.text.chars().skip(span.range.start).take(span.range.end - span.range.start).collect();
+                (text, span.link.display.clone())
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![("README.md".to_string(), "README.md".to_string()), ("帮助".to_string(), "docs/HELP.md:2".to_string())],
+            "only the workspace file reference and the workspace Markdown link are clickable"
+        );
+        // The clickable inline code keeps its code background and gains an underline.
+        let readme = job.sections.iter().find(|section| &job.text[section.byte_range.clone()] == "README.md").expect("README section");
+        assert_eq!(readme.format.background, pal.code_bg);
+        assert!(readme.format.underline.width > 0.0);
+        // Commands keep the plain inline-code look (no underline).
+        let cmd = job.sections.iter().find(|section| &job.text[section.byte_range.clone()] == "cargo test").expect("command section");
+        assert_eq!(cmd.format.background, pal.code_bg);
+        assert_eq!(cmd.format.underline.width, 0.0);
+        // Without a resolver nothing is clickable.
+        let (_, none) = inline_job_links("`README.md`", FontId::proportional(BODY_SIZE), pal, None);
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn hit_test_maps_pointer_glyphs_to_link_spans() {
+        let ws = temp_ws("hit");
+        let resolver = FileLinkResolver::new(Some(&ws));
+        let pal = ThemeId::Light.palette();
+        let (mut job, spans) = inline_job_links("see `README.md` now", FontId::proportional(BODY_SIZE), pal, Some(&resolver));
+        job.wrap.max_width = 600.0;
+        let mut checked = false;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                // Glyph 4 is the 'R' of README.md ("see " is 4 chars); the pointer inside it hits the link.
+                let glyph = galley.rows[0].glyphs[4].logical_rect().translate(galley.rows[0].pos.to_vec2());
+                let hit = hit_link(&galley, &spans, glyph.center().to_vec2());
+                assert_eq!(hit.map(|s| s.link.path.as_str()), Some("README.md"), "pointer over the file reference hits the link span");
+                // Its last glyph's right half still hits (glyph-accurate, not caret-boundary).
+                let last = galley.rows[0].glyphs[4 + "README.md".len() - 1].logical_rect().translate(galley.rows[0].pos.to_vec2());
+                let right_half = egui::vec2(last.left() + last.width() * 0.9, last.center().y);
+                assert_eq!(hit_link(&galley, &spans, right_half).map(|s| s.link.path.as_str()), Some("README.md"));
+                // The plain word "see" and the word after the span are not links.
+                assert!(hit_link(&galley, &spans, egui::vec2(1.0, glyph.center().y - glyph.top() + 1.0)).is_none());
+                let after = galley.rows[0].glyphs[4 + "README.md".len() + 1].logical_rect().translate(galley.rows[0].pos.to_vec2());
+                assert!(hit_link(&galley, &spans, after.center().to_vec2()).is_none(), "plain text after the link is not clickable");
+                // The recorded screen rect covers the link glyphs.
+                let rect = span_screen_rect(&galley, Pos2::ZERO, &spans[0].range).expect("link rect");
+                assert!(rect.contains(glyph.center()), "link rect {rect:?} contains its first glyph");
+                checked = true;
+            });
+        });
+        assert!(checked, "headless layout pass ran");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

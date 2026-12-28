@@ -20,7 +20,8 @@ pub mod title_search;
 pub mod titlebar;
 
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
+    self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder,
+    Vec2,
 };
 use std::time::Duration;
 
@@ -141,6 +142,17 @@ pub fn icon_button(ui: &mut Ui, pal: &Palette, icon: Icon, size: f32, active: bo
 
 pub fn paint_icon_button(ui: &Ui, pal: &Palette, rect: Rect, resp: &Response, icon: Icon, active: bool, label: &str) {
     paint_icon_button_rotated(ui, pal, rect, resp, icon, active, label, 0.0);
+}
+
+/// Allocate a `slot`-sized slot in the current row and paint `icon` centred in it at
+/// `icon_size`. Unlike painting at a hand-computed `ui.cursor()` offset followed by
+/// `add_space`, the allocated slot takes part in egui's layout: the next widget is placed
+/// after the icon with the normal item spacing and both are vertically centred on the same
+/// row, so the glyph can never overlap the following label.
+pub fn icon_slot(ui: &mut Ui, icon: Icon, color: Color32, slot: Vec2, icon_size: f32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(slot, Sense::hover());
+    icons::draw(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(icon_size)), icon, color);
+    rect
 }
 
 /// `paint_icon_button` with the glyph rotated `angle` radians clockwise around its centre.
@@ -375,6 +387,75 @@ pub fn text_button(ui: &mut Ui, pal: &Palette, label: &str, kind: Btn, enabled: 
     })
 }
 
+/// One button of a [`split_button_row`] dialog action row.
+#[derive(Clone, Copy)]
+pub struct RowButton<'a> {
+    pub label: &'a str,
+    pub kind: Btn,
+    pub enabled: bool,
+    pub tip: &'a str,
+}
+
+impl<'a> RowButton<'a> {
+    pub fn new(label: &'a str, kind: Btn, enabled: bool) -> Self {
+        Self { label, kind, enabled, tip: "" }
+    }
+    pub fn tip(mut self, tip: &'a str) -> Self {
+        self.tip = tip;
+        self
+    }
+}
+
+fn row_button(ui: &mut Ui, pal: &Palette, b: &RowButton<'_>) -> bool {
+    let resp = text_button(ui, pal, b.label, b.kind, b.enabled);
+    let resp = if b.tip.is_empty() { resp } else { resp.on_hover_text(b.tip) };
+    resp.clicked()
+}
+
+/// Lay out a dialog's button row: `leading` actions stay left-aligned and `trailing`
+/// actions are right-aligned on the same line when every measured label (plus its frame
+/// stroke) fits; when long localized labels make the row wider than `ui`, it falls back to a
+/// wrapping left-to-right row so buttons never overlap each other or the card edge. Returns
+/// the index into `leading ++ trailing` of the clicked button.
+pub fn split_button_row(ui: &mut Ui, pal: &Palette, leading: &[RowButton<'_>], trailing: &[RowButton<'_>]) -> Option<usize> {
+    let gap = ui.spacing().item_spacing.x;
+    let count = leading.len() + trailing.len();
+    let buttons_w: f32 = leading.iter().chain(trailing.iter()).map(|b| button_width(ui, b.label) + 2.0).sum();
+    let gaps_w = gap * count.saturating_sub(1) as f32;
+    let fits = buttons_w + gaps_w + 2.0 <= ui.available_width();
+    let mut clicked = None;
+    if fits {
+        ui.horizontal(|ui| {
+            for (i, b) in leading.iter().enumerate() {
+                if row_button(ui, pal, b) {
+                    clicked = Some(i);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (i, b) in trailing.iter().enumerate().rev() {
+                    if row_button(ui, pal, b) {
+                        clicked = Some(leading.len() + i);
+                    }
+                }
+            });
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            for (i, b) in leading.iter().enumerate() {
+                if row_button(ui, pal, b) {
+                    clicked = Some(i);
+                }
+            }
+            for (i, b) in trailing.iter().enumerate() {
+                if row_button(ui, pal, b) {
+                    clicked = Some(leading.len() + i);
+                }
+            }
+        });
+    }
+    clicked
+}
+
 pub fn pill(ui: &mut Ui, _pal: &Palette, text: &str, fg: Color32, bg: Color32, border: Color32) -> Response {
     egui::Frame::new()
         .fill(bg)
@@ -385,6 +466,13 @@ pub fn pill(ui: &mut Ui, _pal: &Palette, text: &str, fg: Color32, bg: Color32, b
             ui.add(egui::Label::new(RichText::new(text).size(11.0).color(fg)).selectable(false));
         })
         .response
+}
+
+/// Outer width a [`pill`] occupies for `text`: the measured 11 px label plus the 8 px inner
+/// margin and 1 px frame stroke on each side (matching `Frame`'s outer-size rule). Rows can
+/// use it to reserve room for a pill before truncating the text beside it.
+pub fn pill_width(ui: &Ui, text: &str) -> f32 {
+    ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.0), Color32::WHITE).size().x + 18.0
 }
 
 /// Truncate a single-line string so its rendered width fits `max_w` pixels (adds `…`),
@@ -892,8 +980,14 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         app.new_chat();
     }
     if h.close_tab {
-        let id = app.active_tab.clone();
-        if id != "agent" && app.tabs.iter().any(|t| t.id == id) {
+        let id = if app.file_mode_split() {
+            // Split mode: Ctrl+W closes the right-hand file pane (never the chat).
+            app.split_file.as_ref().map(|p| format!("file:{p}")).filter(|id| app.tabs.iter().any(|t| t.id == id.as_str()))
+        } else {
+            let id = app.active_tab.clone();
+            (id != "agent" && app.tabs.iter().any(|t| t.id == id)).then_some(id)
+        };
+        if let Some(id) = id {
             app.close_tab(&id);
         }
     }
@@ -985,8 +1079,24 @@ fn cycled_tab_index(len: usize, current: Option<usize>, forward: bool) -> Option
     })
 }
 
-/// Ctrl+Tab / Ctrl+Shift+Tab: switch `app.active_tab` to the next / previous tab.
+/// Ctrl+Tab / Ctrl+Shift+Tab: switch `app.active_tab` to the next / previous tab. In
+/// split mode the chat has no tab; the cycle runs over the open file tabs and swaps the
+/// right-hand file pane (`app.split_file`).
 fn cycle_tab(app: &mut NativeApp, forward: bool) {
+    if app.file_mode_split() {
+        let files: Vec<(String, String)> =
+            app.tabs.iter().filter(|t| t.kind == crate::app::TabKind::File).filter_map(|t| t.path.clone().map(|p| (t.id.clone(), p))).collect();
+        if files.is_empty() {
+            return;
+        }
+        let cur = files.iter().position(|(_, p)| app.split_file.as_deref() == Some(p.as_str()));
+        let next = if files.len() == 1 { cur.is_none().then_some(0) } else { cycled_tab_index(files.len(), cur, forward) };
+        if let Some(next) = next {
+            let id = files[next].0.clone();
+            app.set_active_tab(&id);
+        }
+        return;
+    }
     let cur = app.tabs.iter().position(|t| t.id == app.active_tab);
     let Some(next) = cycled_tab_index(app.tabs.len(), cur, forward) else { return };
     let id = app.tabs[next].id.clone();
@@ -1247,7 +1357,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     }
 }
 
-/// Main column: top bar (title + tabs) + content (chat / editor).
+/// Main column: top bar (title + tabs) + content (chat / editor / split chat + editor).
 fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
     // Subtle top gradient like the web UI (canvas-top → canvas over 240px).
@@ -1269,15 +1379,62 @@ fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
         chat::draw_topbar(app, ui, top_rect, ctx);
     });
     let content = Rect::from_min_max(pos2(rect.left(), rect.top() + topbar_h), rect.max);
-    ui.scope_builder(UiBuilder::new().max_rect(content), |ui| match app.active_tab.as_str() {
-        "agent" => chat::draw_chat(app, ui, content, ctx),
-        _ => {
-            if app.tabs.iter().any(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File) {
+    let split_mode = app.file_mode_split();
+    let split_path = app.split_file_path().map(str::to_string);
+    if let Some(path) = split_path {
+        // Split mode (default): chat on the left, the opened file in the right-hand pane.
+        draw_split_view(app, ui, content, ctx, &path);
+    } else {
+        let show_editor = !split_mode && app.tabs.iter().any(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File);
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            if show_editor {
                 editor::draw_editor(app, ui, content, ctx);
             } else {
                 chat::draw_chat(app, ui, content, ctx);
             }
-        }
+        });
+    }
+}
+
+/// Minimum width of each pane in the side-by-side split layout. Narrower main columns (e.g.
+/// a wide sidebar on the minimum window size) stack the chat above the file pane vertically
+/// instead of squeezing both below this width.
+const SPLIT_MIN_PANE_W: f32 = 300.0;
+
+/// Geometry of the chat | file split: `(chat_rect, file_rect, stacked_vertically)`.
+/// 50/50 side by side when the content is at least two minimum panes wide (plus the 1 px
+/// divider); otherwise a 50/50 vertical stack so both panes stay usable.
+fn split_pane_rects(content: Rect) -> (Rect, Rect, bool) {
+    if content.width() >= SPLIT_MIN_PANE_W * 2.0 + 1.0 {
+        let mid = content.center().x;
+        let left = Rect::from_min_max(content.min, pos2(mid - 0.5, content.max.y));
+        let right = Rect::from_min_max(pos2(mid + 0.5, content.min.y), content.max);
+        (left, right, false)
+    } else {
+        let mid = content.center().y;
+        let top = Rect::from_min_max(content.min, pos2(content.max.x, mid - 0.5));
+        let bottom = Rect::from_min_max(pos2(content.min.x, mid + 0.5), content.max);
+        (top, bottom, true)
+    }
+}
+
+/// Split file view: the chat stays live in the left pane while the file editor (with its
+/// own Save and close × buttons) occupies the right pane. The two panes are 50/50 with a
+/// 1 px divider, or stacked 50/50 when the main column is too narrow for side by side.
+fn draw_split_view(app: &mut NativeApp, ui: &mut Ui, content: Rect, ctx: &egui::Context, path: &str) {
+    let (chat_rect, file_rect, vertical) = split_pane_rects(content);
+    let pal = app.theme.palette();
+    let divider = if vertical {
+        Rect::from_min_max(pos2(content.left(), chat_rect.bottom()), pos2(content.right(), file_rect.top()))
+    } else {
+        Rect::from_min_max(pos2(chat_rect.right(), content.top()), pos2(file_rect.left(), content.bottom()))
+    };
+    ui.painter().rect_filled(divider, 0.0, pal.border);
+    ui.scope_builder(UiBuilder::new().max_rect(chat_rect), |ui| {
+        chat::draw_chat(app, ui, chat_rect, ctx);
+    });
+    ui.scope_builder(UiBuilder::new().max_rect(file_rect), |ui| {
+        editor::draw_editor_for(app, ui, file_rect, ctx, path, true);
     });
 }
 
@@ -1747,5 +1904,40 @@ mod sash_tests {
         assert_eq!(SIDE_DEFAULT_W.clamp(SIDE_MIN_W, 360.0), 240.0);
         assert_eq!(SIDE_DEFAULT_W.clamp(SIDE_MIN_W, 184.0), 184.0);
         assert_eq!(SIDE_DEFAULT_W.clamp(SIDE_MIN_W, 200.0), 200.0);
+    }
+}
+
+#[cfg(test)]
+mod split_view_tests {
+    use super::*;
+
+    #[test]
+    fn split_panes_are_side_by_side_when_wide_and_stack_when_narrow() {
+        let content = Rect::from_min_max(pos2(284.0, 84.0), pos2(1280.0, 800.0));
+        let (chat, file, vertical) = split_pane_rects(content);
+        assert!(!vertical, "wide main column splits side by side");
+        assert!(chat.width() >= 300.0 && file.width() >= 300.0);
+        assert!((chat.width() - file.width()).abs() <= 1.0, "50/50 split");
+        assert!((chat.right() - file.left()).abs() <= 1.0, "1 px divider between the panes");
+        assert_eq!(chat.left(), content.left());
+        assert_eq!(file.right(), content.right());
+        assert_eq!(file.top(), content.top());
+        assert_eq!(chat.height(), content.height());
+        assert_eq!(file.height(), content.height());
+
+        // Narrow main column: stacks chat above the file pane instead of squeezing both.
+        let narrow = Rect::from_min_max(pos2(44.0, 84.0), pos2(44.0 + 500.0, 700.0));
+        let (chat, file, vertical) = split_pane_rects(narrow);
+        assert!(vertical, "narrow main column stacks vertically");
+        assert_eq!(chat.left(), narrow.left());
+        assert_eq!(chat.width(), narrow.width());
+        assert_eq!(file.width(), narrow.width());
+        assert!((chat.bottom() - file.top()).abs() <= 1.0, "1 px divider between stacked panes");
+        assert!((chat.height() - file.height()).abs() <= 1.0, "50/50 vertical split");
+        // The two-pane side-by-side threshold is inclusive at 2 * min pane + divider.
+        let tight = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 500.0));
+        assert!(split_pane_rects(tight).2);
+        let threshold = Rect::from_min_max(pos2(0.0, 0.0), pos2(SPLIT_MIN_PANE_W * 2.0 + 1.0, 500.0));
+        assert!(!split_pane_rects(threshold).2);
     }
 }

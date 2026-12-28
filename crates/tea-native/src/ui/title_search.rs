@@ -134,6 +134,9 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
             .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow_color() })
             .show(ui, |ui| {
                 ui.set_width(w - 12.0);
+                // Solid scrollbar gutter: the floating bar used to overlay the right-aligned
+                // path/line labels of the result rows.
+                crate::ui::solid_scroll_style(ui);
                 let out = egui::ScrollArea::vertical().id_salt("title-search-scroll").max_height(MAX_DROPDOWN_H).auto_shrink([false, true]).show(ui, |ui| {
                     let mut idx = 0usize;
                     // 1) Files

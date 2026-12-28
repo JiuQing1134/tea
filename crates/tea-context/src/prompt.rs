@@ -213,26 +213,10 @@ pub fn parse_skill_md(content: &str, dir_name: &str) -> (String, String) {
     (name, desc)
 }
 
-/// Config directory used for installed global skills/plugins. Mirrors
-/// `tea_config::default_config_dir` (kept local to avoid a crate cycle).
-fn skills_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("TEA_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("tea");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("tea");
-        }
-    }
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config").join("tea")
+/// Config directory used for installed global skills/plugins. Delegates to the
+/// single Tea home resolver (`~/.tea`, `TEA_CONFIG_DIR` override).
+pub fn skills_config_dir() -> PathBuf {
+    tea_config::default_config_dir()
 }
 
 fn read_skill_in_dir(dir: &Path) -> Option<(String, String)> {

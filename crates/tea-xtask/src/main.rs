@@ -111,8 +111,15 @@ fn with_toolchain_path(cmd: &mut Command) {
 }
 
 fn run_cargo(args: &[&str]) -> Result<String, String> {
+    run_cargo_with_env(args, &[])
+}
+
+fn run_cargo_with_env(args: &[&str], envs: &[(&str, String)]) -> Result<String, String> {
     let mut cmd = Command::new(cargo());
     cmd.args(args).current_dir(repo_root());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     with_toolchain_path(&mut cmd);
     let out = cmd.output().map_err(|e| format!("failed to run cargo {}: {e}", args.join(" ")))?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -189,7 +196,14 @@ fn release_check() -> Result<(), String> {
     println!("cli smoke: ok");
 
     step("native desktop UI (tea-native incl. headless egui UI flow)");
-    let text = run_cargo(&["test", "--offline", "-p", "tea-native"])?;
+    // Isolate tests from the real `~/.tea` home: headless app instances save settings and
+    // workspace state via `tea_config::default_config_dir()`, which would otherwise clobber
+    // the user's `native-ui.json` and pollute `~/.tea/projects/` with temp workspaces.
+    let native_cfg = std::env::temp_dir().join(format!("tea-xtask-native-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&native_cfg);
+    let _ = std::fs::create_dir_all(&native_cfg);
+    let text = run_cargo_with_env(&["test", "--offline", "-p", "tea-native"], &[("TEA_CONFIG_DIR", native_cfg.display().to_string())])?;
+    let _ = std::fs::remove_dir_all(&native_cfg);
     print_test_results(&text);
     let native_passed = count_passed(&text);
     if text.lines().any(|l| l.contains("FAILED")) {

@@ -308,27 +308,40 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                 });
             });
         });
-        ui.painter().rect_filled(
-            Rect::from_min_max(pos2(content_rect.left() + 2.0, chats_rect.top() - 1.0), pos2(content_rect.right() - 2.0, chats_rect.top())),
-            0.0,
-            pal.border,
-        );
         ui.scope_builder(UiBuilder::new().max_rect(chats_rect), |ui| {
             draw_sessions(app, ui, chats_rect, ctx);
         });
         // Drag the seam above the chat-history list to resize it (double-click resets to
         // the default 30% height). Registered after the content so it wins hit-testing.
+        let seam_y = chats_rect.top();
         if !collapsed {
-            let seam_y = chats_rect.top();
             let handle = Rect::from_min_max(pos2(content_rect.left(), seam_y - 4.0), pos2(content_rect.right(), seam_y + 4.0));
             let resp = ui.interact(handle, chats_resize_id, Sense::click_and_drag());
-            if resp.hovered() || resp.dragged() {
+            let hot = resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on();
+            if hot {
                 ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            // Thin horizontal analog of the sidebar's vertical sash: 1 px seam + three small
+            // horizontal grip dots; hover/press/drag turns it into a slim primary bar with
+            // punched-out dots.
+            if hot {
                 ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 0.5), pos2(content_rect.right() - 2.0, seam_y + 0.5)),
+                    Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 0.75), pos2(content_rect.right() - 2.0, seam_y + 0.75)),
                     0.0,
                     pal.primary,
                 );
+                for k in -1..=1 {
+                    ui.painter().circle_filled(pos2(content_rect.center().x + k as f32 * 4.0, seam_y), 1.15, pal.surface);
+                }
+            } else {
+                ui.painter().rect_filled(
+                    Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 1.0), pos2(content_rect.right() - 2.0, seam_y)),
+                    0.0,
+                    pal.border,
+                );
+                for k in -1..=1 {
+                    ui.painter().circle_filled(pos2(content_rect.center().x + k as f32 * 4.0, seam_y - 0.5), 1.0, pal.muted);
+                }
             }
             if resp.double_clicked() {
                 app.settings.sessions_h = None;
@@ -337,6 +350,12 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
             if resp.drag_stopped() {
                 app.save_settings();
             }
+        } else {
+            ui.painter().rect_filled(
+                Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 1.0), pos2(content_rect.right() - 2.0, seam_y)),
+                0.0,
+                pal.border,
+            );
         }
     }
 }
@@ -984,6 +1003,9 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 let outcome = s.get("last_outcome").and_then(|v| v.as_str()).unwrap_or("-").to_string();
                 let ok = outcome == "finished";
                 let active = app.state.session_id.as_deref() == Some(id.as_str()) && app.state.connection == crate::state::Connection::Connected;
+                // A detached sidecar may still be running a turn in the background;
+                // show an amber halo on its dot so parallel chats are visible at a glance.
+                let bg_busy = !active && app.background_busy(&id);
                 let prompt = s.get("first_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let time = fmt_time_short(s.get("created_at").and_then(|v| v.as_str()).unwrap_or(""));
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
@@ -994,12 +1016,18 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 hand_cursor(ui, &resp);
                 let dot_col = if active {
                     pal.primary
+                } else if bg_busy {
+                    pal.warning
                 } else if ok {
                     pal.success
                 } else {
                     pal.muted
                 };
-                ui.painter().circle_filled(pos2(rect.left() + 8.0, rect.center().y), 3.0, dot_col);
+                let dot_pos = pos2(rect.left() + 8.0, rect.center().y);
+                if bg_busy {
+                    ui.painter().circle_filled(dot_pos, 5.5, pal.warning_soft);
+                }
+                ui.painter().circle_filled(dot_pos, 3.0, dot_col);
                 let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
                 crate::ui::accessible_button(&resp, format!("{} {}", t("Open chat"), title));
                 let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
@@ -1031,7 +1059,12 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 if more.clicked() {
                     menu = Some(SessionMenu { id: id.clone(), last_seq, x: more_rect.left(), y: rect.bottom() });
                 } else if resp.clicked() {
-                    resume = Some(id.clone());
+                    // Clicking the chat that is already open is a no-op: it must never
+                    // cancel a running turn or re-attach a sidecar onto itself.
+                    let same_active = active || (app.connecting && app.state.session_id.as_deref() == Some(id.as_str()));
+                    if !same_active {
+                        resume = Some(id.clone());
+                    }
                 } else if resp.secondary_clicked() {
                     if let Some(p) = resp.interact_pointer_pos() {
                         menu = Some(SessionMenu { id: id.clone(), last_seq, x: p.x, y: p.y });

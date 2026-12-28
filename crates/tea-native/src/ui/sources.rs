@@ -113,15 +113,21 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let mut toggle_all_rect: Option<egui::Rect> = None;
     let mut connect_selected_rect: Option<egui::Rect> = None;
     ui.horizontal(|ui| {
-        ui.add(egui::Label::new(RichText::new(t("Official repositories")).size(12.0).color(pal.text).strong()).selectable(false));
+        // Reserve the measured widths of the two right-aligned batch buttons so the heading
+        // truncates instead of colliding with them at narrow dialog widths / long locales.
+        let spacing = ui.spacing().item_spacing.x;
+        let toggle_label = if all_selected { t("Clear selection") } else { t("Select all") };
+        let sel_label = if n_selected == 0 { t("Connect selected") } else { tv("Connect selected ({n})", &[("n", &n_selected.to_string())]) };
+        let btns_w = crate::ui::button_width(ui, &toggle_label) + crate::ui::button_width(ui, &sel_label) + 2.0 * spacing + 4.0;
+        let head_max = (ui.available_width() - btns_w).max(40.0);
+        let head = crate::ui::truncate_width(ui.painter(), &t("Official repositories"), FontId::proportional(12.0), head_max);
+        ui.add(egui::Label::new(RichText::new(head).size(12.0).color(pal.text).strong()).selectable(false));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let toggle_label = if all_selected { t("Clear selection") } else { t("Select all") };
             let resp = crate::ui::text_button(ui, pal, &toggle_label, Btn::Ghost, !unconnected_ids.is_empty());
             toggle_all_rect = Some(resp.rect);
             if resp.clicked() {
                 toggle_all = true;
             }
-            let sel_label = if n_selected == 0 { t("Connect selected") } else { tv("Connect selected ({n})", &[("n", &n_selected.to_string())]) };
             let resp = crate::ui::text_button(ui, pal, &sel_label, Btn::Soft, !loading && n_selected > 0);
             connect_selected_rect = Some(resp.rect);
             if resp.clicked() {

@@ -485,6 +485,29 @@ struct PendingRpcStart {
     force_killed: bool,
 }
 
+/// A detached sidecar that keeps running while another chat is shown. Created when
+/// the user switches chats or starts a new chat: the child process, its stdin and its
+/// reader threads stay alive, so a turn in flight keeps running and its events keep
+/// landing in this session's own `.tea/sessions/<id>/events.jsonl` log. Selecting the
+/// session again promotes this handle back into the active slot (no duplicate spawn,
+/// no cancel); its records resume streaming into the timeline live.
+pub struct BackgroundSession {
+    pub handle: RpcHandle,
+    /// Session id when known (from `get_state`, a live event, or the resume id).
+    pub session_id: Option<String>,
+    /// A turn is in flight (`turn/started` seen and not yet `turn/ended`) or a prompt
+    /// was sent and the turn has not announced itself yet.
+    pub busy: bool,
+    /// Client-side queued follow-up prompts that belonged to this chat when it was
+    /// detached; restored when the chat is shown again.
+    pub queued_prompts: Vec<QueuedPrompt>,
+    /// Deferred "compact now" request belonging to this chat.
+    pub pending_compact: bool,
+    /// Raw `approval_request` records that arrived while detached and are still
+    /// unanswered; replayed so the approval card reappears when the user returns.
+    pub pending_approvals: Vec<Value>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloseIntent {
     Tab(String),
@@ -505,11 +528,24 @@ pub struct NativeApp {
     pub tx: Sender<UiMsg>,
     pub rx: Receiver<UiMsg>,
     pub rpc: Option<RpcHandle>,
+    /// Detached sidecars (session switch / new chat) that keep running in the
+    /// background. Keyed by session id, or `pid:<pid>` for a brand-new sidecar whose
+    /// `get_state` answer has not arrived yet (re-keyed as soon as the id is known).
+    pub background: HashMap<String, BackgroundSession>,
     pending_rpc_start: Option<PendingRpcStart>,
     pub pending: HashMap<String, Pending>,
     pub next_req_id: u64,
     pub expecting_exit: bool,
     pub start_in_flight: u8,
+    /// Session id requested at spawn / promote (`resume`), remembered so a sidecar can
+    /// be keyed in `background` before its `get_state` response arrives.
+    active_resume: Option<String>,
+    /// Suppress the "Session started" toast while re-attaching a promoted background
+    /// sidecar (the chat is continuing, not starting).
+    suppress_start_toast: bool,
+    /// Approval requests stashed while the session was in the background; re-applied
+    /// after the `get_events` hydration response (which rebuilds `state` from history).
+    pending_approval_restore: Vec<Value>,
     pub pending_prompt: Option<QueuedPrompt>,
     pub pending_dispatch: Option<(String, Option<String>)>,
     /// Session history events loaded for this session (the newest window plus
@@ -575,9 +611,19 @@ pub struct NativeApp {
     /// Screen rects of the theme-dot options drawn by Settings → Appearance (used by the
     /// headless UI tests to click a theme).
     pub theme_item_rects: Vec<(crate::theme::ThemeId, egui::Rect)>,
+    /// Screen rects of the "File opening" option cards drawn by Settings → Appearance
+    /// (`"split"` / `"tabs"`), recorded for the headless UI tests.
+    pub file_mode_item_rects: Vec<(String, egui::Rect)>,
+    /// Screen rects of clickable file references in the visible chat timeline, recorded by
+    /// the Markdown renderer each frame (headless UI tests click these to open a file).
+    pub link_rects: Vec<(crate::ui::markdown::FileLink, egui::Rect)>,
     // tabs & files
     pub tabs: Vec<Tab>,
     pub active_tab: String,
+    /// Workspace-relative path shown in the right-hand file pane while file opening is in
+    /// `"split"` mode (the default). `None` → the chat uses the full main column. In
+    /// `"tabs"` mode `active_tab` decides what the main column shows instead.
+    pub split_file: Option<String>,
     pub files: HashMap<String, FileBuf>,
     pub close_confirm: Option<CloseConfirm>,
     // explorer
@@ -590,6 +636,8 @@ pub struct NativeApp {
     pub sessions_error: Option<String>,
     pub session_menu: Option<SessionMenu>,
     pub branch_dialog: Option<BranchDraft>,
+    /// Session id awaiting the destructive "Delete chat" confirmation dialog.
+    pub delete_session_confirm: Option<String>,
     // composer
     pub composer_text: String,
     pub composer_mode: ComposerMode,
@@ -751,6 +799,8 @@ impl NativeApp {
             menu_open: None,
             menu_title_rects: Vec::new(),
             theme_item_rects: Vec::new(),
+            file_mode_item_rects: Vec::new(),
+            link_rects: Vec::new(),
             menu_popup_rect: None,
             menu_item_hits: Vec::new(),
             last_text_focus: None,
@@ -759,6 +809,7 @@ impl NativeApp {
             debug_window_open: false,
             tabs: vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }],
             active_tab: "agent".into(),
+            split_file: None,
             files: HashMap::new(),
             close_confirm: None,
             root_path: None,
@@ -769,6 +820,7 @@ impl NativeApp {
             sessions_error: None,
             session_menu: None,
             branch_dialog: None,
+            delete_session_confirm: None,
             composer_text: String::new(),
             composer_mode: ComposerMode::Chat,
             task_item_id: None,
@@ -850,11 +902,15 @@ impl NativeApp {
             tx,
             rx,
             rpc: None,
+            background: HashMap::new(),
             pending_rpc_start: None,
             pending: HashMap::new(),
             next_req_id: 0,
             expecting_exit: false,
             start_in_flight: 0,
+            active_resume: None,
+            suppress_start_toast: false,
+            pending_approval_restore: Vec::new(),
             pending_prompt: None,
             pending_dispatch: None,
             history_events: Vec::new(),
@@ -1037,6 +1093,12 @@ impl NativeApp {
             self.state.toast("warn", tv("Save or discard {count} unsaved editor file(s) before switching workspaces.", &[("count", &dirty.len().to_string())]));
             return;
         }
+        // Sessions (active + background) live under the workspace's `.tea/sessions`
+        // directory, so switching to a different workspace shuts them all down cleanly.
+        // Re-opening the same workspace keeps them running.
+        if !self.state.workspace.is_empty() && !same_workspace_path(&self.state.workspace, &root) {
+            self.stop_session();
+        }
         self.state.workspace = root.clone();
         self.settings.last_workspace = root.clone();
         self.settings.recent_workspaces.retain(|x| x != &root);
@@ -1048,6 +1110,8 @@ impl NativeApp {
         self.load_persisted_approvals_local();
         self.tabs.retain(|t| t.kind == TabKind::Agent);
         self.active_tab = "agent".into();
+        self.split_file = None;
+        self.link_rects.clear();
         self.files.clear();
         self.tree_children.clear();
         self.tree_expanded.clear();
@@ -1116,19 +1180,115 @@ impl NativeApp {
 
     // ------------------------------------------------------------------ tabs / files
 
+    /// True when files open in the right-hand split pane beside the chat (the default);
+    /// false for `"tabs"` mode (file tabs replace the chat in the main column).
+    pub fn file_mode_split(&self) -> bool {
+        self.settings.file_open_mode != "tabs"
+    }
+
+    /// Path currently shown in the right-hand split pane, if any (split mode only).
+    pub fn split_file_path(&self) -> Option<&str> {
+        if self.file_mode_split() {
+            self.split_file.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Switch how files open (`"split"` right-hand pane or `"tabs"` in-place tabs),
+    /// transition already-open files to the new layout, and persist the choice in
+    /// `native-ui.json`.
+    pub fn set_file_open_mode(&mut self, mode: &str) {
+        let mode = if mode.trim().eq_ignore_ascii_case("tabs") { "tabs" } else { "split" };
+        if self.settings.file_open_mode == mode {
+            return;
+        }
+        self.settings.file_open_mode = mode.to_string();
+        self.apply_file_open_mode();
+        let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    /// Live layout transition when the file-opening setting changes:
+    /// - tabs → split: the active file tab (or the remembered split file) moves into the
+    ///   right-hand pane while the chat stays on the left; with no file open the chat fills
+    ///   the main column.
+    /// - split → tabs: the split file becomes the active tab in the main column (its tab is
+    ///   created if needed); the chat tab is one click away.
+    fn apply_file_open_mode(&mut self) {
+        if self.file_mode_split() {
+            if let Some(path) = self.active_tab.strip_prefix("file:").map(str::to_string) {
+                if self.files.contains_key(&path) && self.tabs.iter().any(|t| t.id == format!("file:{path}")) {
+                    self.split_file = Some(path);
+                }
+            }
+            if let Some(path) = self.split_file.clone() {
+                let id = format!("file:{path}");
+                if self.files.contains_key(&path) && self.tabs.iter().any(|t| t.id == id) {
+                    // Keep `active_tab` on the file so the File menu's Save / Close keep
+                    // targeting the right pane's file; the split layout follows `split_file`.
+                    self.active_tab = id;
+                } else {
+                    self.split_file = None;
+                    if self.active_tab != "agent" && !self.tabs.iter().any(|t| t.id == self.active_tab) {
+                        self.active_tab = "agent".into();
+                    }
+                }
+            }
+        } else if let Some(path) = self.split_file.clone() {
+            let id = format!("file:{path}");
+            if !self.tabs.iter().any(|t| t.id == id) {
+                let title = path.replace('\\', "/").rsplit('/').next().unwrap_or(&path).to_string();
+                self.tabs.push(Tab { id: id.clone(), kind: TabKind::File, title, path: Some(path.clone()) });
+            }
+            if !self.files.contains_key(&path) {
+                self.load_file(&path);
+            }
+            self.active_tab = id;
+        } else if self.active_tab != "agent" && !self.tabs.iter().any(|t| t.id == self.active_tab) {
+            self.active_tab = "agent".into();
+        }
+    }
+
+    /// Reset the main-column view to the chat (new chat / session start). In split mode
+    /// with a file open the chat is already in the left pane, so `active_tab` keeps
+    /// tracking the right-pane file (File-menu Save / Close stay enabled for it).
+    fn focus_chat_tab(&mut self) {
+        if !(self.file_mode_split() && self.split_file.is_some()) {
+            self.active_tab = "agent".into();
+        }
+    }
+
     pub fn set_active_tab(&mut self, id: &str) {
         self.active_tab = id.to_string();
+        // In split mode the file tabs in the top bar act as the right-pane selector.
+        if self.file_mode_split() {
+            if let Some(path) = self.tabs.iter().find(|t| t.id == id && t.kind == TabKind::File).and_then(|t| t.path.clone()) {
+                if !self.files.contains_key(&path) {
+                    self.load_file(&path);
+                }
+                self.split_file = Some(path);
+            }
+        }
     }
 
     pub fn open_file(&mut self, path: &str) {
         let id = format!("file:{path}");
-        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
-            self.active_tab = tab.id.clone();
+        if self.tabs.iter().any(|t| t.id == id) {
+            self.active_tab = id.clone();
+            if self.file_mode_split() {
+                if !self.files.contains_key(path) {
+                    self.load_file(path);
+                }
+                self.split_file = Some(path.to_string());
+            }
             return;
         }
         let title = path.replace('\\', "/").rsplit('/').next().unwrap_or(path).to_string();
         self.tabs.push(Tab { id: id.clone(), kind: TabKind::File, title, path: Some(path.to_string()) });
         self.active_tab = id;
+        if self.file_mode_split() {
+            self.split_file = Some(path.to_string());
+        }
         self.load_file(path);
     }
 
@@ -1188,6 +1348,23 @@ impl NativeApp {
         paths
     }
 
+    /// Close the right-hand split file pane (editor header ×). Unsaved manual edits go
+    /// through the same confirmation as closing a file tab; afterwards the chat fills the
+    /// main column again.
+    pub fn close_split_file(&mut self) {
+        let Some(path) = self.split_file.clone() else { return };
+        let id = format!("file:{path}");
+        if self.tabs.iter().any(|t| t.id == id.as_str()) {
+            self.close_tab(&id);
+        } else {
+            self.files.remove(&path);
+            self.split_file = None;
+            if self.active_tab == id {
+                self.active_tab = "agent".into();
+            }
+        }
+    }
+
     /// Close a tab unless it contains an unsaved manual edit.
     pub fn close_tab(&mut self, id: &str) {
         if id == "agent" {
@@ -1210,10 +1387,23 @@ impl NativeApp {
     fn force_close_tab(&mut self, id: &str) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
         let gone = self.tabs.remove(idx);
+        let mut closed_split = false;
         if gone.kind == TabKind::File {
             if let Some(p) = &gone.path {
                 self.files.remove(p);
+                if self.split_file.as_deref() == Some(p.as_str()) {
+                    self.split_file = None;
+                    closed_split = true;
+                }
             }
+        }
+        if closed_split && self.file_mode_split() {
+            // Closing the split pane returns to the full-width chat; any other file tabs
+            // stay in the top bar and reopen the pane when clicked.
+            if self.active_tab == id {
+                self.active_tab = "agent".into();
+            }
+            return;
         }
         if self.active_tab == id {
             let next = self.tabs.get(idx.saturating_sub(1)).map(|t| t.id.clone()).unwrap_or_else(|| "agent".into());
@@ -1330,12 +1520,21 @@ impl NativeApp {
         Ok(())
     }
 
-    pub fn save_active_file(&mut self) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File) else { return };
-        let Some(path) = tab.path.clone() else { return };
-        match self.save_file(&path) {
-            Ok(()) => self.state.toast("success", tv("Saved {path}", &[("path", &path)])),
+    /// Save the workspace-relative file `path` and toast the result (editor header Save).
+    pub fn save_file_path(&mut self, path: &str) {
+        match self.save_file(path) {
+            Ok(()) => self.state.toast("success", tv("Saved {path}", &[("path", path)])),
             Err(e) => self.state.toast("error", tv("Save failed: {error}", &[("error", &e)])),
+        }
+    }
+
+    pub fn save_active_file(&mut self) {
+        // In split mode the right-pane file is what the user sees and edits; in tabs mode
+        // it is the active file tab.
+        let path = if self.file_mode_split() { self.split_file.clone() } else { None }
+            .or_else(|| self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File).and_then(|t| t.path.clone()));
+        if let Some(path) = path {
+            self.save_file_path(&path);
         }
     }
 
@@ -1378,6 +1577,56 @@ impl NativeApp {
                 rpc::run_cli_json(&bin, &args)
             })();
             CliResult::Branch(res)
+        });
+    }
+
+    /// Open the confirmation dialog for deleting a chat session (right-click → Delete chat).
+    pub fn request_delete_session(&mut self, session: &str, ctx: &egui::Context) {
+        self.session_menu = None;
+        self.delete_session_confirm = Some(session.to_string());
+        crate::ui::overlays::raise_window(ctx, "delete-session-confirm");
+    }
+
+    pub fn cancel_delete_session(&mut self) {
+        self.delete_session_confirm = None;
+    }
+
+    /// Confirmed destructive delete: stop any sidecar that owns this session (so its event
+    /// log is released and a running background turn cannot recreate files), then remove
+    /// the session directory via `te sessions delete`. Other background chats are untouched.
+    pub fn confirm_delete_session(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.delete_session_confirm.take() else { return };
+        let active_matches = self.state.session_id.as_deref() == Some(id.as_str()) || self.active_resume.as_deref() == Some(id.as_str());
+        if active_matches {
+            if let Some(mut handle) = self.rpc.take() {
+                let pid = handle.pid;
+                let _ = handle.send_line("{\"type\":\"shutdown\"}");
+                handle.stdin.take();
+                rpc::terminate_process_tree(pid);
+            }
+            self.pending_rpc_start = None;
+            self.pending.clear();
+            self.expecting_exit = false;
+            self.new_chat();
+            self.state.busy = false;
+        }
+        if let Some(key) = self.find_background_key(&id) {
+            if let Some(mut bg) = self.background.remove(&key) {
+                let _ = bg.handle.send_line("{\"type\":\"shutdown\"}");
+                bg.handle.stdin.take();
+                rpc::terminate_process_tree(bg.handle.pid);
+            }
+        }
+        let root = self.state.workspace.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<Value, String> {
+                let bin = sidecar::resolve_tea_bin()?;
+                let args: Vec<String> = vec!["sessions".into(), "delete".into(), id, "--json".into(), "--cwd".into(), root];
+                rpc::run_cli_json(&bin, &args)
+            })();
+            CliResult::SessionDeleted(res)
         });
     }
 
@@ -1594,13 +1843,11 @@ impl NativeApp {
     // ------------------------------------------------------------------ session control
 
     pub fn start_session(&mut self, resume: Option<String>, ctx: &egui::Context) {
-        // A new/resumed/restarted session does not inherit the previous session's
-        // queued chat messages, pending retry, or deferred compaction. This also
-        // applies when a click coalesces with a session that is already shutting down.
-        self.queued_prompts.clear();
-        self.pending_compact = false;
-        self.drain_retry_at = None;
-        self.awaiting_turn_start = false;
+        // Clicking the chat that is already on screen must never cancel or restart a
+        // running / starting conversation: treat it as a no-op.
+        let active_sid = self.state.session_id.clone();
+        let same_as_active = matches!((resume.as_deref(), active_sid.as_deref()), (Some(r), Some(a)) if !a.is_empty() && r == a);
+
         if self.pending_rpc_start.is_some() {
             // Coalesce rapid session/model clicks while the old sidecar is
             // shutting down; the last requested target wins.
@@ -1609,24 +1856,66 @@ impl NativeApp {
             }
             return;
         }
+
+        if same_as_active && self.rpc.is_some() && (self.state.is_busy() || self.awaiting_turn_start || self.connecting) {
+            return;
+        }
+
         let ws = self.state.workspace.clone();
         if ws.is_empty() {
             self.start_error = t("Open a workspace folder first (use the workspace button in the composer).");
             return;
         }
-        if self.rpc.is_some() {
-            // Never start a second sidecar against the same workspace while
-            // the old one may still be inside a foreground tool. Wait for the
-            // cooperative `shutdown` response (with a bounded force-kill
-            // fallback) and continue in `handle_msg(UiMsg::Exit)`.
+
+        if same_as_active && self.rpc.is_some() {
+            // Explicit restart of the active session (e.g. "Apply to this session"
+            // to switch model/provider): shut the active sidecar down and spawn a
+            // replacement with the same session id once it exits. Background
+            // conversations are not touched.
+            self.queued_prompts.clear();
+            self.pending_compact = false;
+            self.drain_retry_at = None;
+            self.awaiting_turn_start = false;
             self.connecting = true;
-            self.shutdown_rpc();
+            self.shutdown_active_rpc();
             self.pending_rpc_start = Some(PendingRpcStart { resume, since: Instant::now(), force_killed: false });
             ctx.request_repaint_after(std::time::Duration::from_secs(8));
             return;
         }
-        if self.connecting {
+
+        if self.connecting && self.rpc.is_none() {
             return;
+        }
+
+        // Switching chats: keep the currently shown conversation alive in the
+        // background (a turn in flight finishes there and its events keep landing in
+        // its own session log) instead of shutting its sidecar down.
+        if self.rpc.is_some() {
+            self.detach_active();
+        } else {
+            // Nothing to detach: drop the session-scoped client state of the chat
+            // we are leaving (a new / resumed / restarted session never inherits the
+            // previous chat's queued messages, pending retry or deferred compaction).
+            self.queued_prompts.clear();
+            self.pending_compact = false;
+            self.drain_retry_at = None;
+            self.awaiting_turn_start = false;
+            if resume.is_some() {
+                // `pending_prompt` / `pending_dispatch` are only armed for a brand-new
+                // session (`send_prompt` / `dispatch_task` → `start_session(None)`);
+                // they must never leak into a resumed chat.
+                self.pending_prompt = None;
+                self.pending_dispatch = None;
+            }
+        }
+
+        // Re-attach an existing background sidecar for the requested session rather
+        // than spawning a duplicate; otherwise start a normal resume sidecar.
+        if let Some(sid) = resume.as_deref() {
+            if let Some(key) = self.find_background_key(sid) {
+                self.promote_background(key, Some(sid.to_string()), ctx);
+                return;
+            }
         }
         self.spawn_session_now(resume, ctx);
     }
@@ -1635,15 +1924,19 @@ impl NativeApp {
         let ws = self.state.workspace.clone();
         self.connecting = true;
         self.start_error.clear();
-        self.active_tab = "agent".into();
+        self.focus_chat_tab();
         self.state.reset_timeline();
         // The sidecar's `get_state` response is the source of truth for the
         // policy label; until it arrives, fall back to the saved setting.
         self.state.policy_mode.clear();
         self.history_events.clear();
+        self.pending_approval_restore.clear();
+        self.pending.clear();
         self.state.connection = Connection::Starting;
 
         self.started_resumed = resume.is_some();
+        self.active_resume = resume.clone();
+        self.suppress_start_toast = false;
         let mut envs: Vec<(String, String)> = Vec::new();
         let provider = self.settings.provider.clone();
         if provider.trim().is_empty() || provider == "mock" {
@@ -1724,8 +2017,246 @@ impl NativeApp {
         }
     }
 
-    /// Ask the sidecar to shut down and close its stdin; the exit notice arrives via `UiMsg::Exit`.
-    pub fn shutdown_rpc(&mut self) {
+    /// Background-session key for `session_id`: the map key when the session is
+    /// already indexed by id, otherwise the entry whose learned id matches.
+    fn find_background_key(&self, session_id: &str) -> Option<String> {
+        if self.background.contains_key(session_id) {
+            return Some(session_id.to_string());
+        }
+        self.background.iter().find(|(_, bg)| bg.session_id.as_deref() == Some(session_id)).map(|(k, _)| k.clone())
+    }
+
+    /// Background-session key owning the sidecar `pid`.
+    fn background_key_for_pid(&self, pid: u32) -> Option<String> {
+        self.background.iter().find(|(_, bg)| bg.handle.pid == pid).map(|(k, _)| k.clone())
+    }
+
+    /// True when `session_id` has a detached sidecar that is currently running a turn
+    /// (drives the "running in background" indicator in the chat list).
+    pub fn background_busy(&self, session_id: &str) -> bool {
+        self.background.iter().any(|(k, bg)| bg.busy && (k.as_str() == session_id || bg.session_id.as_deref() == Some(session_id)))
+    }
+
+    /// Move the active sidecar into the background registry without shutting it down.
+    /// The sidecar keeps running (a turn in flight finishes and keeps appending to its
+    /// own session log); the active slot's pending requests, queued prompts and busy
+    /// latches are stashed with it / reset so nothing bleeds into the next chat shown.
+    fn detach_active(&mut self) {
+        let Some(mut handle) = self.rpc.take() else { return };
+        let pid = handle.pid;
+        let sid = self.state.session_id.clone().filter(|s| !s.is_empty()).or_else(|| self.active_resume.clone().filter(|s| !s.is_empty()));
+
+        // A prompt (or task dispatch) still waiting for this session to finish
+        // starting belongs to this conversation: send it to the detached sidecar now
+        // instead of letting the next session's start step pick it up.
+        let mut queued: Vec<QueuedPrompt> = std::mem::take(&mut self.queued_prompts);
+        if let Some(p) = self.pending_prompt.take() {
+            self.next_req_id += 1;
+            let mut cmd = p.command();
+            if let Some(o) = cmd.as_object_mut() {
+                o.insert("id".into(), Value::String(format!("bg{}", self.next_req_id)));
+            }
+            if handle.send_line(&cmd.to_string()).is_err() {
+                // The sidecar's stdin is already gone; keep the prompt queued so a
+                // later re-attach still sends it instead of losing it.
+                queued.insert(0, p);
+            }
+        }
+        if let Some((prompt, item_id)) = self.pending_dispatch.take() {
+            self.next_req_id += 1;
+            let mut cmd = json!({"type": "task_dispatch", "prompt": prompt});
+            if let Some(id) = item_id {
+                cmd["item_id"] = json!(id);
+            }
+            if let Some(o) = cmd.as_object_mut() {
+                o.insert("id".into(), Value::String(format!("bg{}", self.next_req_id)));
+            }
+            let _ = handle.send_line(&cmd.to_string());
+        }
+
+        let busy = self.state.is_busy() || self.awaiting_turn_start;
+        let pending_compact = std::mem::take(&mut self.pending_compact);
+        let pending_approvals: Vec<Value> = self.state.pending_approvals.iter().map(approval_request_record).collect();
+
+        let key = sid.clone().unwrap_or_else(|| format!("pid:{pid}"));
+        if sid.is_none() {
+            // Brand-new sidecar whose `get_state` answer hasn't arrived yet: ask again
+            // so the background entry can be found by its session id (live event
+            // records also carry `session_id` and re-key it).
+            self.next_req_id += 1;
+            let probe = json!({"type": "get_state", "id": format!("bg{}", self.next_req_id)});
+            let _ = handle.send_line(&probe.to_string());
+        }
+        let bg = BackgroundSession { handle, session_id: sid, busy, queued_prompts: queued, pending_compact, pending_approvals };
+        if let Some(mut old) = self.background.insert(key, bg) {
+            // Only reachable after a race (two sidecars bound to the same session):
+            // stop the stale one so it cannot keep appending to the same session log.
+            let _ = old.handle.send_line("{\"type\":\"shutdown\"}");
+            old.handle.stdin.take();
+        }
+
+        // Reset the session-scoped client state of the active slot; the sidecar
+        // itself is untouched.
+        self.pending.clear();
+        self.connecting = false;
+        self.start_in_flight = 0;
+        self.awaiting_turn_start = false;
+        self.drain_retry_at = None;
+        self.expecting_exit = false;
+        self.started_resumed = false;
+        self.suppress_start_toast = false;
+        self.active_resume = None;
+        self.start_error.clear();
+        self.pending_approval_restore.clear();
+        self.approval_busy = false;
+        self.approval_feedback.clear();
+    }
+
+    /// Re-attach a detached sidecar as the active chat. Its live turn (if any) keeps
+    /// running: `get_state` + `get_events` restore the session metadata and the
+    /// timeline from the sidecar's own log, and subsequent records from its pid are
+    /// applied live again.
+    fn promote_background(&mut self, key: String, sid_hint: Option<String>, ctx: &egui::Context) {
+        let Some(bg) = self.background.remove(&key) else { return };
+        if self.rpc.is_some() {
+            // Defensive: never drop an active sidecar on the floor.
+            self.detach_active();
+        }
+        self.connecting = true;
+        self.start_error.clear();
+        self.focus_chat_tab();
+        self.state.reset_timeline();
+        // The sidecar's `get_state` response is the source of truth for the
+        // policy label; until it arrives, fall back to the saved setting.
+        self.state.policy_mode.clear();
+        self.history_events.clear();
+        self.pending.clear();
+        self.pending_prompt = None;
+        self.pending_dispatch = None;
+        self.awaiting_turn_start = false;
+        self.drain_retry_at = None;
+        self.expecting_exit = false;
+        self.approval_busy = false;
+        self.approval_feedback.clear();
+
+        let BackgroundSession { handle, session_id, busy, queued_prompts, pending_compact, pending_approvals } = bg;
+        let sid = session_id.or(sid_hint);
+        self.state.session_id = sid.clone();
+        self.active_resume = sid;
+        self.state.busy = busy;
+        self.queued_prompts = queued_prompts;
+        self.pending_compact = pending_compact;
+        // Show already-requested approvals immediately and replay them again after
+        // the `get_events` hydration (which rebuilds `state` from history).
+        self.pending_approval_restore = pending_approvals.clone();
+        for rec in &pending_approvals {
+            self.state.apply_record(rec);
+        }
+
+        self.rpc = Some(handle);
+        self.state.connection = Connection::Connected;
+        self.started_resumed = true;
+        self.suppress_start_toast = true;
+        self.start_in_flight = 2;
+        self.rpc_request(json!({"type": "get_state"}), Pending::GetState);
+        self.rpc_request(json!({"type": "get_events", "after_seq": 0, "limit": 4000, "latest": true}), Pending::GetEvents);
+        self.refresh_orch();
+        self.refresh_sessions(ctx);
+    }
+
+    /// Re-key a background entry once its session id is known (brand-new sidecars
+    /// are provisionally keyed `pid:<pid>` until `get_state` or an event answers).
+    fn note_background_session_id(&mut self, key: &str, session_id: &str) -> String {
+        if session_id.is_empty() {
+            return key.to_string();
+        }
+        if key == session_id {
+            if let Some(bg) = self.background.get_mut(key) {
+                bg.session_id = Some(session_id.to_string());
+            }
+            return key.to_string();
+        }
+        let Some(mut bg) = self.background.remove(key) else { return key.to_string() };
+        bg.session_id = Some(session_id.to_string());
+        if self.background.contains_key(session_id) {
+            // Another sidecar already owns this session id (only possible after a
+            // rapid switch during startup): keep both alive under separate keys.
+            self.background.insert(key.to_string(), bg);
+            return key.to_string();
+        }
+        self.background.insert(session_id.to_string(), bg);
+        session_id.to_string()
+    }
+
+    /// Fold a record emitted by a background sidecar: track its busy state and pending
+    /// approvals, alert on turn completion, and refresh the chat list on `turn/ended`.
+    /// Everything else (deltas, responses, task snapshots) is intentionally ignored so
+    /// it can never reach the active chat.
+    fn handle_background_record(&mut self, pid: u32, record: Value, ctx: &egui::Context) {
+        let Some(mut key) = self.background_key_for_pid(pid) else { return };
+        let rtype = record.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        match rtype.as_str() {
+            "event" => {
+                if let Some(sid) = record.pointer("/event/session_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    key = self.note_background_session_id(&key, sid);
+                }
+                let etype = record.pointer("/event/type").and_then(|v| v.as_str()).unwrap_or("");
+                match etype {
+                    "turn/started" => {
+                        if let Some(bg) = self.background.get_mut(&key) {
+                            bg.busy = true;
+                        }
+                    }
+                    "turn/ended" => {
+                        if let Some(bg) = self.background.get_mut(&key) {
+                            bg.busy = false;
+                            bg.pending_approvals.clear();
+                        }
+                        // Same alert rules as the active chat: only `finished` is a
+                        // normal completion; cancelled / error / max_steps / blocked
+                        // are early exits and use the separate alert tone.
+                        let outcome = record.pointer("/event/data/outcome").and_then(|v| v.as_str()).unwrap_or("");
+                        if outcome == "finished" {
+                            crate::sound::play(&self.settings.sound_done);
+                        } else {
+                            crate::sound::play(&self.settings.sound_exit);
+                        }
+                        // Keep the chat list's outcome / ordering current without
+                        // touching the active chat.
+                        self.refresh_sessions(ctx);
+                    }
+                    _ => {}
+                }
+            }
+            "approval_request" => {
+                if let Some(bg) = self.background.get_mut(&key) {
+                    let dup = record
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|id| bg.pending_approvals.iter().any(|r| r.get("id").and_then(|v| v.as_str()) == Some(id)))
+                        .unwrap_or(false);
+                    if !dup {
+                        bg.pending_approvals.push(record);
+                    }
+                }
+            }
+            // Learn the session id of a freshly started sidecar (the `get_state`
+            // answer or the probe sent on detach).
+            "response"
+                if record.get("command").and_then(|v| v.as_str()) == Some("get_state") && record.get("success").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                if let Some(sid) = record.pointer("/data/session_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let _ = self.note_background_session_id(&key, sid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Ask only the active sidecar to shut down and close its stdin (used when
+    /// restarting the active session with the same id); background conversations
+    /// keep running.
+    fn shutdown_active_rpc(&mut self) {
         if let Some(rpc) = self.rpc.as_mut() {
             self.expecting_exit = true;
             let _ = rpc.send_line("{\"type\":\"shutdown\"}");
@@ -1733,11 +2264,32 @@ impl NativeApp {
         }
     }
 
+    /// Ask the active sidecar and every background sidecar to shut down and close
+    /// their stdin; the exit notices arrive via `UiMsg::Exit`. Used when the app
+    /// closes and by `stop_session` (explicit stop / workspace switch).
+    pub fn shutdown_rpc(&mut self) {
+        self.shutdown_active_rpc();
+        for (_, mut bg) in self.background.drain() {
+            let _ = bg.handle.send_line("{\"type\":\"shutdown\"}");
+            bg.handle.stdin.take();
+        }
+    }
+
     pub fn stop_session(&mut self) {
         self.pending_rpc_start = None;
+        // Sessions are scoped to the workspace's `.tea/sessions` directory: an
+        // explicit stop (or workspace switch) closes the active sidecar and every
+        // background conversation.
         self.shutdown_rpc();
+        self.rpc = None;
+        self.pending.clear();
+        self.expecting_exit = false;
+        self.start_in_flight = 0;
         self.state.connection = Connection::Disconnected;
         self.state.busy = false;
+        if let Some(s) = self.state.session.as_mut().and_then(|v| v.as_object_mut()) {
+            s.insert("active_turn".into(), Value::Bool(false));
+        }
         self.state.stream.clear();
         self.state.pending_approvals.clear();
         self.connecting = false;
@@ -1745,19 +2297,49 @@ impl NativeApp {
         self.queued_prompts.clear();
         self.pending_compact = false;
         self.drain_retry_at = None;
+        self.started_resumed = false;
+        self.suppress_start_toast = false;
+        self.active_resume = None;
+        self.pending_approval_restore.clear();
+        self.approval_busy = false;
     }
 
+    /// Close the active chat and start a blank one. Any running conversation is
+    /// detached into the background (never cancelled): it stays reachable in the
+    /// chat list with its turn continuing / its final result.
     pub fn new_chat(&mut self) {
-        if self.connecting {
-            return;
+        if self.pending_rpc_start.is_some() {
+            // The previous sidecar is already shutting down for a same-session
+            // restart; drop the pending restart so it does not respawn on exit.
+            self.pending_rpc_start = None;
+            self.rpc = None;
+            self.pending.clear();
+            self.expecting_exit = false;
+        } else if self.rpc.is_some() {
+            self.detach_active();
         }
-        self.stop_session();
+        self.connecting = false;
+        self.start_in_flight = 0;
+        self.awaiting_turn_start = false;
+        self.pending_compact = false;
+        self.drain_retry_at = None;
+        self.queued_prompts.clear();
+        self.pending_prompt = None;
+        self.pending_dispatch = None;
+        self.started_resumed = false;
+        self.suppress_start_toast = false;
+        self.active_resume = None;
+        self.start_error.clear();
+        self.pending_approval_restore.clear();
+        self.approval_busy = false;
+        self.approval_feedback.clear();
+        self.expecting_exit = false;
         self.state.reset_timeline();
         self.history_events.clear();
         self.state.session_id = None;
         self.state.session = None;
         self.state.connection = Connection::Disconnected;
-        self.active_tab = "agent".into();
+        self.focus_chat_tab();
     }
 
     // ------------------------------------------------------------------ image attachments
@@ -2257,7 +2839,22 @@ impl NativeApp {
     pub fn handle_msg(&mut self, msg: UiMsg, ctx: &egui::Context) {
         match msg {
             UiMsg::Record(v) => self.handle_record(v, ctx),
+            UiMsg::RpcRecord { pid, record } => {
+                if self.rpc.as_ref().map(|r| r.pid) == Some(pid) {
+                    self.handle_record(record, ctx);
+                } else {
+                    // A record from a detached (background) sidecar must never reach
+                    // the active chat.
+                    self.handle_background_record(pid, record, ctx);
+                }
+            }
             UiMsg::Log { stream, line } => self.state.push_log(&stream, &line),
+            UiMsg::RpcLog { pid, stream, line } => {
+                // Only the active sidecar's stray output / stderr goes to its log.
+                if self.rpc.as_ref().map(|r| r.pid) == Some(pid) {
+                    self.state.push_log(&stream, &line);
+                }
+            }
             UiMsg::Exit { pid, code, success } => {
                 let was_current = self.rpc.as_ref().map(|r| r.pid) == Some(pid);
                 if was_current {
@@ -2272,13 +2869,22 @@ impl NativeApp {
                         self.state.toast("warn", tv("Sidecar exited with code {code}", &[("code", &code.unwrap_or(0).to_string())]));
                     }
                     self.expecting_exit = false;
-                    if let Some(next) = self.pending_rpc_start.take() {
-                        self.spawn_session_now(next.resume, ctx);
-                    }
                     // A dead sidecar can never finish the turn that kept these latches
                     // set; release them so the queue / UI are usable again.
                     self.awaiting_turn_start = false;
                     self.drain_retry_at = None;
+                    self.pending_approval_restore.clear();
+                    if let Some(next) = self.pending_rpc_start.take() {
+                        // Re-evaluate through `start_session` so a coalesced click on
+                        // a session that already runs in the background promotes it
+                        // instead of spawning a duplicate.
+                        self.start_session(next.resume, ctx);
+                    }
+                } else if let Some(key) = self.background_key_for_pid(pid) {
+                    // A background sidecar exited (idle session closed, crashed or was
+                    // shut down): drop only its registry entry; the active chat and
+                    // the other background conversations are unaffected.
+                    self.background.remove(&key);
                 }
                 let _ = success;
             }
@@ -2425,6 +3031,7 @@ impl NativeApp {
                 self.finish_start_step();
             }
             Pending::GetEvents => {
+                let mut hydrated = false;
                 if ok {
                     if let Some(events) = data.get("events").and_then(|v| v.as_array()) {
                         let has_older = data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2435,6 +3042,30 @@ impl NativeApp {
                             self.state.hydrate_window(events, has_older);
                         } else {
                             self.state.has_older = false;
+                        }
+                        hydrated = true;
+                    }
+                }
+                if hydrated {
+                    // `get_state` may have been answered while a turn was running (a
+                    // re-attached background chat). Sync the session snapshot's
+                    // `active_turn` with the hydrated timeline; live events then keep it
+                    // current (turn/started / turn/ended) so `is_busy()` cannot stay
+                    // latched after the running turn finishes.
+                    let busy = self.state.busy;
+                    if let Some(s) = self.state.session.as_mut().and_then(|v| v.as_object_mut()) {
+                        s.insert("active_turn".into(), Value::Bool(busy));
+                    }
+                }
+                // Hydration rebuilds `state` from history and drops pending approval
+                // cards; re-apply approvals that were still waiting in the sidecar
+                // when this chat was re-attached from the background (only if the
+                // turn that asked for them is still running).
+                if !self.pending_approval_restore.is_empty() {
+                    let restore = std::mem::take(&mut self.pending_approval_restore);
+                    if hydrated && self.state.is_busy() {
+                        for rec in &restore {
+                            self.state.apply_record(rec);
                         }
                     }
                 }
@@ -2569,6 +3200,7 @@ impl NativeApp {
                 if ok {
                     self.state.answer_approval(&id, &decision, feedback.as_deref());
                     self.approval_feedback.clear();
+                    self.pending_approval_restore.retain(|r| r.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
                 }
             }
             Pending::Compact => {
@@ -2693,16 +3325,19 @@ impl NativeApp {
             self.start_error.clear();
             let pid = self.rpc.as_ref().map(|r| r.pid).unwrap_or(0);
             let resumed = self.started_resumed;
-            let mut msg = t("Session started");
-            if resumed {
-                if let Some(sid) = &self.state.session_id {
-                    msg.push_str(&tv(" (resumed {session})", &[("session", sid)]));
+            // Re-attaching a background sidecar is not a new session start: no toast.
+            if !std::mem::take(&mut self.suppress_start_toast) {
+                let mut msg = t("Session started");
+                if resumed {
+                    if let Some(sid) = &self.state.session_id {
+                        msg.push_str(&tv(" (resumed {session})", &[("session", sid)]));
+                    }
                 }
+                if pid > 0 {
+                    msg.push_str(&tv(" — pid {pid}", &[("pid", &pid.to_string())]));
+                }
+                self.state.toast("success", msg);
             }
-            if pid > 0 {
-                msg.push_str(&tv(" — pid {pid}", &[("pid", &pid.to_string())]));
-            }
-            self.state.toast("success", msg);
             if let Some(p) = self.pending_prompt.take() {
                 let pending = Pending::Prompt { text: p.text.clone(), images: p.images.clone() };
                 if self.rpc_request(p.command(), pending).is_some() {
@@ -2753,6 +3388,13 @@ impl NativeApp {
                 }
                 Err(e) => self.state.toast("error", e),
             },
+            CliResult::SessionDeleted(res) => {
+                match res {
+                    Ok(_) => self.state.toast("success", t("Chat deleted")),
+                    Err(e) => self.state.toast("error", e),
+                }
+                self.refresh_sessions(ctx);
+            }
             CliResult::SkillsList(res) => {
                 self.skills.loading = false;
                 self.skills.loaded = true;
@@ -3761,6 +4403,42 @@ pub fn open_terminal_with_command(ws: &str, command: Option<&str>) -> Result<(),
 pub fn display_path(p: &Path) -> String {
     let s = p.display().to_string();
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// True when two workspace paths point at the same folder (canonicalized when
+/// possible, otherwise a normalized, case-insensitive string comparison).
+fn same_workspace_path(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => {
+            let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+            norm(a) == norm(b)
+        }
+    }
+}
+
+/// Rebuild the raw `approval_request` record for a pending approval so it can be
+/// stashed with a detached session and replayed into the timeline on re-attach.
+fn approval_request_record(a: &crate::state::ApprovalRequest) -> Value {
+    let mut rec = json!({
+        "type": "approval_request",
+        "id": a.id,
+        "call_id": a.call_id,
+        "tool": a.tool,
+        "action": a.action,
+        "resource": a.resource,
+        "reason": a.reason,
+        "preview": a.preview,
+        "rememberable": a.rememberable,
+    });
+    if let Some(tid) = &a.task_id {
+        rec["task_id"] = json!(tid);
+    }
+    rec
 }
 
 pub fn project_list(s: &str) -> Vec<String> {

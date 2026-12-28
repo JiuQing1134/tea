@@ -51,6 +51,7 @@ pub enum CliResult {
     Sessions(Result<Value, String>),
     Balance(Result<Value, String>),
     Branch(Result<Value, String>),
+    SessionDeleted(Result<Value, String>),
     SkillsList(Result<Value, String>),
     SkillsSearch {
         query: String,
@@ -110,8 +111,28 @@ pub enum CliResult {
 }
 
 pub enum UiMsg {
+    /// A record from the active sidecar. Kept for tests / legacy callers that don't
+    /// know the emitting pid; treated as belonging to the active chat.
+    #[allow(dead_code)]
     Record(Value),
+    /// A JSONL record emitted by the sidecar `pid`. The app routes it to the active
+    /// chat when `pid` matches the active sidecar and to the background-session
+    /// handler otherwise, so several sidecars can stream concurrently without
+    /// corrupting the chat on screen.
+    RpcRecord {
+        pid: u32,
+        record: Value,
+    },
+    /// A non-JSON output / stderr line from the active sidecar (legacy / tests).
+    #[allow(dead_code)]
     Log {
+        stream: String,
+        line: String,
+    },
+    /// A non-JSON output / stderr line tagged with the sidecar `pid`; only lines of
+    /// the active sidecar are shown in its log.
+    RpcLog {
+        pid: u32,
         stream: String,
         line: String,
     },
@@ -173,10 +194,10 @@ pub fn spawn_rpc(opts: &RpcStartOptions, envs: &[(String, String)], ctx: &egui::
                 }
                 match serde_json::from_str::<Value>(trimmed) {
                     Ok(v) => {
-                        let _ = tx.send(UiMsg::Record(v));
+                        let _ = tx.send(UiMsg::RpcRecord { pid, record: v });
                     }
                     Err(_) => {
-                        let _ = tx.send(UiMsg::Log { stream: "stdout".into(), line: trimmed.to_string() });
+                        let _ = tx.send(UiMsg::RpcLog { pid, stream: "stdout".into(), line: trimmed.to_string() });
                     }
                 }
                 ctx.request_repaint();
@@ -188,7 +209,7 @@ pub fn spawn_rpc(opts: &RpcStartOptions, envs: &[(String, String)], ctx: &egui::
         let tx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let _ = tx.send(UiMsg::Log { stream: "stderr".into(), line });
+                let _ = tx.send(UiMsg::RpcLog { pid, stream: "stderr".into(), line });
                 ctx.request_repaint();
             }
         });

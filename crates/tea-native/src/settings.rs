@@ -152,6 +152,10 @@ pub struct UiSettings {
     /// Persisted layout generation. < 3 triggers the round-31 migration (the right
     /// sidebar was removed; its old `right_open` / `right_w` keys are ignored by serde).
     pub layout_version: u32,
+    /// How files open when clicked (chat file links, file tree, search, diagnostics):
+    /// `"split"` (default) shows the file in a right-hand pane beside the chat; `"tabs"`
+    /// opens it as a tab in the main column, replacing the chat like browser tabs.
+    pub file_open_mode: String,
     /// Titles of settings cards collapsed by the user (remembered on this device).
     pub collapsed_sections: Vec<String>,
     /// Whether the sessions list in the left sidebar is collapsed to its header.
@@ -191,6 +195,7 @@ impl Default for UiSettings {
             prompts: Vec::new(),
             left_view: "skills".into(),
             layout_version: 3,
+            file_open_mode: "split".into(),
             collapsed_sections: Vec::new(),
             sessions_collapsed: false,
             debug_program: String::new(),
@@ -220,6 +225,7 @@ impl UiSettings {
         if self.theme.is_empty() {
             self.theme = "light".into();
         }
+        self.file_open_mode = normalize_file_open_mode(&self.file_open_mode);
         self.reasoning_effort = tea_config::normalize_reasoning_effort(&self.reasoning_effort).ok().flatten().unwrap_or_default();
         // The desktop app no longer ships the local mock provider: old configs that
         // still point at `mock` become "unconfigured" and show the configure hint.
@@ -283,6 +289,16 @@ pub fn first_run_provider(config_dir: &Path, env: impl Fn(&str) -> Option<String
         return "anthropic".to_string();
     }
     String::new()
+}
+
+/// Canonical file opening mode: `"split"` (right-hand pane beside the chat, the default)
+/// or `"tabs"` (file tabs in the main column). Anything else falls back to `"split"`.
+pub fn normalize_file_open_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("tabs") {
+        "tabs".into()
+    } else {
+        "split".into()
+    }
 }
 
 /// Choosing a provider resets the model so the provider's own default applies.
@@ -486,6 +502,27 @@ mod tests {
             assert_eq!(s.reasoning_effort, want, "raw value {raw:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_open_mode_defaults_to_split_sanitizes_and_round_trips() {
+        assert_eq!(UiSettings::default().file_open_mode, "split", "existing installs default to the split pane");
+        let d = tmp("file_mode");
+        std::fs::create_dir_all(&d).unwrap();
+        // A settings file from before the feature (no `file_open_mode` key) defaults to split.
+        std::fs::write(settings_path(&d), r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(UiSettings::load(&d).file_open_mode, "split");
+        // Unknown values sanitize to split; tabs is accepted case-insensitively and persisted.
+        std::fs::write(settings_path(&d), r#"{"file_open_mode":"sideways"}"#).unwrap();
+        assert_eq!(UiSettings::load(&d).file_open_mode, "split");
+        std::fs::write(settings_path(&d), r#"{"file_open_mode":" TABS "}"#).unwrap();
+        let s = UiSettings::load(&d);
+        assert_eq!(s.file_open_mode, "tabs");
+        s.save(&d).unwrap();
+        assert_eq!(UiSettings::load(&d).file_open_mode, "tabs", "tabs survives a save/load round trip");
+        std::fs::write(settings_path(&d), r#"{"file_open_mode":"split"}"#).unwrap();
+        assert_eq!(UiSettings::load(&d).file_open_mode, "split");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
