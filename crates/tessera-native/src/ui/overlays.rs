@@ -1,6 +1,11 @@
 //! Floating overlays: toasts, the approval modal, session context menu, Fork/Rewind
-//! dialog, Item editor, catalog detail modal, the prompt editor and the small dialogs
+//! dialog, Item editor, catalog detail window, the prompt editor and the small dialogs
 //! (new session settings / workspace trust / host status / problems / events & output).
+//!
+//! Every floating window (except the fail-closed approval gate, which keeps its blocking
+//! backdrop) is **non-modal and draggable**: it has no full-screen backdrop, clicks outside
+//! its card reach the main UI underneath, and its title row moves the window (positions are
+//! remembered per window id in `NativeApp::floating_positions`).
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke};
 use serde_json::Value;
@@ -38,21 +43,74 @@ fn overlay_frame(pal: &Palette) -> egui::Frame {
         .shadow(egui::Shadow { offset: [0, 14], blur: 46, spread: 0, color: pal.shadow_color() })
 }
 
-fn backdrop(ctx: &egui::Context, id: &str) -> (bool, egui::Rect) {
-    let screen = ctx.content_rect();
-    let mut clicked = false;
-    egui::Area::new(egui::Id::new((id, "backdrop"))).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-        let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(30, 41, 59, 56));
-        if resp.clicked() {
-            clicked = true;
-        }
-    });
-    (clicked, screen)
-}
-
 fn centered(screen: egui::Rect, w: f32, h: f32) -> Pos2 {
     pos2((screen.center().x - w / 2.0).max(12.0), (screen.center().y - h / 2.0).max(44.0))
+}
+
+/// Stable drag-handle id for floating window `id` (shared by `float_pos` and `window_header`).
+fn drag_id(id: &str) -> egui::Id {
+    egui::Id::new(("tessera-window-drag", id))
+}
+
+/// Top-left position of floating window `id`: its remembered position (or centered on first
+/// open) plus this frame's pointer delta while its title row is being dragged, clamped into
+/// the screen. Returns `(pos, dragging)`.
+pub(crate) fn float_pos(app: &NativeApp, ctx: &egui::Context, id: &str, w: f32, h: f32) -> (Pos2, bool) {
+    let screen = ctx.content_rect();
+    let base = app.floating_positions.get(id).copied().unwrap_or_else(|| centered(screen, w, h));
+    // `dragged_id` is set while the title-row handle is held; `drag_stopped_id` covers the
+    // release frame so the final pointer movement is not lost.
+    let dragging = ctx.is_being_dragged(drag_id(id)) || ctx.drag_stopped_id() == Some(drag_id(id));
+    let delta = if dragging { ctx.input(|i| i.pointer.delta()) } else { egui::Vec2::ZERO };
+    let p = base + delta;
+    let max_x = (screen.right() - w - 6.0).max(6.0);
+    let max_y = (screen.bottom() - 64.0).max(36.0);
+    (pos2(p.x.clamp(6.0, max_x), p.y.clamp(36.0, max_y)), dragging)
+}
+
+/// Store the window position while it is being dragged and record its screen rect (for
+/// headless tests to hit-test the title row / card).
+pub(crate) fn commit_window(app: &mut NativeApp, id: &str, pos: Pos2, dragging: bool, rect: egui::Rect) {
+    if dragging {
+        app.floating_positions.insert(id.to_string(), pos);
+    }
+    app.window_rects.insert(id.to_string(), rect);
+}
+
+/// Make `rect` a drag handle for floating window `id` (sets grab cursors).
+pub(crate) fn drag_region(ui: &mut egui::Ui, id: &str, rect: Rect) -> bool {
+    let resp = ui.interact(rect, drag_id(id), Sense::click_and_drag());
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        true
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        true
+    } else {
+        false
+    }
+}
+
+/// Draggable title row of floating window `id`: title on the left, optional × on the right.
+/// Returns true when the close button was clicked.
+fn window_header(ui: &mut egui::Ui, pal: &Palette, id: &str, title: &str, close_button: bool) -> bool {
+    let width = ui.available_width().max(40.0);
+    let top_left = ui.cursor().min;
+    // Register the drag handle BEFORE the row content so the close button (drawn later) wins
+    // pointer clicks on its own rect while the rest of the row drags the window.
+    let _ = drag_region(ui, id, Rect::from_min_size(top_left, vec2(width, 28.0)));
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(RichText::new(title).size(15.0).color(pal.text).strong()).selectable(false));
+        if close_button {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if crate::ui::icon_button(ui, pal, Icon::Close, 24.0, false, t("Close")).clicked() {
+                    close = true;
+                }
+            });
+        }
+    });
+    close
 }
 
 fn draw_toasts(app: &mut NativeApp, ctx: &egui::Context) {
@@ -109,22 +167,24 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
         ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(30, 41, 59, 70));
     });
     let w = (screen.width() - 40.0).clamp(320.0, 600.0);
-    let pos = centered(screen, w, 420.0);
-    egui::Area::new(egui::Id::new("approval-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let (pos, dragging) = float_pos(app, ctx, "approval", w, 420.0);
+    let area = egui::Area::new(egui::Id::new("approval-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                let header_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(40.0), 40.0));
+                let _ = drag_region(ui, "approval", header_rect);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                     ui.painter().rect_filled(r, CornerRadius::same(10), pal.warning_soft);
                     icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), Icon::Warn, pal.warning);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(t("Approval required")).size(15.5).color(pal.text).strong());
+                        ui.add(egui::Label::new(RichText::new(t("Approval required")).size(15.5).color(pal.text).strong()).selectable(false));
                         let mut sub = t("Tessera wants to use a tool that needs your permission");
                         if count > 1 {
                             sub.push_str(&tv(" · 1 of {count} pending", &[("count", &count.to_string())]));
                         }
-                        ui.label(RichText::new(sub).size(11.5).color(pal.muted));
+                        ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(pal.muted)).selectable(false));
                     });
                 });
                 ui.add_space(8.0);
@@ -233,6 +293,7 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "approval", pos, dragging, area.response.rect);
 }
 
 fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
@@ -291,19 +352,16 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
 fn draw_branch(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(mut draft) = app.branch_dialog.clone() else { return };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "branch");
-    if clicked_bg {
-        app.branch_dialog = None;
-        return;
-    }
-    let pos = centered(screen, 420.0, 180.0);
+    let (pos, dragging) = float_pos(app, ctx, "branch", 420.0, 180.0);
     let mut confirm = false;
     let mut cancel = false;
-    egui::Area::new(egui::Id::new("branch-dialog")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("branch-dialog")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(384.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.label(RichText::new(t(if draft.mode == "fork" { "Fork session" } else { "Rewind session" })).size(15.0).color(pal.text).strong());
+                if window_header(ui, pal, "branch", &t(if draft.mode == "fork" { "Fork session" } else { "Rewind session" }), true) {
+                    cancel = true;
+                }
                 ui.label(RichText::new(format!("{} {}", t("Session"), draft.session)).font(FontId::monospace(10.5)).color(pal.muted));
                 ui.add_space(6.0);
                 ui.label(RichText::new(t("Event number")).size(11.5).color(pal.text_2));
@@ -323,6 +381,7 @@ fn draw_branch(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "branch", pos, dragging, area.response.rect);
     app.branch_dialog = Some(draft.clone());
     if cancel {
         app.branch_dialog = None;
@@ -337,29 +396,20 @@ fn draw_branch(app: &mut NativeApp, ctx: &egui::Context) {
 fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
     let Some((task_id, diff)) = app.task_diff.clone() else { return };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "task-diff");
-    if clicked_bg {
-        app.task_diff = None;
-        return;
-    }
+    let screen = ctx.content_rect();
     let w = (screen.width() - 48.0).clamp(360.0, 760.0);
     let h = (screen.height() - 72.0).clamp(300.0, 560.0);
-    let pos = centered(screen, w, h);
+    let (pos, dragging) = float_pos(app, ctx, "task-diff", w, h);
     let mut close = false;
     let mut apply = false;
-    egui::Area::new(egui::Id::new("task-diff-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("task-diff-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.set_max_height(h - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} · {}", t("Task diff"), task_id)).size(15.0).color(pal.text).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui::icon_button(ui, pal, Icon::Close, 24.0, false, t("Close")).clicked() {
-                            close = true;
-                        }
-                    });
-                });
+                if window_header(ui, pal, "task-diff", &format!("{} · {}", t("Task diff"), task_id), true) {
+                    close = true;
+                }
                 ui.label(RichText::new(t("Review the isolated worktree change before applying it to the main workspace.")).size(11.5).color(pal.muted));
                 ui.add_space(6.0);
                 egui::Frame::new()
@@ -394,6 +444,7 @@ fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "task-diff", pos, dragging, area.response.rect);
     if apply {
         app.task_diff = None;
         app.task_action("apply", &task_id);
@@ -405,19 +456,16 @@ fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
 fn draw_task_steer(app: &mut NativeApp, ctx: &egui::Context) {
     let Some((task_id, mut text)) = app.task_steer.clone() else { return };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "task-steer");
-    if clicked_bg {
-        app.task_steer = None;
-        return;
-    }
-    let pos = centered(screen, 480.0, 280.0);
+    let (pos, dragging) = float_pos(app, ctx, "task-steer", 480.0, 280.0);
     let mut send = false;
     let mut cancel = false;
-    egui::Area::new(egui::Id::new("task-steer-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("task-steer-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(444.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.label(RichText::new(format!("{} · {}", t("Steer task"), task_id)).size(15.0).color(pal.text).strong());
+                if window_header(ui, pal, "task-steer", &format!("{} · {}", t("Steer task"), task_id), true) {
+                    cancel = true;
+                }
                 ui.label(RichText::new(t("The instruction is queued after the current turn and runs in the same task session.")).size(11.5).color(pal.muted));
                 ui.add_space(6.0);
                 ui.add(
@@ -437,6 +485,7 @@ fn draw_task_steer(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "task-steer", pos, dragging, area.response.rect);
     if send {
         app.steer_task(&task_id, text);
     } else if cancel {
@@ -451,22 +500,20 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
         return;
     };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "unsaved-close");
-    if clicked_bg {
-        app.cancel_close_confirm();
-        return;
-    }
+    let screen = ctx.content_rect();
     let w = (screen.width() - 48.0).clamp(360.0, 560.0);
     let h = (screen.height() - 80.0).clamp(260.0, 420.0);
-    let pos = centered(screen, w, h);
+    let (pos, dragging) = float_pos(app, ctx, "close-confirm", w, h);
     let mut save = false;
     let mut discard = false;
     let mut cancel = false;
-    egui::Area::new(egui::Id::new("unsaved-close-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("unsaved-close-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.label(RichText::new(t("Unsaved changes")).size(15.0).color(pal.text).strong());
+                if window_header(ui, pal, "close-confirm", &t("Unsaved changes"), true) {
+                    cancel = true;
+                }
                 let lead = match intent {
                     crate::app::CloseIntent::App => t("Save these files before closing Tessera?"),
                     crate::app::CloseIntent::Tab(_) => t("Save this file before closing the tab?"),
@@ -504,6 +551,7 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "close-confirm", pos, dragging, area.response.rect);
     if save {
         app.save_and_confirm_close(ctx);
     } else if discard {
@@ -516,19 +564,16 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
 fn draw_item_modal(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(mut draft) = app.item_modal.clone() else { return };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "item");
-    if clicked_bg {
-        app.item_modal = None;
-        return;
-    }
-    let pos = centered(screen, 520.0, 380.0);
+    let (pos, dragging) = float_pos(app, ctx, "item", 520.0, 380.0);
     let mut save = false;
     let mut cancel = false;
-    egui::Area::new(egui::Id::new("item-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("item-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(484.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.label(RichText::new(t(if draft.editing_id.is_some() { "Edit item" } else { "New item" })).size(15.0).color(pal.text).strong());
+                if window_header(ui, pal, "item", &t(if draft.editing_id.is_some() { "Edit item" } else { "New item" }), true) {
+                    cancel = true;
+                }
                 ui.label(RichText::new(t("An item groups related tasks, their progress and delivered files.")).size(11.5).color(pal.muted));
                 ui.add_space(6.0);
                 ui.label(RichText::new(t("Title")).size(11.5).color(pal.text_2));
@@ -551,6 +596,7 @@ fn draw_item_modal(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "item", pos, dragging, area.response.rect);
     if cancel {
         app.item_modal = None;
     } else if save {
@@ -566,29 +612,18 @@ fn draw_catalog_detail(app: &mut NativeApp, ctx: &egui::Context) {
     let detail: Option<(Value, bool)> = app.skills.detail.clone().map(|d| (d, false)).or_else(|| app.plugins.detail.clone().map(|d| (d, true)));
     let Some((d, is_plugin)) = detail else { return };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "catalog");
-    if clicked_bg {
-        app.skills.detail = None;
-        app.plugins.detail = None;
-        return;
-    }
     let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let desc = d.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let content = d.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let pos = centered(screen, 600.0, 460.0);
+    let (pos, dragging) = float_pos(app, ctx, "catalog-detail", 600.0, 460.0);
     let mut close = false;
-    egui::Area::new(egui::Id::new("catalog-detail")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("catalog-detail")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(564.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} {}", t(if is_plugin { "Plugin" } else { "Skill" }), name)).size(15.0).color(pal.text).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui::icon_button(ui, pal, Icon::Close, 24.0, false, t("Close")).clicked() {
-                            close = true;
-                        }
-                    });
-                });
+                if window_header(ui, pal, "catalog-detail", &format!("{} {}", t(if is_plugin { "Plugin" } else { "Skill" }), name), true) {
+                    close = true;
+                }
                 let desc = desc.clone();
                 ui.add(egui::Label::new(RichText::new(desc.clone()).size(12.0).color(pal.text_2)).wrap());
                 ui.add_space(6.0);
@@ -613,6 +648,7 @@ fn draw_catalog_detail(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "catalog-detail", pos, dragging, area.response.rect);
     if close {
         app.skills.detail = None;
         app.plugins.detail = None;
@@ -622,19 +658,16 @@ fn draw_catalog_detail(app: &mut NativeApp, ctx: &egui::Context) {
 fn draw_prompt_modal(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(mut d) = app.prompt_draft.clone() else { return };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "prompt");
-    if clicked_bg {
-        app.prompt_draft = None;
-        return;
-    }
-    let pos = centered(screen, 480.0, 320.0);
+    let (pos, dragging) = float_pos(app, ctx, "prompt", 480.0, 320.0);
     let mut save = false;
     let mut cancel = false;
-    egui::Area::new(egui::Id::new("prompt-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("prompt-modal")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(444.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.label(RichText::new(t(if d.index.is_some() { "Edit prompt" } else { "New prompt" })).size(15.0).color(pal.text).strong());
+                if window_header(ui, pal, "prompt", &t(if d.index.is_some() { "Edit prompt" } else { "New prompt" }), true) {
+                    cancel = true;
+                }
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("Title")).size(11.5).color(pal.text_2));
                 crate::ui::text_field(ui, pal, &mut d.title, "", f32::INFINITY, false);
@@ -652,6 +685,7 @@ fn draw_prompt_modal(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, "prompt", pos, dragging, area.response.rect);
     if cancel {
         app.prompt_draft = None;
     } else if save {
@@ -675,37 +709,42 @@ fn draw_prompt_modal(app: &mut NativeApp, ctx: &egui::Context) {
 
 // ------------------------------------------------------------------ small dialogs (round 31)
 
-/// Small centered dialog: a card (~470–560 px wide) over a dim backdrop with a title + ×.
-/// Closes on ×, Esc (handled in `ui::handle_shortcuts`) or a click outside the card.
+/// Window id used for a dialog's remembered position / drag state.
+fn dialog_window_id(dlg: Dialog) -> &'static str {
+    match dlg {
+        Dialog::SessionDefaults => "dialog-session",
+        Dialog::Trust => "dialog-trust",
+        Dialog::HostStatus => "dialog-host",
+        Dialog::Problems => "dialog-problems",
+        Dialog::EventsOutput => "dialog-events",
+        Dialog::Sources => "dialog-sources",
+    }
+}
+
+/// Small floating dialog: a card (~470–560 px wide) with a title + ×. It is **draggable**
+/// (drag the title row) and **non-modal** (no backdrop: clicks outside the card reach the
+/// main UI). Closes on × or Esc (handled in `ui::handle_shortcuts`).
 /// - SessionDefaults / Trust / HostStatus reuse the former Settings page bodies.
 /// - Problems / EventsOutput reuse the former right-panel Activity view with a
 ///   Problems · Events · Output tab row bound to `app.dialog_tab`.
 fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(dlg) = app.dialog else { return };
     let pal = app.theme.palette();
-    let (clicked_bg, screen) = backdrop(ctx, "dialog");
-    if clicked_bg {
-        app.dialog = None;
-        return;
-    }
+    let screen = ctx.content_rect();
+    let win_id = dialog_window_id(dlg);
     let is_activity = matches!(dlg, Dialog::Problems | Dialog::EventsOutput);
     let w = (screen.width() - 48.0).clamp(360.0, if is_activity { 560.0 } else { 520.0 });
     let inner_w = w - 40.0;
     let max_h = (screen.height() - 120.0).clamp(220.0, if is_activity { 480.0 } else { 560.0 });
-    let pos = centered(screen, w, if is_activity { max_h } else { max_h.min(420.0) });
+    let (pos, dragging) = float_pos(app, ctx, win_id, w, if is_activity { max_h } else { max_h.min(420.0) });
     let mut close = false;
-    egui::Area::new(egui::Id::new("tessera-dialog")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("tessera-dialog")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(inner_w);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(t(dlg.title_key())).size(15.0).color(pal.text).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::ui::icon_button(ui, pal, Icon::Close, 24.0, false, t("Close")).clicked() {
-                            close = true;
-                        }
-                    });
-                });
+                if window_header(ui, pal, win_id, &t(dlg.title_key()), true) {
+                    close = true;
+                }
                 ui.add_space(4.0);
                 match dlg {
                     Dialog::SessionDefaults => {
@@ -747,6 +786,7 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
             });
         });
     });
+    commit_window(app, win_id, pos, dragging, area.response.rect);
     if close {
         app.dialog = None;
     }

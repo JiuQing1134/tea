@@ -1,6 +1,6 @@
 //! Left side of the window:
 //! - the **activity rail** (`draw_rail`): a narrow vertical strip pinned to the far-left edge
-//!   right under the brand tile, with the view icons Skills · Plugins · Files · Source
+//!   right under the brand wordmark, with the view icons Skills · Plugins · Files · Source
 //!   Control · Items · Memory (the editor "activity bar" form) and the settings gear pinned
 //!   to its bottom; it stays visible while the sidebar itself is collapsed;
 //! - the **sidebar** (`draw`): the active view (its search box + list) on top and the chat
@@ -178,8 +178,10 @@ fn hint_box(pal: &Palette) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(10, 6))
 }
 
-fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> bool {
-    let resp = hint_box(pal).show(ui, |ui| {
+/// Sidebar search box. Returns `(changed, outer_rect)`; the rect is recorded by the
+/// Skills/Plugins toolbars so headless tests can verify the box stays pinned.
+fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> (bool, Rect) {
+    let out = hint_box(pal).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
@@ -196,7 +198,7 @@ fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> b
         })
         .inner
     });
-    resp.inner
+    (out.inner, out.response.rect)
 }
 
 // ------------------------------------------------------------------ sidebar shell
@@ -255,16 +257,23 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                 let avail = ui.available_height().max(20.0);
                 ui.scope(|ui| {
                     crate::ui::solid_scroll_style(ui);
-                    egui::ScrollArea::vertical().id_salt(("left-view", app.left_view.key())).max_height(avail).auto_shrink([false, false]).show(ui, |ui| {
-                        match app.left_view {
-                            LeftView::Skills => draw_skills(app, ui, ctx),
-                            LeftView::Plugins => draw_plugins(app, ui, ctx),
-                            LeftView::Files => draw_files(app, ui),
-                            LeftView::SourceControl => draw_changes(app, ui, ctx),
-                            LeftView::Items => draw_items(app, ui, ctx),
-                            LeftView::Memory => draw_memory(app, ui, ctx),
+                    // Skills / Plugins pin their toolbar (Repositories row + search box) at the
+                    // top of the tool pane and scroll only the result cards beneath it.
+                    match app.left_view {
+                        LeftView::Skills => draw_skills(app, ui, ctx),
+                        LeftView::Plugins => draw_plugins(app, ui, ctx),
+                        view => {
+                            egui::ScrollArea::vertical().id_salt(("left-view", view.key())).max_height(avail).auto_shrink([false, false]).show(ui, |ui| {
+                                match view {
+                                    LeftView::Files => draw_files(app, ui),
+                                    LeftView::SourceControl => draw_changes(app, ui, ctx),
+                                    LeftView::Items => draw_items(app, ui, ctx),
+                                    LeftView::Memory => draw_memory(app, ui, ctx),
+                                    LeftView::Skills | LeftView::Plugins => {}
+                                }
+                            });
                         }
-                    });
+                    }
                 });
             });
         });
@@ -437,7 +446,9 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
     }
 }
 
-pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+/// Skills toolbar: the Repositories button row and the search box. Drawn every frame
+/// outside the list's scroll area so it stays pinned at the top of the panel.
+fn skills_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     // Repositories entry: manage Claude Code / Codex / DeepSeek skill & plugin repos.
     ui.horizontal(|ui| {
@@ -448,11 +459,17 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
             }
         });
     });
-    let changed = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"));
+    let (changed, rect) = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"));
+    app.skills_search_rect = Some(rect);
     if changed {
         app.search_skills(ctx);
     }
     ui.add_space(4.0);
+}
+
+/// Skills results body: error line, result cards and the empty-state label.
+fn skills_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
     if let Some(e) = &app.skills.error {
         ui.label(RichText::new(e).size(11.5).color(pal.danger));
     }
@@ -506,7 +523,37 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
     }
 }
 
-pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+/// Skills view with a pinned toolbar: the Repositories row + search box stay fixed at the
+/// top of the sidebar while only the result cards scroll beneath them. Changing the query
+/// changes the list's id salt, which resets the scroll position to the top.
+pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    skills_toolbar(app, ui, ctx);
+    let query = app.skills.query.clone();
+    let list_h = ui.available_height().max(24.0);
+    let out = ui
+        .scope(|ui| {
+            crate::ui::solid_scroll_style(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(("skills-list", query.as_str()))
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| skills_results(app, ui, ctx))
+        })
+        .inner;
+    app.skills_list_rect = Some(out.inner_rect);
+    app.skills_scroll_offset = out.state.offset.y;
+}
+
+/// Skills view rendered inline (toolbar + list, no inner scroll area) for the Settings
+/// sheet, whose page body already scrolls.
+pub(crate) fn draw_skills_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    skills_toolbar(app, ui, ctx);
+    skills_results(app, ui, ctx);
+}
+
+/// Plugins toolbar: the Repositories button row and the search box. Drawn every frame
+/// outside the list's scroll area so it stays pinned at the top of the panel.
+fn plugins_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -516,11 +563,17 @@ pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context
             }
         });
     });
-    let changed = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"));
+    let (changed, rect) = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"));
+    app.plugins_search_rect = Some(rect);
     if changed {
         app.search_plugins(ctx);
     }
     ui.add_space(4.0);
+}
+
+/// Plugins results body: error line, result cards and the empty-state label.
+fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
     if let Some(e) = &app.plugins.error {
         ui.label(RichText::new(e).size(11.5).color(pal.danger));
     }
@@ -582,6 +635,34 @@ pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context
     if results_empty && !app.plugins.loading && app.plugins.error.is_none() {
         ui.label(RichText::new(t("No plugins found")).size(11.5).color(pal.muted));
     }
+}
+
+/// Plugins view with a pinned toolbar: the Repositories row + search box stay fixed at the
+/// top of the sidebar while only the result cards scroll beneath them. Changing the query
+/// changes the list's id salt, which resets the scroll position to the top.
+pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    plugins_toolbar(app, ui, ctx);
+    let query = app.plugins.query.clone();
+    let list_h = ui.available_height().max(24.0);
+    let out = ui
+        .scope(|ui| {
+            crate::ui::solid_scroll_style(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(("plugins-list", query.as_str()))
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| plugins_results(app, ui, ctx))
+        })
+        .inner;
+    app.plugins_list_rect = Some(out.inner_rect);
+    app.plugins_scroll_offset = out.state.offset.y;
+}
+
+/// Plugins view rendered inline (toolbar + list, no inner scroll area) for the Settings
+/// sheet, whose page body already scrolls.
+pub(crate) fn draw_plugins_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    plugins_toolbar(app, ui, ctx);
+    plugins_results(app, ui, ctx);
 }
 
 // ------------------------------------------------------------------ Items & Tasks (moved from the old right sidebar)

@@ -49,6 +49,21 @@ impl Headless {
         self.step(vec![Event::Text(s.to_string())]);
         self.step(vec![]);
     }
+    /// Press at `from`, move toward `to` over several frames (so egui's drag state engages
+    /// across frames), then release — synthetic pointer events only, never the OS mouse.
+    fn drag_steps(&mut self, from: Pos2, to: Pos2, steps: usize) {
+        self.step(vec![Event::PointerMoved(from)]);
+        self.step(vec![]);
+        self.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        self.step(vec![]);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let p = Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            self.step(vec![Event::PointerMoved(p)]);
+        }
+        self.step(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        self.step(vec![]);
+    }
     fn wait_for(&mut self, frames: usize, mut cond: impl FnMut(&NativeApp) -> bool) -> bool {
         for _ in 0..frames {
             std::thread::sleep(Duration::from_millis(15));
@@ -258,8 +273,12 @@ fn headless_ui_flow() {
     let edit_pt = h.menu_title(Menu::Edit);
     let run_pt = h.menu_title(Menu::Run);
     let help_pt = h.menu_title(Menu::Help);
-    // The menu bar sits right of the brand tile and left of the search box.
-    assert!(file_pt.x > 30.0);
+    // The menu bar sits right of the borderless "Tea" brand wordmark (measured ink width at
+    // 20 pt ink height, starting at x = 10) and left of the search box.
+    let test_painter = h.ctx.layer_painter(egui::LayerId::background());
+    let brand_end = 10.0 + crate::icons::brand_wordmark_size(&test_painter, 20.0).x;
+    assert!(brand_end > 40.0 && brand_end < 90.0, "the 20 pt brand wordmark should be ~59 pt wide, got {brand_end}");
+    assert!(file_pt.x > brand_end + 8.0, "menus start right of the brand wordmark");
     assert!(edit_pt.x > file_pt.x && run_pt.x > edit_pt.x && help_pt.x > run_pt.x, "menus run left to right after the brand");
     assert!(help_pt.x < h.app.search.anchor.map(|r| r.left()).unwrap_or(f32::MAX), "menus stay left of the search box");
     h.click(file_pt.x, file_pt.y);
@@ -352,6 +371,60 @@ fn headless_ui_flow() {
     h.step(vec![]);
     h.key(Key::Escape, Modifiers::NONE);
     assert_eq!(h.app.dialog, None);
+
+    // ---- round 34: floating windows are draggable and non-modal ----
+    // Open the New session settings dialog: no blocking backdrop (the main UI underneath
+    // stays clickable), dragging its title row moves the window and the position is
+    // remembered; clicking outside neither closes it nor gets swallowed.
+    h.app.dialog = Some(Dialog::SessionDefaults);
+    h.step(vec![]);
+    h.step(vec![]);
+    let rect0 = h.app.window_rects.get("dialog-session").copied().expect("dialog rect recorded");
+    assert!(rect0.width() > 300.0 && rect0.height() > 60.0, "dialog card laid out: {rect0:?}");
+    let from = pos2(rect0.left() + 70.0, rect0.top() + 34.0); // title row (frame margin 20 + 14), left of the × button
+    h.drag_steps(from, pos2(from.x + 120.0, from.y + 70.0), 4);
+    let moved = h.app.window_rects.get("dialog-session").copied().expect("dialog rect after drag");
+    assert!((moved.left() - rect0.left() - 120.0).abs() < 3.0, "title-row drag moves the dialog horizontally: {rect0:?} -> {moved:?}");
+    assert!((moved.top() - rect0.top() - 70.0).abs() < 3.0, "title-row drag moves the dialog vertically: {rect0:?} -> {moved:?}");
+    assert_eq!(h.app.dialog, Some(Dialog::SessionDefaults), "dragging keeps the dialog open");
+    assert!(h.app.floating_positions.contains_key("dialog-session"), "dragged position is remembered");
+    // Clicking the activity rail outside the dialog reaches the main UI (switch to Files)
+    // and the dialog stays open (non-modal, no click-outside close).
+    h.click(rail_x, rail_cy(2));
+    h.step(vec![]);
+    assert_eq!(h.app.left_view, LeftView::Files, "clicks outside the floating window reach the main UI");
+    assert_eq!(h.app.dialog, Some(Dialog::SessionDefaults), "a click outside does not close the floating window");
+    // The composer still accepts clicking + typing while the dialog is open.
+    let cx = (moved.left() - 40.0).max(310.0);
+    h.click(cx, 710.0);
+    h.text("typed under dialog");
+    assert_eq!(h.app.composer_text, "typed under dialog", "the composer accepts input while a floating window is open");
+    h.app.composer_text.clear();
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.dialog, None, "Esc still closes the floating window");
+
+    // Settings sheet: draggable via its title block and non-modal (rail clicks reach the UI).
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Appearance;
+    h.step(vec![]);
+    h.step(vec![]);
+    let srect0 = h.app.window_rects.get("settings").copied().expect("settings sheet rect recorded");
+    let sfrom = pos2(srect0.left() + 224.0 + 60.0, srect0.top() + 28.0); // title block in the content header
+    h.drag_steps(sfrom, pos2(sfrom.x - 60.0, sfrom.y + 40.0), 4);
+    let smoved = h.app.window_rects.get("settings").copied().expect("settings sheet rect after drag");
+    assert!((smoved.left() - srect0.left() + 60.0).abs() < 3.0, "settings sheet drags horizontally: {srect0:?} -> {smoved:?}");
+    assert!((smoved.top() - srect0.top() - 40.0).abs() < 3.0, "settings sheet drags vertically: {srect0:?} -> {smoved:?}");
+    assert!(h.app.settings_open, "dragging keeps the settings sheet open");
+    // Clicking a rail icon outside the sheet reaches the rail (switches view).
+    h.click(rail_x, rail_cy(0));
+    h.step(vec![]);
+    assert_eq!(h.app.left_view, LeftView::Skills, "clicks outside the settings sheet reach the activity rail");
+    h.app.settings_open = false;
+    // Reset remembered window positions / view so later assertions see default placement.
+    h.app.floating_positions.clear();
+    h.app.window_rects.clear();
+    h.app.left_view = LeftView::Skills;
+
     // Run → Compile without a workspace only toasts a warning.
     h.app.run_project_action(crate::app::ProjectAction::Build);
     assert!(h.app.state.toasts.last().map(|t| t.level == "warn").unwrap_or(false), "Compile without a workspace warns");
@@ -913,6 +986,147 @@ fn headless_ui_flow() {
     assert!(repo.join(".claude-plugin/marketplace.json").is_file(), "local repo folder is untouched");
     h.app.dialog = None;
     let _ = std::fs::remove_dir_all(&repo);
+
+    // ---- round 34: pinned Skills/Plugins search box while the list scrolls ----
+    assert_eq!(
+        crate::ui::sources::parse_targets("  one/repo \r\n\n two/repo  \none/repo\n D:/a folder  "),
+        vec!["one/repo".to_string(), "two/repo".to_string(), "D:/a folder".to_string()],
+        "multi-line input splits one target per line, trims, drops empties and duplicates"
+    );
+    h.app.set_active_tab("agent");
+    h.app.left_view = LeftView::Skills;
+    h.app.dialog = None;
+    h.app.skills.query.clear();
+    h.app.skills.loading = false;
+    h.app.skills.error = None;
+    h.app.skills.results = (0..30)
+        .map(|i| serde_json::json!({"name": format!("skill-{i:02}"), "description": "demo skill entry used for scrolling", "installed": false, "source": "builtin", "managed": true}))
+        .collect();
+    h.step(vec![]);
+    h.step(vec![]);
+    let srect = h.app.skills_search_rect.expect("skills search rect recorded");
+    let lrect = h.app.skills_list_rect.expect("skills list rect recorded");
+    assert!(lrect.height() > 40.0, "skills list scroll area has height: {lrect:?}");
+    assert_eq!(h.app.skills_scroll_offset, 0.0, "list starts at the top");
+    // Wheel-scroll down over the list.
+    let lc = lrect.center();
+    h.step(vec![Event::PointerMoved(lc)]);
+    h.step(vec![]);
+    for _ in 0..4 {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: Modifiers::NONE }]);
+    }
+    h.step(vec![]);
+    assert!(h.app.skills_scroll_offset > 5.0, "wheel over the results scrolls the list: {}", h.app.skills_scroll_offset);
+    let srect2 = h.app.skills_search_rect.expect("skills search rect after scroll");
+    assert!(
+        (srect2.top() - srect.top()).abs() < 0.5 && (srect2.left() - srect.left()).abs() < 0.5,
+        "the search box stays pinned at the top while the list scrolls: {srect:?} -> {srect2:?}"
+    );
+    // The pinned search box is still clickable after scrolling: click it and type.
+    h.click(srect2.center().x, srect2.center().y);
+    h.text("pinned-query");
+    assert_eq!(h.app.skills.query, "pinned-query", "typing after scrolling reaches the pinned search box");
+    // Reset the Skills state for the remaining checks.
+    h.app.skills.query.clear();
+    h.app.skills.results.clear();
+    h.step(vec![]);
+
+    // Plugins view pins its toolbar too.
+    h.app.left_view = LeftView::Plugins;
+    h.app.plugins.query.clear();
+    h.app.plugins.loading = false;
+    h.app.plugins.error = None;
+    h.app.plugins.results = (0..30)
+        .map(|i| serde_json::json!({"name": format!("plugin-{i:02}"), "description": "demo plugin entry used for scrolling", "installed": false, "source": "builtin", "enabled": true}))
+        .collect();
+    h.step(vec![]);
+    h.step(vec![]);
+    let prect = h.app.plugins_search_rect.expect("plugins search rect recorded");
+    let plrect = h.app.plugins_list_rect.expect("plugins list rect recorded");
+    let pc = plrect.center();
+    h.step(vec![Event::PointerMoved(pc)]);
+    h.step(vec![]);
+    for _ in 0..4 {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: Modifiers::NONE }]);
+    }
+    h.step(vec![]);
+    assert!(h.app.plugins_scroll_offset > 5.0, "wheel over the plugins list scrolls it: {}", h.app.plugins_scroll_offset);
+    let prect2 = h.app.plugins_search_rect.expect("plugins search rect after scroll");
+    assert!((prect2.top() - prect.top()).abs() < 0.5, "the plugins search box stays pinned: {prect:?} -> {prect2:?}");
+    h.app.plugins.results.clear();
+    h.app.plugins.query.clear();
+    h.step(vec![]);
+
+    // ---- round 34: batch connect from the Sources dialog (preset multi-select + clicks) ----
+    let batch_a = temp_dir("batch-a");
+    std::fs::create_dir_all(batch_a.join("skills/alpha-skill")).unwrap();
+    std::fs::write(batch_a.join("skills/alpha-skill/SKILL.md"), "---\nname: alpha-skill\ndescription: batch a\n---\n").unwrap();
+    let batch_b = temp_dir("batch-b");
+    std::fs::create_dir_all(batch_b.join("skills/beta-skill")).unwrap();
+    std::fs::write(batch_b.join("skills/beta-skill/SKILL.md"), "---\nname: beta-skill\ndescription: batch b\n---\n").unwrap();
+    let pa = batch_a.to_string_lossy().to_string();
+    let pb = batch_b.to_string_lossy().to_string();
+    // Presets pointing at local folders so the batch runs without network.
+    h.app.sources.presets = vec![
+        serde_json::json!({"id": "batch-a", "name": "Batch A", "url": pa, "ecosystem": "claude", "description": "local A", "connected": false}),
+        serde_json::json!({"id": "batch-b", "name": "Batch B", "url": pb, "ecosystem": "codex", "description": "local B", "connected": false}),
+    ];
+    h.app.sources.list.clear();
+    h.app.sources.error = None;
+    h.app.sources.loading = false;
+    h.app.sources.selected.clear();
+    h.app.sources.in_flight.clear();
+    h.app.dialog = Some(Dialog::Sources);
+    h.step(vec![]);
+    h.step(vec![]);
+    let select_all = h.app.sources.action_rects.get("select-all").copied().expect("Select all button recorded");
+    h.click(select_all.center().x, select_all.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.sources.selected.len(), 2, "Select all selects every unconnected preset: {:?}", h.app.sources.selected);
+    let connect_selected = h.app.sources.action_rects.get("connect-selected").copied().expect("Connect selected button recorded");
+    h.click(connect_selected.center().x, connect_selected.center().y);
+    h.step(vec![]);
+    assert!(
+        h.wait_for(300, |a| !a.sources.loading && a.sources.list.len() == 2),
+        "batch connect registers both local repos: {:?} err={:?}",
+        h.app.sources.list,
+        h.app.sources.error
+    );
+    let names: Vec<String> = h.app.sources.list.iter().filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect();
+    assert!(
+        names.iter().any(|n| n.starts_with("tessera_native_ui_batch-a")) && names.iter().any(|n| n.starts_with("tessera_native_ui_batch-b")),
+        "both batch repositories registered: {names:?}"
+    );
+    assert!(h.app.sources.selected.is_empty(), "selection cleared after starting the batch");
+    // Progress events update in-flight state and surface per-item errors.
+    h.app.sources.in_flight.clear();
+    h.app.sources.error = None;
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Cli(crate::rpc::CliResult::SourcesProgress {
+            index: 0,
+            target: "https://example.test/x".into(),
+            started: true,
+            ok: None,
+            error: None,
+        }),
+        &h.ctx,
+    );
+    assert!(h.app.sources.in_flight.contains(&"https://example.test/x".to_string()), "started progress tracked as in flight");
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Cli(crate::rpc::CliResult::SourcesProgress {
+            index: 0,
+            target: "https://example.test/x".into(),
+            started: false,
+            ok: Some(false),
+            error: Some("boom".into()),
+        }),
+        &h.ctx,
+    );
+    assert!(h.app.sources.in_flight.is_empty(), "finished progress clears in-flight state");
+    assert!(h.app.sources.error.as_deref().unwrap_or("").contains("boom"), "per-item failure surfaces in the dialog error line");
+    h.app.dialog = None;
+    let _ = std::fs::remove_dir_all(&batch_a);
+    let _ = std::fs::remove_dir_all(&batch_b);
 
     // ---- close the workspace-tied background work quietly ----
     h.app.stop_session();

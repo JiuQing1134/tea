@@ -384,9 +384,11 @@ pub struct SourcesCli {
 enum SourcesCmd {
     /// List connected repositories and the built-in Claude Code / Codex / DeepSeek presets
     List,
-    /// Connect a repository (https:// or git@ URL, owner/repo, preset id, or local folder)
+    /// Connect one or more repositories (https:// or git@ URL, owner/repo, preset id, or
+    /// local folder); multiple targets are fetched in parallel (batch connect)
     Add {
-        target: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
         #[arg(long)]
         ecosystem: Option<String>,
     },
@@ -430,20 +432,40 @@ pub fn sources_cmd(a: SourcesCli) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        SourcesCmd::Add { target, ecosystem } => match sources::add_source(&cfg, &target, ecosystem.as_deref()) {
-            Ok(rec) => {
-                if a.json {
-                    println!("{}", serde_json::json!({"source": rec}));
-                } else {
-                    eprintln!("connected `{}` ({}, {}): {} skills, {} plugins → {}", rec.name, rec.kind, rec.ecosystem, rec.skills, rec.plugins, rec.path);
+        SourcesCmd::Add { targets, ecosystem } => {
+            let verbose = !a.json;
+            let results = sources::add_sources(&cfg, &targets, ecosystem.as_deref(), &|ev| {
+                if verbose {
+                    if let sources::SourceBatchEvent::Started { target, .. } = ev {
+                        eprintln!("connecting `{target}` …");
+                    }
                 }
-                Ok(0)
+            });
+            let mut failed = 0usize;
+            let mut rows = Vec::new();
+            for (target, result) in targets.iter().zip(results) {
+                match result {
+                    Ok(rec) => {
+                        if verbose {
+                            eprintln!(
+                                "connected `{}` ({}, {}): {} skills, {} plugins → {}",
+                                rec.name, rec.kind, rec.ecosystem, rec.skills, rec.plugins, rec.path
+                            );
+                        }
+                        rows.push(serde_json::json!({"target": target, "ok": true, "source": rec}));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("sources add `{target}` error: {e}");
+                        rows.push(serde_json::json!({"target": target, "ok": false, "error": e}));
+                    }
+                }
             }
-            Err(e) => {
-                eprintln!("sources add error: {e}");
-                Ok(2)
+            if a.json {
+                println!("{}", serde_json::json!({"results": rows}));
             }
-        },
+            Ok(if failed > 0 { 2 } else { 0 })
+        }
         SourcesCmd::Remove { id } => match sources::remove_source(&cfg, &id) {
             Ok(()) => {
                 println!("{}", serde_json::json!({"removed": id}));

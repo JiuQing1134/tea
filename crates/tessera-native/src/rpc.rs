@@ -49,19 +49,61 @@ pub enum CliResult {
     Balance(Result<Value, String>),
     Branch(Result<Value, String>),
     SkillsList(Result<Value, String>),
-    SkillsSearch { query: String, result: Result<Value, String> },
+    SkillsSearch {
+        query: String,
+        result: Result<Value, String>,
+    },
     SkillsChanged(Result<Value, String>),
     PluginsList(Result<Value, String>),
-    PluginsSearch { query: String, result: Result<Value, String> },
+    PluginsSearch {
+        query: String,
+        result: Result<Value, String>,
+    },
     PluginsChanged(Result<Value, String>),
     SourcesList(Result<Value, String>),
-    SourcesChanged { verb: String, result: Result<Value, String> },
-    FetchModels { seq: u64, result: Result<Value, String> },
-    FileSearch { seq: u64, query: String, result: Result<Value, String> },
-    ContentSearch { seq: u64, query: String, result: Result<Value, String> },
-    SymbolSearch { seq: u64, query: String, result: Result<Value, String> },
-    SessionSearch { seq: u64, query: String, result: Result<Value, String> },
-    GitDiff { scope: String, result: Result<Value, String> },
+    SourcesChanged {
+        verb: String,
+        result: Result<Value, String>,
+    },
+    /// Per-item progress of a batch repository connect (`started` = fetch began,
+    /// otherwise finished with `ok` and an optional per-target `error`).
+    SourcesProgress {
+        index: usize,
+        target: String,
+        started: bool,
+        ok: Option<bool>,
+        error: Option<String>,
+    },
+    /// A batch connect finished; payload is `{"ok": n, "failed": n, "total": n}`.
+    SourcesBatchDone(Result<Value, String>),
+    FetchModels {
+        seq: u64,
+        result: Result<Value, String>,
+    },
+    FileSearch {
+        seq: u64,
+        query: String,
+        result: Result<Value, String>,
+    },
+    ContentSearch {
+        seq: u64,
+        query: String,
+        result: Result<Value, String>,
+    },
+    SymbolSearch {
+        seq: u64,
+        query: String,
+        result: Result<Value, String>,
+    },
+    SessionSearch {
+        seq: u64,
+        query: String,
+        result: Result<Value, String>,
+    },
+    GitDiff {
+        scope: String,
+        result: Result<Value, String>,
+    },
 }
 
 pub enum UiMsg {

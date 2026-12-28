@@ -306,8 +306,16 @@ pub struct SourcesState {
     pub list: Vec<Value>,
     /// Built-in presets with their connected flag (`PresetInfo` JSON).
     pub presets: Vec<Value>,
-    /// Free-form repository URL or local folder input.
+    /// Free-form repository URL or local folder input (one target per line).
     pub add_input: String,
+    /// Preset ids checked (multi-select) for the next batch connect.
+    pub selected: std::collections::BTreeSet<String>,
+    /// Targets currently being fetched / connected by a running batch.
+    pub in_flight: Vec<String>,
+    /// Screen rects of the dialog's buttons recorded each frame (`connect`,
+    /// `select-all`, `connect-selected`, `preset-select:<id>`, `preset-connect:<id>`).
+    /// Used by the headless UI tests to click the batch-connect controls.
+    pub action_rects: HashMap<String, egui::Rect>,
 }
 
 #[derive(Clone)]
@@ -521,6 +529,21 @@ pub struct NativeApp {
     pub side_w: f32,
     pub left_view: LeftView,
     pub dialog: Option<Dialog>,
+    /// Remembered top-left positions of floating (draggable, non-modal) windows, keyed by
+    /// window id (`dialog-sources`, `settings-sheet`, `item`, `catalog-detail`, …). Positions
+    /// start centered and are clamped back into the screen on every draw.
+    pub floating_positions: HashMap<String, egui::Pos2>,
+    /// Screen rects of the floating windows drawn in the last frame (used by headless tests
+    /// to hit-test title rows and buttons).
+    pub window_rects: HashMap<String, egui::Rect>,
+    /// Screen rects and scroll state recorded by the pinned Skills/Plugins toolbars
+    /// (headless tests verify the search box stays fixed while the list scrolls).
+    pub skills_search_rect: Option<egui::Rect>,
+    pub skills_list_rect: Option<egui::Rect>,
+    pub skills_scroll_offset: f32,
+    pub plugins_search_rect: Option<egui::Rect>,
+    pub plugins_list_rect: Option<egui::Rect>,
+    pub plugins_scroll_offset: f32,
     pub dialog_tab: ActivityTab,
     pub settings_open: bool,
     pub settings_page: SettingsPage,
@@ -701,6 +724,14 @@ impl NativeApp {
             side_w,
             left_view,
             dialog: None,
+            floating_positions: HashMap::new(),
+            window_rects: HashMap::new(),
+            skills_search_rect: None,
+            skills_list_rect: None,
+            skills_scroll_offset: 0.0,
+            plugins_search_rect: None,
+            plugins_list_rect: None,
+            plugins_scroll_offset: 0.0,
             dialog_tab: ActivityTab::Problems,
             settings_open: false,
             settings_page: SettingsPage::Home,
@@ -2724,9 +2755,80 @@ impl NativeApp {
                     Ok(v) => {
                         self.sources.list = v.get("sources").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         self.sources.presets = v.get("presets").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                        self.sources.error = None;
+                        // Selection only keeps preset ids that still exist and are not connected.
+                        // `sources.error` is cleared by `load_sources` up front, so the per-item
+                        // failure lines restored by `SourcesBatchDone` survive this refresh.
+                        let unconnected: HashSet<String> = self
+                            .sources
+                            .presets
+                            .iter()
+                            .filter(|p| !p.get("connected").and_then(|c| c.as_bool()).unwrap_or(false))
+                            .filter_map(|p| p.get("id").and_then(|x| x.as_str()).map(str::to_string))
+                            .collect();
+                        self.sources.selected.retain(|id| unconnected.contains(id));
                     }
                     Err(e) => self.sources.error = Some(e),
+                }
+            }
+            CliResult::SourcesProgress { index, target, started, ok, error } => {
+                // `index`/`ok` are part of the progress payload (kept for future per-row state).
+                let _ = (index, ok);
+                if started {
+                    if !self.sources.in_flight.contains(&target) {
+                        self.sources.in_flight.push(target);
+                    }
+                } else {
+                    self.sources.in_flight.retain(|t| t != &target);
+                    if let Some(e) = error {
+                        let line = format!("{target}: {e}");
+                        match self.sources.error.as_mut() {
+                            Some(existing) if !existing.is_empty() => {
+                                existing.push('\n');
+                                existing.push_str(&line);
+                            }
+                            _ => self.sources.error = Some(line),
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            CliResult::SourcesBatchDone(res) => {
+                self.sources.loading = false;
+                self.sources.in_flight.clear();
+                match res {
+                    Ok(v) => {
+                        let ok = v.get("ok").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        let failed = v.get("failed").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        if failed == 0 && total > 1 {
+                            self.state.toast("success", tv("Connected {n} repositories", &[("n", &total.to_string())]));
+                        } else if failed == 0 {
+                            self.state.toast("success", t("Repository connected"));
+                        } else if ok > 0 {
+                            let ok_s = ok.to_string();
+                            let total_s = total.to_string();
+                            self.state.toast("warn", tv("Connected {ok} of {total} repositories", &[("ok", &ok_s), ("total", &total_s)]));
+                        } else {
+                            self.state.toast("error", t("No repository could be connected"));
+                        }
+                        if ok > 0 {
+                            self.sources.add_input.clear();
+                        }
+                        // Keep the per-item failure lines visible across the list refresh.
+                        let err_lines = self.sources.error.take();
+                        self.load_sources(ctx);
+                        self.sources.error = err_lines;
+                        // Connected repositories change the Skills/Plugins catalogs.
+                        self.load_skills(ctx);
+                        self.load_plugins(ctx);
+                    }
+                    Err(e) => {
+                        self.state.toast("error", e.clone());
+                        self.load_sources(ctx);
+                        self.sources.error = Some(e);
+                        self.load_skills(ctx);
+                        self.load_plugins(ctx);
+                    }
                 }
             }
             CliResult::SourcesChanged { verb, result } => {
@@ -2734,7 +2836,6 @@ impl NativeApp {
                 match result {
                     Ok(_) => {
                         self.state.toast("success", verb);
-                        self.sources.add_input.clear();
                         self.load_sources(ctx);
                         // Connected repositories change the Skills/Plugins catalogs.
                         self.load_skills(ctx);
@@ -3071,6 +3172,7 @@ impl NativeApp {
     pub fn load_sources(&mut self, ctx: &egui::Context) {
         let cfg = tessera_workspace::config_dir();
         self.sources.loading = true;
+        self.sources.error = None;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
@@ -3081,22 +3183,66 @@ impl NativeApp {
         });
     }
 
-    /// Connect a repository (URL / owner/repo / preset id / local folder). Runs in the
-    /// background because remote sources are cloned with git.
-    pub fn add_source(&mut self, target: &str, ctx: &egui::Context) {
-        let cfg = tessera_workspace::config_dir();
-        let target = target.trim().to_string();
-        if target.is_empty() {
+    /// Connect one or more repositories (URL / owner/repo / preset id / local folder) as a
+    /// batch. Runs in the background because remote sources are fetched with git; per-item
+    /// progress streams back as `CliResult::SourcesProgress` and the summary as
+    /// `CliResult::SourcesBatchDone`.
+    pub fn add_sources(&mut self, targets: Vec<String>, ctx: &egui::Context) {
+        let mut clean: Vec<String> = Vec::new();
+        for target in targets {
+            let target = target.trim().to_string();
+            if target.is_empty() || clean.contains(&target) {
+                continue;
+            }
+            clean.push(target);
+        }
+        if clean.is_empty() {
             return;
         }
+        let cfg = tessera_workspace::config_dir();
+        let total = clean.len();
         self.sources.loading = true;
         self.sources.error = None;
+        self.sources.in_flight = clean.clone();
         let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        rpc::spawn_work(&ctx, tx, move || {
-            let res = tessera_workspace::sources::add_source(&cfg, &target, None).map(|rec| json!({"source": rec}));
-            CliResult::SourcesChanged { verb: t("Repository connected").to_string(), result: res.map_err(|e| e.to_string()) }
+        let work_ctx = ctx.clone();
+        let events_tx = self.tx.clone();
+        let events_ctx = ctx.clone();
+        rpc::spawn_work(&work_ctx, tx, move || {
+            let on_event = move |ev: tessera_workspace::sources::SourceBatchEvent| {
+                use tessera_workspace::sources::SourceBatchEvent;
+                let msg = match ev {
+                    SourceBatchEvent::Started { index, target } => {
+                        UiMsg::Cli(CliResult::SourcesProgress { index, target, started: true, ok: None, error: None })
+                    }
+                    SourceBatchEvent::Finished { index, target, result } => match result {
+                        Ok(_) => UiMsg::Cli(CliResult::SourcesProgress { index, target, started: false, ok: Some(true), error: None }),
+                        Err(e) => UiMsg::Cli(CliResult::SourcesProgress { index, target, started: false, ok: Some(false), error: Some(e) }),
+                    },
+                };
+                let _ = events_tx.send(msg);
+                events_ctx.request_repaint();
+            };
+            let results = tessera_workspace::sources::add_sources(&cfg, &clean, None, &on_event);
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for r in &results {
+                if r.is_ok() {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            let payload = json!({"ok": ok, "failed": failed, "total": total});
+            CliResult::SourcesBatchDone(serde_json::to_value(payload).map_err(|e| e.to_string()))
         });
+    }
+
+    /// Connect a single repository (URL / owner/repo / preset id / local folder); thin
+    /// wrapper around `add_sources` (kept for callers/tests that connect one target).
+    #[allow(dead_code)]
+    pub fn add_source(&mut self, target: &str, ctx: &egui::Context) {
+        self.add_sources(vec![target.to_string()], ctx);
     }
 
     pub fn remove_source(&mut self, id: &str, ctx: &egui::Context) {

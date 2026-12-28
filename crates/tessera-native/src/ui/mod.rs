@@ -1,7 +1,7 @@
 //! UI rendering for the native Tessera app: self-drawn title bar (brand, File / Edit /
 //! Run / Help menus, embedded global search box with its results dropdown, sidebar toggle,
 //! window controls), the left activity rail (Skills / Plugins / Files / Source Control /
-//! Items / Memory icons pinned under the brand tile + the settings gear at the bottom), the
+//! Items / Memory icons pinned under the brand wordmark + the settings gear at the bottom), the
 //! left sidebar (active view + bottom chat history with its New chat "+"), chat / editor
 //! main area, the independent debug window (immediate viewport), settings hub and the small
 //! dialogs / modals.
@@ -373,16 +373,10 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 }
 
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
-    // Global shortcuts are suspended while a blocking modal is open (except Esc).
-    let modal_open = !app.state.pending_approvals.is_empty()
-        || app.settings_open
-        || app.dialog.is_some()
-        || app.profile_draft.is_some()
-        || app.item_modal.is_some()
-        || app.branch_dialog.is_some()
-        || app.close_confirm.is_some()
-        || app.task_diff.is_some()
-        || app.task_steer.is_some();
+    // Global shortcuts are suspended only while a blocking modal is open (the fail-closed
+    // approval gate and the unsaved-close confirmation). Floating dialogs/editors/detail
+    // windows are non-modal: they can stay open while the main UI keeps working.
+    let modal_open = !app.state.pending_approvals.is_empty() || app.close_confirm.is_some();
     let search_focused = app.search.focused || app.search.box_id.map(|id| ctx.memory(|memory| memory.has_focus(id))).unwrap_or(false);
     // A focused search box owns Escape so Enter/Escape don't dismiss the
     // dropdown through two competing handlers. Open modals take precedence.
@@ -420,6 +414,11 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             // Cancel item editing.
         } else if app.branch_dialog.take().is_some() {
             // Cancel fork/rewind.
+        } else if app.prompt_draft.take().is_some() {
+            // Cancel the prompt editor.
+        } else if app.skills.detail.take().is_some() || app.plugins.detail.take().is_some() {
+            // Close the skill / plugin detail window.
+            app.plugins.detail = None;
         } else if app.menu_open.take().is_some() {
             // Close the open title-bar menu.
         } else if app.dialog.take().is_some() {
@@ -547,7 +546,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     // never cross.
     let narrow = body.width() <= 1000.0;
     let avail = body.width();
-    // The activity rail is pinned to the far-left edge right under the brand tile (like an
+    // The activity rail is pinned to the far-left edge right under the brand wordmark (like an
     // editor's activity bar). It stays visible when the sidebar itself is collapsed, so its
     // icons (Skills · Plugins · Files · Source Control · Items · Memory + settings gear) are
     // always one click away.

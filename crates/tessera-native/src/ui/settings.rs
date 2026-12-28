@@ -46,24 +46,12 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     }
     let pal = app.theme.palette();
     let screen = ctx.content_rect();
-    let mut backdrop_clicked = false;
-    egui::Area::new(egui::Id::new("settings-backdrop")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-        let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(15, 23, 42, 70));
-        if resp.clicked() {
-            backdrop_clicked = true;
-        }
-    });
-    if backdrop_clicked {
-        app.settings_open = false;
-        return;
-    }
-
     let sheet_w = (screen.width() - 60.0).clamp(380.0, 940.0);
     let sheet_h = (screen.height() - 90.0).clamp(340.0, 660.0).min(screen.height() - 30.0);
-    let pos = pos2((screen.center().x - sheet_w / 2.0).max(12.0), (screen.center().y - sheet_h / 2.0).max(44.0));
+    // Floating, draggable, non-modal sheet: no backdrop, clicks outside reach the main UI.
+    let (pos, dragging) = crate::ui::overlays::float_pos(app, ctx, "settings", sheet_w, sheet_h);
     let page = if app.settings_page == SettingsPage::Home { SettingsPage::Appearance } else { app.settings_page };
-    egui::Area::new(egui::Id::new("settings-sheet")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("settings-sheet")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         egui::Frame::new()
             .fill(pal.surface)
             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -96,10 +84,13 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                     ui.set_width(cr.width());
                     ui.set_max_height(cr.height());
                     ui.horizontal(|ui| {
+                        // Drag handle: the title block (right side keeps the close/refresh buttons).
+                        let handle_w = (ui.available_width() - 76.0).max(60.0);
+                        let _ = crate::ui::overlays::drag_region(ui, "settings", Rect::from_min_size(ui.cursor().min, vec2(handle_w, 40.0)));
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(t(page_title(page))).size(16.5).color(pal.text).strong());
+                            ui.add(egui::Label::new(RichText::new(t(page_title(page))).size(16.5).color(pal.text).strong()).selectable(false));
                             if !page_sub(page).is_empty() {
-                                ui.label(RichText::new(t(page_sub(page))).size(11.5).color(pal.muted));
+                                ui.add(egui::Label::new(RichText::new(t(page_sub(page))).size(11.5).color(pal.muted)).selectable(false));
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -129,13 +120,13 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                             if !app.skills.loaded && !app.skills.loading {
                                 app.load_skills(ctx);
                             }
-                            crate::ui::sidebar::draw_skills(app, ui, ctx);
+                            crate::ui::sidebar::draw_skills_embedded(app, ui, ctx);
                         }
                         SettingsPage::Plugins => {
                             if !app.plugins.loaded && !app.plugins.loading {
                                 app.load_plugins(ctx);
                             }
-                            crate::ui::sidebar::draw_plugins(app, ui, ctx);
+                            crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
                         }
                         SettingsPage::AgentSession => session_defaults(app, ui),
                         SettingsPage::Trust => trust(app, ui),
@@ -145,6 +136,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                 });
             });
     });
+    crate::ui::overlays::commit_window(app, "settings", pos, dragging, area.response.rect);
 }
 
 /// Left-hand category list inside the settings sheet (mirrors a sidebar: back + pages).

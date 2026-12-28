@@ -14,7 +14,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 | `src/state.rs` | 聊天状态机（RPC 记录 / 会话事件 → 时间线条目，含用量 / 子代理 tokens / `read_only` / 回答耗时）；单元测试 |
 | `src/theme.rs` | 4 套配色（默认 / 米黄 / 豆沙绿 `#C7EDCC` / 纯黑）、绿色系品牌令牌、语法高亮色 `syn_*`、egui `Visuals`、圆角、间距 |
 | `src/i18n.rs` + `i18n/*.json` | 7 种语言（zh 为源字典，另含 ja / ko / ru / fr / de，同为 963 键）；首次启动跟随系统语言（Windows `GetUserDefaultUILanguage`，其它平台 `LANG`） |
-| `src/icons.rs` | 用 egui `Painter` 直接绘制的矢量图标（`Skills` 学士帽、`Plugins`、`Files`、`GitBranch`、`Items`、`Memory`、`Settings`、`Search` 与手写体 "Tea" 品牌瓦片） |
+| `src/icons.rs` | 用 egui `Painter` 直接绘制的矢量图标（`Skills` 学士帽、`Plugins`、`Files`、`GitBranch`、`Items`、`Memory`、`Settings`、`Search`）与**无框手写体 "Tea" 品牌艺术字**（`brand_wordmark` / `brand_wordmark_size`：按墨迹包围盒实测并居中，无底色块、无描边，不溢出预留区域） |
 | `src/fonts.rs` | 启动时探测系统字体（CJK / 韩文 / 等宽 / 手写体品牌字族），不内嵌字体文件 |
 | `src/folder_picker.rs` | 系统文件夹选择对话框：Windows `IFileOpenDialog`（raw-dylib FFI）、macOS `osascript`、Linux `zenity`→`kdialog` 回退；外部程序只接收 argv，不经过 shell |
 | `src/platform.rs` | 初始窗口放置（Windows 工作区 `SPI_GETWORKAREA` + DPI；其它平台回退）、Windows 11 圆角偏好（DWM corner preference）、Windows 系统 UI 语言 |
@@ -25,7 +25,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 | `src/syntax.rs` | 轻量词法语法高亮（Rust / Python / JS / TS / C / C++ / JSON / Markdown）；单元测试 |
 | `src/settings.rs` | `<配置目录>/native-ui.json`（原子私有写）与编辑器恢复草稿（按 workspace+path 哈希、Unix 0600） |
 | `src/ui/mod.rs` | 根布局（常驻活动栏 + 可折叠侧边栏 / 聊天与编辑器主列，窄窗抽屉；独立 Debug 窗口；设置浮层与小对话框）、快捷键（含 Ctrl+P 聚焦标题栏搜索、Ctrl+, 设置、Ctrl+反引号 打开外部终端、F5 / Shift+F5 / F10 / F11 / Shift+F11）、搜索防抖与点击外部关闭下拉、28px 控件基线、面板拖拽调宽、窗口边缘缩放 |
-| `src/ui/titlebar.rs` | 自绘标题栏：Tea 品牌图标、`File / Edit / Run / Help` 菜单与窄窗 `…` 溢出、内嵌全局搜索框、主侧栏开关、窗口控制按钮、拖拽 / 双击最大化；自绘按钮发布 AccessKit 名称 |
+| `src/ui/titlebar.rs` | 自绘标题栏：无框手写体 Tea 品牌艺术字（20pt 墨迹高，约 59pt 宽）、`File / Edit / Run / Help` 菜单与窄窗 `…` 溢出、内嵌全局搜索框、主侧栏开关、窗口控制按钮、拖拽 / 双击最大化；自绘按钮发布 AccessKit 名称 |
 | `src/ui/menu.rs` | 标题栏菜单动作：新建对话/工作区、设置、编辑、构建/运行/测试、外部终端、Debug 窗口、Problems、Events & Output；按上下文禁用不可执行动作 |
 | `src/ui/title_search.rs` | 标题栏搜索结果下拉；`Ctrl+P` 仅文件、`Ctrl+Shift+O` 仅符号、`Ctrl+Shift+F` 仅内容，按钮进入 All；键盘导航、打开与空态 |
 | `src/ui/sidebar.rs` | 左侧 **活动栏**（46px 常驻竖条：Skills / Plugins / Files / Source Control / Items / Memory，底部设置齿轮；当前视图高亮；点击当前图标折叠侧边栏）+ **侧边栏**（当前视图、Source Control diff、Items/Tasks、`.tessera/MEMORY.md` 与底部对话历史 / `+` 新建对话） |
@@ -44,7 +44,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 - **窗口放置**：Windows 下用 `SystemParametersInfoW(SPI_GETWORKAREA)` 取工作区（不含任务栏），按 DPI 换算后取 86% 尺寸并居中；其它平台回退到 eframe 居中。窗口不置顶、不改变 Z 序、不锁定鼠标。
 - **启动不闪黑框**：eframe 先以隐藏窗口创建并渲染首帧，再显示窗口。
 - **圆角**：Windows 11 通过 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, ROUND)` 请求系统圆角；macOS 用系统装饰窗口；Windows 10 / 其它 Linux 窗口管理器下为直角。
-- **图标**：`icons/icon.ico`（exe 资源，含 256/128/64/48/32/16）、`icons/icon-128.png`（窗口 / 任务栏）、`icons/icon.png`（256px）为**全幅不透明正方形**绿色渐变瓦片（alpha 全 255、纯净渐变无边框环、手写体 "Tea"，任意尺寸用面积重采样生成、无透明角/黑边/虚线环），界面内品牌瓦片仍由 egui 自绘圆角瓦片。由 `cargo xtask make-icon` 生成。
+- **图标**：`icons/icon.ico`（exe 资源，**10 帧：256/128/96/64/48/40/32/24/20/16** —— 256 为 PNG，其余为经典 32 位 BMP/DIB 帧 + 全不透明 AND mask，经典 GDI+ 也能读取；每帧从 1024px 矢量母版按面积精确降采样，16–24px 用更大的字宽比例）、`icons/icon-128.png`（窗口 / 任务栏）、`icons/icon.png`（256px）为**全幅不透明正方形**薄荷绿渐变瓦片（顶 `#C2E9CF` → 底 `#86CEA1`，alpha 全 255、无边框环、无透明角）＋手写体 "Tea"（按墨迹包围盒居中、留在瓦片内）。顶部渐变刻意不接近白色，避免在 Windows 11 浅色/绿色主题开始菜单上「融化」成白边。由 `cargo xtask make-icon` 生成。**界面内品牌字**不是图片：`icons::brand_wordmark` 用同一系统脚本字体（Segoe Script Bold 等）实时绘制**无框艺术字**（标题栏 20pt 墨迹高、欢迎页 60pt 墨迹高，颜色用主题 `brand_ink`），无底色块与描边，按墨迹包围盒适配居中，修复了旧 `brand_tile` 因 egui FontId=em 与 ab_glyph PxScale=行高口径不一致导致 "Tea" 超框、整体像长方形的问题。**安装器插画**（`cargo xtask make-installer-art`）头部条与欢迎侧栏同样改画无框手写 Tea 艺术字。
 
 ## 构建与测试
 
@@ -81,6 +81,15 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - **图片附件**（`src/images.rs` + `ui/chat.rs` + `app.rs`）：`arboard` + `image`（png）依赖；输入框 Ctrl+V 读剪贴板图片（PNG 存 `.tessera/attachments/`）、拖放图片文件、48px 缩略图条（✕ 移除并删文件）、可空文本只发图、`QueuedPrompt{text,images}` 队列与重试保留、用户气泡缩略图（纹理按路径缓存）、`Item::User.images` 从 `turn/started.images` 解析；每条消息最多 8 张。
 - **i18n**：remediation overlay 各语言 77 → 99 键。
 - **测试**：native 41 passed（images 2 + 无头流程追加图片与 Sources 两段）。
+
+## 第三十四轮（2026-12-28）：浮窗可拖动/非模态 + 固定搜索栏 + 仓库批量接入
+
+- **非模态可拖动浮窗**（`src/ui/overlays.rs`、`ui/settings.rs`、`ui/mod.rs`、`app.rs`）：移除 `backdrop()` 全屏遮罩与点击外部关闭；`Dialog::*`（会话默认/信任/Host/Problems/Events/Sources）、设置面板、Fork/Rewind、Task diff/Steer、Item 编辑器、技能/插件详情、提示词编辑器、未保存确认全部改为拖动标题行（`window_header` / `drag_region` + `float_pos` / `commit_window`，按窗口 id 记忆在 `NativeApp::floating_positions`，钳制回屏幕）并可点击穿透操作下方主界面；审批门禁仍保留 fail-closed 遮罩但也可拖动。补齐 × 关闭按钮；Esc 链新增提示词编辑器与技能/插件详情；快捷键 `modal_open` 仅在审批/未保存确认时挂起。`NativeApp::window_rects` 记录每帧浮窗矩形供无头测试命中。
+- **Skills/Plugins 固定工具栏**（`ui/sidebar.rs`）：顶部「仓库」行 + 搜索框固定在面板上方，结果列表在内部 `ScrollArea` 滚动（id_salt 含 query，搜索词变化回到顶部）；设置页内嵌使用 `draw_skills_embedded` / `draw_plugins_embedded`。无头测试用滚轮滚动列表后断言搜索框矩形不变且仍可点击输入。
+- **仓库批量接入 UI**（`ui/sources.rs`、`app.rs`、`rpc.rs`）：多行输入（`parse_targets` 按行去重）+「接入 {n}」；预设多选（选择/已选、全选/取消选择、接入已选 ({n})、逐项接入、连接中… 徽标）；后台并发 `add_sources` 经 `CliResult::SourcesProgress`（Started/Finished 更新 `in_flight` 与逐项错误）/ `SourcesBatchDone`（汇总 toast、重载 sources/skills/plugins）回报进度；`sources.action_rects` 记录按钮矩形供无头测试点击 `Select all` → `Connect selected` 完成本地双仓批量接入。
+- **速度**：GitHub API 单次取 size + default_branch；压缩包先试默认分支；稀疏下载 24 并发；`catalog()` 扫描缓存（增删刷新失效）。实测 4 个官方预设并行批量接入 17.7 s（逐个串行约 44–48 s）；单仓 claude-skills 9.8 s、codex-skills 3.7 s、deepseek-harness 5.9 s（原 19.7 s）。
+- **i18n**：remediation overlay 各语言 99 → 110 键（11 个新增批量/多行输入键）。
+- **测试**：native 41 passed（无头流程新增拖拽/非模态/输入、固定搜索滚轮、批量点击与进度事件断言）；workspace 602 passed。
 
 ## 已知限制
 

@@ -98,7 +98,18 @@
     "Image attached ({w}×{h})": "已附加图片（{w}×{h}）",
     "Could not attach image": "无法附加图片",
     "Up to {n} images per message.": "每条消息最多 {n} 张图片。",
-    "Images are only supported in Chat mode": "仅在聊天模式下支持图片"
+    "Images are only supported in Chat mode": "仅在聊天模式下支持图片",
+    "One repository per line: URL (https://…, owner/repo) or local folder path": "每行一个仓库：URL（https://…、owner/repo）或本地文件夹路径",
+    "Connect {n}": "接入 {n} 个",
+    "Connect selected": "接入所选",
+    "Connect selected ({n})": "接入所选（{n}）",
+    "Select": "选择",
+    "Selected": "已选",
+    "Clear selection": "清除选择",
+    "Connecting…": "连接中…",
+    "Connected {n} repositories": "已接入 {n} 个仓库",
+    "Connected {ok} of {total} repositories": "已接入 {ok}/{total} 个仓库",
+    "No repository could be connected": "没有仓库接入成功"
   },
   "ja": {
     "No taint flag is set.": "taint フラグは設定されていません。",
@@ -199,7 +210,18 @@
     "Image attached ({w}×{h})": "画像を添付しました（{w}×{h}）",
     "Could not attach image": "画像を添付できませんでした",
     "Up to {n} images per message.": "1 件のメッセージに最大 {n} 枚の画像を添付できます。",
-    "Images are only supported in Chat mode": "画像はチャットモードでのみ使用できます"
+    "Images are only supported in Chat mode": "画像はチャットモードでのみ使用できます",
+    "One repository per line: URL (https://…, owner/repo) or local folder path": "1 行に 1 リポジトリ：URL（https://…、owner/repo）またはローカルフォルダーのパス",
+    "Connect {n}": "{n} 件を接続",
+    "Connect selected": "選択したものを接続",
+    "Connect selected ({n})": "選択したもの ({n}) を接続",
+    "Select": "選択",
+    "Selected": "選択済み",
+    "Clear selection": "選択を解除",
+    "Connecting…": "接続中…",
+    "Connected {n} repositories": "{n} 個のリポジトリを接続しました",
+    "Connected {ok} of {total} repositories": "{total} 件中 {ok} 件のリポジトリを接続しました",
+    "No repository could be connected": "リポジトリを接続できませんでした"
   },
   "ko": {
     "No taint flag is set.": "taint 플래그가 설정되어 있지 않습니다.",
@@ -300,7 +322,18 @@
     "Image attached ({w}×{h})": "이미지 첨부됨 ({w}×{h})",
     "Could not attach image": "이미지를 첨부할 수 없습니다",
     "Up to {n} images per message.": "메시지당 최대 {n}개의 이미지를 첨부할 수 있습니다.",
-    "Images are only supported in Chat mode": "이미지는 채팅 모드에서만 지원됩니다"
+    "Images are only supported in Chat mode": "이미지는 채팅 모드에서만 지원됩니다",
+    "One repository per line: URL (https://…, owner/repo) or local folder path": "한 줄에 저장소 하나: URL(https://…, owner/repo) 또는 로컬 폴더 경로",
+    "Connect {n}": "{n}개 연결",
+    "Connect selected": "선택 항목 연결",
+    "Connect selected ({n})": "선택 항목 연결 ({n})",
+    "Select": "선택",
+    "Selected": "선택됨",
+    "Clear selection": "선택 해제",
+    "Connecting…": "연결 중…",
+    "Connected {n} repositories": "저장소 {n}개 연결됨",
+    "Connected {ok} of {total} repositories": "저장소 {total}개 중 {ok}개 연결됨",
+    "No repository could be connected": "저장소를 연결할 수 없습니다"
   },
   "ru": {
     "No taint flag is set.": "Флаг taint не установлен.",
@@ -401,7 +434,18 @@
     "Image attached ({w}×{h})": "Изображение прикреплено ({w}×{h})",
     "Could not attach image": "Не удалось прикрепить изображение",
     "Up to {n} images per message.": "Не более {n} изображений на сообщение.",
-    "Images are only supported in Chat mode": "Изображения поддерживаются только в режиме чата"
+    "Images are only supported in Chat mode": "Изображения поддерживаются только в режиме чата",
+    "One repository per line: URL (https://…, owner/repo) or local folder path": "По одному репозиторию на строку: URL (https://…, owner/repo) или путь к локальной папке",
+    "Connect {n}": "Подключить {n}",
+    "Connect selected": "Подключить выбранные",
+    "Connect selected ({n})": "Подключить выбранные ({n})",
+    "Select": "Выбрать",
+    "Selected": "Выбрано",
+    "Clear selection": "Снять выбор",
+    "Connecting…": "Подключение…",
+    "Connected {n} repositories": "Подключено репозиториев: {n}",
+    "Connected {ok} of {total} repositories": "Подключено {ok} из {total} репозиториев",
+    "No repository could be connected": "Не удалось подключить ни одного репозитория"
   },
   "fr": {
     "No taint flag is set.": "Aucun indicateur taint n’est défini.",
@@ -502,7 +546,18 @@
     "Image attached ({w}×{h})": "Image jointe ({w}×{h})",
     "Could not attach image": "Impossible de joindre l'image",
     "Up to {n} images per message.": "Jusqu'à {n} images par message.",
-    "Images are only supported in Chat mode": "Les images ne sont prises en charge qu'en mode Chat"
+    "Images are only supported in Chat mode": "Les images ne sont prises en charge qu'en mode Chat",
+    "One repository per line: URL (https://…, owner/repo) or local folder path": "Un dépôt par ligne : URL (https://…, owner/repo) ou chemin d'un dossier local",
+    "Connect {n}": "Connecter {n}",
+    "Connect selected": "Connecter la sélection",
+    "Connect selected ({n})": "Connecter la sélection ({n})",
+    "Select": "Sélectionner",
+    "Selected": "Sélectionné",
+    "Clear selection": "Effacer la sélection",
+    "Connecting…": "Connexion…",
+    "Connected {n} repositories": "{n} dépôts connectés",
+    "Connected {ok} of {total} repositories": "{ok} dépôts connectés sur {total}",
+    "No repository could be connected": "Aucun dépôt n'a pu être connecté"
   },
   "de": {
     "No taint flag is set.": "Kein taint-Flag ist gesetzt.",
@@ -603,6 +658,17 @@
     "Image attached ({w}×{h})": "Bild angehängt ({w}×{h})",
     "Could not attach image": "Bild konnte nicht angehängt werden",
     "Up to {n} images per message.": "Bis zu {n} Bilder pro Nachricht.",
-    "Images are only supported in Chat mode": "Bilder werden nur im Chat-Modus unterstützt"
+    "Images are only supported in Chat mode": "Bilder werden nur im Chat-Modus unterstützt",
+    "One repository per line: URL (https://…, owner/repo) or local folder path": "Ein Repository pro Zeile: URL (https://…, owner/repo) oder lokaler Ordnerpfad",
+    "Connect {n}": "{n} verbinden",
+    "Connect selected": "Ausgewählte verbinden",
+    "Connect selected ({n})": "Ausgewählte verbinden ({n})",
+    "Select": "Auswählen",
+    "Selected": "Ausgewählt",
+    "Clear selection": "Auswahl aufheben",
+    "Connecting…": "Verbinden…",
+    "Connected {n} repositories": "{n} Repositorys verbunden",
+    "Connected {ok} of {total} repositories": "{ok} von {total} Repositorys verbunden",
+    "No repository could be connected": "Kein Repository konnte verbunden werden"
   }
 }

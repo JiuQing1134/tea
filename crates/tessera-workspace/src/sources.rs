@@ -22,8 +22,9 @@ use crate::skills::{run_git_clone, SkillInfo};
 use crate::{is_valid_name, normalize_rel_path, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const MAX_COPY_FILES: usize = 800;
 const MAX_COPY_BYTES: u64 = 40 * 1024 * 1024;
@@ -31,6 +32,15 @@ const MAX_SCAN_DIRS: usize = 20_000;
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SKILL_FILES: usize = 200;
 const MAX_SKILL_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Serializes registry mutations (`add_sources` / `remove_source` / `refresh_source`) so
+/// concurrent batch workers never lose a `sources.json` update.
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+/// Remote repositories fetched at once during a batch connect.
+const MAX_PARALLEL_FETCH: usize = 4;
+/// GitHub repositories above this packed size skip the full tarball and use the sparse
+/// skill-directory download instead.
+const BIG_REPO_KB: u64 = 150_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceRecord {
@@ -431,10 +441,25 @@ fn extract_tar_gz(gz: &[u8], dest: &Path) -> Result<usize, String> {
     Ok(files)
 }
 
+/// Branch probes for the codeload tarball: the repository's real default branch first
+/// (when known), then the conventional `main` / `master`, without duplicates.
+fn tarball_branches(preferred: Option<&str>) -> Vec<String> {
+    let mut branches: Vec<String> = Vec::new();
+    for branch in preferred.into_iter().chain(["main", "master"]) {
+        let branch = branch.trim();
+        if !branch.is_empty() && !branches.iter().any(|b| b == branch) {
+            branches.push(branch.to_string());
+        }
+    }
+    branches
+}
+
 /// Download a GitHub repository tarball (works where `git clone` over
 /// github.com:443 is blocked: codeload.github.com / api.github.com stay reachable).
-fn download_github_tarball(url: &str, dest: &Path) -> Result<(), String> {
+/// `preferred_branch` (the repository's default branch) is tried before `main` / `master`.
+fn download_github_tarball(url: &str, dest: &Path, preferred_branch: Option<&str>) -> Result<(), String> {
     let (owner, repo) = github_owner_repo(url).ok_or_else(|| "not a github.com repository URL".to_string())?;
+    let branches = tarball_branches(preferred_branch);
     const MAX_TARBALL_BYTES: u64 = 300 * 1024 * 1024;
     // Download on a dedicated thread with its own current-thread runtime: callers may
     // already be inside a tokio runtime (CLI) or on a plain worker thread (desktop).
@@ -448,7 +473,7 @@ fn download_github_tarball(url: &str, dest: &Path) -> Result<(), String> {
                 .build()
                 .map_err(|e| format!("http client: {e}"))?;
             let mut last_err = String::new();
-            for branch in ["main", "master"] {
+            for branch in &branches {
                 let tarball_url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/{branch}");
                 match client.get(&tarball_url).send().await {
                     Ok(resp) if resp.status().is_success() => {
@@ -526,8 +551,10 @@ fn percent_encode_path(path: &str) -> String {
 /// tarball (e.g. deepseek-ai/deepseek-harness): use the GitHub Trees API to
 /// find every directory containing `SKILL.md`, then download only those
 /// directories' files from raw.githubusercontent.com.
-fn download_github_sparse(url: &str, dest: &Path) -> Result<(), String> {
+/// `branch` skips the extra repo-info API call when the default branch is already known.
+fn download_github_sparse(url: &str, dest: &Path, branch: Option<&str>) -> Result<(), String> {
     let (owner, repo) = github_owner_repo(url).ok_or_else(|| "not a github.com repository URL".to_string())?;
+    let known_branch: Option<String> = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
     const MAX_FILES: usize = 4000;
     const MAX_TOTAL_BYTES: usize = 120 * 1024 * 1024;
     const MAX_SKILL_DIRS: usize = 400;
@@ -540,16 +567,21 @@ fn download_github_sparse(url: &str, dest: &Path) -> Result<(), String> {
                 .user_agent("tessera")
                 .build()
                 .map_err(|e| format!("http client: {e}"))?;
-            // 1) Default branch.
-            let info: Value = client
-                .get(format!("https://api.github.com/repos/{owner}/{repo}"))
-                .send()
-                .await
-                .map_err(|e| format!("repo info: {}", error_chain(&e)))?
-                .json()
-                .await
-                .map_err(|e| format!("repo info json: {e}"))?;
-            let branch = info.get("default_branch").and_then(|b| b.as_str()).unwrap_or("main").to_string();
+            // 1) Default branch (already supplied by `fetch_repo` when known).
+            let branch = match known_branch {
+                Some(b) => b,
+                None => {
+                    let info: Value = client
+                        .get(format!("https://api.github.com/repos/{owner}/{repo}"))
+                        .send()
+                        .await
+                        .map_err(|e| format!("repo info: {}", error_chain(&e)))?
+                        .json()
+                        .await
+                        .map_err(|e| format!("repo info json: {e}"))?;
+                    info.get("default_branch").and_then(|b| b.as_str()).map(str::trim).filter(|b| !b.is_empty()).unwrap_or("main").to_string()
+                }
+            };
             // 2) Recursive tree.
             let tree: Value = client
                 .get(format!("https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"))
@@ -605,8 +637,9 @@ fn download_github_sparse(url: &str, dest: &Path) -> Result<(), String> {
             if files.len() > MAX_FILES {
                 return Err(format!("repository has too many skill files ({} > {MAX_FILES})", files.len()));
             }
-            // 5) Download raw files (8 at a time).
+            // 5) Download raw files (24 at a time).
             use futures_util::StreamExt;
+            const RAW_CONCURRENCY: usize = 24;
             let results: Vec<Result<(String, Vec<u8>), String>> = futures_util::stream::iter(files.into_iter().map(|path| {
                 let client = client.clone();
                 let raw_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{}", percent_encode_path(&path));
@@ -619,7 +652,7 @@ fn download_github_sparse(url: &str, dest: &Path) -> Result<(), String> {
                     Ok((path, bytes.to_vec()))
                 }
             }))
-            .buffer_unordered(8)
+            .buffer_unordered(RAW_CONCURRENCY)
             .collect()
             .await;
             let mut out = Vec::new();
@@ -665,10 +698,25 @@ fn download_github_sparse(url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Repository size in KiB from the GitHub API (`size` field); `None` when unavailable.
-fn github_repo_size_kb(owner: &str, repo: &str) -> Option<u64> {
+/// Repository metadata from a single `api.github.com/repos/{owner}/{repo}` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GithubRepoInfo {
+    /// Packed repository size in KiB (`size` field).
+    size_kb: u64,
+    /// Default branch name (`default_branch` field, `main` when absent).
+    default_branch: String,
+}
+
+fn parse_github_repo_info(v: &Value) -> Option<GithubRepoInfo> {
+    let size_kb = v.get("size").and_then(|s| s.as_u64())?;
+    let default_branch = v.get("default_branch").and_then(|b| b.as_str()).map(str::trim).filter(|b| !b.is_empty()).unwrap_or("main").to_string();
+    Some(GithubRepoInfo { size_kb, default_branch })
+}
+
+/// Size (KiB) and default branch from the GitHub API; `None` when unavailable.
+fn github_repo_info(owner: &str, repo: &str) -> Option<GithubRepoInfo> {
     let (owner, repo) = (owner.to_string(), repo.to_string());
-    std::thread::spawn(move || -> Option<u64> {
+    std::thread::spawn(move || -> Option<GithubRepoInfo> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
         rt.block_on(async move {
             let client = reqwest::Client::builder()
@@ -682,7 +730,7 @@ fn github_repo_size_kb(owner: &str, repo: &str) -> Option<u64> {
                 return None;
             }
             let v: Value = resp.json().await.ok()?;
-            v.get("size").and_then(|s| s.as_u64())
+            parse_github_repo_info(&v)
         })
     })
     .join()
@@ -691,19 +739,24 @@ fn github_repo_size_kb(owner: &str, repo: &str) -> Option<u64> {
 }
 
 /// Fetch a remote repository into `dest`. For github.com URLs:
-/// 1. repos up to ~150 MiB packed: the codeload tarball (works where github.com:443
+/// 1. one repo-info API call supplies size + default branch (avoiding a wasted 404
+///    probe on the wrong branch),
+/// 2. repos up to ~150 MiB packed: the codeload tarball (works where github.com:443
 ///    is blocked; faster than a clone),
-/// 2. large repositories (e.g. deepseek-ai/deepseek-harness): sparse download of the
+/// 3. large repositories (e.g. deepseek-ai/deepseek-harness): sparse download of the
 ///    skill directories via the GitHub Trees API + raw.githubusercontent.com,
-/// 3. `git clone --depth 1` as the final fallback (private repos, non-GitHub hosts).
+/// 4. `git clone --depth 1` as the final fallback (private repos, non-GitHub hosts).
 pub(crate) fn fetch_repo(url: &str, dest: &Path) -> Result<(), String> {
     if let Some((owner, repo)) = github_owner_repo(url) {
         let mut errors: Vec<String> = Vec::new();
-        let big = github_repo_size_kb(&owner, &repo).map(|kb| kb > 150_000).unwrap_or(false);
+        let info = github_repo_info(&owner, &repo);
+        let big = info.as_ref().map(|i| i.size_kb > BIG_REPO_KB).unwrap_or(false);
+        let default_branch = info.as_ref().map(|i| i.default_branch.as_str());
         if big {
-            errors.push("repository is too large for a full tarball".to_string());
+            let size_kb = info.as_ref().map(|i| i.size_kb).unwrap_or(0);
+            errors.push(format!("repository is too large for a full tarball ({size_kb} KiB)"));
         } else {
-            match download_github_tarball(url, dest) {
+            match download_github_tarball(url, dest, default_branch) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     errors.push(format!("tarball: {e}"));
@@ -712,7 +765,7 @@ pub(crate) fn fetch_repo(url: &str, dest: &Path) -> Result<(), String> {
             }
         }
         if big || errors.iter().any(|e| e.contains("too large")) {
-            match download_github_sparse(url, dest) {
+            match download_github_sparse(url, dest, default_branch) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     errors.push(format!("sparse skills: {e}"));
@@ -1451,12 +1504,57 @@ fn read_skill_dir(dir: &Path) -> Option<(String, String)> {
     Some(tessera_context::prompt::parse_skill_md(&content, fallback))
 }
 
+/// Raw scan result of one source directory, cached in-process so repeated `catalog()`
+/// calls (search on every keystroke, list reloads) do not re-read every `SKILL.md`,
+/// plugin manifest and marketplace file from disk.
+struct CachedScan {
+    /// Source-root directory mtime observed when the scan ran.
+    stamp: Option<std::time::SystemTime>,
+    plugins: Vec<SourcePlugin>,
+    skills: Vec<SourceSkill>,
+    warnings: Vec<String>,
+}
+
+fn scan_cache() -> &'static Mutex<HashMap<String, CachedScan>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedScan>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop every cached source scan (called after add / remove / refresh mutations).
+fn clear_scan_cache() {
+    let mut cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
+}
+
+fn scan_cache_key(rec: &SourceRecord) -> String {
+    format!("{}|{}|{}|{}", rec.id, rec.path, rec.updated_at, rec.remote)
+}
+
+fn source_root_stamp(path: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 /// Catalog of everything available from the connected sources.
 pub fn catalog(config_dir: &Path) -> SourceCatalog {
     let mut out = SourceCatalog::default();
     let sources = list_sources(config_dir);
     for rec in &sources {
-        let (mut plugins, mut skills, warnings) = scan_source(rec);
+        let key = scan_cache_key(rec);
+        let stamp = source_root_stamp(&rec.path);
+        let cached = {
+            let cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&key).filter(|c| c.stamp == stamp).map(|c| (c.plugins.clone(), c.skills.clone(), c.warnings.clone()))
+        };
+        let (mut plugins, mut skills, warnings) = match cached {
+            Some(hit) => hit,
+            None => {
+                // Scan without holding the cache mutex so concurrent catalog calls overlap.
+                let (plugins, skills, warnings) = scan_source(rec);
+                let mut cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(key, CachedScan { stamp, plugins: plugins.clone(), skills: skills.clone(), warnings: warnings.clone() });
+                (plugins, skills, warnings)
+            }
+        };
         // Recompute installed state against this config dir's store.
         let skills_dir = config_dir.join("skills");
         for s in &mut skills {
@@ -1487,63 +1585,52 @@ fn find_record(config_dir: &Path, id: &str) -> Result<(Vec<SourceRecord>, usize)
     Ok((sources, idx))
 }
 
-/// Connect a repository (git URL, `owner/repo`, preset id, or local folder).
-pub fn add_source(config_dir: &Path, input: &str, ecosystem_hint: Option<&str>) -> Result<SourceRecord, String> {
-    let input = input.trim();
-    if input.is_empty() {
-        return Err("enter a repository URL or a local folder path".into());
-    }
-    let mut sources = list_sources(config_dir);
-    let (url, path, remote, eco_hint): (String, PathBuf, bool, Option<&'static str>) = if Path::new(input).is_dir() {
-        let p = std::fs::canonicalize(input).unwrap_or_else(|_| PathBuf::from(input));
-        (p.display().to_string(), p, false, normalize_ecosystem(ecosystem_hint))
-    } else {
-        let url = normalize_remote(input)?;
-        let base_eco = normalize_ecosystem(ecosystem_hint).unwrap_or_else(|| ecosystem_from_url(&url));
-        (url, PathBuf::new(), true, Some(if base_eco == "generic" { "generic" } else { base_eco }))
-    };
-    if sources
-        .iter()
-        .any(|s| if remote { same_repo(&s.url, &url) } else { same_repo(&s.path, &path.to_string_lossy()) || s.path == path.display().to_string() })
-    {
-        return Err("this repository is already connected".into());
-    }
-    let base_id = if remote {
-        strip_repo_url(&url).rsplit('/').next().unwrap_or("source").to_string()
-    } else {
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("source").to_string()
-    };
-    // A preset repository keeps its preset id (and friendly name) as the source id, so
-    // `tessera sources refresh claude-skills` and the UI match what the user clicked.
-    let preset_match = PRESETS.iter().find(|(pid, _, purl, _, _)| *pid == input || (remote && same_repo(purl, &url)));
-    let id_base = preset_match.map(|p| p.0.to_string()).unwrap_or_else(|| base_id.clone());
-    let display_name = preset_match.map(|p| p.1.to_string()).unwrap_or_else(|| base_id.clone());
-    let mut id = slug(&id_base);
-    let mut n = 2;
-    while sources.iter().any(|s| s.id == id) {
-        id = format!("{}-{n}", slug(&id_base));
-        n += 1;
-    }
-    let path = if remote {
-        let dest = sources_root(config_dir).join(&id);
+/// Progress event emitted by [`add_sources`] from its worker threads (and from the
+/// sequential planning phase for invalid inputs, which only emit `Finished`).
+#[derive(Debug, Clone)]
+pub enum SourceBatchEvent {
+    Started { index: usize, target: String },
+    Finished { index: usize, target: String, result: Result<SourceRecord, String> },
+}
+
+/// A validated connect request with its reserved id and destination path.
+struct PlannedJob {
+    index: usize,
+    target: String,
+    url: String,
+    path: PathBuf,
+    remote: bool,
+    eco_hint: Option<&'static str>,
+    id: String,
+    name: String,
+}
+
+/// Fetch (remote) or inspect (local) one planned job and build its `SourceRecord`.
+/// Runs on a batch worker thread; never panics on normal filesystem/network errors.
+fn run_planned_job(job: &PlannedJob) -> Result<SourceRecord, String> {
+    let path = if job.remote {
+        let dest = &job.path;
         if dest.exists() {
-            let _ = std::fs::remove_dir_all(&dest);
+            let _ = std::fs::remove_dir_all(dest);
         }
-        if let Err(e) = fetch_repo(&url, &dest) {
-            let _ = std::fs::remove_dir_all(&dest);
+        if let Err(e) = fetch_repo(&job.url, dest) {
+            let _ = std::fs::remove_dir_all(dest);
             return Err(e);
         }
-        dest
+        dest.clone()
     } else {
-        path
+        if !job.path.is_dir() {
+            return Err(format!("local folder does not exist: {}", job.path.display()));
+        }
+        job.path.clone()
     };
-    let (kind, detected_eco) = detect_kind(&path, eco_hint);
-    let ecosystem = if detected_eco != "generic" { detected_eco } else { eco_hint.unwrap_or("generic").to_string() };
+    let (kind, detected_eco) = detect_kind(&path, job.eco_hint);
+    let ecosystem = if detected_eco != "generic" { detected_eco } else { job.eco_hint.unwrap_or("generic").to_string() };
     let now = now_secs();
-    let record = SourceRecord {
-        id: id.clone(),
-        name: display_name,
-        url,
+    let mut record = SourceRecord {
+        id: job.id.clone(),
+        name: job.name.clone(),
+        url: job.url.clone(),
         path: path.display().to_string(),
         kind,
         ecosystem,
@@ -1551,31 +1638,195 @@ pub fn add_source(config_dir: &Path, input: &str, ecosystem_hint: Option<&str>) 
         updated_at: now,
         skills: 0,
         plugins: 0,
-        remote,
+        remote: job.remote,
     };
     // Scan once to record counts (catalog() recomputes installed state later).
     let (plugins, skills, _) = scan_source(&record);
-    let mut record = record;
     record.skills = skills.len();
     record.plugins = plugins.len();
-    sources.push(record.clone());
-    save_sources(config_dir, &sources)?;
     Ok(record)
+}
+
+/// Connect several repositories at once ("batch connect").
+///
+/// Returns one result per input, in input order. Inputs that are invalid or already
+/// connected yield `Err` in place; the remaining inputs are fetched and scanned in
+/// parallel (at most [`MAX_PARALLEL_FETCH`] at a time) and registered together with a
+/// single `sources.json` write. `on_event` reports `Started` / `Finished` per input.
+pub fn add_sources(
+    config_dir: &Path,
+    inputs: &[String],
+    ecosystem_hint: Option<&str>,
+    on_event: &(dyn Fn(SourceBatchEvent) + Sync),
+) -> Vec<Result<SourceRecord, String>> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let n = inputs.len();
+    let mut results: Vec<Option<Result<SourceRecord, String>>> = vec![None; n];
+    let mut planned: Vec<bool> = vec![false; n];
+    let mut sources = list_sources(config_dir);
+    let mut jobs: Vec<PlannedJob> = Vec::new();
+    let mut planned_urls: Vec<String> = Vec::new();
+    let mut planned_paths: Vec<PathBuf> = Vec::new();
+    let mut used_ids: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
+
+    // Phase 1 — sequential planning (duplicate checks + id reservation) under the lock.
+    for (index, raw) in inputs.iter().enumerate() {
+        let target = raw.trim().to_string();
+        let outcome: Result<PlannedJob, String> = (|| {
+            if target.is_empty() {
+                return Err("enter a repository URL or a local folder path".into());
+            }
+            let (url, path, remote, eco_hint): (String, PathBuf, bool, Option<&'static str>) = if Path::new(&target).is_dir() {
+                let p = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
+                (p.display().to_string(), p, false, normalize_ecosystem(ecosystem_hint))
+            } else {
+                let url = normalize_remote(&target)?;
+                let base_eco = normalize_ecosystem(ecosystem_hint).unwrap_or_else(|| ecosystem_from_url(&url));
+                (url, PathBuf::new(), true, Some(if base_eco == "generic" { "generic" } else { base_eco }))
+            };
+            if remote {
+                if sources.iter().any(|s| same_repo(&s.url, &url)) {
+                    return Err("this repository is already connected".into());
+                }
+                if planned_urls.iter().any(|u| same_repo(u, &url)) {
+                    return Err("duplicate target in this batch".into());
+                }
+            } else {
+                let path_str = path.display().to_string();
+                if sources.iter().any(|s| same_repo(&s.path, &path_str) || s.path == path_str) {
+                    return Err("this repository is already connected".into());
+                }
+                if planned_paths.iter().any(|p| p == &path) {
+                    return Err("duplicate target in this batch".into());
+                }
+            }
+            let base_id = if remote {
+                strip_repo_url(&url).rsplit('/').next().unwrap_or("source").to_string()
+            } else {
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("source").to_string()
+            };
+            // A preset repository keeps its preset id (and friendly name) as the source id, so
+            // `tessera sources refresh claude-skills` and the UI match what the user clicked.
+            let preset_match = PRESETS.iter().find(|(pid, _, purl, _, _)| *pid == target || (remote && same_repo(purl, &url)));
+            let id_base = preset_match.map(|p| p.0.to_string()).unwrap_or_else(|| base_id.clone());
+            let display_name = preset_match.map(|p| p.1.to_string()).unwrap_or_else(|| base_id.clone());
+            let mut id = slug(&id_base);
+            let mut k = 2;
+            while used_ids.iter().any(|existing| existing == &id) {
+                id = format!("{}-{k}", slug(&id_base));
+                k += 1;
+            }
+            used_ids.push(id.clone());
+            let dest = if remote { sources_root(config_dir).join(&id) } else { path.clone() };
+            Ok(PlannedJob { index, target: target.clone(), url, path: dest, remote, eco_hint, id, name: display_name })
+        })();
+        match outcome {
+            Ok(job) => {
+                if job.remote {
+                    planned_urls.push(job.url.clone());
+                } else {
+                    planned_paths.push(job.path.clone());
+                }
+                planned[index] = true;
+                jobs.push(job);
+            }
+            Err(e) => {
+                results[index] = Some(Err(e.clone()));
+                on_event(SourceBatchEvent::Finished { index, target, result: Err(e) });
+            }
+        }
+    }
+
+    // Phase 2 — parallel fetch + scan, bounded by MAX_PARALLEL_FETCH worker threads.
+    if !jobs.is_empty() {
+        let worker_count = MAX_PARALLEL_FETCH.min(jobs.len()).max(1);
+        let queue: Mutex<Vec<PlannedJob>> = Mutex::new(jobs);
+        let outcomes: Mutex<Vec<Option<Result<SourceRecord, String>>>> = Mutex::new(results);
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let job = {
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.pop()
+                    };
+                    let Some(job) = job else { break };
+                    let index = job.index;
+                    let target = job.target.clone();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        on_event(SourceBatchEvent::Started { index, target: target.clone() });
+                    }));
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_planned_job(&job))) {
+                        Ok(r) => r,
+                        Err(_) => Err(format!("internal error while connecting `{target}`")),
+                    };
+                    // `Finished` is emitted by the registration phase (in input order);
+                    // workers only announce that they picked up the job.
+                    let mut out = outcomes.lock().unwrap_or_else(|e| e.into_inner());
+                    out[index] = Some(res);
+                });
+            }
+        });
+        results = outcomes.into_inner().unwrap_or_else(|e| e.into_inner());
+    }
+
+    // Phase 3 — register everything that succeeded with a single registry write.
+    let mut final_results: Vec<Result<SourceRecord, String>> =
+        results.into_iter().map(|r| r.unwrap_or_else(|| Err("internal error: this input was not processed".into()))).collect();
+    if final_results.iter().any(|r| r.is_ok()) {
+        for rec in final_results.iter().filter_map(|r| r.as_ref().ok()) {
+            sources.push(rec.clone());
+        }
+        match save_sources(config_dir, &sources) {
+            Ok(()) => clear_scan_cache(),
+            Err(e) => {
+                // Roll back: drop the fresh clones and tell callers saving failed.
+                let msg = format!("save sources: {e}");
+                for r in final_results.iter_mut() {
+                    if let Ok(rec) = r {
+                        if rec.remote && is_same_or_inside(&sources_root(config_dir), Path::new(&rec.path)) {
+                            let _ = std::fs::remove_dir_all(&rec.path);
+                        }
+                        *r = Err(msg.clone());
+                    }
+                }
+            }
+        }
+    }
+    for (index, was_planned) in planned.iter().enumerate() {
+        if !*was_planned {
+            continue;
+        }
+        let target = inputs[index].trim().to_string();
+        on_event(SourceBatchEvent::Finished { index, target, result: final_results[index].clone() });
+    }
+    final_results
+}
+
+/// Connect a repository (git URL, `owner/repo`, preset id, or local folder).
+pub fn add_source(config_dir: &Path, input: &str, ecosystem_hint: Option<&str>) -> Result<SourceRecord, String> {
+    add_sources(config_dir, &[input.to_string()], ecosystem_hint, &|_| {})
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Err("enter a repository URL or a local folder path".into()))
 }
 
 /// Disconnect a source. Remote clones cached under `<config_dir>/sources/` are deleted;
 /// local folders are left untouched. Already-installed skills/plugins stay installed.
 pub fn remove_source(config_dir: &Path, id: &str) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut sources, idx) = find_record(config_dir, id)?;
     let rec = sources.remove(idx);
     if rec.remote && is_same_or_inside(&sources_root(config_dir), Path::new(&rec.path)) {
         let _ = std::fs::remove_dir_all(&rec.path);
     }
-    save_sources(config_dir, &sources)
+    save_sources(config_dir, &sources)?;
+    clear_scan_cache();
+    Ok(())
 }
 
 /// Refresh a source: `git pull --ff-only` for remote clones, re-scan for local folders.
 pub fn refresh_source(config_dir: &Path, id: &str) -> Result<SourceRecord, String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut sources, idx) = find_record(config_dir, id)?;
     let rec = sources[idx].clone();
     if rec.remote {
@@ -1603,6 +1854,7 @@ pub fn refresh_source(config_dir: &Path, id: &str) -> Result<SourceRecord, Strin
     let updated = SourceRecord { skills: skills.len(), plugins: plugins.len(), updated_at: now_secs(), ..rec };
     sources[idx] = updated.clone();
     save_sources(config_dir, &sources)?;
+    clear_scan_cache();
     Ok(updated)
 }
 
@@ -2390,6 +2642,147 @@ mod tests {
         // Presets cover all three ecosystems.
         let eco: Vec<&str> = PRESETS.iter().map(|p| p.3).collect();
         assert!(eco.contains(&"claude") && eco.contains(&"codex") && eco.contains(&"deepseek"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn add_sources_batches_local_repos_in_order_with_events() {
+        let base = tmp("batch");
+        let repo_a = base.join("a/repo");
+        let repo_b = base.join("b/repo");
+        write(&repo_a.join("skills/one/SKILL.md"), "---\nname: one\ndescription: first\n---\n");
+        write(&repo_a.join("skills/two/SKILL.md"), "---\nname: two\ndescription: second\n---\n");
+        write(&repo_b.join("skills/three/SKILL.md"), "---\nname: three\ndescription: third\n---\n");
+        let cfg = base.join("cfg");
+
+        let a = repo_a.to_string_lossy().to_string();
+        let b = repo_b.to_string_lossy().to_string();
+        let inputs = vec![
+            a.clone(),
+            "   ".to_string(),               // invalid: empty after trimming
+            a.clone(),                       // duplicate inside this batch
+            "not a repo at all".to_string(), // invalid: cannot be normalized
+            b.clone(),
+        ];
+        let events: Mutex<Vec<SourceBatchEvent>> = Mutex::new(Vec::new());
+        let results = add_sources(&cfg, &inputs, None, &|ev| {
+            events.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        });
+        assert_eq!(results.len(), inputs.len());
+        let rec_a = results[0].as_ref().unwrap();
+        assert_eq!(rec_a.id, "repo");
+        assert_eq!((rec_a.kind.as_str(), rec_a.skills, rec_a.remote), ("skills", 2, false));
+        assert!(results[1].as_ref().unwrap_err().contains("enter a repository URL"));
+        assert!(results[2].as_ref().unwrap_err().contains("duplicate target in this batch"), "{:?}", results[2]);
+        assert!(results[3].is_err());
+        let rec_b = results[4].as_ref().unwrap();
+        assert_eq!(rec_b.id, "repo-2", "id collision inside the batch gets a numeric suffix");
+        assert_eq!((rec_b.kind.as_str(), rec_b.skills), ("skills", 1));
+
+        // Both valid repos are registered once, in input order, with distinct ids.
+        let registered = list_sources(&cfg);
+        let ids: Vec<&str> = registered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["repo", "repo-2"]);
+        assert_eq!(registered[0].path, rec_a.path);
+        assert_eq!(registered[1].path, rec_b.path);
+
+        // Events: Started + Finished(Ok) for the two valid inputs, Finished(Err) for the rest.
+        let events = events.into_inner().unwrap_or_else(|e| e.into_inner());
+        let started: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                SourceBatchEvent::Started { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 2, "{started:?}");
+        assert!(started.contains(&0) && started.contains(&4), "{started:?}");
+        let mut finished_ok: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                SourceBatchEvent::Finished { index, result: Ok(_), .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished_ok, vec![0, 4], "Finished events are emitted in input order");
+        finished_ok.sort_unstable();
+        assert_eq!(finished_ok, vec![0, 4]);
+        for i in [0usize, 4] {
+            let start_pos = events.iter().position(|e| matches!(e, SourceBatchEvent::Started { index, .. } if *index == i)).unwrap();
+            let fin_pos = events.iter().position(|e| matches!(e, SourceBatchEvent::Finished { index, .. } if *index == i)).unwrap();
+            assert!(start_pos < fin_pos, "Started must precede Finished for index {i}");
+        }
+        for i in [1usize, 2, 3] {
+            assert!(
+                events.iter().any(|e| matches!(e, SourceBatchEvent::Finished { index, result: Err(_), .. } if *index == i)),
+                "missing Err Finished event for index {i}: {events:?}"
+            );
+            assert!(!started.contains(&i), "invalid input {i} must not emit Started");
+        }
+
+        // Connecting the same repositories again is rejected as already connected.
+        assert!(add_source(&cfg, &a, None).unwrap_err().contains("already connected"));
+        let again = add_sources(&cfg, &[b, a], None, &|_| {});
+        assert_eq!(again.len(), 2);
+        assert!(again.iter().all(|r| r.as_ref().unwrap_err().contains("already connected")), "{again:?}");
+        assert_eq!(list_sources(&cfg).len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn github_info_parsing_and_tarball_branch_order() {
+        let info = parse_github_repo_info(&json!({"size": 123_456, "default_branch": "master"})).unwrap();
+        assert_eq!(info, GithubRepoInfo { size_kb: 123_456, default_branch: "master".into() });
+        assert!(info.size_kb <= BIG_REPO_KB);
+        let big = parse_github_repo_info(&json!({"size": BIG_REPO_KB + 1, "default_branch": "main"})).unwrap();
+        assert!(big.size_kb > BIG_REPO_KB);
+        // Missing default_branch falls back to `main`; missing/invalid size means "unknown".
+        assert_eq!(parse_github_repo_info(&json!({"size": 10})).unwrap().default_branch, "main");
+        assert_eq!(parse_github_repo_info(&json!({"size": 10, "default_branch": "  "})).unwrap().default_branch, "main");
+        assert!(parse_github_repo_info(&json!({"default_branch": "main"})).is_none());
+        assert!(parse_github_repo_info(&json!({"size": "big"})).is_none());
+        assert!(parse_github_repo_info(&Value::Null).is_none());
+
+        // The default branch is probed first, then main / master, without duplicates.
+        assert_eq!(tarball_branches(None), vec!["main", "master"]);
+        assert_eq!(tarball_branches(Some("main")), vec!["main", "master"]);
+        assert_eq!(tarball_branches(Some("master")), vec!["master", "main"]);
+        assert_eq!(tarball_branches(Some("develop")), vec!["develop", "main", "master"]);
+        assert_eq!(tarball_branches(Some("  ")), vec!["main", "master"]);
+    }
+
+    #[test]
+    fn catalog_scan_cache_is_reused_and_invalidated_on_mutations() {
+        let base = tmp("cache");
+        let repo = base.join("repo");
+        write(&repo.join("skills/one/SKILL.md"), "---\nname: one\ndescription: first\n---\n");
+        let cfg = base.join("cfg");
+        let rec = add_source(&cfg, repo.to_str().unwrap(), None).unwrap();
+        let key = scan_cache_key(&rec);
+        // add_source cleared the cache.
+        assert!(!scan_cache().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key));
+
+        let first = catalog(&cfg);
+        assert_eq!(first.skills.len(), 1);
+        assert!(scan_cache().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key));
+        // Repeat calls reuse the cached raw scan and produce the same catalog.
+        let second = catalog(&cfg);
+        assert_eq!(second.skills, first.skills);
+        assert_eq!(second.plugins, first.plugins);
+
+        // A new nested skill changes nothing under the source root mtime, so the cached
+        // scan is served until refresh_source() clears the cache and rescans.
+        write(&repo.join("skills/two/SKILL.md"), "---\nname: two\ndescription: second\n---\n");
+        assert_eq!(catalog(&cfg).skills.len(), 1, "cached scan is reused until invalidated");
+        let refreshed = refresh_source(&cfg, &rec.id).unwrap();
+        assert_eq!(refreshed.skills, 2);
+        assert!(!scan_cache().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key), "refresh clears the cache");
+        assert_eq!(catalog(&cfg).skills.len(), 2);
+
+        // Removing the source clears its cached scan.
+        remove_source(&cfg, &rec.id).unwrap();
+        assert!(!scan_cache().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key), "remove clears the cache");
+        assert!(catalog(&cfg).skills.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
