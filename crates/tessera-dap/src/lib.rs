@@ -733,17 +733,25 @@ pub fn fake_adapter_exe() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let mut seen: Vec<PathBuf> = Vec::new();
+    // Cargo layouts vary (classic `target/<profile>/deps/<test>` vs newer
+    // `target/<profile>/build/<pkg>/<hash>/out/<test>`): walk ancestors of the test binary
+    // and check each directory (plus its `deps/`) for a normally-built fake adapter binary
+    // (`cargo build --workspace` puts it in `target/<profile>/`).
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            seen.push(dir.join(bin));
-            if let Some(parent) = dir.parent() {
-                seen.push(parent.join(bin));
-                seen.push(parent.join("debug").join(bin));
-                seen.push(parent.join("release").join(bin));
+        let mut dir = exe.parent();
+        while let Some(d) = dir {
+            let cand = d.join(bin);
+            if cand.is_file() {
+                return Some(cand);
             }
+            let dep = d.join("deps").join(bin);
+            if dep.is_file() {
+                return Some(dep);
+            }
+            dir = d.parent();
         }
     }
+    let mut seen: Vec<PathBuf> = Vec::new();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(repo) = manifest.parent().and_then(|p| p.parent()) {
         seen.push(repo.join("target").join("debug").join(bin));

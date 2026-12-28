@@ -57,7 +57,8 @@ fn parse_breakpoint(spec: &str, base: &Path) -> Result<(PathBuf, tessera_dap::Br
         return Err(format!("invalid line 0 in breakpoint `{spec}`"));
     }
     let p = PathBuf::from(path);
-    let p = if p.is_absolute() { p } else { base.join(p) };
+    // A Windows drive/UNC path is already absolute even when this CLI runs on Linux/macOS.
+    let p = if p.is_absolute() || crate::ab::is_abs_path_any_platform(path) { p } else { base.join(p) };
     let mut bp = tessera_dap::BreakpointSpec::line(line);
     if let Some(extra) = extras {
         if let Some(hit) = extra.strip_prefix("hit=") {
@@ -86,7 +87,7 @@ pub async fn run(a: DebugCli) -> anyhow::Result<i32> {
     };
     let program = {
         let p = PathBuf::from(&a.program);
-        if p.is_absolute() {
+        if p.is_absolute() || crate::ab::is_abs_path_any_platform(&a.program) {
             p
         } else {
             cwd.join(p)
@@ -195,6 +196,12 @@ mod tests {
         let (p, bp) = parse_breakpoint("C:/x/y.py:3", base).unwrap();
         assert_eq!(p, PathBuf::from("C:/x/y.py"));
         assert_eq!(bp.line, 3);
+        // Windows drive/UNC paths stay absolute regardless of the host OS.
+        let (p, bp) = parse_breakpoint("D:\\proj\\app.py:5", base).unwrap();
+        assert_eq!(p, PathBuf::from("D:\\proj\\app.py"));
+        assert_eq!(bp.line, 5);
+        let (p, _) = parse_breakpoint(r"\\server\share\app.py:2", base).unwrap();
+        assert_eq!(p, PathBuf::from(r"\\server\share\app.py"));
         // Conditional breakpoint, hit-count condition and logpoint.
         let (_, bp) = parse_breakpoint("src/app.py:12,i > 3 && ok", base).unwrap();
         assert_eq!(bp.line, 12);

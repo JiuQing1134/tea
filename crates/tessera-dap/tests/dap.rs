@@ -263,8 +263,11 @@ fn compile_c(dir: &std::path::Path) -> Option<(PathBuf, &'static str)> {
     Some((bin, cc))
 }
 
-/// Real LLDB DAP end-to-end on Linux/macOS (skips when no `lldb-dap`/`lldb-vscode`
-/// or C compiler is available; verified in WSL Ubuntu 24.04 with lldb-18).
+/// Real LLDB DAP end-to-end on Linux (skips when no `lldb-dap`/`lldb-vscode`
+/// or C compiler is available; verified in WSL Ubuntu 24.04 with lldb-18). On
+/// non-Linux hosts (Windows/macOS runners) a discovered adapter that exits during
+/// `initialize` — e.g. an lldb-dap missing its runtime DLLs or framework paths — is
+/// treated as unavailable rather than a protocol failure.
 #[tokio::test]
 async fn real_lldb_dap_reports_breakpoint_locals_eval_and_step() {
     let probe = PathBuf::from("probe.c");
@@ -282,7 +285,14 @@ async fn real_lldb_dap_reports_breakpoint_locals_eval_and_step() {
     let source = cwd.join("prog.c");
 
     let client = DapClient::spawn(&cmd.0, &cmd.1).unwrap();
-    client.initialize("tessera", "lldb-dap", Some(&cwd)).await.expect("initialize");
+    if let Err(e) = client.initialize("tessera", "lldb-dap", Some(&cwd)).await {
+        if !cfg!(target_os = "linux") && e.contains("debug adapter exited") {
+            eprintln!("skipping real lldb-dap test: adapter could not start on this host ({e})");
+            let _ = std::fs::remove_dir_all(&cwd);
+            return;
+        }
+        panic!("initialize: {e}");
+    }
     let launch_pending = client.launch_begin(&program, &[], &cwd, Some(false)).await.expect("launch send");
     let bps = client.set_breakpoints(&source, &[bp_line]).await.expect("setBreakpoints");
     assert_eq!(bps.len(), 1, "one breakpoint echoed: {bps:?}");

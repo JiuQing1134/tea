@@ -156,6 +156,7 @@ pub(crate) fn decode_console_output(bytes: &[u8]) -> String {
 /// the code page into the PUA instead (e.g. CP936 maps a stray `0xFF` to
 /// `U+F8F5`, undefined GBK pairs to `U+E000..`). Such a buffer was not really
 /// encoded in that code page, so the caller should try the next candidate.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn looks_misdecoded(text: &str) -> bool {
     text.chars().any(|c| c == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&c))
 }
@@ -226,6 +227,10 @@ pub(crate) fn decode_with_codepage(bytes: &[u8], codepage: u32) -> Option<String
 ///   write only workspace + temp dirs + `/dev` char devices).
 /// - macOS: `/usr/bin/sandbox-exec` with a Seatbelt profile when available.
 fn build_shell_command_with(command: &str, cwd: &std::path::Path, workspace: &std::path::Path, mode: crate::sandbox::SandboxMode) -> tokio::process::Command {
+    // `workspace` is only consumed by the Windows lowbox helper; Unix sandboxes derive
+    // their write jail from `cwd` (bwrap/Landlock/Seatbelt).
+    #[cfg(not(windows))]
+    let _ = workspace;
     #[cfg(windows)]
     {
         use crate::sandbox::{lowbox_helper_args, lowbox_helper_exe, SandboxMode};

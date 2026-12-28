@@ -167,7 +167,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn dangling_symlink_target_is_rejected_without_creating_outside_file() {
-        let (ctx, root) = setup("dangling_link", "seed\n");
+        // `setup` returns the workspace file; the workspace root is its parent directory.
+        let (ctx, file) = setup("dangling_link", "seed\n");
+        let root = file.parent().unwrap().to_path_buf();
         let outside = root.parent().unwrap().join(format!("tessera_write_escape_{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&outside);
         std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();

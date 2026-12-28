@@ -1567,6 +1567,17 @@ fn guard_shell_allowed(command: &str) -> bool {
 /// metacharacters, no `..`, no `-c`/`-m` flags). Lets the full guard run
 /// workspace generator/build scripts named in a task README (e.g.
 /// `python gen_config.py`) while arbitrary interpreter invocations stay denied.
+/// True when `path` is absolute on *any* supported platform: POSIX `/…`, Windows drive
+/// (`C:\…` / `C:/…`) or UNC (`\\server\share`). The full-guard path checks run on every
+/// OS, so a Windows-style path must be rejected as an outside path even on Linux/macOS.
+pub(crate) fn is_abs_path_any_platform(path: &str) -> bool {
+    let b = path.as_bytes();
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
 fn guard_workspace_python_allowed(workspace: &Path, command: &str) -> bool {
     let c = command.trim();
     if c.is_empty() || [";", "&&", "||", "|", ">", "<", "`", "$(", "\n", "\r"].iter().any(|m| c.contains(m)) {
@@ -1586,8 +1597,7 @@ fn guard_workspace_python_allowed(workspace: &Path, command: &str) -> bool {
     }
     let p = Path::new(script);
     if p.is_absolute()
-        || script.starts_with('/')
-        || script.starts_with('\\')
+        || is_abs_path_any_platform(script)
         || script.contains("..")
         || p.components().any(|comp| matches!(comp, std::path::Component::ParentDir))
     {

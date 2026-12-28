@@ -11,13 +11,20 @@ fn bin() -> &'static str {
 }
 
 fn fake_mcp_bin() -> Option<PathBuf> {
+    // Test binaries live under `target/<profile>/deps/` (classic layout) or
+    // `target/<profile>/build/<pkg>/<hash>/out/` (newer Cargo layouts); the normally built
+    // `tessera-fake-mcp` binary sits in `target/<profile>/`. Walk ancestors to find it.
+    let names: &[&str] = if cfg!(windows) { &["tessera-fake-mcp.exe", "tessera-fake-mcp"] } else { &["tessera-fake-mcp", "tessera-fake-mcp.exe"] };
     let exe = Path::new(bin());
-    let dir = exe.parent()?;
-    for name in ["tessera-fake-mcp.exe", "tessera-fake-mcp"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
+    let mut dir = exe.parent();
+    while let Some(d) = dir {
+        for name in names {
+            let p = d.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
         }
+        dir = d.parent();
     }
     None
 }

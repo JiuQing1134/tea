@@ -18,12 +18,15 @@ use tessera_host::sidecar::{self, RpcStartOptions};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn hidden_command(bin: &Path) -> Command {
-    let mut cmd = Command::new(bin);
+    let cmd = Command::new(bin);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = cmd;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
+    #[cfg(not(windows))]
     cmd
 }
 

@@ -55,11 +55,22 @@ pub fn normalize_rel(rel: Option<&str>) -> String {
     parts.join("/")
 }
 
+/// True when `rel` is absolute on *any* supported platform: POSIX `/…`, Windows drive
+/// (`C:\…` / `C:/…`) or UNC (`\\server\share`). The path check is host-independent so a
+/// Windows-style absolute path is rejected even when Tessera runs on Linux/macOS.
+fn is_abs_path_any_platform(rel: &str) -> bool {
+    let b = rel.as_bytes();
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return true;
+    }
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
 /// Resolve `rel` inside `root`. Rejects absolute paths, `..`, and symlink escapes.
 pub fn resolve_under(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let root_canon = root.canonicalize().map_err(|e| format!("workspace root {}: {e}", root.display()))?;
     let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
+    if rel_path.is_absolute() || is_abs_path_any_platform(rel) {
         return Err("absolute paths are not allowed".into());
     }
     let mut joined = root_canon.clone();
@@ -186,6 +197,8 @@ mod tests {
         assert!(resolve_under(&root, "a/../../x").is_err());
         assert!(resolve_under(&root, &outside.display().to_string()).is_err());
         assert!(resolve_under(&root, "C:/Windows/win.ini").is_err());
+        assert!(resolve_under(&root, "C:\\Windows\\win.ini").is_err());
+        assert!(resolve_under(&root, "\\\\server\\share\\secret.txt").is_err());
         assert!(resolve_under(&root, "src/main.rs").is_ok());
         let _ = fs::remove_dir_all(&root);
     }

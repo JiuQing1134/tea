@@ -56,6 +56,7 @@ pub fn system_ui_lang() -> Option<&'static str> {
 }
 
 /// Map a Win32 LANGID to a supported language code.
+#[cfg(windows)]
 fn lang_name_for_langid(langid: u16) -> Option<&'static str> {
     match langid & 0x03ff {
         0x04 => Some("zh"),
