@@ -375,6 +375,8 @@ pub struct RunArgs {
     pub no_verify: bool,
     pub no_plan: bool,
     pub compact_llm: bool,
+    /// Raw `--reasoning-effort` flag: off|low|medium|high|default|auto.
+    pub reasoning_effort: Option<String>,
     pub cwd: Option<PathBuf>,
 }
 
@@ -541,6 +543,10 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     if !hooks.is_empty() {
         runner = runner.with_hooks(Arc::new(tessera_core::CommandHookRunner { hooks, workspace: cwd.clone() }));
     }
+    let reasoning_effort = match args.reasoning_effort.as_deref() {
+        Some(raw) => tessera_llm::normalize_reasoning_effort(raw).map_err(|e| anyhow::anyhow!("{e}"))?,
+        None => None,
+    };
     let run_cfg = RunConfig {
         model: cfg.model.clone(),
         max_output_tokens: cfg.max_output_tokens,
@@ -553,6 +559,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
+        reasoning_effort,
     };
     let outcome = match history {
         Some(history) => runner.resume_turn(history, &args.task, &run_cfg, CancellationToken::new()).await,
@@ -594,6 +601,10 @@ pub struct RpcArgs {
     pub cwd: Option<PathBuf>,
     /// Resume an existing session (id or events.jsonl path); new events append to it.
     pub resume: Option<String>,
+    /// Per-turn step budget (default 128).
+    pub max_steps: Option<u32>,
+    /// Reasoning effort: off|low|medium|high|default|auto.
+    pub reasoning_effort: Option<String>,
 }
 
 pub(crate) fn parse_policy_mode(mode: Option<&str>) -> anyhow::Result<tessera_policy::PolicyMode> {
@@ -665,7 +676,12 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     let mut run_cfg = RunConfig::new(cfg.model.clone());
     run_cfg.max_output_tokens = cfg.max_output_tokens;
     run_cfg.temperature = cfg.temperature;
-    run_cfg.budget = Budget { max_steps: 32, max_tool_calls: 128 };
+    let max_steps = args.max_steps.unwrap_or(128).clamp(1, 2000);
+    run_cfg.budget = Budget { max_steps, max_tool_calls: max_steps.saturating_mul(4).max(128) };
+    run_cfg.reasoning_effort = match args.reasoning_effort.as_deref() {
+        Some(raw) => tessera_llm::normalize_reasoning_effort(raw).map_err(|e| anyhow::anyhow!("{e}"))?,
+        None => None,
+    };
     run_cfg.context_window = args.context_window.or(eff.config.context_window);
     run_cfg.verify_gate = !(args.no_verify || eff.config.no_verify.unwrap_or(false));
     run_cfg.plan_first = !args.no_plan && eff.config.plan_first.unwrap_or(true);
@@ -1325,6 +1341,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
+        reasoning_effort: None,
     };
     println!("Tessera TUI · provider {} · model {} · policy {:?}", cfg.provider, cfg.model, policy_mode);
     println!("Type a task and press Enter. /help for commands, /quit to exit.");

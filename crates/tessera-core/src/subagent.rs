@@ -286,6 +286,7 @@ impl Tool for SubagentTool {
             scope_allow: None,
             role_models: Default::default(),
             compaction_llm: false,
+            reasoning_effort: None,
         };
         if let Some(emit) = &ctx.events {
             emit(

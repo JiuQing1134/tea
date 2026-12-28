@@ -76,6 +76,24 @@ pub struct ModelRequest {
     pub tools: Vec<ToolSpec>,
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Reasoning-effort level requested for this call: `None` (provider
+    /// default), `"off"`, `"low"`, `"medium"`, or `"high"`. Normalized on the
+    /// RPC/CLI boundary by [`normalize_reasoning_effort`].
+    pub reasoning_effort: Option<String>,
+}
+
+/// Parse a user-supplied reasoning-effort level.
+///
+/// Accepted (trimmed, ASCII case-insensitive): `""`, `"default"`, `"auto"` →
+/// `Ok(None)` (provider default); `"off" | "low" | "medium" | "high"` →
+/// `Ok(Some(level))`. Anything else is an error.
+pub fn normalize_reasoning_effort(raw: &str) -> Result<Option<String>, String> {
+    let level = raw.trim().to_ascii_lowercase();
+    match level.as_str() {
+        "" | "default" | "auto" => Ok(None),
+        "off" | "low" | "medium" | "high" => Ok(Some(level)),
+        _ => Err(format!("unknown reasoning effort `{raw}` (use off|low|medium|high)")),
+    }
 }
 
 #[derive(Debug, Error, Clone)]
@@ -148,6 +166,37 @@ pub fn classify_http_status(status: u16, body: &str) -> LlmError {
     }
 }
 
+/// Render a `reqwest::Error` together with its cause chain into one readable
+/// line. `reqwest::Error::to_string()` only prints a generic "error sending
+/// request for url (...)" and hides whether the cause was DNS, TLS, a refused
+/// connection, a reset, or a dropped response body.
+pub(crate) fn describe_transport_error(e: &reqwest::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if parts.len() >= 5 {
+            break;
+        }
+        let text = err.to_string();
+        if !text.is_empty() && parts.last().map(|last| last == &text) != Some(true) {
+            parts.push(text);
+        }
+        cur = err.source();
+    }
+    parts.join(": ")
+}
+
+/// Convert a `reqwest::Error` into a classified `LlmError`, keeping the full
+/// cause chain in the message.
+pub(crate) fn transport_or_timeout(e: &reqwest::Error) -> LlmError {
+    let msg = describe_transport_error(e);
+    if e.is_timeout() {
+        LlmError::Timeout(msg)
+    } else {
+        LlmError::Transport(msg)
+    }
+}
+
 /// Wrap an mpsc receiver as an `EventStream` (avoids an extra dependency).
 pub(crate) fn stream_from_receiver(rx: tokio::sync::mpsc::Receiver<Result<StreamEvent, LlmError>>) -> EventStream {
     Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
@@ -166,6 +215,21 @@ mod tests {
         assert!(matches!(classify_http_status(503, "unavailable"), LlmError::Server(_)));
         assert!(classify_http_status(429, "").retryable());
         assert!(!classify_http_status(400, "bad").retryable());
+    }
+
+    #[test]
+    fn reasoning_effort_normalization() {
+        assert_eq!(normalize_reasoning_effort("").unwrap(), None);
+        assert_eq!(normalize_reasoning_effort("  ").unwrap(), None);
+        assert_eq!(normalize_reasoning_effort("default").unwrap(), None);
+        assert_eq!(normalize_reasoning_effort(" AUTO ").unwrap(), None);
+        for level in ["off", "low", "medium", "high"] {
+            assert_eq!(normalize_reasoning_effort(level).unwrap(), Some(level.to_string()));
+            assert_eq!(normalize_reasoning_effort(&format!(" {} ", level.to_ascii_uppercase())).unwrap(), Some(level.to_string()));
+        }
+        let err = normalize_reasoning_effort("ultra").unwrap_err();
+        assert_eq!(err, "unknown reasoning effort `ultra` (use off|low|medium|high)");
+        assert!(normalize_reasoning_effort("none").is_err());
     }
 
     #[test]

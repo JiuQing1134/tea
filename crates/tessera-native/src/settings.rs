@@ -126,6 +126,16 @@ pub struct UiSettings {
     pub plan_first: bool,
     pub verify_gate: bool,
     pub context_window: String,
+    /// Reasoning effort for the main model: "" (provider default) | "off" | "low" | "medium" | "high".
+    pub reasoning_effort: String,
+    /// Step budget per turn for RPC sessions (passed as `--max-steps`).
+    pub max_steps: u32,
+    /// Automatically continue a chat turn that ended at the step limit (bounded).
+    pub auto_continue: bool,
+    /// User-dragged composer height in pixels (None = default 134).
+    pub composer_h: Option<f32>,
+    /// User-dragged chat-history pane height in the sidebar (None = default 30% clamp 96–170).
+    pub sessions_h: Option<f32>,
     pub active_profile_id: Option<String>,
     pub prompts: Vec<PromptItem>,
     /// Selected left-sidebar view (`skills` / `plugins` / `files` / `source_control` /
@@ -164,6 +174,11 @@ impl Default for UiSettings {
             plan_first: true,
             verify_gate: true,
             context_window: String::new(),
+            reasoning_effort: String::new(),
+            max_steps: 128,
+            auto_continue: true,
+            composer_h: None,
+            sessions_h: None,
             active_profile_id: None,
             prompts: Vec::new(),
             left_view: "skills".into(),
@@ -197,6 +212,17 @@ impl UiSettings {
         if self.theme.is_empty() {
             self.theme = "light".into();
         }
+        let effort = self.reasoning_effort.trim().to_ascii_lowercase();
+        self.reasoning_effort = match effort.as_str() {
+            "off" | "low" | "medium" | "high" => effort,
+            _ => String::new(),
+        };
+        if self.max_steps == 0 {
+            self.max_steps = 128;
+        }
+        self.max_steps = self.max_steps.clamp(1, 2000);
+        self.composer_h = self.composer_h.map(|h| h.clamp(90.0, 600.0));
+        self.sessions_h = self.sessions_h.map(|h| h.clamp(60.0, 900.0));
         self.recent_workspaces.truncate(6);
         self
     }
@@ -358,5 +384,28 @@ mod tests {
         assert_eq!(s.active_profile_id, None);
         set_provider(&mut s, "profile:prv_2");
         assert_eq!(s.active_profile_id.as_deref(), Some("prv_2"));
+    }
+
+    #[test]
+    fn round32_defaults_and_sanitization() {
+        let d = UiSettings::default();
+        assert_eq!(d.reasoning_effort, "");
+        assert_eq!(d.max_steps, 128);
+        assert!(d.auto_continue);
+        assert_eq!(d.composer_h, None);
+        assert_eq!(d.sessions_h, None);
+        let dir = tmp("r32");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(settings_path(&dir), r#"{"reasoning_effort":"HIGH","max_steps":0,"composer_h":10.0,"sessions_h":5000.0}"#).unwrap();
+        let s = UiSettings::load(&dir);
+        assert_eq!(s.reasoning_effort, "high");
+        assert_eq!(s.max_steps, 128, "zero falls back to the default budget");
+        assert_eq!(s.composer_h, Some(90.0));
+        assert_eq!(s.sessions_h, Some(900.0));
+        std::fs::write(settings_path(&dir), r#"{"reasoning_effort":"ultra","max_steps":99999}"#).unwrap();
+        let s = UiSettings::load(&dir);
+        assert_eq!(s.reasoning_effort, "", "unknown levels fall back to provider default");
+        assert_eq!(s.max_steps, 2000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -182,6 +182,8 @@ pub struct ChatState {
     pub events: Vec<Value>,
     pub event_seqs: HashSet<u64>,
     pub last_seq: u64,
+    /// Event seq of the latest `turn/started` (gives each turn's stream a unique UI id).
+    pub turn_seq: u64,
     /// True when the hydrated timeline is only the newest window of a longer
     /// session (older events exist on the sidecar and can be paged in with
     /// `get_events` + `before_seq`). Drives the "older events omitted" strip.
@@ -231,6 +233,7 @@ impl ChatState {
             events: Vec::new(),
             event_seqs: HashSet::new(),
             last_seq: 0,
+            turn_seq: 0,
             has_older: false,
             stream: HashMap::new(),
             pending_approvals: Vec::new(),
@@ -265,6 +268,13 @@ impl ChatState {
 
     pub fn dismiss_toast(&mut self, id: u64) {
         self.toasts.retain(|t| t.id != id);
+    }
+
+    /// Append a synthetic timeline notice (e.g. the client-side auto-continue after a
+    /// step-limit stop). Uses the latest event seq so it stays ordered with live events.
+    pub fn notice(&mut self, level: NoticeLevel, title: &str, detail: impl Into<String>) {
+        let seq = self.last_seq;
+        self.push_notice(seq, level, title, detail);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -474,6 +484,7 @@ impl ChatState {
             }
             "turn/started" => {
                 self.busy = true;
+                self.turn_seq = seq;
                 self.step = 0;
                 self.outcome = None;
                 self.verify = None;

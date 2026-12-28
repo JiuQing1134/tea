@@ -140,6 +140,11 @@ pub enum SettingsPage {
     Appearance,
     Providers,
     Prompts,
+    Skills,
+    Plugins,
+    AgentSession,
+    Trust,
+    Host,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -253,6 +258,10 @@ pub struct ChangesState {
 /// Give up on a `GitDiff` worker after this long and surface an error instead of
 /// leaving the Changes panel stuck on "Loading".
 pub const CHANGES_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many times a chat turn that ended at the step limit is continued automatically
+/// for one user prompt before stopping and letting the user decide.
+pub const MAX_AUTO_CONTINUES: u32 = 2;
 
 #[derive(Default, Clone)]
 pub struct CatalogState {
@@ -382,7 +391,12 @@ pub enum Pending {
     GetEvents,
     /// Page in the window of events older than the currently loaded history.
     GetEventsOlder,
-    Prompt,
+    Prompt {
+        /// Prompt text, kept so a rejected request can be re-queued instead of lost.
+        text: String,
+        /// True for the synthetic "continue after the step limit" prompt.
+        auto: bool,
+    },
     Approval {
         id: String,
         decision: String,
@@ -391,6 +405,14 @@ pub enum Pending {
     /// Live policy mode switch sent to the running sidecar.
     SetPolicyMode {
         mode: String,
+    },
+    /// Live reasoning-effort switch (applies to the next turn of the running sidecar).
+    SetReasoningEffort {
+        effort: String,
+    },
+    /// Live step-budget switch (applies to the next turn of the running sidecar).
+    SetMaxSteps {
+        max_steps: u32,
     },
     ClearTaint,
     ApprovalsList,
@@ -514,6 +536,26 @@ pub struct NativeApp {
     pub composer_draft: Option<String>,
     /// Move the composer caret to the end after a programmatic text change (history recall).
     pub composer_cursor_end: bool,
+    /// True while an IME preedit (composition) is active in the composer, so plain Enter
+    /// only confirms the composition instead of sending the message.
+    pub composer_ime_active: bool,
+    /// Soft "turn is about to start" latch between sending a prompt and `turn/started`,
+    /// so a second Enter in that window queues instead of racing the sidecar.
+    pub awaiting_turn_start: bool,
+    /// Messages submitted while a turn is running; sent automatically when it ends
+    /// (or immediately with Esc when idle).
+    pub queued_prompts: Vec<String>,
+    /// A manual "Compact now" requested while a turn was running: runs on turn end.
+    pub pending_compact: bool,
+    /// When the last queued/deferred request was rejected with "turn already running"
+    /// (the sidecar was still finishing turn-end hooks), retry draining at this instant.
+    pub drain_retry_at: Option<Instant>,
+    /// How many automatic max-steps continuations were sent for the current user prompt.
+    pub auto_continues_used: u32,
+    /// Composer agent-permissions popover (opened from the shield chip).
+    pub policy_popup: bool,
+    pub policy_anchor: Option<egui::Rect>,
+    pub policy_popup_rect: Option<egui::Rect>,
     // profiles / providers
     pub profiles: Vec<ProfileView>,
     pub providers_path: String,
@@ -648,6 +690,15 @@ impl NativeApp {
             composer_hist_idx: None,
             composer_draft: None,
             composer_cursor_end: false,
+            composer_ime_active: false,
+            awaiting_turn_start: false,
+            queued_prompts: Vec::new(),
+            pending_compact: false,
+            drain_retry_at: None,
+            auto_continues_used: 0,
+            policy_popup: false,
+            policy_anchor: None,
+            policy_popup_rect: None,
             profiles: Vec::new(),
             providers_path: String::new(),
             profile_draft: None,
@@ -763,6 +814,11 @@ impl NativeApp {
                     self.settings_page = match value {
                         "providers" => SettingsPage::Providers,
                         "prompts" => SettingsPage::Prompts,
+                        "skills" => SettingsPage::Skills,
+                        "plugins" => SettingsPage::Plugins,
+                        "agent" => SettingsPage::AgentSession,
+                        "trust" => SettingsPage::Trust,
+                        "host" => SettingsPage::Host,
                         _ => SettingsPage::Appearance,
                     };
                     self.refresh_trust();
@@ -1411,6 +1467,14 @@ impl NativeApp {
     // ------------------------------------------------------------------ session control
 
     pub fn start_session(&mut self, resume: Option<String>, ctx: &egui::Context) {
+        // A new/resumed/restarted session does not inherit the previous session's
+        // queued chat messages, pending retry, or deferred compaction. This also
+        // applies when a click coalesces with a session that is already shutting down.
+        self.queued_prompts.clear();
+        self.pending_compact = false;
+        self.drain_retry_at = None;
+        self.auto_continues_used = 0;
+        self.awaiting_turn_start = false;
         if self.pending_rpc_start.is_some() {
             // Coalesce rapid session/model clicks while the old sidecar is
             // shutting down; the last requested target wins.
@@ -1491,6 +1555,8 @@ impl NativeApp {
             base_url,
             policy_mode: Some(self.settings.policy_mode.clone()),
             context_window: self.settings.context_window.trim().parse::<u64>().ok().filter(|n| *n > 0),
+            max_steps: Some(self.settings.max_steps.clamp(1, 2000)),
+            reasoning_effort: if self.settings.reasoning_effort.is_empty() { None } else { Some(self.settings.reasoning_effort.clone()) },
             no_verify: !self.settings.verify_gate,
             no_plan: !self.settings.plan_first,
             resume,
@@ -1537,6 +1603,11 @@ impl NativeApp {
         self.state.stream.clear();
         self.state.pending_approvals.clear();
         self.connecting = false;
+        self.awaiting_turn_start = false;
+        self.queued_prompts.clear();
+        self.pending_compact = false;
+        self.drain_retry_at = None;
+        self.auto_continues_used = 0;
     }
 
     pub fn new_chat(&mut self) {
@@ -1553,12 +1624,17 @@ impl NativeApp {
     }
 
     /// Returns true when the text was accepted (and the composer can be cleared).
+    /// While a turn is running (or a session is still starting) the message is queued and
+    /// sent automatically when the turn ends (also triggered with Esc).
     pub fn send_prompt(&mut self, text: String, ctx: &egui::Context) -> bool {
         let trimmed = text.trim().to_string();
-        if trimmed.is_empty() || self.connecting {
+        if trimmed.is_empty() {
             return false;
         }
         if self.composer_mode == ComposerMode::Task {
+            if self.connecting {
+                return false;
+            }
             let ok = self.dispatch_task(trimmed.clone(), ctx);
             if ok {
                 self.remember_prompt(&trimmed);
@@ -1570,18 +1646,99 @@ impl NativeApp {
                 self.state.toast("warn", t("Open a workspace folder first"));
                 return false;
             }
+            if self.connecting || self.pending_rpc_start.is_some() {
+                self.queued_prompts.push(trimmed.clone());
+                self.remember_prompt(&trimmed);
+                return true;
+            }
             self.pending_prompt = Some(trimmed.clone());
             self.start_session(None, ctx);
             self.remember_prompt(&trimmed);
             return true;
         }
-        if self.state.is_busy() {
-            self.state.toast("warn", t("Tessera is still working — wait or press Stop first"));
-            return false;
+        if self.state.is_busy() || self.awaiting_turn_start || self.connecting {
+            self.queued_prompts.push(trimmed.clone());
+            self.remember_prompt(&trimmed);
+            let n = self.queued_prompts.len();
+            self.state.toast("info", tv("Queued ({n}) — it will be sent when the current turn ends.", &[("n", &n.to_string())]));
+            return true;
         }
-        self.rpc_request(json!({"type": "prompt", "text": trimmed.clone()}), Pending::Prompt);
+        self.auto_continues_used = 0;
+        let text = trimmed.clone();
+        if self.rpc_request(json!({"type": "prompt", "text": trimmed.clone()}), Pending::Prompt { text, auto: false }).is_some() {
+            self.awaiting_turn_start = true;
+        }
         self.remember_prompt(&trimmed);
         true
+    }
+
+    /// Send the next queued message (or deferred manual compaction) when the session is
+    /// idle and connected. Called on `turn/ended`, after session start, and on Esc.
+    /// Returns true when a queued prompt was sent.
+    pub fn drain_queued(&mut self) -> bool {
+        if self.state.connection != Connection::Connected || self.state.is_busy() || self.awaiting_turn_start || self.connecting || self.rpc.is_none() {
+            return false;
+        }
+        if self.pending_compact {
+            if self.compact_context() {
+                self.pending_compact = false;
+            }
+        }
+        let Some(text) = self.queued_prompts.first().cloned() else { return false };
+        self.auto_continues_used = 0;
+        let pending = Pending::Prompt { text: text.clone(), auto: false };
+        if self.rpc_request(json!({"type": "prompt", "text": text}), pending).is_some() {
+            self.queued_prompts.remove(0);
+            self.awaiting_turn_start = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Schedule a retry of `drain_queued` shortly (used when the sidecar rejects the
+    /// next request with "turn already running" because turn-end hooks are still running).
+    fn schedule_drain_retry(&mut self, ctx: &egui::Context) {
+        if self.drain_retry_at.is_none() {
+            self.drain_retry_at = Some(Instant::now() + Duration::from_millis(300));
+        }
+        ctx.request_repaint_after(Duration::from_millis(300));
+    }
+
+    /// After a turn ends: honor a deferred manual compaction, send the next queued chat
+    /// message, or (when the step budget cut the task off) automatically continue the task
+    /// a bounded number of times so an unfinished task does not just stop.
+    fn on_turn_ended(&mut self, outcome: &str) {
+        self.awaiting_turn_start = false;
+        // `drain_queued` runs a pending manual compaction first, then the head of the
+        // queue, so both happen in the requested order when the session is idle.
+        if self.drain_queued() {
+            return;
+        }
+        if outcome == "max_steps"
+            && self.settings.auto_continue
+            && self.state.connection == Connection::Connected
+            && !self.state.is_busy()
+            && !self.connecting
+            && self.pending_rpc_start.is_none()
+            && self.rpc.is_some()
+            && self.auto_continues_used < MAX_AUTO_CONTINUES
+        {
+            self.auto_continues_used += 1;
+            let n = self.auto_continues_used;
+            self.state.notice(
+                crate::state::NoticeLevel::Info,
+                "Step limit reached",
+                tv("Continuing automatically ({n}/{max})", &[("n", &n.to_string()), ("max", &MAX_AUTO_CONTINUES.to_string())]),
+            );
+            let prompt = "Continue from where you left off. The previous turn reached its step limit before the task was finished; resume without repeating completed work and complete the remaining steps.".to_string();
+            let pending = Pending::Prompt { text: prompt.clone(), auto: true };
+            if self.rpc_request(json!({"type": "prompt", "text": prompt}), pending).is_some() {
+                self.awaiting_turn_start = true;
+            } else {
+                self.auto_continues_used = self.auto_continues_used.saturating_sub(1);
+            }
+        }
     }
 
     /// Record a sent prompt for ↑/↓ recall in the composer (consecutive duplicates collapse,
@@ -1617,8 +1774,52 @@ impl NativeApp {
         self.rpc_request(cmd, pending);
     }
 
-    pub fn compact_context(&mut self) {
-        self.rpc_request(json!({"type": "compact"}), Pending::Compact);
+    /// "Compact now": compacts immediately when the session is idle; while a turn is
+    /// running the request is remembered and executed as soon as the turn ends.
+    /// Returns true when the compaction is in flight or has been deferred.
+    pub fn compact_context(&mut self) -> bool {
+        if self.state.connection != Connection::Connected || self.rpc.is_none() {
+            self.state.toast("error", "no rpc session is running");
+            return false;
+        }
+        if self.state.is_busy() || self.connecting || self.awaiting_turn_start {
+            self.pending_compact = true;
+            self.state.toast("info", t("Context will be compacted as soon as the current turn ends."));
+            return true;
+        }
+        self.rpc_request(json!({"type": "compact"}), Pending::Compact).is_some()
+    }
+
+    /// Persist the reasoning-effort level ("" = provider default) and, when a session is
+    /// connected, switch it live for the next turn (`set_reasoning_effort`).
+    pub fn set_reasoning_effort(&mut self, level: &str) {
+        let level = match level.trim().to_ascii_lowercase().as_str() {
+            "off" | "low" | "medium" | "high" => level.trim().to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        if self.settings.reasoning_effort == level {
+            return;
+        }
+        self.settings.reasoning_effort = level.clone();
+        let _ = self.settings.save(&self.cfg_dir);
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            let effort = if level.is_empty() { Value::Null } else { json!(level) };
+            self.rpc_request(json!({"type": "set_reasoning_effort", "effort": effort}), Pending::SetReasoningEffort { effort: level });
+        }
+    }
+
+    /// Persist the per-turn step budget and, when a session is connected, update the
+    /// sidecar's live budget for the next turn (`set_max_steps`).
+    pub fn set_max_steps(&mut self, n: u32) {
+        let n = n.clamp(1, 2000);
+        if self.settings.max_steps == n {
+            return;
+        }
+        self.settings.max_steps = n;
+        let _ = self.settings.save(&self.cfg_dir);
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(json!({"type": "set_max_steps", "max_steps": n}), Pending::SetMaxSteps { max_steps: n });
+        }
     }
 
     /// Policy mode actually enforced by the running sidecar (server state from
@@ -1827,6 +2028,11 @@ impl NativeApp {
                     if let Some(next) = self.pending_rpc_start.take() {
                         self.spawn_session_now(next.resume, ctx);
                     }
+                    // A dead sidecar can never finish the turn that kept these latches
+                    // set; release them so the queue / UI are usable again.
+                    self.awaiting_turn_start = false;
+                    self.drain_retry_at = None;
+                    self.auto_continues_used = 0;
                 }
                 let _ = success;
             }
@@ -1845,8 +2051,14 @@ impl NativeApp {
         let rtype = record.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
         self.state.apply_record(&record);
         if rtype == "event" {
-            if record.pointer("/event/type").and_then(|v| v.as_str()) == Some("turn/ended") {
+            let etype = record.pointer("/event/type").and_then(|v| v.as_str()).unwrap_or("");
+            if etype == "turn/started" {
+                self.awaiting_turn_start = false;
+            }
+            if etype == "turn/ended" {
                 self.refresh_sessions(ctx);
+                let outcome = record.pointer("/event/data/outcome").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                self.on_turn_ended(&outcome);
             }
             return;
         }
@@ -2022,7 +2234,62 @@ impl NativeApp {
                     self.state.toast("error", tv("Approval revoke failed: {error}", &[("error", err)]));
                 }
             }
-            Pending::Prompt => {}
+            Pending::Prompt { text, auto } => {
+                if !ok {
+                    // The prompt was rejected: release the soft busy latch so the next
+                    // message is not queued forever.
+                    self.awaiting_turn_start = false;
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                    if err.contains("turn already running") {
+                        // The sidecar forwarded `turn/ended` before its own turn-end
+                        // hooks/done bookkeeping released the active turn. Put the
+                        // message back at the head of the queue and retry shortly
+                        // instead of silently losing it.
+                        if auto {
+                            self.auto_continues_used = self.auto_continues_used.saturating_sub(1);
+                        }
+                        if !text.trim().is_empty() {
+                            self.queued_prompts.insert(0, text);
+                            self.schedule_drain_retry(ctx);
+                        }
+                    }
+                }
+            }
+            Pending::SetReasoningEffort { effort } => {
+                if ok {
+                    let confirmed = data
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| if effort.is_empty() { None } else { Some(effort.clone()) })
+                        .unwrap_or_default();
+                    self.settings.reasoning_effort = confirmed.clone();
+                    let _ = self.settings.save(&self.cfg_dir);
+                    let label = match confirmed.as_str() {
+                        "off" => t("Off"),
+                        "low" => t("Low"),
+                        "medium" => t("Medium"),
+                        "high" => t("High"),
+                        _ => t("Default"),
+                    };
+                    self.state.toast("success", format!("{}: {}", t("Reasoning effort"), label));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Reasoning effort change failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::SetMaxSteps { max_steps } => {
+                if ok {
+                    let confirmed = data.get("max_steps").and_then(|v| v.as_u64()).unwrap_or(max_steps as u64) as u32;
+                    self.settings.max_steps = confirmed.clamp(1, 2000);
+                    let _ = self.settings.save(&self.cfg_dir);
+                    self.state.toast("success", format!("{}: {}", t("Max steps per turn"), self.settings.max_steps));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Step budget change failed: {error}", &[("error", err)]));
+                }
+            }
             Pending::Approval { id, decision, feedback } => {
                 self.approval_busy = false;
                 if ok {
@@ -2044,7 +2311,13 @@ impl NativeApp {
                     }
                 } else {
                     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
-                    self.state.toast("error", tv("Compact failed: {error}", &[("error", err)]));
+                    if err.contains("turn already running") {
+                        // Same turn-end race as Pending::Prompt: retry shortly.
+                        self.pending_compact = true;
+                        self.schedule_drain_retry(ctx);
+                    } else {
+                        self.state.toast("error", tv("Compact failed: {error}", &[("error", err)]));
+                    }
                 }
             }
             Pending::ItemList => {
@@ -2165,6 +2438,8 @@ impl NativeApp {
                 }
                 self.rpc_request(cmd, Pending::Dispatch);
             }
+            // Messages queued while the session was connecting go out as soon as it is ready.
+            self.drain_queued();
         }
     }
 

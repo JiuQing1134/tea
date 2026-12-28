@@ -1118,8 +1118,14 @@ async fn run_baseline(provider: &Arc<dyn Provider>, model: &str, task: &AbTask, 
     let mut final_text = String::new();
     while steps < max_steps {
         steps += 1;
-        let req =
-            ModelRequest { model: model.to_string(), messages: messages.clone(), tools: registry.specs(), max_output_tokens: None, temperature: Some(0.0) };
+        let req = ModelRequest {
+            model: model.to_string(),
+            messages: messages.clone(),
+            tools: registry.specs(),
+            max_output_tokens: None,
+            temperature: Some(0.0),
+            reasoning_effort: None,
+        };
         let mut stream = match provider.stream(req, CancellationToken::new()).await {
             Ok(s) => s,
             Err(e) => {

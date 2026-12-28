@@ -120,8 +120,25 @@ pub fn build_request_with_caps(req: &ModelRequest, caps: &ModelCaps) -> Value {
     if let Some(m) = req.max_output_tokens {
         body["max_tokens"] = json!(m);
     }
-    if let Some(t) = req.temperature {
-        body["temperature"] = json!(t);
+    // OpenAI-compatible reasoning-effort control: `none` disables reasoning on
+    // models that support it; low/medium/high request that budget. Reasoning
+    // models reject a non-default `temperature`, so omit it while reasoning is
+    // explicitly requested (mirrors the Anthropic thinking path).
+    let mut reasoning_requested = false;
+    if let Some(effort) = req.reasoning_effort.as_deref() {
+        match effort {
+            "low" | "medium" | "high" => {
+                body["reasoning_effort"] = json!(effort);
+                reasoning_requested = true;
+            }
+            "off" => body["reasoning_effort"] = json!("none"),
+            _ => {}
+        }
+    }
+    if !reasoning_requested {
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
     }
     body
 }
@@ -302,9 +319,15 @@ impl OpenAiCompatProvider {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(20))
+            // Drop pooled keep-alive connections that may have been closed by
+            // a relay/NAT while idle instead of reusing a dead socket.
+            .pool_idle_timeout(Some(Duration::from_secs(10)))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             // Never let a redirect downgrade HTTPS to plaintext or move the
             // bearer credential to another origin implicitly.
             .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("tessera/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
         Self { base_url, api_key: api_key.into(), client }
@@ -330,17 +353,18 @@ impl Provider for OpenAiCompatProvider {
         // Race the HTTP connect/response wait against cancellation so Stop
         // takes effect immediately instead of waiting for the response or the
         // client timeout.
-        let send = self.client.post(&url).bearer_auth(&self.api_key).header("content-type", "application/json").json(&body).send();
+        let send = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .json(&body)
+            .send();
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(crate::cancelled_error()),
-            r = send => r.map_err(|e| {
-                if e.is_timeout() {
-                    LlmError::Timeout(e.to_string())
-                } else {
-                    LlmError::Transport(e.to_string())
-                }
-            })?,
+            r = send => r.map_err(|e| transport_or_timeout(&e))?,
         };
         let status = resp.status();
         if !status.is_success() {
@@ -369,7 +393,7 @@ impl Provider for OpenAiCompatProvider {
                         match chunk {
                             None => break,
                             Some(Err(e)) => {
-                                let _ = tx.send(Err(LlmError::Transport(e.to_string()))).await;
+                                let _ = tx.send(Err(transport_or_timeout(&e))).await;
                                 return;
                             }
                             Some(Ok(bytes)) => {
@@ -451,6 +475,7 @@ mod tests {
             }],
             max_output_tokens: Some(1024),
             temperature: Some(0.0),
+            reasoning_effort: None,
         };
         let body = build_request(&req);
         assert_eq!(body["model"], "deepseek-chat");
@@ -543,8 +568,14 @@ mod tests {
             sock.shutdown().await.unwrap();
         });
         let provider = OpenAiCompatProvider::new(format!("http://{addr}"), "test");
-        let req =
-            ModelRequest { model: "deepseek-flash".into(), messages: vec![Message::user("hi")], tools: vec![], max_output_tokens: None, temperature: None };
+        let req = ModelRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        };
         let mut stream = provider.stream(req, tokio_util::sync::CancellationToken::new()).await.unwrap();
         assert!(matches!(stream.next().await, Some(Ok(StreamEvent::TextDelta { .. }))));
         let err = stream.next().await.unwrap().unwrap_err();
@@ -605,7 +636,37 @@ mod tests {
             tools: vec![],
             max_output_tokens: Some(256),
             temperature: None,
+            reasoning_effort: None,
         }
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_openai_field() {
+        let mut req = reasoning_req("deepseek-chat");
+        let body = build_request(&req);
+        assert!(body.get("reasoning_effort").is_none(), "None must not send reasoning_effort");
+
+        for level in ["low", "medium", "high"] {
+            req.reasoning_effort = Some(level.to_string());
+            let body = build_request(&req);
+            assert_eq!(body["reasoning_effort"], level);
+        }
+        req.reasoning_effort = Some("off".to_string());
+        let body = build_request(&req);
+        assert_eq!(body["reasoning_effort"], "none");
+
+        // Reasoning models reject a non-default temperature: omit it while a
+        // reasoning level is requested, keep it for None / "off".
+        let mut req = reasoning_req("gpt-5");
+        req.temperature = Some(0.0);
+        req.reasoning_effort = Some("high".into());
+        let body = build_request(&req);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.get("temperature").is_none(), "temperature must be omitted with reasoning_effort: {body}");
+        req.reasoning_effort = Some("off".into());
+        let body = build_request(&req);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["temperature"], 0.0);
     }
 
     #[test]

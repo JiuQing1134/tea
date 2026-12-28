@@ -49,6 +49,18 @@ impl Headless {
         self.step(vec![Event::Text(s.to_string())]);
         self.step(vec![]);
     }
+    /// Press at `from`, move to `to` while held, then release (synthetic pointer events,
+    /// never the OS mouse).
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.step(vec![Event::PointerMoved(from)]);
+        self.step(vec![]);
+        self.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        self.step(vec![]);
+        self.step(vec![Event::PointerMoved(to)]);
+        self.step(vec![]);
+        self.step(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        self.step(vec![]);
+    }
     fn wait_for(&mut self, frames: usize, mut cond: impl FnMut(&NativeApp) -> bool) -> bool {
         for _ in 0..frames {
             std::thread::sleep(Duration::from_millis(15));
@@ -221,6 +233,16 @@ fn headless_ui_flow() {
     assert_eq!(h.app.settings_page, SettingsPage::Providers, "second nav row selects Models & API");
     h.click(nav_x, nav_y0 + 2.0 * 48.0 + 19.0);
     assert_eq!(h.app.settings_page, SettingsPage::Prompts, "third nav row selects Prompts (moved into Settings)");
+    // Round 32: every configurable area is reachable from the Settings nav — Skills,
+    // Plugins, Agent & session, Workspace trust and Host.
+    for (n, expected) in
+        [(3usize, SettingsPage::Skills), (4, SettingsPage::Plugins), (5, SettingsPage::AgentSession), (6, SettingsPage::Trust), (7, SettingsPage::Host)]
+    {
+        h.click(nav_x, nav_y0 + 19.0 + n as f32 * 48.0);
+        h.step(vec![]);
+        h.step(vec![]);
+        assert_eq!(h.app.settings_page, expected, "settings nav row {n} selects {expected:?}");
+    }
     h.click(nav_x, nav_y0 + 19.0);
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
     h.click(nav_x, nav_y0 - 30.0); // Back row
@@ -596,6 +618,128 @@ fn headless_ui_flow() {
     h.step(vec![]);
     let wide_menus: Vec<Menu> = h.app.menu_title_rects.iter().map(|(m, _)| *m).collect();
     assert_eq!(wide_menus, vec![Menu::File, Menu::Edit, Menu::Run, Menu::Help], "the full menu bar returns at 1280 px");
+
+    // ---- round 32: queued prompts, Esc cancel, reasoning/permission settings, splitters ----
+    // Sending while a turn is running queues instead of failing.
+    h.app.set_active_tab("agent");
+    h.app.state.connection = crate::state::Connection::Connected;
+    h.app.state.busy = true;
+    assert!(h.app.send_prompt("queued while running".into(), &h.ctx), "a message sent while a turn runs is accepted into the queue");
+    assert_eq!(h.app.queued_prompts, vec!["queued while running".to_string()]);
+    h.step(vec![]);
+    h.step(vec![]); // draws the queued-messages strip between timeline and composer
+                    // Esc while a turn is running asks the sidecar to cancel it (no sidecar here → toast).
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(
+        h.app.state.toasts.iter().any(|t| t.level == "error" && t.text.contains("no rpc session")),
+        "Esc while busy calls cancel_turn: {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    h.app.queued_prompts.clear();
+    h.app.state.busy = false;
+    h.app.state.connection = crate::state::Connection::Disconnected;
+
+    // A prompt rejected with "turn already running" (sidecar still finishing turn-end
+    // hooks after forwarding turn/ended) returns to the head of the queue and schedules
+    // a retry instead of being lost.
+    h.app.state.busy = false;
+    h.app.state.connection = crate::state::Connection::Connected;
+    h.app.rpc = Some(crate::rpc::RpcHandle { pid: 0, stdin: None });
+    h.app.pending.insert("c-race".into(), crate::app::Pending::Prompt { text: "retry me".into(), auto: false });
+    h.app.awaiting_turn_start = true;
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Record(serde_json::json!({"type": "response", "id": "c-race", "command": "prompt", "success": false, "error": "turn already running"})),
+        &h.ctx,
+    );
+    assert_eq!(h.app.queued_prompts, vec!["retry me".to_string()], "a rejected prompt returns to the head of the queue");
+    assert!(h.app.drain_retry_at.is_some(), "a rejected prompt schedules a retry");
+    assert!(!h.app.awaiting_turn_start, "the failed prompt releases the soft busy latch");
+    // A turn that ended at the step limit posts an automatic-continuation notice.
+    h.app.queued_prompts.clear();
+    h.app.drain_retry_at = None;
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Record(
+            serde_json::json!({"type": "event", "event": {"seq": 900_001, "ts": "2026-12-28T00:00:00Z", "type": "turn/ended", "data": {"outcome": "max_steps"}}}),
+        ),
+        &h.ctx,
+    );
+    assert!(
+        h.app.state.items.iter().any(|it| matches!(it, crate::state::Item::Notice { title, .. } if title == "Step limit reached")),
+        "max_steps auto-continue posts a timeline notice"
+    );
+    h.app.rpc = None;
+    h.app.pending.clear();
+    h.app.queued_prompts.clear();
+    h.app.auto_continues_used = 0;
+    h.app.state.busy = false;
+    h.app.state.connection = crate::state::Connection::Disconnected;
+    // Reasoning effort / step budget / permission mode persist via their setters.
+    h.app.set_reasoning_effort("high");
+    assert_eq!(h.app.settings.reasoning_effort, "high");
+    h.app.set_reasoning_effort("bogus");
+    assert_eq!(h.app.settings.reasoning_effort, "", "unknown reasoning effort falls back to the provider default");
+    h.app.set_max_steps(256);
+    assert_eq!(h.app.settings.max_steps, 256);
+    h.app.set_max_steps(128);
+    assert_eq!(h.app.settings.max_steps, 128);
+    h.app.set_policy_mode("read-only");
+    assert_eq!(h.app.settings.policy_mode, "read-only");
+    h.app.set_policy_mode("workspace-write");
+    // The permissions popover draws above its chip without panicking.
+    h.app.policy_popup = true;
+    h.app.policy_anchor = Some(Rect::from_min_size(pos2(620.0, 700.0), vec2(96.0, 24.0)));
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.policy_popup = false;
+    h.step(vec![]);
+    // Reasoning is rendered inside the assistant bubble behind a collapsible header.
+    h.app.state.items.push(crate::state::Item::Assistant {
+        seq: 999_999,
+        text: String::new(),
+        reasoning: "step-by-step private thought".into(),
+        usage: None,
+        stop_reason: None,
+        elapsed_ms: 0,
+    });
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.state.items.pop();
+    h.step(vec![]);
+
+    // Drag the message/composer boundary to resize the input area.
+    h.app.sidebar_open = true;
+    h.app.settings.composer_h = None;
+    h.step(vec![]);
+    h.step(vec![]);
+    // Default composer 134 px tall → boundary y = 800 − 134 = 666 (main column x 286..1280).
+    h.drag(pos2(620.0, 666.0), pos2(620.0, 626.0));
+    h.step(vec![]);
+    let ch = h.app.settings.composer_h.expect("dragging the boundary stores a custom composer height");
+    assert!(ch > 150.0, "dragging the boundary up grows the composer: {ch}");
+    h.app.settings.composer_h = None;
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Drag the tool-view / chat-history seam inside the sidebar to resize the history pane.
+    h.app.settings.sessions_collapsed = false;
+    h.app.settings.sessions_h = None;
+    h.step(vec![]);
+    h.step(vec![]);
+    // Content height 704 → default chats height clamp(211, 96, 170) = 170 → seam y = 786 − 170 = 616.
+    h.drag(pos2(150.0, 616.0), pos2(150.0, 576.0));
+    h.step(vec![]);
+    let sh = h.app.settings.sessions_h.expect("dragging the history seam stores a custom height");
+    assert!(sh > 190.0, "dragging the seam up grows the chat-history pane: {sh}");
+    h.app.settings.sessions_h = None;
+    h.step(vec![]);
+    // The sidebar/main boundary still resizes the sidebar width by dragging.
+    h.app.side_w = 240.0;
+    h.drag(pos2(286.0, 400.0), pos2(326.0, 400.0));
+    h.step(vec![]);
+    assert!((h.app.side_w - 280.0).abs() < 1.5, "dragging the sidebar edge resizes the sidebar: {}", h.app.side_w);
+    h.app.side_w = 240.0;
+    h.app.save_settings();
+    h.step(vec![]);
 
     // ---- close the workspace-tied background work quietly ----
     h.app.stop_session();

@@ -239,6 +239,17 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     while let Ok(msg) = app.rx.try_recv() {
         app.handle_msg(msg, ctx);
     }
+    // Retry a queued/deferred request that the sidecar rejected mid-turn-end (hooks
+    // still finishing): drain again shortly until the active turn is released.
+    if let Some(at) = app.drain_retry_at {
+        let now = std::time::Instant::now();
+        if now >= at {
+            app.drain_retry_at = None;
+            app.drain_queued();
+        } else {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
     // Intercept OS close requests (Alt+F4 / taskbar close) when manual editor
     // edits exist. The custom title-bar close button calls
     // `request_window_close` directly for the same confirmation flow.
@@ -407,11 +418,20 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             // Close the active dialog (SessionDefaults / Trust / HostStatus / Problems / EventsOutput).
         } else if app.settings_open {
             app.settings_open = false;
-        } else {
+        } else if app.model_popup || app.ws_popup || app.ctx_popup || app.subagent_popup || app.policy_popup || app.session_menu.is_some() {
+            // Close any open composer popover first.
             app.model_popup = false;
             app.ws_popup = false;
             app.ctx_popup = false;
+            app.subagent_popup = false;
+            app.policy_popup = false;
             app.session_menu = None;
+        } else if !modal_open && app.state.is_busy() && !app.connecting {
+            // Esc stops the running turn; anything queued is sent when it ends.
+            app.cancel_turn();
+        } else if !modal_open && !app.queued_prompts.is_empty() {
+            // Esc sends the next queued message right away (when the session is idle).
+            app.drain_queued();
         }
     }
     if modal_open {

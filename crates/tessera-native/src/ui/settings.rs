@@ -18,6 +18,11 @@ fn page_title(p: SettingsPage) -> &'static str {
         SettingsPage::Appearance => "Appearance & language",
         SettingsPage::Providers => "Models & API",
         SettingsPage::Prompts => "Prompts",
+        SettingsPage::Skills => "Skills",
+        SettingsPage::Plugins => "Plugins",
+        SettingsPage::AgentSession => "Agent & session",
+        SettingsPage::Trust => "Workspace trust",
+        SettingsPage::Host => "Host, balance & session",
     }
 }
 
@@ -27,6 +32,11 @@ fn page_sub(p: SettingsPage) -> &'static str {
         SettingsPage::Appearance => "Theme palette and interface language",
         SettingsPage::Providers => "OpenAI-compatible and Anthropic endpoints with their API keys",
         SettingsPage::Prompts => "Saved prompt templates — click one to insert it into the composer",
+        SettingsPage::Skills => "Installed skills and the bundled catalog — install, remove or inspect",
+        SettingsPage::Plugins => "Installed plugins and the bundled catalog — install, enable, disable or inspect",
+        SettingsPage::AgentSession => "Agent permissions, reasoning, planning, verification and step budget for new and current sessions",
+        SettingsPage::Trust => "Workspace trust, session safety and persisted approvals",
+        SettingsPage::Host => "Sidecar binary, session state and provider balance",
     }
 }
 
@@ -78,7 +88,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                     pal.border,
                 );
                 ui.scope_builder(UiBuilder::new().max_rect(nav_rect.shrink2(vec2(10.0, 14.0))), |ui| {
-                    draw_nav(app, ui, page);
+                    draw_nav(app, ui, page, ctx);
                 });
                 // Right content: page header + scrollable body.
                 let cr = content_rect.shrink2(vec2(22.0, 16.0));
@@ -97,9 +107,15 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                                 app.settings_open = false;
                             }
                             if crate::ui::icon_button(ui, pal, Icon::Refresh, 26.0, false, t("Refresh")).clicked() {
-                                app.refresh_profiles();
-                                app.refresh_trust();
-                                app.refresh_persisted_approvals();
+                                match page {
+                                    SettingsPage::Skills => app.load_skills(ctx),
+                                    SettingsPage::Plugins => app.load_plugins(ctx),
+                                    _ => {
+                                        app.refresh_profiles();
+                                        app.refresh_trust();
+                                        app.refresh_persisted_approvals();
+                                    }
+                                }
                             }
                         });
                     });
@@ -109,6 +125,21 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                         SettingsPage::Appearance => appearance(app, ui, ctx),
                         SettingsPage::Providers => providers(app, ui, ctx),
                         SettingsPage::Prompts => prompts(app, ui),
+                        SettingsPage::Skills => {
+                            if !app.skills.loaded && !app.skills.loading {
+                                app.load_skills(ctx);
+                            }
+                            crate::ui::sidebar::draw_skills(app, ui, ctx);
+                        }
+                        SettingsPage::Plugins => {
+                            if !app.plugins.loaded && !app.plugins.loading {
+                                app.load_plugins(ctx);
+                            }
+                            crate::ui::sidebar::draw_plugins(app, ui, ctx);
+                        }
+                        SettingsPage::AgentSession => session_defaults(app, ui),
+                        SettingsPage::Trust => trust(app, ui),
+                        SettingsPage::Host => about(app, ui, ctx),
                         SettingsPage::Home => appearance(app, ui, ctx),
                     });
                 });
@@ -117,7 +148,9 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 }
 
 /// Left-hand category list inside the settings sheet (mirrors a sidebar: back + pages).
-fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
+/// Every configurable area — including Skills, Plugins, agent/session defaults, workspace
+/// trust and host status — is reachable from here.
+fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Context) {
     let pal = app.theme.palette();
     ui.set_width(ui.available_width());
     ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -145,51 +178,74 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage) {
             app.settings_open = false;
         }
         ui.add_space(10.0);
-        // Round 31 (stage 1): the former New session settings / Workspace trust /
-        // Host, balance & session pages are dialogs now, so the nav lists three pages.
-        let items: [(SettingsPage, Icon, &str); 3] = [
-            (SettingsPage::Appearance, Icon::Sparkle, "Appearance & language"),
-            (SettingsPage::Providers, Icon::Settings, "Models & API"),
-            (SettingsPage::Prompts, Icon::Prompts, "Prompts"),
-        ];
-        for (p, icon, label) in items {
-            let active = page == p;
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
-            crate::ui::accessible_button(&resp, t(label));
-            let fill = if active {
-                pal.selected
-            } else if resp.hovered() {
-                pal.surface_3
-            } else {
-                Color32::TRANSPARENT
-            };
-            if fill != Color32::TRANSPARENT {
-                ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
-            }
-            let fg = if active {
-                pal.primary_ink
-            } else if resp.hovered() {
-                pal.text
-            } else {
-                pal.text_2
-            };
-            icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)), icon, fg);
-            ui.painter().text(
-                pos2(rect.left() + 36.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                crate::ui::truncate(&t(label), 26),
-                FontId::proportional(13.0),
-                if active { pal.primary_ink } else { pal.text },
-            );
-            if resp.clicked() && !active {
-                app.settings_page = p;
-                if p == SettingsPage::Providers {
-                    app.refresh_profiles();
-                    app.profile_draft = None;
+        let avail_h = ui.available_height().max(40.0);
+        egui::ScrollArea::vertical().id_salt("settings-nav-scroll").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
+            let items: [(SettingsPage, Icon, &str); 8] = [
+                (SettingsPage::Appearance, Icon::Sparkle, "Appearance & language"),
+                (SettingsPage::Providers, Icon::Settings, "Models & API"),
+                (SettingsPage::Prompts, Icon::Prompts, "Prompts"),
+                (SettingsPage::Skills, Icon::Skills, "Skills"),
+                (SettingsPage::Plugins, Icon::Plugins, "Plugins"),
+                (SettingsPage::AgentSession, Icon::Sliders, "Agent & session"),
+                (SettingsPage::Trust, Icon::Shield, "Workspace trust"),
+                (SettingsPage::Host, Icon::Info, "Host, balance & session"),
+            ];
+            for (p, icon, label) in items {
+                let active = page == p;
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
+                crate::ui::accessible_button(&resp, t(label));
+                let fill = if active {
+                    pal.selected
+                } else if resp.hovered() {
+                    pal.surface_3
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
                 }
+                let fg = if active {
+                    pal.primary_ink
+                } else if resp.hovered() {
+                    pal.text
+                } else {
+                    pal.text_2
+                };
+                icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)), icon, fg);
+                ui.painter().text(
+                    pos2(rect.left() + 36.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    crate::ui::truncate(&t(label), 26),
+                    FontId::proportional(13.0),
+                    if active { pal.primary_ink } else { pal.text },
+                );
+                if resp.clicked() && !active {
+                    app.settings_page = p;
+                    match p {
+                        SettingsPage::Providers => {
+                            app.refresh_profiles();
+                            app.profile_draft = None;
+                        }
+                        SettingsPage::Skills => {
+                            if !app.skills.loaded {
+                                app.load_skills(ctx);
+                            }
+                        }
+                        SettingsPage::Plugins => {
+                            if !app.plugins.loaded {
+                                app.load_plugins(ctx);
+                            }
+                        }
+                        SettingsPage::Trust => {
+                            app.refresh_trust();
+                            app.refresh_persisted_approvals();
+                        }
+                        _ => {}
+                    }
+                }
+                ui.add_space(2.0);
             }
-            ui.add_space(2.0);
-        }
+        });
         // Round 31 R8: the status summary that used to sit at the bottom of the nav
         // column (theme · language / saved providers / policy / workspace trust) was
         // removed — the user asked for those four lines not to be shown separately.
@@ -700,6 +756,54 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
         ui.checkbox(&mut app.settings.verify_gate, RichText::new(t("Verify on stop (verify_gate)")).size(12.0).color(pal.text));
     }) {
         app.toggle_section("Plan");
+    };
+    let collapsed_reasoning = app.settings.collapsed_sections.iter().any(|s| s == "Reasoning");
+    if section(pal, ui, "Reasoning", collapsed_reasoning, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Reasoning effort")).size(12.0).color(pal.text_2));
+            let cur = app.settings.reasoning_effort.clone();
+            let mut pick: Option<&'static str> = None;
+            let current_label = match cur.as_str() {
+                "off" => t("Off"),
+                "low" => t("Low"),
+                "medium" => t("Medium"),
+                "high" => t("High"),
+                _ => t("Default"),
+            };
+            egui::ComboBox::from_id_salt("sd-reasoning-effort")
+                .selected_text(RichText::new(current_label).size(12.5).color(pal.text))
+                .height(28.0)
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for (value, label) in [("", "Default"), ("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")] {
+                        if ui.selectable_label(cur == value, t(label)).clicked() && cur != value {
+                            pick = Some(value);
+                        }
+                    }
+                });
+            if let Some(v) = pick {
+                app.set_reasoning_effort(v);
+            }
+        });
+    }) {
+        app.toggle_section("Reasoning");
+    };
+    let collapsed_steps = app.settings.collapsed_sections.iter().any(|s| s == "Step budget");
+    if section(pal, ui, "Step budget", collapsed_steps, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Max steps per turn")).size(12.0).color(pal.text_2));
+            let mut n = app.settings.max_steps.clamp(1, 2000);
+            if ui.add(egui::DragValue::new(&mut n).range(1..=2000).speed(1.0)).changed() && n != app.settings.max_steps {
+                app.set_max_steps(n);
+            }
+        });
+        let mut auto = app.settings.auto_continue;
+        if ui.checkbox(&mut auto, RichText::new(t("Auto-continue when the step limit is reached")).size(12.0).color(pal.text)).changed() {
+            app.settings.auto_continue = auto;
+            let _ = app.settings.save(&app.cfg_dir);
+        }
+    }) {
+        app.toggle_section("Step budget");
     };
     let collapsed_6 = app.settings.collapsed_sections.iter().any(|s| s == "Context window");
     if section(pal, ui, "Context window", collapsed_6, |ui| {

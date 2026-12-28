@@ -131,6 +131,7 @@ impl Planner {
             tools: Vec::new(),
             max_output_tokens: Some(700),
             temperature: Some(0.0),
+            reasoning_effort: None,
         };
         let stream_cancel = cancel.clone();
         let work = async move {

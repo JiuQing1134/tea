@@ -681,3 +681,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
   - `deepseek/deepseek-v4.1-flash`（Anthropic 端点，`--repeat 3`，42 次/臂）：baseline 40/42（95%）vs tessera 40/42（95%），task-macro 差 +0.0%（CI [−11.9%, +9.5%]，McNemar p=1.0）；tessera 步数 7.38 vs 4.88、未缓存输入 146,979 vs 41,395（3.55×）、缓存读 1,952,256 vs 1,106,688、输出 84,760 vs 43,158（+96%）、缓存命中率 93.0% vs 96.4%、平均耗时 36.5 s vs 15.9 s（2.29×）；定价表未收录中转模型 → 费用 n/a。
   - `google/gemini-4-neon`（前沿档，OpenAI 兼容端点，`--repeat 1`，14 次/臂）：baseline 11/14（79%）vs tessera 11/14（79%），task-macro 差 +0.0%（CI [−21.4%, +21.4%]）；步数 4.86 vs 5.21、未缓存输入 183,357 vs 188,379、输出 16,868 vs 21,267、缓存命中 50.0% vs 53.5%、平均耗时 104.8 s vs 42.4 s；仅 1 次重复，仅作初步信号。
   - 如实结论：两模型均**没有成功率提升的证据**；同一 14 任务集上 DeepSeek 基线 95% 高于 gemini-4-neon 基线 79%（不同端点形态、样本小），既不能证明也不能反驳「媲美前沿模型」，文档不做此类宣称；中转的 `claude-fable-5-2` / `gpt-6.3-astra` 返回 `insufficient credits`，`claude-sonnet-5-6` 被拒。
+
+
+## 18. 第三十二轮：桌面端用户反馈 bug 修复（2026-12-28）
+
+按用户反馈逐条修复（完整「反馈 → 根因 → 修复」映射与验证细节见 `D:/My agent/TESSERA-PLAN.md` §16）：
+
+- **设置中心包含所有可设置项**：设置导航由 3 页扩为 **8 页**——外观与语言 / 模型与 API / 提示词 / **Skills** / **Plugins** / **Agent & session**（Policy、Plan、Reasoning effort、Step budget + 自动续跑、Context window、Provider）/ **Workspace trust**（信任 + 会话安全区 taint / 持久授权）/ **Host, balance & session**（Host、会话、余额）；Skills/Plugins 复用侧栏视图绘制，导航列可滚动，页头刷新按页重建数据；`TESSERA_UI_STATE settings=skills|plugins|agent|trust|host` 可截图。
+- **Esc 语义**：关闭菜单/弹层后，回合运行中按 Esc 调用 `cancel` 取消当前回合（取消后若有排队消息自动发下一条）；空闲且存在排队消息时按 Esc 立即发送下一条；审批等 modal 打开时不触发。
+- **运行中可继续发送**：`send_prompt` 不再在 busy 时拒绝——消息进入客户端队列 `queued_prompts`（toast `Queued ({n}) — it will be sent when the current turn ends.`）；`turn/ended` 自动下发下一条；输入框上方显示队列条（`Send now` / `Clear`）；运行中同时显示 Stop 与发送/入队（↑）按钮；`awaiting_turn_start` 软锁避免 `turn already running` 竞态。
+- **立即压缩**：`Compact now` 始终可点；运行中点击延迟到回合结束立即执行（`pending_compact`）；手动压缩使用 `keep_recent=4`（新增 `compact_messages_with_keep_recent`，RPC `compact` 调用），自动压缩仍为 8，短历史也能折叠。
+- **拖拽调整大小**：侧栏「工具区 / 对话历史」分隔缝可拖动调整历史区高度（持久化 `sessions_h`，双击复位）；聊天记录 / 输入框边界可拖动调整输入区高度（持久化 `composer_h`，双击复位）；侧栏宽度拖拽加测试覆盖。
+- **工作区图标**：Composer 工作区 chip 改为 `Icon::Folder` 矢量文件夹图标 + 名称（新 `icon_chip`）；权限 chip 用 `Icon::Shield`。
+- **推理显示**：折叠头移入 assistant 气泡内部（按消息 seq 稳定 id）；折叠时只有紧凑「Reasoning」头，展开在气泡内显示完整推理（有正文时加分隔线）；纯推理消息不再渲染空白气泡；流式空正文只显示 spinner。
+- **步数上限不提前中断**：`tessera rpc` 默认 `--max-steps 128`（`max_tool_calls = max(n*4,128)`）；桌面设置 `max_steps` 默认 128（1..=2000）经 `RpcStartOptions` 传入；CLI `--max-steps` 与 host `build_rpc_args` 同样 clamp 1..=2000；RPC `set_max_steps` 实时生效（下一回合），`get_state` 暴露；`turn/ended outcome=max_steps` 时客户端自动续跑最多 **2 次**（时间线 notice + 续跑 prompt；有排队消息优先并重置计数，默认开启，可在 Agent & session 关闭）。
+- **推理强度**：`ModelRequest.reasoning_effort` / `RunConfig.reasoning_effort` / `normalize_reasoning_effort`；RPC `set_reasoning_effort`（`off|low|medium|high|null`）实时生效（下一回合）；UI 模型弹层与 Agent & session 均可选 Default / Off / Low / Medium / High，持久化 `UiSettings.reasoning_effort`；CLI `--reasoning-effort`。映射：Anthropic `off` → `thinking:{type:disabled}`，`low/medium/high` → `thinking:{type:enabled,budget_tokens:1024/4096/min(8192,max_tokens-1)}`（仅 `max_tokens>1024 && >budget`，此时省略 `temperature`）；Anthropic 启用 thinking 时历史中无签名（None/空）的 thinking 块会被丢弃，避免取消后的部分推理导致后续 400；OpenAI-compatible `low/medium/high` → `reasoning_effort:<level>`（同样省略 `temperature`，避免推理模型 400），`off` → `"none"`；未设置时请求体不变。
+- **聊天框 agent 权限**：Composer 工具栏新增 Shield 权限 chip（显示当前模式）与三档弹层（Smart authorization / Read only / Full access），调用 `set_policy_mode` 实时切换并持久化。
+- **输入体验**：输入框改用 `allocate_ui_with_layout(Layout::top_down(Align::Min))` 左对齐（`add_sized` 之前是居中布局）；在 multiline `TextEdit` 处理之前消费无 Shift/Alt 的 Enter，回车直接发送且不先插入换行（Shift+Enter 仍换行）；IME preedit 期间不拦截 Enter，Commit+Enter 同帧只消费不发送。
+- **传输错误（`transport error: error sending request for url (https://api.commandcode.ai/provider/v1/messages)`）**：事件日志显示失败集中于距上次成功请求 15–22s 空闲后（keep-alive 连接被中转/NAT 关闭）且初始失败重试 3 次不够；两个 provider 设 `pool_idle_timeout 10s`、`connect_timeout 20s`、`tcp_keepalive 30s`、`User-Agent: tessera/<version>`、`Accept: text/event-stream`；`describe_transport_error` 输出完整错误链；内核 `MAX_MODEL_RETRIES` 3→5、backoff 上限 8s（0.5/1/2/4/8s）。该端点在测试时可达（带档案 Key 的真实请求返回 200/`OK`），根因判断为中转侧空闲断连——如实记录为客户端侧缓解与诊断增强。
+- **i18n**：`crates/tessera-native/i18n/remediation.json` 新增 23 个键 × 6 语言（zh/ja/ko/ru/fr/de 各 54→77 键，键集合由 i18n 单元测试校验）。
+
+**独立审查补齐**：OpenAI-compatible 推理模式省略 temperature；Anthropic 丢弃无签名 thinking 块；重试上限 3→5 让 8s 退避可达；max_steps CLI/host clamp；已知限制：live `set_max_steps`/`set_reasoning_effort` 仅影响主会话后续回合（编排任务仍用启动时配置）。
+
+**验证**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **578** passed / 0 failed；`tessera-eval` **22/22**；CLI 冒烟通过；`tessera-native` **39** passed）；`cargo fmt --all -- --check` 通过；`cargo clippy --offline -p tessera-native -p tessera-host -p tessera-llm -p tessera-rpc -p tessera-core -p tessera-cli --all-targets -- -D warnings` 通过；RPC 冒烟脚本 `D:/tessera-scratch/r32-rpc-smoke.py` 12/12 PASS（`--max-steps 5 --reasoning-effort high` → `get_state` 可见；`set_max_steps`/`set_reasoning_effort` 生效、非法值拒绝、null 清除；4 轮 mock 会话手动 compact 折叠 `before 9 → after 6`）。**未做**：真实模型 reasoning_effort 效果 A/B 未跑；长会话传输错误真实复现未做；安装包未重建（`release/` 仍是第 31 轮产物）；主体已在本地 commit `7c1c9fc`，独立审查修复未提交/未推送 git；GitHub Actions 与 WSL 未复跑。

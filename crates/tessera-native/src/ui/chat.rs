@@ -3,7 +3,8 @@
 //! model picker).
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    UiBuilder,
 };
 use serde_json::Value;
 
@@ -231,8 +232,13 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         return; // too small to lay out (e.g. while the window is being minimized/resized)
     }
     let pal = app.theme.palette();
-    let composer_h = 134.0_f32.min((rect.height() * 0.55).max(0.0));
-    let msgs_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - composer_h));
+    // Composer height: 134 px by default, resizable by dragging the boundary above the
+    // input card (double-click resets). Clamped so the timeline always keeps some room.
+    let default_h = 134.0_f32;
+    let max_h = ((rect.height() * 0.68).max(90.0)).min((rect.height() - 100.0).max(90.0));
+    let composer_h = app.settings.composer_h.unwrap_or(default_h).clamp(90.0, max_h.max(90.0));
+    let queue_h = if app.queued_prompts.is_empty() { 0.0 } else { 34.0 };
+    let msgs_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - composer_h - queue_h));
     let empty = app.state.items.is_empty() && app.state.stream.is_empty() && app.state.plan.is_none();
     if empty {
         draw_welcome(app, ui, msgs_rect, ctx);
@@ -258,9 +264,72 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             });
         });
     }
+    // Queued messages strip sits between the timeline and the composer.
+    let mut composer_h = composer_h;
+    if queue_h > 0.0 {
+        let strip = Rect::from_min_max(
+            pos2(rect.left() + 22.0, rect.bottom() - composer_h - queue_h + 2.0),
+            pos2(rect.right() - 22.0, rect.bottom() - composer_h - 2.0),
+        );
+        draw_queue_strip(app, ui, strip);
+    }
+    // Drag handle on the message/composer boundary: drag up to grow the input area.
+    let boundary_y = rect.bottom() - composer_h;
+    let handle = Rect::from_min_max(pos2(rect.left() + 30.0, boundary_y - 4.0), pos2(rect.right() - 30.0, boundary_y + 4.0));
+    let hresp = ui.interact(handle, ui.id().with("composer-resize"), Sense::click_and_drag());
+    if hresp.hovered() || hresp.dragged() {
+        ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+        ui.painter().rect_filled(Rect::from_min_max(pos2(handle.left() + 8.0, boundary_y - 0.5), pos2(handle.right() - 8.0, boundary_y + 0.5)), 0, pal.primary);
+    }
+    if hresp.dragged() {
+        composer_h = (composer_h - hresp.drag_delta().y).clamp(90.0, max_h.max(90.0));
+        app.settings.composer_h = Some(composer_h);
+    }
+    if hresp.double_clicked() {
+        app.settings.composer_h = None;
+        composer_h = default_h.clamp(90.0, max_h.max(90.0));
+        app.save_settings();
+    }
+    if hresp.drag_stopped() {
+        app.save_settings();
+    }
     let comp_rect = Rect::from_min_max(pos2(rect.left() + 18.0, rect.bottom() - composer_h + 6.0), pos2(rect.right() - 18.0, rect.bottom() - 12.0));
     draw_composer(app, ui, comp_rect, ctx);
     draw_popups(app, ctx);
+}
+
+/// Strip above the composer listing messages queued while a turn is running.
+fn draw_queue_strip(app: &mut NativeApp, ui: &mut Ui, rect: Rect) {
+    let pal = app.theme.palette();
+    let n = app.queued_prompts.len();
+    if n == 0 || rect.width() < 160.0 {
+        return;
+    }
+    let first = crate::ui::truncate(&app.queued_prompts[0], 80);
+    let more = if n > 1 { format!(" +{}", n - 1) } else { String::new() };
+    let busy = app.state.is_busy() || app.connecting || app.awaiting_turn_start;
+    let inner = Rect::from_min_max(pos2(rect.left() + 4.0, rect.center().y - 13.0), pos2(rect.right() - 4.0, rect.center().y + 13.0));
+    let mut send_now = false;
+    let mut clear = false;
+    ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
+        let summary = format!("{} ({n}) · {first}{more}", t("Queued"));
+        let summary = crate::ui::truncate_width(ui.painter(), &summary, FontId::proportional(11.5), (inner.width() - 150.0).max(60.0));
+        ui.label(RichText::new(summary).size(11.5).color(pal.primary_ink).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if crate::ui::text_button(ui, pal, &t("Clear"), Btn::Subtle, true).clicked() {
+                clear = true;
+            }
+            if !busy && crate::ui::text_button(ui, pal, &t("Send now"), Btn::Soft, true).clicked() {
+                send_now = true;
+            }
+        });
+    });
+    if send_now {
+        app.drain_queued();
+    }
+    if clear {
+        app.queued_prompts.clear();
+    }
 }
 
 fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
@@ -353,8 +422,8 @@ fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &st
                 });
                 ui.add_space(6.0);
             }
-            Item::Assistant { text, reasoning, usage, elapsed_ms, .. } => {
-                draw_assistant(ui, pal, text, reasoning, false);
+            Item::Assistant { seq, text, reasoning, usage, elapsed_ms, .. } => {
+                draw_assistant(ui, pal, Id::new(("reasoning", *seq)), text, reasoning, false);
                 if let Some(u) = usage {
                     let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
                     answer_stats(ui, pal, u, model, *elapsed_ms);
@@ -392,7 +461,8 @@ fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &st
             if buf.text.is_empty() && buf.reasoning.is_empty() {
                 continue;
             }
-            draw_assistant(ui, pal, &format!("{}▌", buf.text), &buf.reasoning, true);
+            let stream_text = if buf.text.is_empty() { String::new() } else { format!("{}▌", buf.text) };
+            draw_assistant(ui, pal, Id::new(("reasoning-stream", st.turn_seq, k.as_str())), &stream_text, &buf.reasoning, true);
             ui.add_space(6.0);
         }
     }
@@ -428,22 +498,33 @@ fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &st
     }
 }
 
-fn draw_assistant(ui: &mut Ui, pal: &Palette, text: &str, reasoning: &str, streaming: bool) {
+/// One assistant message bubble. Reasoning lives INSIDE the bubble behind a collapsible
+/// "Reasoning" header: collapsed it is just a compact header (never an empty bubble), and
+/// expanding it shows the full reasoning text inside the bubble above the answer.
+fn draw_assistant(ui: &mut Ui, pal: &Palette, reasoning_id: Id, text: &str, reasoning: &str, streaming: bool) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - 34.0).max(180.0));
-            if !reasoning.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(t("Reasoning")).size(11.5).color(pal.muted))
-                    .id_salt(("reasoning", text.len(), reasoning.len()))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(reasoning).size(12.0).color(pal.muted)).wrap());
-                    });
-            }
+            let has_reasoning = !reasoning.trim().is_empty();
+            let has_text = !text.is_empty();
             egui::Frame::new().fill(pal.assistant_bubble).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(15, 11)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                crate::ui::markdown::draw(ui, pal, text);
-                if streaming && text.is_empty() {
+                if has_reasoning {
+                    egui::CollapsingHeader::new(RichText::new(t("Reasoning")).size(11.5).color(pal.muted)).id_salt(reasoning_id).default_open(false).show(
+                        ui,
+                        |ui| {
+                            ui.add(egui::Label::new(RichText::new(reasoning).size(12.0).color(pal.muted)).wrap());
+                            if has_text {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            }
+                        },
+                    );
+                }
+                if has_text {
+                    crate::ui::markdown::draw(ui, pal, text);
+                } else if streaming && !has_reasoning {
                     ui.spinner();
                 }
             });
@@ -562,6 +643,42 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     // (and lets us move the caret to the end of a recalled prompt).
     let composer_id = egui::Id::new("composer-input");
     let focused_prev = ctx.memory(|m| m.has_focus(composer_id));
+    // IME guard: while a preedit (composition) is active, Enter confirms the candidate
+    // instead of sending. A Commit event in the same frame as Enter consumes the Enter
+    // without sending; the next Enter sends the committed text.
+    let (ime_preedit, ime_committed) = ctx.input(|i| {
+        let mut preedit = app.composer_ime_active;
+        let mut committed = false;
+        for ev in &i.events {
+            if let egui::Event::Ime(ime) = ev {
+                match ime {
+                    egui::ImeEvent::Preedit(t) => preedit = !t.is_empty(),
+                    egui::ImeEvent::Commit(_) => {
+                        preedit = false;
+                        committed = true;
+                    }
+                    egui::ImeEvent::Disabled => preedit = false,
+                    egui::ImeEvent::Enabled => {}
+                }
+            }
+        }
+        (preedit, committed)
+    });
+    app.composer_ime_active = ime_preedit;
+    // Plain Enter sends: consume the key BEFORE the multiline TextEdit sees it, so it
+    // never inserts a newline first. Shift+Enter keeps inserting a newline.
+    let enter_send = focused_prev
+        && !ime_preedit
+        && ctx.input_mut(|i| {
+            let plain_enter =
+                |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift && !modifiers.alt);
+            let had = i.events.iter().any(plain_enter);
+            if had {
+                i.events.retain(|e| !plain_enter(e));
+            }
+            had
+        });
+    let enter_commit_only = enter_send && ime_committed;
     if focused_prev {
         let (up, down) = ctx.input(|i| {
             let plain = !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
@@ -611,9 +728,19 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         .hint_text(RichText::new(t("Send a message… (Enter to send, Shift+Enter for newline)")).color(pal.placeholder).size(13.5))
         .desired_width(input_rect.width())
         .desired_rows(2)
+        // Fill the whole allocated input rect (min_size), so clicking anywhere in the
+        // resized composer focuses the editor while the text stays top-left aligned.
+        .min_size(input_rect.size())
         .font(FontId::proportional(13.5))
         .text_color(pal.text);
-    let resp = child.add_sized(input_rect.size(), input);
+    // Left-aligned, top-anchored input. (`add_sized` centres its widget, which made the
+    // typed text look centred instead of left-aligned.)
+    let resp = child
+        .allocate_ui_with_layout(input_rect.size(), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(input_rect.width());
+            ui.add(input)
+        })
+        .inner;
     if app.composer_focus {
         resp.request_focus();
         app.composer_focus = false;
@@ -631,8 +758,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         app.composer_hist_idx = None;
         app.composer_draft = None;
     }
-    let enter = resp.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.alt);
-    if enter {
+    if enter_send && !enter_commit_only {
         let text = app.composer_text.clone();
         if app.send_prompt(text, ctx) {
             app.composer_text.clear();
@@ -662,25 +788,42 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
     }
 
-    // Workspace chip
+    // Agent permissions chip (shield icon + active policy mode): switch the live
+    // permission mode right from the composer.
+    let policy_label = t(match app.active_policy_mode() {
+        "read-only" => "Read only",
+        "full-access" => "Full access",
+        _ => "Smart authorization",
+    });
+    let pol_resp =
+        icon_chip(&mut bui, pal, Icon::Shield, &policy_label, app.policy_popup, 110.0).on_hover_text(format!("{}: {policy_label}", t("Agent permissions")));
+    let pol_rect = pol_resp.rect;
+    if pol_resp.clicked() {
+        app.policy_popup = !app.policy_popup;
+        app.model_popup = false;
+        app.ws_popup = false;
+        app.ctx_popup = false;
+        app.subagent_popup = false;
+    }
+    app.policy_anchor = Some(pol_rect);
+
+    // Workspace chip: folder icon + workspace folder name.
     let ws_name = app.workspace_name();
     let ws_label = if ws_name.is_empty() { t("Open workspace…") } else { ws_name };
-    let ws_label = crate::ui::truncate_width(bui.painter(), &ws_label, FontId::proportional(11.5), 150.0);
-    let (wfill, wfg, wb) = btn_colors(pal, Btn::Subtle);
-    let ws_btn = egui::Button::new(RichText::new(format!("▸ {ws_label}")).size(11.5).color(wfg))
-        .fill(wfill)
-        .stroke(Stroke::new(1.0_f32, wb))
-        .corner_radius(CornerRadius::same(7))
-        .min_size(vec2(0.0, 24.0));
-    let ws_resp =
-        bui.add(ws_btn).on_hover_text(if app.state.workspace.is_empty() { t("Workspace folder path").to_string() } else { app.state.workspace.clone() });
+    let ws_resp = icon_chip(&mut bui, pal, Icon::Folder, &ws_label, app.ws_popup, 120.0).on_hover_text(if app.state.workspace.is_empty() {
+        t("Workspace folder path").to_string()
+    } else {
+        app.state.workspace.clone()
+    });
+    let ws_rect = ws_resp.rect;
     if ws_resp.clicked() {
         app.ws_popup = !app.ws_popup;
         app.model_popup = false;
         app.ctx_popup = false;
+        app.policy_popup = false;
         app.ws_path_input = app.state.workspace.clone();
     }
-    app.ws_anchor = Some(ws_resp.rect);
+    app.ws_anchor = Some(ws_rect);
 
     // Task-mode item picker: Inbox (default) + the user's Items. When no custom Item
     // exists yet a one-option dropdown would be noise, so just show the Inbox chip.
@@ -758,6 +901,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         app.ctx_popup = !app.ctx_popup;
         app.model_popup = false;
         app.ws_popup = false;
+        app.policy_popup = false;
     }
     app.ctx_anchor = Some(ring_rect);
 
@@ -774,6 +918,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             app.model_popup = false;
             app.ws_popup = false;
             app.ctx_popup = false;
+            app.policy_popup = false;
         }
         app.subagent_anchor = Some(resp.rect);
     }
@@ -799,8 +944,9 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
 
     // Right side: model button + send/stop
     bui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let busy = app.state.is_busy() || app.connecting;
-        if busy {
+        let show_stop = app.state.is_busy() || app.connecting;
+        let queue_mode = show_stop || app.awaiting_turn_start;
+        if show_stop {
             let b = egui::Button::new(RichText::new("■").size(12.0).color(pal.danger))
                 .fill(pal.danger_soft)
                 .stroke(Stroke::new(1.0_f32, alpha(pal.danger, 80)))
@@ -814,19 +960,21 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                     app.cancel_turn();
                 }
             }
-        } else {
-            let has_text = !app.composer_text.trim().is_empty();
-            let (fill, fg) = if has_text { (pal.primary, Color32::WHITE) } else { (pal.surface_3, pal.muted) };
-            let b = egui::Button::new(RichText::new("↑").size(14.0).color(fg).strong())
-                .fill(fill)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(8))
-                .min_size(vec2(30.0, 24.0));
-            if ui.add(b).on_hover_text(t("Send")).clicked() && has_text {
-                let text = app.composer_text.clone();
-                if app.send_prompt(text, ctx) {
-                    app.composer_text.clear();
-                }
+        }
+        // Send button stays available while a turn is running so a new message can be
+        // queued with the mouse (Enter queues it too).
+        let has_text = !app.composer_text.trim().is_empty();
+        let (fill, fg) = if has_text { (pal.primary, Color32::WHITE) } else { (pal.surface_3, pal.muted) };
+        let b = egui::Button::new(RichText::new("↑").size(14.0).color(fg).strong())
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(vec2(30.0, 24.0));
+        let tip = if queue_mode { t("Queue message") } else { t("Send") };
+        if ui.add(b).on_hover_text(tip).clicked() && has_text {
+            let text = app.composer_text.clone();
+            if app.send_prompt(text, ctx) {
+                app.composer_text.clear();
             }
         }
         // Model button: provider · model
@@ -841,9 +989,44 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             app.model_popup = !app.model_popup;
             app.ws_popup = false;
             app.ctx_popup = false;
+            app.policy_popup = false;
         }
         app.model_anchor = Some(mresp.rect);
     });
+}
+
+/// Compact 24px chip with a leading vector icon and a truncated label (workspace folder
+/// chip and agent-permissions chip in the composer toolbar).
+fn icon_chip(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, active: bool, max_text_w: f32) -> egui::Response {
+    let font = FontId::proportional(11.5);
+    let text = crate::ui::truncate_width(ui.painter(), label, font.clone(), max_text_w.max(30.0));
+    let tw = ui.painter().layout_no_wrap(text.clone(), font.clone(), pal.text_2).size().x;
+    let w = 8.0 + 13.0 + 5.0 + tw + 9.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    let hovered = resp.hovered();
+    let fill = if active {
+        pal.selected
+    } else if hovered {
+        pal.surface_2
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    }
+    if active || hovered {
+        ui.painter().rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    }
+    let fg = if active {
+        pal.primary_ink
+    } else if hovered {
+        pal.text
+    } else {
+        pal.text_2
+    };
+    icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 8.0 + 6.5, rect.center().y), vec2(13.0, 13.0)), icon, fg);
+    ui.painter().text(pos2(rect.left() + 8.0 + 13.0 + 5.0, rect.center().y), Align2::LEFT_CENTER, text, font, fg);
+    resp
 }
 
 fn model_button_label(app: &NativeApp) -> String {
@@ -973,6 +1156,10 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
     if app.subagent_popup && app.state.subagents.is_empty() {
         app.subagent_popup = false;
     }
+    let (out_p, _) = outside_click(ctx, app.policy_anchor, app.policy_popup_rect);
+    if out_p {
+        app.policy_popup = false;
+    }
 
     // Every composer popover is anchored by its *bottom* edge to the top of the control
     // that opened it (egui pivot), so it always sits directly above that control no matter
@@ -1056,6 +1243,52 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
             app.ctx_popup = false;
         }
     }
+    if app.policy_popup {
+        if let Some(anchor) = app.policy_anchor {
+            let total_w = 232.0 + POPUP_PAD;
+            let x = anchor.left().min(screen.right() - total_w - 8.0).max(8.0);
+            let area = egui::Area::new(egui::Id::new("policy-popup"))
+                .order(egui::Order::Foreground)
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(pos2(x, anchor.top() - POPUP_GAP));
+            let inner = area.show(ctx, |ui| {
+                popup_frame(pal).show(ui, |ui| {
+                    ui.set_width(232.0);
+                    draw_policy_popup(app, ui);
+                });
+            });
+            app.policy_popup_rect = Some(inner.response.rect);
+        } else {
+            app.policy_popup = false;
+        }
+    }
+}
+
+/// Agent-permission mode selector (opened from the shield chip in the composer).
+fn draw_policy_popup(app: &mut NativeApp, ui: &mut Ui) {
+    let pal = app.theme.palette();
+    ui.label(RichText::new(t("Agent permissions")).size(11.5).color(pal.text).strong());
+    ui.add_space(4.0);
+    let current = app.active_policy_mode().to_string();
+    let mut pick: Option<&'static str> = None;
+    for (mode, label) in [("workspace-write", "Smart authorization"), ("read-only", "Read only"), ("full-access", "Full access")] {
+        let active = current == mode;
+        let text = if active { format!("✓  {}", t(label)) } else { t(label) };
+        let resp = ui.add(
+            egui::Button::new(RichText::new(text).size(12.0).color(if active { pal.primary_ink } else { pal.text }))
+                .fill(if active { pal.selected } else { Color32::TRANSPARENT })
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(7))
+                .min_size(vec2(ui.available_width(), 28.0)),
+        );
+        if resp.clicked() && !active {
+            pick = Some(mode);
+        }
+    }
+    if let Some(mode) = pick {
+        app.set_policy_mode(mode);
+        app.policy_popup = false;
+    }
 }
 
 fn popup_frame(pal: &Palette) -> egui::Frame {
@@ -1122,6 +1355,32 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     if app.settings.provider == "openai-compatible" || app.settings.provider == "anthropic" {
         ui.label(RichText::new(t("Request URL")).size(11.0).color(pal.muted).strong());
         crate::ui::text_field(ui, pal, &mut app.settings.base_url, "https://…", f32::INFINITY, true);
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new(t("Reasoning effort")).size(11.0).color(pal.muted).strong());
+    {
+        let cur = app.settings.reasoning_effort.clone();
+        let mut pick: Option<&'static str> = None;
+        let current_label = match cur.as_str() {
+            "off" => t("Off"),
+            "low" => t("Low"),
+            "medium" => t("Medium"),
+            "high" => t("High"),
+            _ => t("Default"),
+        };
+        egui::ComboBox::from_id_salt("model-popup-effort")
+            .selected_text(RichText::new(current_label).size(12.0).color(pal.text))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (value, label) in [("", "Default"), ("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")] {
+                    if ui.selectable_label(cur == value, t(label)).clicked() && cur != value {
+                        pick = Some(value);
+                    }
+                }
+            });
+        if let Some(v) = pick {
+            app.set_reasoning_effort(v);
+        }
     }
     if let Some(id) = app.settings.provider.strip_prefix("profile:").map(str::to_string) {
         if let Some(p) = app.profiles.iter().find(|p| p.id == id).cloned() {
@@ -1286,7 +1545,9 @@ fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(t("Context usage")).size(12.0).color(pal.text).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if crate::ui::text_button(ui, pal, &t("Compact now"), Btn::Soft, !app.state.is_busy()).clicked() {
+            // Always clickable: when a turn is running the compaction is deferred and
+            // runs as soon as the turn ends (see NativeApp::compact_context / on_turn_ended).
+            if crate::ui::text_button(ui, pal, &t("Compact now"), Btn::Soft, true).clicked() {
                 app.compact_context();
                 app.ctx_popup = false;
             }

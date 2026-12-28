@@ -24,6 +24,18 @@ pub fn build_request(req: &ModelRequest) -> Value {
 /// message (Anthropic allows up to 4 breakpoints). Only enable this against
 /// Anthropic's own API — some relays reject the extra field.
 pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
+    let max_tokens = req.max_output_tokens.unwrap_or(8192);
+    // Extended thinking (Anthropic requires max_tokens > budget_tokens and a
+    // budget of at least 1024 tokens; temperature must be omitted while
+    // thinking is enabled). Decide this before serializing the history so
+    // replayed thinking blocks can be validated against it.
+    let thinking_budget: Option<u32> = match req.reasoning_effort.as_deref() {
+        Some("low") => Some(1024),
+        Some("medium") => Some(4096),
+        Some("high") => Some(8192.min(max_tokens.saturating_sub(1))),
+        _ => None,
+    };
+    let thinking_enabled = thinking_budget.is_some_and(|budget| max_tokens > 1024 && max_tokens > budget);
     let mut system = String::new();
     let mut messages = Vec::new();
     for m in &req.messages {
@@ -70,6 +82,14 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
                             }
                         }
                         Block::Reasoning { text, signature } => {
+                            // Anthropic requires every replayed thinking block to carry
+                            // its signature. With thinking enabled, drop unsigned partial
+                            // reasoning (e.g. persisted after a cancelled stream) instead
+                            // of sending a request the API rejects with 400.
+                            let signed = signature.as_deref().is_some_and(|s| !s.is_empty());
+                            if thinking_enabled && !signed {
+                                continue;
+                            }
                             let mut o = json!({"type": "thinking", "thinking": text});
                             if let Some(sig) = signature {
                                 o["signature"] = json!(sig);
@@ -91,7 +111,7 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
     }
     let mut body = json!({
         "model": req.model,
-        "max_tokens": req.max_output_tokens.unwrap_or(8192),
+        "max_tokens": max_tokens,
         "messages": messages,
         "stream": true
     });
@@ -129,8 +149,17 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
             }
         }
     }
-    if let Some(t) = req.temperature {
-        body["temperature"] = json!(t);
+    if thinking_enabled {
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+        }
+    } else if req.reasoning_effort.as_deref() == Some("off") {
+        body["thinking"] = json!({"type": "disabled"});
+    }
+    if !thinking_enabled {
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
     }
     body
 }
@@ -299,7 +328,17 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(20))
+            // Drop pooled keep-alive connections that may have been closed by
+            // a relay/NAT while idle instead of reusing a dead socket.
+            .pool_idle_timeout(Some(Duration::from_secs(10)))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("tessera/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default();
         let prompt_cache = base_url.contains("api.anthropic.com");
         Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, client }
     }
@@ -342,20 +381,15 @@ impl Provider for AnthropicProvider {
         }
         let mut http = self.client.post(&url);
         http = if self.auth_bearer { http.header("Authorization", format!("Bearer {}", self.api_key)) } else { http.header("x-api-key", &self.api_key) };
-        let send = http.header("anthropic-version", "2023-06-01").header("content-type", "application/json").json(&body).send();
+        let send =
+            http.header("anthropic-version", "2023-06-01").header("content-type", "application/json").header("accept", "text/event-stream").json(&body).send();
         // Race the HTTP connect/response wait against cancellation so Stop
         // takes effect immediately instead of waiting for the response or the
         // client timeout.
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(crate::cancelled_error()),
-            r = send => r.map_err(|e| {
-                if e.is_timeout() {
-                    LlmError::Timeout(e.to_string())
-                } else {
-                    LlmError::Transport(e.to_string())
-                }
-            })?,
+            r = send => r.map_err(|e| transport_or_timeout(&e))?,
         };
         let status = resp.status();
         if !status.is_success() {
@@ -383,7 +417,7 @@ impl Provider for AnthropicProvider {
                         match chunk {
                             None => break,
                             Some(Err(e)) => {
-                                let _ = tx.send(Err(LlmError::Transport(e.to_string()))).await;
+                                let _ = tx.send(Err(transport_or_timeout(&e))).await;
                                 return;
                             }
                             Some(Ok(bytes)) => {
@@ -457,6 +491,7 @@ mod tests {
             }],
             max_output_tokens: Some(512),
             temperature: Some(0.0),
+            reasoning_effort: None,
         };
         let body = build_request(&req);
         assert_eq!(body["system"], "sys");
@@ -487,6 +522,7 @@ mod tests {
             }],
             max_output_tokens: Some(512),
             temperature: None,
+            reasoning_effort: None,
         };
         // Default (relay-safe): no cache_control anywhere, system stays a string.
         let plain = build_request(&req);
@@ -598,6 +634,7 @@ mod tests {
             tools: vec![],
             max_output_tokens: Some(64),
             temperature: None,
+            reasoning_effort: None,
         };
         let body = build_request(&req);
         let blocks = body["messages"][1]["content"].as_array().expect("assistant content blocks");
@@ -633,9 +670,119 @@ mod tests {
         (format!("http://{addr}"), rx)
     }
 
+    fn effort_req(effort: Option<&str>, max_output_tokens: Option<u32>) -> ModelRequest {
+        ModelRequest {
+            model: "claude-test".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_output_tokens,
+            temperature: Some(0.0),
+            reasoning_effort: effort.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_anthropic_thinking() {
+        // None: unchanged request, no thinking block, temperature kept.
+        let body = build_request(&effort_req(None, Some(8192)));
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["temperature"], 0.0);
+
+        // off: thinking explicitly disabled, temperature stays.
+        let body = build_request(&effort_req(Some("off"), Some(8192)));
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert_eq!(body["temperature"], 0.0);
+
+        // low / medium / high: enabled with the documented budgets, no temperature.
+        let body = build_request(&effort_req(Some("low"), Some(8192)));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+        assert!(body.get("temperature").is_none(), "temperature must be omitted when thinking is enabled");
+
+        let body = build_request(&effort_req(Some("medium"), Some(8192)));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 4096}));
+        assert!(body.get("temperature").is_none());
+
+        let body = build_request(&effort_req(Some("high"), Some(8192)));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 8191}));
+        assert!(body.get("temperature").is_none());
+
+        // high is capped at 8192 and at max_tokens - 1.
+        let body = build_request(&effort_req(Some("high"), Some(12000)));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 8192}));
+        let body = build_request(&effort_req(Some("high"), Some(2048)));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 2047}));
+    }
+
+    #[test]
+    fn reasoning_thinking_omitted_when_max_tokens_too_small() {
+        // Anthropic requires max_tokens > budget_tokens (and > 1024).
+        for level in ["low", "medium", "high"] {
+            let body = build_request(&effort_req(Some(level), Some(1024)));
+            assert!(body.get("thinking").is_none(), "{level} must be skipped at max_tokens=1024: {body}");
+            assert_eq!(body["temperature"], 0.0);
+            let body = build_request(&effort_req(Some(level), Some(512)));
+            assert!(body.get("thinking").is_none(), "{level} must be skipped at max_tokens=512: {body}");
+        }
+        // medium budget (4096) does not fit in max_tokens=2048.
+        let body = build_request(&effort_req(Some("medium"), Some(2048)));
+        assert!(body.get("thinking").is_none());
+        // low does fit in max_tokens=1025.
+        let body = build_request(&effort_req(Some("low"), Some(1025)));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+        // default max_tokens (8192) works for every level with None.
+        let body = build_request(&effort_req(Some("medium"), None));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 4096}));
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn unsigned_reasoning_blocks_are_dropped_only_when_thinking_is_enabled() {
+        let history = vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Block::Reasoning { text: "partial".into(), signature: None },
+                    Block::Reasoning { text: "signed".into(), signature: Some("sig-1".into()) },
+                    Block::Reasoning { text: "empty-sig".into(), signature: Some(String::new()) },
+                    Block::text("answer"),
+                ],
+                usage: None,
+            },
+        ];
+        let req = |effort: Option<&str>| ModelRequest {
+            model: "claude-test".into(),
+            messages: history.clone(),
+            tools: vec![],
+            max_output_tokens: Some(8192),
+            temperature: Some(0.0),
+            reasoning_effort: effort.map(str::to_string),
+        };
+        // Thinking enabled: only signed thinking blocks may be replayed.
+        let body = build_request(&req(Some("high")));
+        let blocks = body["messages"][1]["content"].as_array().unwrap();
+        let kinds: Vec<&str> = blocks.iter().filter_map(|b| b["type"].as_str()).collect();
+        assert_eq!(kinds, vec!["thinking", "text"], "{blocks:?}");
+        assert_eq!(blocks[0]["thinking"], "signed");
+        assert_eq!(blocks[0]["signature"], "sig-1");
+        // Provider default / explicitly off: history is replayed as before.
+        for effort in [None, Some("off")] {
+            let body = build_request(&req(effort));
+            let blocks = body["messages"][1]["content"].as_array().unwrap();
+            assert_eq!(blocks.iter().filter(|b| b["type"] == "thinking").count(), 3, "{effort:?}: {blocks:?}");
+        }
+    }
+
     #[tokio::test]
     async fn bearer_auth_switches_from_x_api_key_to_authorization_header() {
-        let req = ModelRequest { model: "m".into(), messages: vec![Message::user("hi")], tools: vec![], max_output_tokens: Some(16), temperature: Some(0.0) };
+        let req = ModelRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_output_tokens: Some(16),
+            temperature: Some(0.0),
+            reasoning_effort: None,
+        };
         let (base, rx) = capture_unauthorized().await;
         let p = AnthropicProvider::new(&base, "sk-ant-default");
         assert!(p.stream(req.clone(), CancellationToken::new()).await.is_err());
@@ -644,6 +791,8 @@ mod tests {
         assert!(lower.contains("x-api-key: sk-ant-default"), "{head}");
         assert!(!lower.contains("authorization:"), "{head}");
         assert!(lower.contains("anthropic-version: 2023-06-01"), "{head}");
+        assert!(lower.contains("accept: text/event-stream"), "{head}");
+        assert!(lower.contains("user-agent: tessera/"), "{head}");
 
         let (base, rx) = capture_unauthorized().await;
         let p = AnthropicProvider::new(&base, "tok-relay").with_bearer(true);

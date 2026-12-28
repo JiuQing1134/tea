@@ -38,7 +38,7 @@ Working rules:
 - Never reveal secrets (API keys, tokens, passwords) in messages, files, or commands.
 - When older tool output or stale discussion clutters your context, use the context tool to view, drop, or replace parts of your own context.";
 
-const MAX_MODEL_RETRIES: u32 = 3;
+const MAX_MODEL_RETRIES: u32 = 5;
 const RETRY_BASE_MS: u64 = 500;
 /// Maximum retries of a stream that broke mid-way (retryable error, no tool
 /// call executed yet in the turn). Kept short: each retry re-streams the step.
@@ -608,6 +608,10 @@ pub struct RunConfig {
     /// authoritative; on any error/short output the deterministic fallback is
     /// used).
     pub compaction_llm: bool,
+    /// Reasoning-effort level forwarded to the main model request (`None` =
+    /// provider default; `"off" | "low" | "medium" | "high"`). Planner,
+    /// verifier and summarizer role calls keep the provider default.
+    pub reasoning_effort: Option<String>,
 }
 
 impl RunConfig {
@@ -624,6 +628,7 @@ impl RunConfig {
             scope_allow: None,
             role_models: RoleModels::default(),
             compaction_llm: false,
+            reasoning_effort: None,
         }
     }
 }
@@ -1078,8 +1083,9 @@ impl Runner {
         messages: &[Message],
         task: &str,
         cfg: &RunConfig,
+        keep_recent: usize,
     ) -> Option<(Vec<Message>, tessera_context::compact::CompactionResult)> {
-        let result = compact(messages, tessera_context::compact::DEFAULT_KEEP_RECENT);
+        let result = compact(messages, keep_recent);
         if !result.changed {
             return None;
         }
@@ -1131,7 +1137,21 @@ impl Runner {
         task: &str,
         cfg: &RunConfig,
     ) -> Option<(Vec<Message>, tessera_context::compact::CompactionResult)> {
-        self.compact_with_optional_llm(messages, task, cfg).await
+        self.compact_with_optional_llm(messages, task, cfg, tessera_context::compact::DEFAULT_KEEP_RECENT).await
+    }
+
+    /// Manual compaction with an explicit number of recent messages kept
+    /// verbatim. The RPC `compact` command passes a small value (e.g. 4) so
+    /// "Compact now" still folds a short history that automatic compaction
+    /// (which keeps `DEFAULT_KEEP_RECENT` messages) would leave unchanged.
+    pub async fn compact_messages_with_keep_recent(
+        &self,
+        messages: &[Message],
+        task: &str,
+        cfg: &RunConfig,
+        keep_recent: usize,
+    ) -> Option<(Vec<Message>, tessera_context::compact::CompactionResult)> {
+        self.compact_with_optional_llm(messages, task, cfg, keep_recent).await
     }
 
     async fn call_summarizer(&self, model: &str, task: &str, transcript: &str) -> Result<String, String> {
@@ -1147,6 +1167,7 @@ impl Runner {
             tools: Vec::new(),
             max_output_tokens: Some(900),
             temperature: Some(0.2),
+            reasoning_effort: None,
         };
         let fut = async {
             let mut stream = self.provider.stream(req, CancellationToken::new()).await.map_err(|e| format!("summarizer call failed: {e}"))?;
@@ -1553,7 +1574,9 @@ impl Runner {
                 let estimated = meter.estimate(&messages) + tools_tokens;
                 if estimated > input_budget_tokens {
                     let before = messages.len();
-                    if let Some((new_messages, result)) = self.compact_with_optional_llm(&messages, input, cfg).await {
+                    if let Some((new_messages, result)) =
+                        self.compact_with_optional_llm(&messages, input, cfg, tessera_context::compact::DEFAULT_KEEP_RECENT).await
+                    {
                         let checkpoint = serde_json::to_value(&result.checkpoint).unwrap_or_default();
                         messages = new_messages;
                         self.emit(
@@ -1581,6 +1604,7 @@ impl Runner {
                 tools: tool_specs,
                 max_output_tokens: cfg.max_output_tokens,
                 temperature: cfg.temperature,
+                reasoning_effort: cfg.reasoning_effort.clone(),
             };
             // Retry/upgrade ladder (§16.3): transient errors retry with backoff;
             // context overflow compacts once and retries; auth/bad-request never
@@ -1613,7 +1637,9 @@ impl Runner {
                             if matches!(e, LlmError::ContextOverflow(_)) && !overflow_retried {
                                 overflow_retried = true;
                                 let before = messages.len();
-                                if let Some((new_messages, result)) = self.compact_with_optional_llm(&messages, input, cfg).await {
+                                if let Some((new_messages, result)) =
+                                    self.compact_with_optional_llm(&messages, input, cfg, tessera_context::compact::DEFAULT_KEEP_RECENT).await
+                                {
                                     let checkpoint = serde_json::to_value(&result.checkpoint).unwrap_or_default();
                                     messages = new_messages;
                                     req.messages = messages.clone();
@@ -1636,7 +1662,7 @@ impl Runner {
                             }
                             if e.retryable() && attempts < MAX_MODEL_RETRIES && !cancel.is_cancelled() {
                                 attempts += 1;
-                                let delay_ms = (RETRY_BASE_MS * (1u64 << (attempts - 1))).min(4_000);
+                                let delay_ms = (RETRY_BASE_MS * (1u64 << (attempts - 1))).min(8_000);
                                 self.emit(
                                     "model/retry",
                                     serde_json::json!({
@@ -5292,6 +5318,84 @@ mod tests {
             .iter()
             .any(|e| e.kind == "role/switched" && e.data["role"] == "planner" && e.data["model"] == "planner-m" && e.data["main_model"] == "mock"));
         assert!(log.events().iter().any(|e| e.kind == "plan/updated"));
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_is_forwarded_to_main_request_only() {
+        let dir = temp_dir("reasoning_effort");
+        let inner: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::text(r#"{"goal":"fix tests","done_criteria":["cargo test passes"],"steps":["edit","verify"]}"#),
+            MockProvider::text("done"),
+        ]));
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(RoleAwareProvider { inner, requests: reqs.clone(), fail_summary: false });
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_reasoning_effort")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.plan_first = true;
+        cfg.reasoning_effort = Some("high".into());
+        let out = r.run_turn("fix tests", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
+        {
+            let reqs = reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 2, "planner call + coder call: {reqs:#?}");
+            let is_planner = |q: &ModelRequest| q.messages.iter().any(|m| m.role == Role::System && m.text().contains("planner role"));
+            let planner = reqs.iter().find(|q| is_planner(q)).expect("planner request");
+            assert_eq!(planner.reasoning_effort, None, "planner role keeps the provider default");
+            let main = reqs.iter().find(|q| !is_planner(q)).expect("main request");
+            assert_eq!(main.reasoning_effort.as_deref(), Some("high"), "main request carries cfg.reasoning_effort");
+        }
+        // Default RunConfig sends no reasoning_effort override.
+        let dir2 = temp_dir("reasoning_effort_default");
+        let reqs2 = Arc::new(Mutex::new(Vec::new()));
+        let provider2: Arc<dyn Provider> =
+            Arc::new(RoleAwareProvider { inner: Arc::new(MockProvider::new(vec![MockProvider::text("ok")])), requests: reqs2.clone(), fail_summary: false });
+        let registry2 = Arc::new(tessera_tools::default_registry(dir2.join("artifacts")));
+        let log2 = Arc::new(Mutex::new(EventLog::new("ses_reasoning_effort_default")));
+        let r2 = Runner::new(provider2, registry2, log2, ToolCtx::new(&dir2, dir2.join("artifacts")));
+        let out = r2.run_turn("hi", &RunConfig::new("mock"), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert_eq!(reqs2.lock().unwrap().last().unwrap().reasoning_effort, None);
+    }
+
+    #[tokio::test]
+    async fn manual_compact_with_small_keep_recent_folds_short_history() {
+        let dir = temp_dir("compact_keep_recent");
+        // 9 messages: system + task + 3 assistant/tool-result rounds + final answer.
+        let mut messages = vec![Message::system("sys"), Message::user("fix the build")];
+        for i in 0..3 {
+            let id = format!("c{i}");
+            let args = serde_json::json!({"path": format!("src/f{i}.rs")});
+            messages.push(Message::assistant(vec![Block::text(format!("step {i}")), Block::ToolCall { id: id.clone(), name: "read".into(), arguments: args }]));
+            messages.push(Message::user_blocks(vec![Block::ToolResult {
+                call_id: id,
+                content: vec![Block::text(format!("contents of f{i}.rs"))],
+                is_error: false,
+            }]));
+        }
+        messages.push(Message::assistant(vec![Block::text("done")]));
+        assert_eq!(messages.len(), 9);
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_compact_keep")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let mock: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![]));
+        let r = Runner::new(mock, registry, log, ctx);
+        let cfg = RunConfig::new("mock");
+        // Automatic default (keep_recent = 8) leaves the 7 trailing messages alone.
+        assert!(r.compact_messages(&messages, "fix the build", &cfg).await.is_none());
+        // Manual compaction with keep_recent = 4 folds the first tool round.
+        let (new_messages, result) = r.compact_messages_with_keep_recent(&messages, "fix the build", &cfg, 4).await.expect("manual compact must fold");
+        assert!(result.changed);
+        assert_eq!(result.dropped_messages, 2, "first assistant/tool-result round is folded");
+        assert_eq!(new_messages.len(), 7, "9 messages minus 2 dropped");
+        assert!(
+            new_messages[1].content.iter().any(|b| matches!(b, Block::Text { text } if text.contains("[compacted]"))),
+            "compacted summary attached to the task message: {:?}",
+            new_messages[1]
+        );
+        assert!(new_messages[2..].iter().all(|m| !serde_json::to_string(m).unwrap_or_default().contains("step 0")), "folded round is no longer kept verbatim");
     }
 
     #[tokio::test]

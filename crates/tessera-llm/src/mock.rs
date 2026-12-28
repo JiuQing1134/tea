@@ -60,7 +60,7 @@ mod tests {
     #[tokio::test]
     async fn yields_scripted_turns() {
         let p = MockProvider::new(vec![MockProvider::text("first"), MockProvider::text("second")]);
-        let req = ModelRequest { model: "mock".into(), messages: vec![], tools: vec![], max_output_tokens: None, temperature: None };
+        let req = ModelRequest { model: "mock".into(), messages: vec![], tools: vec![], max_output_tokens: None, temperature: None, reasoning_effort: None };
         for expected in ["first", "second"] {
             let mut s = p.stream(req.clone(), CancellationToken::new()).await.unwrap();
             let ev = futures_util::StreamExt::next(&mut s).await.unwrap().unwrap();

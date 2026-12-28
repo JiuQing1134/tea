@@ -712,6 +712,181 @@ async fn rpc_set_policy_mode_updates_live_policy_for_subsequent_turns() {
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
 }
 
+#[tokio::test]
+async fn rpc_reasoning_effort_and_max_steps_are_live_and_visible_in_get_state() {
+    let (mut cw, mut lines, handle, mock) = start_capturing(vec![MockProvider::text("ok")], PolicyMode::FullAccess).await;
+
+    // Defaults: provider-default reasoning effort and the kernel default budget.
+    send(&mut cw, r#"{"id":"g0","type":"get_state"}"#).await;
+    let s0 = read_response_for(&mut lines, "g0").await;
+    assert_eq!(s0["success"], true, "{s0}");
+    assert!(s0["data"]["reasoning_effort"].is_null(), "{s0}");
+    assert_eq!(s0["data"]["max_steps"], 32);
+
+    // Valid effort (case/whitespace normalized).
+    send(&mut cw, r#"{"id":"e1","type":"set_reasoning_effort","effort":" High "}"#).await;
+    let e1 = read_response_for(&mut lines, "e1").await;
+    assert_eq!(e1["success"], true, "{e1}");
+    assert_eq!(e1["data"]["reasoning_effort"], "high");
+
+    // Invalid effort is rejected with the normalization message and does not
+    // change the stored level.
+    send(&mut cw, r#"{"id":"e2","type":"set_reasoning_effort","effort":"ultra"}"#).await;
+    let e2 = read_response_for(&mut lines, "e2").await;
+    assert_eq!(e2["success"], false, "{e2}");
+    assert!(e2["error"].as_str().unwrap_or("").contains("unknown reasoning effort"), "{e2}");
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let s1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(s1["data"]["reasoning_effort"], "high", "{s1}");
+
+    // "off" is an explicit level; null / "default" reset to provider default.
+    send(&mut cw, r#"{"id":"e3","type":"set_reasoning_effort","effort":"off"}"#).await;
+    let e3 = read_response_for(&mut lines, "e3").await;
+    assert_eq!(e3["success"], true, "{e3}");
+    assert_eq!(e3["data"]["reasoning_effort"], "off");
+    send(&mut cw, r#"{"id":"e4","type":"set_reasoning_effort","effort":null}"#).await;
+    let e4 = read_response_for(&mut lines, "e4").await;
+    assert_eq!(e4["success"], true, "{e4}");
+    assert!(e4["data"]["reasoning_effort"].is_null(), "{e4}");
+    send(&mut cw, r#"{"id":"e5","type":"set_reasoning_effort","effort":"default"}"#).await;
+    let e5 = read_response_for(&mut lines, "e5").await;
+    assert_eq!(e5["success"], true, "{e5}");
+    assert!(e5["data"]["reasoning_effort"].is_null(), "{e5}");
+    send(&mut cw, r#"{"id":"g2","type":"get_state"}"#).await;
+    let s2 = read_response_for(&mut lines, "g2").await;
+    assert!(s2["data"]["reasoning_effort"].is_null(), "{s2}");
+
+    // Per-turn step budget: live update, scaled tool-call budget, clamps.
+    send(&mut cw, r#"{"id":"m1","type":"set_max_steps","max_steps":128}"#).await;
+    let m1 = read_response_for(&mut lines, "m1").await;
+    assert_eq!(m1["success"], true, "{m1}");
+    assert_eq!(m1["data"]["max_steps"], 128);
+    assert_eq!(m1["data"]["max_tool_calls"], 512);
+    send(&mut cw, r#"{"id":"m2","type":"set_max_steps","max_steps":10}"#).await;
+    let m2 = read_response_for(&mut lines, "m2").await;
+    assert_eq!(m2["data"]["max_steps"], 10);
+    assert_eq!(m2["data"]["max_tool_calls"], 128, "tool-call budget floor is 128: {m2}");
+    send(&mut cw, r#"{"id":"m3","type":"set_max_steps","max_steps":0}"#).await;
+    let m3 = read_response_for(&mut lines, "m3").await;
+    assert_eq!(m3["data"]["max_steps"], 1, "clamped to 1: {m3}");
+    send(&mut cw, r#"{"id":"m4","type":"set_max_steps","max_steps":99999}"#).await;
+    let m4 = read_response_for(&mut lines, "m4").await;
+    assert_eq!(m4["data"]["max_steps"], 2000, "clamped to 2000: {m4}");
+    assert_eq!(m4["data"]["max_tool_calls"], 8000);
+    send(&mut cw, r#"{"id":"m5","type":"set_max_steps","max_steps":64}"#).await;
+    assert_eq!(read_response_for(&mut lines, "m5").await["data"]["max_steps"], 64);
+    send(&mut cw, r#"{"id":"g3","type":"get_state"}"#).await;
+    let s3 = read_response_for(&mut lines, "g3").await;
+    assert_eq!(s3["data"]["max_steps"], 64, "{s3}");
+
+    // The next prompt picks up the live reasoning effort.
+    send(&mut cw, r#"{"id":"e6","type":"set_reasoning_effort","effort":"medium"}"#).await;
+    assert_eq!(read_response_for(&mut lines, "e6").await["success"], true);
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"hi"}"#).await;
+    let events = wait_turn_end(&mut lines).await;
+    assert!(events.iter().any(|e| e["type"] == "turn/ended" && e["data"]["outcome"] == "finished"), "{events:#?}");
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:#?}");
+    assert_eq!(reqs[0].reasoning_effort.as_deref(), Some("medium"));
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_manual_compact_folds_short_history_that_auto_keep_recent_would_skip() {
+    let dir = std::env::temp_dir().join(format!(
+        "tessera_rpc_compact_short_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 9-message request history (system + task + 3 tool rounds + final answer):
+    // 7 messages follow the task, so automatic compaction (keep_recent = 8)
+    // returns unchanged, while manual "Compact now" (keep_recent = 4) folds the
+    // first tool round.
+    let mut seeded = EventLog::new("ses_compact_short_rpc");
+    seeded.emit("session/created", serde_json::json!({"cwd": dir.display().to_string(), "model": "mock", "provider": "mock"}));
+    seeded.emit("message/user", serde_json::json!({"content": "fix the build"}));
+    for i in 0..3 {
+        let call_id = format!("c{i}");
+        let args = serde_json::json!({"path": format!("src/f{i}.rs")});
+        seeded.emit(
+            "message/assistant",
+            serde_json::json!({
+                "blocks": [
+                    {"type": "text", "text": format!("step {i}")},
+                    {"type": "tool_call", "id": call_id, "name": "read", "arguments": args}
+                ],
+                "usage": {"input_tokens": 100 + i, "output_tokens": 5},
+                "stop_reason": "tool_calls"
+            }),
+        );
+        seeded.emit("tool/call", serde_json::json!({"call_id": call_id, "name": "read", "args": args}));
+        let res = tessera_protocol::ToolResult::ok(call_id.clone(), format!("contents of f{i}.rs"));
+        seeded.emit("tool/result", serde_json::to_value(res).unwrap());
+    }
+    seeded.emit("message/assistant", serde_json::json!({"blocks": [{"type": "text", "text": "done"}], "usage": {"input_tokens": 200, "output_tokens": 2}}));
+    seeded.emit("turn/ended", serde_json::json!({"outcome": "finished", "text": "done"}));
+    let prior = tessera_session::derive_messages(seeded.events());
+    assert_eq!(prior.len(), 8, "task + 3 assistant/tool-result rounds + final answer: {prior:#?}");
+    // 7 messages after the task message <= automatic keep_recent (8).
+    assert_eq!(prior.len() - 1, 7);
+    let log = Arc::new(Mutex::new(seeded));
+
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![]));
+    let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+    let cfg = RpcConfig {
+        config_dir: dir.join("config"),
+        workspace: dir.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg: RunConfig::new("mock"),
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log.clone());
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = BufReader::new(cr).lines();
+
+    send(&mut cw, r#"{"id":"c1","type":"compact"}"#).await;
+    let resp = read_response_for(&mut lines, "c1").await;
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(resp["data"]["compacted"], true, "manual compact must fold a 9-message history: {resp}");
+    assert_eq!(resp["data"]["before_messages"], 9, "{resp}");
+    assert_eq!(resp["data"]["dropped_messages"], 2, "first tool round (assistant + result) is folded: {resp}");
+    assert_eq!(resp["data"]["after_messages"], 6, "{resp}");
+    assert_eq!(resp["data"]["llm_summary"], false, "{resp}");
+    let evs: Vec<tessera_protocol::Event> = log.lock().unwrap().events().to_vec();
+    let comp = evs.iter().find(|e| e.kind == "context/compacted").expect("context/compacted");
+    assert_eq!(comp.data["manual"], true, "{:?}", comp.data);
+    let projected = tessera_session::derive_messages(&evs);
+    assert_eq!(projected.len(), 6);
+    assert!(
+        projected[0].content.iter().any(|b| matches!(b, tessera_protocol::Block::Text { text } if text.contains("[compacted]"))),
+        "compacted summary kept in the task message: {:?}",
+        projected[0]
+    );
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 struct DiagStub;
 
 #[async_trait::async_trait]

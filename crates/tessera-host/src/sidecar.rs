@@ -25,6 +25,12 @@ pub struct RpcStartOptions {
     pub policy_mode: Option<String>,
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Per-turn step budget passed as `--max-steps` (absent/0 → CLI default 128).
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    /// Reasoning effort passed as `--reasoning-effort` (`""`/`default`/`auto` → omitted).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub no_verify: bool,
     #[serde(default)]
@@ -88,6 +94,23 @@ pub fn build_rpc_args(opts: &RpcStartOptions) -> Result<Vec<String>, String> {
         if n > 0 {
             args.push("--context-window".into());
             args.push(n.to_string());
+        }
+    }
+    if let Some(n) = opts.max_steps {
+        if n > 0 {
+            args.push("--max-steps".into());
+            args.push(n.clamp(1, 2000).to_string());
+        }
+    }
+    if let Some(v) = clean_opt(&opts.reasoning_effort) {
+        let level = v.to_ascii_lowercase();
+        match level.as_str() {
+            "default" | "auto" => {}
+            "off" | "low" | "medium" | "high" => {
+                args.push("--reasoning-effort".into());
+                args.push(level);
+            }
+            _ => return Err(format!("unknown reasoning effort `{v}` (use off | low | medium | high)")),
         }
     }
     if opts.no_verify {
@@ -198,6 +221,8 @@ mod tests {
             base_url: None,
             policy_mode: Some("workspace-write".into()),
             context_window: Some(64000),
+            max_steps: None,
+            reasoning_effort: None,
             no_verify: true,
             no_plan: true,
             resume: Some("ses_abc".into()),
@@ -230,6 +255,37 @@ mod tests {
         assert!(build_rpc_args(&bad_mode).is_err());
         let inject = RpcStartOptions { cwd: "/w".into(), model: Some("m\n--no-verify".into()), ..Default::default() };
         assert!(build_rpc_args(&inject).is_err());
+    }
+
+    #[test]
+    fn builds_rpc_args_with_budget_and_reasoning_effort() {
+        let opts = RpcStartOptions {
+            cwd: "/w".into(),
+            context_window: Some(64000),
+            max_steps: Some(256),
+            reasoning_effort: Some(" HIGH ".into()),
+            ..Default::default()
+        };
+        let args = build_rpc_args(&opts).unwrap();
+        assert_eq!(args, vec!["rpc", "--cwd", "/w", "--context-window", "64000", "--max-steps", "256", "--reasoning-effort", "high"]);
+
+        // Zero / absent max_steps and default/auto reasoning effort are omitted.
+        for (steps, effort) in [(None, None), (Some(0), Some("default".to_string())), (Some(0), Some(" auto ".to_string())), (None, Some("".to_string()))] {
+            let opts = RpcStartOptions { cwd: "/w".into(), max_steps: steps, reasoning_effort: effort, ..Default::default() };
+            assert_eq!(build_rpc_args(&opts).unwrap(), vec!["rpc", "--cwd", "/w"]);
+        }
+        for level in ["off", "low", "medium", "high"] {
+            let opts = RpcStartOptions { cwd: "/w".into(), reasoning_effort: Some(level.to_ascii_uppercase()), ..Default::default() };
+            assert_eq!(build_rpc_args(&opts).unwrap(), vec!["rpc", "--cwd", "/w", "--reasoning-effort", level]);
+        }
+        // Unknown levels are rejected, and a control character cannot inject args.
+        let bad = RpcStartOptions { cwd: "/w".into(), reasoning_effort: Some("ultra".into()), ..Default::default() };
+        assert!(build_rpc_args(&bad).is_err());
+        let inject = RpcStartOptions { cwd: "/w".into(), reasoning_effort: Some("high\n--no-verify".into()), ..Default::default() };
+        assert!(build_rpc_args(&inject).is_err());
+        // Out-of-range budgets are clamped to the same 1..=2000 window as set_max_steps.
+        let huge = RpcStartOptions { cwd: "/w".into(), max_steps: Some(50_000), ..Default::default() };
+        assert_eq!(build_rpc_args(&huge).unwrap(), vec!["rpc", "--cwd", "/w", "--max-steps", "2000"]);
     }
 
     #[test]

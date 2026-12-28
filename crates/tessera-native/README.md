@@ -30,12 +30,12 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 | `src/ui/title_search.rs` | 标题栏搜索结果下拉；`Ctrl+P` 仅文件、`Ctrl+Shift+O` 仅符号、`Ctrl+Shift+F` 仅内容，按钮进入 All；键盘导航、打开与空态 |
 | `src/ui/sidebar.rs` | 左侧 **活动栏**（46px 常驻竖条：Skills / Plugins / Files / Source Control / Items / Memory，底部设置齿轮；当前视图高亮；点击当前图标折叠侧边栏）+ **侧边栏**（当前视图、Source Control diff、Items/Tasks、`.tessera/MEMORY.md` 与底部对话历史 / `+` 新建对话） |
 | `src/ui/debug.rs` | 独立 Debug（DAP）窗口：Program / Args / Adapter、启动 / 停止、传输控制、断点（条件编辑 / 添加 / 删除）、调用栈、Variables、Evaluate、Watch；输入框与按钮统一为 28px 高 |
-| `src/ui/chat.rs` | 顶栏、时间线、Markdown 助手回复、工具卡、回答用量脚注、Composer 与底边弹层 |
+| `src/ui/chat.rs` | 顶栏、时间线、Markdown 助手回复（推理折叠在气泡内）、工具卡、回答用量脚注、Composer（左对齐输入、Enter 直接发送、权限/工作区/模型 chip、队列条、可拖拽输入区边界、推理强度）与底边弹层 |
 | `src/ui/markdown.rs` | 无 HTML/JS 执行的助手 Markdown：标题、段落、列表、引用、表格、行内代码、横向滚动且语法高亮的 fenced code；解析与安全文本单测 |
 | `src/ui/editor.rs` | 文本编辑器（行号、语法高亮、断点 gutter 点击切换、跳转 / 保存）与 Office 结构预览（docx / pptx / xlsx） |
-| `src/ui/settings.rs` | 设置中心（外观与语言 / 模型与 API / 提示词）及可复用的安全区（taint 清除、持久授权撤销与两步清空）；卡片折叠持久化 |
+| `src/ui/settings.rs` | 设置中心 8 页（外观与语言 / 模型与 API / 提示词 / Skills / Plugins / Agent & session / Workspace trust / Host, balance & session）及可复用的安全区（taint 清除、持久授权撤销与两步清空）；卡片折叠持久化 |
 | `src/ui/overlays.rs` | Toast、审批模态框、会话菜单、Fork/Rewind、Item/Prompt 编辑、Task Diff/Steer、未保存关闭确认，以及新会话设置 / 工作区信任与安全区 / Host / Problems / Events & Output 小对话框 |
-| `src/ui_tests.rs` | 38 项无头测试的一部分：自绘控件、菜单与搜索/快捷键、窄窗抽屉、设置与安全区、编辑器保存/冲突/草稿恢复、Composer、模型与独立调试窗口 |
+| `src/ui_tests.rs` | 39 项无头测试的一部分：自绘控件、菜单与搜索/快捷键、窄窗抽屉、设置 8 页与安全区、编辑器保存/冲突/草稿恢复、Composer（入队 / Esc / 推理 / 权限 / 拖拽调整大小）、模型与独立调试窗口 |
 | `build.rs` + `tessera.rc` | Windows 下用 `windres` 把 `icons/icon.ico` 编译为 exe 资源（图标）；找不到 windres 时跳过并警告 |
 
 ## 跨平台与窗口行为
@@ -50,7 +50,7 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 
 ```bash
 cargo build --release -p tessera-native     # 产物在 C:/tessera-target/release/tessera-native.exe（约 25 MB）
-cargo test -p tessera-native                # 38 个用例
+cargo test -p tessera-native                # 39 个用例
 cargo xtask make-icon                       # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 cargo xtask release-check                   # 全量门禁（含本 crate 测试）
 ```
@@ -80,7 +80,8 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - 编辑器是轻量词法语法高亮（无 LSP 补全 / 跳转）；Debug 面板变量只展开一层，界面只编辑 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `tessera debug --break` 中可用）。
 - 不含内嵌终端；`Run → Open external terminal` 会启动系统终端，不再占用主界面空间。
 - 标题栏搜索只有下拉结果（分组上限 文件 8 / 符号 5 / 内容 5 / 会话 3），没有独立的结果分页；Quick Open 已并入该搜索框。
-- 左侧活动栏放 6 个左侧视图（Skills / Plugins / Files / Source Control / Items / Memory），设置齿轮固定在活动栏底部；设置中心只保留外观、模型与 API、提示词，其余页面按任务放入小对话框。
+- 左侧活动栏放 6 个左侧视图（Skills / Plugins / Files / Source Control / Items / Memory），设置齿轮固定在活动栏底部；设置中心包含外观与语言、模型与 API、提示词、Skills、Plugins、Agent & session、Workspace trust、Host, balance & session 共 8 页（新会话设置 / 信任 / Host 的小对话框仍可从菜单快捷打开）。
+- 聊天队列与自动续跑在桌面客户端侧实现（sidecar 的 `prompt` 仍一次只接受一个回合）；手动压缩在运行中会延迟到回合结束执行。推理强度映射为 Anthropic `thinking.budget_tokens` / OpenAI-compatible `reasoning_effort`（`off` 分别为 disabled / `"none"`），其实际效果取决于上游模型/中转是否支持。
 - 侧边栏内容区使用 solid 滚动条（占 10px 槽，静止时几乎不可见）；窄窗口使用抽屉，避免压缩聊天与编辑区。
 - Linux / macOS 未经真机验证（字体回退、圆角与交通灯布局仅按平台分支实现）。
 - 恢复草稿只覆盖手动编辑器内容；截断文件与 Office 只读预览不会写入草稿。清理 taint 只在没有活动回合时允许。

@@ -83,6 +83,7 @@ impl Verifier for ProviderVerifier {
             tools: Vec::new(),
             max_output_tokens: Some(800),
             temperature: Some(0.0),
+            reasoning_effort: None,
         };
         let mut stream = match self.provider.stream(req, CancellationToken::new()).await {
             Ok(s) => s,

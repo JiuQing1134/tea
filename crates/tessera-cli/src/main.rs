@@ -495,6 +495,12 @@ struct RpcCli {
     policy_mode: Option<String>,
     #[arg(long)]
     context_window: Option<u64>,
+    /// Per-turn step budget (default 128)
+    #[arg(long)]
+    max_steps: Option<u32>,
+    /// Reasoning effort: off | low | medium | high | default | auto
+    #[arg(long)]
+    reasoning_effort: Option<String>,
     #[arg(long)]
     no_verify: bool,
     #[arg(long)]
@@ -574,6 +580,9 @@ struct RunCli {
     /// Use the summarizer role for an LLM narrative summary during compaction
     #[arg(long)]
     compact_llm: bool,
+    /// Reasoning effort: off | low | medium | high | default | auto
+    #[arg(long)]
+    reasoning_effort: Option<String>,
     #[arg(long)]
     cwd: Option<PathBuf>,
 }
@@ -605,6 +614,7 @@ async fn main() {
                 no_verify: a.no_verify,
                 no_plan: a.no_plan,
                 compact_llm: a.compact_llm,
+                reasoning_effort: a.reasoning_effort,
                 cwd: a.cwd,
             })
             .await
@@ -620,6 +630,8 @@ async fn main() {
                 no_plan: a.no_plan,
                 cwd: a.cwd,
                 resume: a.resume,
+                max_steps: a.max_steps,
+                reasoning_effort: a.reasoning_effort,
             })
             .await
         }

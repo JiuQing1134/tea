@@ -412,6 +412,8 @@ impl RpcServer {
                                 "workspace": self.config.workspace.display().to_string(),
                                 "provider": self.config.provider_name,
                                 "model": self.config.run_cfg.model,
+                                "reasoning_effort": self.config.run_cfg.reasoning_effort,
+                                "max_steps": self.config.run_cfg.budget.max_steps,
                                 "policy_mode": policy_mode_label(self.policy.active_mode()),
                                 "active_turn": active_cancel.is_some(),
                                 "last_seq": last_seq,
@@ -517,7 +519,11 @@ impl RpcServer {
                                 .unwrap_or_default();
                             let before = msgs.len();
                             let cfg = self.config.run_cfg.clone();
-                            match self.runner.compact_messages(&msgs, &task, &cfg).await {
+                            // Manual "Compact now" keeps only the last 4 messages
+                            // verbatim (automatic compaction keeps 8), so it still
+                            // folds a short history such as one left right after an
+                            // auto-compaction.
+                            match self.runner.compact_messages_with_keep_recent(&msgs, &task, &cfg, 4).await {
                                 Some((new_messages, result)) => {
                                     let snapshot: Vec<tessera_protocol::Message> = new_messages
                                         .into_iter()
@@ -634,6 +640,38 @@ impl RpcServer {
                                     ));
                                 }
                             }
+                        }
+                        RpcCommand::SetReasoningEffort { effort } => {
+                            // Allowed while a turn is running: the active turn
+                            // already cloned run_cfg, so the new level applies to
+                            // the next prompt.
+                            match tessera_llm::normalize_reasoning_effort(effort.as_deref().unwrap_or("")) {
+                                Ok(normalized) => {
+                                    self.config.run_cfg.reasoning_effort = normalized.clone();
+                                    let _ = out_tx.send(RpcOut::ok(
+                                        id,
+                                        "set_reasoning_effort",
+                                        Some(serde_json::json!({"reasoning_effort": normalized})),
+                                    ));
+                                }
+                                Err(msg) => {
+                                    let _ = out_tx.send(RpcOut::err(id, "set_reasoning_effort", msg));
+                                }
+                            }
+                        }
+                        RpcCommand::SetMaxSteps { max_steps } => {
+                            let n = max_steps.clamp(1, 2000);
+                            let max_tool_calls = n.saturating_mul(4).max(128);
+                            self.config.run_cfg.budget.max_steps = n;
+                            self.config.run_cfg.budget.max_tool_calls = max_tool_calls;
+                            let _ = out_tx.send(RpcOut::ok(
+                                id,
+                                "set_max_steps",
+                                Some(serde_json::json!({
+                                    "max_steps": n,
+                                    "max_tool_calls": max_tool_calls,
+                                })),
+                            ));
                         }
                         RpcCommand::SetPolicyMode { mode } => {
                             let parsed = match mode.as_str() {

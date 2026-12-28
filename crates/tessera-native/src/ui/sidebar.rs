@@ -6,7 +6,7 @@
 //! - the **sidebar** (`draw`): the active view (its search box + list) on top and the chat
 //!   history anchored at the bottom (its "+" button creates a new chat).
 
-use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
 use crate::app::{ItemDraft, LeftView, NativeApp, SessionMenu, SettingsPage};
@@ -233,7 +233,9 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let collapsed = app.settings.sessions_collapsed;
         let bar_h = 30.0_f32;
         let h = content_rect.height();
-        let chats_h = if collapsed { bar_h } else { (h * 0.30).clamp(96.0, 170.0).min((h - 100.0).max(bar_h)) };
+        let max_chats = (h - 100.0).max(bar_h);
+        let default_chats = (h * 0.30).clamp(96.0, 170.0).min(max_chats);
+        let chats_h = if collapsed { bar_h } else { app.settings.sessions_h.unwrap_or(default_chats).clamp(60.0_f32.min(max_chats), max_chats) };
         let chats_rect = Rect::from_min_max(pos2(content_rect.left(), content_rect.bottom() - chats_h), content_rect.max);
         let tool_rect = Rect::from_min_max(content_rect.min, pos2(content_rect.right(), chats_rect.top() - 1.0));
         ui.scope_builder(UiBuilder::new().max_rect(tool_rect), |ui| {
@@ -265,6 +267,32 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         ui.scope_builder(UiBuilder::new().max_rect(chats_rect), |ui| {
             draw_sessions(app, ui, chats_rect, ctx);
         });
+        // Drag the seam above the chat-history list to resize it (double-click resets to
+        // the default 30% height). Registered after the content so it wins hit-testing.
+        if !collapsed {
+            let seam_y = chats_rect.top();
+            let handle = Rect::from_min_max(pos2(content_rect.left(), seam_y - 4.0), pos2(content_rect.right(), seam_y + 4.0));
+            let resp = ui.interact(handle, ui.id().with("chats-resize"), Sense::click_and_drag());
+            if resp.hovered() || resp.dragged() {
+                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+                ui.painter().rect_filled(
+                    Rect::from_min_max(pos2(content_rect.left() + 6.0, seam_y - 0.5), pos2(content_rect.right() - 6.0, seam_y + 0.5)),
+                    0.0,
+                    pal.primary,
+                );
+            }
+            if resp.dragged() {
+                let new_h = (chats_h - resp.drag_delta().y).clamp(60.0_f32.min(max_chats), max_chats);
+                app.settings.sessions_h = Some(new_h);
+            }
+            if resp.double_clicked() {
+                app.settings.sessions_h = None;
+                app.save_settings();
+            }
+            if resp.drag_stopped() {
+                app.save_settings();
+            }
+        }
     }
 }
 
@@ -404,7 +432,7 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
     }
 }
 
-fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let changed = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"));
     if changed {
@@ -457,7 +485,7 @@ fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
-fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let changed = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"));
     if changed {

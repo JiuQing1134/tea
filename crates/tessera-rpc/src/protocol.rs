@@ -34,6 +34,19 @@ pub enum RpcCommand {
     SetPolicyMode {
         mode: String,
     },
+    /// Live reasoning-effort switch for subsequent turns. `effort` is
+    /// `off | low | medium | high`, or absent/null/`default`/`auto` to reset
+    /// to the provider default. Allowed while a turn is running (the running
+    /// turn keeps the config it started with).
+    SetReasoningEffort {
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    /// Live per-turn step budget for subsequent turns (clamped 1..=2000; the
+    /// tool-call budget scales with it).
+    SetMaxSteps {
+        max_steps: u32,
+    },
     /// Explicitly acknowledge untrusted content and keep later turns untainted.
     /// This is rejected while a turn is active so an in-flight tainted result
     /// cannot be "cleared" out from under the kernel.
@@ -214,6 +227,24 @@ mod tests {
         assert_eq!(f.command, RpcCommand::ApprovalRevoke { index: Some(2) });
         let f: CommandFrame = serde_json::from_str(r#"{"type":"approval_revoke"}"#).unwrap();
         assert_eq!(f.command, RpcCommand::ApprovalRevoke { index: None });
+    }
+
+    #[test]
+    fn parses_reasoning_effort_and_max_steps_commands() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"r1","type":"set_reasoning_effort","effort":"Low"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("r1"));
+        assert_eq!(f.command, RpcCommand::SetReasoningEffort { effort: Some("Low".into()) });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"set_reasoning_effort","effort":null}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::SetReasoningEffort { effort: None });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"set_reasoning_effort"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::SetReasoningEffort { effort: None });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"set_max_steps","max_steps":128}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::SetMaxSteps { max_steps: 128 });
+        // Round-trip serialization uses the snake_case command tags.
+        let s = serde_json::to_string(&RpcCommand::SetReasoningEffort { effort: None }).unwrap();
+        assert_eq!(s, r#"{"type":"set_reasoning_effort","effort":null}"#);
+        let s = serde_json::to_string(&RpcCommand::SetMaxSteps { max_steps: 64 }).unwrap();
+        assert_eq!(s, r#"{"type":"set_max_steps","max_steps":64}"#);
     }
 
     #[test]

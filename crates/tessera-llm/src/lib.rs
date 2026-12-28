@@ -39,7 +39,14 @@ mod cancel_tests {
     use tokio_util::sync::CancellationToken;
 
     fn req() -> ModelRequest {
-        ModelRequest { model: "deepseek-chat".into(), messages: vec![Message::user("hi")], tools: vec![], max_output_tokens: None, temperature: None }
+        ModelRequest {
+            model: "deepseek-chat".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        }
     }
 
     #[tokio::test]
