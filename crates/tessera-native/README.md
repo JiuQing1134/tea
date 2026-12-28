@@ -75,6 +75,13 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 | 可执行文件 | 25.4 MB | 38.1 MB（另需 WebView2 运行时） |
 | 窗口矩形 | 135,71–1786,949（底边高于任务栏） | 125,26–1794,1002 |
 
+## 第三十三轮（2026-12-28）：生态仓库接入 + 对话框粘贴图片
+
+- **Sources 对话框**（`src/ui/sources.rs`）：Skills / Plugins 面板顶部「Repositories」按钮打开 `Dialog::Sources`：接入 Claude Code / Codex / DeepSeek 技能与插件仓库（官方预设一键接入、自定义 URL / `owner/repo` / 本地文件夹、已接入列表刷新 / 移除、Working… 与错误提示）；列表卡片显示生态徽标（`eco_label`: Claude Code / Codex / DeepSeek / Generic）；外部已安装技能只读（`managed:false` 不显示 Remove）。
+- **图片附件**（`src/images.rs` + `ui/chat.rs` + `app.rs`）：`arboard` + `image`（png）依赖；输入框 Ctrl+V 读剪贴板图片（PNG 存 `.tessera/attachments/`）、拖放图片文件、48px 缩略图条（✕ 移除并删文件）、可空文本只发图、`QueuedPrompt{text,images}` 队列与重试保留、用户气泡缩略图（纹理按路径缓存）、`Item::User.images` 从 `turn/started.images` 解析；每条消息最多 8 张。
+- **i18n**：remediation overlay 各语言 77 → 99 键。
+- **测试**：native 41 passed（images 2 + 无头流程追加图片与 Sources 两段）。
+
 ## 已知限制
 
 - 编辑器是轻量词法语法高亮（无 LSP 补全 / 跳转）；Debug 面板变量只展开一层，界面只编辑 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `tessera debug --break` 中可用）。
