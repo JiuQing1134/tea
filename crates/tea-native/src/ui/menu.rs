@@ -7,6 +7,11 @@
 //! the rest of the UI. Edit-menu commands never steal keyboard focus from the editor: the
 //! last focused widget is restored at the start of the next frame and the keys / clipboard
 //! viewport commands are delivered then (same approach as round 24).
+//!
+//! Shortcut labels mirror the global bindings in `ui::handle_shortcuts` (VS Code primary,
+//! RustRover/JetBrains aliases second; only features Tea actually has). Undo / Redo are
+//! native egui `TextEdit` shortcuts (Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z) and are never consumed
+//! globally; the menu entries inject the equivalent key events.
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Modifiers, Rect, Stroke};
 
@@ -57,6 +62,7 @@ pub enum MenuAction {
     OpenExternalTerminal,
     OpenProblems,
     OpenEventsOutput,
+    HelpDocs,
     HostStatus,
     GitHubRepo,
     About,
@@ -126,21 +132,21 @@ pub fn entries(mc: &MenuCtx, menu: Menu) -> Vec<MenuEntry> {
     let stopped = dbg_state == "stopped";
     match menu {
         Menu::File => vec![
-            MenuEntry::cmd("New chat", "", MenuAction::NewChat),
+            MenuEntry::cmd("New chat", &sc("Ctrl+N"), MenuAction::NewChat),
             MenuEntry::cmd("Open workspace…", "", MenuAction::OpenWorkspace),
             MenuEntry::sep(),
             MenuEntry::cmd("New session settings…", "", MenuAction::SessionDefaults),
             MenuEntry::cmd("Workspace trust & configuration…", "", MenuAction::WorkspaceTrust),
             MenuEntry::sep(),
             MenuEntry::cmd("Save", &sc("Ctrl+S"), MenuAction::Save).enabled(mc.has_active_file),
-            MenuEntry::cmd("Close tab", "", MenuAction::CloseTab).enabled(mc.close_tab_enabled),
+            MenuEntry::cmd("Close tab", &sc("Ctrl+W"), MenuAction::CloseTab).enabled(mc.close_tab_enabled),
             MenuEntry::sep(),
             MenuEntry::cmd("Settings…", &sc("Ctrl+,"), MenuAction::Settings),
             MenuEntry::cmd("Exit", "", MenuAction::Quit),
         ],
         Menu::Edit => vec![
             MenuEntry::cmd("Undo", &sc("Ctrl+Z"), MenuAction::Undo),
-            MenuEntry::cmd("Redo", &sc("Ctrl+Y"), MenuAction::Redo),
+            MenuEntry::cmd("Redo", &sc("Ctrl+Y / Ctrl+Shift+Z"), MenuAction::Redo),
             MenuEntry::sep(),
             MenuEntry::cmd("Cut", &sc("Ctrl+X"), MenuAction::Cut),
             MenuEntry::cmd("Copy", &sc("Ctrl+C"), MenuAction::Copy),
@@ -150,22 +156,25 @@ pub fn entries(mc: &MenuCtx, menu: Menu) -> Vec<MenuEntry> {
             MenuEntry::cmd("Find in Files", &sc("Ctrl+Shift+F"), MenuAction::FindInFiles),
         ],
         Menu::Run => vec![
-            MenuEntry::cmd("Compile", "", MenuAction::Build),
-            MenuEntry::cmd("Run", "", MenuAction::Run),
+            MenuEntry::cmd("Compile", &sc("Ctrl+Shift+B / Ctrl+F9"), MenuAction::Build),
+            MenuEntry::cmd("Run", &sc("Shift+F10"), MenuAction::Run),
+            // No agreed VS Code / RustRover default for a project-level test run: menu only.
             MenuEntry::cmd("Test", "", MenuAction::Test),
             MenuEntry::sep(),
-            MenuEntry::cmd("Start / Continue Debugging", &sc("F5"), MenuAction::DebugStart).enabled(!(has_debug && dbg_state == "running")),
-            MenuEntry::cmd("Stop Debugging", &sc("Shift+F5"), MenuAction::DebugStop).enabled(has_debug),
-            MenuEntry::cmd("Step Over", &sc("F10"), MenuAction::DebugNext).enabled(stopped),
-            MenuEntry::cmd("Step Into", &sc("F11"), MenuAction::DebugStepIn).enabled(stopped),
-            MenuEntry::cmd("Step Out", &sc("Shift+F11"), MenuAction::DebugStepOut).enabled(stopped),
+            MenuEntry::cmd("Start / Continue Debugging", &sc("F5 / F9"), MenuAction::DebugStart).enabled(!(has_debug && dbg_state == "running")),
+            MenuEntry::cmd("Stop Debugging", &sc("Shift+F5 / Ctrl+F2"), MenuAction::DebugStop).enabled(has_debug),
+            MenuEntry::cmd("Step Over", &sc("F10 / F8"), MenuAction::DebugNext).enabled(stopped),
+            MenuEntry::cmd("Step Into", &sc("F11 / F7"), MenuAction::DebugStepIn).enabled(stopped),
+            MenuEntry::cmd("Step Out", &sc("Shift+F11 / Shift+F8"), MenuAction::DebugStepOut).enabled(stopped),
             MenuEntry::cmd("Open debug window", "", MenuAction::OpenDebugWindow),
-            MenuEntry::cmd("Open external terminal", "", MenuAction::OpenExternalTerminal),
+            MenuEntry::cmd("Open external terminal", &sc("Ctrl+` / Alt+F12"), MenuAction::OpenExternalTerminal),
             MenuEntry::sep(),
             MenuEntry::cmd("Problems…", &sc("Ctrl+Shift+M"), MenuAction::OpenProblems),
             MenuEntry::cmd("Events & output…", "", MenuAction::OpenEventsOutput),
         ],
         Menu::Help => vec![
+            MenuEntry::cmd("Documentation", "", MenuAction::HelpDocs),
+            MenuEntry::sep(),
             MenuEntry::cmd("Host, balance & session…", "", MenuAction::HostStatus),
             MenuEntry::sep(),
             MenuEntry::cmd("GitHub repository", "", MenuAction::GitHubRepo),
@@ -244,12 +253,16 @@ pub fn draw_popup(app: &mut NativeApp, ctx: &egui::Context, bar_rect: Rect) {
                     }
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), egui::Sense::click());
                     let hover = e.enabled && resp.hovered();
-                    if hover {
-                        ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), pal.selected);
+                    let pressed = e.enabled && resp.is_pointer_button_down_on();
+                    if hover || pressed {
+                        // Hover previews selection; holding the pointer down steps up to the
+                        // stronger primary tint. Disabled rows never highlight or get a hand.
+                        let bg = if pressed { pal.primary_soft_2 } else { pal.selected };
+                        ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), bg);
                     }
                     let fg = if !e.enabled {
                         pal.muted
-                    } else if hover {
+                    } else if hover || pressed {
                         pal.primary_ink
                     } else {
                         pal.text
@@ -258,7 +271,7 @@ pub fn draw_popup(app: &mut NativeApp, ctx: &egui::Context, bar_rect: Rect) {
                     if !e.shortcut.is_empty() {
                         ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, e.shortcut.clone(), sfont.clone(), pal.muted);
                     }
-                    if hover {
+                    if hover || pressed {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
                     if resp.clicked() && e.enabled {
@@ -398,6 +411,7 @@ pub fn execute(app: &mut NativeApp, action: MenuAction, ctx: &egui::Context) {
         MenuAction::OpenExternalTerminal => app.open_external_terminal(),
         MenuAction::OpenProblems => open_dialog(app, ctx, Dialog::Problems, ActivityTab::Problems),
         MenuAction::OpenEventsOutput => open_dialog(app, ctx, Dialog::EventsOutput, ActivityTab::Events),
+        MenuAction::HelpDocs => crate::ui::help::open(ctx),
         MenuAction::HostStatus => open_dialog(app, ctx, Dialog::HostStatus, ActivityTab::Problems),
         MenuAction::GitHubRepo => {
             if let Err(e) = open_url("https://github.com/JiuQing1134/tea") {
@@ -468,7 +482,7 @@ mod tests {
         assert!(!run.iter().find(|e| e.action == Some(MenuAction::DebugNext)).unwrap().enabled);
 
         let help = entries(&mc, Menu::Help);
-        for a in [MenuAction::HostStatus, MenuAction::GitHubRepo, MenuAction::About] {
+        for a in [MenuAction::HelpDocs, MenuAction::HostStatus, MenuAction::GitHubRepo, MenuAction::About] {
             assert!(help.iter().any(|e| e.action == Some(a)), "missing {a:?}");
         }
 
@@ -482,6 +496,56 @@ mod tests {
 
         for m in TOP_LEVEL {
             assert!(entries(&mc, m).iter().any(|e| !e.separator && e.action.is_some()), "empty menu {m:?}");
+        }
+    }
+
+    /// Shortcut labels shown in the menus must mirror the bindings implemented in
+    /// `ui::handle_shortcuts` (VS Code primary, RustRover aliases second; no labels for
+    /// unbound commands such as Test).
+    #[test]
+    fn menu_shortcuts_match_global_bindings() {
+        let mc = MenuCtx::default();
+        let label = |menu: Menu, action: MenuAction| -> String {
+            entries(&mc, menu).into_iter().find(|e| e.action == Some(action)).unwrap_or_else(|| panic!("missing {action:?} in {menu:?}")).shortcut
+        };
+
+        // File
+        assert_eq!(label(Menu::File, MenuAction::NewChat), sc("Ctrl+N"));
+        assert_eq!(label(Menu::File, MenuAction::Save), sc("Ctrl+S"));
+        assert_eq!(label(Menu::File, MenuAction::CloseTab), sc("Ctrl+W"));
+        assert_eq!(label(Menu::File, MenuAction::Settings), sc("Ctrl+,"));
+        for a in [MenuAction::OpenWorkspace, MenuAction::SessionDefaults, MenuAction::WorkspaceTrust, MenuAction::Quit] {
+            assert_eq!(label(Menu::File, a), "", "{a:?} has no shortcut");
+        }
+
+        // Edit: Undo/Redo stay native TextEdit keys; Redo lists both VS Code (Ctrl+Y) and
+        // JetBrains / VS Code-on-mac style (Ctrl+Shift+Z).
+        assert_eq!(label(Menu::Edit, MenuAction::Undo), sc("Ctrl+Z"));
+        assert_eq!(label(Menu::Edit, MenuAction::Redo), sc("Ctrl+Y / Ctrl+Shift+Z"));
+        assert_eq!(label(Menu::Edit, MenuAction::Cut), sc("Ctrl+X"));
+        assert_eq!(label(Menu::Edit, MenuAction::Copy), sc("Ctrl+C"));
+        assert_eq!(label(Menu::Edit, MenuAction::Paste), sc("Ctrl+V"));
+        assert_eq!(label(Menu::Edit, MenuAction::SelectAll), sc("Ctrl+A"));
+        assert_eq!(label(Menu::Edit, MenuAction::FindInFiles), sc("Ctrl+Shift+F"));
+
+        // Run: Compile/Run and both debug key sets; Test intentionally shows none.
+        assert_eq!(label(Menu::Run, MenuAction::Build), sc("Ctrl+Shift+B / Ctrl+F9"));
+        assert_eq!(label(Menu::Run, MenuAction::Run), sc("Shift+F10"));
+        assert_eq!(label(Menu::Run, MenuAction::Test), "");
+        assert_eq!(label(Menu::Run, MenuAction::DebugStart), sc("F5 / F9"));
+        assert_eq!(label(Menu::Run, MenuAction::DebugStop), sc("Shift+F5 / Ctrl+F2"));
+        assert_eq!(label(Menu::Run, MenuAction::DebugNext), sc("F10 / F8"));
+        assert_eq!(label(Menu::Run, MenuAction::DebugStepIn), sc("F11 / F7"));
+        assert_eq!(label(Menu::Run, MenuAction::DebugStepOut), sc("Shift+F11 / Shift+F8"));
+        assert_eq!(label(Menu::Run, MenuAction::OpenExternalTerminal), sc("Ctrl+` / Alt+F12"));
+        assert_eq!(label(Menu::Run, MenuAction::OpenProblems), sc("Ctrl+Shift+M"));
+        for a in [MenuAction::OpenDebugWindow, MenuAction::OpenEventsOutput] {
+            assert_eq!(label(Menu::Run, a), "", "{a:?} has no shortcut");
+        }
+
+        // Help has no shortcuts.
+        for a in [MenuAction::HelpDocs, MenuAction::HostStatus, MenuAction::GitHubRepo, MenuAction::About] {
+            assert_eq!(label(Menu::Help, a), "", "{a:?} has no shortcut");
         }
     }
 }

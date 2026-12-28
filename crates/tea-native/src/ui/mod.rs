@@ -9,6 +9,7 @@
 pub mod chat;
 pub mod debug;
 pub mod editor;
+pub mod help;
 pub mod markdown;
 pub mod menu;
 pub mod overlays;
@@ -49,6 +50,47 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 pub fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Darken or lighten a filled colour by mixing it toward black (light themes) or white
+/// (dark themes) — the hover / pressed step for already-filled controls. Alpha is kept.
+pub fn deepen(c: Color32, pal: &Palette, t: f32) -> Color32 {
+    let target = if pal.dark { Color32::WHITE } else { Color32::BLACK };
+    let m = mix(Color32::from_rgb(c.r(), c.g(), c.b()), target, t);
+    Color32::from_rgba_unmultiplied(m.r(), m.g(), m.b(), c.a())
+}
+
+// ------------------------------------------------------------------ interaction state colours
+//
+// Tea's surfaces are flat (no shadows on controls), so every control shows interaction with
+// palette-aware colour steps:
+//   * transparent controls / list rows: hover previews selection with `pal.selected`, and
+//     holding the pointer down steps up to the primary tint `pal.primary_soft_2`;
+//   * opaque text buttons: hover deepens the fill ~10–12% (toward black on light themes,
+//     toward white on dark themes) and pressed deepens it again (~24–26%); tinted buttons
+//     step to `pal.primary_soft_2` and flash solid accent while pressed;
+//   * title-bar chrome uses `pal.titlebar_hover`, deepened when pressed;
+//   * icon buttons and text buttons get a pointing-hand cursor while hovered/pressed.
+// Every primary click additionally plays the short global ripple in `paint_click_feedback`.
+
+/// Show the pointing-hand cursor while a clickable `resp` is hovered or held down.
+pub fn hand_cursor(ui: &Ui, resp: &Response) {
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+}
+
+/// Background fill for a clickable row / list item (transparent when idle).
+/// Selected and hovered rows share the `pal.selected` tint — hovering reads as a
+/// pre-selection — and the row steps up to `pal.primary_soft_2` while pressed.
+pub fn row_fill(pal: &Palette, resp: &Response, selected: bool) -> Color32 {
+    if resp.is_pointer_button_down_on() {
+        pal.primary_soft_2
+    } else if selected || resp.hovered() {
+        pal.selected
+    } else {
+        Color32::TRANSPARENT
+    }
 }
 
 /// The app's standard single-line text field: 28 px tall (same as `text_button`), 8/5 px
@@ -104,23 +146,29 @@ pub fn paint_icon_button(ui: &Ui, pal: &Palette, rect: Rect, resp: &Response, ic
 /// `paint_icon_button` with the glyph rotated `angle` radians clockwise around its centre.
 fn paint_icon_button_rotated(ui: &Ui, pal: &Palette, rect: Rect, resp: &Response, icon: Icon, active: bool, label: &str, angle: f32) {
     accessible_button(resp, if label.is_empty() { "Button" } else { label });
-    let bg = if active {
+    let pressed = resp.is_pointer_button_down_on();
+    let hovered = resp.hovered();
+    let bg = if pressed {
+        // Pressed: one step stronger than the hover/active `selected` tint.
+        pal.primary_soft_2
+    } else if active || hovered {
         pal.selected
-    } else if resp.hovered() {
-        pal.surface_3
     } else {
         Color32::TRANSPARENT
     };
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, CornerRadius::same(R_SM), bg);
     }
-    let col = if active {
+    let col = if pressed || active {
         pal.primary_ink
-    } else if resp.hovered() {
+    } else if hovered {
         pal.text
     } else {
         pal.text_2
     };
+    if hovered || pressed {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     let sz = (rect.width() * 0.62).round().clamp(13.0, 20.0);
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(sz));
     if angle == 0.0 {
@@ -177,7 +225,7 @@ pub fn accessible_button(response: &Response, label: impl Into<String>) {
     response.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone()));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Btn {
     Primary,
     Soft,
@@ -185,6 +233,14 @@ pub enum Btn {
     Danger,
     DangerGhost,
     Subtle,
+}
+
+/// Interaction state of a [`Btn`]: idle, hovered (pointer over) or pressed (pointer held).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BtnState {
+    Idle,
+    Hover,
+    Pressed,
 }
 
 pub fn btn_colors(pal: &Palette, kind: Btn) -> (Color32, Color32, Color32) {
@@ -198,12 +254,125 @@ pub fn btn_colors(pal: &Palette, kind: Btn) -> (Color32, Color32, Color32) {
     }
 }
 
-/// A compact styled text button (12.5px, 8px corner radius).
-pub fn text_button(ui: &mut Ui, pal: &Palette, label: &str, kind: Btn, enabled: bool) -> Response {
+/// `(fill, fg, border)` of a [`Btn`] for one interaction state.
+///
+/// - `Primary` / `Danger` (solid accent): the fill deepens 12% on hover and 26% while
+///   pressed (`Primary` always mixes toward black, so its white label stays >= 4.5:1 even on
+///   dark themes; `Danger` deepens toward white on dark themes where its label is dark).
+/// - `Soft` / `DangerGhost` (tinted): hover steps to the stronger tint (`primary_soft_2` /
+///   a deepened `danger_soft`, accent border, brighter accent text) and pressed flashes the
+///   solid accent fill with the accent's own foreground colour.
+/// - `Ghost` / `Subtle`: hover fills with `pal.surface_3` and brightens the label to
+///   `pal.text`; pressed deepens that fill one more step.
+pub fn btn_colors_for(pal: &Palette, kind: Btn, state: BtnState) -> (Color32, Color32, Color32) {
     let (fill, fg, border) = btn_colors(pal, kind);
-    let text = RichText::new(label).size(12.5).color(if enabled { fg } else { pal.muted });
-    let btn = egui::Button::new(text).fill(fill).stroke(Stroke::new(1.0_f32, border)).corner_radius(CornerRadius::same(R_SM)).min_size(vec2(0.0, 28.0));
-    ui.add_enabled(enabled, btn)
+    match state {
+        BtnState::Idle => (fill, fg, border),
+        BtnState::Hover => match kind {
+            Btn::Primary => {
+                let c = mix(pal.primary, Color32::BLACK, 0.12);
+                (c, fg, c)
+            }
+            Btn::Soft => (pal.primary_soft_2, pal.primary_ink, pal.primary),
+            Btn::Ghost => (pal.surface_3, pal.text, pal.border_strong),
+            Btn::Danger => {
+                let c = deepen(pal.danger, pal, 0.12);
+                (c, fg, c)
+            }
+            Btn::DangerGhost => (deepen(pal.danger_soft, pal, 0.10), deepen(pal.danger, pal, 0.15), pal.danger),
+            Btn::Subtle => (pal.surface_3, pal.text, Color32::TRANSPARENT),
+        },
+        BtnState::Pressed => match kind {
+            Btn::Primary => {
+                let c = mix(pal.primary, Color32::BLACK, 0.26);
+                (c, fg, c)
+            }
+            Btn::Soft => (pal.primary, Color32::WHITE, pal.primary),
+            Btn::Ghost => (deepen(pal.surface_3, pal, 0.12), pal.text, pal.border_strong),
+            Btn::Danger => {
+                let c = deepen(pal.danger, pal, 0.24);
+                (c, fg, c)
+            }
+            Btn::DangerGhost => (pal.danger, if pal.dark { pal.canvas } else { Color32::WHITE }, pal.danger),
+            Btn::Subtle => (deepen(pal.surface_3, pal, 0.12), pal.text, Color32::TRANSPARENT),
+        },
+    }
+}
+
+/// `[idle, hover, pressed]` colour triples for a [`Btn`].
+pub fn btn_state_colors(pal: &Palette, kind: Btn) -> [(Color32, Color32, Color32); 3] {
+    [btn_colors_for(pal, kind, BtnState::Idle), btn_colors_for(pal, kind, BtnState::Hover), btn_colors_for(pal, kind, BtnState::Pressed)]
+}
+
+/// `[idle, hover, pressed]` colour triples for a transparent text row rendered with an
+/// `egui::Button` (menu / session-menu entries, recent workspaces, call-stack frames, the
+/// model chip): hover previews selection with `pal.selected` + `pal.text` and pressed steps
+/// up to `pal.primary_soft_2`.
+pub fn row_button_states(pal: &Palette, idle_fg: Color32) -> [(Color32, Color32, Color32); 3] {
+    [
+        (Color32::TRANSPARENT, idle_fg, Color32::TRANSPARENT),
+        (pal.selected, pal.text, Color32::TRANSPARENT),
+        (pal.primary_soft_2, pal.text, Color32::TRANSPARENT),
+    ]
+}
+
+/// Add an `egui::Button` with explicit idle / hover / pressed visuals.
+///
+/// `egui::Button::fill` / `.stroke` override egui's hover and pressed feedback, so
+/// state-aware buttons style egui's inactive / hovered / active widget visuals for the
+/// duration of `add` instead, then restore the previous style. Hovered buttons expand by
+/// egui's usual 1 px and pressed buttons snap back to the exact rect. The button label must
+/// be a `RichText` with no explicit colour so its text follows the per-state foreground.
+/// Disabled buttons keep the idle fill with `disabled_fg` text (plus egui's disabled fade)
+/// and never show hover / pressed styling or the pointing-hand cursor.
+pub fn state_button(
+    ui: &mut Ui,
+    enabled: bool,
+    disabled_fg: Color32,
+    states: [(Color32, Color32, Color32); 3],
+    add: impl FnOnce(&mut Ui) -> Response,
+) -> Response {
+    let old_style = ui.style().clone();
+    {
+        let v = &mut ui.style_mut().visuals;
+        // A colourless RichText resolves to PLACEHOLDER only when override_text_color is
+        // unset; Button then tints it with the interaction state's fg via its fallback colour.
+        v.override_text_color = None;
+        let [(f0, g0, b0), (f1, g1, b1), (f2, g2, b2)] = states;
+        let w = &mut v.widgets;
+        w.inactive.weak_bg_fill = f0;
+        w.inactive.bg_fill = f0;
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, b0);
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, if enabled { g0 } else { disabled_fg });
+        w.inactive.expansion = 0.0;
+        w.hovered.weak_bg_fill = f1;
+        w.hovered.bg_fill = f1;
+        w.hovered.bg_stroke = Stroke::new(1.0_f32, b1);
+        w.hovered.fg_stroke = Stroke::new(1.0_f32, g1);
+        w.hovered.expansion = if enabled { 1.0 } else { 0.0 };
+        w.active.weak_bg_fill = f2;
+        w.active.bg_fill = f2;
+        w.active.bg_stroke = Stroke::new(1.0_f32, b2);
+        w.active.fg_stroke = Stroke::new(1.0_f32, g2);
+        w.active.expansion = 0.0;
+    }
+    let resp = add(ui);
+    ui.set_style(old_style);
+    if enabled {
+        hand_cursor(ui, &resp);
+    }
+    resp
+}
+
+/// A compact styled text button (12.5px, 8px corner radius, 28px min height) with visible
+/// hover / pressed colour states (see [`btn_colors_for`]) and a pointing-hand cursor.
+pub fn text_button(ui: &mut Ui, pal: &Palette, label: &str, kind: Btn, enabled: bool) -> Response {
+    let states = btn_state_colors(pal, kind);
+    let text = RichText::new(label).size(12.5);
+    state_button(ui, enabled, pal.muted, states, |ui| {
+        let btn = egui::Button::new(text).corner_radius(CornerRadius::same(R_SM)).min_size(vec2(0.0, 28.0));
+        ui.add_enabled(enabled, btn)
+    })
 }
 
 pub fn pill(ui: &mut Ui, _pal: &Palette, text: &str, fg: Color32, bg: Color32, border: Color32) -> Response {
@@ -263,15 +432,96 @@ pub fn short_id(id: &str, n: usize) -> String {
     id.chars().take(n).collect()
 }
 
+// ------------------------------------------------------------------ global click feedback
+
+/// Duration (seconds) of the click-feedback ripple.
+pub const CLICK_RIPPLE_SECS: f64 = 0.18;
+/// Start / end radius (px) of the expanding ripple ring.
+const CLICK_RIPPLE_R0: f32 = 9.0;
+const CLICK_RIPPLE_R1: f32 = 24.0;
+/// Alpha (0–255) of the ring at the moment of the click; fades to 0 by the end.
+const CLICK_RIPPLE_ALPHA: f32 = 88.0;
+
+/// Temp-data key holding the active ripple's `(start_time_secs, screen_pos)`.
+fn click_ripple_id() -> egui::Id {
+    egui::Id::new("tea-click-ripple")
+}
+
+/// Layer the ripple paints on: top-most `Order::Tooltip` layer, paint-only (it registers no
+/// widgets, takes no focus and never intercepts pointer events).
+fn click_ripple_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tea-click-ripple-layer"))
+}
+
+/// Envelope of the click ripple at `elapsed` seconds since the primary click: `Some((radius,
+/// alpha))` while animating, `None` once it has finished. Pure — unit tests cover the
+/// curve without a window. Ease-out cubic expansion, quadratic fade.
+pub fn click_ripple_frame(elapsed: f64) -> Option<(f32, u8)> {
+    if !(0.0..CLICK_RIPPLE_SECS).contains(&elapsed) {
+        return None;
+    }
+    let p = (elapsed / CLICK_RIPPLE_SECS) as f32;
+    let eased = 1.0 - (1.0 - p).powi(3);
+    let radius = CLICK_RIPPLE_R0 + (CLICK_RIPPLE_R1 - CLICK_RIPPLE_R0) * eased;
+    let a = (CLICK_RIPPLE_ALPHA * (1.0 - p).powi(2)).round().clamp(0.0, 255.0) as u8;
+    Some((radius, a))
+}
+
+/// Global click animation: every primary click (mouse, touch or keyboard-activated button
+/// produced by the OS as a click) drops a brief primary-tinted ripple at the pointer.
+///
+/// 1. On `pointer.primary_clicked()` the click position + frame time are stored in ctx temp
+///    data (`click_ripple_id`).
+/// 2. Over the next [`CLICK_RIPPLE_SECS`] (~180 ms) a soft filled disc plus a 1.6 px ring
+///    expand from 9 px to 24 px (ease-out cubic) while the alpha fades 88 → 0.
+/// 3. While animating, `request_repaint()` keeps frames coming even when the app is idle;
+///    once finished the temp state is removed.
+///
+/// Called once at the very end of [`draw`] so the ripple paints above the main window,
+/// floating sheets, dialogs, popups and menus. It works for custom-painted controls and
+/// standard egui widgets alike (SelectableLabel, ComboBox, Checkbox, DragValue, TextEdit…).
+pub fn paint_click_feedback(ctx: &egui::Context, pal: &Palette) {
+    let id = click_ripple_id();
+    let now = ctx.input(|i| i.time);
+    let clicked = ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
+    if let Some(pos) = clicked {
+        ctx.data_mut(|d| d.insert_temp(id, (now, pos)));
+    }
+    let Some((start, pos)) = ctx.data(|d| d.get_temp::<(f64, egui::Pos2)>(id)) else { return };
+    let elapsed = now - start;
+    match click_ripple_frame(elapsed) {
+        Some((radius, a)) => {
+            let layer = click_ripple_layer();
+            ctx.move_to_top(layer);
+            let painter = ctx.layer_painter(layer);
+            let c = pal.primary;
+            // Soft filled disc + crisp ring: stays visible on light, cream, green and black.
+            painter.circle_filled(pos, radius, alpha(c, ((a as f32) * 0.40).round() as u8));
+            painter.circle_stroke(pos, radius, Stroke::new(1.6_f32, alpha(c, a)));
+            ctx.request_repaint();
+        }
+        None => {
+            if !elapsed.is_nan() && (elapsed >= CLICK_RIPPLE_SECS || elapsed < 0.0) {
+                ctx.data_mut(|d| d.remove::<(f64, egui::Pos2)>(id));
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ top-level frame
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     // Before this frame draws/raises any window: on a pointer press remember whether the
-    // settings sheet was in front. Pressing anything in the main window raises the main
-    // window, so the rail gear must know the pre-press order to decide between closing
-    // settings (it was already in front) and bringing it back to the front.
+    // settings window was in front. On desktop settings is its own OS window: clicking the
+    // main window puts main in front (and takes OS focus), so the rail gear must know the
+    // pre-press front state to decide between closing settings (it was already in front)
+    // and bringing it back to the front. In the embedded fallback (headless tests / backends
+    // without viewports) the same question is answered from the in-window layer stack.
     if ctx.input(|i| i.pointer.any_pressed()) {
-        app.settings_front_on_press = app.settings_open && overlays::window_is_front(app, ctx, "settings");
+        app.settings_front_on_press = app.settings_open && settings_is_front(app, ctx);
+        if !ctx.embed_viewports() {
+            app.settings_window_front = false;
+        }
     }
     // Used to decide whether a click this frame lands outside an already-open title-bar menu.
     let menu_was_open = app.menu_open.is_some();
@@ -329,8 +579,6 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
         }
     }
     app.pump();
-    // Enforce the per-turn wall-clock limit (cancels a running turn when exceeded).
-    app.check_turn_timeout(ctx);
     // Debug (DAP) worker snapshot: repaint while a launch/continue is pending.
     if app.poll_debug() {
         ctx.request_repaint_after(Duration::from_millis(80));
@@ -361,10 +609,12 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 
     let pal = app.theme.palette();
     // The main desktop surface is itself a reorderable window (`Order::Middle`), just like
-    // the settings sheet and the floating dialogs: clicking any visible part of the main UI
-    // raises it above the floating windows (which stay open underneath), and clicking a
-    // floating window (or opening/focusing it from an entry point) raises that window back
-    // above the main surface.
+    // the floating dialogs: clicking any visible part of the main UI raises it above the
+    // floating windows (which stay open underneath), and clicking a floating window (or
+    // opening/focusing it from an entry point) raises that window back above the main
+    // surface. On desktop Settings is its own top-level OS window (see `settings::draw`),
+    // so the OS window manager orders main and Settings; the embedded fallback still draws
+    // Settings as an in-main `Order::Middle` layer.
     let screen = ctx.content_rect();
     let full = Rect::from_min_size(screen.min, screen.size());
     egui::Area::new(egui::Id::new("main-window")).order(egui::Order::Middle).fixed_pos(screen.min).movable(false).constrain(false).show(ctx, |ui| {
@@ -403,8 +653,14 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
         }
     }
 
+    // Dialogs opened from the settings OS window (prompt editor, Sources, catalog detail, …)
+    // live in the main window's layer stack; raise them here, in the main viewport pass.
+    for id in overlays::take_pending_raises(ctx) {
+        ctx.move_to_top(overlays::window_layer_id(&id));
+    }
     overlays::draw(app, ctx);
     settings::draw(app, ctx);
+    help::draw(app, ctx);
     overlays::draw_approval_modal(app, ctx);
     window_edges(ctx);
 
@@ -438,8 +694,137 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
             }
         }
     }
+
+    // Click feedback is painted last so it floats above the main window, floating sheets,
+    // dialogs, popups and menus (see `paint_click_feedback`).
+    paint_click_feedback(ctx, pal);
 }
 
+/// Boolean snapshot of the global shortcuts whose key events were consumed this frame
+/// (see [`take_hotkeys`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Hotkeys {
+    quick_open: bool,        // Ctrl+P
+    quick_symbol: bool,      // Ctrl+Shift+O
+    find_in_files: bool,     // Ctrl+Shift+F
+    problems: bool,          // Ctrl+Shift+M
+    save: bool,              // Ctrl+S
+    new_chat: bool,          // Ctrl+N
+    close_tab: bool,         // Ctrl+W
+    next_tab: bool,          // Ctrl+Tab
+    prev_tab: bool,          // Ctrl+Shift+Tab
+    toggle_sidebar: bool,    // Ctrl+B
+    open_files: bool,        // Ctrl+Shift+E / Alt+1
+    external_terminal: bool, // Ctrl+` / Alt+F12
+    settings: bool,          // Ctrl+, / Ctrl+Alt+S
+    build: bool,             // Ctrl+Shift+B / Ctrl+F9
+    run: bool,               // Shift+F10
+    dbg_continue: bool,      // F5 / F9
+    dbg_stop: bool,          // Shift+F5 / Ctrl+F2
+    dbg_next: bool,          // F10 / F8
+    dbg_step_in: bool,       // F11 / F7
+    dbg_step_out: bool,      // Shift+F11 / Shift+F8
+    escape: bool,            // Esc (unless the search box owns it)
+}
+
+/// Remove and report `Key` press events whose modifiers match `wanted` **exactly**
+/// (Shift/Alt must match too; `Modifiers::COMMAND` still means Ctrl on Windows/Linux and
+/// Cmd on macOS). egui's own `InputState::consume_key` uses `matches_logically`, which
+/// ignores extra Shift/Alt — with it plain `F5` would swallow `Shift+F5` and `Ctrl+B`
+/// would swallow `Ctrl+Shift+B`, so every Tea binding goes through this exact matcher.
+fn consume_key_exact(events: &mut Vec<egui::Event>, wanted: Modifiers, key: Key) -> bool {
+    let mut hit = false;
+    events.retain(|ev| {
+        let matched = matches!(
+            ev,
+            egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && m.matches_exact(wanted)
+        );
+        hit |= matched;
+        !matched
+    });
+    hit
+}
+
+/// Consume this frame's global shortcut key events from `events` and report which were
+/// pressed. Pure over the event queue so unit tests can exercise the whole mapping
+/// without a window. Modifiers are exact: `Ctrl+B`/`Ctrl+Shift+B`, `F5`/`Shift+F5`,
+/// `F10`/`Shift+F10`, `Ctrl+Tab`/`Ctrl+Shift+Tab`, etc. never trigger each other.
+fn take_hotkeys(events: &mut Vec<egui::Event>, escape_allowed: bool) -> Hotkeys {
+    let cmd = Modifiers::COMMAND;
+    let shift = Modifiers::SHIFT;
+    let alt = Modifiers::ALT;
+    let cmd_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    let cmd_alt = Modifiers::COMMAND.plus(Modifiers::ALT);
+    // Alt+1 also reaches egui as a modifier-less `Event::Text` (Windows delivers the combo
+    // as WM_SYSKEYDOWN + WM_SYSCHAR, and egui-winit only suppresses text for Ctrl/Cmd).
+    // Drop that frame's text events so the Files-view shortcut never types into a field.
+    let open_files_alt = consume_key_exact(events, alt, Key::Num1);
+    if open_files_alt {
+        events.retain(|ev| !matches!(ev, egui::Event::Text(_)));
+    }
+    Hotkeys {
+        quick_open: consume_key_exact(events, cmd, Key::P),
+        quick_symbol: consume_key_exact(events, cmd_shift, Key::O),
+        find_in_files: consume_key_exact(events, cmd_shift, Key::F),
+        problems: consume_key_exact(events, cmd_shift, Key::M),
+        save: consume_key_exact(events, cmd, Key::S),
+        new_chat: consume_key_exact(events, cmd, Key::N),
+        close_tab: consume_key_exact(events, cmd, Key::W),
+        // Ctrl+Tab / Ctrl+Shift+Tab: VS Code binds the physical Ctrl+Tab on every OS (on
+        // macOS Cmd+Tab belongs to the OS app switcher), so also accept the bare-CTRL shape.
+        next_tab: consume_key_exact(events, cmd, Key::Tab) || consume_key_exact(events, Modifiers::CTRL, Key::Tab),
+        prev_tab: consume_key_exact(events, cmd_shift, Key::Tab) || consume_key_exact(events, Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Tab),
+        toggle_sidebar: consume_key_exact(events, cmd, Key::B),
+        open_files: consume_key_exact(events, cmd_shift, Key::E) || open_files_alt,
+        external_terminal: consume_key_exact(events, cmd, Key::Backtick) || consume_key_exact(events, alt, Key::F12),
+        settings: consume_key_exact(events, cmd, Key::Comma) || consume_key_exact(events, cmd_alt, Key::S),
+        build: consume_key_exact(events, cmd_shift, Key::B) || consume_key_exact(events, cmd, Key::F9),
+        run: consume_key_exact(events, shift, Key::F10),
+        // Debug: VS Code F-keys and the RustRover (JetBrains) aliases feed the same
+        // start/stop/step state machine (`debug_shortcut`).
+        dbg_continue: consume_key_exact(events, Modifiers::NONE, Key::F5) || consume_key_exact(events, Modifiers::NONE, Key::F9),
+        dbg_stop: consume_key_exact(events, shift, Key::F5) || consume_key_exact(events, cmd, Key::F2),
+        dbg_next: consume_key_exact(events, Modifiers::NONE, Key::F10) || consume_key_exact(events, Modifiers::NONE, Key::F8),
+        dbg_step_in: consume_key_exact(events, Modifiers::NONE, Key::F11) || consume_key_exact(events, Modifiers::NONE, Key::F7),
+        dbg_step_out: consume_key_exact(events, shift, Key::F11) || consume_key_exact(events, shift, Key::F8),
+        escape: escape_allowed && consume_key_exact(events, Modifiers::NONE, Key::Escape),
+    }
+}
+
+/// Global keyboard shortcuts: **VS Code defaults first, RustRover (JetBrains) aliases
+/// second — and only for features Tea actually has.** Keys for missing features are
+/// deliberately left unbound so they keep their native meaning (no Ctrl+F / Ctrl+H
+/// in-file find & replace, Ctrl+G go-to-line, Ctrl+Shift+P / Ctrl+Shift+A command palette
+/// or action search, Ctrl+D multi-cursor, Ctrl+/ comment, Alt+Enter quick fix, Shift+F6 /
+/// F2 rename, Ctrl+Space completion, Ctrl+Shift+K delete line, Ctrl+K chords).
+///
+/// | Keys | Action |
+/// |---|---|
+/// | Ctrl+P | Go to file (title-bar search, Files scope) |
+/// | Ctrl+Shift+O | Go to symbol |
+/// | Ctrl+Shift+F | Find in files (content search) |
+/// | Ctrl+Shift+M | Problems |
+/// | Ctrl+S | Save active file |
+/// | Ctrl+N | New chat |
+/// | Ctrl+W | Close active tab (never the chat/agent tab) |
+/// | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab (wraps) |
+/// | Ctrl+B | Toggle sidebar |
+/// | Ctrl+Shift+E / Alt+1 | Files view |
+/// | Ctrl+Backtick / Alt+F12 | External terminal |
+/// | Ctrl+, / Ctrl+Alt+S | Settings (toggle) |
+/// | Ctrl+Shift+B / Ctrl+F9 | Compile (project Build) |
+/// | Shift+F10 | Run (project Run) |
+/// | F5 / F9 | Start / continue debugging |
+/// | Shift+F5 / Ctrl+F2 | Stop debugging |
+/// | F10 / F8 | Step over |
+/// | F11 / F7 | Step into |
+/// | Shift+F11 / Shift+F8 | Step out |
+/// | Esc | Dismiss popup/dialog or stop the running turn |
+/// | Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z | Undo / redo — native egui `TextEdit`, never intercepted here |
+///
+/// Plain text-editing keys (Ctrl+C/V/X/A/Z/Y, Tab, Shift+Tab, typed characters) are never
+/// touched. Every shortcut except Esc is suspended while a blocking modal is open; the
+/// menu labels in `ui::menu::entries` mirror this table.
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     // Global shortcuts are suspended only while a blocking modal is open (the fail-closed
     // approval gate and the unsaved-close confirmation). Floating dialogs/editors/detail
@@ -448,28 +833,9 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     let search_focused = app.search.focused || app.search.box_id.map(|id| ctx.memory(|memory| memory.has_focus(id))).unwrap_or(false);
     // A focused search box owns Escape so Enter/Escape don't dismiss the
     // dropdown through two competing handlers. Open modals take precedence.
-    let consume_global_escape = !(search_focused && !modal_open);
-    let (quick, quick_sym, find_files, problems, save, side, term, escape, settings_key, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out) = ctx.input_mut(|i| {
-        (
-            i.consume_key(Modifiers::COMMAND, Key::P),
-            i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O),
-            i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F),
-            i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::M),
-            i.consume_key(Modifiers::COMMAND, Key::S),
-            i.consume_key(Modifiers::COMMAND, Key::B),
-            i.consume_key(Modifiers::COMMAND, Key::Backtick),
-            consume_global_escape && i.consume_key(Modifiers::NONE, Key::Escape),
-            i.consume_key(Modifiers::COMMAND, Key::Comma),
-            // Debug shortcuts: F5 start/continue, Shift+F5 stop, F10 next,
-            // F11 step in, Shift+F11 step out.
-            i.consume_key(Modifiers::NONE, Key::F5),
-            i.consume_key(Modifiers::SHIFT, Key::F5),
-            i.consume_key(Modifiers::NONE, Key::F10),
-            i.consume_key(Modifiers::NONE, Key::F11),
-            i.consume_key(Modifiers::SHIFT, Key::F11),
-        )
-    });
-    if escape {
+    let escape_allowed = !(search_focused && !modal_open);
+    let h = ctx.input_mut(|i| take_hotkeys(&mut i.events, escape_allowed));
+    if h.escape {
         if app.close_confirm.take().is_some() {
             // Cancel the unsaved-changes confirmation only.
         } else if app.task_diff.take().is_some() {
@@ -491,6 +857,9 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             // Close the open title-bar menu.
         } else if app.dialog.take().is_some() {
             // Close the active dialog (SessionDefaults / Trust / HostStatus / Problems / EventsOutput).
+        } else if crate::ui::help::is_open(ctx) {
+            // Close the Help documentation window.
+            crate::ui::help::close(ctx);
         } else if app.settings_open {
             app.settings_open = false;
         } else if app.model_popup || app.ws_popup || app.ctx_popup || app.subagent_popup || app.policy_popup || app.session_menu.is_some() {
@@ -512,25 +881,31 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     if modal_open {
         return;
     }
-    if settings_key {
-        if app.settings_open && overlays::window_is_front(app, ctx, "settings") {
-            app.settings_open = false;
-        } else {
-            if !app.settings_open {
-                app.settings_page = crate::app::SettingsPage::Appearance;
-            }
-            app.settings_open = true;
-            app.refresh_profiles();
-            app.refresh_trust();
-            overlays::raise_window(ctx, "settings");
+    // Ctrl+Tab / Ctrl+Shift+Tab: egui's focus manager scans the raw Tab event at frame
+    // start (before `handle_shortcuts`) and schedules a focus move; cancel it so the
+    // shortcut only cycles Tea tabs and never shifts widget focus.
+    if h.next_tab || h.prev_tab {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        cycle_tab(app, h.next_tab);
+    }
+    if h.new_chat {
+        app.new_chat();
+    }
+    if h.close_tab {
+        let id = app.active_tab.clone();
+        if id != "agent" && app.tabs.iter().any(|t| t.id == id) {
+            app.close_tab(&id);
         }
+    }
+    if h.settings {
+        toggle_settings(app, ctx);
     }
     // Ctrl+P (go to file), Ctrl+Shift+O (go to symbol) and Ctrl+Shift+F (find) all focus
     // the same command box but restrict its visible/navigable result scope.
-    if quick || quick_sym || find_files {
-        app.search.scope = if quick {
+    if h.quick_open || h.quick_symbol || h.find_in_files {
+        app.search.scope = if h.quick_open {
             crate::app::SearchScope::Files
-        } else if quick_sym {
+        } else if h.quick_symbol {
             crate::app::SearchScope::Symbols
         } else {
             crate::app::SearchScope::Content
@@ -539,26 +914,88 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         app.search.hide_dropdown = false;
         app.search.active = 0;
     }
-    if problems {
+    if h.problems {
         toggle_problems(app, ctx);
     }
-    if save {
+    if h.save {
         app.save_active_file();
     }
-    if side {
+    if h.toggle_sidebar {
         app.sidebar_open = !app.sidebar_open;
         app.save_settings();
     }
-    if term {
+    if h.open_files {
+        sidebar::select_view(app, crate::app::LeftView::Files, ctx);
+    }
+    if h.external_terminal {
         app.open_external_terminal();
     }
-    if dbg_f5 || dbg_stop || dbg_next || dbg_in || dbg_out {
-        debug_shortcut(app, dbg_f5, dbg_stop, dbg_next, dbg_in, dbg_out);
+    if h.build {
+        app.run_project_action(crate::app::ProjectAction::Build);
+    }
+    if h.run {
+        app.run_project_action(crate::app::ProjectAction::Run);
+    }
+    if h.dbg_continue || h.dbg_stop || h.dbg_next || h.dbg_step_in || h.dbg_step_out {
+        debug_shortcut(app, h.dbg_continue, h.dbg_stop, h.dbg_next, h.dbg_step_in, h.dbg_step_out);
     }
 }
 
-/// F5 / Shift+F5 / F10 / F11 / Shift+F11 — start/continue, stop, next, step
-/// in, step out. Keyed off the active debug session state. Shared with the Run menu.
+/// Ctrl+, / Ctrl+Alt+S: toggle the settings window; when it is already open but not in
+/// front, bring it to the front instead of closing it.
+fn toggle_settings(app: &mut NativeApp, ctx: &egui::Context) {
+    if app.settings_open && settings_is_front(app, ctx) {
+        app.settings_open = false;
+    } else {
+        if !app.settings_open {
+            app.settings_page = crate::app::SettingsPage::Appearance;
+            app.settings_window_pos = None;
+        }
+        app.settings_open = true;
+        app.refresh_profiles();
+        app.refresh_trust();
+        overlays::raise_window(ctx, "settings");
+    }
+}
+
+/// Is the settings window the front-most of the main/settings pair? On desktop the settings
+/// window is a separate top-level OS window, so its own focus/click state decides; in the
+/// embedded fallback settings is an in-main `Order::Middle` layer raised above the main
+/// surface, so the layer stack decides.
+fn settings_is_front(app: &NativeApp, ctx: &egui::Context) -> bool {
+    if ctx.embed_viewports() {
+        overlays::window_is_front(app, ctx, "settings")
+    } else {
+        app.settings_window_front
+    }
+}
+
+/// Index Ctrl+Tab (forward) / Ctrl+Shift+Tab (backward) lands on among `len` tabs, given
+/// the active tab's `current` index (`None` when the active id is stale); wraps around.
+/// `None` means "stay put" (fewer than two tabs).
+fn cycled_tab_index(len: usize, current: Option<usize>, forward: bool) -> Option<usize> {
+    if len <= 1 {
+        return None;
+    }
+    Some(match (current, forward) {
+        (Some(i), true) => (i + 1) % len,
+        (Some(i), false) => (i + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    })
+}
+
+/// Ctrl+Tab / Ctrl+Shift+Tab: switch `app.active_tab` to the next / previous tab.
+fn cycle_tab(app: &mut NativeApp, forward: bool) {
+    let cur = app.tabs.iter().position(|t| t.id == app.active_tab);
+    let Some(next) = cycled_tab_index(app.tabs.len(), cur, forward) else { return };
+    let id = app.tabs[next].id.clone();
+    app.set_active_tab(&id);
+}
+
+/// F5 / Shift+F5 / F10 / F11 / Shift+F11 (VS Code) and F9 / Ctrl+F2 / F8 / F7 / Shift+F8
+/// (RustRover aliases) — start/continue, stop, next, step in, step out. Keyed off the
+/// active debug session state. Shared with the Run menu.
 pub(crate) fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bool, step_in: bool, step_out: bool) {
     let state = app.debug_state.get("state").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
     let has = app.debug_state.get("active_id").and_then(|v| v.as_str()).is_some();
@@ -617,6 +1054,102 @@ pub fn toggle_problems(app: &mut NativeApp, ctx: &egui::Context) {
     }
 }
 
+// ------------------------------------------------------------------ sidebar sash (VS Code-style)
+//
+// VS Code's SplitView gives the sidebar view `snap: true`: dragging its sash (the seam
+// between the sidebar and the editor) right widens the sidebar, and dragging it far enough
+// left snaps the sidebar shut; the sash then sits on the activity bar's edge, and dragging
+// it right again pulls the sidebar back out (showing the last-opened view). The same gesture
+// works here, with the sash kept as a persistent ±4 px grab band at the sidebar boundary
+// (at the rail's right edge while collapsed) and a small three-dot grip painted on the seam.
+
+/// Sidebar width bounds (logical px): the narrowest expanded sidebar, the widest one
+/// (further capped by the window width in `draw_body`), and the width a double-click on the
+/// sash restores.
+const SIDE_MIN_W: f32 = 184.0;
+/// The sidebar can grow far past the old 360 px cap — up to 75% of the body width while
+/// always leaving at least this much room for the main chat/editor column. This lets the
+/// sash be dragged past the middle of the window (user request) while keeping the main
+/// pane usable.
+const MAIN_MIN_W: f32 = 320.0;
+
+/// Maximum sidebar width for a body of `avail` points beside the activity rail.
+fn sidebar_max_width(avail: f32, rail_w: f32) -> f32 {
+    let by_main = (avail - rail_w - MAIN_MIN_W).max(SIDE_MIN_W);
+    let by_share = (avail * 0.75).max(SIDE_MIN_W);
+    by_main.min(by_share).max(SIDE_MIN_W)
+}
+const SIDE_DEFAULT_W: f32 = 240.0;
+/// Pointer distance (px from the activity rail's right edge, i.e. the sidebar's left edge)
+/// below which dragging an open sidebar's sash snaps the sidebar shut.
+const SIDE_COLLAPSE_AT: f32 = 120.0;
+/// Pointer distance past the rail's right edge a collapsed sidebar's sash must be dragged
+/// before the sidebar pulls back open (at `SIDE_MIN_W`, showing the last-opened view).
+const SIDE_OPEN_DRAG_AT: f32 = 24.0;
+/// Press positions at or beyond this distance from the rail's right edge belong to the sash
+/// of an open sidebar (which sits `SIDE_MIN_W` or more px from the rail); closer ones are
+/// the collapsed sash parked on the rail edge. Picks the drag threshold once per drag.
+const SIDE_OPEN_ORIGIN_AT: f32 = SIDE_MIN_W / 2.0;
+/// Half-width of the sash's invisible grab band around the seam, and the vertical pitch
+/// (px) between the three grip dots painted on the seam.
+const SASH_GRAB_HALF: f32 = 4.0;
+const SASH_GRIP_PITCH: f32 = 4.0;
+
+/// Whether the current sash drag began with the sidebar open. egui keeps the pointer's
+/// `press_origin` fixed for the whole drag: an open sidebar's sash sits `SIDE_MIN_W` (184)
+/// or more px right of the rail edge, while the collapsed sash is parked on the rail edge
+/// (0 ± 4 px), so [`SIDE_OPEN_ORIGIN_AT`] (92 px) separates the two cleanly even after the
+/// sidebar has collapsed or re-opened mid-drag. Falls back to the live state when egui has
+/// no press origin.
+fn sash_drag_started_open(press_dx_from_rail: Option<f32>, fallback_open: bool) -> bool {
+    press_dx_from_rail.map_or(fallback_open, |dx| dx >= SIDE_OPEN_ORIGIN_AT)
+}
+
+/// Next `(open, width)` of the sidebar for an in-flight sash drag.
+///
+/// `intended` is the pointer's distance from the sidebar's left edge (the rail's right
+/// edge) and `width` the current width — when the result is collapsed, `width` is returned
+/// untouched so the last expanded width survives for the rail icon, Ctrl+B, a double-click
+/// or the next pull out from the rail edge. One drag keeps the threshold it started with:
+/// a drag that began with the sidebar open snaps it shut below [`SIDE_COLLAPSE_AT`] (and
+/// re-opens it once the pointer crosses back over that threshold), while a drag that began
+/// with it collapsed pulls it open past [`SIDE_OPEN_DRAG_AT`]. Mixing the two thresholds
+/// inside one drag would make the sidebar oscillate while the pointer rests between them.
+/// Whenever the sidebar is open its width is clamped to `min_w..=max_w`, so a pull-out
+/// opens at `min_w` and widens only once the pointer passes `min_w`.
+fn sash_drag_state(started_open: bool, width: f32, intended: f32, min_w: f32, max_w: f32) -> (bool, f32) {
+    let max_w = max_w.max(min_w);
+    let open = if started_open { intended >= SIDE_COLLAPSE_AT } else { intended > SIDE_OPEN_DRAG_AT };
+    if open {
+        (true, intended.clamp(min_w, max_w))
+    } else {
+        (false, width)
+    }
+}
+
+/// Paint the sidebar sash in VS Code style. The 1 px hairline seam is already drawn by the
+/// rail (collapsed, on the rail's right edge) and by the sidebar's right border (open); on
+/// top of it this adds the grip: three small vertical dots at the vertical middle of
+/// `body`, shown in both states so the seam reads as draggable. While hovered, pressed or
+/// dragged (`hot`) the seam strengthens to a 2 px `pal.primary` bar and the dots are punched
+/// out in `pal.surface` so they stay legible on the accent.
+fn paint_sidebar_sash(painter: &egui::Painter, pal: &Palette, boundary_x: f32, body: Rect, hot: bool) {
+    // Both the rail hairline and the sidebar border fill the pixel column
+    // [boundary_x - 1, boundary_x], so the seam centre sits half a pixel inside its edge.
+    let seam_x = boundary_x - 0.5;
+    let cy = body.center().y;
+    let (colour, radius) = if hot {
+        let bar = Rect::from_min_max(pos2(seam_x - 1.0, body.top()), pos2(seam_x + 1.0, body.bottom()));
+        painter.rect_filled(bar, 0.0, pal.primary);
+        (pal.surface, 1.5)
+    } else {
+        (pal.muted, 1.25)
+    };
+    for k in -1..=1 {
+        painter.circle_filled(pos2(seam_x, cy + k as f32 * SASH_GRIP_PITCH), radius, colour);
+    }
+}
+
 fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) {
     // The viewport minimum is 1000 px. Keep the compact drawer layout
     // reachable at that minimum instead of using a threshold the window can
@@ -633,45 +1166,66 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
         sidebar::draw_rail(app, ui, rail_rect, ctx);
     });
 
-    let side_max = 360.0_f32.min((avail - rail_w - 380.0).max(184.0)).max(184.0);
-    let mut side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - rail_w - 380.0).max(184.0)) } else { 0.0 };
+    let side_max = sidebar_max_width(avail, rail_w);
     let mut main_left = body.min.x + rail_w;
     let main_right = body.max.x;
     let side_resize_id = egui::Id::new("tea-resize-side");
 
     if !narrow {
-        if app.sidebar_open && side_w > 0.0 {
-            // Track the pointer 1:1 before laying out the sidebar and main column, so the
-            // divider is drawn at the cursor position in the same frame (no drag_delta lag).
-            if let Some(p) = dragging_pointer(ctx, side_resize_id) {
-                side_w = (p.x - main_left).clamp(184.0, side_max);
-                app.side_w = side_w;
+        // Track the pointer 1:1 before laying out the sidebar and main column, so the sash
+        // is drawn at the cursor position in the same frame (no drag_delta lag) and a
+        // collapse/expansion triggered by the drag shows up in that same frame. The sash is
+        // live in both states: at the sidebar boundary when open, and parked on the rail's
+        // right edge when collapsed so the same drag can pull the last-opened view back out
+        // (`app.left_view` is never modified here, and a collapse keeps `app.side_w` as the
+        // last valid width).
+        if let Some(p) = dragging_pointer(ctx, side_resize_id) {
+            let intended = p.x - main_left;
+            let press_dx = ctx.input(|i| i.pointer.press_origin().map(|o| o.x - main_left));
+            let started_open = sash_drag_started_open(press_dx, app.sidebar_open);
+            let (open, w) = sash_drag_state(started_open, app.side_w, intended, SIDE_MIN_W, side_max);
+            app.sidebar_open = open;
+            if open {
+                app.side_w = w;
             }
-            let side_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_left + side_w, body.max.y));
+        }
+        let side_w = if app.sidebar_open { app.side_w.clamp(SIDE_MIN_W, side_max) } else { 0.0 };
+        let boundary_x = main_left + side_w;
+        if app.sidebar_open {
+            let side_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(boundary_x, body.max.y));
             ui.scope_builder(UiBuilder::new().max_rect(side_rect), |ui| {
                 sidebar::draw(app, ui, side_rect, ctx);
             });
-            let rz = Rect::from_min_max(pos2(main_left + side_w - 3.0, body.min.y), pos2(main_left + side_w + 3.0, body.max.y));
-            let resp = ui.interact(rz, side_resize_id, Sense::click_and_drag());
-            if resp.hovered() || resp.dragged() {
-                ctx.set_cursor_icon(CursorIcon::ResizeColumn);
-                let pal = app.theme.palette();
-                ui.painter().rect_filled(Rect::from_min_max(pos2(rz.center().x - 0.5, rz.top()), pos2(rz.center().x + 0.5, rz.bottom())), 0, pal.primary);
-            }
-            if resp.double_clicked() {
-                side_w = 240.0_f32.clamp(184.0, side_max);
-                app.side_w = side_w;
-                app.save_settings();
-            }
-            if resp.drag_stopped() {
-                app.save_settings();
-            }
             main_left += side_w;
         }
         let main_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_right.max(main_left + 100.0).min(body.max.x), body.max.y));
         ui.scope_builder(UiBuilder::new().max_rect(main_rect), |ui| {
             draw_main(app, ui, main_rect, ctx);
         });
+        // The sash is registered AFTER the rail, sidebar and main column: in egui the last
+        // widget registered in a layer wins hit-testing, so its ±4 px band around the seam
+        // stays reachable above the neighbouring panes (rail icons end at x≈40, the sidebar
+        // inner content at boundary-8 and the main column's padding starts at boundary+8, so
+        // the band steals no clicks from real controls).
+        let rz = Rect::from_min_max(pos2(boundary_x - SASH_GRAB_HALF, body.min.y), pos2(boundary_x + SASH_GRAB_HALF, body.max.y));
+        let resp = ui.interact(rz, side_resize_id, Sense::click_and_drag());
+        let hot = resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on();
+        if hot {
+            ctx.set_cursor_icon(CursorIcon::ResizeColumn);
+        }
+        paint_sidebar_sash(ui.painter(), app.theme.palette(), boundary_x, body, hot);
+        // Double-click restores the default width; on the collapsed sash it re-opens the
+        // last-opened view at that width. A single click does nothing (VS Code); the rail
+        // icons / Ctrl+B still toggle the sidebar.
+        if resp.double_clicked() {
+            app.sidebar_open = true;
+            app.side_w = SIDE_DEFAULT_W.clamp(SIDE_MIN_W, side_max);
+            app.save_settings();
+            ctx.request_repaint();
+        }
+        if resp.drag_stopped() {
+            app.save_settings();
+        }
     } else {
         // Narrow layout: rail + sidebar drawer overlay + chat/editor full width.
         let main_rect = Rect::from_min_max(pos2(main_left, body.min.y), body.max);
@@ -756,8 +1310,9 @@ pub(crate) fn edge_resize_dir(pointer: egui::Pos2, screen: Rect) -> Option<egui:
 }
 
 /// Undecorated-window edge resizing (Windows/Linux). macOS keeps its native traffic
-/// lights and resize behaviour through the overlay-style title bar.
-fn window_edges(ctx: &egui::Context) {
+/// lights and resize behaviour through the overlay-style title bar. Shared by the main
+/// window and the undecorated settings OS window (`settings::draw`).
+pub(crate) fn window_edges(ctx: &egui::Context) {
     if cfg!(target_os = "macos") {
         return;
     }
@@ -777,5 +1332,420 @@ fn window_edges(ctx: &egui::Context) {
     });
     if pressed {
         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    fn press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// egui-winit sets `ctrl` and `command` together for Ctrl on Windows/Linux; headless
+    /// tests only set `command`. Both shapes must match `Modifiers::COMMAND` patterns.
+    fn backend_ctrl(m: Modifiers) -> Modifiers {
+        Modifiers { ctrl: true, command: true, ..m }
+    }
+
+    fn pressed_fields(h: &Hotkeys) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        macro_rules! collect {
+            ($($f:ident),* $(,)?) => { $(if h.$f { v.push(stringify!($f)); })* };
+        }
+        collect!(
+            quick_open,
+            quick_symbol,
+            find_in_files,
+            problems,
+            save,
+            new_chat,
+            close_tab,
+            next_tab,
+            prev_tab,
+            toggle_sidebar,
+            open_files,
+            external_terminal,
+            settings,
+            build,
+            run,
+            dbg_continue,
+            dbg_stop,
+            dbg_next,
+            dbg_step_in,
+            dbg_step_out,
+            escape
+        );
+        v
+    }
+
+    #[test]
+    fn exact_modifiers_keep_shift_variants_independent() {
+        let mut events = vec![
+            press(Key::F5, Modifiers::NONE),
+            press(Key::F5, Modifiers::SHIFT),
+            press(Key::F10, Modifiers::NONE),
+            press(Key::F10, Modifiers::SHIFT),
+            press(Key::F8, Modifiers::NONE),
+            press(Key::F8, Modifiers::SHIFT),
+            press(Key::B, Modifiers::COMMAND),
+            press(Key::B, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            press(Key::Tab, Modifiers::COMMAND),
+            press(Key::Tab, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+        ];
+        // Plain F5 must not swallow Shift+F5 (egui's `consume_key` would).
+        assert!(consume_key_exact(&mut events, Modifiers::NONE, Key::F5));
+        assert_eq!(events.len(), 9);
+        assert!(consume_key_exact(&mut events, Modifiers::SHIFT, Key::F5));
+        assert!(!consume_key_exact(&mut events, Modifiers::NONE, Key::F5));
+        // Ctrl+B must not swallow Ctrl+Shift+B; Ctrl+Tab must not swallow Ctrl+Shift+Tab.
+        assert!(consume_key_exact(&mut events, Modifiers::COMMAND, Key::B));
+        assert_eq!(events.len(), 7);
+        assert!(consume_key_exact(&mut events, Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::B));
+        assert_eq!(events.len(), 6);
+        assert!(consume_key_exact(&mut events, Modifiers::COMMAND, Key::Tab));
+        assert_eq!(events.len(), 5);
+        assert!(consume_key_exact(&mut events, Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Tab));
+        assert_eq!(events.len(), 4);
+        assert!(consume_key_exact(&mut events, Modifiers::SHIFT, Key::F10));
+        assert!(consume_key_exact(&mut events, Modifiers::NONE, Key::F10));
+        assert!(consume_key_exact(&mut events, Modifiers::NONE, Key::F8));
+        assert!(consume_key_exact(&mut events, Modifiers::SHIFT, Key::F8));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn backend_and_headless_modifier_shapes_both_match() {
+        let mut events = vec![press(Key::N, backend_ctrl(Modifiers::COMMAND)), press(Key::W, Modifiers::COMMAND)];
+        let h = take_hotkeys(&mut events, true);
+        assert_eq!(pressed_fields(&h), vec!["new_chat", "close_tab"]);
+        assert!(events.is_empty());
+
+        // Ctrl+Shift+N / Ctrl+Alt+N are not Ctrl+N.
+        let mut events =
+            vec![press(Key::N, backend_ctrl(Modifiers::COMMAND.plus(Modifiers::SHIFT))), press(Key::N, backend_ctrl(Modifiers::COMMAND.plus(Modifiers::ALT)))];
+        let h = take_hotkeys(&mut events, true);
+        assert!(pressed_fields(&h).is_empty());
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn every_bound_shortcut_maps_to_its_action() {
+        let cases: &[(&str, Key, Modifiers, &str)] = &[
+            ("Ctrl+P", Key::P, Modifiers::COMMAND, "quick_open"),
+            ("Ctrl+Shift+O", Key::O, Modifiers::COMMAND.plus(Modifiers::SHIFT), "quick_symbol"),
+            ("Ctrl+Shift+F", Key::F, Modifiers::COMMAND.plus(Modifiers::SHIFT), "find_in_files"),
+            ("Ctrl+Shift+M", Key::M, Modifiers::COMMAND.plus(Modifiers::SHIFT), "problems"),
+            ("Ctrl+S", Key::S, Modifiers::COMMAND, "save"),
+            ("Ctrl+N", Key::N, Modifiers::COMMAND, "new_chat"),
+            ("Ctrl+W", Key::W, Modifiers::COMMAND, "close_tab"),
+            ("Ctrl+Tab", Key::Tab, Modifiers::COMMAND, "next_tab"),
+            ("Ctrl+Tab (physical Ctrl, macOS VS Code shape)", Key::Tab, Modifiers::CTRL, "next_tab"),
+            ("Ctrl+Shift+Tab", Key::Tab, Modifiers::COMMAND.plus(Modifiers::SHIFT), "prev_tab"),
+            ("Ctrl+Shift+Tab (physical Ctrl, macOS VS Code shape)", Key::Tab, Modifiers::CTRL.plus(Modifiers::SHIFT), "prev_tab"),
+            ("Ctrl+B", Key::B, Modifiers::COMMAND, "toggle_sidebar"),
+            ("Ctrl+Shift+E", Key::E, Modifiers::COMMAND.plus(Modifiers::SHIFT), "open_files"),
+            ("Alt+1", Key::Num1, Modifiers::ALT, "open_files"),
+            ("Ctrl+`", Key::Backtick, Modifiers::COMMAND, "external_terminal"),
+            ("Alt+F12", Key::F12, Modifiers::ALT, "external_terminal"),
+            ("Ctrl+,", Key::Comma, Modifiers::COMMAND, "settings"),
+            ("Ctrl+Alt+S", Key::S, Modifiers::COMMAND.plus(Modifiers::ALT), "settings"),
+            ("Ctrl+Shift+B", Key::B, Modifiers::COMMAND.plus(Modifiers::SHIFT), "build"),
+            ("Ctrl+F9", Key::F9, Modifiers::COMMAND, "build"),
+            ("Shift+F10", Key::F10, Modifiers::SHIFT, "run"),
+            ("F5", Key::F5, Modifiers::NONE, "dbg_continue"),
+            ("F9", Key::F9, Modifiers::NONE, "dbg_continue"),
+            ("Shift+F5", Key::F5, Modifiers::SHIFT, "dbg_stop"),
+            ("Ctrl+F2", Key::F2, Modifiers::COMMAND, "dbg_stop"),
+            ("F10", Key::F10, Modifiers::NONE, "dbg_next"),
+            ("F8", Key::F8, Modifiers::NONE, "dbg_next"),
+            ("F11", Key::F11, Modifiers::NONE, "dbg_step_in"),
+            ("F7", Key::F7, Modifiers::NONE, "dbg_step_in"),
+            ("Shift+F11", Key::F11, Modifiers::SHIFT, "dbg_step_out"),
+            ("Shift+F8", Key::F8, Modifiers::SHIFT, "dbg_step_out"),
+            ("Esc", Key::Escape, Modifiers::NONE, "escape"),
+        ];
+        let check = |name: &str, key: Key, mods: Modifiers, field: &str| {
+            let mut ev = vec![press(key, mods)];
+            let h = take_hotkeys(&mut ev, true);
+            assert_eq!(pressed_fields(&h), vec![field], "{name} ({mods:?})");
+            assert!(ev.is_empty(), "{name} key press must be consumed");
+        };
+        for (name, key, mods, field) in cases {
+            // Check both the headless shape and the real backend shape (ctrl+command).
+            check(name, *key, *mods, field);
+            if mods.command {
+                check(name, *key, backend_ctrl(*mods), field);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_feature_shortcuts_stay_unbound() {
+        let untouched: &[(&str, Key, Modifiers)] = &[
+            ("Ctrl+Z undo (native TextEdit)", Key::Z, Modifiers::COMMAND),
+            ("Ctrl+Shift+Z redo (native TextEdit)", Key::Z, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            ("Ctrl+Y redo (native TextEdit)", Key::Y, Modifiers::COMMAND),
+            ("Ctrl+C copy", Key::C, Modifiers::COMMAND),
+            ("Ctrl+V paste", Key::V, Modifiers::COMMAND),
+            ("Ctrl+X cut", Key::X, Modifiers::COMMAND),
+            ("Ctrl+A select all", Key::A, Modifiers::COMMAND),
+            ("Tab focus/indent", Key::Tab, Modifiers::NONE),
+            ("Shift+Tab (composer mode switch / editor outdent)", Key::Tab, Modifiers::SHIFT),
+            ("Ctrl+F in-file find (missing)", Key::F, Modifiers::COMMAND),
+            ("Ctrl+H in-file replace (missing)", Key::H, Modifiers::COMMAND),
+            ("Ctrl+G go to line (missing)", Key::G, Modifiers::COMMAND),
+            ("Ctrl+Shift+P command palette (missing)", Key::P, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            ("Ctrl+Shift+A actions (missing)", Key::A, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            ("Ctrl+D multi-cursor (missing)", Key::D, Modifiers::COMMAND),
+            ("Ctrl+/ comment (missing)", Key::Slash, Modifiers::COMMAND),
+            ("Alt+Enter quick fix (missing)", Key::Enter, Modifiers::ALT),
+            ("Shift+F6 rename (missing)", Key::F6, Modifiers::SHIFT),
+            ("F2 rename (missing)", Key::F2, Modifiers::NONE),
+            ("Ctrl+Space completion (missing)", Key::Space, Modifiers::COMMAND),
+            ("Ctrl+Shift+K delete line (missing)", Key::K, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            ("Ctrl+K chord prefix (missing)", Key::K, Modifiers::COMMAND),
+            ("plain W typing", Key::W, Modifiers::NONE),
+            ("plain N typing", Key::N, Modifiers::NONE),
+            ("Shift+N typing", Key::N, Modifiers::SHIFT),
+            ("Ctrl+Shift+N (unbound)", Key::N, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            ("Ctrl+Alt+N (unbound)", Key::N, Modifiers::COMMAND.plus(Modifiers::ALT)),
+            ("Alt+2 (unbound)", Key::Num2, Modifiers::ALT),
+        ];
+        let check = |name: &str, key: Key, mods: Modifiers| {
+            let mut ev = vec![press(key, mods)];
+            let h = take_hotkeys(&mut ev, true);
+            assert!(pressed_fields(&h).is_empty(), "{name} ({mods:?}) must not trigger a shortcut");
+            assert_eq!(ev.len(), 1, "{name} ({mods:?}) must not be consumed");
+        };
+        for (name, key, mods) in untouched {
+            check(name, *key, *mods);
+            if mods.command {
+                check(name, *key, backend_ctrl(*mods));
+            }
+        }
+    }
+
+    #[test]
+    fn alt_1_drops_its_companion_text_event_only() {
+        // Windows delivers Alt+1 as WM_SYSKEYDOWN + WM_SYSCHAR, so the frame carries both
+        // the key event and a modifier-less Text("1"); both must be swallowed together.
+        let mut ev = vec![press(Key::Num1, Modifiers::ALT), egui::Event::Text("1".into())];
+        let h = take_hotkeys(&mut ev, true);
+        assert_eq!(pressed_fields(&h), vec!["open_files"]);
+        assert!(ev.is_empty(), "Alt+1 must not leak its character into the focused field");
+
+        // A plain typed "1" (no Alt key event) passes through untouched.
+        let mut ev = vec![egui::Event::Text("1".into()), press(Key::Num1, Modifiers::NONE)];
+        let h = take_hotkeys(&mut ev, true);
+        assert!(pressed_fields(&h).is_empty());
+        assert_eq!(ev.len(), 2);
+    }
+
+    #[test]
+    fn escape_defers_to_the_search_box_when_disallowed() {
+        let mut ev = vec![press(Key::Escape, Modifiers::NONE)];
+        let h = take_hotkeys(&mut ev, false);
+        assert!(!h.escape);
+        assert_eq!(ev.len(), 1);
+        let h = take_hotkeys(&mut ev, true);
+        assert!(h.escape);
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn tab_cycle_wraps_and_skips_single_tab() {
+        assert_eq!(cycled_tab_index(0, None, true), None);
+        assert_eq!(cycled_tab_index(1, Some(0), true), None);
+        assert_eq!(cycled_tab_index(1, Some(0), false), None);
+        assert_eq!(cycled_tab_index(3, Some(0), true), Some(1));
+        assert_eq!(cycled_tab_index(3, Some(2), true), Some(0));
+        assert_eq!(cycled_tab_index(3, Some(0), false), Some(2));
+        assert_eq!(cycled_tab_index(3, Some(1), false), Some(0));
+        assert_eq!(cycled_tab_index(3, None, true), Some(0));
+        assert_eq!(cycled_tab_index(3, None, false), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use crate::theme::ThemeId;
+
+    fn luminance(color: Color32) -> f64 {
+        fn linear(channel: u8) -> f64 {
+            let channel = channel as f64 / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn deepen_darkens_light_themes_and_lightens_the_dark_theme() {
+        let light = ThemeId::Light.palette();
+        let dark = ThemeId::Black.palette();
+        for pal in [ThemeId::Light, ThemeId::Cream, ThemeId::Green].iter().map(|t| t.palette()) {
+            let d = deepen(pal.surface_3, pal, 0.12);
+            assert!(luminance(d) < luminance(pal.surface_3), "light theme hover must darken");
+        }
+        let d = deepen(dark.surface_3, dark, 0.12);
+        assert!(luminance(d) > luminance(dark.surface_3), "dark theme hover must lighten");
+        // Alpha is preserved.
+        let half = alpha(Color32::from_rgb(10, 20, 30), 128);
+        assert_eq!(deepen(half, light, 0.2).a(), 128);
+    }
+
+    #[test]
+    fn every_button_kind_changes_colour_on_hover_and_press() {
+        let kinds = [Btn::Primary, Btn::Soft, Btn::Ghost, Btn::Danger, Btn::DangerGhost, Btn::Subtle];
+        for theme in ThemeId::ALL {
+            let pal = theme.palette();
+            for kind in kinds {
+                let idle = btn_colors_for(pal, kind, BtnState::Idle);
+                let hover = btn_colors_for(pal, kind, BtnState::Hover);
+                let pressed = btn_colors_for(pal, kind, BtnState::Pressed);
+                assert_ne!(hover, idle, "{} {kind:?}: hover must differ from idle", theme.id());
+                assert_ne!(pressed, hover, "{} {kind:?}: pressed must differ from hover", theme.id());
+                assert_eq!(btn_state_colors(pal, kind), [idle, hover, pressed]);
+                // Rows: hover previews selection, pressed steps up to the primary tint.
+                let rows = row_button_states(pal, pal.text_2);
+                assert_eq!(rows[1].0, pal.selected);
+                assert_eq!(rows[2].0, pal.primary_soft_2);
+                assert_ne!(rows[0], rows[1]);
+                assert_ne!(rows[1], rows[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn button_states_keep_readable_label_contrast() {
+        let kinds = [Btn::Primary, Btn::Soft, Btn::Ghost, Btn::Danger, Btn::DangerGhost, Btn::Subtle];
+        for theme in ThemeId::ALL {
+            let pal = theme.palette();
+            for kind in kinds {
+                for (state, min) in [(BtnState::Idle, 4.5), (BtnState::Hover, 4.0), (BtnState::Pressed, 4.5)] {
+                    let (fill, fg, _) = btn_colors_for(pal, kind, state);
+                    // A transparent fill shows the surface behind the label.
+                    let bg = if fill.a() == 0 { pal.surface } else { fill };
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= min, "{} {kind:?} {state:?}: label contrast {ratio:.2}:1 is below {min}:1 (fg {:?} on {:?})", theme.id(), fg, bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn click_ripple_envelope_expands_and_fades() {
+        assert!(click_ripple_frame(-0.01).is_none());
+        assert!(click_ripple_frame(CLICK_RIPPLE_SECS).is_none());
+        assert!(click_ripple_frame(CLICK_RIPPLE_SECS + 1.0).is_none());
+        let (r0, a0) = click_ripple_frame(0.0).expect("ripple starts immediately");
+        assert!((r0 - CLICK_RIPPLE_R0).abs() < 1e-3);
+        assert_eq!(a0 as f32, CLICK_RIPPLE_ALPHA);
+        let (rm, am) = click_ripple_frame(CLICK_RIPPLE_SECS / 2.0).expect("ripple mid-way");
+        assert!(rm > r0 && rm < CLICK_RIPPLE_R1, "radius grows: {r0} -> {rm}");
+        assert!(am < a0 && am > 0, "alpha fades: {a0} -> {am}");
+        let (r_end, a_end) = click_ripple_frame(CLICK_RIPPLE_SECS - 1e-4).expect("ripple near the end");
+        assert!(r_end > rm && r_end <= CLICK_RIPPLE_R1 + 1e-3);
+        assert!(a_end < am);
+        // Monotonic expansion and fade across the whole animation.
+        let mut prev_r = 0.0_f32;
+        let mut prev_a = u8::MAX;
+        for i in 0..20 {
+            let t = CLICK_RIPPLE_SECS * i as f64 / 20.0;
+            let (r, a) = click_ripple_frame(t).unwrap();
+            assert!(r >= prev_r, "radius must not shrink");
+            assert!(a <= prev_a, "alpha must not rise");
+            prev_r = r;
+            prev_a = a;
+        }
+    }
+}
+
+#[cfg(test)]
+mod sash_tests {
+    use super::*;
+
+    const MAX: f32 = 900.0;
+
+    #[test]
+    fn open_drag_right_widens_and_clamps() {
+        // 1:1 pointer tracking between the minimum and the maximum width.
+        assert_eq!(sash_drag_state(true, 240.0, 272.0, SIDE_MIN_W, MAX), (true, 272.0));
+        assert_eq!(sash_drag_state(true, 240.0, SIDE_MIN_W, SIDE_MIN_W, MAX), (true, SIDE_MIN_W));
+        assert_eq!(sash_drag_state(true, 240.0, 900.0, SIDE_MIN_W, MAX), (true, MAX));
+        // Never wider than the window allows.
+        assert_eq!(sash_drag_state(true, 240.0, 900.0, SIDE_MIN_W, 184.0), (true, 184.0));
+    }
+
+    #[test]
+    fn open_drag_left_below_threshold_collapses_and_keeps_last_width() {
+        assert_eq!(sash_drag_state(true, 240.0, SIDE_COLLAPSE_AT, SIDE_MIN_W, MAX), (true, SIDE_MIN_W));
+        let (open, w) = sash_drag_state(true, 240.0, SIDE_COLLAPSE_AT - 0.5, SIDE_MIN_W, MAX);
+        assert!(!open, "dragging below SIDE_COLLAPSE_AT snaps the sidebar shut");
+        assert_eq!(w, 240.0, "collapse keeps the last expanded width for the next reopen");
+        // Dragging further left never overwrites the stored width with a tiny value.
+        assert_eq!(sash_drag_state(true, 240.0, 0.0, SIDE_MIN_W, MAX), (false, 240.0));
+        assert_eq!(sash_drag_state(true, 240.0, -30.0, SIDE_MIN_W, MAX), (false, 240.0));
+    }
+
+    #[test]
+    fn continuing_the_same_drag_right_reopens_at_min_width() {
+        // Same drag (started open): once collapsed, crossing the collapse threshold back to
+        // the right re-opens the sidebar at the minimum width, then tracks the pointer.
+        assert_eq!(sash_drag_state(true, 240.0, SIDE_COLLAPSE_AT + 1.0, SIDE_MIN_W, MAX), (true, SIDE_MIN_W));
+        assert_eq!(sash_drag_state(true, 240.0, 200.0, SIDE_MIN_W, MAX), (true, 200.0));
+        // A resting pointer reproduces the same state on the following frame (no flicker).
+        for x in [0.0, 60.0, SIDE_COLLAPSE_AT - 1.0, SIDE_COLLAPSE_AT + 1.0, 180.0] {
+            let a = sash_drag_state(true, 240.0, x, SIDE_MIN_W, MAX);
+            let b = sash_drag_state(true, a.1, x, SIDE_MIN_W, MAX);
+            assert_eq!(a, b, "frame N+1 with the pointer resting at {x} must reproduce frame N");
+        }
+    }
+
+    #[test]
+    fn collapsed_drag_stays_closed_within_threshold_and_opens_past_it() {
+        assert_eq!(sash_drag_state(false, 240.0, 0.0, SIDE_MIN_W, MAX), (false, 240.0));
+        assert_eq!(sash_drag_state(false, 240.0, SIDE_OPEN_DRAG_AT, SIDE_MIN_W, MAX), (false, 240.0));
+        assert_eq!(sash_drag_state(false, 240.0, SIDE_OPEN_DRAG_AT + 1.0, SIDE_MIN_W, MAX), (true, SIDE_MIN_W));
+        assert_eq!(sash_drag_state(false, 240.0, 200.0, SIDE_MIN_W, MAX), (true, 200.0));
+        // A resting pointer reproduces the same state on the following frame (no flicker).
+        for x in [0.0, 23.0, 25.0, 100.0] {
+            let a = sash_drag_state(false, 240.0, x, SIDE_MIN_W, MAX);
+            let b = sash_drag_state(false, a.1, x, SIDE_MIN_W, MAX);
+            assert_eq!(a, b, "frame N+1 with the pointer resting at {x} must reproduce frame N");
+        }
+    }
+
+    #[test]
+    fn drag_threshold_is_chosen_from_where_the_drag_started() {
+        // Pressing the collapsed sash on the rail edge starts a pull-out drag.
+        assert!(!sash_drag_started_open(Some(0.0), true));
+        assert!(!sash_drag_started_open(Some(-SASH_GRAB_HALF), true));
+        assert!(!sash_drag_started_open(Some(SASH_GRAB_HALF), true));
+        // Pressing the open sash (SIDE_MIN_W or more px from the rail) starts a resize drag.
+        assert!(sash_drag_started_open(Some(SIDE_MIN_W), false));
+        assert!(sash_drag_started_open(Some(SIDE_MIN_W - SASH_GRAB_HALF), false));
+        assert!(sash_drag_started_open(Some(240.0), false));
+        // No press origin recorded: fall back to the live state.
+        assert!(sash_drag_started_open(None, true));
+        assert!(!sash_drag_started_open(None, false));
+    }
+
+    #[test]
+    fn double_click_width_is_clamped_to_the_available_max() {
+        assert_eq!(SIDE_DEFAULT_W.clamp(SIDE_MIN_W, 360.0), 240.0);
+        assert_eq!(SIDE_DEFAULT_W.clamp(SIDE_MIN_W, 184.0), 184.0);
+        assert_eq!(SIDE_DEFAULT_W.clamp(SIDE_MIN_W, 200.0), 200.0);
     }
 }

@@ -207,6 +207,7 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         role_models: role_models(&eff),
         compaction_llm: eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort: None,
+        step_timeout_ms: 0,
     };
     let hooks = hook_specs(&eff);
     let hook_runner: Option<Arc<dyn tea_core::HookRunner>> =

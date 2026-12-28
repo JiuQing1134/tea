@@ -48,6 +48,11 @@ pub struct ToolCtx {
     /// Model-managed context: edits queued by the `context` tool during a step;
     /// the kernel drains and applies them before the next model call.
     pub context_ops: Option<Arc<Mutex<Vec<crate::context::ContextOp>>>>,
+    /// Per-tool-step timeout in milliseconds (0 = no limit), taken from the
+    /// active `RunConfig`. Tools such as `shell` use it to bound how long a
+    /// single foreground call may block before handing the still-running
+    /// process to the background job registry.
+    pub step_timeout_ms: u64,
 }
 
 impl ToolCtx {
@@ -66,6 +71,7 @@ impl ToolCtx {
             debug: Arc::new(crate::debug::DapRegistry::new()),
             context_state: None,
             context_ops: None,
+            step_timeout_ms: 0,
         }
     }
 
@@ -294,6 +300,14 @@ impl FileLedger {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// When true the tool enforces `ctx.step_timeout_ms` itself and `dispatch`
+    /// must not wrap its future in an outer timeout (which would drop it and
+    /// lose in-flight state). `shell` uses this to hand a still-running
+    /// foreground command to the background job registry instead of being
+    /// cancelled at the deadline.
+    fn handles_step_timeout(&self) -> bool {
+        false
+    }
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult;
 }
 

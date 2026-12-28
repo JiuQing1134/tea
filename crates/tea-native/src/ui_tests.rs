@@ -200,19 +200,18 @@ fn headless_ui_flow() {
     assert_eq!(h.app.left_view, LeftView::Skills);
 
     // ---- chat history: the "+" next to the history title creates a new chat ----
-    // Sidebar sits right of the rail: inner left = RAIL_W + 4 + 8 = 58; header 28 → content top 82;
-    // the sidebar footer was removed, so content bottom = 800 − 6 − 8 = 786;
-    // content height 704; history height = clamp(704 × 0.30, 96, 170) = 170
-    // → top 616 (+2 pad → header 618, row centre ≈ 628).
-    let content_top = crate::ui::TITLEBAR_H + 6.0 + 8.0 + 28.0 + 4.0;
-    let content_bottom = 800.0 - 6.0 - 8.0;
+    // Sidebar card inset (2,4) → card top 40, inner inset (6,4) → header top 44, 28 high → content top 74;
+    // content bottom = 800 − 4 − 4 = 792; content height 718; history height = clamp(215.4, 96, 170) = 170
+    // → seam 622 (+2 pad → header 624, row centre 634).
+    let content_top = crate::ui::TITLEBAR_H + 4.0 + 4.0 + 28.0 + 2.0;
+    let content_bottom = 800.0 - 4.0 - 4.0;
     let content_h = content_bottom - content_top;
     let chats_h = (content_h * 0.30).clamp(96.0, 170.0).min((content_h - 100.0).max(30.0));
     let chats_header_cy = content_bottom - chats_h + 2.0 + 10.0;
     // Right-to-left in the history header: refresh (22px) at the inner right edge
-    // (RAIL_W + 240 − 16 = 270 → 248..270), then an 8px gap and the "+" (22px) at 218..240
-    // → centre x = 229 = inner right − 22 − 8 − 11.
-    let chats_inner_right = crate::ui::sidebar::RAIL_W + 240.0 - 4.0 - 8.0 - 4.0;
+    // (RAIL_W + 240 − 2 − 6 − 2 = 276), then an 8px gap and the "+" (22px) ending at 254
+    // → centre x = 235 = inner right − 41.
+    let chats_inner_right = crate::ui::sidebar::RAIL_W + 240.0 - 2.0 - 6.0 - 2.0;
     h.app.active_tab = "file:src/hello.txt".into(); // start on another tab so the click is what switches back
     h.step(vec![]);
     h.click(chats_inner_right - 41.0, chats_header_cy);
@@ -732,7 +731,7 @@ fn headless_ui_flow() {
 
     // ---- collapsible chat history: collapsed → header bar at the very bottom ----
     assert!(!h.app.settings.sessions_collapsed);
-    let chev_x = crate::ui::sidebar::RAIL_W + 4.0 + 8.0 + 4.0 + 10.0;
+    let chev_x = crate::ui::sidebar::RAIL_W + 2.0 + 6.0 + 2.0 + 10.0;
     h.click(chev_x, chats_header_cy);
     assert!(h.app.settings.sessions_collapsed, "the Chats header chevron collapses the history list");
     // Collapsed bar at the very bottom: content bottom 786, bar 30 tall, inner pad 2 → chevron centre y = 768.
@@ -842,31 +841,13 @@ fn headless_ui_flow() {
     h.app.pending.clear();
     h.app.state.busy = false;
     h.app.state.connection = crate::state::Connection::Disconnected;
-    // Per-turn wall-clock limit: an overdue turn is cancelled and posts a timeline notice.
-    h.app.settings.turn_timeout_min = 1;
-    h.app.awaiting_turn_start = true;
-    h.app.turn_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
-    h.app.turn_timed_out = false;
-    h.app.check_turn_timeout(&h.ctx);
-    assert!(h.app.turn_timed_out, "overdue turn is marked timed out");
-    assert!(!h.app.awaiting_turn_start, "the latch is released when no rpc is running");
-    let timeout_title = crate::i18n::t("Time limit reached");
-    assert!(
-        h.app.state.items.iter().any(|it| matches!(it, crate::state::Item::Notice { title, .. } if title == &timeout_title)),
-        "time-limit cancel posts a timeline notice"
-    );
-    // A turn that ended clears the timer.
-    h.app.turn_started_at = Some(std::time::Instant::now());
-    h.app.turn_timed_out = false;
-    h.app.handle_msg(
-        crate::rpc::UiMsg::Record(
-            serde_json::json!({"type": "event", "event": {"seq": 900_001, "ts": "2026-12-28T00:00:00Z", "type": "turn/ended", "data": {"outcome": "finished"}}}),
-        ),
-        &h.ctx,
-    );
-    assert!(h.app.turn_started_at.is_none(), "turn/ended clears the turn timer");
-    assert!(!h.app.turn_timed_out);
-    h.app.settings.turn_timeout_min = 30;
+    // Per-step timeout setting persists via its setter and clamps to 0..=3600.
+    h.app.set_step_timeout(90);
+    assert_eq!(h.app.settings.step_timeout_secs, 90);
+    h.app.set_step_timeout(99999);
+    assert_eq!(h.app.settings.step_timeout_secs, 3600);
+    h.app.set_step_timeout(120);
+    assert_eq!(h.app.settings.step_timeout_secs, 120);
     // Reasoning effort / permission mode persist via their setters.
     h.app.set_reasoning_effort("high");
     assert_eq!(h.app.settings.reasoning_effort, "high");
@@ -934,8 +915,8 @@ fn headless_ui_flow() {
     h.app.settings.sessions_h = None;
     h.step(vec![]);
     h.step(vec![]);
-    // Content height 704 → default chats height clamp(211, 96, 170) = 170 → seam y = 786 − 170 = 616.
-    let from = pos2(150.0, 616.0);
+    // Content height 718 → default chats height clamp(215.4, 96, 170) = 170 → seam y = 792 − 170 = 622.
+    let from = pos2(150.0, 622.0);
     h.step(vec![Event::PointerMoved(from)]);
     h.step(vec![]);
     h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
@@ -943,13 +924,13 @@ fn headless_ui_flow() {
     for y in [606.0_f32, 596.0, 584.0, 574.0] {
         h.step(vec![Event::PointerMoved(pos2(150.0, y))]);
         let got = h.app.settings.sessions_h.expect("history pane height follows every drag frame");
-        let expected = 786.0 - y;
+        let expected = 792.0 - y;
         assert!((got - expected).abs() < 0.75, "history seam must track the pointer in the same frame: pointer y={y}, height={got}, expected={expected}");
     }
     h.step(vec![Event::PointerButton { pos: pos2(150.0, 574.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
     h.step(vec![]);
     let sh = h.app.settings.sessions_h.expect("dragging the history seam stores a custom height");
-    assert!((sh - 212.0).abs() < 0.75, "released history-pane height matches the last pointer position: {sh}");
+    assert!((sh - 218.0).abs() < 0.75, "released history-pane height matches the last pointer position: {sh}");
     h.app.settings.sessions_h = None;
     h.step(vec![]);
     // The sidebar/main boundary resizes the sidebar width by dragging, also per frame.
@@ -1376,4 +1357,300 @@ fn main_window_top_edge_drag_emits_start_drag_and_not_north_resize() {
     h.step(vec![]);
     assert!(corner_west, "top-left corner resizes from the west edge");
     assert!(!corner_north, "top-left corner must not emit a north resize");
+}
+
+#[test]
+fn raise_window_from_settings_viewport_focuses_main_and_queues_dialog_raise() {
+    use crate::ui::overlays;
+    let ctx = egui::Context::default();
+    let settings_vp = crate::ui::settings::viewport_id();
+    let mut viewports = egui::ViewportIdMap::default();
+    let info = egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() };
+    viewports.insert(settings_vp, info);
+    viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo::default());
+    let input = RawInput {
+        viewport_id: settings_vp,
+        viewports,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 660.0))),
+        time: Some(0.0),
+        ..Default::default()
+    };
+    let out = ctx.run(input, |ctx| {
+        assert_eq!(ctx.viewport_id(), settings_vp, "inside the settings viewport pass");
+        // Opening a dialog (e.g. Settings → Skills → Repositories) from the settings OS
+        // window: the dialog is drawn by the main window, so the main window must come to
+        // the front and its layer stack must be told to raise the dialog layer.
+        overlays::raise_window(ctx, "prompt");
+    });
+    let root_cmds = &out.viewport_output.get(&egui::ViewportId::ROOT).expect("root viewport output").commands;
+    assert!(root_cmds.contains(&egui::ViewportCommand::Focus), "a dialog opened from settings focuses the main window: {root_cmds:?}");
+    assert_eq!(overlays::take_pending_raises(&ctx), vec!["prompt".to_string()], "the main viewport is asked to raise the dialog layer");
+    assert!(overlays::take_pending_raises(&ctx).is_empty(), "pending raises are consumed once");
+}
+
+/// Native-viewport flow for the settings OS window: a fake immediate-viewport renderer runs
+/// the settings viewport pass in its own 940×660 coordinate space (like eframe does with a
+/// real second OS window), so the desktop-only code path (`show_viewport_immediate` ->
+/// `draw_window`) is exercised in a headless test without creating any OS window.
+#[test]
+fn settings_os_window_native_viewport_flow() {
+    use egui::{ViewportCommand as C, ViewportEvent, ViewportId, ViewportInfo};
+    use std::sync::{Arc, Mutex};
+
+    let root = temp_dir("settings_window");
+    std::env::set_var("TEA_CONFIG_DIR", &root);
+
+    const WIN_W: f32 = 940.0;
+    const WIN_H: f32 = 660.0;
+    let main_outer = Rect::from_min_size(pos2(100.0, 50.0), vec2(1280.0, 860.0));
+    let monitor_size = vec2(1920.0, 1080.0);
+
+    struct Shared {
+        events: Vec<Event>,
+        close: bool,
+        focused: Option<bool>,
+        builder: Option<egui::ViewportBuilder>,
+        time: f64,
+    }
+    struct Native {
+        ctx: egui::Context,
+        app: NativeApp,
+        shared: Arc<Mutex<Shared>>,
+        main_screen: Rect,
+        time: f64,
+        root_cmds: Vec<C>,
+        settings_cmds: Vec<C>,
+    }
+    fn root_info(main_outer: Rect, monitor_size: egui::Vec2) -> ViewportInfo {
+        ViewportInfo { outer_rect: Some(main_outer), monitor_size: Some(monitor_size), focused: Some(true), ..Default::default() }
+    }
+    impl Native {
+        fn new(main_outer: Rect, monitor_size: egui::Vec2) -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(1.0);
+            ctx.set_embed_viewports(false);
+            let app = NativeApp::with_ctx(&ctx);
+            let shared = Arc::new(Mutex::new(Shared { events: Vec::new(), close: false, focused: None, builder: None, time: 0.0 }));
+            let s = shared.clone();
+            egui::Context::set_immediate_viewport_renderer(move |egui_ctx, vp| {
+                let mut sh = s.lock().unwrap();
+                sh.builder = Some(vp.builder.clone());
+                let events = std::mem::take(&mut sh.events);
+                let close = std::mem::replace(&mut sh.close, false);
+                sh.time += 1.0 / 60.0;
+                let mut info = ViewportInfo { parent: Some(ViewportId::ROOT), focused: sh.focused, ..Default::default() };
+                if close {
+                    info.events.push(ViewportEvent::Close);
+                }
+                let mut viewports = egui::ViewportIdMap::default();
+                viewports.insert(vp.ids.this, info);
+                viewports.insert(ViewportId::ROOT, root_info(main_outer, monitor_size));
+                let input = RawInput {
+                    viewport_id: vp.ids.this,
+                    viewports,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIN_W, WIN_H))),
+                    time: Some(sh.time),
+                    events,
+                    ..Default::default()
+                };
+                drop(sh);
+                let mut cb = vp.viewport_ui_cb;
+                let _ = egui_ctx.run(input, |ctx| cb(ctx));
+            });
+            let mut n = Self {
+                ctx,
+                app,
+                shared,
+                main_screen: Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)),
+                time: 0.0,
+                root_cmds: Vec::new(),
+                settings_cmds: Vec::new(),
+            };
+            n.step_main(vec![]);
+            n.step_main(vec![]);
+            n
+        }
+        fn step_main(&mut self, events: Vec<Event>) {
+            self.time += 1.0 / 60.0;
+            let settings_vp = crate::ui::settings::viewport_id();
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(ViewportId::ROOT, root_info(self.main_outer(), self.monitor_size()));
+            viewports.insert(settings_vp, ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() });
+            let input =
+                RawInput { viewport_id: ViewportId::ROOT, viewports, screen_rect: Some(self.main_screen), time: Some(self.time), events, ..Default::default() };
+            let out = self.ctx.run(input, |ctx| crate::ui::draw(&mut self.app, ctx));
+            self.root_cmds = out.viewport_output.get(&ViewportId::ROOT).map(|o| o.commands.clone()).unwrap_or_default();
+            self.settings_cmds = out.viewport_output.get(&settings_vp).map(|o| o.commands.clone()).unwrap_or_default();
+        }
+        fn main_outer(&self) -> Rect {
+            Rect::from_min_size(pos2(100.0, 50.0), vec2(1280.0, 860.0))
+        }
+        fn monitor_size(&self) -> egui::Vec2 {
+            vec2(1920.0, 1080.0)
+        }
+        fn settings_step(&mut self, events: Vec<Event>) {
+            self.shared.lock().unwrap().events.extend(events);
+            self.step_main(vec![]);
+        }
+        /// Click in the main window; returns every command emitted across the click frames.
+        fn main_click(&mut self, x: f32, y: f32) -> Vec<C> {
+            let p = pos2(x, y);
+            let moves = [
+                vec![Event::PointerMoved(p)],
+                vec![],
+                vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+                vec![],
+                vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+                vec![],
+            ];
+            let mut cmds = Vec::new();
+            for ev in moves {
+                self.step_main(ev);
+                cmds.extend(self.root_cmds.iter().cloned());
+                cmds.extend(self.settings_cmds.iter().cloned());
+            }
+            cmds
+        }
+        /// Click inside the settings OS window (local window coordinates).
+        fn settings_click(&mut self, x: f32, y: f32) -> (Vec<C>, Vec<C>) {
+            let p = pos2(x, y);
+            let steps = [
+                vec![Event::PointerMoved(p)],
+                vec![],
+                vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+                vec![],
+                vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+                vec![],
+            ];
+            let mut root_cmds = Vec::new();
+            let mut settings_cmds = Vec::new();
+            for ev in steps {
+                self.settings_step(ev);
+                root_cmds.extend(self.root_cmds.iter().cloned());
+                settings_cmds.extend(self.settings_cmds.iter().cloned());
+            }
+            (root_cmds, settings_cmds)
+        }
+        fn builder(&self) -> egui::ViewportBuilder {
+            self.shared.lock().unwrap().builder.clone().expect("settings viewport builder recorded")
+        }
+    }
+
+    let mut n = Native::new(main_outer, monitor_size);
+    assert!(!n.app.settings_open);
+
+    // ---- open from the activity-rail gear: creates/focuses the settings OS window ----
+    let gear = pos2(23.0, 800.0 - 6.0 - 6.0 - 17.0);
+    n.step_main(vec![Event::PointerMoved(gear)]);
+    n.step_main(vec![]);
+    n.step_main(vec![Event::PointerButton { pos: gear, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    n.step_main(vec![]);
+    n.step_main(vec![Event::PointerButton { pos: gear, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    assert!(n.app.settings_open, "the rail gear opens settings");
+    assert!(n.settings_cmds.contains(&C::Focus), "the freshly created settings OS window is focused: {:?}", n.settings_cmds);
+    n.step_main(vec![]);
+
+    let b = n.builder();
+    assert!(b.title.as_deref().map(|s| s.starts_with("Tea — ")).unwrap_or(false), "window title carries the page title: {:?}", b.title);
+    assert_eq!(b.inner_size, Some(vec2(WIN_W, WIN_H)));
+    assert_eq!(b.min_inner_size, Some(vec2(600.0, 420.0)));
+    assert_eq!(b.resizable, Some(true));
+    assert_eq!(b.window_level, None, "settings is a normal top-level window, never always-on-top");
+    #[cfg(target_os = "macos")]
+    assert_eq!(b.decorations, Some(true));
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(b.decorations, Some(false));
+    let expected_pos = crate::ui::settings::initial_window_pos(main_outer, Some(monitor_size));
+    assert_eq!(b.position, Some(expected_pos), "first open places the window near the main window on its monitor");
+    let srect = n.app.window_rects.get("settings").copied().expect("settings window rect recorded");
+    assert_eq!(srect, Rect::from_min_size(Pos2::ZERO, vec2(WIN_W, WIN_H)), "settings lays out in its own window's local coordinates");
+    assert!(n.app.theme_item_rects.iter().all(|(_, r)| srect.contains(r.center())), "settings controls are laid out inside the settings window");
+    assert!(n.app.settings_window_front, "opening brings settings to the front");
+
+    // ---- nav click inside the settings window selects a page + updates the window title ----
+    let title_before = n.builder().title.clone();
+    let nav_row_y = |row: f32| 14.0 + 36.0 + 8.0 + 10.0 + row * 48.0 + 19.0;
+    let _ = n.settings_click(100.0, nav_row_y(1.0));
+    assert_eq!(n.app.settings_page, SettingsPage::Providers, "nav row in the settings window selects Models & API");
+    n.step_main(vec![]);
+    let title_after = n.builder().title.clone();
+    assert!(title_after.is_some() && title_after != title_before, "changing page updates the OS window title: {title_before:?} -> {title_after:?}");
+    assert!(title_after.as_deref().map(|s| s.starts_with("Tea — ")).unwrap_or(false));
+
+    // ---- header drag moves the OS window (StartDrag, not an in-window Area drag) ----
+    // Windows/Linux use Tea's borderless custom chrome; macOS uses the native title bar.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let from = pos2(520.0, 20.0);
+        n.settings_step(vec![Event::PointerMoved(from)]);
+        n.settings_step(vec![]);
+        n.settings_step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        n.settings_step(vec![]);
+        let mut saw_start = false;
+        for i in 1..=4 {
+            let p = pos2(from.x + 12.0 * i as f32, from.y);
+            n.settings_step(vec![Event::PointerMoved(p)]);
+            saw_start |= n.settings_cmds.contains(&C::StartDrag);
+        }
+        n.settings_step(vec![Event::PointerButton {
+            pos: pos2(from.x + 48.0, from.y),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        n.step_main(vec![]);
+        assert!(saw_start, "dragging the settings header emits ViewportCommand::StartDrag to move the OS window");
+
+        // Borderless window edge resize: side edge starts OS resize, never a north resize.
+        let west = pos2(2.0, 300.0);
+        n.settings_step(vec![Event::PointerMoved(west)]);
+        n.settings_step(vec![]);
+        n.settings_step(vec![Event::PointerButton { pos: west, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        assert!(n.settings_cmds.contains(&C::BeginResize(egui::ResizeDirection::West)), "left edge resizes the settings window: {:?}", n.settings_cmds);
+        assert!(
+            !n.settings_cmds
+                .iter()
+                .any(|c| matches!(c, C::BeginResize(egui::ResizeDirection::North | egui::ResizeDirection::NorthWest | egui::ResizeDirection::NorthEast))),
+            "side edges never start a north resize"
+        );
+        n.settings_step(vec![Event::PointerButton { pos: west, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        n.settings_step(vec![]);
+    }
+
+    // ---- clicking main puts main in front; the gear then re-focuses (not closes) settings ----
+    n.main_click(1240.0, 420.0);
+    assert!(n.app.settings_open, "clicking the main window leaves the settings OS window open");
+    assert!(!n.app.settings_window_front, "clicking the main window takes front status away from settings");
+    let cmds = n.main_click(gear.x, gear.y);
+    assert!(n.app.settings_open, "gear re-focuses a settings window that is not in front instead of closing it");
+    assert!(cmds.contains(&C::Focus), "gear sends ViewportCommand::Focus to the settings OS window: {cmds:?}");
+
+    // ---- Esc inside the focused settings window closes it and returns focus to main ----
+    let esc = |pressed: bool| vec![Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }];
+    n.settings_step(esc(true));
+    let root_cmds = n.root_cmds.clone();
+    n.settings_step(esc(false));
+    assert!(!n.app.settings_open, "Esc in the settings window closes settings");
+    assert!(root_cmds.contains(&C::Focus), "closing settings returns focus to the main window: {root_cmds:?}");
+    n.step_main(vec![]);
+
+    // ---- reopen with the gear; Back closes; OS close request closes ----
+    let cmds = n.main_click(gear.x, gear.y);
+    assert!(n.app.settings_open, "gear reopens the settings OS window");
+    assert!(cmds.contains(&C::Focus), "freshly opened settings window is focused again");
+    let (root_cmds, _) = n.settings_click(100.0, 14.0 + 18.0); // Back row in the nav column (top row, 36 px tall)
+    assert!(!n.app.settings_open, "Back closes the settings OS window");
+    assert!(root_cmds.contains(&C::Focus), "Back returns focus to the main window");
+    n.step_main(vec![]);
+
+    n.main_click(gear.x, gear.y);
+    assert!(n.app.settings_open);
+    n.shared.lock().unwrap().close = true;
+    n.step_main(vec![]);
+    assert!(!n.app.settings_open, "an OS close request (Alt+F4 / native close) closes settings");
+    assert!(n.root_cmds.contains(&C::Focus), "OS close returns focus to the main window: {:?}", n.root_cmds);
+    n.step_main(vec![]);
+    assert!(n.app.window_rects.contains_key("settings"), "window rect record stays available to tests");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

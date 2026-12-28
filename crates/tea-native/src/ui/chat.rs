@@ -11,9 +11,9 @@ use serde_json::Value;
 use crate::app::{ComposerMode, ItemDraft, NativeApp, ProfileView, SettingsPage, TabKind};
 use crate::i18n::{t, tv};
 use crate::icons::{self, Icon};
-use crate::state::{ChatState, Item, NoticeLevel};
+use crate::state::{ChatState, Item, NoticeLevel, Plan};
 use crate::theme::Palette;
-use crate::ui::{alpha, btn_colors, Btn};
+use crate::ui::{alpha, btn_state_colors, deepen, row_button_states, state_button, Btn};
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
@@ -40,30 +40,24 @@ fn provider_needs_setup(app: &NativeApp) -> bool {
     app.provider_needs_setup()
 }
 
+/// Horizontal inset shared by the top bar and the chat column's outer geometry (timeline,
+/// queue strip, composer card). Tight padding keeps the conversation and composer close to
+/// the sidebar, VS Code-style; `composer_auto_h` mirrors it for the composer's wrap width.
+const CHAT_PAD_X: f32 = 8.0;
+
 // ------------------------------------------------------------------ top bar
 
 pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let cy = rect.center().y;
 
-    // ---- left: context title + session chip + tabs ----
-    let mut x = rect.left() + 18.0;
+    // ---- left: optional session chip + file/agent tabs ----
+    // No redundant "New chat / Chat" title: chat creation lives on the sidebar's "+" and
+    // the tab strip only appears once at least one file tab exists (the lone agent tab
+    // is the default view and needs no pill).
+    let mut x = rect.left() + CHAT_PAD_X;
     let active_tab = app.tabs.iter().find(|t| t.id == app.active_tab).cloned();
     let is_file = active_tab.as_ref().map(|t| t.kind == TabKind::File).unwrap_or(false);
-    let title = match &active_tab {
-        Some(t) if t.kind == TabKind::File => t.title.clone(),
-        _ => {
-            if app.state.connection == crate::state::Connection::Connected {
-                t("Chat")
-            } else {
-                t("New chat")
-            }
-        }
-    };
-    let galley = ui.painter().layout_no_wrap(title.clone(), FontId::proportional(14.5), pal.text);
-    let tw = galley.size().x.min(190.0);
-    ui.painter().galley(pos2(x, cy - galley.size().y / 2.0), galley, pal.text);
-    x += tw + 10.0;
 
     if !is_file {
         if let Some(sid) = app.state.session_id.clone() {
@@ -73,16 +67,32 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
                 let cr = Rect::from_min_size(pos2(x, cy - 11.0), vec2(cwr + 16.0, 22.0));
                 let resp = ui.interact(cr, ui.id().with("sid-chip"), Sense::click());
                 crate::ui::accessible_button(&resp, t("Copy session id"));
-                let bg = if resp.hovered() { pal.primary_soft } else { alpha(pal.surface, 180) };
+                let pressed = resp.is_pointer_button_down_on();
+                let hovered = resp.hovered();
+                let bg = if pressed {
+                    pal.primary_soft_2
+                } else if hovered {
+                    pal.primary_soft
+                } else {
+                    alpha(pal.surface, 180)
+                };
                 ui.painter().rect_filled(cr, CornerRadius::same(255), bg);
-                ui.painter().rect_stroke(cr, CornerRadius::same(255), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    cr,
+                    CornerRadius::same(255),
+                    Stroke::new(1.0_f32, if hovered || pressed { pal.primary } else { pal.border }),
+                    egui::StrokeKind::Inside,
+                );
                 ui.painter().text(
                     cr.center(),
                     Align2::CENTER_CENTER,
                     &short,
                     FontId::monospace(11.0),
-                    if resp.hovered() { pal.primary_ink } else { pal.text_2 },
+                    if hovered || pressed { pal.primary_ink } else { pal.text_2 },
                 );
+                if hovered || pressed {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
                 let resp = resp.on_hover_text(t("Copy session id"));
                 if resp.clicked() {
                     app.copy_text(ctx, &sid);
@@ -92,12 +102,13 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         }
     }
 
-    // Tabs
+    // Tabs (hidden while the lone agent tab is the only tab; shown again for file tabs)
     let tabs = app.tabs.clone();
+    let show_tabs = tabs.len() > 1;
     let mut switch_to: Option<String> = None;
     let mut close_id: Option<String> = None;
     let tab_font = FontId::proportional(12.5);
-    for tab in &tabs {
+    for tab in tabs.iter().filter(|_| show_tabs) {
         let label = if tab.kind == TabKind::Agent { t("Chat") } else { tab.title.clone() };
         let marker_w = match tab.kind {
             TabKind::Agent => 8.0,
@@ -121,10 +132,18 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let active = app.active_tab == tab.id;
         let resp = ui.interact(tr, ui.id().with(("tab", &tab.id)), Sense::click());
         crate::ui::accessible_button(&resp, format!("{} {label}", t("Switch to")));
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
         let fill = if active {
-            pal.surface
-        } else if resp.hovered() {
-            alpha(pal.surface, 150)
+            if pressed {
+                pal.surface_3
+            } else {
+                pal.surface
+            }
+        } else if pressed {
+            deepen(pal.surface_3, pal, 0.12)
+        } else if hovered {
+            pal.surface_3
         } else {
             Color32::TRANSPARENT
         };
@@ -133,6 +152,9 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         }
         if active {
             ui.painter().rect_stroke(tr, CornerRadius::same(crate::ui::R_MD), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+        }
+        if hovered || pressed {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
         // leading marker
         let mc = pos2(tr.left() + 10.0 + marker_w / 2.0, cy);
@@ -147,7 +169,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
                 ui.painter().text(chip.center(), Align2::CENTER_CENTER, &ext, FontId::proportional(8.0), pal.primary_ink);
             }
         }
-        let tcol = if active { pal.text } else { pal.text_2 };
+        let tcol = if active || hovered || pressed { pal.text } else { pal.text_2 };
         let text_x = tr.left() + 10.0 + marker_w + 6.0;
         ui.painter().text(pos2(text_x, cy), Align2::LEFT_CENTER, shown, tab_font.clone(), tcol);
         if has_close {
@@ -157,10 +179,23 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             let cr = Rect::from_center_size(pos2(tr.right() - 6.0 - 9.0, cy), vec2(18.0, 18.0));
             let cresp = ui.interact(cr, ui.id().with(("tab-close", &tab.id)), Sense::click());
             crate::ui::accessible_button(&cresp, format!("{} {label}", t("Close")));
-            if cresp.hovered() {
-                ui.painter().rect_filled(cr, CornerRadius::same(6), pal.surface_3);
+            let cpress = cresp.is_pointer_button_down_on();
+            if cpress {
+                ui.painter().rect_filled(cr, CornerRadius::same(6), pal.primary_soft_2);
+            } else if cresp.hovered() {
+                ui.painter().rect_filled(cr, CornerRadius::same(6), pal.selected);
             }
-            icons::draw(ui.painter(), Rect::from_center_size(cr.center(), vec2(10.0, 10.0)), Icon::Close, if cresp.hovered() { pal.text } else { pal.muted });
+            let ccol = if cpress {
+                pal.primary_ink
+            } else if cresp.hovered() {
+                pal.text
+            } else {
+                pal.muted
+            };
+            icons::draw(ui.painter(), Rect::from_center_size(cr.center(), vec2(10.0, 10.0)), Icon::Close, ccol);
+            if cresp.hovered() || cpress {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
             if cresp.clicked() {
                 close_id = Some(tab.id.clone());
             }
@@ -176,19 +211,8 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         app.set_active_tab(&id);
     }
 
-    // ---- right: approval bell, problems, quick open ----
-    let mut rx = rect.right() - 18.0;
-    {
-        let r = Rect::from_center_size(pos2(rx - 13.0, cy), vec2(28.0, 28.0));
-        let resp = ui.interact(r, ui.id().with("top-quick-open"), Sense::click());
-        crate::ui::paint_icon_button(ui, pal, r, &resp, Icon::Search, false, &t("Search"));
-        if resp.on_hover_text(format!("{}  (Ctrl+P)", t("Search"))).clicked() {
-            app.search.scope = crate::app::SearchScope::All;
-            app.search.focus = true;
-            app.search.hide_dropdown = false;
-        }
-        rx -= 32.0;
-    }
+    // ---- right: approval bell, problems ----
+    let mut rx = rect.right() - CHAT_PAD_X;
     let pending = app.state.pending_approvals.len();
     if pending > 0 {
         let label = format!("{pending}");
@@ -196,10 +220,27 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let r = Rect::from_center_size(pos2(rx - w / 2.0, cy), vec2(w, 24.0));
         let resp = ui.interact(r, ui.id().with("top-bell"), Sense::click());
         crate::ui::accessible_button(&resp, t("Pending approvals"));
-        ui.painter().rect_filled(r, CornerRadius::same(255), pal.warning_soft);
-        ui.painter().rect_stroke(r, CornerRadius::same(255), Stroke::new(1.0_f32, alpha(pal.warning, 90)), egui::StrokeKind::Inside);
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
+        let bell_bg = if pressed {
+            deepen(pal.warning_soft, pal, 0.18)
+        } else if hovered {
+            deepen(pal.warning_soft, pal, 0.09)
+        } else {
+            pal.warning_soft
+        };
+        ui.painter().rect_filled(r, CornerRadius::same(255), bell_bg);
+        ui.painter().rect_stroke(
+            r,
+            CornerRadius::same(255),
+            Stroke::new(1.0_f32, alpha(pal.warning, if hovered || pressed { 170 } else { 90 })),
+            egui::StrokeKind::Inside,
+        );
         icons::draw(ui.painter(), Rect::from_center_size(pos2(r.left() + 13.0, cy), vec2(13.0, 13.0)), Icon::Bell, pal.warning);
         ui.painter().text(r.center() + vec2(7.0, 0.0), Align2::CENTER_CENTER, label, FontId::proportional(11.5), pal.warning);
+        if hovered || pressed {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
         if resp.on_hover_text(tv("{count} pending approval(s)", &[("count", &pending.to_string())])).clicked() {
             // The modal is always shown while pending; nothing extra to open.
         }
@@ -220,9 +261,26 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let r = Rect::from_center_size(pos2(rx - w / 2.0, cy), vec2(w, 24.0));
         let resp = ui.interact(r, ui.id().with("top-problems"), Sense::click());
         crate::ui::accessible_button(&resp, t("Open Problems"));
-        ui.painter().rect_filled(r, CornerRadius::same(255), pal.surface);
-        ui.painter().rect_stroke(r, CornerRadius::same(255), Stroke::new(1.0_f32, alpha(col, 90)), egui::StrokeKind::Inside);
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
+        let prob_bg = if pressed {
+            deepen(pal.surface_3, pal, 0.12)
+        } else if hovered {
+            pal.surface_3
+        } else {
+            pal.surface
+        };
+        ui.painter().rect_filled(r, CornerRadius::same(255), prob_bg);
+        ui.painter().rect_stroke(
+            r,
+            CornerRadius::same(255),
+            Stroke::new(1.0_f32, alpha(col, if hovered || pressed { 170 } else { 90 })),
+            egui::StrokeKind::Inside,
+        );
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.5), col);
+        if hovered || pressed {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
         if resp.on_hover_text(t("Open Problems")).clicked() {
             crate::ui::toggle_problems(app, ctx);
         }
@@ -267,7 +325,7 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         if app.state.has_older {
             // Only the newest window of a long session was loaded: offer to page
             // in the events before it instead of silently hiding them.
-            let strip = Rect::from_min_max(pos2(msgs_rect.left() + 22.0, top), pos2(msgs_rect.right() - 22.0, top + 26.0));
+            let strip = Rect::from_min_max(pos2(msgs_rect.left() + CHAT_PAD_X, top), pos2(msgs_rect.right() - CHAT_PAD_X, top + 26.0));
             let mut sui = ui.new_child(UiBuilder::new().max_rect(strip).layout(Layout::left_to_right(Align::Center)));
             sui.spacing_mut().item_spacing.x = 8.0;
             sui.label(RichText::new(format!("… {}", t("Older events omitted"))).size(11.5).color(pal.muted));
@@ -276,7 +334,7 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             }
             top += 30.0;
         }
-        let inner = Rect::from_min_max(pos2(msgs_rect.left() + 22.0, top), pos2(msgs_rect.right() - 22.0, msgs_rect.bottom() - 4.0));
+        let inner = Rect::from_min_max(pos2(msgs_rect.left() + CHAT_PAD_X, top), pos2(msgs_rect.right() - CHAT_PAD_X, msgs_rect.bottom() - 4.0));
         // Decode any user-message image thumbnails before borrowing the timeline state
         // immutably (texture cache lives on the app).
         let image_paths: Vec<String> = app
@@ -297,23 +355,32 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         let timeline_state = &app.state;
         let model = app.settings.model.clone();
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-            egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                draw_timeline(ui, pal_t, timeline_state, &model, textures);
-            });
+            // Long histories are virtualized: only the items intersecting the scroll viewport
+            // (plus an overscan margin) are laid out each frame, positioned from cached item
+            // heights. Short chats and the welcome screen keep the simple full layout.
+            if timeline_state.items.len() >= TIMELINE_VIRTUALIZE_MIN {
+                draw_timeline_virtual(ui, pal_t, timeline_state, &model, textures);
+            } else {
+                egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    draw_timeline(ui, pal_t, timeline_state, &model, textures);
+                });
+            }
         });
     }
     // Queued messages strip sits between the timeline and the composer.
     if queue_h > 0.0 {
         let strip = Rect::from_min_max(
-            pos2(rect.left() + 22.0, rect.bottom() - composer_h - queue_h + 2.0),
-            pos2(rect.right() - 22.0, rect.bottom() - composer_h - 2.0),
+            pos2(rect.left() + CHAT_PAD_X, rect.bottom() - composer_h - queue_h + 2.0),
+            pos2(rect.right() - CHAT_PAD_X, rect.bottom() - composer_h - 2.0),
         );
         draw_queue_strip(app, ui, strip);
     }
-    // Drag handle on the message/composer boundary: drag up to grow the input area.
+    // Drag handle on the message/composer boundary: drag up to grow the input area. Inset
+    // 12 px inside the composer card edges (CHAT_PAD_X + 12, was 30 with an 18 px card inset).
     let boundary_y = rect.bottom() - composer_h;
-    let handle = Rect::from_min_max(pos2(rect.left() + 30.0, boundary_y - 4.0), pos2(rect.right() - 30.0, boundary_y + 4.0));
+    let handle_inset = CHAT_PAD_X + 12.0;
+    let handle = Rect::from_min_max(pos2(rect.left() + handle_inset, boundary_y - 4.0), pos2(rect.right() - handle_inset, boundary_y + 4.0));
     let hresp = ui.interact(handle, composer_resize_id, Sense::click_and_drag());
     if hresp.hovered() || hresp.dragged() {
         ctx.set_cursor_icon(CursorIcon::ResizeVertical);
@@ -327,21 +394,21 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     if hresp.drag_stopped() {
         app.save_settings();
     }
-    let comp_rect = Rect::from_min_max(pos2(rect.left() + 18.0, rect.bottom() - composer_h + 6.0), pos2(rect.right() - 18.0, rect.bottom() - 12.0));
+    let comp_rect = Rect::from_min_max(pos2(rect.left() + CHAT_PAD_X, rect.bottom() - composer_h + 6.0), pos2(rect.right() - CHAT_PAD_X, rect.bottom() - 12.0));
     draw_composer(app, ui, comp_rect, ctx);
     draw_popups(app, ctx);
 }
 
 // ---- composer auto-height -----------------------------------------------------------------
 // Geometry mirrored from `draw_composer` + the `comp_rect` insets in `draw_chat`:
-//   `comp_rect` is inset 18 px left/right (36) and 6 px top / 12 px bottom (18) from the
-//   chat pane; `draw_composer` shrinks it by 10 px top/bottom (20) and reserves a 30 px
-//   bottom toolbar plus a 4 px gap (34); the TextEdit adds its default 2 px top/bottom
-//   margin (4). The input rect height is therefore `composer_h - 72` without thumbnails
-//   and `composer_h - 130` with the 54 px strip + 4 px gap.
+//   `comp_rect` is inset `CHAT_PAD_X` (8 px) left/right (16) and 6 px top / 12 px bottom
+//   (18) from the chat pane; `draw_composer` shrinks it by 10 px top/bottom (20) and
+//   reserves a 30 px bottom toolbar plus a 4 px gap (34); the TextEdit adds its default
+//   2 px top/bottom margin (4). The input rect height is therefore `composer_h - 72`
+//   without thumbnails and `composer_h - 130` with the 54 px strip + 4 px gap.
 const COMPOSER_FONT_SIZE: f32 = 13.5; // matches the composer TextEdit font / hint size
 const COMPOSER_MIN_ROWS: f32 = 2.0; // matches `.desired_rows(2)` on the composer TextEdit
-const COMPOSER_CHROME_H: f32 = 76.0; // 18 (card insets) + 20 (inner shrink) + 34 (toolbar) + 4 (edit margin)
+const COMPOSER_CHROME_H: f32 = 76.0; // 18 (card vertical insets: 6 top + 12 bottom) + 20 (inner shrink 10+10) + 34 (toolbar 30+4) + 4 (edit margin)
 const COMPOSER_THUMBS_H: f32 = 54.0; // pending-image thumbnail strip height
 const COMPOSER_THUMBS_GAP: f32 = 4.0; // gap between the thumbnail strip and the text input
 const COMPOSER_TEXT_CUSHION: f32 = 4.0; // breathing room below the last text row
@@ -355,10 +422,10 @@ const COMPOSER_MIN_H: f32 = 90.0; // hard lower clamp shared with the drag handl
 /// the result tracks what egui actually paints. Never returns less than `COMPOSER_BASE_H`.
 fn composer_auto_h(ctx: &egui::Context, pane_w: f32, text: &str, has_images: bool) -> f32 {
     let font_id = FontId::proportional(COMPOSER_FONT_SIZE);
-    // Card width = pane_w - 36, input width = card width - 28 (14 px inner shrink each
-    // side), and the TextEdit wraps at input width - its 4+4 px horizontal margin
-    // (clamped to 24 px minimum, as the TextEdit does).
-    let wrap_w = (pane_w - 36.0 - 28.0 - 8.0).max(24.0);
+    // Card width = pane_w - 2 * CHAT_PAD_X, input width = card width - 28 (14 px inner
+    // shrink each side), and the TextEdit wraps at input width - its 4+4 px horizontal
+    // margin (clamped to 24 px minimum, as the TextEdit does).
+    let wrap_w = (pane_w - 2.0 * CHAT_PAD_X - 28.0 - 8.0).max(24.0);
     let (row_h, galley_h) = ctx.fonts_mut(|f| {
         let row_h = f.row_height(&font_id);
         let galley_h = if text.is_empty() { 0.0 } else { f.layout(text.to_owned(), font_id.clone(), Color32::PLACEHOLDER, wrap_w).size().y };
@@ -463,102 +530,647 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
     });
 }
 
-fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str, textures: &std::collections::HashMap<String, egui::TextureHandle>) {
-    if let Some(plan) = &st.plan {
-        egui::Frame::new()
-            .fill(pal.surface)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(crate::ui::R_XL))
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(t("Plan")).size(12.0).color(pal.violet).strong());
-                if !plan.goal.is_empty() {
-                    ui.label(RichText::new(&plan.goal).size(13.0).color(pal.text).strong());
-                }
-                for (i, s) in plan.steps.iter().enumerate() {
-                    ui.label(RichText::new(format!("{}. {}", i + 1, s)).size(12.5).color(pal.text_2));
-                }
-                if !plan.done_criteria.is_empty() {
-                    ui.label(RichText::new(format!("{}: {}", t("Done when"), plan.done_criteria.join("; "))).size(11.5).color(pal.muted));
-                }
-            });
-        ui.add_space(8.0);
+/// Minimum number of timeline items before the timeline switches to viewport-windowed
+/// rendering with cached item heights. Shorter lists (fresh chats, welcome screen) keep the
+/// simple sequential layout, which is cheaper than consulting the height cache.
+const TIMELINE_VIRTUALIZE_MIN: usize = 40;
+/// Extra content pixels drawn above and below the visible viewport so fast scrolling does
+/// not reveal blank rows for a frame.
+const TIMELINE_OVERSCAN: f32 = 280.0;
+/// Content widths within this many points share cached heights (wrapping is stable at this
+/// tolerance, and visible items re-measure themselves whenever they are drawn).
+const TIMELINE_WIDTH_TOL: f32 = 1.0;
+/// A changed width must stay within this many points of the previous frame's width before
+/// the cache pays for a full re-measure (debounces window resize / zoom transitions).
+const TIMELINE_WIDTH_STABLE: f32 = 0.2;
+/// Rough height used for newly appended or changed items until they are laid out in the
+/// viewport (new items sit at the bottom, which is visible while streaming, so this only
+/// covers a single frame).
+const TIMELINE_ESTIMATE_H: f32 = 64.0;
+/// Rough height of a plan block that appeared since the last layout pass.
+const TIMELINE_PLAN_ESTIMATE_H: f32 = 160.0;
+/// More changed items than this in one frame means the list was rebuilt/replaced (session
+/// switch, hydration) rather than incrementally updated → full re-measure.
+const TIMELINE_MAX_MUTATIONS: usize = 8;
+/// More newly appended items than this in one frame → full re-measure.
+const TIMELINE_MAX_APPEND: usize = 32;
+/// Maximum number of leading items that may have been dropped by the `MAX_ITEMS` cap in one
+/// frame while still reconciling incrementally.
+const TIMELINE_MAX_SHIFT: usize = 8;
+
+fn timeline_layout_id() -> Id {
+    Id::new("chat-timeline-layout")
+}
+
+/// Cheap per-item fingerprint: changes whenever the item's rendered height could change.
+/// It combines field lengths, scalar fields and a handful of sampled text bytes (O(1) per
+/// item) instead of hashing whole message bodies, so checking every item each frame stays
+/// cheap even in debug builds.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct ItemSig {
+    kind: u8,
+    seq: u64,
+    aux: u64,
+    len_a: u32,
+    len_b: u32,
+    fp_a: u64,
+    fp_b: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TimelineEntry {
+    sig: ItemSig,
+    height: f32,
+    measured: bool,
+}
+
+/// Cached heights for the chat timeline, stored in egui temp data (`Context::data_mut`) so
+/// they survive across frames while only `draw_chat` needs them.
+#[derive(Clone, Default)]
+struct TimelineLayout {
+    /// Content width the cached heights were measured at.
+    measured_width: f32,
+    lang: &'static str,
+    model: String,
+    /// True once `entries` holds real measured heights for the current items and header.
+    ready: bool,
+    /// Width observed on the last frame while waiting for a width change to settle.
+    pending_width: Option<f32>,
+    entries: Vec<TimelineEntry>,
+    plan_sig: u64,
+    plan_height: f32,
+    plan_measured: bool,
+}
+
+/// One frame's layout decision produced by [`TimelineLayout::prepare`].
+enum TimelinePass {
+    /// Draw every item sequentially and record the resulting heights.
+    Measure,
+    /// Draw only the items intersecting the viewport.
+    Windowed(WindowedPlan),
+}
+
+struct WindowedPlan {
+    /// Cached height of the plan block at the top (includes its trailing gap); 0 if none.
+    plan_height: f32,
+    /// Whether the plan block must be drawn this frame.
+    draw_plan: bool,
+    /// First visible item index.
+    start: usize,
+    /// One past the last visible item index.
+    end: usize,
+    /// Y offset of `items[start]` relative to the top of the item region (below the plan).
+    start_y: f32,
+    /// Cached heights of `items[start..end]`.
+    heights: Vec<f32>,
+    /// Total height of all items (excluding the plan block).
+    items_total: f32,
+}
+
+fn clamp_u32(value: usize) -> u32 {
+    value.min(u32::MAX as usize) as u32
+}
+
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    for item in &st.items {
-        match item {
-            Item::User { text, images, .. } => {
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    egui::Frame::new().fill(pal.user_bubble).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                        ui.set_max_width((ui.available_width() * 0.72).max(120.0));
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            if !images.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    for img in images {
-                                        if let Some(tex) = textures.get(&img.path) {
-                                            let [tw, th] = tex.size();
-                                            let scale = (230.0 / tw.max(1) as f32).min(1.0);
-                                            let size = vec2((tw as f32 * scale).max(8.0), (th as f32 * scale).max(8.0));
-                                            let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
-                                            ui.painter().add(egui::Shape::image(
-                                                tex.id(),
-                                                r,
-                                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            ));
-                                            let resp = resp.on_hover_text(img.path.clone());
-                                            crate::ui::accessible_button(&resp, t("Attached image"));
-                                        } else {
-                                            crate::ui::pill(ui, pal, &format!("🖼 {}", t("Image")), Color32::WHITE, pal.surface_2, pal.border)
-                                                .on_hover_text(img.path.clone());
-                                        }
-                                    }
-                                });
-                                if !text.trim().is_empty() {
-                                    ui.add_space(2.0);
-                                }
-                            }
-                            if !text.trim().is_empty() {
-                                ui.add(egui::Label::new(RichText::new(text).size(13.5).color(Color32::WHITE)).wrap());
-                            }
-                        });
-                    });
-                });
-                ui.add_space(6.0);
+    hash
+}
+
+/// O(1) content fingerprint: length plus five sampled bytes (start, quarters, end). Enough to
+/// catch streaming appends, replaced tool previews and edited text without scanning bodies.
+fn text_fingerprint(text: &str) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (n as u64);
+    if n == 0 {
+        return hash.wrapping_mul(PRIME);
+    }
+    for index in [0, n / 4, n / 2, (n / 4) * 3, n - 1] {
+        hash = (hash ^ (bytes[index.min(n - 1)] as u64 + 1)).wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Fingerprint of the token numbers that drive the answer stats line.
+fn usage_fingerprint(usage: Option<&Value>) -> u64 {
+    let Some(usage) = usage else { return 0 };
+    let mut hash: u64 = 1;
+    for key in ["input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"] {
+        let value = usage.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+        hash = (hash.rotate_left(13) ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    hash
+}
+
+fn item_sig(item: &Item) -> ItemSig {
+    match item {
+        Item::User { seq, text, images, .. } => {
+            let mut fp = text_fingerprint(text);
+            for image in images {
+                fp = fp.rotate_left(9) ^ text_fingerprint(&image.path);
             }
-            Item::Assistant { seq, text, reasoning, usage, elapsed_ms, .. } => {
-                draw_assistant(ui, pal, Id::new(("reasoning", *seq)), text, reasoning, false);
-                if let Some(u) = usage {
-                    let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
-                    answer_stats(ui, pal, u, model, *elapsed_ms);
-                }
-                ui.add_space(6.0);
+            ItemSig { kind: 1, seq: *seq, aux: images.len() as u64, len_a: clamp_u32(text.len()), len_b: 0, fp_a: fp, fp_b: 0 }
+        }
+        Item::Assistant { seq, text, reasoning, usage, elapsed_ms, .. } => ItemSig {
+            kind: 2,
+            seq: *seq,
+            aux: *elapsed_ms,
+            len_a: clamp_u32(text.len()),
+            len_b: clamp_u32(reasoning.len()),
+            fp_a: text_fingerprint(text),
+            fp_b: text_fingerprint(reasoning) ^ usage_fingerprint(usage.as_ref()).rotate_left(29),
+        },
+        Item::Tool { seq, result_seq, name, status, preview, duration_ms, .. } => ItemSig {
+            kind: 3,
+            seq: *seq,
+            aux: (*result_seq) ^ (*duration_ms).rotate_left(24),
+            len_a: clamp_u32(preview.len()),
+            len_b: clamp_u32(name.len()),
+            fp_a: text_fingerprint(preview),
+            fp_b: text_fingerprint(name) ^ text_fingerprint(status).rotate_left(21),
+        },
+        Item::Notice { seq, level, title, detail } => ItemSig {
+            kind: 4,
+            seq: *seq,
+            aux: match level {
+                NoticeLevel::Info => 1,
+                NoticeLevel::Success => 2,
+                NoticeLevel::Warn => 3,
+                NoticeLevel::Error => 4,
+            },
+            len_a: clamp_u32(detail.len()),
+            len_b: clamp_u32(title.len()),
+            fp_a: text_fingerprint(detail) ^ text_fingerprint(title).rotate_left(7),
+            fp_b: 0,
+        },
+    }
+}
+
+/// Fingerprint of the plan card (0 means no plan). Plan text is short, so it is hashed in full.
+fn plan_signature(plan: Option<&Plan>) -> u64 {
+    let Some(plan) = plan else { return 0 };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash = fnv1a(hash ^ 1, plan.goal.as_bytes());
+    hash = fnv1a(hash ^ 2, &(plan.steps.len() as u64).to_le_bytes());
+    for step in &plan.steps {
+        hash = fnv1a(hash ^ 3, step.as_bytes());
+    }
+    hash = fnv1a(hash ^ 4, &(plan.done_criteria.len() as u64).to_le_bytes());
+    for criterion in &plan.done_criteria {
+        hash = fnv1a(hash ^ 5, criterion.as_bytes());
+    }
+    hash | 1 // never collide with "no plan" (0)
+}
+
+/// Stable widget-id salt for one timeline item. Items keep their collapsing/selection state
+/// across frames because every item is laid out in a child UI keyed by this salt.
+fn item_scope_salt(item: &Item) -> (&'static str, u64) {
+    match item {
+        Item::User { seq, .. } => ("chat-item-user", *seq),
+        Item::Assistant { seq, .. } => ("chat-item-assistant", *seq),
+        Item::Tool { seq, .. } => ("chat-item-tool", *seq),
+        Item::Notice { seq, .. } => ("chat-item-notice", *seq),
+    }
+}
+
+fn entry_height(entry: &TimelineEntry) -> f32 {
+    if entry.height.is_finite() && entry.height > 0.0 {
+        entry.height.max(1.0)
+    } else {
+        TIMELINE_ESTIMATE_H
+    }
+}
+
+impl TimelineLayout {
+    /// Reconcile the cached entries with the current items/plan and decide how to draw this
+    /// frame. Window coordinates (`viewport`, `plan_height`, `start_y`) are content-space:
+    /// `viewport.min.y` is the scroll offset and 0 is the top of the scroll content.
+    fn prepare(&mut self, items: &[Item], plan: Option<&Plan>, width: f32, lang: &'static str, model: &str, viewport: Rect) -> TimelinePass {
+        let plan_sig = plan_signature(plan);
+        let header_changed = !self.ready || self.lang != lang || self.model.as_str() != model;
+        if header_changed {
+            return self.begin_measure(width, lang, model, plan_sig, plan.is_some());
+        }
+        if (self.measured_width - width).abs() > TIMELINE_WIDTH_TOL {
+            // Width moved (window / pane resize, zoom). Defer the full re-measure until it
+            // stops changing so dragging a window edge does not trigger one per frame.
+            if self.pending_width.is_some_and(|pending| (pending - width).abs() <= TIMELINE_WIDTH_STABLE) {
+                return self.begin_measure(width, lang, model, plan_sig, plan.is_some());
             }
-            Item::Tool { name, args, status, preview, duration_ms, .. } => {
-                draw_tool_card(ui, pal, name, args, status, preview, *duration_ms);
-                ui.add_space(4.0);
-            }
-            Item::Notice { level, title, detail, .. } => {
-                let (col, icon) = match level {
-                    NoticeLevel::Info => (pal.primary_ink, Icon::Info),
-                    NoticeLevel::Success => (pal.success, Icon::Check),
-                    NoticeLevel::Warn => (pal.warning, Icon::Warn),
-                    NoticeLevel::Error => (pal.danger, Icon::Warn),
-                };
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-                    icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, col);
-                    ui.label(RichText::new(t(title)).size(12.0).color(col).strong());
-                    if !detail.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(crate::ui::truncate(detail, 220)).size(11.5).color(pal.text_2)).wrap());
-                    }
-                });
-                ui.add_space(4.0);
+            self.pending_width = Some(width);
+        } else {
+            self.pending_width = None;
+        }
+        if self.sync_entries(items) {
+            return self.begin_measure(width, lang, model, plan_sig, plan.is_some());
+        }
+        if self.plan_sig != plan_sig {
+            self.plan_sig = plan_sig;
+            self.plan_measured = false;
+            if plan_sig == 0 {
+                self.plan_height = 0.0;
+                self.plan_measured = true;
+            } else if self.plan_height <= 0.0 {
+                self.plan_height = TIMELINE_PLAN_ESTIMATE_H;
             }
         }
+        let plan_height = if plan_sig == 0 { 0.0 } else { self.plan_height.max(1.0) };
+        let draw_plan = plan_sig != 0 && (!self.plan_measured || viewport.min.y <= plan_height + TIMELINE_OVERSCAN);
+        self.window(items.len(), plan_height, draw_plan, viewport)
     }
-    // Streaming buffers (assistant text still arriving).
+
+    fn begin_measure(&mut self, width: f32, lang: &'static str, model: &str, plan_sig: u64, has_plan: bool) -> TimelinePass {
+        self.entries.clear();
+        self.ready = false;
+        self.pending_width = None;
+        self.measured_width = width;
+        self.lang = lang;
+        self.model.clear();
+        self.model.push_str(model);
+        self.plan_sig = plan_sig;
+        self.plan_measured = false;
+        self.plan_height = if has_plan { self.plan_height.max(1.0) } else { 0.0 };
+        TimelinePass::Measure
+    }
+
+    /// Align `entries` with `items`. Returns true when the cache shape no longer matches and
+    /// a full re-measure is needed.
+    fn sync_entries(&mut self, items: &[Item]) -> bool {
+        let n = items.len();
+        let old = self.entries.len();
+        if old == n {
+            let mut mismatches: Vec<usize> = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                if item_sig(item) != self.entries[index].sig {
+                    mismatches.push(index);
+                    if mismatches.len() > TIMELINE_MAX_MUTATIONS {
+                        break;
+                    }
+                }
+            }
+            if mismatches.is_empty() {
+                return false;
+            }
+            if mismatches[0] == 0 {
+                // The front item changed. With the `MAX_ITEMS` cap the list shifts left by
+                // one whenever a new item is appended, so look for that alignment first.
+                let max_shift = TIMELINE_MAX_SHIFT.min(old / 2);
+                let mut shift = 0usize;
+                for candidate in 1..=max_shift {
+                    if items[..n - candidate].iter().zip(&self.entries[candidate..]).all(|(item, entry)| item_sig(item) == entry.sig) {
+                        shift = candidate;
+                        break;
+                    }
+                }
+                if shift == 0 {
+                    return true;
+                }
+                self.entries.drain(..shift);
+                for item in &items[n - shift..] {
+                    self.entries.push(TimelineEntry { sig: item_sig(item), height: TIMELINE_ESTIMATE_H, measured: false });
+                }
+                return false;
+            }
+            if mismatches.len() > TIMELINE_MAX_MUTATIONS {
+                return true;
+            }
+            for index in mismatches {
+                self.entries[index].sig = item_sig(&items[index]);
+                self.entries[index].measured = false;
+            }
+            return false;
+        }
+        if n > old && old > 0 {
+            // Appends are the normal streaming path (new user / tool / assistant items).
+            let mut mismatches: Vec<usize> = Vec::new();
+            for (index, item) in items.iter().take(old).enumerate() {
+                if item_sig(item) != self.entries[index].sig {
+                    mismatches.push(index);
+                    if mismatches.len() > TIMELINE_MAX_MUTATIONS {
+                        break;
+                    }
+                }
+            }
+            let appended = n - old;
+            if mismatches.first() == Some(&0) || mismatches.len() > TIMELINE_MAX_MUTATIONS || appended > TIMELINE_MAX_APPEND {
+                return true;
+            }
+            for index in mismatches {
+                self.entries[index].sig = item_sig(&items[index]);
+                self.entries[index].measured = false;
+            }
+            for item in &items[old..] {
+                self.entries.push(TimelineEntry { sig: item_sig(item), height: TIMELINE_ESTIMATE_H, measured: false });
+            }
+            return false;
+        }
+        true
+    }
+
+    fn window(&self, item_count: usize, plan_height: f32, draw_plan: bool, viewport: Rect) -> TimelinePass {
+        let items_total: f32 = self.entries.iter().map(entry_height).sum();
+        // `viewport` is in content coordinates (0 = top of the scroll content); items start
+        // below the plan block.
+        let vis_min = viewport.min.y - TIMELINE_OVERSCAN - plan_height;
+        let vis_max = viewport.max.y + TIMELINE_OVERSCAN - plan_height;
+        let mut start = 0usize;
+        let mut start_y = 0.0f32;
+        while start < item_count {
+            let height = entry_height(&self.entries[start]);
+            if start_y + height >= vis_min {
+                break;
+            }
+            start_y += height;
+            start += 1;
+        }
+        let mut end = start;
+        let mut y = start_y;
+        while end < item_count && y < vis_max {
+            y += entry_height(&self.entries[end]);
+            end += 1;
+        }
+        let heights: Vec<f32> = self.entries[start..end].iter().map(entry_height).collect();
+        TimelinePass::Windowed(WindowedPlan { plan_height, draw_plan, start, end, start_y, heights, items_total })
+    }
+
+    fn record_plan(&mut self, height: f32) {
+        if self.plan_sig != 0 {
+            self.plan_height = height.max(1.0);
+            self.plan_measured = true;
+        }
+    }
+
+    fn record_visible(&mut self, updates: &[(usize, f32)]) {
+        for &(index, height) in updates {
+            let Some(entry) = self.entries.get_mut(index) else { continue };
+            if !height.is_finite() || height <= 0.0 {
+                continue;
+            }
+            let height = height.max(1.0);
+            if !entry.measured || (entry.height - height).abs() > 0.01 {
+                entry.height = height;
+            }
+            entry.measured = true;
+        }
+    }
+
+    fn commit_measured(&mut self, entries: Vec<TimelineEntry>, plan_height: f32, width: f32, lang: &'static str, model: &str) {
+        self.entries = entries;
+        self.measured_width = width;
+        self.lang = lang;
+        self.model.clear();
+        self.model.push_str(model);
+        self.plan_height = if self.plan_sig == 0 { 0.0 } else { plan_height.max(1.0) };
+        self.plan_measured = true;
+        self.pending_width = None;
+        self.ready = true;
+    }
+}
+
+/// Child-UI scope for the optional plan card. Returns its measured height including the gap
+/// that separates it from the first timeline item.
+fn draw_plan_at(ui: &mut Ui, pal: &Palette, plan: &Plan, left: f32, top: f32, width: f32) -> f32 {
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, 0.0));
+    let resp = ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)).id_salt("chat-timeline-plan"), |pui| {
+        pui.set_width(width);
+        draw_plan(pui, pal, plan);
+        pui.add_space(8.0);
+    });
+    resp.response.rect.height().max(1.0)
+}
+
+/// Draw one timeline item in its own child UI positioned at `(left, top)` with `width`.
+/// Returns the height the item occupied (including its trailing spacing). `max_h` is the
+/// cached height hint when windowed (0.0 during measuring passes).
+#[allow(clippy::too_many_arguments)]
+fn draw_item_at(
+    ui: &mut Ui,
+    pal: &Palette,
+    item: &Item,
+    st: &ChatState,
+    fallback_model: &str,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    left: f32,
+    top: f32,
+    width: f32,
+    max_h: f32,
+) -> f32 {
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, max_h));
+    let resp = ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)).id_salt(item_scope_salt(item)), |item_ui| {
+        item_ui.set_width(width);
+        draw_timeline_item(item_ui, pal, item, st, fallback_model, textures);
+    });
+    resp.response.rect.height().max(1.0)
+}
+
+/// Child-UI scope for the streaming / busy / outcome tail below the recorded items. Returns
+/// its height (0 when nothing trails the items).
+fn draw_tail_at(ui: &mut Ui, pal: &Palette, st: &ChatState, left: f32, top: f32, width: f32) -> f32 {
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, 0.0));
+    let resp = ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)).id_salt("chat-timeline-tail"), |tui| {
+        tui.set_width(width);
+        draw_timeline_tail(tui, pal, st);
+    });
+    let height = resp.response.rect.height();
+    if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        0.0
+    }
+}
+
+/// Full sequential timeline: plan card, every item, then the streaming / busy / outcome tail.
+/// Used for short histories; each entry is laid out in a child UI at its computed offset so
+/// widget ids and spacing match the windowed renderer exactly.
+fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str, textures: &std::collections::HashMap<String, egui::TextureHandle>) {
+    let width = ui.available_width();
+    let left = ui.max_rect().left();
+    let top = ui.max_rect().top();
+    ui.set_width(width);
+    let mut y = 0.0f32;
+    if let Some(plan) = st.plan.as_ref() {
+        y += draw_plan_at(ui, pal, plan, left, top + y, width);
+    }
+    for item in &st.items {
+        y += draw_item_at(ui, pal, item, st, fallback_model, textures, left, top + y, width, 0.0);
+    }
+    y += draw_tail_at(ui, pal, st, left, top + y, width);
+    ui.expand_to_include_y(top + y);
+}
+
+/// Windowed timeline renderer for long histories: lays out only the items intersecting the
+/// scroll viewport, positioned from cached item heights (see [`TimelineLayout`]). A cold
+/// cache (first frame, width / language / model change, session switch) costs one full
+/// measuring pass; every following frame only draws the visible window plus an overscan
+/// margin. Appends and in-place item updates are reconciled incrementally, so streaming at
+/// the bottom of a long session never triggers another full pass.
+fn draw_timeline_virtual(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str, textures: &std::collections::HashMap<String, egui::TextureHandle>) {
+    let ctx = ui.ctx().clone();
+    let lang = crate::i18n::lang().code();
+    let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
+    egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show_viewport(ui, |ui, viewport| {
+        let width = ui.available_width();
+        let content_left = ui.max_rect().left();
+        let content_top = ui.max_rect().top();
+        ui.set_width(width);
+        let pass = ctx
+            .data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).prepare(&st.items, st.plan.as_ref(), width, lang, model, viewport));
+        match pass {
+            TimelinePass::Measure => {
+                let mut entries: Vec<TimelineEntry> = Vec::with_capacity(st.items.len());
+                let mut plan_h = 0.0f32;
+                let mut y = 0.0f32;
+                if let Some(plan) = st.plan.as_ref() {
+                    plan_h = draw_plan_at(ui, pal, plan, content_left, content_top, width);
+                    y = plan_h;
+                }
+                for item in &st.items {
+                    let height = draw_item_at(ui, pal, item, st, fallback_model, textures, content_left, content_top + y, width, 0.0);
+                    entries.push(TimelineEntry { sig: item_sig(item), height, measured: true });
+                    y += height;
+                }
+                let tail_h = draw_tail_at(ui, pal, st, content_left, content_top + y, width);
+                ui.expand_to_include_y(content_top + y + tail_h);
+                ctx.data_mut(|d| {
+                    d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).commit_measured(entries, plan_h, width, lang, model);
+                });
+            }
+            TimelinePass::Windowed(plan) => {
+                // Reserve the full content height up front (cursor is still at the content
+                // origin) so the scroll bar and stick-to-bottom see the whole timeline.
+                ui.set_height(plan.plan_height + plan.items_total);
+                let mut plan_h = plan.plan_height;
+                let plan_to_draw = if plan.draw_plan { st.plan.as_ref() } else { None };
+                if let Some(active_plan) = plan_to_draw {
+                    plan_h = draw_plan_at(ui, pal, active_plan, content_left, content_top, width);
+                    ctx.data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).record_plan(plan_h));
+                }
+                let mut updates: Vec<(usize, f32)> = Vec::with_capacity(plan.heights.len());
+                // Lay out the visible run contiguously from the heights measured this frame:
+                // an item that grew/shrank (expanded reasoning, streamed preview) pushes the
+                // items below it instead of overlapping them for a frame.
+                let mut y = plan_h + plan.start_y;
+                let mut items_total = plan.items_total;
+                for (offset, (&cached, item)) in plan.heights.iter().zip(&st.items[plan.start..plan.end]).enumerate() {
+                    let index = plan.start + offset;
+                    let actual = draw_item_at(ui, pal, item, st, fallback_model, textures, content_left, content_top + y, width, cached);
+                    items_total += actual - cached;
+                    y += actual;
+                    updates.push((index, actual));
+                }
+                let items_total = items_total.max(0.0);
+                let tail_h = draw_tail_at(ui, pal, st, content_left, content_top + plan_h + items_total, width);
+                ui.expand_to_include_y(content_top + plan_h + items_total + tail_h);
+                ctx.data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).record_visible(&updates));
+            }
+        }
+    });
+}
+
+fn draw_plan(ui: &mut Ui, pal: &Palette, plan: &Plan) {
+    egui::Frame::new()
+        .fill(pal.surface)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(crate::ui::R_XL))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(t("Plan")).size(12.0).color(pal.violet).strong());
+            if !plan.goal.is_empty() {
+                ui.label(RichText::new(&plan.goal).size(13.0).color(pal.text).strong());
+            }
+            for (i, s) in plan.steps.iter().enumerate() {
+                ui.label(RichText::new(format!("{}. {}", i + 1, s)).size(12.5).color(pal.text_2));
+            }
+            if !plan.done_criteria.is_empty() {
+                ui.label(RichText::new(format!("{}: {}", t("Done when"), plan.done_criteria.join("; "))).size(11.5).color(pal.muted));
+            }
+        });
+}
+
+/// Draw one timeline item, including the trailing gap that separates it from the next item.
+fn draw_timeline_item(
+    ui: &mut Ui,
+    pal: &Palette,
+    item: &Item,
+    st: &ChatState,
+    fallback_model: &str,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
+) {
+    match item {
+        Item::User { text, images, .. } => {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                egui::Frame::new().fill(pal.user_bubble).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                    ui.set_max_width((ui.available_width() * 0.72).max(120.0));
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        if !images.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for img in images {
+                                    if let Some(tex) = textures.get(&img.path) {
+                                        let [tw, th] = tex.size();
+                                        let scale = (230.0 / tw.max(1) as f32).min(1.0);
+                                        let size = vec2((tw as f32 * scale).max(8.0), (th as f32 * scale).max(8.0));
+                                        let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
+                                        ui.painter().add(egui::Shape::image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE));
+                                        let resp = resp.on_hover_text(img.path.clone());
+                                        crate::ui::accessible_button(&resp, t("Attached image"));
+                                    } else {
+                                        crate::ui::pill(ui, pal, &format!("🖼 {}", t("Image")), Color32::WHITE, pal.surface_2, pal.border)
+                                            .on_hover_text(img.path.clone());
+                                    }
+                                }
+                            });
+                            if !text.trim().is_empty() {
+                                ui.add_space(2.0);
+                            }
+                        }
+                        if !text.trim().is_empty() {
+                            ui.add(egui::Label::new(RichText::new(text).size(13.5).color(Color32::WHITE)).wrap());
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+        Item::Assistant { seq, text, reasoning, usage, elapsed_ms, .. } => {
+            draw_assistant(ui, pal, Id::new(("reasoning", *seq)), text, reasoning, false);
+            if let Some(u) = usage {
+                let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
+                answer_stats(ui, pal, u, model, *elapsed_ms);
+            }
+            ui.add_space(6.0);
+        }
+        Item::Tool { name, args, status, preview, duration_ms, .. } => {
+            draw_tool_card(ui, pal, name, args, status, preview, *duration_ms);
+            ui.add_space(4.0);
+        }
+        Item::Notice { level, title, detail, .. } => {
+            let (col, icon) = match level {
+                NoticeLevel::Info => (pal.primary_ink, Icon::Info),
+                NoticeLevel::Success => (pal.success, Icon::Check),
+                NoticeLevel::Warn => (pal.warning, Icon::Warn),
+                NoticeLevel::Error => (pal.danger, Icon::Warn),
+            };
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, col);
+                ui.label(RichText::new(t(title)).size(12.0).color(col).strong());
+                if !detail.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(detail, 220)).size(11.5).color(pal.text_2)).wrap());
+                }
+            });
+            ui.add_space(4.0);
+        }
+    }
+}
+
+/// Streaming buffers (assistant text still arriving), busy spinner and outcome line trailing
+/// the recorded timeline items.
+fn draw_timeline_tail(ui: &mut Ui, pal: &Palette, st: &ChatState) {
     let mut keys: Vec<&String> = st.stream.keys().collect();
     keys.sort();
     for k in keys {
@@ -814,6 +1426,35 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             had
         });
     let enter_commit_only = enter_send && ime_committed;
+    // Shift+Tab cycles the permission mode in Mode-menu order (read-only → workspace-write
+    // → full-access → read-only) while the composer is focused, instead of letting the
+    // multiline TextEdit dedent or egui move focus. Only plain Shift+Tab is intercepted:
+    // plain Tab, Ctrl/Alt/Command+Shift+Tab and Shift+Tab during an IME preedit keep their
+    // default behaviour.
+    let cycle_policy = focused_prev
+        && !ime_preedit
+        && ctx.input_mut(|i| {
+            let shift_tab = |e: &egui::Event| {
+                matches!(
+                    e,
+                    egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
+                        if modifiers.shift && !modifiers.ctrl && !modifiers.command && !modifiers.alt
+                )
+            };
+            let had = i.events.iter().any(shift_tab);
+            if had {
+                i.events.retain(|e| !shift_tab(e));
+            }
+            had
+        });
+    if cycle_policy {
+        // `Memory::begin_pass` already scanned the raw input for Tab and recorded a
+        // "focus previous widget" request before this handler ran. Clear it so the
+        // composer keeps focus instead of egui moving focus away at the end of the frame.
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        let next = next_policy_mode(app.active_policy_mode());
+        app.set_policy_mode(next);
+    }
     if focused_prev {
         let (up, down) = ctx.input(|i| {
             let plain = !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
@@ -881,9 +1522,20 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             tui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
             let xr = Rect::from_min_size(pos2(r.right() - 15.0, r.top() - 3.0), vec2(18.0, 18.0));
             let xresp = tui.interact(xr, tui.id().with(("pending-img-remove", i)), Sense::click());
-            tui.painter().circle_filled(xr.center(), 8.0, pal.surface);
-            tui.painter().circle_stroke(xr.center(), 8.0, Stroke::new(1.0_f32, pal.border_strong));
-            icons::draw(tui.painter(), Rect::from_center_size(xr.center(), vec2(9.0, 9.0)), Icon::Close, pal.text_2);
+            let xpress = xresp.is_pointer_button_down_on();
+            let (xbg, xstroke, xfg) = if xpress {
+                (pal.danger, pal.danger, if pal.dark { pal.canvas } else { Color32::WHITE })
+            } else if xresp.hovered() {
+                (pal.danger_soft, pal.danger, pal.danger)
+            } else {
+                (pal.surface, pal.border_strong, pal.text_2)
+            };
+            tui.painter().circle_filled(xr.center(), 8.0, xbg);
+            tui.painter().circle_stroke(xr.center(), 8.0, Stroke::new(1.0_f32, xstroke));
+            icons::draw(tui.painter(), Rect::from_center_size(xr.center(), vec2(9.0, 9.0)), Icon::Close, xfg);
+            if xresp.hovered() || xpress {
+                tui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             if xresp.on_hover_text(t("Remove image")).clicked() {
                 remove_idx = Some(i);
             }
@@ -946,13 +1598,13 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     // Mode toggle: Chat | Task
     for (mode, key) in [(ComposerMode::Chat, "Chat"), (ComposerMode::Task, "Task")] {
         let active = app.composer_mode == mode;
-        let (fill, fg, _) = if active { btn_colors(pal, Btn::Soft) } else { (Color32::TRANSPARENT, pal.muted, Color32::TRANSPARENT) };
-        let b = egui::Button::new(RichText::new(t(key)).size(11.5).color(fg))
-            .fill(fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(7))
-            .min_size(vec2(40.0, 24.0));
-        if bui.add(b).clicked() {
+        let states = if active { btn_state_colors(pal, Btn::Soft) } else { row_button_states(pal, pal.muted) };
+        let label = RichText::new(t(key)).size(11.5);
+        let resp = state_button(&mut bui, true, pal.muted, states, |ui| {
+            let b = egui::Button::new(label).corner_radius(CornerRadius::same(7)).min_size(vec2(40.0, 24.0));
+            ui.add(b)
+        });
+        if resp.clicked() {
             app.composer_mode = mode;
             if mode == ComposerMode::Task {
                 // Load the user's Items so the item picker lists every real option (not just Inbox).
@@ -961,15 +1613,14 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
     }
 
-    // Agent permissions chip (shield icon + active policy mode): switch the live
-    // permission mode right from the composer.
+    // Permission mode chip (shield icon + active mode label): opens the Mode menu to
+    // switch the live permission mode right from the composer (Shift+Tab cycles it too).
     let policy_label = t(match app.active_policy_mode() {
         "read-only" => "Read only",
         "full-access" => "Full access",
         _ => "Smart authorization",
     });
-    let pol_resp =
-        icon_chip(&mut bui, pal, Icon::Shield, &policy_label, app.policy_popup, 110.0).on_hover_text(format!("{}: {policy_label}", t("Agent permissions")));
+    let pol_resp = icon_chip(&mut bui, pal, Icon::Shield, &policy_label, app.policy_popup, 110.0).on_hover_text(format!("{}: {policy_label}", t("Mode")));
     let pol_rect = pol_resp.rect;
     if pol_resp.clicked() {
         app.policy_popup = !app.policy_popup;
@@ -1047,8 +1698,24 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     let (total, window, pct) = context_usage(&app.state, &app.settings.context_window);
     let ring_rect = bui.allocate_exact_size(vec2(24.0, 24.0), Sense::click()).0;
     let ring_resp = bui.interact(ring_rect, bui.id().with("ctx-ring"), Sense::click());
+    let ring_click = bui.interact(ring_rect, bui.id().with("ctx-ring2"), Sense::click());
     let center = ring_rect.center();
     let radius = 7.5;
+    let ring_pressed = ring_click.is_pointer_button_down_on() || ring_resp.is_pointer_button_down_on();
+    let ring_hovered = !ring_pressed && (ring_click.hovered() || ring_resp.hovered());
+    let ring_bg = if ring_pressed {
+        pal.primary_soft_2
+    } else if ring_hovered {
+        pal.selected
+    } else {
+        Color32::TRANSPARENT
+    };
+    if ring_bg != Color32::TRANSPARENT {
+        bui.painter().circle_filled(center, 11.0, ring_bg);
+    }
+    if ring_hovered || ring_pressed {
+        bui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     bui.painter().circle_stroke(center, radius, Stroke::new(2.0_f32, pal.border_strong));
     if pct > 0.0 {
         let n = ((pct.clamp(0.0, 1.0) * 28.0).ceil() as usize).max(1);
@@ -1072,7 +1739,6 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     } else {
         tv("{total} tokens · context window not set", &[("total", &total.to_string())])
     };
-    let ring_click = bui.interact(ring_rect, bui.id().with("ctx-ring2"), Sense::click());
     crate::ui::accessible_button(&ring_click, t("Context usage"));
     if ring_click.on_hover_text(tip).clicked() || ring_resp.clicked() {
         app.ctx_popup = !app.ctx_popup;
@@ -1086,8 +1752,8 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     if !app.state.subagents.is_empty() {
         let running = app.state.subagents.iter().filter(|s| s.status == "running").count();
         let label = format!("{} {}/{}", t("Subagents"), running, app.state.subagents.len());
-        let resp = crate::ui::pill(&mut bui, pal, &label, pal.violet, pal.violet_soft, alpha(pal.violet, 70));
-        let resp = bui.interact(resp.rect, bui.id().with("subagent-chip"), Sense::click());
+        let chip_id = bui.id().with("subagent-chip");
+        let resp = status_chip(&mut bui, pal, chip_id, &label, pal.violet, pal.violet_soft);
         crate::ui::accessible_button(&resp, t("Subagents"));
         let resp = resp.on_hover_text(t("Subagents"));
         if resp.clicked() {
@@ -1110,8 +1776,8 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         .count();
     if active_tasks > 0 {
         let label = format!("{} {}", t("Active tasks"), active_tasks);
-        let resp = crate::ui::pill(&mut bui, pal, &label, pal.warning, pal.warning_soft, alpha(pal.warning, 70));
-        let resp = bui.interact(resp.rect, bui.id().with("active-tasks-chip"), Sense::click());
+        let chip_id = bui.id().with("active-tasks-chip");
+        let resp = status_chip(&mut bui, pal, chip_id, &label, pal.warning, pal.warning_soft);
         crate::ui::accessible_button(&resp, t("Show items panel"));
         let resp = resp.on_hover_text(t("Show items panel"));
         if resp.clicked() {
@@ -1124,12 +1790,18 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         let show_stop = app.state.is_busy() || app.connecting;
         let queue_mode = show_stop || app.awaiting_turn_start;
         if show_stop {
-            let b = egui::Button::new(RichText::new("■").size(12.0).color(pal.danger))
-                .fill(pal.danger_soft)
-                .stroke(Stroke::new(1.0_f32, alpha(pal.danger, 80)))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(vec2(30.0, 24.0));
-            if ui.add(b).on_hover_text(t("Stop")).clicked() {
+            let danger_fg = if pal.dark { pal.canvas } else { Color32::WHITE };
+            let states = [
+                (pal.danger_soft, pal.danger, alpha(pal.danger, 80)),
+                (deepen(pal.danger_soft, pal, 0.10), deepen(pal.danger, pal, 0.15), pal.danger),
+                (pal.danger, danger_fg, pal.danger),
+            ];
+            let label = RichText::new("■").size(12.0);
+            let sresp = state_button(ui, true, pal.muted, states, |ui| {
+                let b = egui::Button::new(label).corner_radius(CornerRadius::same(8)).min_size(vec2(30.0, 24.0));
+                ui.add(b)
+            });
+            if sresp.on_hover_text(t("Stop")).clicked() {
                 if app.connecting {
                     app.stop_session();
                     app.connecting = false;
@@ -1141,14 +1813,20 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         // Send button stays available while a turn is running so a new message can be
         // queued with the mouse (Enter queues it too).
         let has_text = !app.composer_text.trim().is_empty();
-        let (fill, fg) = if has_text { (pal.primary, Color32::WHITE) } else { (pal.surface_3, pal.muted) };
-        let b = egui::Button::new(RichText::new("↑").size(14.0).color(fg).strong())
-            .fill(fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(vec2(30.0, 24.0));
+        let states = if has_text {
+            btn_state_colors(pal, Btn::Primary)
+        } else {
+            // Empty composer: the send glyph stays inert — no hover / pressed colour change.
+            let idle = (pal.surface_3, pal.muted, Color32::TRANSPARENT);
+            [idle, idle, idle]
+        };
+        let label = RichText::new("↑").size(14.0);
+        let sresp = state_button(ui, has_text, pal.muted, states, |ui| {
+            let b = egui::Button::new(label).corner_radius(CornerRadius::same(8)).min_size(vec2(30.0, 24.0));
+            ui.add(b)
+        });
         let tip = if queue_mode { t("Queue message") } else { t("Send") };
-        if ui.add(b).on_hover_text(tip).clicked() && has_text {
+        if sresp.on_hover_text(tip).clicked() && has_text {
             let text = app.composer_text.clone();
             if app.send_prompt(text, ctx) {
                 app.composer_text.clear();
@@ -1156,12 +1834,13 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
         // Model button: provider · model
         let model_label = model_button_label(app);
-        let mb = egui::Button::new(RichText::new(model_label).size(11.5).color(pal.text_2))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT))
-            .corner_radius(CornerRadius::same(7))
-            .min_size(vec2(0.0, 24.0));
-        let mresp = ui.add(mb).on_hover_text(t("Provider, model and Base URL are set from the model button at the bottom-right of the composer."));
+        let states = row_button_states(pal, pal.text_2);
+        let label = RichText::new(model_label).size(11.5);
+        let mresp = state_button(ui, true, pal.muted, states, |ui| {
+            let mb = egui::Button::new(label).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
+            ui.add(mb)
+        });
+        let mresp = mresp.on_hover_text(t("Provider, model and Base URL are set from the model button at the bottom-right of the composer."));
         if mresp.clicked() {
             app.model_popup = !app.model_popup;
             app.ws_popup = false;
@@ -1172,6 +1851,40 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     });
 }
 
+/// Compact rounded status chip for the composer toolbar (subagent / active-task chips):
+/// the same pill geometry as `ui::pill`, but clickable with hover and pressed colour
+/// states — the soft tint deepens on hover and again while pressed, and the accent border
+/// strengthens so the chip clearly reads as interactive.
+fn status_chip(ui: &mut Ui, pal: &Palette, id: egui::Id, label: &str, accent: Color32, soft: Color32) -> egui::Response {
+    let font = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER);
+    // Same outer size as `ui::pill`: 8/2 inner padding plus the 1 px frame stroke on each side.
+    let size = vec2(galley.size().x + 18.0, galley.size().y + 6.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click());
+    let pressed = resp.is_pointer_button_down_on();
+    let hovered = resp.hovered();
+    let fill = if pressed {
+        deepen(soft, pal, 0.18)
+    } else if hovered {
+        deepen(soft, pal, 0.09)
+    } else {
+        soft
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(255), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(255),
+        Stroke::new(1.0_f32, if hovered || pressed { accent } else { alpha(accent, 70) }),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, accent);
+    if hovered || pressed {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// Compact 24px chip with a leading vector icon and a truncated label (workspace folder
 /// chip and agent-permissions chip in the composer toolbar).
 fn icon_chip(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, active: bool, max_text_w: f32) -> egui::Response {
@@ -1180,27 +1893,34 @@ fn icon_chip(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, active: bool, 
     let tw = ui.painter().layout_no_wrap(text.clone(), font.clone(), pal.text_2).size().x;
     let w = 8.0 + 13.0 + 5.0 + tw + 9.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    let pressed = resp.is_pointer_button_down_on();
     let hovered = resp.hovered();
-    let fill = if active {
+    let fill = if pressed {
+        pal.primary_soft_2
+    } else if active {
         pal.selected
     } else if hovered {
-        pal.surface_2
+        pal.surface_3
     } else {
         Color32::TRANSPARENT
     };
     if fill != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
     }
-    if active || hovered {
-        ui.painter().rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    if active || hovered || pressed {
+        let stroke = if hovered || pressed { pal.border_strong } else { pal.border };
+        ui.painter().rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
     }
-    let fg = if active {
+    let fg = if pressed || active {
         pal.primary_ink
     } else if hovered {
         pal.text
     } else {
         pal.text_2
     };
+    if hovered || pressed {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 8.0 + 6.5, rect.center().y), vec2(13.0, 13.0)), icon, fg);
     ui.painter().text(pos2(rect.left() + 8.0 + 13.0 + 5.0, rect.center().y), Align2::LEFT_CENTER, text, font, fg);
     resp
@@ -1422,7 +2142,7 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
     }
     if app.policy_popup {
         if let Some(anchor) = app.policy_anchor {
-            let total_w = 232.0 + POPUP_PAD;
+            let total_w = POLICY_POPUP_W + POPUP_PAD;
             let x = anchor.left().min(screen.right() - total_w - 8.0).max(8.0);
             let area = egui::Area::new(egui::Id::new("policy-popup"))
                 .order(egui::Order::Foreground)
@@ -1430,7 +2150,7 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
                 .fixed_pos(pos2(x, anchor.top() - POPUP_GAP));
             let inner = area.show(ctx, |ui| {
                 popup_frame(pal).show(ui, |ui| {
-                    ui.set_width(232.0);
+                    ui.set_width(POLICY_POPUP_W);
                     draw_policy_popup(app, ui);
                 });
             });
@@ -1441,24 +2161,157 @@ fn draw_popups(app: &mut NativeApp, ctx: &egui::Context) {
     }
 }
 
-/// Agent-permission mode selector (opened from the shield chip in the composer).
+/// Content width of the Mode popup (outer width adds `POPUP_PAD`). Wide enough for the
+/// two-line mode cards (icon + title/description + trailing check mark).
+const POLICY_POPUP_W: f32 = 340.0;
+
+/// Permission modes in menu order, from least to most permissive, as
+/// `(mode id, title i18n key, description i18n key)`. Shared by the Mode menu and
+/// Shift+Tab cycling in the composer.
+pub(crate) fn policy_modes() -> &'static [(&'static str, &'static str, &'static str)] {
+    &[
+        ("read-only", "Read only", "Reads files only; edits and commands are blocked or need approval"),
+        ("workspace-write", "Smart authorization", "Runs lower-risk actions; asks before risky ones"),
+        ("full-access", "Full access", "Edits files and runs commands without asking"),
+    ]
+}
+
+/// Next permission mode in [`policy_modes`] order, wrapping `full-access` back to
+/// `read-only` (Shift+Tab in the composer). Unknown/empty values resolve to the
+/// least-permissive mode.
+pub(crate) fn next_policy_mode(current: &str) -> &'static str {
+    let modes = policy_modes();
+    match modes.iter().position(|(mode, _, _)| *mode == current) {
+        Some(i) => modes[(i + 1) % modes.len()].0,
+        None => modes[0].0,
+    }
+}
+
+/// Small rounded keyboard keycap (e.g. `Shift`, `Tab`). `right` is the keycap's right
+/// edge; returns its left edge so callers can lay out a hint row right-to-left.
+fn draw_keycap(painter: &egui::Painter, pal: &Palette, right: f32, cy: f32, label: &str, font: &FontId) -> f32 {
+    let tw = painter.layout_no_wrap(label.to_string(), font.clone(), pal.text_2).size().x;
+    let w = tw + 10.0;
+    let h = 17.0;
+    let rect = Rect::from_min_max(pos2(right - w, cy - h / 2.0), pos2(right, cy + h / 2.0));
+    painter.rect_filled(rect, CornerRadius::same(4), pal.surface_2);
+    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font.clone(), pal.text_2);
+    rect.left()
+}
+
+/// Claude Code-style permission "Mode" menu (opened from the shield chip in the
+/// composer): a header row (`Mode` · `Shift` `Tab` keycaps · "to switch") followed by one
+/// clickable card per mode from least to most permissive. The active card gets a
+/// full-width rounded highlight bar and a trailing check mark on the right (never a
+/// leading checkbox); the danger mode (`full-access`) is painted in the palette's danger
+/// colours.
 fn draw_policy_popup(app: &mut NativeApp, ui: &mut Ui) {
     let pal = app.theme.palette();
-    ui.label(RichText::new(t("Agent permissions")).size(11.5).color(pal.text).strong());
-    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let width = ui.available_width();
+
+    // Header: "Mode" on the left; "Shift" "Tab" keycaps + "to switch" on the right.
+    let (hdr, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+    let key_font = FontId::proportional(10.0);
+    let hint_font = FontId::proportional(10.5);
+    ui.painter().text(pos2(hdr.left(), hdr.center().y), Align2::LEFT_CENTER, t("Mode"), FontId::proportional(11.5), pal.text_2);
+    {
+        let p = ui.painter();
+        let hint = t("to switch");
+        let hw = p.layout_no_wrap(hint.clone(), hint_font.clone(), pal.muted).size().x;
+        let hint_left = hdr.right() - hw;
+        p.text(pos2(hint_left, hdr.center().y), Align2::LEFT_CENTER, hint, hint_font, pal.muted);
+        let tab_left = draw_keycap(p, pal, hint_left - 6.0, hdr.center().y, "Tab", &key_font);
+        let _ = draw_keycap(p, pal, tab_left - 4.0, hdr.center().y, "Shift", &key_font);
+    }
+    ui.add_space(8.0);
+
     let current = app.active_policy_mode().to_string();
     let mut pick: Option<&'static str> = None;
-    for (mode, label) in [("workspace-write", "Smart authorization"), ("read-only", "Read only"), ("full-access", "Full access")] {
+    for (idx, &(mode, title_key, desc_key)) in policy_modes().iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(3.0);
+        }
         let active = current == mode;
-        // Selected rows are conveyed by the filled highlight bar alone; no leading
-        // checkbox/checkmark glyph (the user found it ugly and it rendered as tofu).
-        let resp = ui.add(
-            egui::Button::new(RichText::new(t(label)).size(12.0).color(if active { pal.primary_ink } else { pal.text }))
-                .fill(if active { pal.selected } else { Color32::TRANSPARENT })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(7))
-                .min_size(vec2(ui.available_width(), 28.0)),
-        );
+        let danger = mode == "full-access";
+        let title_col = if danger {
+            pal.danger
+        } else if active {
+            pal.primary_ink
+        } else {
+            pal.text
+        };
+        let desc_col = if active { pal.text_2 } else { pal.muted };
+        let icon = match mode {
+            "read-only" => Icon::File,
+            "full-access" => Icon::Warn,
+            _ => Icon::Shield,
+        };
+        // Lay the two text lines out first so a long description wraps (instead of being
+        // truncated) and the card grows to fit it; short ones stay on a single ~52 px row.
+        const PAD_X: f32 = 14.0;
+        const ICON_SIZE: f32 = 18.0;
+        const ICON_GAP: f32 = 10.0;
+        const CHECK_SIZE: f32 = 15.0;
+        const CHECK_GAP: f32 = 8.0;
+        let text_x_off = PAD_X + ICON_SIZE + ICON_GAP;
+        let text_w = (width - text_x_off - PAD_X - CHECK_GAP - CHECK_SIZE).max(40.0);
+        let title_gal = ui.painter().layout(t(title_key), FontId::proportional(12.5), title_col, text_w);
+        let desc_gal = ui.painter().layout(t(desc_key), FontId::proportional(11.0), desc_col, text_w);
+        let line_gap = 2.0;
+        let title_h = title_gal.size().y;
+        let text_h = title_h + line_gap + desc_gal.size().y;
+        let row_h = (text_h + 18.0).max(52.0);
+
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        crate::ui::accessible_button(&resp, t(title_key));
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let row_fill = if active {
+            if danger {
+                pal.danger_soft
+            } else {
+                pal.selected
+            }
+        } else if pressed {
+            if danger {
+                deepen(pal.danger_soft, pal, 0.12)
+            } else {
+                pal.primary_soft_2
+            }
+        } else if hovered {
+            pal.surface_3
+        } else {
+            Color32::TRANSPARENT
+        };
+        let icon_col = if danger {
+            pal.danger
+        } else if active || pressed {
+            pal.primary_ink
+        } else if hovered {
+            pal.text
+        } else {
+            pal.text_2
+        };
+        let p = ui.painter();
+        if row_fill != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(10), row_fill);
+        }
+        let icon_rect = Rect::from_center_size(pos2(rect.left() + PAD_X + ICON_SIZE / 2.0, rect.center().y), vec2(ICON_SIZE, ICON_SIZE));
+        icons::draw(p, icon_rect, icon, icon_col);
+        let text_x = rect.left() + text_x_off;
+        let text_top = rect.center().y - text_h / 2.0;
+        p.galley(pos2(text_x, text_top), title_gal, title_col);
+        p.galley(pos2(text_x, text_top + title_h + line_gap), desc_gal, desc_col);
+        // Trailing check mark on the active card only (drawn with the vector icon, so it
+        // never renders as tofu and never sits at the leading edge).
+        if active {
+            let check_col = if danger { pal.danger } else { pal.primary_ink };
+            let check_rect = Rect::from_center_size(pos2(rect.right() - PAD_X - CHECK_SIZE / 2.0, rect.center().y), vec2(CHECK_SIZE, CHECK_SIZE));
+            icons::draw(p, check_rect, Icon::Check, check_col);
+        }
         if resp.clicked() && !active {
             pick = Some(mode);
         }
@@ -1623,16 +2476,6 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             app.set_reasoning_effort(&v);
         }
     }
-    if let Some(id) = app.settings.provider.strip_prefix("profile:").map(str::to_string) {
-        if let Some(p) = app.profiles.iter().find(|p| p.id == id).cloned() {
-            ui.label(RichText::new(format!("{}: {}", t("Endpoint"), p.base_url)).size(11.0).color(pal.muted));
-            ui.label(
-                RichText::new(format!("API Key: {}", if p.has_key { format!("{} ({})", t("saved"), p.key_hint) } else { t("No API key saved") }))
-                    .size(11.0)
-                    .color(pal.muted),
-            );
-        }
-    }
     // Reference price + context window of the selected model (when known).
     {
         let sel_model = selected_model_name(app);
@@ -1655,8 +2498,8 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let connected = app.state.connection == crate::state::Connection::Connected;
     let sid = app.state.session_id.clone();
     let busy = app.state.is_busy();
-    ui.horizontal(|ui| {
-        if connected {
+    if connected {
+        ui.horizontal(|ui| {
             let apply = crate::ui::text_button(ui, pal, &t("Apply to this session"), Btn::Soft, !busy && sid.is_some());
             if apply.on_hover_text(t("Switch models inside a conversation: the sidecar restarts with the same session resumed.")).clicked() {
                 if let Some(sid) = sid {
@@ -1664,13 +2507,9 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     app.start_session(Some(sid), ctx);
                 }
             }
-        }
-        if crate::ui::text_button(ui, pal, &t("New chat"), Btn::Ghost, !busy).clicked() {
-            app.new_chat();
-            app.model_popup = false;
-        }
-    });
-    ui.add_space(2.0);
+        });
+        ui.add_space(2.0);
+    }
     ui.horizontal(|ui| {
         if crate::ui::text_button(ui, pal, &t("Manage providers…"), Btn::Subtle, true).clicked() {
             app.model_popup = false;
@@ -1729,16 +2568,20 @@ fn draw_ws_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             let name = r.replace('\\', "/").rsplit('/').next().unwrap_or(&r).to_string();
             let label_raw = format!("{name}    {r}");
             let label = crate::ui::truncate_width(ui.painter(), &label_raw, FontId::proportional(11.5), (ui.available_width() - 16.0).max(40.0));
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(11.5).color(if active { pal.primary_ink } else { pal.text }))
-                        .fill(if active { pal.selected } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(ui.available_width(), 22.0)),
-                )
-                .clicked()
-            {
+            let states = if active {
+                // Already-open workspace: static selected row.
+                let sel = (pal.selected, pal.primary_ink, Color32::TRANSPARENT);
+                [sel, sel, sel]
+            } else {
+                row_button_states(pal, pal.text)
+            };
+            let row_w = ui.available_width();
+            let label = RichText::new(label).size(11.5);
+            let resp = state_button(ui, true, pal.muted, states, |ui| {
+                let b = egui::Button::new(label).corner_radius(CornerRadius::same(6)).min_size(vec2(row_w, 22.0));
+                ui.add(b)
+            });
+            if resp.clicked() {
                 if !active {
                     app.open_workspace(&r, ctx);
                 }
@@ -1966,6 +2809,35 @@ mod tests {
     }
 
     #[test]
+    fn policy_modes_are_ordered_from_least_to_most_permissive() {
+        let modes: Vec<&str> = policy_modes().iter().map(|(mode, _, _)| *mode).collect();
+        assert_eq!(modes, vec!["read-only", "workspace-write", "full-access"], "Mode menu order: least → most permissive");
+        // Titles reuse the existing legacy dictionary keys; every mode has a description key.
+        let titles: Vec<&str> = policy_modes().iter().map(|(_, title, _)| *title).collect();
+        assert_eq!(titles, vec!["Read only", "Smart authorization", "Full access"]);
+        for (mode, title, desc) in policy_modes() {
+            assert!(!title.is_empty(), "{mode} has a title");
+            assert!(!desc.is_empty(), "{mode} has a description");
+        }
+    }
+
+    #[test]
+    fn next_policy_mode_cycles_in_menu_order() {
+        assert_eq!(next_policy_mode("read-only"), "workspace-write");
+        assert_eq!(next_policy_mode("workspace-write"), "full-access");
+        assert_eq!(next_policy_mode("full-access"), "read-only", "full-access wraps back to read-only");
+        // A full cycle returns to the starting mode.
+        let mut mode = "read-only";
+        for _ in 0..policy_modes().len() {
+            mode = next_policy_mode(mode);
+        }
+        assert_eq!(mode, "read-only");
+        // Unknown/empty values fall back to the least-permissive mode.
+        assert_eq!(next_policy_mode(""), "read-only");
+        assert_eq!(next_policy_mode("bogus"), "read-only");
+    }
+
+    #[test]
     fn configured_options_only_include_providers_with_a_key() {
         let profiles = vec![prof("prv_a", "Relay A", "anthropic", true), prof("prv_b", "Relay B", "openai", false)];
         let opts = configured_provider_options(&profiles, "https://api.example/v1", no_env);
@@ -2029,5 +2901,174 @@ mod tests {
         let (opts, any) = provider_picker_options(&[], "", "deepseek", env_ds);
         assert!(any);
         assert_eq!(opts.iter().filter(|(v, _)| v == "deepseek").count(), 1);
+    }
+
+    fn user_item(seq: u64, text: &str) -> Item {
+        Item::User { seq, text: text.to_string(), ts: None, images: Vec::new() }
+    }
+
+    fn tool_item(seq: u64, status: &str, preview: &str) -> Item {
+        Item::Tool {
+            call_id: format!("call-{seq}"),
+            name: "read".into(),
+            args: serde_json::json!({}),
+            status: status.into(),
+            preview: preview.into(),
+            exit_code: None,
+            duration_ms: 0,
+            seq,
+            result_seq: 0,
+        }
+    }
+
+    fn measured_cache(items: &[Item], height: f32, width: f32) -> TimelineLayout {
+        let mut cache = TimelineLayout::default();
+        let entries: Vec<TimelineEntry> = items.iter().map(|item| TimelineEntry { sig: item_sig(item), height, measured: true }).collect();
+        cache.commit_measured(entries, 0.0, width, "en", "model");
+        cache
+    }
+
+    fn windowed(cache: &mut TimelineLayout, items: &[Item], plan: Option<&Plan>, width: f32, viewport: Rect) -> WindowedPlan {
+        match cache.prepare(items, plan, width, "en", "model", viewport) {
+            TimelinePass::Windowed(plan) => plan,
+            TimelinePass::Measure => panic!("expected a windowed pass"),
+        }
+    }
+
+    #[test]
+    fn timeline_item_signatures_track_height_relevant_changes() {
+        assert_eq!(item_sig(&user_item(1, "hello")), item_sig(&user_item(1, "hello")), "unchanged items keep their signature");
+        assert_ne!(item_sig(&user_item(1, "hello")), item_sig(&user_item(1, "hello!")), "appended text changes the signature");
+        assert_ne!(item_sig(&user_item(1, "hello")), item_sig(&user_item(2, "hello")), "seq identifies the item");
+        assert_ne!(item_sig(&user_item(1, "hello")), item_sig(&user_item(1, "a much longer message")), "longer text changes the signature");
+        let running = tool_item(3, "running", "");
+        let done = tool_item(3, "ok", "fn main() {}");
+        assert_ne!(item_sig(&running), item_sig(&done), "a tool result changes the signature");
+        let plan = Plan { goal: "a".into(), done_criteria: vec![], steps: vec!["one".into()] };
+        let same = Plan { goal: "a".into(), done_criteria: vec![], steps: vec!["one".into()] };
+        let edited = Plan { goal: "a".into(), done_criteria: vec![], steps: vec!["two".into()] };
+        assert_eq!(plan_signature(None), 0, "no plan is fingerprint 0");
+        assert_ne!(plan_signature(Some(&plan)), 0);
+        assert_eq!(plan_signature(Some(&plan)), plan_signature(Some(&same)));
+        assert_ne!(plan_signature(Some(&plan)), plan_signature(Some(&edited)));
+    }
+
+    #[test]
+    fn timeline_layout_measures_once_then_windows_and_reconciles_streaming() {
+        let mut items: Vec<Item> = (0..20).map(|i| user_item(i, "hello")).collect();
+        let bottom = Rect::from_min_size(pos2(0.0, 500.0), vec2(600.0, 100.0));
+        let top = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 100.0));
+
+        // Cold cache → one measuring pass, then steady state → windowed.
+        let mut cache = TimelineLayout::default();
+        assert!(matches!(cache.prepare(&items, None, 800.0, "en", "model", bottom), TimelinePass::Measure), "cold cache needs one measuring pass");
+        let entries: Vec<TimelineEntry> = items.iter().map(|item| TimelineEntry { sig: item_sig(item), height: 50.0, measured: true }).collect();
+        cache.commit_measured(entries, 0.0, 800.0, "en", "model");
+        let plan = windowed(&mut cache, &items, None, 800.0, bottom);
+        assert_eq!(plan.items_total, 1000.0);
+        assert_eq!(plan.plan_height, 0.0);
+        assert!(!plan.draw_plan);
+        assert_eq!((plan.start, plan.end), (4, 18), "50 px rows: viewport+overscan [220, 880] covers items 4..18");
+        assert_eq!(plan.start_y, 200.0);
+        assert_eq!(plan.heights.len(), 14);
+        let top_plan = windowed(&mut cache, &items, None, 800.0, top);
+        assert_eq!((top_plan.start, top_plan.end), (0, 8), "viewport+overscan [-280, 380] covers items 0..8");
+        assert_eq!(top_plan.start_y, 0.0);
+
+        // Streaming appends are reconciled without a full re-measure; the new row is measured
+        // when its window is drawn.
+        items.push(user_item(99, "new"));
+        let appended = windowed(&mut cache, &items, None, 800.0, Rect::from_min_size(pos2(0.0, 1000.0), vec2(600.0, 100.0)));
+        assert_eq!(cache.entries.len(), 21);
+        assert!(!cache.entries[20].measured, "appended item starts unmeasured");
+        assert_eq!(cache.entries[20].height, TIMELINE_ESTIMATE_H);
+        assert_eq!(appended.items_total, 1000.0 + TIMELINE_ESTIMATE_H);
+        assert_eq!(appended.end, 21, "the new bottom row is inside the window");
+        cache.record_visible(&[(20, 72.0), (99, 10.0)]);
+        assert!(cache.entries[20].measured);
+        assert_eq!(cache.entries[20].height, 72.0);
+        let _ = windowed(&mut cache, &items, None, 800.0, bottom);
+        assert_eq!(cache.entries[20].height, 72.0, "an out-of-range update is ignored");
+
+        // In-place updates (tool result / streamed preview) mark only that row unmeasured and
+        // keep its old height as the estimate until it is drawn again.
+        items[5] = tool_item(5, "ok", "some preview");
+        let _ = windowed(&mut cache, &items, None, 800.0, bottom);
+        assert!(!cache.entries[5].measured);
+        assert_eq!(cache.entries[5].height, 50.0);
+        assert!(cache.entries[4].measured && cache.entries[6].measured);
+
+        // A width change is debounced: the changed frame stays windowed, the settled width
+        // triggers exactly one full measuring pass.
+        assert!(
+            matches!(cache.prepare(&items, None, 700.0, "en", "model", bottom), TimelinePass::Windowed(_)),
+            "first changed-width frame reuses cached heights"
+        );
+        assert!(matches!(cache.prepare(&items, None, 700.0, "en", "model", bottom), TimelinePass::Measure), "settled width re-measures once");
+
+        // Language / effective-model changes re-measure immediately.
+        let entries: Vec<TimelineEntry> = items.iter().map(|item| TimelineEntry { sig: item_sig(item), height: 50.0, measured: true }).collect();
+        cache.commit_measured(entries, 0.0, 700.0, "en", "model");
+        assert!(matches!(cache.prepare(&items, None, 700.0, "zh", "model", bottom), TimelinePass::Measure), "language change re-measures immediately");
+        let entries: Vec<TimelineEntry> = items.iter().map(|item| TimelineEntry { sig: item_sig(item), height: 50.0, measured: true }).collect();
+        cache.commit_measured(entries, 0.0, 700.0, "en", "model");
+        assert!(matches!(cache.prepare(&items, None, 700.0, "en", "model-2", bottom), TimelinePass::Measure), "effective model change re-measures immediately");
+        let entries: Vec<TimelineEntry> = items.iter().map(|item| TimelineEntry { sig: item_sig(item), height: 50.0, measured: true }).collect();
+        cache.commit_measured(entries, 0.0, 700.0, "en", "model");
+        assert!(matches!(cache.prepare(&items, None, 700.0, "en", "model", bottom), TimelinePass::Windowed(_)), "committed cache is used again");
+
+        // MAX_ITEMS trimming drops the leading row and appends one in the same frame:
+        // reconciled by shifting the cache, not by a full re-measure.
+        let mut trimmed: Vec<Item> = items[1..].to_vec();
+        trimmed.push(user_item(1000, "tail"));
+        let _ = windowed(&mut cache, &trimmed, None, 700.0, bottom);
+        assert_eq!(cache.entries.len(), trimmed.len());
+        assert!(!cache.entries.last().unwrap().measured);
+        assert!(cache.entries[..trimmed.len() - 1].iter().all(|entry| entry.measured), "shifted entries keep their heights");
+
+        // Replacing the leading row without a matching shift (session switch / hydration)
+        // falls back to a full re-measure.
+        let mut replaced = trimmed.clone();
+        replaced[0] = user_item(2000, "different session");
+        assert!(matches!(cache.prepare(&replaced, None, 700.0, "en", "model", bottom), TimelinePass::Measure), "unreconcilable list resets the cache");
+    }
+
+    #[test]
+    fn timeline_layout_tracks_plan_height_without_a_full_re_measure() {
+        let items: Vec<Item> = (0..5).map(|i| user_item(i, "hello")).collect();
+        let top = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 300.0));
+        let far_down = Rect::from_min_size(pos2(0.0, 1000.0), vec2(600.0, 300.0));
+        let mut cache = measured_cache(&items, 50.0, 800.0);
+        let plan = Plan { goal: "ship it".into(), done_criteria: vec!["tests pass".into()], steps: vec!["one".into(), "two".into()] };
+
+        // A new plan appears: still windowed, drawn once against an estimated height.
+        let first = windowed(&mut cache, &items, Some(&plan), 800.0, top);
+        assert!(first.draw_plan);
+        assert_eq!(first.plan_height, TIMELINE_PLAN_ESTIMATE_H);
+        assert_eq!(first.start, 0);
+
+        // Once measured, the plan is only laid out while its block is near the viewport.
+        cache.record_plan(123.0);
+        let near_top = windowed(&mut cache, &items, Some(&plan), 800.0, top);
+        assert!(near_top.draw_plan);
+        assert_eq!(near_top.plan_height, 123.0);
+        let away = windowed(&mut cache, &items, Some(&plan), 800.0, far_down);
+        assert!(!away.draw_plan, "an unchanged off-screen plan is not laid out");
+        assert_eq!(away.plan_height, 123.0);
+        assert_eq!((away.start, away.end), (5, 5), "window is below the last item");
+
+        // Editing the plan re-measures it even when scrolled away, without a full item pass.
+        let edited = Plan { goal: "ship it today".into(), ..plan.clone() };
+        let changed_plan = matches!(cache.prepare(&items, Some(&edited), 800.0, "en", "model", far_down), TimelinePass::Windowed(plan) if plan.draw_plan);
+        assert!(changed_plan, "a changed plan is re-measured on the next windowed pass");
+
+        // Removing the plan frees its space immediately.
+        let none = windowed(&mut cache, &items, None, 800.0, top);
+        assert!(!none.draw_plan);
+        assert_eq!(none.plan_height, 0.0);
+        assert!(
+            !matches!(cache.prepare(&items, Some(&edited), 800.0, "en", "model", top), TimelinePass::Measure),
+            "plan edits never trigger a full measuring pass"
+        );
     }
 }

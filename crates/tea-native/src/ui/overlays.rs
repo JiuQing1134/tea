@@ -11,6 +11,9 @@
 //! reorderable *normal window* layer (popups/menus stay `Order::Foreground`, toasts
 //! `Order::Tooltip`). Clicking a window's visible area raises it above the others, and
 //! `raise_window` brings a window to the front when an entry point opens/focuses it.
+//! On desktop Settings is a separate top-level OS window (an eframe immediate viewport,
+//! see `ui::settings`); `raise_window("settings")` focuses that native window, and dialogs
+//! opened from it are raised in the main window after bringing main to the front.
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke};
 use serde_json::Value;
@@ -129,8 +132,43 @@ pub(crate) fn main_window_layer_id() -> egui::LayerId {
 /// Raise floating window `window_id` above the main desktop surface and every other floating
 /// window. Called whenever an entry point opens or focuses a window — including when the
 /// window is already open but currently covered by the main window or another dialog.
+///
+/// Settings is special: on desktop it is its own top-level OS window (an eframe immediate
+/// viewport), so raising it means focusing that native window (clicking the main window
+/// raises the main window automatically through the OS window manager). Dialogs opened from
+/// the settings window (`prompt`, `dialog-sources`, `catalog-detail`, …) still live in the
+/// main window's egui layer stack, so raising one from a child viewport brings the main
+/// window to the front and queues the layer raise for the main viewport's next pass.
 pub(crate) fn raise_window(ctx: &egui::Context, window_id: &str) {
+    if window_id == "settings" && !ctx.embed_viewports() {
+        // Only focus the settings viewport when it exists; the first-open pass focuses the
+        // brand-new window from inside its own viewport callback (sending a command to a
+        // non-existent viewport would make eframe create a phantom window).
+        if crate::ui::settings::window_live(ctx) || ctx.viewport_id() == crate::ui::settings::viewport_id() {
+            ctx.send_viewport_cmd_to(crate::ui::settings::viewport_id(), egui::ViewportCommand::Focus);
+        }
+        return;
+    }
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        let mut pending = ctx.data_mut(|d| d.get_temp::<Vec<String>>(pending_raises_id()).unwrap_or_default());
+        if !pending.iter().any(|id| id.as_str() == window_id) {
+            pending.push(window_id.to_string());
+        }
+        ctx.data_mut(|d| d.insert_temp(pending_raises_id(), pending));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        return;
+    }
     ctx.move_to_top(window_layer_id(window_id));
+}
+
+fn pending_raises_id() -> egui::Id {
+    egui::Id::new("tea-pending-main-window-raises")
+}
+
+/// Window ids that the settings OS window asked the main viewport to raise on its next pass.
+pub(crate) fn take_pending_raises(ctx: &egui::Context) -> Vec<String> {
+    ctx.data_mut(|d| d.remove_temp::<Vec<String>>(pending_raises_id()).unwrap_or_default())
 }
 
 /// Is floating window `window_id` currently the top-most window at its own centre (not
@@ -182,7 +220,7 @@ fn draw_toasts(app: &mut NativeApp, ctx: &egui::Context) {
                     "success" => (pal.success, Icon::Check),
                     _ => (pal.primary_ink, Icon::Info),
                 };
-                let resp = egui::Frame::new()
+                let frame = egui::Frame::new()
                     .fill(pal.surface)
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .corner_radius(CornerRadius::same(12))
@@ -196,7 +234,16 @@ fn draw_toasts(app: &mut NativeApp, ctx: &egui::Context) {
                         });
                     })
                     .response;
-                if resp.interact(Sense::click()).on_hover_text(toast.text.clone()).clicked() {
+                let click = frame.interact(Sense::click());
+                let pressed = click.is_pointer_button_down_on();
+                if pressed || click.hovered() {
+                    // Toasts are dismiss-on-click cards: show hover / pressed as an outline
+                    // over the card (hover: stronger border; pressed: primary ring).
+                    let (col, width) = if pressed { (pal.primary, 1.5_f32) } else { (pal.border_strong, 1.0_f32) };
+                    ui.painter().rect_stroke(frame.rect, CornerRadius::same(12), Stroke::new(width, col), egui::StrokeKind::Inside);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if click.on_hover_text(toast.text.clone()).clicked() {
                     dismiss.push(toast.id);
                 }
                 ui.add_space(5.0);
@@ -376,12 +423,14 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
                 ui.set_width(176.0);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     for (key, label) in [("resume", "Resume"), ("fork", "Fork…"), ("rewind", "Rewind…"), ("copy", "Copy session id")] {
-                        let b = egui::Button::new(RichText::new(t(label)).size(12.0).color(pal.text))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(ui.available_width(), 26.0));
-                        if ui.add(b).clicked() {
+                        let states = crate::ui::row_button_states(pal, pal.text);
+                        let row_w = ui.available_width();
+                        let text = RichText::new(t(label)).size(12.0);
+                        let resp = crate::ui::state_button(ui, true, pal.muted, states, |ui| {
+                            let b = egui::Button::new(text).corner_radius(CornerRadius::same(6)).min_size(vec2(row_w, 26.0));
+                            ui.add(b)
+                        });
+                        if resp.clicked() {
                             action = Some(match key {
                                 "resume" => "resume",
                                 "fork" => "fork",
@@ -899,14 +948,17 @@ fn draw_activity_body(app: &mut NativeApp, ui: &mut egui::Ui, ctx: &egui::Contex
                     _ => pal.muted,
                 };
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
+                let fill = crate::ui::row_fill(pal, &resp, false);
+                if fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
                 }
+                crate::ui::hand_cursor(ui, &resp);
                 let loc = format!("{}:{}:{}", p.file, p.line, p.character);
                 let loc_show = crate::ui::truncate_width(ui.painter(), &loc, FontId::proportional(11.0), (rect.width() - 8.0).max(30.0));
                 ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 10.0), Align2::LEFT_CENTER, loc_show, FontId::proportional(11.0), col);
                 let msg_show = crate::ui::truncate_width(ui.painter(), &p.message, FontId::proportional(11.0), (rect.width() - 8.0).max(30.0));
-                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 25.0), Align2::LEFT_CENTER, msg_show, FontId::proportional(11.0), pal.text_2);
+                let msg_col = if resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 };
+                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 25.0), Align2::LEFT_CENTER, msg_show, FontId::proportional(11.0), msg_col);
                 if resp.on_hover_text(format!("{}\n{}", p.message, p.code.clone().unwrap_or_default())).clicked() {
                     open = Some((p.file.clone(), p.line as usize, p.character.max(1) as usize));
                 }

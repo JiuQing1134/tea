@@ -450,6 +450,11 @@ pub enum Pending {
     SetReasoningEffort {
         effort: String,
     },
+    /// Live per-tool-step timeout switch (`set_step_timeout`, 0 = no limit; applies
+    /// to the next turn of the running sidecar).
+    SetStepTimeout {
+        secs: u32,
+    },
     ClearTaint,
     ApprovalsList,
     ApprovalRevoke,
@@ -541,6 +546,16 @@ pub struct NativeApp {
     /// window). The rail gear closes settings when it was already in front, otherwise it
     /// brings it back to the front.
     pub settings_front_on_press: bool,
+    /// Desktop outer position for the settings OS window (immediate viewport). Computed
+    /// near the main window when settings opens so the new window appears on the same
+    /// monitor; kept stable for the lifetime of the open window so the OS owns its position
+    /// (the builder must not send a fresh `OuterPosition` every frame).
+    pub settings_window_pos: Option<egui::Pos2>,
+    /// Whether the settings OS window currently has OS focus / is in front of the main Tea
+    /// window. Updated from the settings viewport's `ViewportInfo::focused` and pointer
+    /// presses; clicking the main window clears it so the rail gear can tell "close the
+    /// front-most settings window" from "bring a buried settings window back to the front".
+    pub settings_window_front: bool,
     pub settings_page: SettingsPage,
     // title-bar menus
     pub menu_open: Option<Menu>,
@@ -598,11 +613,6 @@ pub struct NativeApp {
     /// Soft "turn is about to start" latch between sending a prompt and `turn/started`,
     /// so a second Enter in that window queues instead of racing the sidecar.
     pub awaiting_turn_start: bool,
-    /// Start of the current turn (or the prompt that is about to start one), for the
-    /// per-turn wall-clock time limit (`settings.turn_timeout_min`).
-    pub turn_started_at: Option<Instant>,
-    /// Set once the current turn has been cancelled by the time limit (prevents repeats).
-    pub turn_timed_out: bool,
     /// Messages submitted while a turn is running; sent automatically when it ends
     /// (or immediately with Esc when idle).
     pub queued_prompts: Vec<QueuedPrompt>,
@@ -713,7 +723,9 @@ impl NativeApp {
         i18n::set_lang(i18n::detect_lang(&settings.lang));
         theme.palette().install(ctx);
         let (tx, rx) = channel();
-        let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 360.0);
+        // Keep wide sidebar sizes across restarts; draw_body clamps to the current window's
+        // available width / 75% share each frame.
+        let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 4096.0);
         let left_view = LeftView::from_key(&settings.left_view);
         let mut app = Self {
             theme,
@@ -733,6 +745,8 @@ impl NativeApp {
             dialog_tab: ActivityTab::Problems,
             settings_open: false,
             settings_front_on_press: false,
+            settings_window_pos: None,
+            settings_window_front: false,
             settings_page: SettingsPage::Home,
             menu_open: None,
             menu_title_rects: Vec::new(),
@@ -769,8 +783,6 @@ impl NativeApp {
             composer_cursor_end: false,
             composer_ime_active: false,
             awaiting_turn_start: false,
-            turn_started_at: None,
-            turn_timed_out: false,
             queued_prompts: Vec::new(),
             pending_images: Vec::new(),
             image_textures: HashMap::new(),
@@ -1588,8 +1600,6 @@ impl NativeApp {
         self.queued_prompts.clear();
         self.pending_compact = false;
         self.drain_retry_at = None;
-        self.turn_started_at = None;
-        self.turn_timed_out = false;
         self.awaiting_turn_start = false;
         if self.pending_rpc_start.is_some() {
             // Coalesce rapid session/model clicks while the old sidecar is
@@ -1680,9 +1690,10 @@ impl NativeApp {
             base_url,
             policy_mode: Some(self.settings.policy_mode.clone()),
             context_window: crate::settings::parse_context_window(&self.settings.context_window),
-            // The desktop app now bounds turns by wall-clock time (settings.turn_timeout_min)
-            // instead of exposing a user step budget; pass the CLI's own ceiling silently.
+            // The desktop app does not expose a user step budget; pass the CLI's own
+            // ceiling silently. Per-tool-step timeouts are configured separately.
             max_steps: Some(2000),
+            step_timeout_secs: Some(self.settings.step_timeout_secs.min(3600)),
             reasoning_effort: if self.settings.reasoning_effort.is_empty() { None } else { Some(self.settings.reasoning_effort.clone()) },
             no_verify: !self.settings.verify_gate,
             no_plan: !self.settings.plan_first,
@@ -1734,8 +1745,6 @@ impl NativeApp {
         self.queued_prompts.clear();
         self.pending_compact = false;
         self.drain_retry_at = None;
-        self.turn_started_at = None;
-        self.turn_timed_out = false;
     }
 
     pub fn new_chat(&mut self) {
@@ -1937,8 +1946,6 @@ impl NativeApp {
         let pending = Pending::Prompt { text: prompt.text.clone(), images: prompt.images.clone() };
         if self.rpc_request(cmd, pending).is_some() {
             self.awaiting_turn_start = true;
-            self.turn_started_at = Some(Instant::now());
-            self.turn_timed_out = false;
         }
         self.remember_prompt(&trimmed);
         true
@@ -1959,8 +1966,6 @@ impl NativeApp {
         if self.rpc_request(item.command(), pending).is_some() {
             self.queued_prompts.remove(0);
             self.awaiting_turn_start = true;
-            self.turn_started_at = Some(Instant::now());
-            self.turn_timed_out = false;
             true
         } else {
             false
@@ -1977,8 +1982,7 @@ impl NativeApp {
     }
 
     /// After a turn ends: honor a deferred manual compaction / send the next queued chat
-    /// message. (The desktop app bounds a turn by wall-clock time instead of auto-continuing
-    /// past a step budget.)
+    /// message.
     fn on_turn_ended(&mut self) {
         self.awaiting_turn_start = false;
         // `drain_queued` runs a pending manual compaction first, then the head of the
@@ -2002,41 +2006,6 @@ impl NativeApp {
 
     pub fn cancel_turn(&mut self) {
         self.rpc_request(json!({"type": "cancel"}), Pending::Other);
-    }
-
-    /// Enforce the per-turn wall-clock limit (`settings.turn_timeout_min`, 0 = no limit).
-    /// Called once per UI frame; cancels the active turn when the limit is reached and
-    /// posts a notice explaining why it stopped.
-    pub fn check_turn_timeout(&mut self, ctx: &egui::Context) {
-        let mins = self.settings.turn_timeout_min;
-        if mins == 0 {
-            return;
-        }
-        let Some(start) = self.turn_started_at else { return };
-        let active = self.state.is_busy() || self.awaiting_turn_start;
-        if !active {
-            self.turn_started_at = None;
-            self.turn_timed_out = false;
-            return;
-        }
-        let limit = Duration::from_secs(mins as u64 * 60);
-        let elapsed = start.elapsed();
-        if elapsed >= limit {
-            if !self.turn_timed_out {
-                self.turn_timed_out = true;
-                if self.rpc.is_some() {
-                    self.cancel_turn();
-                } else {
-                    self.state.busy = false;
-                    self.awaiting_turn_start = false;
-                }
-                let title = t("Time limit reached");
-                self.state.notice(crate::state::NoticeLevel::Warn, &title, tv("Stopping the current turn ({n} min)", &[("n", &mins.to_string())]));
-                self.state.toast("warn", format!("{title}: {mins} min"));
-            }
-        } else {
-            ctx.request_repaint_after((limit - elapsed).min(Duration::from_secs(1)));
-        }
     }
 
     pub fn respond_approval(&mut self, id: &str, decision: &str, feedback: &str) {
@@ -2082,6 +2051,21 @@ impl NativeApp {
         if self.state.connection == Connection::Connected && self.rpc.is_some() {
             let effort = if level.is_empty() { Value::Null } else { json!(level) };
             self.rpc_request(json!({"type": "set_reasoning_effort", "effort": effort}), Pending::SetReasoningEffort { effort: level });
+        }
+    }
+
+    /// Persist the per-tool-step timeout in seconds (0 = no limit, clamped to
+    /// 0..=3600) and, when a session is connected, switch it live for the next
+    /// turn (`set_step_timeout`).
+    pub fn set_step_timeout(&mut self, secs: u32) {
+        let secs = clamp_step_timeout_secs(secs);
+        if self.settings.step_timeout_secs == secs {
+            return;
+        }
+        self.settings.step_timeout_secs = secs;
+        let _ = self.settings.save(&self.cfg_dir);
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(json!({"type": "set_step_timeout", "secs": secs}), Pending::SetStepTimeout { secs });
         }
     }
 
@@ -2295,8 +2279,6 @@ impl NativeApp {
                     // set; release them so the queue / UI are usable again.
                     self.awaiting_turn_start = false;
                     self.drain_retry_at = None;
-                    self.turn_started_at = None;
-                    self.turn_timed_out = false;
                 }
                 let _ = success;
             }
@@ -2313,20 +2295,48 @@ impl NativeApp {
 
     fn handle_record(&mut self, record: Value, ctx: &egui::Context) {
         let rtype = record.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        // Background task snapshots arrive via `task_update`: compare against the previous
+        // snapshot BEFORE `apply_record` overwrites it, and alert only on a transition from
+        // a non-terminal state into done/failed/cancelled (repeated snapshots stay silent).
+        if rtype == "task_update" {
+            if let Some(task) = record.get("task") {
+                let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let prev = self
+                    .state
+                    .orch
+                    .tasks
+                    .iter()
+                    .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
+                    .and_then(|t| t.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let next = task.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let was_terminal = matches!(prev, "done" | "failed" | "cancelled");
+                if !was_terminal {
+                    match next {
+                        "done" => crate::sound::play(&self.settings.sound_done),
+                        "failed" | "cancelled" => crate::sound::play(&self.settings.sound_exit),
+                        _ => {}
+                    }
+                }
+            }
+        }
         self.state.apply_record(&record);
         if rtype == "event" {
             let etype = record.pointer("/event/type").and_then(|v| v.as_str()).unwrap_or("");
             if etype == "turn/started" {
                 self.awaiting_turn_start = false;
-                if self.turn_started_at.is_none() {
-                    self.turn_started_at = Some(Instant::now());
-                    self.turn_timed_out = false;
-                }
             }
             if etype == "turn/ended" {
+                // Only `finished` is a normal completion; cancelled / error / max_steps /
+                // blocked are early exits and use the separate alert tone.
+                let outcome = record.pointer("/event/data/outcome").and_then(|v| v.as_str()).unwrap_or("");
+                if outcome == "finished" {
+                    crate::sound::play(&self.settings.sound_done);
+                } else {
+                    crate::sound::play(&self.settings.sound_exit);
+                }
                 self.refresh_sessions(ctx);
-                self.turn_started_at = None;
-                self.turn_timed_out = false;
                 self.on_turn_ended();
             }
             return;
@@ -2543,6 +2553,17 @@ impl NativeApp {
                     self.state.toast("error", tv("Reasoning effort change failed: {error}", &[("error", err)]));
                 }
             }
+            Pending::SetStepTimeout { secs } => {
+                if ok {
+                    let confirmed = data.get("step_timeout_secs").and_then(|v| v.as_u64()).map(|n| n.min(3600) as u32).unwrap_or(secs.min(3600));
+                    self.settings.step_timeout_secs = confirmed;
+                    let _ = self.settings.save(&self.cfg_dir);
+                    self.state.toast("success", format!("{}: {}s", t("Step timeout"), confirmed));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Step timeout change failed: {error}", &[("error", err)]));
+                }
+            }
             Pending::Approval { id, decision, feedback } => {
                 self.approval_busy = false;
                 if ok {
@@ -2686,8 +2707,6 @@ impl NativeApp {
                 let pending = Pending::Prompt { text: p.text.clone(), images: p.images.clone() };
                 if self.rpc_request(p.command(), pending).is_some() {
                     self.awaiting_turn_start = true;
-                    self.turn_started_at = Some(Instant::now());
-                    self.turn_timed_out = false;
                 }
             }
             if let Some((prompt, item_id)) = self.pending_dispatch.take() {
@@ -3820,6 +3839,12 @@ fn rank_symbol_hits(hits: &mut [Value], query: &str) {
     });
 }
 
+/// Clamp a per-tool-step timeout to the supported `0..=3600` seconds window
+/// (`0` = no limit).
+pub fn clamp_step_timeout_secs(secs: u32) -> u32 {
+    secs.min(3600)
+}
+
 #[cfg(test)]
 mod search_rank_tests {
     use super::*;
@@ -3869,6 +3894,14 @@ mod round31_tests {
         assert_eq!(LeftView::default(), LeftView::Skills);
         assert_eq!(LeftView::Memory.label_key(), "Memory");
         assert_eq!(LeftView::SourceControl.label_key(), "Source Control");
+    }
+
+    #[test]
+    fn step_timeout_is_clamped_to_one_hour() {
+        assert_eq!(clamp_step_timeout_secs(120), 120);
+        assert_eq!(clamp_step_timeout_secs(0), 0, "0 keeps meaning no limit");
+        assert_eq!(clamp_step_timeout_secs(3600), 3600);
+        assert_eq!(clamp_step_timeout_secs(99_999), 3600);
     }
 
     #[test]

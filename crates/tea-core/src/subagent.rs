@@ -290,6 +290,7 @@ impl Tool for SubagentTool {
             role_models: Default::default(),
             compaction_llm: false,
             reasoning_effort: None,
+            step_timeout_ms: 0,
         };
         if let Some(emit) = &ctx.events {
             emit(

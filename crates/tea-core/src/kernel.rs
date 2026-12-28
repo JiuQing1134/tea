@@ -639,6 +639,12 @@ pub struct RunConfig {
     /// provider default; `"off" | "low" | "medium" | "high"`). Planner,
     /// verifier and summarizer role calls keep the provider default.
     pub reasoning_effort: Option<String>,
+    /// Per-tool-step timeout in milliseconds (0 = no limit). When a tool call
+    /// exceeds it, the call is interrupted and a `Timeout` tool result with
+    /// guidance (and, for `shell`, the partial output plus background job id)
+    /// is returned to the model so the agent itself decides whether to keep
+    /// waiting, read more output, skip, or finish.
+    pub step_timeout_ms: u64,
 }
 
 impl RunConfig {
@@ -656,6 +662,7 @@ impl RunConfig {
             role_models: RoleModels::default(),
             compaction_llm: false,
             reasoning_effort: None,
+            step_timeout_ms: 0,
         }
     }
 }
@@ -2025,9 +2032,14 @@ impl Runner {
                                 })
                             }),
                             workspace_contained: self.workspace_contained(),
+                            step_timeout_ms: cfg.step_timeout_ms,
                             ..self.ctx.clone()
                         };
-                        let mut r = tool.execute(&call, &verify_ctx).await;
+                        // Same per-step timeout as normal dispatch so a hung
+                        // verify cannot stall the turn; on timeout the model
+                        // receives the Timeout preview through the existing
+                        // auto-verify failure feedback path below.
+                        let mut r = crate::dispatch::execute_with_step_timeout(tool.as_ref(), &call, &verify_ctx).await;
                         // Same redaction as the normal tool-result path.
                         r.preview = tea_protocol::redact_secrets(&r.preview);
                         if let Some(s) = &mut r.stderr_head {
@@ -2292,6 +2304,7 @@ impl Runner {
                 context_state: Some(Arc::new(Mutex::new(context_view_for(&messages, context_window)))),
                 context_ops: Some(context_ops.clone()),
                 workspace_contained: self.workspace_contained(),
+                step_timeout_ms: cfg.step_timeout_ms,
                 ..self.ctx.clone()
             };
             // Policy gate (fail-closed): Deny and Ask both become a `Denied`
@@ -5627,6 +5640,82 @@ mod tests {
         let out = r2.run_turn("hi", &RunConfig::new("mock"), CancellationToken::new()).await;
         assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
         assert_eq!(reqs2.lock().unwrap().last().unwrap().reasoning_effort, None);
+    }
+
+    struct SluggishTool;
+
+    #[async_trait::async_trait]
+    impl tea_tools::tool::Tool for SluggishTool {
+        fn spec(&self) -> tea_protocol::ToolSpec {
+            tea_protocol::ToolSpec {
+                name: "sluggish".into(),
+                description: "sleeps much longer than the step timeout".into(),
+                schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+                parallel_safe: false,
+                irreversible: false,
+            }
+        }
+        async fn execute(&self, call: &tea_protocol::ToolCall, _ctx: &ToolCtx) -> ToolResult {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            ToolResult::ok(&call.id, "too late")
+        }
+    }
+
+    #[tokio::test]
+    async fn step_timeout_result_is_returned_to_model_and_turn_continues() {
+        let dir = temp_dir("step_timeout");
+        let inner: Arc<dyn Provider> =
+            Arc::new(MockProvider::new(vec![MockProvider::tool_call("s1", "sluggish", serde_json::json!({})), MockProvider::text("finished after timeout")]));
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(RoleAwareProvider { inner, requests: reqs.clone(), fail_summary: false });
+        let mut registry = tea_tools::default_registry(dir.join("artifacts"));
+        registry.register(Arc::new(SluggishTool));
+        let registry = Arc::new(registry);
+        let log = Arc::new(Mutex::new(EventLog::new("ses_step_timeout")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        cfg.step_timeout_ms = 100;
+        let started = std::time::Instant::now();
+        let out = r.run_turn("go", &cfg, CancellationToken::new()).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "turn must not block on the slow tool");
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "finished after timeout"), "{out:?}");
+        {
+            let log = log.lock().unwrap();
+            let res = log.events().iter().find(|e| e.kind == "tool/result").expect("tool/result event");
+            assert_eq!(res.data["status"], "timeout", "{:?}", res.data);
+            let preview = res.data["preview"].as_str().unwrap_or("");
+            assert!(preview.contains("[step timeout] `sluggish` exceeded the"), "{preview}");
+            assert!(preview.contains("Decide what to do next"), "{preview}");
+        }
+        {
+            let reqs = reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 2, "tool step + follow-up model step: {reqs:#?}");
+            // Tool results live inside nested ToolResult blocks, so gather text
+            // from top-level Text blocks and ToolResult contents alike.
+            let mut sent = String::new();
+            for m in &reqs[1].messages {
+                for b in &m.content {
+                    match b {
+                        Block::Text { text } => sent.push_str(text),
+                        Block::ToolResult { content, .. } => {
+                            for inner in content {
+                                if let Some(t) = inner.as_text() {
+                                    sent.push_str(t);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                sent.push('\n');
+            }
+            assert!(sent.contains("[step timeout] `sluggish` exceeded the"), "model must receive the timeout result: {sent}");
+            assert!(sent.contains("Decide what to do next"), "{sent}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

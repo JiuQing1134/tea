@@ -955,6 +955,7 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort: None,
+        step_timeout_ms: 0,
     };
     let runner = Arc::new(runner);
     let mut first_turn = !has_history;

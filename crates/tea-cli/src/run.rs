@@ -369,6 +369,8 @@ pub struct RunArgs {
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
     pub max_steps: u32,
+    /// Per-tool-step timeout in seconds (None/0 = no limit).
+    pub step_timeout: Option<u32>,
     pub context_window: Option<u64>,
     pub resume: Option<PathBuf>,
     pub policy_mode: Option<String>,
@@ -562,6 +564,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort,
+        step_timeout_ms: args.step_timeout.map(|s| s.min(3600) as u64 * 1000).unwrap_or(0),
     };
     let outcome = match history {
         Some(history) => runner.resume_turn(history, &args.task, &run_cfg, CancellationToken::new()).await,
@@ -605,6 +608,8 @@ pub struct RpcArgs {
     pub resume: Option<String>,
     /// Per-turn step budget (default 128).
     pub max_steps: Option<u32>,
+    /// Per-tool-step timeout in seconds (0/None = no limit).
+    pub step_timeout: Option<u32>,
     /// Reasoning effort: off|low|medium|high|default|auto.
     pub reasoning_effort: Option<String>,
 }
@@ -680,6 +685,7 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     run_cfg.temperature = cfg.temperature;
     let max_steps = args.max_steps.unwrap_or(128).clamp(1, 2000);
     run_cfg.budget = Budget { max_steps, max_tool_calls: max_steps.saturating_mul(4).max(128) };
+    run_cfg.step_timeout_ms = args.step_timeout.map(|s| s.min(3600) as u64 * 1000).unwrap_or(0);
     run_cfg.reasoning_effort = match args.reasoning_effort.as_deref() {
         Some(raw) => tea_llm::normalize_reasoning_effort(raw).map_err(|e| anyhow::anyhow!("{e}"))?,
         None => None,
@@ -1344,6 +1350,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort: None,
+        step_timeout_ms: 0,
     };
     println!("Tea TUI · provider {} · model {} · policy {:?}", cfg.provider, cfg.model, policy_mode);
     println!("Type a task and press Enter. /help for commands, /quit to exit.");

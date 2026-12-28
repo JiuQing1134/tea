@@ -44,9 +44,17 @@ const WIN_CONTROLS: bool = true;
 #[cfg(target_os = "macos")]
 const WIN_CONTROLS: bool = false;
 
+/// Pressed step for title-bar chrome: one shade stronger than `pal.titlebar_hover`.
+fn titlebar_pressed(pal: &Palette) -> Color32 {
+    crate::ui::deepen(pal.titlebar_hover, pal, 0.14)
+}
+
 fn tb_button(ui: &mut Ui, pal: &Palette, rect: Rect, id: &str, icon: Icon, active: bool, hover: Color32, icon_hover: Color32) -> Response {
     let resp = ui.interact(rect, ui.id().with(id), Sense::click());
-    let bg = if resp.hovered() {
+    let pressed = resp.is_pointer_button_down_on();
+    let bg = if pressed {
+        titlebar_pressed(pal)
+    } else if resp.hovered() {
         hover
     } else if active {
         pal.selected
@@ -56,13 +64,14 @@ fn tb_button(ui: &mut Ui, pal: &Palette, rect: Rect, id: &str, icon: Icon, activ
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), bg);
     }
-    let col = if resp.hovered() {
+    let col = if pressed || resp.hovered() {
         icon_hover
     } else if active {
         pal.primary_ink
     } else {
         pal.titlebar_muted
     };
+    crate::ui::hand_cursor(ui, &resp);
     let sz = (rect.width().min(rect.height()) * 0.56).clamp(12.0, 16.0);
     icons::draw(ui.painter(), Rect::from_center_size(rect.center(), vec2(sz, sz)), icon, col);
     resp
@@ -79,9 +88,8 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let minimized_maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
     let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
 
-    // Background: rounded bottom corners (a soft sheet above the body).
-    let bar_radius = egui::CornerRadius { nw: 0, ne: 0, sw: crate::ui::R_XL, se: crate::ui::R_XL };
-    painter.rect_filled(rect, bar_radius, pal.titlebar);
+    // Background: square corners — the bar sits flush above the body (no rounded bottom corners).
+    painter.rect_filled(rect, CornerRadius::same(0), pal.titlebar);
 
     // Drag / double-click region for the whole bar (buttons registered later win hit tests).
     let bg = ui.interact(rect, ui.id().with("titlebar-drag"), Sense::click_and_drag());
@@ -148,10 +156,16 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let resp = ui.interact(r, ui.id().with(("menu-title", m.key())), Sense::click());
         crate::ui::accessible_button(&resp, label.clone());
         let open = app.menu_open == Some(*m);
-        if open {
+        let pressed = resp.is_pointer_button_down_on();
+        if pressed {
+            ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_XS), titlebar_pressed(pal));
+        } else if open {
             ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_XS), pal.selected);
         } else if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_XS), pal.titlebar_hover);
+        }
+        if resp.hovered() || pressed {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
         let col = if open { pal.primary_ink } else { pal.titlebar_text };
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, menu_font.clone(), col);
@@ -169,10 +183,16 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let resp = ui.interact(r, ui.id().with("menu-overflow"), Sense::click());
         crate::ui::accessible_button(&resp, t("More"));
         let open = app.menu_open == Some(Menu::Overflow);
-        if open {
+        let pressed = resp.is_pointer_button_down_on();
+        if pressed {
+            ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_XS), titlebar_pressed(pal));
+        } else if open {
             ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_XS), pal.selected);
         } else if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_XS), pal.titlebar_hover);
+        }
+        if resp.hovered() || pressed {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, "…", FontId::proportional(14.0), if open { pal.primary_ink } else { pal.titlebar_text });
         let resp = resp.on_hover_text(t("More"));
@@ -199,7 +219,13 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         // would otherwise hide the event from the explicit clear-and-surrender
         // path below.
         let esc = box_focused && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let fill = if cc.hovered() || box_focused { pal.command_center_hover } else { pal.command_center };
+        let fill = if cc.is_pointer_button_down_on() {
+            crate::ui::deepen(pal.command_center_hover, pal, 0.12)
+        } else if cc.hovered() || box_focused {
+            pal.command_center_hover
+        } else {
+            pal.command_center
+        };
         painter.rect_filled(cc_rect, CornerRadius::same(crate::ui::R_SM), fill);
         painter.rect_stroke(cc_rect, CornerRadius::same(crate::ui::R_SM), Stroke::new(1.0_f32, pal.command_center_border), egui::StrokeKind::Inside);
         app.search.anchor = Some(cc_rect);
@@ -284,14 +310,17 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let r_close = Rect::from_min_max(pos2(x - 44.0, rect.top() + 2.0), pos2(x - 4.0, rect.bottom() - 3.0));
         let resp = ui.interact(r_close, ui.id().with("wc-close"), Sense::click());
         crate::ui::accessible_button(&resp, t("Close"));
-        if resp.hovered() {
+        let pressed = resp.is_pointer_button_down_on();
+        if pressed {
+            painter.rect_filled(r_close, CornerRadius::same(crate::ui::R_SM), crate::ui::mix(CLOSE_HOVER, Color32::BLACK, 0.16));
+        } else if resp.hovered() {
             painter.rect_filled(r_close, CornerRadius::same(crate::ui::R_SM), CLOSE_HOVER);
         }
         icons::draw(
             &painter,
             Rect::from_center_size(r_close.center(), vec2(13.5, 13.5)),
             Icon::Close,
-            if resp.hovered() {
+            if resp.hovered() || pressed {
                 Color32::WHITE
             } else if focused {
                 pal.titlebar_text
@@ -309,14 +338,17 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let r_max = Rect::from_min_max(pos2(x - 44.0, rect.top() + 2.0), pos2(x - 4.0, rect.bottom() - 3.0));
         let resp = ui.interact(r_max, ui.id().with("wc-max"), Sense::click());
         crate::ui::accessible_button(&resp, if minimized_maximized { t("Restore") } else { t("Maximize") });
-        if resp.hovered() {
+        let pressed = resp.is_pointer_button_down_on();
+        if pressed {
+            painter.rect_filled(r_max, CornerRadius::same(crate::ui::R_SM), titlebar_pressed(pal));
+        } else if resp.hovered() {
             painter.rect_filled(r_max, CornerRadius::same(crate::ui::R_SM), pal.titlebar_hover);
         }
         icons::draw(
             &painter,
             Rect::from_center_size(r_max.center(), vec2(13.5, 13.5)),
             if minimized_maximized { Icon::Restore } else { Icon::Maximize },
-            if focused { pal.titlebar_text } else { pal.titlebar_muted },
+            if focused || resp.hovered() || pressed { pal.titlebar_text } else { pal.titlebar_muted },
         );
         if resp.clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!minimized_maximized));
@@ -328,14 +360,17 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let r_min = Rect::from_min_max(pos2(x - 44.0, rect.top() + 2.0), pos2(x - 4.0, rect.bottom() - 3.0));
         let resp = ui.interact(r_min, ui.id().with("wc-min"), Sense::click());
         crate::ui::accessible_button(&resp, t("Minimize"));
-        if resp.hovered() {
+        let pressed = resp.is_pointer_button_down_on();
+        if pressed {
+            painter.rect_filled(r_min, CornerRadius::same(crate::ui::R_SM), titlebar_pressed(pal));
+        } else if resp.hovered() {
             painter.rect_filled(r_min, CornerRadius::same(crate::ui::R_SM), pal.titlebar_hover);
         }
         icons::draw(
             &painter,
             Rect::from_center_size(r_min.center(), vec2(13.5, 13.5)),
             Icon::Minimize,
-            if focused { pal.titlebar_text } else { pal.titlebar_muted },
+            if focused || resp.hovered() || pressed { pal.titlebar_text } else { pal.titlebar_muted },
         );
         if resp.clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));

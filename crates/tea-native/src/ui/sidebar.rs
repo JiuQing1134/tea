@@ -13,7 +13,7 @@ use crate::app::{ItemDraft, LeftView, NativeApp, SessionMenu, SettingsPage};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
-use crate::ui::Btn as BtnStyle;
+use crate::ui::{deepen, hand_cursor, row_fill, Btn as BtnStyle};
 
 /// Width of the always-visible activity rail at the far left of the body.
 pub const RAIL_W: f32 = 46.0;
@@ -67,37 +67,48 @@ pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
     app.save_settings();
 }
 
-/// The activity rail: a slim rounded card at the far-left edge (directly under the brand
-/// tile) with one icon per left view. The active view gets a filled tile; clicking the
+/// The activity rail: a full-height strip flush with the far-left edge (directly under the
+/// brand tile) with one icon per left view, separated from the sidebar by a 1 px hairline
+/// divider like VS Code's activity bar. The active view gets a filled tile; clicking the
 /// active view's icon again collapses the sidebar, clicking any other icon switches to that
 /// view and opens the sidebar (editor activity-bar behaviour).
 pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let card = rect.shrink2(vec2(4.0, 6.0));
+    // Full-bleed strip (no floating-card inset) so the rail meets the title bar, the window
+    // edge and the sidebar seam directly.
+    let card = rect;
     if card.width() < 20.0 || card.height() < 60.0 {
         return;
     }
-    ui.painter().rect_filled(card, CornerRadius::same(crate::ui::R_XL), pal.rail);
-    ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(card, 0.0, pal.rail);
+    ui.painter().rect_filled(Rect::from_min_max(pos2(card.right() - 1.0, card.top()), card.max), 0.0, pal.border);
     let item = 34.0_f32;
     let pitch = 40.0_f32;
-    let mut top = card.top() + 6.0;
+    // 12 px inset at the top (was card inset 6 + inner 6) keeps the icon stack at the same
+    // height while the rail background itself reaches the title bar.
+    let mut top = card.top() + 12.0;
     for view in LEFT_TABS {
         let r = Rect::from_center_size(pos2(card.center().x, top + item / 2.0), vec2(item, item));
         let resp = ui.interact(r, egui::Id::new(("tea-rail", view.key())), Sense::click());
         crate::ui::accessible_button(&resp, t(view.label_key()));
         let active = app.sidebar_open && app.left_view == view;
-        let bg = if active {
-            pal.selected
+        let pressed = resp.is_pointer_button_down_on();
+        // The rail's own tone is deepened on hover and again while pressed (a fixed
+        // `surface_3` is nearly invisible on the green/cream rails); the active view keeps
+        // the palette's selected tint.
+        let bg = if pressed {
+            deepen(pal.rail, pal, 0.26)
         } else if resp.hovered() {
-            pal.surface_3
+            deepen(pal.rail, pal, 0.14)
+        } else if active {
+            pal.selected
         } else {
             Color32::TRANSPARENT
         };
         if bg != Color32::TRANSPARENT {
             ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_MD), bg);
         }
-        let col = if active {
+        let col = if active || pressed {
             pal.primary_ink
         } else if resp.hovered() {
             pal.text
@@ -105,6 +116,7 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             pal.text_2
         };
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), view_icon(view), col);
+        hand_cursor(ui, &resp);
         let resp = resp.on_hover_text(t(view.label_key()));
         if resp.clicked() {
             if active {
@@ -118,23 +130,27 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     }
     // Settings gear pinned to the bottom of the rail (moved here from the sidebar footer
     // in round 31): opens / closes the settings sheet; highlighted while settings is open.
-    let gear_c = pos2(card.center().x, card.bottom() - 6.0 - item / 2.0);
+    // 12 px bottom inset matches the top inset and keeps the gear centre where it was.
+    let gear_c = pos2(card.center().x, card.bottom() - 12.0 - item / 2.0);
     if gear_c.y - item / 2.0 > top + 4.0 {
         let r = Rect::from_center_size(gear_c, vec2(item, item));
         let resp = ui.interact(r, egui::Id::new(("tea-rail", "settings")), Sense::click());
         crate::ui::accessible_button(&resp, t("Settings"));
         let active = app.settings_open;
-        let bg = if active {
-            pal.selected
+        let pressed = resp.is_pointer_button_down_on();
+        let bg = if pressed {
+            deepen(pal.rail, pal, 0.26)
         } else if resp.hovered() {
-            pal.surface_3
+            deepen(pal.rail, pal, 0.14)
+        } else if active {
+            pal.selected
         } else {
             Color32::TRANSPARENT
         };
         if bg != Color32::TRANSPARENT {
             ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_MD), bg);
         }
-        let col = if active {
+        let col = if active || pressed {
             pal.primary_ink
         } else if resp.hovered() {
             pal.text
@@ -142,6 +158,7 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             pal.text_2
         };
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), Icon::Settings, col);
+        hand_cursor(ui, &resp);
         let resp = resp.on_hover_text(t("Settings"));
         if resp.clicked() {
             if app.settings_open && app.settings_front_on_press {
@@ -212,9 +229,16 @@ fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> (
 
 pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let card = rect.shrink2(vec2(4.0, 6.0));
-    ui.painter().rect_filled(card, CornerRadius::same(crate::ui::R_XL), pal.sidebar);
-    ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    // VS Code-style pane: full-bleed from the title bar to the window bottom, flush with
+    // the activity rail on the left and separated from both the rail and the main column
+    // by solid 1 px vertical lines (no floating rounded card, no transparent seam gap).
+    let card = rect;
+    ui.painter().rect_filled(card, 0.0, pal.sidebar);
+    // Right border between the sidebar and the chat/editor column (the rail draws the
+    // matching left hairline at its own right edge, so both seams are continuous).
+    ui.painter().rect_filled(Rect::from_min_max(pos2(card.right() - 1.0, card.top()), card.max), 0.0, pal.border);
+    // 8 px horizontal / 8 px vertical inner padding keeps the header title and lists at
+    // the same positions as before (the pane itself now reaches the title bar and bottom).
     let inner = card.shrink2(vec2(8.0, 8.0));
     if inner.width() < 80.0 || inner.height() < 140.0 {
         return;
@@ -225,7 +249,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     // view (like an editor's sidebar title) and offers its refresh action.
     let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
     ui.scope_builder(UiBuilder::new().max_rect(header_rect).layout(Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.label(RichText::new(t(app.left_view.label_key())).size(13.0).color(pal.text).strong());
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::ui::refresh_icon_button(ui, pal, 24.0, t("Refresh"), "sidebar-header").clicked() {
@@ -237,7 +261,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     // ---- content: the active view on top, the chat history anchored at the bottom ----
     // (The old footer — Settings row + local indicator — was removed in round 31: settings
     // now lives on the activity rail's bottom gear and the local indicator is gone.)
-    let content_rect = Rect::from_min_max(pos2(inner.left(), header_rect.bottom() + 4.0), inner.max);
+    let content_rect = Rect::from_min_max(pos2(inner.left(), header_rect.bottom() + 2.0), inner.max);
     if content_rect.height() >= 60.0 {
         let collapsed = app.settings.sessions_collapsed;
         let bar_h = 30.0_f32;
@@ -257,15 +281,15 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let chats_rect = Rect::from_min_max(pos2(content_rect.left(), content_rect.bottom() - chats_h), content_rect.max);
         let tool_rect = Rect::from_min_max(content_rect.min, pos2(content_rect.right(), chats_rect.top() - 1.0));
         ui.scope_builder(UiBuilder::new().max_rect(tool_rect), |ui| {
-            let ti = tool_rect.shrink2(vec2(4.0, 2.0));
+            let ti = tool_rect.shrink2(vec2(2.0, 2.0));
             ui.scope_builder(UiBuilder::new().max_rect(ti).layout(Layout::top_down(egui::Align::Min)), |ui| {
                 ui.set_width(ti.width());
                 ui.set_max_height(ti.height());
                 let avail = ui.available_height().max(20.0);
                 ui.scope(|ui| {
                     crate::ui::solid_scroll_style(ui);
-                    // Skills / Plugins pin their toolbar (Repositories row + search box) at the
-                    // top of the tool pane and scroll only the result cards beneath it.
+                    // Skills / Plugins pin their toolbar (search box) at the top of the tool
+                    // pane and scroll only the result cards beneath it.
                     match app.left_view {
                         LeftView::Skills => draw_skills(app, ui, ctx),
                         LeftView::Plugins => draw_plugins(app, ui, ctx),
@@ -285,7 +309,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
             });
         });
         ui.painter().rect_filled(
-            Rect::from_min_max(pos2(content_rect.left() + 4.0, chats_rect.top() - 1.0), pos2(content_rect.right() - 4.0, chats_rect.top())),
+            Rect::from_min_max(pos2(content_rect.left() + 2.0, chats_rect.top() - 1.0), pos2(content_rect.right() - 2.0, chats_rect.top())),
             0.0,
             pal.border,
         );
@@ -301,7 +325,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(CursorIcon::ResizeVertical);
                 ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(content_rect.left() + 6.0, seam_y - 0.5), pos2(content_rect.right() - 6.0, seam_y + 0.5)),
+                    Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 0.5), pos2(content_rect.right() - 2.0, seam_y + 0.5)),
                     0.0,
                     pal.primary,
                 );
@@ -351,9 +375,11 @@ fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let add = f.get("additions").and_then(|v| v.as_u64()).unwrap_or(0);
         let del = f.get("deletions").and_then(|v| v.as_u64()).unwrap_or(0);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_2);
+        let fill = row_fill(pal, &resp, false);
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
         }
+        hand_cursor(ui, &resp);
         let path_max = (rect.right() - 48.0 - 8.0 - (rect.left() + 4.0)).max(30.0);
         let path_show = crate::ui::truncate_width(ui.painter(), &path, FontId::proportional(11.5), path_max);
         ui.painter().text(pos2(rect.left() + 4.0, rect.center().y), egui::Align2::LEFT_CENTER, path_show, FontId::proportional(11.5), pal.text);
@@ -417,9 +443,11 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
     for e in entries {
         let expanded = e.is_dir && app.tree_expanded.contains(&e.path);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(5), pal.surface_2);
+        let fill = row_fill(pal, &resp, false);
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
         }
+        hand_cursor(ui, &resp);
         let x = rect.left() + 4.0 + depth as f32 * 12.0;
         if e.is_dir {
             icons::draw(
@@ -433,9 +461,15 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
             ui.painter(),
             Rect::from_center_size(pos2(x + 20.0, rect.center().y), vec2(14.0, 14.0)),
             if e.is_dir { Icon::Folder } else { Icon::File },
-            if e.is_dir { pal.primary_ink } else { pal.muted },
+            if e.is_dir {
+                pal.primary_ink
+            } else if resp.hovered() || resp.is_pointer_button_down_on() {
+                pal.text_2
+            } else {
+                pal.muted
+            },
         );
-        let col = if e.is_dir { pal.text } else { pal.text_2 };
+        let col = if e.is_dir || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 };
         let name_max = (rect.right() - 4.0 - (x + 31.0)).max(24.0);
         let name_show = crate::ui::truncate_width(ui.painter(), &e.name, FontId::proportional(12.0), name_max);
         ui.painter().text(pos2(x + 31.0, rect.center().y), egui::Align2::LEFT_CENTER, name_show, FontId::proportional(12.0), col);
@@ -453,20 +487,11 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
     }
 }
 
-/// Skills toolbar: the Repositories button row and the search box. Drawn every frame
-/// outside the list's scroll area so it stays pinned at the top of the panel.
+/// Skills toolbar: the search box (the Repositories entry lives in Settings → Skills).
+/// Drawn every frame outside the list's scroll area so it stays pinned at the top of the
+/// panel.
 fn skills_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    // Repositories entry: manage Claude Code / Codex / DeepSeek skill & plugin repos.
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if crate::ui::text_button(ui, pal, &t("Repositories"), BtnStyle::Soft, true).clicked() {
-                app.dialog = Some(crate::app::Dialog::Sources);
-                app.load_sources(ctx);
-                crate::ui::overlays::raise_window(ctx, "dialog-sources");
-            }
-        });
-    });
     let (changed, rect) = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"));
     app.skills_search_rect = Some(rect);
     if changed {
@@ -532,9 +557,9 @@ fn skills_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
-/// Skills view with a pinned toolbar: the Repositories row + search box stay fixed at the
-/// top of the sidebar while only the result cards scroll beneath them. Changing the query
-/// changes the list's id salt, which resets the scroll position to the top.
+/// Skills view with a pinned toolbar: the search box stays fixed at the top of the sidebar
+/// while only the result cards scroll beneath it. Changing the query changes the list's id
+/// salt, which resets the scroll position to the top.
 pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     skills_toolbar(app, ui, ctx);
     let query = app.skills.query.clone();
@@ -560,19 +585,11 @@ pub(crate) fn draw_skills_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui:
     skills_results(app, ui, ctx);
 }
 
-/// Plugins toolbar: the Repositories button row and the search box. Drawn every frame
-/// outside the list's scroll area so it stays pinned at the top of the panel.
+/// Plugins toolbar: the search box (the Repositories entry lives in Settings → Plugins).
+/// Drawn every frame outside the list's scroll area so it stays pinned at the top of the
+/// panel.
 fn plugins_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if crate::ui::text_button(ui, pal, &t("Repositories"), BtnStyle::Soft, true).clicked() {
-                app.dialog = Some(crate::app::Dialog::Sources);
-                app.load_sources(ctx);
-                crate::ui::overlays::raise_window(ctx, "dialog-sources");
-            }
-        });
-    });
     let (changed, rect) = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"));
     app.plugins_search_rect = Some(rect);
     if changed {
@@ -648,9 +665,9 @@ fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
-/// Plugins view with a pinned toolbar: the Repositories row + search box stay fixed at the
-/// top of the sidebar while only the result cards scroll beneath them. Changing the query
-/// changes the list's id salt, which resets the scroll position to the top.
+/// Plugins view with a pinned toolbar: the search box stays fixed at the top of the sidebar
+/// while only the result cards scroll beneath it. Changing the query changes the list's id
+/// salt, which resets the scroll position to the top.
 pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     plugins_toolbar(app, ui, ctx);
     let query = app.plugins.query.clone();
@@ -922,7 +939,8 @@ fn fmt_time_short(iso: &str) -> String {
 
 fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    let inner = rect.shrink2(vec2(4.0, 2.0));
+    // 2 px horizontal inset (was 4) aligns the Chats header with the sidebar title row.
+    let inner = rect.shrink2(vec2(2.0, 2.0));
     ui.scope_builder(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         ui.set_width(inner.width());
         ui.set_max_height(inner.height());
@@ -969,9 +987,11 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 let prompt = s.get("first_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let time = fmt_time_short(s.get("created_at").and_then(|v| v.as_str()).unwrap_or(""));
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                if resp.hovered() || active {
-                    ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), if active { pal.selected } else { pal.surface_2 });
+                let fill = row_fill(pal, &resp, active);
+                if fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), fill);
                 }
+                hand_cursor(ui, &resp);
                 let dot_col = if active {
                     pal.primary
                 } else if ok {
@@ -1002,7 +1022,7 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                     egui::Align2::LEFT_CENTER,
                     shown,
                     FontId::proportional(12.0),
-                    if active { pal.text } else { pal.text_2 },
+                    if active || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 },
                 );
                 let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
                 crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false, &t("Session actions"));

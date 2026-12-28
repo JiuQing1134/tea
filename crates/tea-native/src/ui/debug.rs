@@ -290,13 +290,19 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             let col = f.get("column").and_then(|v| v.as_i64()).unwrap_or(0);
             let selected = app.debug_frame == id;
             let text = format!("#{i} {name}  {}", file_name(&path));
-            let resp = ui.add(
-                egui::Button::new(RichText::new(crate::ui::truncate(&text, 30)).size(11.0).color(if selected { pal.primary_ink } else { pal.text_2 }))
-                    .fill(if selected { pal.selected } else { Color32::TRANSPARENT })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(crate::ui::R_XS))
-                    .min_size(vec2(ui.available_width(), 22.0)),
-            );
+            let states = if selected {
+                // Selected frame: static selected tint; a press flashes the stronger tint.
+                let sel = (pal.selected, pal.primary_ink, Color32::TRANSPARENT);
+                [sel, sel, (pal.primary_soft_2, pal.primary_ink, Color32::TRANSPARENT)]
+            } else {
+                crate::ui::row_button_states(pal, pal.text_2)
+            };
+            let row_w = ui.available_width();
+            let label = RichText::new(crate::ui::truncate(&text, 30)).size(11.0);
+            let resp = crate::ui::state_button(ui, true, pal.muted, states, |ui| {
+                let b = egui::Button::new(label).corner_radius(CornerRadius::same(crate::ui::R_XS)).min_size(vec2(row_w, 22.0));
+                ui.add(b)
+            });
             let resp = resp.on_hover_text(format!("{}:{line}:{col}", if path.is_empty() { "?" } else { path.as_str() }));
             if resp.clicked() {
                 app.debug_frame = id;

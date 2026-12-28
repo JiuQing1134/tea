@@ -414,6 +414,7 @@ impl RpcServer {
                                 "model": self.config.run_cfg.model,
                                 "reasoning_effort": self.config.run_cfg.reasoning_effort,
                                 "max_steps": self.config.run_cfg.budget.max_steps,
+                                "step_timeout_secs": self.config.run_cfg.step_timeout_ms / 1000,
                                 "policy_mode": policy_mode_label(self.policy.active_mode()),
                                 "active_turn": active_cancel.is_some(),
                                 "last_seq": last_seq,
@@ -698,6 +699,18 @@ impl RpcServer {
                                     "max_steps": n,
                                     "max_tool_calls": max_tool_calls,
                                 })),
+                            ));
+                        }
+                        RpcCommand::SetStepTimeout { secs } => {
+                            // Allowed while a turn is running: the active turn
+                            // already cloned run_cfg, so the new step timeout
+                            // applies to the next prompt.
+                            let n = secs.clamp(0, 3600);
+                            self.config.run_cfg.step_timeout_ms = u64::from(n) * 1000;
+                            let _ = out_tx.send(RpcOut::ok(
+                                id,
+                                "set_step_timeout",
+                                Some(serde_json::json!({"step_timeout_secs": n})),
                             ));
                         }
                         RpcCommand::SetPolicyMode { mode } => {
@@ -1070,3 +1083,102 @@ impl RpcServer {
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod step_timeout_tests {
+    use super::*;
+    use tea_llm::mock::MockProvider;
+    use tea_llm::provider::Provider;
+    use tokio::io::{AsyncWriteExt, Lines};
+
+    type Client = (tokio::io::WriteHalf<tokio::io::DuplexStream>, Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>, tokio::task::JoinHandle<()>);
+
+    async fn start() -> Client {
+        let dir = std::env::temp_dir().join(format!(
+            "tea_rpc_step_timeout_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockProvider::text("ok")]));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_step_timeout")));
+        let cfg = RpcConfig {
+            config_dir: dir.join("config"),
+            workspace: dir,
+            provider_name: "mock".into(),
+            policy_mode: PolicyMode::FullAccess,
+            run_cfg: RunConfig::new("mock"),
+            verify_commands: vec![],
+            diagnostics: None,
+            policy_rules: vec![],
+            grant_sink: None,
+            hooks: None,
+            verifier_model: None,
+            subagent: None,
+            task_max_concurrent: 3,
+        };
+        let server = RpcServer::new(cfg, provider, registry, log);
+        let (client, server_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let handle = tokio::spawn(async move {
+            server.run(sr, sw).await.unwrap();
+        });
+        let (cr, cw) = tokio::io::split(client);
+        (cw, BufReader::new(cr).lines(), handle)
+    }
+
+    async fn send(cw: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, line: &str) {
+        cw.write_all(line.as_bytes()).await.unwrap();
+        cw.write_all(b"\n").await.unwrap();
+        cw.flush().await.unwrap();
+    }
+
+    async fn wait_response(lines: &mut Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>, id: &str) -> serde_json::Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.expect("rpc read timeout").unwrap().expect("rpc stream closed");
+            let v: serde_json::Value = serde_json::from_str(&line).expect("rpc line must be JSON");
+            if v["type"] == "response" && v["id"] == id {
+                return v;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn set_step_timeout_clamps_and_is_visible_in_get_state() {
+        let (mut cw, mut lines, handle) = start().await;
+
+        send(&mut cw, r#"{"id":"g0","type":"get_state"}"#).await;
+        let s0 = wait_response(&mut lines, "g0").await;
+        assert_eq!(s0["success"], true, "{s0}");
+        assert_eq!(s0["data"]["step_timeout_secs"], 0, "RunConfig::new defaults to no step limit: {s0}");
+
+        send(&mut cw, r#"{"id":"t1","type":"set_step_timeout","secs":120}"#).await;
+        let t1 = wait_response(&mut lines, "t1").await;
+        assert_eq!(t1["success"], true, "{t1}");
+        assert_eq!(t1["data"]["step_timeout_secs"], 120, "{t1}");
+
+        send(&mut cw, r#"{"id":"t2","type":"set_step_timeout","secs":99999}"#).await;
+        let t2 = wait_response(&mut lines, "t2").await;
+        assert_eq!(t2["success"], true, "{t2}");
+        assert_eq!(t2["data"]["step_timeout_secs"], 3600, "clamped to 1h: {t2}");
+
+        send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+        let s1 = wait_response(&mut lines, "g1").await;
+        assert_eq!(s1["data"]["step_timeout_secs"], 3600, "{s1}");
+
+        send(&mut cw, r#"{"id":"t3","type":"set_step_timeout","secs":0}"#).await;
+        let t3 = wait_response(&mut lines, "t3").await;
+        assert_eq!(t3["data"]["step_timeout_secs"], 0, "0 means no limit: {t3}");
+
+        // Malformed command (missing `secs`) is rejected without killing the server.
+        send(&mut cw, r#"{"id":"bad","type":"set_step_timeout"}"#).await;
+        let bad = wait_response(&mut lines, "bad").await;
+        assert_eq!(bad["success"], false, "{bad}");
+
+        send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+        let _ = wait_response(&mut lines, "s1").await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+}

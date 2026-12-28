@@ -2,11 +2,12 @@
 //! priority (files → symbols → text content → past sessions) with keyboard
 //! navigation (↑/↓ select, Enter opens, Esc clears).
 
-use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Ui};
 
 use crate::app::{NativeApp, SearchScope};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
+use crate::theme::Palette;
 
 const MAX_FILES: usize = 8;
 const MAX_SYMBOLS: usize = 5;
@@ -76,7 +77,18 @@ pub fn open(app: &mut NativeApp, hit: &Hit, ctx: &egui::Context) {
     }
 }
 
-fn header(ui: &mut Ui, pal: &crate::theme::Palette, label: &str, count: usize) {
+/// Row fill + label colour for one search hit: the keyboard-selected and mouse-hovered
+/// rows share the `selected` tint with primary-ink text (hover previews the selection and
+/// also shows the pointing-hand cursor); holding the pointer down steps up to the stronger
+/// `primary_soft_2` tint.
+fn row_style(ui: &Ui, pal: &Palette, resp: &egui::Response, selected: bool) -> (Color32, Color32) {
+    crate::ui::hand_cursor(ui, resp);
+    let bg = crate::ui::row_fill(pal, resp, selected);
+    let hot = selected || resp.hovered() || resp.is_pointer_button_down_on();
+    (bg, if hot { pal.primary_ink } else { pal.text })
+}
+
+fn header(ui: &mut Ui, pal: &Palette, label: &str, count: usize) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.add_space(6.0);
@@ -132,8 +144,9 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                             let is_sel = idx == active;
                             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
                             crate::ui::accessible_button(&resp, format!("{} {path}", t("Open file")));
-                            if is_sel || resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::same(6), if is_sel { pal.selected } else { pal.surface_2 });
+                            let (bg, tcol) = row_style(ui, pal, &resp, is_sel);
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                             }
                             icons::draw(
                                 ui.painter(),
@@ -142,13 +155,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                                 pal.muted,
                             );
                             let show = crate::ui::truncate_width(ui.painter(), &path, FontId::proportional(12.0), rect.width() - 34.0);
-                            ui.painter().text(
-                                pos2(rect.left() + 26.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                show,
-                                FontId::proportional(12.0),
-                                if is_sel { pal.primary_ink } else { pal.text },
-                            );
+                            ui.painter().text(pos2(rect.left() + 26.0, rect.center().y), Align2::LEFT_CENTER, show, FontId::proportional(12.0), tcol);
                             if resp.clicked() {
                                 clicked = Some(Hit::File(path));
                             }
@@ -170,8 +177,9 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                             let is_sel = idx == active;
                             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
                             crate::ui::accessible_button(&resp, format!("{} {name}", t("Go to symbol")));
-                            if is_sel || resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::same(6), if is_sel { pal.selected } else { pal.surface_2 });
+                            let (bg, tcol) = row_style(ui, pal, &resp, is_sel);
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                             }
                             let kchip = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(26.0, 16.0));
                             ui.painter().rect_filled(kchip, CornerRadius::same(4), pal.primary_soft);
@@ -188,13 +196,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                             ui.painter().text(pos2(rect.right() - 6.0, rect.center().y), Align2::RIGHT_CENTER, loc_show, FontId::proportional(10.0), pal.muted);
                             let name_show =
                                 crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), (rect.width() - 42.0 - loc_w - 10.0).max(30.0));
-                            ui.painter().text(
-                                pos2(rect.left() + 36.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                name_show,
-                                FontId::proportional(12.0),
-                                if is_sel { pal.primary_ink } else { pal.text },
-                            );
+                            ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, name_show, FontId::proportional(12.0), tcol);
                             if resp.clicked() {
                                 clicked = Some(Hit::Symbol { path, line, col });
                             }
@@ -215,8 +217,9 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                             let is_sel = idx == active;
                             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
                             crate::ui::accessible_button(&resp, format!("{} {path}:{line}", t("Open match")));
-                            if is_sel || resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::same(6), if is_sel { pal.selected } else { pal.surface_2 });
+                            let (bg, _tcol) = row_style(ui, pal, &resp, is_sel);
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                             }
                             let loc = format!("{path}:{line}:{col}");
                             let loc_show = crate::ui::truncate_width(ui.painter(), &loc, FontId::proportional(11.0), rect.width() - 20.0);
@@ -228,7 +231,8 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                                 pal.primary_ink,
                             );
                             let prev_show = crate::ui::truncate_width(ui.painter(), &preview, FontId::monospace(10.5), rect.width() - 20.0);
-                            ui.painter().text(pos2(rect.left() + 6.0, rect.top() + 26.0), Align2::LEFT_CENTER, prev_show, FontId::monospace(10.5), pal.text_2);
+                            let prev_col = if is_sel || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 };
+                            ui.painter().text(pos2(rect.left() + 6.0, rect.top() + 26.0), Align2::LEFT_CENTER, prev_show, FontId::monospace(10.5), prev_col);
                             if resp.clicked() {
                                 clicked = Some(Hit::Content { path, line, col });
                             }
@@ -247,18 +251,13 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                             let is_sel = idx == active;
                             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
                             crate::ui::accessible_button(&resp, format!("{} {snippet}", t("Open chat")));
-                            if is_sel || resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::same(6), if is_sel { pal.selected } else { pal.surface_2 });
+                            let (bg, tcol) = row_style(ui, pal, &resp, is_sel);
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                             }
                             let text = format!("{} · {}", crate::ui::short_id(&sid, 8), snippet);
                             let show = crate::ui::truncate_width(ui.painter(), &text, FontId::proportional(12.0), rect.width() - 16.0);
-                            ui.painter().text(
-                                pos2(rect.left() + 6.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                show,
-                                FontId::proportional(12.0),
-                                if is_sel { pal.primary_ink } else { pal.text },
-                            );
+                            ui.painter().text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, show, FontId::proportional(12.0), tcol);
                             if resp.clicked() {
                                 clicked = Some(Hit::Session(sid));
                             }

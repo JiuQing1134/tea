@@ -277,13 +277,6 @@ impl ChatState {
         self.toasts.retain(|t| t.id != id);
     }
 
-    /// Append a synthetic timeline notice (e.g. the client-side auto-continue after a
-    /// step-limit stop). Uses the latest event seq so it stays ordered with live events.
-    pub fn notice(&mut self, level: NoticeLevel, title: &str, detail: impl Into<String>) {
-        let seq = self.last_seq;
-        self.push_notice(seq, level, title, detail);
-    }
-
     pub fn is_busy(&self) -> bool {
         self.busy || self.session.as_ref().and_then(|s| s.get("active_turn")).and_then(|v| v.as_bool()).unwrap_or(false)
     }

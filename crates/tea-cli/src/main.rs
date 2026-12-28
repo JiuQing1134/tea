@@ -501,6 +501,9 @@ struct RpcCli {
     /// Per-turn step budget (default 128)
     #[arg(long)]
     max_steps: Option<u32>,
+    /// Per-tool-step timeout in seconds (0 = no limit)
+    #[arg(long)]
+    step_timeout: Option<u32>,
     /// Reasoning effort: default | auto | off | none | minimal | low | medium | high | xhigh | max | ultra | ultrahigh (or a custom level)
     #[arg(long)]
     reasoning_effort: Option<String>,
@@ -565,6 +568,9 @@ struct RunCli {
     max_output_tokens: Option<u32>,
     #[arg(long, default_value_t = 32)]
     max_steps: u32,
+    /// Per-tool-step timeout in seconds (0 = no limit)
+    #[arg(long)]
+    step_timeout: Option<u32>,
     /// Model context window in tokens (enables evidence-preserving compaction)
     #[arg(long)]
     context_window: Option<u64>,
@@ -611,6 +617,7 @@ async fn main() {
                 temperature: a.temperature,
                 max_output_tokens: a.max_output_tokens,
                 max_steps: a.max_steps,
+                step_timeout: a.step_timeout,
                 context_window: a.context_window,
                 resume: a.resume,
                 policy_mode: a.policy_mode,
@@ -634,6 +641,7 @@ async fn main() {
                 cwd: a.cwd,
                 resume: a.resume,
                 max_steps: a.max_steps,
+                step_timeout: a.step_timeout,
                 reasoning_effort: a.reasoning_effort,
             })
             .await
@@ -762,6 +770,31 @@ async fn main() {
         Err(e) => {
             eprintln!("error: {e:#}");
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn step_timeout_flag_parses_for_run_and_rpc() {
+        let cli = Cli::try_parse_from(["te", "run", "--task", "hi", "--step-timeout", "120"]).expect("parse te run");
+        match cli.cmd {
+            Cmd::Run(a) => assert_eq!(a.step_timeout, Some(120)),
+            _ => panic!("expected run command"),
+        }
+        let cli = Cli::try_parse_from(["te", "rpc", "--step-timeout", "30"]).expect("parse te rpc");
+        match cli.cmd {
+            Cmd::Rpc(a) => assert_eq!(a.step_timeout, Some(30)),
+            _ => panic!("expected rpc command"),
+        }
+        let cli = Cli::try_parse_from(["te", "run", "--task", "hi"]).expect("parse te run without flag");
+        match cli.cmd {
+            Cmd::Run(a) => assert_eq!(a.step_timeout, None),
+            _ => panic!("expected run command"),
         }
     }
 }

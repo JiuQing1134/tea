@@ -10,7 +10,7 @@ use crate::app::{ComposerMode, NativeApp, ProfileDraft, ProfileView, PromptDraft
 use crate::i18n::{self, t, tv, Lang};
 use crate::icons::{self, Icon};
 use crate::theme::{Palette, ThemeId};
-use crate::ui::Btn;
+use crate::ui::{hand_cursor, Btn};
 
 fn page_title(p: SettingsPage) -> &'static str {
     match p {
@@ -40,17 +40,164 @@ fn page_sub(p: SettingsPage) -> &'static str {
     }
 }
 
-pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+/// Compact "Repositories" entry at the top of the Settings → Skills / Plugins pages: a
+/// muted caption plus a Soft button that opens the non-modal Sources dialog (connect
+/// Claude Code / Codex / DeepSeek skill & plugin repositories, or remove them). The sidebar
+/// Skills / Plugins views keep only their search box and result list.
+fn repositories_entry(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(RichText::new(t("Skill & plugin repositories")).size(11.5).color(pal.muted)).selectable(false));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if crate::ui::text_button(ui, pal, &t("Repositories"), Btn::Soft, true).clicked() {
+                app.dialog = Some(crate::app::Dialog::Sources);
+                app.load_sources(ctx);
+                crate::ui::overlays::raise_window(ctx, "dialog-sources");
+            }
+        });
+    });
+    ui.add_space(6.0);
+}
+
+/// Dedicated viewport id of the settings OS window (eframe immediate viewport).
+pub(crate) fn viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("tea-settings-window")
+}
+
+/// Preferred / minimum inner size of the settings OS window.
+const WINDOW_W: f32 = 940.0;
+const WINDOW_H: f32 = 660.0;
+const WINDOW_MIN_W: f32 = 600.0;
+const WINDOW_MIN_H: f32 = 420.0;
+
+/// egui temp-data flag: is the settings OS viewport currently alive (shown this pass)?
+fn live_id() -> egui::Id {
+    egui::Id::new("tea-settings-window-live")
+}
+
+pub(crate) fn window_live(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(live_id()).unwrap_or(false))
+}
+
+fn set_window_live(ctx: &egui::Context, live: bool) {
+    ctx.data_mut(|d| d.insert_temp(live_id(), live));
+}
+
+fn effective_page(app: &NativeApp) -> SettingsPage {
+    if app.settings_page == SettingsPage::Home {
+        SettingsPage::Appearance
+    } else {
+        app.settings_page
+    }
+}
+
+/// Close the settings window from inside its own UI (Back / × / Esc / close request):
+/// flips `settings_open` and, on desktop, hands focus back to the main Tea window so it
+/// returns to the front.
+fn close_settings(app: &mut NativeApp, ctx: &egui::Context) {
     if !app.settings_open {
         return;
     }
+    app.settings_open = false;
+    if !ctx.embed_viewports() {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+/// Initial outer position of the settings window: centred on the main Tea window (so it
+/// opens on the monitor the user is working on). When the main window lies on the primary
+/// monitor the result is clamped into that monitor so the new window is never created
+/// mostly off-screen; on multi-monitor setups the main window's monitor keeps it centred.
+pub(crate) fn initial_window_pos(main_rect: Rect, monitor_size: Option<egui::Vec2>) -> egui::Pos2 {
+    let mut p = pos2(main_rect.center().x - WINDOW_W / 2.0, main_rect.center().y - WINDOW_H / 2.0);
+    if let Some(ms) = monitor_size {
+        // `monitor_size` has no monitor origin, so only clamp when the main window is
+        // clearly on the primary monitor (virtual-desktop origin 0,0).
+        let on_primary = main_rect.min.x >= 0.0 && main_rect.min.y >= 0.0 && main_rect.right() <= ms.x && main_rect.bottom() <= ms.y;
+        if on_primary {
+            let max_x = (ms.x - WINDOW_W).max(0.0);
+            let max_y = (ms.y - WINDOW_H).max(0.0);
+            p.x = p.x.clamp(0.0, max_x);
+            p.y = p.y.clamp(0.0, max_y);
+        }
+    }
+    pos2(p.x.round(), p.y.round())
+}
+
+fn initial_window_pos_for(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let (main_rect, monitor) = ctx.input(|i| {
+        let vp = i.viewport();
+        (vp.outer_rect.or(vp.inner_rect), vp.monitor_size)
+    });
+    main_rect.map(|r| initial_window_pos(r, monitor))
+}
+
+fn viewport_builder(title: String, pos: Option<egui::Pos2>) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([WINDOW_W, WINDOW_H])
+        .with_min_inner_size([WINDOW_MIN_W, WINDOW_MIN_H])
+        .with_resizable(true)
+        .with_app_id("dev.tea.settings");
+    // Windows/Linux: Tea draws its own chrome (borderless window dragged from the content
+    // header via `ViewportCommand::StartDrag`, resized from the side/bottom edges via
+    // `window_edges`), matching the main Tea window. macOS keeps its native title bar and
+    // traffic lights and gets native drag/resize for free.
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.with_decorations(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.with_decorations(false);
+    }
+    if let Some(pos) = pos {
+        builder = builder.with_position(pos);
+    }
+    builder
+}
+
+pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    if !app.settings_open {
+        set_window_live(ctx, false);
+        app.settings_window_pos = None;
+        app.settings_window_front = false;
+        return;
+    }
+    let native = !ctx.embed_viewports();
+    let was_live = window_live(ctx);
+    // Place a freshly opened settings window near the main window once; while it is open the
+    // builder keeps passing the same position (so no per-frame OuterPosition is sent and the
+    // OS owns the window's position, including any moves outside the main window / monitor).
+    if native && app.settings_window_pos.is_none() {
+        app.settings_window_pos = initial_window_pos_for(ctx);
+    }
+    let page = effective_page(app);
+    let title = format!("Tea — {}", t(page_title(page)));
+    let builder = viewport_builder(title, app.settings_window_pos);
+    ctx.show_viewport_immediate(viewport_id(), builder, |ctx, class| {
+        if class == egui::ViewportClass::Embedded {
+            draw_embedded(app, ctx);
+            return;
+        }
+        draw_window(app, ctx, !was_live);
+    });
+    set_window_live(ctx, native && app.settings_open);
+    if native && app.settings_open && !was_live {
+        app.settings_window_front = true;
+    }
+}
+
+/// Fallback for backends without native viewports (the headless UI tests and any embed-only
+/// backend): keep the draggable, non-modal in-main floating sheet.
+fn draw_embedded(app: &mut NativeApp, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let screen = ctx.content_rect();
     let sheet_w = (screen.width() - 60.0).clamp(380.0, 940.0);
     let sheet_h = (screen.height() - 90.0).clamp(340.0, 660.0).min(screen.height() - 30.0);
-    // Floating, draggable, non-modal sheet: no backdrop, clicks outside reach the main UI.
     let (pos, dragging) = crate::ui::overlays::float_pos(app, ctx, "settings", sheet_w, sheet_h);
-    let page = if app.settings_page == SettingsPage::Home { SettingsPage::Appearance } else { app.settings_page };
+    let page = effective_page(app);
     let area = egui::Area::new(egui::Id::new("settings-sheet")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
         egui::Frame::new()
             .fill(pal.surface)
@@ -64,83 +211,169 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                 ui.set_max_height(sheet_h);
                 let origin = ui.cursor().min;
                 let total = Rect::from_min_size(origin, vec2(sheet_w, sheet_h));
-                // Left nav column (settings categories, like a sidebar).
-                let nav_w = 224.0_f32.min(sheet_w * 0.38);
-                let nav_rect = Rect::from_min_max(total.min, pos2(total.left() + nav_w, total.bottom()));
-                let content_rect = Rect::from_min_max(pos2(nav_rect.right(), total.top()), total.max);
-                let nav_cr = CornerRadius { nw: crate::ui::R_XXL, ne: 0, sw: crate::ui::R_XXL, se: 0 };
-                ui.painter().rect_filled(nav_rect, nav_cr, pal.surface_2);
-                ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(nav_rect.right() - 1.0, nav_rect.top() + 16.0), pos2(nav_rect.right(), nav_rect.bottom() - 16.0)),
-                    0.0,
-                    pal.border,
-                );
-                ui.scope_builder(UiBuilder::new().max_rect(nav_rect.shrink2(vec2(10.0, 14.0))), |ui| {
-                    draw_nav(app, ui, page, ctx);
-                });
-                // Right content: page header + scrollable body.
-                let cr = content_rect.shrink2(vec2(22.0, 16.0));
-                ui.scope_builder(UiBuilder::new().max_rect(cr).layout(Layout::top_down(Align::Min)), |ui| {
-                    ui.set_width(cr.width());
-                    ui.set_max_height(cr.height());
-                    ui.horizontal(|ui| {
-                        // Drag handle: the whole top strip of the content column, from the
-                        // card's very top edge (including the 16 px frame margin above the
-                        // header) down past the title row. The close/refresh buttons are
-                        // registered afterwards and win clicks on their own rects.
-                        let cursor_min = ui.cursor().min;
-                        let strip = Rect::from_min_max(pos2(total.left() + nav_w, total.top()), pos2(total.right(), cursor_min.y + 40.0));
-                        let _ = crate::ui::overlays::drag_region(ui, "settings", strip);
-                        ui.vertical(|ui| {
-                            ui.add(egui::Label::new(RichText::new(t(page_title(page))).size(16.5).color(pal.text).strong()).selectable(false));
-                            if !page_sub(page).is_empty() {
-                                ui.add(egui::Label::new(RichText::new(t(page_sub(page))).size(11.5).color(pal.muted)).selectable(false));
-                            }
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if crate::ui::icon_button(ui, pal, Icon::Close, 26.0, false, t("Close")).clicked() {
-                                app.settings_open = false;
-                            }
-                            if crate::ui::icon_button(ui, pal, Icon::Refresh, 26.0, false, t("Refresh")).clicked() {
-                                match page {
-                                    SettingsPage::Skills => app.load_skills(ctx),
-                                    SettingsPage::Plugins => app.load_plugins(ctx),
-                                    _ => {
-                                        app.refresh_profiles();
-                                        app.refresh_trust();
-                                        app.refresh_persisted_approvals();
-                                    }
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(10.0);
-                    let h = ui.available_height().max(40.0);
-                    ScrollArea::vertical().id_salt(("settings-scroll", page_title(page))).max_height(h).auto_shrink([false, false]).show(ui, |ui| match page {
-                        SettingsPage::Appearance => appearance(app, ui, ctx),
-                        SettingsPage::Providers => providers(app, ui, ctx),
-                        SettingsPage::Prompts => prompts(app, ui, ctx),
-                        SettingsPage::Skills => {
-                            if !app.skills.loaded && !app.skills.loading {
-                                app.load_skills(ctx);
-                            }
-                            crate::ui::sidebar::draw_skills_embedded(app, ui, ctx);
-                        }
-                        SettingsPage::Plugins => {
-                            if !app.plugins.loaded && !app.plugins.loading {
-                                app.load_plugins(ctx);
-                            }
-                            crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
-                        }
-                        SettingsPage::AgentSession => session_defaults(app, ui),
-                        SettingsPage::Trust => trust(app, ui),
-                        SettingsPage::Host => about(app, ui, ctx),
-                        SettingsPage::Home => appearance(app, ui, ctx),
-                    });
-                });
+                draw_sheet(app, ui, ctx, page, total, true);
             });
     });
     crate::ui::overlays::commit_window(app, "settings", pos, dragging, area.response.rect);
+}
+
+/// Desktop path: the settings panel is its own top-level OS window (eframe immediate
+/// viewport). Everything is laid out in the window's own local coordinates, so the window
+/// can be dragged anywhere on the desktop (outside the main Tea window, across monitors)
+/// and the OS window manager handles focus/z-order: clicking the main Tea window brings
+/// main to the front; clicking settings brings settings to the front.
+fn draw_window(app: &mut NativeApp, ctx: &egui::Context, first_frame: bool) {
+    // Track OS focus: clicking inside the settings window makes it the front-most window.
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        app.settings_window_front = true;
+    } else if let Some(focused) = ctx.input(|i| i.viewport().focused) {
+        app.settings_window_front = focused;
+    }
+    // OS close request (Alt+F4 / taskbar close / native close button on macOS).
+    if ctx.input(|i| i.viewport().close_requested()) {
+        close_settings(app, ctx);
+    }
+    let pal = app.theme.palette();
+    let page = effective_page(app);
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.surface).inner_margin(Margin::same(0))).show(ctx, |ui| {
+        let total = ui.max_rect();
+        draw_sheet(app, ui, ctx, page, total, false);
+    });
+    // Borderless window edge resizing on Windows/Linux (macOS uses native resize).
+    crate::ui::window_edges(ctx);
+    // Esc (or Ctrl+, / Ctrl+Alt+S) inside the settings window closes it, unless an egui
+    // popup (e.g. the language ComboBox) is open and owns the key first.
+    if app.settings_open && !ctx.is_popup_open() {
+        let close_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)
+                || i.consume_key(egui::Modifiers::COMMAND.plus(egui::Modifiers::ALT), egui::Key::S)
+        });
+        if close_key {
+            close_settings(app, ctx);
+        }
+    }
+    let rect = ctx.input(|i| i.viewport().outer_rect).unwrap_or_else(|| ctx.content_rect());
+    app.window_rects.insert("settings".to_string(), rect);
+    // A freshly created window is created active, but focus it explicitly as well so it
+    // reliably comes to the front above the main Tea window on first open.
+    if first_frame && app.settings_open {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
+/// Window-mode header drag strip: pressing and dragging it moves the OS window (custom
+/// borderless chrome on Windows/Linux; macOS uses the native title bar).
+fn drag_window_header(ui: &mut Ui, ctx: &egui::Context, rect: Rect) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let resp = ui.interact(rect, egui::Id::new("tea-settings-window-drag"), Sense::click_and_drag());
+        let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+        if resp.drag_started() && !maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if resp.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        if resp.dragged() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (ui, ctx, rect);
+    }
+}
+
+/// Shared settings layout: left category nav + right page header + scrollable page body.
+/// `total` is the full sheet rect in the current viewport's coordinates; `floating` is true
+/// for the embedded in-main rounded card and false for the full-bleed OS window.
+fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: SettingsPage, total: Rect, floating: bool) {
+    let pal = app.theme.palette();
+    // Left nav column (settings categories, like a sidebar).
+    let nav_w = 224.0_f32.min(total.width() * 0.38);
+    let nav_rect = Rect::from_min_max(total.min, pos2(total.left() + nav_w, total.bottom()));
+    let content_rect = Rect::from_min_max(pos2(nav_rect.right(), total.top()), total.max);
+    let nav_cr = if floating { CornerRadius { nw: crate::ui::R_XXL, ne: 0, sw: crate::ui::R_XXL, se: 0 } } else { CornerRadius::same(0) };
+    ui.painter().rect_filled(nav_rect, nav_cr, pal.surface_2);
+    let sep_inset = if floating { 16.0 } else { 0.0 };
+    ui.painter().rect_filled(
+        Rect::from_min_max(pos2(nav_rect.right() - 1.0, nav_rect.top() + sep_inset), pos2(nav_rect.right(), nav_rect.bottom() - sep_inset)),
+        0.0,
+        pal.border,
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(nav_rect.shrink2(vec2(10.0, 14.0))), |ui| {
+        draw_nav(app, ui, page, ctx);
+    });
+    // Right content: page header + scrollable body.
+    let cr = content_rect.shrink2(vec2(22.0, 16.0));
+    ui.scope_builder(UiBuilder::new().max_rect(cr).layout(Layout::top_down(Align::Min)), |ui| {
+        ui.set_width(cr.width());
+        ui.set_max_height(cr.height());
+        ui.horizontal(|ui| {
+            // Drag handle: the whole top strip of the content column, from the sheet's very
+            // top edge (including the 16 px margin above the header) down past the title
+            // row. The close/refresh buttons are registered afterwards and win clicks on
+            // their own rects. In the OS window this drags the native window; in the
+            // embedded fallback it drags the in-main sheet.
+            let cursor_min = ui.cursor().min;
+            let strip = Rect::from_min_max(pos2(total.left() + nav_w, total.top()), pos2(total.right(), cursor_min.y + 40.0));
+            if floating {
+                let _ = crate::ui::overlays::drag_region(ui, "settings", strip);
+            } else {
+                drag_window_header(ui, ctx, strip);
+            }
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(RichText::new(t(page_title(page))).size(16.5).color(pal.text).strong()).selectable(false));
+                if !page_sub(page).is_empty() {
+                    ui.add(egui::Label::new(RichText::new(t(page_sub(page))).size(11.5).color(pal.muted)).selectable(false));
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if crate::ui::icon_button(ui, pal, Icon::Close, 26.0, false, t("Close")).clicked() {
+                    close_settings(app, ctx);
+                }
+                if crate::ui::icon_button(ui, pal, Icon::Refresh, 26.0, false, t("Refresh")).clicked() {
+                    match page {
+                        SettingsPage::Skills => app.load_skills(ctx),
+                        SettingsPage::Plugins => app.load_plugins(ctx),
+                        _ => {
+                            app.refresh_profiles();
+                            app.refresh_trust();
+                            app.refresh_persisted_approvals();
+                        }
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let h = ui.available_height().max(40.0);
+        ScrollArea::vertical().id_salt(("settings-scroll", page_title(page))).max_height(h).auto_shrink([false, false]).show(ui, |ui| match page {
+            SettingsPage::Appearance => appearance(app, ui, ctx),
+            SettingsPage::Providers => providers(app, ui, ctx),
+            SettingsPage::Prompts => prompts(app, ui, ctx),
+            SettingsPage::Skills => {
+                if !app.skills.loaded && !app.skills.loading {
+                    app.load_skills(ctx);
+                }
+                repositories_entry(app, ui, ctx);
+                crate::ui::sidebar::draw_skills_embedded(app, ui, ctx);
+            }
+            SettingsPage::Plugins => {
+                if !app.plugins.loaded && !app.plugins.loading {
+                    app.load_plugins(ctx);
+                }
+                repositories_entry(app, ui, ctx);
+                crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
+            }
+            SettingsPage::AgentSession => session_defaults(app, ui),
+            SettingsPage::Trust => trust(app, ui),
+            SettingsPage::Host => about(app, ui, ctx),
+            SettingsPage::Home => appearance(app, ui, ctx),
+        });
+    });
 }
 
 /// Left-hand category list inside the settings sheet (mirrors a sidebar: back + pages).
@@ -154,24 +387,34 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
         // Back row (returns to the app)
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
         crate::ui::accessible_button(&resp, t("Back"));
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), pal.surface_3);
+        let pressed = resp.is_pointer_button_down_on();
+        let hovered = resp.hovered();
+        let fill = if pressed {
+            pal.primary_soft_2
+        } else if hovered {
+            pal.surface_3
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
         }
+        hand_cursor(ui, &resp);
         icons::draw(
             ui.painter(),
             Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(15.0, 15.0)),
             Icon::Back,
-            if resp.hovered() { pal.text } else { pal.text_2 },
+            if hovered || pressed { pal.text } else { pal.text_2 },
         );
         ui.painter().text(
             pos2(rect.left() + 36.0, rect.center().y),
             Align2::LEFT_CENTER,
             t("Back"),
             FontId::proportional(13.0),
-            if resp.hovered() { pal.text } else { pal.text_2 },
+            if hovered || pressed { pal.text } else { pal.text_2 },
         );
         if resp.clicked() {
-            app.settings_open = false;
+            close_settings(app, ctx);
         }
         ui.add_space(10.0);
         let avail_h = ui.available_height().max(40.0);
@@ -190,9 +433,13 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                 let active = page == p;
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
                 crate::ui::accessible_button(&resp, t(label));
-                let fill = if active {
+                let pressed = resp.is_pointer_button_down_on();
+                let hovered = resp.hovered();
+                let fill = if pressed && !active {
+                    pal.primary_soft_2
+                } else if active {
                     pal.selected
-                } else if resp.hovered() {
+                } else if hovered {
                     pal.surface_3
                 } else {
                     Color32::TRANSPARENT
@@ -200,9 +447,12 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                 if fill != Color32::TRANSPARENT {
                     ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
                 }
+                if hovered || pressed {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 let fg = if active {
                     pal.primary_ink
-                } else if resp.hovered() {
+                } else if hovered || pressed {
                     pal.text
                 } else {
                     pal.text_2
@@ -257,6 +507,32 @@ fn text_field(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str, width:
     crate::ui::text_field(ui, pal, value, hint, width, mono)
 }
 
+/// One notification-sound setting row: label + built-in tone dropdown + Play preview.
+fn sound_row(ui: &mut Ui, pal: &Palette, salt: &str, label: &str, value: &mut String, default: &'static str) {
+    let cur = crate::sound::normalize_sound(value, default);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t(label)).size(12.0).color(pal.text_2));
+        let mut pick: Option<&'static str> = None;
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(RichText::new(t(crate::sound::sound_display_key(&cur))).size(12.5).color(pal.text))
+            .height(28.0)
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                for &id in crate::sound::SOUND_IDS {
+                    if ui.selectable_label(cur == id, t(crate::sound::sound_display_key(id))).clicked() && cur != id {
+                        pick = Some(id);
+                    }
+                }
+            });
+        if let Some(id) = pick {
+            *value = id.to_string();
+        }
+        if crate::ui::text_button(ui, pal, &t("Play"), Btn::Ghost, cur != "none").clicked() {
+            crate::sound::play(&cur);
+        }
+    });
+}
+
 fn section(pal: &Palette, ui: &mut Ui, title: &str, collapsed: bool, add: impl FnOnce(&mut Ui)) -> bool {
     let mut toggled = false;
     egui::Frame::new()
@@ -271,10 +547,24 @@ fn section(pal: &Palette, ui: &mut Ui, title: &str, collapsed: bool, add: impl F
                     let icon = if collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
                     let (r, ir) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::click());
                     crate::ui::accessible_button(&ir, format!("{} {}", t(if collapsed { "Expand" } else { "Collapse" }), t(title)));
-                    icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(13.0, 13.0)), icon, if ir.hovered() { pal.text } else { pal.text_2 });
-                    let lr = ui.add(egui::Label::new(RichText::new(t(title)).size(12.5).color(pal.text).strong()).sense(Sense::click()));
+                    let ipress = ir.is_pointer_button_down_on();
+                    // Predict the title label's rect so hovering either the chevron or the
+                    // title highlights the whole header row like one clickable control.
+                    let title_text = t(title);
+                    let title_w = ui.painter().layout_no_wrap(title_text.clone(), FontId::proportional(12.5), Color32::PLACEHOLDER).size().x;
+                    let row_rect = Rect::from_min_max(
+                        pos2(r.left() - 3.0, r.top() - 2.0),
+                        pos2(r.right() + ui.spacing().item_spacing.x + title_w + 5.0, r.bottom() + 2.0),
+                    );
+                    let row_hot = ir.hovered() || ipress || ui.rect_contains_pointer(row_rect);
+                    if row_hot {
+                        let bg = if ipress || ui.input(|i| i.pointer.primary_down()) { pal.primary_soft_2 } else { pal.surface_3 };
+                        ui.painter().rect_filled(row_rect, CornerRadius::same(6), bg);
+                    }
+                    icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(13.0, 13.0)), icon, if row_hot { pal.text } else { pal.text_2 });
+                    let lr = ui.add(egui::Label::new(RichText::new(title_text).size(12.5).color(pal.text).strong()).sense(Sense::click()));
                     crate::ui::accessible_button(&lr, format!("{} {}", t(if collapsed { "Expand" } else { "Collapse" }), t(title)));
-                    if ir.hovered() || lr.hovered() {
+                    if row_hot || lr.is_pointer_button_down_on() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if ir.clicked() || lr.clicked() {
@@ -316,15 +606,27 @@ fn appearance(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
                     app.theme_item_rects.push((th, rect));
                     crate::ui::accessible_button(&resp, format!("{} {}{}", t("Theme"), text, if active { " ✓" } else { "" }));
-                    if resp.hovered() {
+                    let pressed = resp.is_pointer_button_down_on();
+                    let hovered = resp.hovered();
+                    if hovered || pressed {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        if !active {
+                    }
+                    if !active {
+                        if pressed {
+                            ui.painter().rect_filled(rect, CornerRadius::same(8), pal.primary_soft_2);
+                        } else if hovered {
                             ui.painter().rect_filled(rect, CornerRadius::same(8), pal.surface_3);
                         }
                     }
                     // Borderless solid dot in the theme's own canvas colour.
                     ui.painter().circle_filled(pos2(rect.left() + 4.0 + 7.0, rect.center().y), 7.0, p.canvas);
-                    let fg = if active { pal.primary_ink } else { pal.text_2 };
+                    let fg = if active {
+                        pal.primary_ink
+                    } else if hovered || pressed {
+                        pal.text
+                    } else {
+                        pal.text_2
+                    };
                     ui.painter().text(pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, &text, font, fg);
                     if active {
                         // Tiny check mark centred in the trailing 11px slot.
@@ -518,22 +820,32 @@ fn preset_chip(ui: &mut Ui, pal: &Palette, label: &str, selected: bool, configur
     let w = 12.0 + text_w + if configured { 8.0 + 7.0 } else { 0.0 } + 12.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
     crate::ui::accessible_button(&resp, format!("{accessible}{}", if selected { " ✓" } else { "" }));
-    let fill = if selected {
+    let pressed = resp.is_pointer_button_down_on();
+    let hovered = resp.hovered();
+    let fill = if pressed {
+        pal.primary_soft_2
+    } else if selected {
         pal.selected
-    } else if resp.hovered() {
+    } else if hovered {
         pal.surface_3
     } else {
         pal.surface_2
     };
     ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
-    let stroke = if selected { Stroke::new(1.0_f32, pal.primary_ink) } else { Stroke::new(1.0_f32, pal.border) };
+    let stroke = if selected || pressed {
+        Stroke::new(1.0_f32, pal.primary_ink)
+    } else if hovered {
+        Stroke::new(1.0_f32, pal.border_strong)
+    } else {
+        Stroke::new(1.0_f32, pal.border)
+    };
     ui.painter().rect_stroke(rect, CornerRadius::same(crate::ui::R_MD), stroke, egui::StrokeKind::Inside);
-    let fg = if selected { pal.primary_ink } else { pal.text };
+    let fg = if selected || pressed { pal.primary_ink } else { pal.text };
     ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
     if configured {
         ui.painter().circle_filled(pos2(rect.right() - 12.0 - 3.0, rect.center().y), 3.0, pal.success);
     }
-    if resp.hovered() {
+    if hovered || pressed {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -1045,7 +1357,7 @@ fn prompts(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             app.composer_text = p.text;
             app.composer_focus = true;
             app.active_tab = "agent".into();
-            app.settings_open = false;
+            close_settings(app, ctx);
         }
     }
     if let Some(i) = edit_idx {
@@ -1110,19 +1422,24 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     }) {
         app.toggle_section("Reasoning");
     };
-    let collapsed_timeout = app.settings.collapsed_sections.iter().any(|s| s == "Time limit");
-    if section(pal, ui, "Time limit", collapsed_timeout, |ui| {
+    let collapsed_step_timeout = app.settings.collapsed_sections.iter().any(|s| s == "Step timeout");
+    if section(pal, ui, "Step timeout", collapsed_step_timeout, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t("Max time per turn (minutes)")).size(12.0).color(pal.text_2));
-            let mut n = app.settings.turn_timeout_min.min(1440);
-            if ui.add(egui::DragValue::new(&mut n).range(0..=1440).speed(1.0)).changed() && n != app.settings.turn_timeout_min {
-                app.settings.turn_timeout_min = n;
-                let _ = app.settings.save(&app.cfg_dir);
+            ui.label(RichText::new(t("Step timeout (seconds)")).size(12.0).color(pal.text_2));
+            let mut n = app.settings.step_timeout_secs.min(3600);
+            if ui.add(egui::DragValue::new(&mut n).range(0..=3600).speed(1.0)).changed() && n != app.settings.step_timeout_secs {
+                app.set_step_timeout(n);
             }
         });
-        ui.label(RichText::new(t("Stop the current turn automatically after this many minutes (0 = no limit).")).size(11.0).color(pal.muted));
+        ui.label(
+            RichText::new(t(
+                "Each tool step times out after this many seconds; the partial output is returned so the model can decide to keep waiting, read more output or skip. 0 = no limit.",
+            ))
+            .size(11.0)
+            .color(pal.muted),
+        );
     }) {
-        app.toggle_section("Time limit");
+        app.toggle_section("Step timeout");
     };
     let collapsed_6 = app.settings.collapsed_sections.iter().any(|s| s == "Context window");
     if section(pal, ui, "Context window", collapsed_6, |ui| {
@@ -1178,6 +1495,13 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
         let _ = (pal.surface, Btn::Primary);
     }) {
         app.toggle_section("Provider");
+    };
+    let collapsed_sounds = app.settings.collapsed_sections.iter().any(|s| s == "Sounds");
+    if section(pal, ui, "Sounds", collapsed_sounds, |ui| {
+        sound_row(ui, pal, "sd-sound-done", "Task complete sound", &mut app.settings.sound_done, crate::sound::DEFAULT_DONE_SOUND);
+        sound_row(ui, pal, "sd-sound-exit", "Early exit sound", &mut app.settings.sound_exit, crate::sound::DEFAULT_EXIT_SOUND);
+    }) {
+        app.toggle_section("Sounds");
     };
     let _ = app.settings.save(&app.cfg_dir);
     let _ = i18n::lang();
@@ -1477,5 +1801,47 @@ mod quick_setup_tests {
         let new_key = preset_profile_payload(deepseek, "sk-new-key-0000", Some(&existing));
         assert_eq!(new_key["api_key"], "sk-new-key-0000");
         assert_eq!(new_key["id"], "prv_1");
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use eframe::egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn settings_window_opens_near_main_and_clamps_to_primary_monitor() {
+        let main = Rect::from_min_size(pos2(100.0, 50.0), vec2(1280.0, 860.0));
+        let p = initial_window_pos(main, Some(vec2(1920.0, 1080.0)));
+        assert_eq!(p, pos2(main.center().x - WINDOW_W / 2.0, main.center().y - WINDOW_H / 2.0).round());
+        // Main window near the bottom edge of the primary monitor: the new window is
+        // clamped so it opens fully on-screen.
+        let edge = Rect::from_min_size(pos2(1000.0, 500.0), vec2(800.0, 560.0));
+        let p = initial_window_pos(edge, Some(vec2(1920.0, 1080.0)));
+        assert!(p.x >= 0.0 && p.x + WINDOW_W <= 1920.0 && p.y >= 0.0 && p.y + WINDOW_H <= 1080.0, "clamped into the monitor: {p:?}");
+        assert_eq!(p, pos2(930.0, 420.0), "bottom edge clamped to monitor height - window height");
+        // Secondary monitor (negative / beyond-primary origin): centre on the main window
+        // without clamping to the primary monitor's coordinates.
+        let secondary = Rect::from_min_size(pos2(-1600.0, 80.0), vec2(1280.0, 860.0));
+        let p = initial_window_pos(secondary, Some(vec2(1920.0, 1080.0)));
+        assert_eq!(p, pos2(secondary.center().x - WINDOW_W / 2.0, secondary.center().y - WINDOW_H / 2.0).round());
+    }
+
+    #[test]
+    fn settings_window_builder_is_independent_normal_resizable_window() {
+        let b = viewport_builder("Tea — Settings".into(), Some(pos2(42.0, 24.0)));
+        assert_eq!(b.title.as_deref(), Some("Tea — Settings"));
+        assert_eq!(b.inner_size, Some(vec2(WINDOW_W, WINDOW_H)));
+        assert_eq!(b.min_inner_size, Some(vec2(WINDOW_MIN_W, WINDOW_MIN_H)));
+        assert_eq!(b.resizable, Some(true));
+        assert_eq!(b.window_level, None, "never always-on-top: the OS window manager orders main and settings");
+        assert_eq!(b.position, Some(pos2(42.0, 24.0)));
+        #[cfg(target_os = "macos")]
+        assert_eq!(b.decorations, Some(true), "macOS keeps its native title bar + traffic lights");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(b.decorations, Some(false), "Windows/Linux use Tea's custom borderless chrome");
+        // Without a known main-window rect no position is forced (the OS places the window).
+        let b = viewport_builder("Tea — Settings".into(), None);
+        assert_eq!(b.position, None);
     }
 }

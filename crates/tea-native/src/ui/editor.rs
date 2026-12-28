@@ -50,7 +50,16 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let save_rect = Rect::from_min_size(pos2(head.right() - save_w - 12.0, head.center().y - 13.0), vec2(save_w, 26.0));
     let sresp = ui.interact(save_rect, ui.id().with(("save", &path)), Sense::click());
     let enabled = dirty && !truncated && !is_office;
-    let sfill = if enabled { pal.primary } else { pal.surface_3 };
+    let save_press = enabled && sresp.is_pointer_button_down_on();
+    let sfill = if !enabled {
+        pal.surface_3
+    } else if save_press {
+        crate::ui::mix(pal.primary, Color32::BLACK, 0.26)
+    } else if sresp.hovered() {
+        crate::ui::mix(pal.primary, Color32::BLACK, 0.12)
+    } else {
+        pal.primary
+    };
     ui.painter().rect_filled(save_rect, CornerRadius::same(8), sfill);
     ui.painter().text(
         save_rect.center(),
@@ -59,6 +68,9 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         FontId::proportional(11.5),
         if enabled { Color32::WHITE } else { pal.muted },
     );
+    if enabled {
+        crate::ui::hand_cursor(ui, &sresp);
+    }
     if sresp.clicked() && enabled {
         app.save_active_file();
     }
@@ -122,15 +134,29 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             let total_h = (line_count as f32 * row_h).max(body_inner.height());
             let (grect, gresp) = ui.allocate_exact_size(vec2(gw, total_h), Sense::click());
             let gp = ui.painter().clone();
+            let gpress = gresp.is_pointer_button_down_on();
+            // The line under the pointer gets a hover highlight in the gutter (the stronger
+            // primary tint while the pointer is held down) and a brighter line number.
+            let hover_line: Option<usize> = gresp
+                .hover_pos()
+                .map(|p| ((p.y - grect.top()) / row_h).floor())
+                .filter(|idx| *idx >= 0.0 && (*idx as usize) < line_count)
+                .map(|idx| idx as usize);
             let first = ((ui.clip_rect().top() - grect.top()) / row_h).floor().max(0.0) as usize;
             let last = (((ui.clip_rect().bottom() - grect.top()) / row_h).ceil() as usize).min(line_count);
             for i in first..last {
+                let y0 = grect.top() + i as f32 * row_h;
+                let hot = hover_line == Some(i);
+                if hot {
+                    let bg = if gpress { pal.primary_soft_2 } else { pal.surface_3 };
+                    gp.rect_filled(Rect::from_min_max(pos2(grect.left() + 2.0, y0), pos2(grect.right() - 3.0, y0 + row_h)), CornerRadius::same(4), bg);
+                }
                 gp.text(
-                    pos2(grect.right() - 8.0, grect.top() + i as f32 * row_h + row_h * 0.5),
+                    pos2(grect.right() - 8.0, y0 + row_h * 0.5),
                     Align2::RIGHT_CENTER,
                     (i + 1).to_string(),
                     FontId::monospace(11.0),
-                    pal.muted,
+                    if hot { pal.text } else { pal.muted },
                 );
             }
             // Breakpoint dots (red = plain, amber = conditional).
@@ -141,7 +167,7 @@ pub fn draw_editor(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
                     gp.circle_filled(c, 4.0, if *has_cond { pal.warning } else { pal.danger });
                 }
             }
-            if gresp.hovered() {
+            if gresp.hovered() || gpress {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if gresp.clicked() {

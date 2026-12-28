@@ -262,6 +262,15 @@ impl JobRegistry {
     pub fn list(&self) -> Vec<Arc<JobHandle>> {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    /// Forget a finished job. Used by `shell` when a foreground command that
+    /// was run through the job supervisor completes within its step timeout,
+    /// so it is reported once as a normal foreground result and does not show
+    /// up as a completed background job afterwards. Never call this for a
+    /// still-running job.
+    pub fn remove(&self, id: &str) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
+    }
 }
 
 /// Incremental UTF-8 decoder for pipe reads: a multi-byte character (e.g. a

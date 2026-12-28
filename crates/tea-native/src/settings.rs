@@ -129,8 +129,16 @@ pub struct UiSettings {
     /// Reasoning effort for the main model: "" (provider default), "off", "minimal", "low",
     /// "medium", "high", "xhigh", "max", "ultra", "ultrahigh", or a custom safe token.
     pub reasoning_effort: String,
-    /// Wall-clock limit for one agent turn, in minutes (0 = no limit).
-    pub turn_timeout_min: u32,
+    /// Per-tool-step timeout in seconds (0 = no limit). Each tool call gets
+    /// this long before it is interrupted and a timeout observation (with
+    /// partial output where available) is returned so the model can decide
+    /// whether to keep waiting, read more output, skip, or finish.
+    pub step_timeout_secs: u32,
+    /// Built-in tone played when a chat turn or background task finishes successfully
+    /// ("none" disables it). One of `sound::SOUND_IDS`.
+    pub sound_done: String,
+    /// Built-in tone played when a turn or task is cancelled, fails or exits early.
+    pub sound_exit: String,
     /// User-dragged composer height in pixels (None = default 134).
     pub composer_h: Option<f32>,
     /// User-dragged chat-history pane height in the sidebar (None = default 30% clamp 96–170).
@@ -174,7 +182,9 @@ impl Default for UiSettings {
             verify_gate: true,
             context_window: String::new(),
             reasoning_effort: String::new(),
-            turn_timeout_min: 30,
+            step_timeout_secs: 120,
+            sound_done: crate::sound::DEFAULT_DONE_SOUND.into(),
+            sound_exit: crate::sound::DEFAULT_EXIT_SOUND.into(),
             composer_h: None,
             sessions_h: None,
             active_profile_id: None,
@@ -219,7 +229,9 @@ impl UiSettings {
                 self.model.clear();
             }
         }
-        self.turn_timeout_min = self.turn_timeout_min.min(1440);
+        self.step_timeout_secs = self.step_timeout_secs.min(3600);
+        self.sound_done = crate::sound::normalize_sound(&self.sound_done, crate::sound::DEFAULT_DONE_SOUND);
+        self.sound_exit = crate::sound::normalize_sound(&self.sound_exit, crate::sound::DEFAULT_EXIT_SOUND);
         self.composer_h = self.composer_h.map(|h| h.clamp(90.0, 600.0));
         self.sessions_h = self.sessions_h.map(|h| h.clamp(60.0, 900.0));
         self.recent_workspaces.truncate(6);
@@ -426,26 +438,39 @@ mod tests {
     fn round32_defaults_and_sanitization() {
         let d = UiSettings::default();
         assert_eq!(d.reasoning_effort, "");
-        assert_eq!(d.turn_timeout_min, 30);
+        assert_eq!(d.step_timeout_secs, 120, "per-step timeout defaults to 120 s");
         assert_eq!(d.composer_h, None);
         assert_eq!(d.sessions_h, None);
         let dir = tmp("r32");
         std::fs::create_dir_all(&dir).unwrap();
-        // Legacy step-budget keys are ignored now; the timeout clamps at 24 h.
+        // Legacy step-budget and old total-turn time-limit keys are ignored;
+        // the per-step timeout clamps to 1 h.
         std::fs::write(
             settings_path(&dir),
-            r#"{"reasoning_effort":"HIGH","max_steps":0,"auto_continue":false,"turn_timeout_min":99999,"composer_h":10.0,"sessions_h":5000.0}"#,
+            r#"{"reasoning_effort":"HIGH","max_steps":0,"auto_continue":false,"turn_timeout_min":99999,"step_timeout_secs":99999,"composer_h":10.0,"sessions_h":5000.0}"#,
         )
         .unwrap();
         let s = UiSettings::load(&dir);
         assert_eq!(s.reasoning_effort, "high");
-        assert_eq!(s.turn_timeout_min, 1440, "turn timeout clamps to 24 h");
+        assert_eq!(s.step_timeout_secs, 3600, "step timeout clamps to 1 h");
         assert_eq!(s.composer_h, Some(90.0));
         assert_eq!(s.sessions_h, Some(900.0));
-        std::fs::write(settings_path(&dir), r#"{"reasoning_effort":"ultra","turn_timeout_min":0}"#).unwrap();
+        // An old config with only `turn_timeout_min` gets the default step
+        // timeout and the removed key is dropped on save.
+        std::fs::write(settings_path(&dir), r#"{"reasoning_effort":"ultra","turn_timeout_min":5}"#).unwrap();
         let s = UiSettings::load(&dir);
         assert_eq!(s.reasoning_effort, "ultra", "non-basic provider tiers are preserved");
-        assert_eq!(s.turn_timeout_min, 0, "0 keeps meaning no time limit");
+        assert_eq!(s.step_timeout_secs, 120, "old turn_timeout_min is ignored; step timeout uses its default");
+        s.save(&dir).unwrap();
+        let saved = std::fs::read_to_string(settings_path(&dir)).unwrap();
+        assert!(!saved.contains("turn_timeout_min"), "removed turn_timeout_min key is not persisted: {saved}");
+        assert!(saved.contains("\"step_timeout_secs\": 120"), "{saved}");
+        // 0 means no per-step limit and is preserved.
+        std::fs::write(settings_path(&dir), r#"{"step_timeout_secs":0}"#).unwrap();
+        assert_eq!(UiSettings::load(&dir).step_timeout_secs, 0, "0 keeps meaning no limit");
+        // Values within range round-trip unchanged.
+        std::fs::write(settings_path(&dir), r#"{"step_timeout_secs":45}"#).unwrap();
+        assert_eq!(UiSettings::load(&dir).step_timeout_secs, 45);
         for (raw, want) in [
             ("xhigh", "xhigh"),
             ("max", "max"),

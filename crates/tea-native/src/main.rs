@@ -20,6 +20,7 @@ mod pricing;
 mod reasoning;
 mod rpc;
 mod settings;
+mod sound;
 mod state;
 mod syntax;
 mod theme;

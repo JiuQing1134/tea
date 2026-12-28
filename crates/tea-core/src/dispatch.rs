@@ -1,7 +1,8 @@
 use futures_util::future::join_all;
 use std::sync::Arc;
-use tea_protocol::{ToolCall, ToolResult};
-use tea_tools::tool::{ToolCtx, ToolRegistry};
+use std::time::{Duration, Instant};
+use tea_protocol::{ToolCall, ToolResult, ToolStatus};
+use tea_tools::tool::{Tool, ToolCtx, ToolRegistry};
 
 /// Execute tool calls: consecutive read-only/parallel-safe calls run concurrently,
 /// everything else runs serially in order (§10.4, §16.4).
@@ -43,8 +44,60 @@ fn is_parallel(registry: &ToolRegistry, call: &ToolCall) -> bool {
 
 async fn run_one(registry: Arc<ToolRegistry>, call: ToolCall, ctx: ToolCtx) -> ToolResult {
     match registry.get(&call.name) {
-        Some(tool) => tool.execute(&call, &ctx).await,
+        Some(tool) => execute_with_step_timeout(tool.as_ref(), &call, &ctx).await,
         None => ToolResult::error(&call.id, format!("unknown tool `{}`. Available tools: {}", call.name, registry.names().join(", "))),
+    }
+}
+
+/// Format a millisecond timeout as a compact seconds label ("120s", "0.3s").
+pub fn step_timeout_label(ms: u64) -> String {
+    if ms == 0 {
+        return "0s".to_string();
+    }
+    if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        let secs = format!("{:.3}", ms as f64 / 1000.0);
+        format!("{}s", secs.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+/// Build the `ToolStatus::Timeout` result returned to the model when a tool
+/// call exceeds the per-step timeout. The preview explains what happened and
+/// what can be done next, so the agent itself decides whether to keep waiting,
+/// read existing output, skip, or finish with what it has.
+pub fn step_timeout_result(call: &ToolCall, elapsed: Duration, step_timeout_ms: u64) -> ToolResult {
+    let label = step_timeout_label(step_timeout_ms);
+    let preview = if call.name == "job" {
+        let id = call.arguments.get("id").and_then(|v| v.as_str()).unwrap_or("...");
+        format!(
+            "[step timeout] `job` exceeded the {label} step timeout while waiting; the job is still running in the background. Decide what to do next: continue waiting with job(action=\"wait\", id=\"{id}\"), read existing output with job(action=\"output\", id=\"{id}\"), stop it with job(action=\"kill\", id=\"{id}\"), or skip it and finish with what you have."
+        )
+    } else {
+        format!(
+            "[step timeout] `{}` exceeded the {label} step timeout. Decide what to do next: continue waiting (e.g. job wait / retry in background), read existing output, skip, or finish with what you have. (No partial output is available from this tool; the call was interrupted.)",
+            call.name
+        )
+    };
+    let mut r = ToolResult::error(&call.id, preview);
+    r.status = ToolStatus::Timeout;
+    r.duration_ms = elapsed.as_millis() as u64;
+    r
+}
+
+/// Execute one tool call with the per-step timeout applied when
+/// `ctx.step_timeout_ms > 0`. Tools that enforce the step timeout themselves
+/// (`shell` hands a still-running process to the job registry) are awaited
+/// directly so their own Timeout result wins.
+pub async fn execute_with_step_timeout(tool: &dyn Tool, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+    let step_ms = ctx.step_timeout_ms;
+    if step_ms == 0 || tool.handles_step_timeout() {
+        return tool.execute(call, ctx).await;
+    }
+    let started = Instant::now();
+    match tokio::time::timeout(Duration::from_millis(step_ms), tool.execute(call, ctx)).await {
+        Ok(r) => r,
+        Err(_) => step_timeout_result(call, started.elapsed(), step_ms),
     }
 }
 
@@ -54,7 +107,7 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Mutex;
     use std::time::Duration;
-    use tea_protocol::{ToolResult, ToolSpec};
+    use tea_protocol::{ToolResult, ToolSpec, ToolStatus};
     use tea_tools::tool::{schema_object, Tool};
     use tokio::sync::Barrier;
 
@@ -138,5 +191,65 @@ mod tests {
         let res = dispatch_calls(reg, vec![call("c1", "nope")], &ctx).await;
         assert!(res[0].status.is_error());
         assert!(res[0].preview.contains("unknown tool"));
+    }
+
+    struct SlowTool {
+        name: &'static str,
+    }
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "".into(),
+                schema: schema_object(serde_json::json!({}), &[]),
+                read_only: false,
+                parallel_safe: false,
+                irreversible: false,
+            }
+        }
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolCtx) -> ToolResult {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            ToolResult::ok(&call.id, "too late")
+        }
+    }
+
+    #[tokio::test]
+    async fn step_timeout_interrupts_slow_tool_and_returns_guidance() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowTool { name: "slow" }));
+        let reg = Arc::new(reg);
+        let mut ctx = ToolCtx::new(std::env::temp_dir(), std::env::temp_dir().join("art"));
+        ctx.step_timeout_ms = 50;
+        let started = std::time::Instant::now();
+        let res = dispatch_calls(reg, vec![call("c1", "slow")], &ctx).await;
+        assert!(started.elapsed() < Duration::from_secs(5), "step timeout must interrupt promptly");
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, ToolStatus::Timeout, "{}", res[0].preview);
+        let p = &res[0].preview;
+        assert!(p.contains("[step timeout] `slow` exceeded the 0.05s step timeout"), "{p}");
+        assert!(p.contains("No partial output is available from this tool"), "{p}");
+        assert!(p.contains("Decide what to do next: continue waiting"), "{p}");
+        assert!(p.contains("skip, or finish with what you have"), "{p}");
+        assert!(res[0].duration_ms >= 40, "{}", res[0].duration_ms);
+    }
+
+    #[tokio::test]
+    async fn step_timeout_of_job_wait_explains_the_job_is_still_running() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowTool { name: "job" }));
+        let reg = Arc::new(reg);
+        let mut ctx = ToolCtx::new(std::env::temp_dir(), std::env::temp_dir().join("art"));
+        ctx.step_timeout_ms = 200;
+        let c = ToolCall { id: "j1".into(), name: "job".into(), arguments: serde_json::json!({"action":"wait","id":"job_7"}) };
+        let res = dispatch_calls(reg, vec![c], &ctx).await;
+        assert_eq!(res[0].status, ToolStatus::Timeout, "{}", res[0].preview);
+        let p = &res[0].preview;
+        assert!(p.contains("`job` exceeded the 0.2s step timeout"), "{p}");
+        assert!(p.contains("the job is still running in the background"), "{p}");
+        assert!(p.contains("job(action=\"output\", id=\"job_7\")"), "{p}");
+        assert!(p.contains("job(action=\"wait\", id=\"job_7\")"), "{p}");
+        assert!(p.contains("job(action=\"kill\", id=\"job_7\")"), "{p}");
+        assert!(p.contains("or skip it and finish with what you have"), "{p}");
     }
 }

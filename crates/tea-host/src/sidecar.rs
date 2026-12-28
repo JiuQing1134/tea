@@ -28,6 +28,10 @@ pub struct RpcStartOptions {
     /// Per-turn step budget passed as `--max-steps` (absent/0 → CLI default 128).
     #[serde(default)]
     pub max_steps: Option<u32>,
+    /// Per-tool-step timeout in seconds passed as `--step-timeout`
+    /// (absent/0 → CLI default: no limit; positive values clamp to 1..=3600).
+    #[serde(default)]
+    pub step_timeout_secs: Option<u32>,
     /// Reasoning effort passed as `--reasoning-effort` (`""`/`default`/`auto` → omitted;
     /// `none` → `off`; any safe level such as `xhigh`/`max`/`ultrahigh` forwarded).
     #[serde(default)]
@@ -101,6 +105,12 @@ pub fn build_rpc_args(opts: &RpcStartOptions) -> Result<Vec<String>, String> {
         if n > 0 {
             args.push("--max-steps".into());
             args.push(n.clamp(1, 2000).to_string());
+        }
+    }
+    if let Some(n) = opts.step_timeout_secs {
+        if n > 0 {
+            args.push("--step-timeout".into());
+            args.push(n.clamp(1, 3600).to_string());
         }
     }
     if let Some(v) = clean_opt(&opts.reasoning_effort) {
@@ -224,6 +234,7 @@ mod tests {
             policy_mode: Some("workspace-write".into()),
             context_window: Some(64000),
             max_steps: None,
+            step_timeout_secs: None,
             reasoning_effort: None,
             no_verify: true,
             no_plan: true,
@@ -295,6 +306,24 @@ mod tests {
         // Out-of-range budgets are clamped to the same 1..=2000 window as set_max_steps.
         let huge = RpcStartOptions { cwd: "/w".into(), max_steps: Some(50_000), ..Default::default() };
         assert_eq!(build_rpc_args(&huge).unwrap(), vec!["rpc", "--cwd", "/w", "--max-steps", "2000"]);
+    }
+
+    #[test]
+    fn builds_rpc_args_with_step_timeout() {
+        // Positive step timeouts become `--step-timeout <secs>`.
+        let opts = RpcStartOptions { cwd: "/w".into(), step_timeout_secs: Some(120), ..Default::default() };
+        assert_eq!(build_rpc_args(&opts).unwrap(), vec!["rpc", "--cwd", "/w", "--step-timeout", "120"]);
+        // Out-of-range values clamp to 1..=3600 seconds.
+        let huge = RpcStartOptions { cwd: "/w".into(), step_timeout_secs: Some(99_999), ..Default::default() };
+        assert_eq!(build_rpc_args(&huge).unwrap(), vec!["rpc", "--cwd", "/w", "--step-timeout", "3600"]);
+        // Absent or zero means no limit → flag omitted.
+        for v in [None, Some(0)] {
+            let opts = RpcStartOptions { cwd: "/w".into(), step_timeout_secs: v, ..Default::default() };
+            assert_eq!(build_rpc_args(&opts).unwrap(), vec!["rpc", "--cwd", "/w"]);
+        }
+        // Combined with other flags it stays in argv order after max-steps.
+        let both = RpcStartOptions { cwd: "/w".into(), max_steps: Some(10), step_timeout_secs: Some(30), ..Default::default() };
+        assert_eq!(build_rpc_args(&both).unwrap(), vec!["rpc", "--cwd", "/w", "--max-steps", "10", "--step-timeout", "30"]);
     }
 
     #[test]

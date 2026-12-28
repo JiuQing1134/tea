@@ -395,6 +395,8 @@ impl Palette {
         style.spacing.scroll.bar_width = 8.0;
         style.spacing.interact_size = egui::vec2(34.0, 28.0);
         style.interaction.tooltip_delay = 0.45;
+        // Snappy, consistent widget transitions (checkbox, collapsing header, combo popups).
+        style.animation_time = 0.15;
         style.visuals.clone_from(&self.visuals());
         ctx.set_style(style);
     }

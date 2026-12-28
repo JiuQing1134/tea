@@ -52,6 +52,12 @@ pub enum RpcCommand {
     SetMaxSteps {
         max_steps: u32,
     },
+    /// Live per-tool-step timeout for subsequent turns, in seconds (`0` = no
+    /// limit; clamped 0..=3600). The running turn keeps the config it started
+    /// with; the next prompt picks up the new value.
+    SetStepTimeout {
+        secs: u32,
+    },
     /// Explicitly acknowledge untrusted content and keep later turns untainted.
     /// This is rejected while a turn is active so an in-flight tainted result
     /// cannot be "cleared" out from under the kernel.
@@ -260,6 +266,17 @@ mod tests {
         assert_eq!(s, r#"{"type":"set_reasoning_effort","effort":null}"#);
         let s = serde_json::to_string(&RpcCommand::SetMaxSteps { max_steps: 64 }).unwrap();
         assert_eq!(s, r#"{"type":"set_max_steps","max_steps":64}"#);
+    }
+
+    #[test]
+    fn parses_and_serializes_set_step_timeout_command() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"t1","type":"set_step_timeout","secs":120}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("t1"));
+        assert_eq!(f.command, RpcCommand::SetStepTimeout { secs: 120 });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"set_step_timeout","secs":0}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::SetStepTimeout { secs: 0 });
+        let s = serde_json::to_string(&RpcCommand::SetStepTimeout { secs: 300 }).unwrap();
+        assert_eq!(s, r#"{"type":"set_step_timeout","secs":300}"#);
     }
 
     #[test]

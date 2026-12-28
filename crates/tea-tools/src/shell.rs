@@ -1,5 +1,5 @@
 use crate::artifact::ArtifactStore;
-use crate::jobs::{DEFAULT_BG_TIMEOUT_MS, MAX_BG_TIMEOUT_MS};
+use crate::jobs::{JobHandle, JobState, JobStatus, DEFAULT_BG_TIMEOUT_MS, MAX_BG_TIMEOUT_MS};
 use crate::sandbox::ProcessSandbox;
 use crate::tool::*;
 use crate::truncate::{collapse_carriage_returns, truncate_middle};
@@ -491,6 +491,13 @@ impl Tool for ShellTool {
         }
     }
 
+    fn handles_step_timeout(&self) -> bool {
+        // `shell` enforces the per-step timeout itself: a foreground command
+        // that is still running when the step deadline arrives is handed to
+        // the background job registry instead of being dropped/killed.
+        true
+    }
+
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let Some(command) = arg_str(&call.arguments, "command") else {
             return missing_arg_error(&call.id, "shell", "command");
@@ -554,6 +561,14 @@ impl Tool for ShellTool {
             let mut r = ToolResult::ok(&call.id, preview);
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
+        }
+
+        if ctx.step_timeout_ms > 0 {
+            // Per-step timeout enabled: supervise the foreground command
+            // through the job registry so that, when the step deadline hits
+            // first, the process keeps running as a background job and its
+            // partial output + job id are returned to the model.
+            return run_foreground_with_step_timeout(call, ctx, command, cwd, pid, child, sandbox, timeout_ms, started).await;
         }
 
         let capture = match wait_for_foreground(child, sandbox, timeout_ms, &ctx.cancel).await {
@@ -623,6 +638,194 @@ impl Tool for ShellTool {
     }
 }
 
+/// Format a millisecond budget as a compact seconds label ("120s", "0.3s").
+fn fmt_ms_as_secs(ms: u64) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        let secs = format!("{:.3}", ms as f64 / 1000.0);
+        format!("{}s", secs.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+/// Convert a finished supervised job back into the same `ToolResult` shape the
+/// classic foreground path produces (stdout/stderr preview, artifact spill on
+/// truncation, exit code, stderr head). `Killed` maps to cancellation and
+/// `TimedOut` to the existing hard-timeout kill message.
+fn foreground_result_from_job(call: &ToolCall, ctx: &ToolCtx, job: &JobHandle, st: &JobState, hard_timeout_ms: u64) -> ToolResult {
+    let duration_ms = st.duration_ms.unwrap_or_else(|| job.started.elapsed().as_millis() as u64);
+    match st.status {
+        JobStatus::TimedOut => {
+            let mut r = ToolResult::error(&call.id, format!("command timed out after {hard_timeout_ms} ms (process tree killed)"));
+            r.status = ToolStatus::Timeout;
+            r.duration_ms = duration_ms;
+            return r;
+        }
+        JobStatus::Killed => {
+            let mut r = ToolResult::error(&call.id, "command cancelled; process tree terminated");
+            r.duration_ms = duration_ms;
+            return r;
+        }
+        _ => {}
+    }
+    let snap = job.snapshot_output();
+    let stdout = snap.stdout;
+    let stderr = snap.stderr;
+    let stderr_head = stderr.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
+    let mut combined = String::new();
+    combined.push_str(&stdout);
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[stderr]\n");
+        combined.push_str(&stderr);
+    }
+    if snap.truncated {
+        combined.push_str(&format!(
+            "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
+            crate::jobs::MAX_CAPTURE_PER_STREAM,
+            snap.stdout_bytes,
+            snap.stderr_bytes
+        ));
+    }
+    let truncated = truncate_middle(&combined, MAX_INLINE_CHARS);
+    let mut preview = truncated.text;
+    let mut handle = None;
+    if truncated.truncated || snap.truncated {
+        let store = ArtifactStore::new(&ctx.artifact_dir);
+        if let Ok(h) = store.save(&combined) {
+            preview.push_str(&format!("\n[captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
+            handle = Some(h);
+        }
+    }
+    let exit_code = st.exit_code;
+    let ok = st.status == JobStatus::Exited && exit_code == Some(0);
+    let mut r = ToolResult {
+        call_id: call.id.clone(),
+        status: if ok { ToolStatus::Ok } else { ToolStatus::Error },
+        exit_code,
+        preview: if preview.trim().is_empty() { format!("exit_code={exit_code:?}") } else { preview },
+        stdout_handle: handle,
+        stderr_head,
+        truncated: truncated.truncated || snap.truncated,
+        artifact: None,
+        duration_ms,
+        changed_paths: Vec::new(),
+    };
+    if !ok && r.preview.is_empty() {
+        r.preview = format!("command failed with exit_code={exit_code:?}");
+    }
+    r
+}
+
+/// Build the step-timeout result for a foreground command that is still
+/// running when the step deadline arrives: its partial output (redacted and
+/// bounded) plus the job id and explicit next-step options for the model.
+fn step_timeout_job_result(call: &ToolCall, ctx: &ToolCtx, job: &JobHandle, step_timeout_ms: u64, duration_ms: u64) -> ToolResult {
+    let snap = job.snapshot_output();
+    let mut body = String::new();
+    if !snap.stdout.is_empty() {
+        body.push_str(&snap.stdout);
+    }
+    if !snap.stderr.is_empty() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str("[stderr]\n");
+        body.push_str(&snap.stderr);
+    }
+    let mut partial = String::new();
+    let mut handle = None;
+    let mut truncated = false;
+    if body.trim().is_empty() {
+        partial.push_str("(no output captured yet)");
+    } else {
+        let cut = truncate_middle(&body, MAX_INLINE_CHARS);
+        partial.push_str(&cut.text);
+        truncated = cut.truncated || snap.truncated;
+        if truncated {
+            let store = ArtifactStore::new(&ctx.artifact_dir);
+            if let Ok(h) = store.save(&body) {
+                partial.push_str(&format!("\n[full captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
+                handle = Some(h);
+            }
+            if snap.truncated {
+                partial.push_str("\n[capture limit reached: further output was drained but not stored]");
+            }
+        }
+    }
+    let id = &job.id;
+    let label = fmt_ms_as_secs(step_timeout_ms);
+    let preview = format!(
+        "[step timeout] `shell` exceeded the {label} step timeout (time limit reached); the foreground command timed out and is still running as job {id} (the process was not killed).\nDecide what to do next: call job(action=\"wait\", id=\"{id}\") to keep waiting, job(action=\"output\", id=\"{id}\") to read more output, job(action=\"kill\", id=\"{id}\") to stop it and continue with what you have, or skip it and finish with what you have.\nPartial output so far:\n{partial}"
+    );
+    let mut r = ToolResult::error(&call.id, preview);
+    r.status = ToolStatus::Timeout;
+    r.duration_ms = duration_ms;
+    r.truncated = truncated;
+    r.stdout_handle = handle;
+    r
+}
+
+/// Foreground `shell` execution when a per-step timeout is configured. The
+/// child is supervised by the background job registry from the start:
+/// - if it finishes before the step deadline, the usual foreground result is
+///   returned and the job entry is removed;
+/// - if the step deadline arrives first (and it is not later than the shell's
+///   own hard `timeout_ms`), the process is left running as `job_N`, and a
+///   `Timeout` result carrying the partial output, the job id and guidance is
+///   returned to the model;
+/// - if the shell's explicit hard timeout is shorter than the step timeout,
+///   the supervisor still kills the process tree at `timeout_ms` (existing
+///   behavior).
+#[allow(clippy::too_many_arguments)]
+async fn run_foreground_with_step_timeout(
+    call: &ToolCall,
+    ctx: &ToolCtx,
+    command: String,
+    cwd: std::path::PathBuf,
+    pid: Option<u32>,
+    child: tokio::process::Child,
+    sandbox: ProcessSandbox,
+    hard_timeout_ms: u64,
+    started: Instant,
+) -> ToolResult {
+    let step_ms = ctx.step_timeout_ms;
+    // A tie (step == hard timeout) lets the step deadline win so the process
+    // is adopted instead of killed; the supervisor gets a background budget
+    // (never shorter than the hard timeout) so it does not kill at the same
+    // instant the handoff happens.
+    let step_wins = step_ms <= hard_timeout_ms;
+    let job_timeout_ms =
+        if step_wins { hard_timeout_ms.max(DEFAULT_BG_TIMEOUT_MS).max(step_ms.saturating_add(1_000)).min(MAX_BG_TIMEOUT_MS) } else { hard_timeout_ms };
+    let job = ctx.jobs.spawn(command, cwd.display().to_string(), pid, child, sandbox, job_timeout_ms, ctx.cancel.clone());
+    let wait_ms = if step_wins { step_ms } else { hard_timeout_ms.saturating_add(2_000) };
+    let st = job.wait(Duration::from_millis(wait_ms)).await;
+    if st.status.is_running() {
+        if step_wins {
+            // Leave the job running; the model decides whether to wait, read
+            // output, kill it, or skip it.
+            return step_timeout_job_result(call, ctx, &job, step_ms, started.elapsed().as_millis() as u64);
+        }
+        // Hard timeout should already have been published by the supervisor;
+        // if its bookkeeping lagged past the grace window, stop the tree and
+        // report the hard timeout.
+        job.kill();
+        let _ = job.wait(Duration::from_millis(1_000)).await;
+        ctx.jobs.remove(&job.id);
+        let mut r = ToolResult::error(&call.id, format!("command timed out after {hard_timeout_ms} ms (process tree killed)"));
+        r.status = ToolStatus::Timeout;
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        return r;
+    }
+    let result = foreground_result_from_job(call, ctx, &job, &st, hard_timeout_ms);
+    // Finished within the step window: report via the normal foreground
+    // result and do not leave a duplicate entry in the job list.
+    ctx.jobs.remove(&job.id);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +868,110 @@ mod tests {
         let r = ShellTool::default().execute(&call, &ctx()).await;
         assert_eq!(r.status, ToolStatus::Timeout);
         assert!(r.preview.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn step_timeout_returns_normal_result_for_fast_command() {
+        let mut ctx = bg_dir("step_fast");
+        ctx.step_timeout_ms = 5_000;
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": "echo quick-ok"}) };
+        let r = ShellTool::default().execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("quick-ok"), "{}", r.preview);
+        assert_eq!(r.exit_code, Some(0));
+        assert!(ctx.jobs.list().is_empty(), "a fast foreground command must not linger as a background job");
+        let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
+    }
+
+    #[tokio::test]
+    async fn hard_timeout_still_kills_when_shorter_than_step_timeout() {
+        let mut ctx = bg_dir("step_hard");
+        ctx.step_timeout_ms = 10_000;
+        let cmd = if cfg!(windows) { "ping -n 8 127.0.0.1 >nul" } else { "sleep 8" };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd, "timeout_ms": 300}) };
+        let started = Instant::now();
+        let r = ShellTool::default().execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Timeout, "{}", r.preview);
+        assert!(r.preview.contains("timed out after 300 ms (process tree killed)"), "{}", r.preview);
+        assert!(!r.preview.contains("job_"), "hard timeout must not adopt a job: {}", r.preview);
+        assert!(ctx.jobs.list().is_empty(), "hard-timed-out command must not stay in the job registry");
+        assert!(started.elapsed() < Duration::from_secs(5), "hard timeout should return promptly, took {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
+    }
+
+    #[tokio::test]
+    async fn step_timeout_adopts_running_command_and_exposes_partial_output_then_kill() {
+        let mut ctx = bg_dir("step_adopt");
+        ctx.step_timeout_ms = 1_000;
+        let secret = "sk-abcdef0123456789ABCDEF";
+        let cmd = if cfg!(windows) {
+            format!("echo partial-marker token={secret} & ping -n 30 127.0.0.1 >nul")
+        } else {
+            format!("echo partial-marker token={secret}; sleep 30")
+        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd}) };
+        let r = ShellTool::default().execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Timeout, "{}", r.preview);
+        let p = &r.preview;
+        assert!(p.contains("[step timeout] `shell` exceeded the"), "{p}");
+        assert!(p.contains("still running as job job_"), "{p}");
+        assert!(p.contains("Partial output so far:"), "{p}");
+        assert!(p.contains("partial-marker"), "partial stdout should be included: {p}");
+        assert!(p.contains("[REDACTED]") && !p.contains(secret), "partial output must be redacted: {p}");
+        assert!(p.contains("job(action=\"wait\", id=\"job_") && p.contains("to keep waiting"), "{p}");
+        assert!(p.contains("job(action=\"output\", id=\"job_") && p.contains("to read more output"), "{p}");
+        assert!(p.contains("job(action=\"kill\", id=\"job_") && p.contains("continue with what you have"), "{p}");
+        assert!(p.contains("or skip it"), "{p}");
+
+        let jobs = ctx.jobs.list();
+        assert_eq!(jobs.len(), 1, "the adopted command must still be tracked as a job");
+        let jid = jobs[0].id.clone();
+        assert!(p.contains(&jid), "preview mentions {jid}: {p}");
+        assert_eq!(jobs[0].state().status, JobStatus::Running, "process must still be alive after the step timeout");
+
+        // Read partial output through the job tool while still running.
+        let out = job(&ctx, "o1", json!({"action": "output", "id": jid})).await;
+        assert_eq!(out.status, ToolStatus::Ok, "{}", out.preview);
+        assert!(out.preview.contains("status=running"), "{}", out.preview);
+        assert!(out.preview.contains("partial-marker"), "{}", out.preview);
+        assert!(!out.preview.contains(secret), "job output must stay redacted: {}", out.preview);
+
+        // Waiting briefly reports that it is still running.
+        let w = job(&ctx, "w1", json!({"action": "wait", "id": jid, "timeout_ms": 300})).await;
+        assert!(w.preview.contains("still running"), "{}", w.preview);
+
+        // Killing stops the process tree and keeps the output captured so far.
+        let k = job(&ctx, "k1", json!({"action": "kill", "id": jid})).await;
+        assert!(k.preview.contains("status=killed"), "{}", k.preview);
+        assert!(k.preview.contains("partial-marker"), "{}", k.preview);
+        assert_eq!(ctx.jobs.get(&jid).unwrap().state().status, JobStatus::Killed);
+        let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
+    }
+
+    #[tokio::test]
+    async fn adopted_step_timeout_job_can_be_waited_to_completion() {
+        let mut ctx = bg_dir("step_adopt_wait");
+        ctx.step_timeout_ms = 400;
+        // Prints a marker, then keeps running for ~2 s so the step deadline
+        // arrives while the process is still alive; it then finishes on its own.
+        let cmd = if cfg!(windows) { "echo step-done-marker & ping -n 3 127.0.0.1 >nul" } else { "echo step-done-marker; sleep 2" };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"command": cmd}) };
+        let r = ShellTool::default().execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Timeout, "{}", r.preview);
+        let jobs = ctx.jobs.list();
+        assert_eq!(jobs.len(), 1, "{}", r.preview);
+        let jid = jobs[0].id.clone();
+        assert!(r.preview.contains(&jid), "{}", r.preview);
+
+        let w = job(&ctx, "w1", json!({"action": "wait", "id": jid, "timeout_ms": 15000})).await;
+        assert_eq!(w.status, ToolStatus::Ok, "adopted job should finish with exit 0: {}", w.preview);
+        assert_eq!(w.exit_code, Some(0), "{}", w.preview);
+        assert!(w.preview.contains("status=exited"), "{}", w.preview);
+        assert!(w.preview.contains("step-done-marker"), "{}", w.preview);
+
+        let out = job(&ctx, "o1", json!({"action": "output", "id": jid})).await;
+        assert!(out.preview.contains("step-done-marker"), "{}", out.preview);
+        let _ = std::fs::remove_dir_all(ctx.cwd.as_path());
     }
 
     #[tokio::test]

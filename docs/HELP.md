@@ -1,0 +1,517 @@
+<!--
+Tea 使用帮助 — 单一来源：桌面端「帮助 → 帮助文档」窗口直接嵌入本文件
+（crates/tea-native/src/ui/help.rs，通过 include_str! 读取）。
+下方两段各由一行语言标记注释分隔（先 zh，后 en；标记写法见 help.rs 的 ZH_MARKER / EN_MARKER）。
+修改内容时请同时更新中文与英文两段，并保持快捷键表与 ui::handle_shortcuts、ui::menu
+以及 CLI 的 clap 定义一致。
+
+Tea Help — single source of truth: the desktop "Help → Documentation" window embeds this
+file (crates/tea-native/src/ui/help.rs, include_str!). The two language sections are
+separated by a single-line language marker comment each (zh first, then en; exact text in
+help.rs: ZH_MARKER / EN_MARKER). Keep both sections and the shortcut / CLI tables in sync
+with the code.
+-->
+
+<!-- lang:zh -->
+# Tea 使用帮助
+
+Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一仓库交付的原生桌面 IDE（`tea-native`，eframe / egui + OpenGL，无 WebView、无 JavaScript）。本页可随时从菜单 `帮助 → 帮助文档` 打开，介绍 Tea 的组成、全部快捷键、桌面设置要点与 `te` 命令行用法。完整参数以 `te --help` 和 `te <命令> --help` 为准。
+
+## 1. Tea 是什么
+
+- **Agent 内核（`te` CLI / sidecar）**：负责上下文工程（分层系统提示词、自动 / 手动压缩、模型自管上下文）、工具调度（读写文件、补丁、shell、搜索、web_fetch、Office 文档、子代理等）、权限审批、停止前验证门禁、安全隔离（沙箱、taint 防护）与只追加的事件日志。
+- **桌面端（`tea-native`）**：原生图形界面，通过 JSONL RPC 驱动 `te rpc` sidecar，提供聊天、文件编辑器、全局搜索、Source Control、Items / Tasks 编排、Skills / Plugins / Memory、独立调试窗口与外部终端。
+- **模型服务商**：DeepSeek（默认，`deepseek-flash` / `deepseek-v4-pro`）、Anthropic Messages API、任意 OpenAI-compatible 端点；CLI 另有离线 `mock`（仅用于测试与演示，桌面端不提供）。
+- **会话持久化**：每个会话的事件写入工作区 `.tea/sessions/<会话 id>/events.jsonl`，产物写入 `.tea/artifacts`，可随时 resume、fork、rewind 或 export。
+- **适用范围**：Rust / Python / C / C++ 项目，以及 docx / pptx / xlsx 办公文档。
+
+## 2. 界面与工作区
+
+- **工作区**：`文件 → 打开工作区…`（File → Open workspace…）选择项目文件夹，或点击输入框下方的文件夹 chip。项目级配置 `.tea/config.toml` 只有在信任该工作区后才生效（见第 3 节「工作区信任」）。
+- **布局**：最左侧活动栏依次为 Skills / Plugins / Files / Source Control / Items / Memory，底部是设置齿轮；侧边栏包含当前视图与底部对话历史（`+` 新建对话）；主列是聊天或文件标签页。调试器是独立窗口，从 `运行 → 打开调试窗口` 打开。
+- **标题栏搜索**：居中的全局搜索框。`Ctrl+P` 只搜文件、`Ctrl+Shift+O` 只搜符号、`Ctrl+Shift+F` 只搜文件内容；输入后约 100 ms 防抖刷新结果，`↑ / ↓` 选择、`Enter` 打开、`Esc` 清空并关闭。
+- **Chat 模式（对话）**：输入框左下角切到「对话」。消息直接进入当前会话：流式回答、工具卡片、审批弹窗、Markdown 渲染。回合运行中仍可继续发送（进入队列，回合结束后自动发出，可在队列条上「立即发送 / 清空」）。支持粘贴（`Ctrl+V`）或拖放图片，每条消息最多 8 张；仅 Chat 模式支持图片。
+- **Task 模式**：切到「Task」后发送即把任务派发给编排器（Items / Tasks）。可在输入框下方选择归属的 Item（默认 Inbox，也可新建）。每个任务拥有独立会话、审批与验证报告；在 git 仓库中自动使用 worktree 隔离。在 Items 视图里可暂停、取消、引导（Steer）、查看差异（Diff）、应用（Apply）与清理（Cleanup）。
+- **Items / Tasks**：Item 是持久化的工作主题（标题、目标、简报、关联项目），把相关任务与交付物归在一起；Task 在后台并发执行（桌面端默认最多 3 个）。
+- **编辑器**：从 Files 视图打开文件成为标签页（语法高亮、Office 预览、断点 gutter）。`Ctrl+S` 保存；关闭未保存的标签页或窗口会先确认；手动修改的草稿按「工作区 + 路径」原子保存，重新打开时恢复。
+- **Skills / Plugins / Memory**：Skills 是按需加载的说明与流程（`SKILL.md`）；Plugins 打包技能、hooks 与 MCP 服务器（安装后默认停用，需显式启用）；Memory 查看并编辑工作区 `.tea/MEMORY.md`。可通过「技能与插件仓库」接入 Claude Code / Codex / DeepSeek 的仓库，安装其中的技能与插件。
+- **Source Control**：只读查看工作区的 Working / Staged / 分支差异。
+- **终端**：`运行 → 打开外部终端`（Ctrl + 反引号键，或 `Alt+F12`）在系统终端中打开工作区目录；Tea 不内嵌终端。
+- **调试（DAP）**：独立调试窗口设置 Program / Args / Adapter（留空自动推断：Python → debugpy，Rust / C / C++ → lldb-dap）与「启动时暂停」；支持断点（条件、命中次数、日志点）、单步、调用栈、Locals、Evaluate 与 Watch 监视表达式。
+- **审批**：需要确认的工具调用会弹出审批框（工具、动作、资源、原因、预览）：拒绝、带反馈拒绝、允许一次、本会话允许、总是允许。审批门禁是阻塞的（fail-closed）；持久授权与 taint 状态可在 `设置 → 工作区信任` 中查看、逐项撤销或清空。
+- **会话操作**：在侧边栏底部的对话历史中右键，可 Fork / Rewind 会话。
+
+## 3. 权限模式、推理强度与步骤超时
+
+### 权限模式（permission modes）
+
+输入框底部的盾牌 chip 显示当前模式，点击即可切换；输入框聚焦时按 `Shift+Tab` 按顺序循环：只读 → 智能授权 → 完全访问 → 只读。切换立即作用于当前会话并持久化。
+
+| 模式 | 界面名称 | 行为 |
+| --- | --- | --- |
+| `read-only` | 只读（Read only） | 只读取文件；编辑与命令被阻止或需要审批 |
+| `workspace-write` | 智能授权（Smart authorization，默认） | 自动执行低风险操作；高风险操作先询问 |
+| `full-access` | 完全访问（Full access） | 不经询问即可编辑文件与运行命令 |
+
+- 项目 `.tea/config.toml` 中的 `[[permissions]]`（allow / ask / deny）规则与工作区信任一起生效。
+- **工作区信任**：在 `设置 → 工作区信任`（或 `文件 → 工作区信任与配置…`）中信任工作区，或运行 `te trust allow`；未信任时项目配置不会被加载。该页面还列出会话安全区（taint 来源与清除）与持久授权列表。
+
+### 推理强度（Reasoning effort）
+
+在模型选择弹层（输入框底部的模型 chip）或 `设置 → 智能体与会话` 中设置；修改会实时发送给 sidecar，对后续回合生效（运行中的回合沿用开始时的设置）。
+
+- 可选值：`default`（空，交给服务商默认）、`off`（`none` 同义），以及挡位 `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `ultrahigh`。
+- 挡位列表优先取所选模型在本机 Codex 模型目录（`commandcode-models.json` / `models_cache.json` / `models.json`，或 Codex `config.toml` 中的 `model_catalog_json`）里的 `supported_reasoning_levels`；未知模型回退到上面这组内置挡位；已保存但不在列表中的挡位也会追加显示。
+- 标签固定为英文小写挡位名（`default`、`low`、`high`、`max` 等），与发送给服务商的取值一致。
+- Anthropic 端点把挡位映射为 `thinking.budget_tokens`；OpenAI-compatible 端点原样透传 `reasoning_effort`。
+
+### 步骤超时（Step timeout）与其他会话设置
+
+- **步骤超时**：`设置 → 智能体与会话 → 步骤超时`，单位秒，**默认 120**，`0` = 不限，上限 3600。单个工具步骤超过该时长会被中断，并把带部分输出的超时结果返回给模型，由模型决定继续等待、读取更多输出或跳过。修改对下一回合生效。CLI 对应 `--step-timeout`（不传时 CLI 不限制）。
+- **先规划再执行（plan_first）/ 停止前验证（verify_gate）**：Plan 先生成 Done 清单；Verify 在改动文件后自动运行探测到的构建 / 测试计划，失败输出回灌模型继续修。
+- **上下文窗口（Context window）**：可选，按 token 覆盖模型默认窗口，启用证据保留压缩。输入框的上下文弹层中可随时「立即压缩」（Compact now）：空闲时立即压缩，运行中则在回合结束时压缩。
+
+## 4. 设置中心
+
+`Ctrl+,` / `Ctrl+Alt+S` 或 `文件 → 设置…` 打开设置。它是可拖动标题移动的浮窗（非模态），`Esc` 关闭。左侧页面：
+
+- **外观与语言**：四套主题（Light / Cream / Green / Black）与 7 种界面语言（简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch）。
+- **模型与 API**：服务商预设一键配置——**DeepSeek**（`https://api.deepseek.com`，默认模型 `deepseek-flash`，可选 `deepseek-v4-pro`）、**Anthropic (Claude)**、**OpenAI**、**OpenRouter**、**Command Code**，以及 **自定义服务商（Custom provider）** 完整编辑器（wire 格式、Base URL、认证方式、默认模型、模型列表）。输入 API Key 即可创建或更新 profile，Key 以掩码显示，还可从端点获取模型列表。公网端点只允许 HTTPS，明文 HTTP 仅限本机 / 私网地址。
+- **提示词**：保存可复用的提示词模板，点击即可插入输入框。
+- **Skills / Plugins**：已安装列表、内置目录、技能与插件仓库及详情。
+- **智能体与会话**：策略（权限模式）、Plan / Verify 开关、推理强度、步骤超时、上下文窗口、服务商与模型。
+- **工作区信任**：信任状态与生效配置，以及会话安全区（taint 来源与清除、持久授权列表与撤销）。
+- **Host、余额与当前会话**：sidecar 路径、会话状态与余额。
+
+> 桌面端不提供离线 mock：首次使用若没有任何可用服务商，会提示先配置一个预设或自定义服务商；也可以提前在环境变量里设置 `DEEPSEEK_API_KEY`（或 `ANTHROPIC_API_KEY` / `TEA_API_KEY`）。
+
+## 5. 快捷键
+
+以下为 Tea 当前实现的全部快捷键，与 `ui::handle_shortcuts` 和菜单标注保持一致。macOS 上 `Ctrl` 在菜单中显示为 `⌘`；`Ctrl+Tab` / `Ctrl+Shift+Tab` 例外——在 macOS 上也接受物理 `Ctrl` 键（`⌘+Tab` 留给系统应用切换器）。
+
+| 快捷键 | 作用 |
+| --- | --- |
+| `Ctrl+P` | 转到文件（标题栏搜索，文件范围） |
+| `Ctrl+Shift+O` | 转到符号 |
+| `Ctrl+Shift+F` | 在文件中查找（内容搜索；等同 编辑 → 在文件中查找） |
+| `Ctrl+Shift+M` | 打开 / 关闭「问题」（Problems）对话框 |
+| `Ctrl+Shift+E` / `Alt+1` | 打开 Files 视图 |
+| `Ctrl+B` | 切换侧边栏 |
+| `Ctrl+N` | 新建对话 |
+| `Ctrl+W` | 关闭当前标签页（不会关闭聊天标签） |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个标签页（循环；macOS 用物理 Ctrl） |
+| `Ctrl+S` | 保存当前文件 |
+| `Ctrl+反引号` / `Alt+F12` | 在外部终端打开工作区 |
+| `Ctrl+,` / `Ctrl+Alt+S` | 打开 / 关闭设置（切换） |
+| `Ctrl+Shift+B` / `Ctrl+F9` | 编译（运行 → 编译） |
+| `Shift+F10` | 运行项目（运行 → 运行） |
+| `F5` / `F9` | 启动 / 继续调试 |
+| `Shift+F5` / `Ctrl+F2` | 停止调试 |
+| `F10` / `F8` | 单步跳过（Step Over） |
+| `F11` / `F7` | 单步进入（Step Into） |
+| `Shift+F11` / `Shift+F8` | 单步跳出（Step Out） |
+| `Ctrl+Z` | 撤销 |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | 重做 |
+| `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` | 剪切 / 复制 / 粘贴 / 全选 |
+| `Enter` | 发送消息（输入框内） |
+| `Shift+Enter` | 输入框内换行 |
+| `↑` / `↓` | 回填输入历史（↑ 从单行输入开始；最多 200 条） |
+| `Shift+Tab` | 输入框聚焦时循环切换权限模式：只读 → 智能授权 → 完全访问 → 只读 |
+| `Esc` | 关闭弹层 / 浮窗 / 对话框；停止运行中的回合；或立即发送排队消息 |
+| `↑` / `↓` / `Enter` / `Esc` | 标题栏搜索框内：选择 / 打开 / 清空并关闭 |
+
+外部终端快捷键为 Ctrl + `（反引号键），别名 Alt+F12。
+
+说明：
+
+- 阻塞性模态（审批弹窗、未保存关闭确认）打开时，除 `Esc` 外全部全局快捷键暂停。
+- `Esc` 按优先级逐层处理：取消未保存关闭确认 → Task diff / Steer / 服务商编辑 / Item / Fork-Rewind / 提示词编辑 → 技能或插件详情 → 标题栏菜单 → 小对话框（问题、事件与输出、新会话设置、信任、Host）→ 帮助文档 / 设置浮窗 → 输入框弹层；都没有打开时，若回合正在运行则停止回合，否则立即发送队列中的下一条消息。搜索框聚焦时 `Esc` 归搜索框（清空并关闭下拉），不被全局快捷键抢先消费。
+- **未绑定快捷键的功能**：Tea 没有文件内查找 / 替换、跳转行、命令面板、多光标、切换注释、快速修复、重命名、代码补全、删除行、`Ctrl+K` 组合键等功能，因此 `Ctrl+F`、`Ctrl+H`、`Ctrl+G`、`Ctrl+Shift+P`、`Ctrl+Shift+A`、`Ctrl+D`、`Ctrl+/`、`Alt+Enter`、`Shift+F6`、`F2`、`Ctrl+Space`、`Ctrl+Shift+K`、`Ctrl+K` 均**未绑定**，保留按键原本的含义。`运行 → 测试`、`打开调试窗口`、`事件与输出…` 以及「帮助」菜单项也没有快捷键。
+- 修饰键要求严格匹配：`Ctrl+B` 与 `Ctrl+Shift+B`、`F5` 与 `Shift+F5`、`F10` 与 `Shift+F10`、`Ctrl+Tab` 与 `Ctrl+Shift+Tab` 互不触发。
+
+## 6. CLI 命令（te）
+
+`te` 是内核的命令行入口；桌面端同样是通过启动 `te rpc` sidecar 来工作的。每个子命令都支持 `te <命令> --help` 查看完整参数，`te --help` 列出全部子命令。
+
+### 6.1 服务商与 API Key
+
+`--provider` 可选：`mock`、`deepseek`、`openai-compatible`（别名 `openai`）、`anthropic`（别名 `claude`）。未指定 `--provider` 且配置未设置时回退到 `mock`（离线、不需要 Key）。
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `TEA_API_KEY` | 通用 API Key（优先级最高） |
+| `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` | DeepSeek / OpenAI-compatible 端点的 Key |
+| `ANTHROPIC_API_KEY` | Anthropic Messages API 的 Key |
+| `TEA_BASE_URL` | OpenAI-compatible / DeepSeek 端点（默认 `https://api.deepseek.com`） |
+| `TEA_ANTHROPIC_BASE_URL` | Anthropic 端点（默认 `https://api.anthropic.com`） |
+| `TEA_ANTHROPIC_AUTH` | 设为 `bearer` 时 Anthropic 端点改用 `Authorization: Bearer` |
+| `TEA_MODEL` | 未传 `--model` 时的默认模型 |
+| `TEA_CONFIG_DIR` | 用户配置目录（默认 Windows `%APPDATA%\tea`，Linux / macOS `~/.config/tea`） |
+| `TEA_BIN` | 桌面端查找 `te` sidecar 的显式路径 |
+| `TEA_TUI_PLAIN` | 设置后强制 `te tui` 走行式回退（非全屏） |
+| `TEA_DAP_ADAPTER` | 调试适配器命令（覆盖按扩展名自动推断） |
+| `TEA_LSP_CMD` | 覆盖 LSP 诊断命令 |
+| `TEA_SANDBOX` | 设为 `lowbox` 启用 Windows 低完整性写沙箱 |
+| `TEA_WEB_FETCH_ALLOW_PRIVATE` | 设为 `1` 允许 `web_fetch` 访问私网 / 回环地址 |
+
+默认模型：DeepSeek `deepseek-flash`，Anthropic `claude-sonnet-4-5`，mock `mock`。
+
+### 6.2 子命令一览
+
+| 命令 | 说明 |
+| --- | --- |
+| `te run --task <文本>` | 无头运行单个任务；`--json` 输出 NDJSON 事件；正常结束退出码 0，其他结果 1，出错 2 |
+| `te rpc` | stdin / stdout JSONL RPC 服务（桌面端与 IDE 集成入口） |
+| `te tui` | 交互式终端会话（全屏 TUI；非 TTY 或设置了 `TEA_TUI_PLAIN` 时回退为行式） |
+| `te sessions list / show / fork / rewind / export / search` | 查看、分支、回溯、导出（单文件离线 HTML）与全文搜索会话 |
+| `te doctor` | 环境探针：版本、配置目录、信任、权限规则、验证计划、LSP、工具链、API Key、沙箱、MCP、hooks |
+| `te models --base-url <URL>` | 列出端点暴露的模型（`--kind openai` 为 OpenAI-compatible，默认；`--kind anthropic` 为 Anthropic） |
+| `te balance` | 查询服务商账户余额（DeepSeek） |
+| `te trust status / allow [PATH] / revoke [PATH]` | 查看、信任或撤销信任工作区 |
+| `te approvals list / revoke <编号> / clear` | 查看、撤销或清空持久化「总是允许」授权 |
+| `te taint status / clear` | 查看或清除会话的 taint 标记（默认最近更新的会话） |
+| `te search files / content / symbols <查询>` | 快速文件、内容（`--regex`、`--case-sensitive`）、符号搜索 |
+| `te skills list / search / install / remove` | 管理技能（`install` 支持 `--name` / `--path` / `--url`） |
+| `te plugins list / search / install / remove / enable / disable` | 管理插件 |
+| `te sources list / add <目标…> / remove / refresh / catalog` | 接入 Claude Code / Codex / DeepSeek 技能与插件仓库（`add` 可一次接多个目标并行抓取） |
+| `te item list / show / create / update / delete` | 管理编排 Items |
+| `te task list / show / dispatch / cancel / pause / steer / cleanup / diff / apply` | 管理编排 Tasks |
+| `te mcp list` | 列出已配置 MCP 服务器暴露的工具 |
+| `te debug <程序>` | 一次性 DAP 调试（debugpy / lldb-dap） |
+| `te ab` | 真实模型 / 弱模型 A/B 基准 |
+
+多数命令都接受 `--cwd <目录>`（默认当前目录）；`sessions`、`trust`、`approvals`、`taint`、`mcp`、`item`、`task` 的 `--cwd` 是全局参数。多数输出型命令接受 `--json`。
+
+### 6.3 运行任务、RPC 与 TUI
+
+`te run` 选项：`--provider`、`--model`、`--base-url`、`--task <文本>`（必填）、`--json`、`--events <文件>`（事件日志路径，默认 `.tea/sessions/<id>/events.jsonl`）、`--temperature <浮点>`、`--max-output-tokens <N>`、`--max-steps <N>`（默认 32）、`--step-timeout <秒>`（0 = 不限；不传时不限制）、`--context-window <tokens>`、`--resume <events.jsonl>`、`--policy-mode <full-access / workspace-write / read-only>`（默认 `full-access`）、`--no-verify`、`--no-plan`、`--compact-llm`、`--reasoning-effort <挡位>`、`--cwd <目录>`。
+
+`te rpc` 选项：`--provider`、`--model`、`--base-url`、`--policy-mode`、`--context-window`、`--max-steps <N>`（默认 128）、`--step-timeout <秒>`（0 = 不限）、`--reasoning-effort <挡位>`、`--no-verify`、`--no-plan`、`--cwd <目录>`、`--resume <会话 id 或 events.jsonl>`。
+
+`te rpc` 协议（严格 JSONL，一行一个完整 JSON，stdout 只输出协议记录）：请求形如 `{"id":"1","type":"prompt","text":"..."}`；响应 `{"type":"response","id":"1","command":"...","success":true,...}`；事件 `{"type":"event","event":{...}}`，另有 `stream_delta`、`approval_request`、`task_update`、`task_delta`。命令（`type` 字段）：`get_state`、`get_events`、`prompt`（可带 `images`）、`compact`、`cancel`、`approval_response`、`set_policy_mode`、`set_reasoning_effort`、`set_max_steps`、`set_step_timeout`、`clear_taint`、`approvals_list`、`approval_revoke`、`item_*`、`task_*`、`shutdown`。
+
+`te tui` 选项：`--provider`、`--model`、`--base-url`、`--policy-mode`、`--context-window`、`--no-verify`、`--no-plan`、`--compact-llm`、`--cwd`、`--resume <会话 id 或 events.jsonl>`。会话内命令：`/help`、`/status`、`/mode <m>`（查看当前策略模式；模式在启动时由 `--policy-mode` 固定）、`/clear`（全屏 TUI 清屏）、`/quit`。按键：`Enter` 提交、`↑ / ↓` 历史、`PgUp / PgDn` 滚动、`End` 跟随、`Esc` 取消回合、`Ctrl+C` 退出；审批：`o` 允许一次、`s` 本会话允许、`a` 总是允许、`d` 拒绝（可继续输入反馈）、`← / →` 选择、`Enter` 确认。
+
+### 6.4 会话、信任与诊断
+
+- `te sessions list [--json]`：列出 `.tea/sessions` 下的会话（会话 id、事件数、最后序号、最后结果、模型、服务商、首条提示）。
+- `te sessions show <会话> [--json]`：显示会话摘要与各类事件计数；`--json` 逐行输出事件 NDJSON。
+- `te sessions fork <会话> --upto <SEQ>`：在 `--upto` 处（含）分支出新会话。
+- `te sessions rewind <会话> --to <SEQ>`：回溯到 `--to`（含）并创建新分支。
+- `te sessions export <会话> [--out <文件>]`：导出为单文件、离线、自包含的 HTML 会话报告（默认 `.tea/exports/<会话>.html`）。
+- `te sessions search <查询> [--limit 50] [--json]`：在所有会话事件日志中全文搜索。
+- `<会话>` 可以是会话 id、`events.jsonl` 路径或相对路径。
+- `te doctor`：输出配置目录、是否信任、生效的 provider / model / policy_mode、权限规则与持久授权、verify 命令、角色模型、LSP 与工具链可用性、各 API Key 是否已设置、沙箱后端、MCP 服务器与 hooks 等。
+- `te trust status`、`te trust allow [PATH]`、`te trust revoke [PATH]`：管理受信任工作区列表。
+- `te approvals list [--json] [--all]`、`te approvals revoke <编号>`、`te approvals clear`：管理持久授权。
+- `te taint status [--session <id 或路径>] [--json]`、`te taint clear [--session ...] [--reason <原因>] [--json]`：查看或清除会话 taint。
+- `te models --base-url <URL> [--kind openai / anthropic] [--bearer]`：查询端点模型，输出 JSON；`--bearer` 供 Anthropic 风格端点改用 Bearer 认证；Key 取自环境变量。
+- `te balance [--provider ...] [--base-url ...] [--json]`：查询余额（仅 DeepSeek 返回余额信息）。
+- `te mcp list [--json]`：连接已配置的 MCP 服务器并列出其工具。
+- `te debug <程序> --break <路径:行[,条件]> [--stop-on-entry] [--eval <表达式>] [--args <参数>] [--adapter <命令>] [--timeout-secs 30] [--json]`：一次性 DAP 调试；`--break` 可重复，条件支持表达式、`hit=N`、`log=MSG`。
+- `te task dispatch <提示词> [--item <id>] [--item-title <标题>] [--title <标题>] [--wait] [--isolate / --no-isolate] [--provider ...] [--model ...] [--policy-mode ...] [--no-plan] [--no-verify] [--max-steps N] [--json]`：派发任务；`--wait` 在当前进程跑到完成，否则排队等待桌面端 / RPC 会话处理。
+
+### 6.5 示例
+
+```bash
+# 环境探针（配置、信任、Key、工具链、沙箱）
+te doctor
+
+# 无头运行一次任务（DeepSeek）
+export DEEPSEEK_API_KEY=sk-...
+te run --provider deepseek --model deepseek-flash --task "修复 src/lib.rs 的测试失败"
+
+# 任意 OpenAI-compatible 端点 + 受限权限 + 30 步预算
+te run --provider openai-compatible --base-url http://127.0.0.1:8000 --policy-mode workspace-write --max-steps 30 --task "总结这个仓库"
+
+# 离线 mock（不需要 API Key，适合验证安装）
+te run --provider mock --task "hello"
+
+# 继续上次的会话（te run 的 --resume 接收 events.jsonl 路径）
+te run --provider deepseek --resume .tea/sessions/ses_abc123/events.jsonl --task "继续修复"
+
+# 交互式终端 / 恢复已有会话
+te tui --provider deepseek
+te tui --provider deepseek --resume ses_abc123
+
+# 启动 RPC 服务（桌面端用法）并发送一条命令
+te rpc --provider deepseek --cwd . --resume ses_abc123 --step-timeout 120
+echo '{"id":"1","type":"prompt","text":"列出 src 下的文件"}' | te rpc --provider mock
+
+# 会话管理
+te sessions list --json --cwd .
+te sessions show ses_abc123
+te sessions fork ses_abc123 --upto 12
+te sessions export ses_abc123 --out report.html
+te sessions search "测试失败" --limit 20
+
+# 模型列表、余额、信任与调试
+te models --base-url https://api.deepseek.com
+te balance --provider deepseek
+te trust status
+te trust allow .
+te debug app.py --break app.py:12 --eval "len(items)"
+
+# 查看完整帮助
+te --help
+te run --help
+```
+
+### 6.6 配置文件与目录
+
+- **用户配置**：Windows `%APPDATA%\tea\config.toml`，Linux / macOS `~/.config/tea/config.toml`，可用 `TEA_CONFIG_DIR` 覆盖。包含 provider、model、角色模型（planner / verifier / summarizer / subagent）、`[[permissions]]`、`[[mcp.servers]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等。
+- **桌面端设置**（主题、语言、服务商 profile、新会话默认值、提示词、调试断点与监视表达式等）保存在同一配置目录的 `native-ui.json` 中。
+- **工作区**：`.tea/config.toml`（信任后生效）、`.tea/sessions/<id>/events.jsonl`、`.tea/artifacts`、`.tea/exports`、`.tea/attachments`、`.tea/MEMORY.md`、`.tea/skills/`。
+- **sidecar 查找顺序**（桌面端）：`TEA_BIN` → 桌面程序同目录下的 `te`（或 `te-<triple>`）→ 构建目录 `target/debug/te` 或 `target/release/te` → `PATH`。
+
+<!-- lang:en -->
+# Tea Help
+
+Tea is a pure-Rust coding and office agent harness plus a native desktop IDE (`tea-native`, eframe / egui + OpenGL, no WebView, no JavaScript) shipped from the same repository. Open this page any time from `Help → Documentation`. It covers what Tea is, every keyboard shortcut, the key desktop settings, and how to use the `te` command line. Run `te --help` or `te <command> --help` for the full option list.
+
+## 1. What is Tea
+
+- **Agent harness (`te` CLI / sidecar)** — context engineering (layered system prompt, automatic / manual compaction, model-managed context), tool dispatch (file read/write, patches, shell, search, web_fetch, Office documents, subagents, …), permission approvals, a verify-on-stop gate, isolation (sandbox, taint protection) and an append-only event log.
+- **Desktop app (`tea-native`)** — a native GUI that drives the `te rpc` sidecar over JSONL RPC: chat, file editor, global search, Source Control, Items / Tasks orchestration, Skills / Plugins / Memory, a separate debug window and an external terminal.
+- **Providers** — DeepSeek (default; `deepseek-flash` / `deepseek-v4-pro`), Anthropic Messages API, any OpenAI-compatible endpoint; the CLI also has an offline `mock` provider (tests and demos only, not offered in the desktop app).
+- **Sessions** — each session appends events to `.tea/sessions/<session id>/events.jsonl`; artifacts go to `.tea/artifacts`. Sessions can be resumed, forked, rewound and exported.
+- **Targets** — Rust / Python / C / C++ projects and docx / pptx / xlsx office documents.
+
+## 2. Interface and workspaces
+
+- **Workspace** — `File → Open workspace…` picks the project folder, or click the folder chip under the composer. Project-level `.tea/config.toml` only takes effect after the workspace is trusted (see "Workspace trust" in section 3).
+- **Layout** — the left activity rail holds Skills / Plugins / Files / Source Control / Items / Memory with the settings gear at the bottom; the sidebar shows the active view and the chat history at the bottom (`+` new chat); the main column holds the chat or file tabs. The debugger is a separate window opened from `Run → Open debug window`.
+- **Title-bar search** — the centered global search box. `Ctrl+P` searches files only, `Ctrl+Shift+O` symbols only, `Ctrl+Shift+F` file contents only; results refresh after a ~100 ms debounce, `↑ / ↓` select, `Enter` opens, `Esc` clears and closes.
+- **Chat mode** — the "Chat" toggle at the bottom-left of the composer sends messages straight into the current session: streaming answers, tool cards, approval dialogs, Markdown rendering. You can keep typing while a turn runs: messages queue and are sent when the turn ends (Send now / Clear on the queue bar). Paste (`Ctrl+V`) or drop images, up to 8 per message; images are supported in Chat mode only.
+- **Task mode** — switch the composer to "Task" to dispatch the prompt to the orchestrator (Items / Tasks). Pick the owning Item under the composer (Inbox by default, or create one). Each task gets its own session, approvals and verification report; git repositories isolate tasks in worktrees automatically. Manage tasks from the Items view: pause, cancel, steer, diff, apply and cleanup.
+- **Items / Tasks** — an Item is a durable work theme (title, goal, brief, associated projects) grouping related tasks and delivered files; tasks run concurrently in the background (up to 3 by default in the desktop app).
+- **Editor** — open files from the Files view as tabs (syntax highlighting, Office preview, breakpoint gutter). `Ctrl+S` saves; closing a dirty tab or the window asks first; manual edits are persisted atomically per workspace + path and restored when reopened.
+- **Skills / Plugins / Memory** — Skills are on-demand instructions and workflows (`SKILL.md`); Plugins bundle skills, hooks and MCP servers (disabled after install until you enable them); Memory shows and edits the workspace `.tea/MEMORY.md`. Connect Claude Code / Codex / DeepSeek repositories through the skill & plugin repositories dialog to install their skills and plugins.
+- **Source Control** — read-only diffs for Working / Staged / branch changes.
+- **Terminal** — `Run → Open external terminal` (Ctrl + backtick key, or `Alt+F12`) opens the workspace folder in the system terminal; Tea has no embedded terminal.
+- **Debug (DAP)** — the separate debug window takes Program / Args / Adapter (auto-detected when empty: Python → debugpy, Rust / C / C++ → lldb-dap) and stop-on-entry; it supports breakpoints (condition, hit count, log message), stepping, call stack, Locals, Evaluate and Watch expressions.
+- **Approvals** — tool calls that need confirmation open an approval card (tool, action, resource, reason, preview): Deny, Deny with feedback, Allow once, Allow for session, Always allow. The gate is blocking and fail-closed; persisted grants and taint state are managed under Settings → Workspace trust.
+- **Session actions** — right-click a chat in the sidebar history to Fork / Rewind it.
+
+## 3. Permission modes, reasoning effort and step timeout
+
+### Permission modes
+
+The shield chip at the bottom of the composer shows the live mode; click it to switch, or press `Shift+Tab` while the composer is focused to cycle: Read only → Smart authorization → Full access → Read only. Changes apply to the running session immediately and persist.
+
+| Mode | Label | Behaviour |
+| --- | --- | --- |
+| `read-only` | Read only | Reads files only; edits and commands are blocked or need approval |
+| `workspace-write` | Smart authorization (default) | Runs lower-risk actions; asks before risky ones |
+| `full-access` | Full access | Edits files and runs commands without asking |
+
+- `[[permissions]]` rules (allow / ask / deny) in `.tea/config.toml` apply together with workspace trust.
+- **Workspace trust** — trust the workspace in Settings → Workspace trust (or `File → Workspace trust & configuration…`), or run `te trust allow`. Project config is not loaded until then. The same page lists the session safety area (taint source and clearing) and persisted approvals.
+
+### Reasoning effort
+
+Set it in the model popover (the model chip under the composer) or under Settings → Agent & session; changes are sent live to the sidecar for following turns (a running turn keeps the setting it started with).
+
+- Choices: `default` (empty, provider default), `off` (`none` is an alias), and the tiers `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `ultrahigh`.
+- The tier list comes from per-model metadata in the local Codex model catalog (`commandcode-models.json` / `models_cache.json` / `models.json`, or `model_catalog_json` in the Codex `config.toml`) when available; unknown models fall back to the built-in list above, and a saved tier missing from the list is appended so it stays visible.
+- Labels are always the lowercase English tier names (`default`, `low`, `high`, `max`, …), matching the values sent to providers.
+- Anthropic endpoints map tiers to `thinking.budget_tokens`; OpenAI-compatible endpoints forward `reasoning_effort` as-is.
+
+### Step timeout and other session settings
+
+- **Step timeout** — Settings → Agent & session → Step timeout, in seconds, **default 120**, `0` = no limit, clamped to 3600. A tool step that runs longer is interrupted and a timeout observation with partial output is returned to the model, which decides whether to keep waiting, read more output or skip. Changes take effect on the next turn. CLI equivalent: `--step-timeout` (the CLI has no limit unless you pass it).
+- **Plan before acting (plan_first) / Verify on stop (verify_gate)** — plan first (Done checklist); after file changes run the detected build / test verify plan automatically and feed failures back to the model.
+- **Context window** — optional token override of the model's context window; enables evidence-preserving compaction. The context popover in the composer offers Compact now at any time: immediately when idle, at turn end while running.
+
+## 4. Settings hub
+
+Open with `Ctrl+,` / `Ctrl+Alt+S` or `File → Settings…`. It is a draggable, non-modal floating sheet; `Esc` closes it. Pages:
+
+- **Appearance & language** — four themes (Light / Cream / Green / Black) and seven UI languages (简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch).
+- **Models & API** — one-click provider presets: **DeepSeek** (`https://api.deepseek.com`, default model `deepseek-flash`, also `deepseek-v4-pro`), **Anthropic (Claude)**, **OpenAI**, **OpenRouter**, **Command Code**, plus **Custom provider** (full editor: wire format, base URL, auth style, default model, model list). Entering an API key creates or updates the profile; keys are masked; models can be fetched from the endpoint. Public endpoints must be HTTPS; plain HTTP is allowed only for loopback / private addresses.
+- **Prompts** — saved reusable prompt templates; click one to insert it into the composer.
+- **Skills / Plugins** — installed lists, bundled catalog, skill & plugin repositories, and detail views.
+- **Agent & session** — policy (permission mode), Plan / Verify toggles, reasoning effort, step timeout, context window, provider and model.
+- **Workspace trust** — trust status and effective config, plus the session safety area (taint source and clearing, persisted grants list and revocation).
+- **Host, balance & session** — sidecar path, session state and balance.
+
+> The desktop app has no offline mock provider: on first run without a usable provider it asks you to configure a preset or custom provider; you can also set `DEEPSEEK_API_KEY` (or `ANTHROPIC_API_KEY` / `TEA_API_KEY`) in the environment beforehand.
+
+## 5. Keyboard shortcuts
+
+Everything Tea currently implements — identical to `ui::handle_shortcuts` and the menu labels. On macOS `Ctrl` is shown as `⌘` in menus; `Ctrl+Tab` / `Ctrl+Shift+Tab` are the exception: they also accept the physical `Ctrl` key on macOS (`⌘+Tab` belongs to the OS app switcher).
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+P` | Go to file (title-bar search, files scope) |
+| `Ctrl+Shift+O` | Go to symbol |
+| `Ctrl+Shift+F` | Find in files (content search; same as Edit → Find in Files) |
+| `Ctrl+Shift+M` | Open / close the Problems dialog |
+| `Ctrl+Shift+E` / `Alt+1` | Open the Files view |
+| `Ctrl+B` | Toggle the sidebar |
+| `Ctrl+N` | New chat |
+| `Ctrl+W` | Close the active tab (never closes the chat tab) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab (wraps; physical Ctrl on macOS) |
+| `Ctrl+S` | Save the active file |
+| `Ctrl+backtick` / `Alt+F12` | Open the workspace in the external terminal |
+| `Ctrl+,` / `Ctrl+Alt+S` | Open / close Settings (toggle) |
+| `Ctrl+Shift+B` / `Ctrl+F9` | Compile (Run → Compile) |
+| `Shift+F10` | Run the project (Run → Run) |
+| `F5` / `F9` | Start / continue debugging |
+| `Shift+F5` / `Ctrl+F2` | Stop debugging |
+| `F10` / `F8` | Step over |
+| `F11` / `F7` | Step into |
+| `Shift+F11` / `Shift+F8` | Step out |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
+| `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` | Cut / copy / paste / select all |
+| `Enter` | Send the message (composer) |
+| `Shift+Enter` | Newline in the composer |
+| `↑` / `↓` | Recall prompt history (↑ starts from single-line input; up to 200 entries) |
+| `Shift+Tab` | Cycle the permission mode while the composer is focused: Read only → Smart authorization → Full access → Read only |
+| `Esc` | Close a popup / floating window / dialog; stop the running turn; or send the next queued message immediately |
+| `↑` / `↓` / `Enter` / `Esc` | Inside the title-bar search box: select / open / clear and close |
+
+The external-terminal shortcut is Ctrl + ` (backtick key), alias Alt+F12.
+
+Notes:
+
+- While a blocking modal is open (approval card, unsaved-close confirmation) every global shortcut is suspended except `Esc`.
+- `Esc` walks a priority chain: cancel the unsaved-close confirmation → Task diff / Steer / provider editor / Item / Fork-Rewind / prompt editor → skill or plugin details → title-bar menu → small dialogs (Problems, Events & output, New session settings, Trust, Host) → Documentation / Settings windows → composer popovers. If nothing is open it stops the running turn, otherwise it sends the next queued message immediately. While the search box has focus `Esc` belongs to the search box (clear and close the dropdown) and is not consumed by the global shortcuts.
+- **Not bound**: Tea does not have in-file find / replace, go-to-line, command palette, multi-cursor, toggle comment, quick fix, rename, completion, delete line or `Ctrl+K` chords, so `Ctrl+F`, `Ctrl+H`, `Ctrl+G`, `Ctrl+Shift+P`, `Ctrl+Shift+A`, `Ctrl+D`, `Ctrl+/`, `Alt+Enter`, `Shift+F6`, `F2`, `Ctrl+Space`, `Ctrl+Shift+K` and `Ctrl+K` are deliberately **unbound** and keep their native meaning. `Run → Test`, `Open debug window`, `Events & output…` and the Help menu entries have no shortcuts either.
+- Modifiers must match exactly: `Ctrl+B` never triggers `Ctrl+Shift+B`, `F5` never triggers `Shift+F5`, `F10` never triggers `Shift+F10`, `Ctrl+Tab` never triggers `Ctrl+Shift+Tab` (and vice versa).
+
+## 6. CLI (te)
+
+`te` is the harness command-line entry point; the desktop app itself drives a `te rpc` sidecar. Every subcommand supports `te <command> --help` for the full option list, and `te --help` lists all subcommands.
+
+### 6.1 Providers and API keys
+
+`--provider` accepts `mock`, `deepseek`, `openai-compatible` (alias `openai`), `anthropic` (alias `claude`). Without `--provider` and without a configured provider, the CLI falls back to `mock` (offline, no key needed).
+
+| Environment variable | Meaning |
+| --- | --- |
+| `TEA_API_KEY` | Generic API key (highest priority) |
+| `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` | Keys for DeepSeek / OpenAI-compatible endpoints |
+| `ANTHROPIC_API_KEY` | Key for the Anthropic Messages API |
+| `TEA_BASE_URL` | OpenAI-compatible / DeepSeek endpoint (default `https://api.deepseek.com`) |
+| `TEA_ANTHROPIC_BASE_URL` | Anthropic endpoint (default `https://api.anthropic.com`) |
+| `TEA_ANTHROPIC_AUTH` | Set to `bearer` to use `Authorization: Bearer` for Anthropic endpoints |
+| `TEA_MODEL` | Default model when `--model` is not passed |
+| `TEA_CONFIG_DIR` | User config directory (default Windows `%APPDATA%\tea`, Linux / macOS `~/.config/tea`) |
+| `TEA_BIN` | Explicit path the desktop app uses to find the `te` sidecar |
+| `TEA_TUI_PLAIN` | When set, forces `te tui` to use the line-oriented fallback |
+| `TEA_DAP_ADAPTER` | Debug adapter command (overrides extension-based detection) |
+| `TEA_LSP_CMD` | Overrides the LSP diagnostics command |
+| `TEA_SANDBOX` | Set to `lowbox` to enable the Windows low-integrity write sandbox |
+| `TEA_WEB_FETCH_ALLOW_PRIVATE` | Set to `1` to let `web_fetch` reach private / loopback hosts |
+
+Default models: DeepSeek `deepseek-flash`, Anthropic `claude-sonnet-4-5`, mock `mock`.
+
+### 6.2 Subcommands
+
+| Command | Purpose |
+| --- | --- |
+| `te run --task <TEXT>` | Run one task headless; `--json` prints NDJSON events; exit code 0 when finished, 1 for other outcomes, 2 on errors |
+| `te rpc` | JSONL RPC server on stdin / stdout (the entry point for the desktop app and IDE integrations) |
+| `te tui` | Interactive terminal session (full-screen TUI; line-oriented fallback when not a TTY or when `TEA_TUI_PLAIN` is set) |
+| `te sessions list / show / fork / rewind / export / search` | Inspect, branch, rewind, export (single-file offline HTML) and full-text search sessions |
+| `te doctor` | Environment probe: version, config dir, trust, permission rules, verify plan, LSP, toolchain, API keys, sandbox, MCP, hooks |
+| `te models --base-url <URL>` | List models an endpoint exposes (`--kind openai` is OpenAI-compatible, the default; `--kind anthropic` is Anthropic) |
+| `te balance` | Query the provider account balance (DeepSeek) |
+| `te trust status / allow [PATH] / revoke [PATH]` | Inspect, trust or revoke trust for a workspace |
+| `te approvals list / revoke <INDEX> / clear` | Inspect, revoke or clear persisted "always allow" grants |
+| `te taint status / clear` | Inspect or clear a session's taint flag (defaults to the most recently updated session) |
+| `te search files / content / symbols <QUERY>` | Fast file, content (`--regex`, `--case-sensitive`) and symbol search |
+| `te skills list / search / install / remove` | Manage skills (`install` accepts `--name` / `--path` / `--url`) |
+| `te plugins list / search / install / remove / enable / disable` | Manage plugins |
+| `te sources list / add <TARGET…> / remove / refresh / catalog` | Connect Claude Code / Codex / DeepSeek skill & plugin repositories (`add` takes several targets and fetches them in parallel) |
+| `te item list / show / create / update / delete` | Manage orchestration Items |
+| `te task list / show / dispatch / cancel / pause / steer / cleanup / diff / apply` | Manage orchestration Tasks |
+| `te mcp list` | List the tools exposed by configured MCP servers |
+| `te debug <PROGRAM>` | One-shot DAP debugging (debugpy / lldb-dap) |
+| `te ab` | Real-model / weak-model A/B benchmark |
+
+Most commands accept `--cwd <DIR>` (default: current directory; for `sessions`, `trust`, `approvals`, `taint`, `mcp`, `item`, `task` it is a global option), and most reporting commands accept `--json`.
+
+### 6.3 Running tasks, RPC and TUI
+
+`te run` options: `--provider`, `--model`, `--base-url`, `--task <TEXT>` (required), `--json`, `--events <FILE>` (event log path; default `.tea/sessions/<id>/events.jsonl`), `--temperature <FLOAT>`, `--max-output-tokens <N>`, `--max-steps <N>` (default 32), `--step-timeout <SECS>` (0 = no limit; no limit when omitted), `--context-window <TOKENS>`, `--resume <events.jsonl>`, `--policy-mode <full-access / workspace-write / read-only>` (default `full-access`), `--no-verify`, `--no-plan`, `--compact-llm`, `--reasoning-effort <LEVEL>`, `--cwd <DIR>`.
+
+`te rpc` options: `--provider`, `--model`, `--base-url`, `--policy-mode`, `--context-window`, `--max-steps <N>` (default 128), `--step-timeout <SECS>` (0 = no limit), `--reasoning-effort <LEVEL>`, `--no-verify`, `--no-plan`, `--cwd <DIR>`, `--resume <SESSION ID OR events.jsonl>`.
+
+`te rpc` protocol (strict JSONL, one complete JSON object per line, stdout carries only protocol records): requests look like `{"id":"1","type":"prompt","text":"..."}`; responses are `{"type":"response","id":"1","command":"...","success":true,...}`; events are `{"type":"event","event":{...}}`, plus `stream_delta`, `approval_request`, `task_update` and `task_delta`. Commands (`type` field): `get_state`, `get_events`, `prompt` (optional `images`), `compact`, `cancel`, `approval_response`, `set_policy_mode`, `set_reasoning_effort`, `set_max_steps`, `set_step_timeout`, `clear_taint`, `approvals_list`, `approval_revoke`, `item_*`, `task_*`, `shutdown`.
+
+`te tui` options: `--provider`, `--model`, `--base-url`, `--policy-mode`, `--context-window`, `--no-verify`, `--no-plan`, `--compact-llm`, `--cwd`, `--resume <SESSION ID OR events.jsonl>`. In-session commands: `/help`, `/status`, `/mode <m>` (show the policy mode; the mode is fixed at startup by `--policy-mode`), `/clear` (clear the transcript in the full-screen TUI), `/quit`. Keys: `Enter` submit, `↑ / ↓` history, `PgUp / PgDn` scroll, `End` follow, `Esc` cancel turn, `Ctrl+C` quit; approvals: `o` allow once, `s` allow for session, `a` always allow, `d` deny (optionally type feedback), `← / →` select, `Enter` confirm.
+
+### 6.4 Sessions, trust and diagnostics
+
+- `te sessions list [--json]`: list the sessions under `.tea/sessions` (session id, event count, last seq, last outcome, model, provider, first prompt).
+- `te sessions show <SESSION> [--json]`: session summary and event counts per kind; `--json` prints the events as NDJSON lines.
+- `te sessions fork <SESSION> --upto <SEQ>`: create a new branch up to and including `--upto`.
+- `te sessions rewind <SESSION> --to <SEQ>`: create a new branch keeping events up to and including `--to`.
+- `te sessions export <SESSION> [--out <FILE>]`: export a single-file, offline, self-contained HTML session report (default `.tea/exports/<SESSION>.html`).
+- `te sessions search <QUERY> [--limit 50] [--json]`: full-text search across all session event logs.
+- `<SESSION>` may be a session id, a path to `events.jsonl`, or a relative path.
+- `te doctor`: prints the config dir, trust state, effective provider / model / policy_mode, permission rules and persisted grants, verify commands, role models, LSP and toolchain availability, whether each API key is set, the sandbox backend, MCP servers and hooks.
+- `te trust status`, `te trust allow [PATH]`, `te trust revoke [PATH]`: manage the trusted workspace list.
+- `te approvals list [--json] [--all]`, `te approvals revoke <INDEX>`, `te approvals clear`: manage persisted grants.
+- `te taint status [--session <ID OR PATH>] [--json]`, `te taint clear [--session ...] [--reason <TEXT>] [--json]`: inspect or clear session taint.
+- `te models --base-url <URL> [--kind openai / anthropic] [--bearer]`: query endpoint models and print JSON; `--bearer` switches Anthropic-style endpoints to Bearer auth; the key comes from the environment.
+- `te balance [--provider ...] [--base-url ...] [--json]`: query the balance (DeepSeek reports it).
+- `te mcp list [--json]`: connect to configured MCP servers and list their tools.
+- `te debug <PROGRAM> --break <PATH:LINE[,COND]> [--stop-on-entry] [--eval <EXPR>] [--args <ARG>] [--adapter <CMD>] [--timeout-secs 30] [--json]`: one-shot DAP debugging; `--break` is repeatable and accepts an expression, `hit=N` or `log=MSG` after the comma.
+- `te task dispatch <PROMPT> [--item <ID>] [--item-title <TITLE>] [--title <TITLE>] [--wait] [--isolate / --no-isolate] [--provider ...] [--model ...] [--policy-mode ...] [--no-plan] [--no-verify] [--max-steps N] [--json]`: dispatch a task; `--wait` runs it to completion in this process, otherwise it stays queued for the next desktop / RPC session.
+
+### 6.5 Examples
+
+```bash
+# Environment probe (config, trust, keys, toolchain, sandbox)
+te doctor
+
+# Run one task headless (DeepSeek)
+export DEEPSEEK_API_KEY=sk-...
+te run --provider deepseek --model deepseek-flash --task "Fix the failing test in src/lib.rs"
+
+# Any OpenAI-compatible endpoint + restricted policy + a 30-step budget
+te run --provider openai-compatible --base-url http://127.0.0.1:8000 --policy-mode workspace-write --max-steps 30 --task "Summarize this repository"
+
+# Offline mock (no API key; good for checking the install)
+te run --provider mock --task "hello"
+
+# Continue a previous session (te run --resume takes an events.jsonl path)
+te run --provider deepseek --resume .tea/sessions/ses_abc123/events.jsonl --task "Continue the fix"
+
+# Interactive terminal / resume a session
+te tui --provider deepseek
+te tui --provider deepseek --resume ses_abc123
+
+# Start the RPC server (what the desktop app does) and send one command
+te rpc --provider deepseek --cwd . --resume ses_abc123 --step-timeout 120
+echo '{"id":"1","type":"prompt","text":"List the files under src"}' | te rpc --provider mock
+
+# Session management
+te sessions list --json --cwd .
+te sessions show ses_abc123
+te sessions fork ses_abc123 --upto 12
+te sessions export ses_abc123 --out report.html
+te sessions search "failing test" --limit 20
+
+# Models, balance, trust and debugging
+te models --base-url https://api.deepseek.com
+te balance --provider deepseek
+te trust status
+te trust allow .
+te debug app.py --break app.py:12 --eval "len(items)"
+
+# Full help
+te --help
+te run --help
+```
+
+### 6.6 Config files and directories
+
+- **User config**: Windows `%APPDATA%\tea\config.toml`, Linux / macOS `~/.config/tea/config.toml`, overridable with `TEA_CONFIG_DIR`. It holds provider, model, role models (planner / verifier / summarizer / subagent), `[[permissions]]`, `[[mcp.servers]]`, `[[hooks]]`, `[subagent]`, `[verify]`, and more.
+- **Desktop settings** (theme, language, provider profiles, new-session defaults, prompts, debug breakpoints and watch expressions, …) live in `native-ui.json` in the same config directory.
+- **Workspace**: `.tea/config.toml` (effective once trusted), `.tea/sessions/<id>/events.jsonl`, `.tea/artifacts`, `.tea/exports`, `.tea/attachments`, `.tea/MEMORY.md`, `.tea/skills/`.
+- **Sidecar lookup order** (desktop): `TEA_BIN` → `te` (or `te-<triple>`) next to the desktop executable → `target/debug/te` or `target/release/te` → `PATH`.
