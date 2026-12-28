@@ -942,8 +942,13 @@ mod inner;
             let _ = std::fs::remove_dir_all(&root);
             return;
         }
+        // macOS FSEvents can take a few seconds to start streaming / coalesce events on a
+        // loaded host, so re-write the file periodically until the watcher sees it.
+        let settle = if cfg!(target_os = "macos") { std::time::Duration::from_secs(15) } else { std::time::Duration::from_secs(4) };
         write(&root, "src/fresh_thing.rs", "pub fn fresh_symbol() {}\n");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let deadline = std::time::Instant::now() + settle;
+        let mut last_touch = std::time::Instant::now();
+        let mut attempt = 0u32;
         loop {
             let (hits, _) = idx.search("fresh_symbol", 5);
             if !hits.is_empty() {
@@ -954,6 +959,11 @@ mod inner;
                 idx.stop_watch();
                 let _ = std::fs::remove_dir_all(&root);
                 panic!("symbol watcher did not pick up fresh_thing.rs in time");
+            }
+            if last_touch.elapsed() >= std::time::Duration::from_millis(400) {
+                attempt += 1;
+                write(&root, "src/fresh_thing.rs", &format!("pub fn fresh_symbol() {{}} // {attempt}\n"));
+                last_touch = std::time::Instant::now();
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }

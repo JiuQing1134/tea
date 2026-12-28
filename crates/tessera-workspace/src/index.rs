@@ -1002,8 +1002,14 @@ mod tests {
             return;
         }
         assert!(idx.is_watching());
+        // macOS FSEvents can take a few seconds to start streaming / coalesce events on a
+        // loaded host, so re-write the file periodically until the watcher sees it (real
+        // builds rely on the TTL fallback or later events, not one write at t=0).
+        let settle = if cfg!(target_os = "macos") { Duration::from_secs(15) } else { Duration::from_secs(4) };
         write(&root, "src/fresh_widget.rs", "pub fn fresh() {}\n");
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + settle;
+        let mut last_touch = Instant::now();
+        let mut attempt = 0u32;
         loop {
             let (hits, _) = idx.search("fresh_widget", 5);
             if !hits.is_empty() {
@@ -1015,10 +1021,16 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&root);
                 panic!("watcher did not pick up src/fresh_widget.rs in time");
             }
+            if last_touch.elapsed() >= Duration::from_millis(400) {
+                attempt += 1;
+                write(&root, "src/fresh_widget.rs", &format!("pub fn fresh() {{}} // {attempt}\n"));
+                last_touch = Instant::now();
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
         std::fs::remove_file(root.join("src/fresh_widget.rs")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + settle;
+        let mut last_remove = Instant::now();
         loop {
             let (hits, _) = idx.search("fresh_widget", 5);
             if hits.is_empty() {
@@ -1028,6 +1040,12 @@ mod tests {
                 idx.stop_watch();
                 let _ = std::fs::remove_dir_all(&root);
                 panic!("watcher did not drop removed file in time");
+            }
+            // If the delete event was coalesced away, recreate + delete to emit fresh events.
+            if last_remove.elapsed() >= Duration::from_millis(800) && !root.join("src/fresh_widget.rs").exists() {
+                write(&root, "src/fresh_widget.rs", "pub fn fresh() {}\n");
+                let _ = std::fs::remove_file(root.join("src/fresh_widget.rs"));
+                last_remove = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(50));
         }

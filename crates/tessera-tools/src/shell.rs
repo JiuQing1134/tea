@@ -910,7 +910,10 @@ mod tests {
     #[tokio::test]
     async fn background_job_output_wait_list_and_redaction() {
         let ctx = bg_dir("basic");
-        let jid = bg(&ctx, "s1", "echo bg-done & echo token=sk-abcdef0123456789ABCDEF", json!({})).await;
+        // `cmd` uses `&` as a sequential separator while POSIX sh backgrounds it (the
+        // background echo could be cut off when the shell exits); use `;` on Unix.
+        let cmd = if cfg!(windows) { "echo bg-done & echo token=sk-abcdef0123456789ABCDEF" } else { "echo bg-done; echo token=sk-abcdef0123456789ABCDEF" };
+        let jid = bg(&ctx, "s1", cmd, json!({})).await;
         assert!(jid.starts_with("job_"), "{jid}");
         let r = job(&ctx, "j1", json!({"action": "wait", "id": jid, "timeout_ms": 8000})).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
