@@ -1679,10 +1679,8 @@ impl NativeApp {
         if self.state.connection != Connection::Connected || self.state.is_busy() || self.awaiting_turn_start || self.connecting || self.rpc.is_none() {
             return false;
         }
-        if self.pending_compact {
-            if self.compact_context() {
-                self.pending_compact = false;
-            }
+        if self.pending_compact && self.compact_context() {
+            self.pending_compact = false;
         }
         let Some(text) = self.queued_prompts.first().cloned() else { return false };
         self.auto_continues_used = 0;

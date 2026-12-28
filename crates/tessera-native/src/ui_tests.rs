@@ -648,7 +648,9 @@ fn headless_ui_flow() {
     h.app.pending.insert("c-race".into(), crate::app::Pending::Prompt { text: "retry me".into(), auto: false });
     h.app.awaiting_turn_start = true;
     h.app.handle_msg(
-        crate::rpc::UiMsg::Record(serde_json::json!({"type": "response", "id": "c-race", "command": "prompt", "success": false, "error": "turn already running"})),
+        crate::rpc::UiMsg::Record(
+            serde_json::json!({"type": "response", "id": "c-race", "command": "prompt", "success": false, "error": "turn already running"}),
+        ),
         &h.ctx,
     );
     assert_eq!(h.app.queued_prompts, vec!["retry me".to_string()], "a rejected prompt returns to the head of the queue");

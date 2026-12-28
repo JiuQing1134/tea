@@ -81,7 +81,7 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - 不含内嵌终端；`Run → Open external terminal` 会启动系统终端，不再占用主界面空间。
 - 标题栏搜索只有下拉结果（分组上限 文件 8 / 符号 5 / 内容 5 / 会话 3），没有独立的结果分页；Quick Open 已并入该搜索框。
 - 左侧活动栏放 6 个左侧视图（Skills / Plugins / Files / Source Control / Items / Memory），设置齿轮固定在活动栏底部；设置中心包含外观与语言、模型与 API、提示词、Skills、Plugins、Agent & session、Workspace trust、Host, balance & session 共 8 页（新会话设置 / 信任 / Host 的小对话框仍可从菜单快捷打开）。
-- 聊天队列与自动续跑在桌面客户端侧实现（sidecar 的 `prompt` 仍一次只接受一个回合）；手动压缩在运行中会延迟到回合结束执行。推理强度映射为 Anthropic `thinking.budget_tokens` / OpenAI-compatible `reasoning_effort`（`off` 分别为 disabled / `"none"`），其实际效果取决于上游模型/中转是否支持。
+- 聊天队列与自动续跑在桌面客户端侧实现（sidecar 的 `prompt` 仍一次只接受一个回合）；手动压缩在运行中会延迟到回合结束执行。若 sidecar 在 `turn/ended` 之后仍在收尾（turn-end hooks），紧随其后的 prompt/compact 可能收到 `turn already running`：客户端把消息放回队首并在 300ms 后自动重试。推理强度映射为 Anthropic `thinking.budget_tokens` / OpenAI-compatible `reasoning_effort`（`off` 分别为 disabled / `"none"`），其实际效果取决于上游模型/中转是否支持。
 - 侧边栏内容区使用 solid 滚动条（占 10px 槽，静止时几乎不可见）；窄窗口使用抽屉，避免压缩聊天与编辑区。
 - Linux / macOS 未经真机验证（字体回退、圆角与交通灯布局仅按平台分支实现）。
 - 恢复草稿只覆盖手动编辑器内容；截断文件与 Office 只读预览不会写入草稿。清理 taint 只在没有活动回合时允许。
