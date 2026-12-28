@@ -976,9 +976,11 @@ mod tests {
             return;
         }
         let ctx = bg_dir("ps_console");
-        let cmd = "powershell -NoProfile -Command \"Write-Output 中文测试\"";
+        // `-NonInteractive` avoids a prompt wait on fresh CI runners, and the first
+        // PowerShell launch there can take well over 30 s (AMSI/Defender scan).
+        let cmd = "powershell -NoLogo -NoProfile -NonInteractive -Command \"Write-Output 中文测试\"";
         let jid = bg(&ctx, "s1", cmd, json!({})).await;
-        let r = job(&ctx, "j1", json!({"action": "wait", "id": jid, "timeout_ms": 30000})).await;
+        let r = job(&ctx, "j1", json!({"action": "wait", "id": jid, "timeout_ms": 90000})).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.contains("中文测试"), "PowerShell background output was not decoded: {:?}", r.preview);
         assert!(!r.preview.contains('\u{FFFD}'), "unexpected replacement chars: {:?}", r.preview);
