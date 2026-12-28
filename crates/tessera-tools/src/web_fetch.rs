@@ -96,10 +96,7 @@ fn ipv6_is_private(v6: std::net::Ipv6Addr) -> bool {
         }
     }
     // 64:ff9b::/96 NAT64 can embed a private IPv4; treat the prefix as private.
-    if seg[0] == 0x0064 && seg[1] == 0xff9b {
-        return true;
-    }
-    false
+    seg[0] == 0x0064 && seg[1] == 0xff9b
 }
 
 fn host_is_private(host: &str) -> bool {

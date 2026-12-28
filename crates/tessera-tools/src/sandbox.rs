@@ -202,7 +202,7 @@ pub fn landlock_supported() -> bool {
 pub fn landlock_restrict_fs(workspace: &std::path::Path) -> std::io::Result<()> {
     use landlock::{path_beneath_rules, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, ABI};
     fn io_err(e: impl std::fmt::Display) -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+        std::io::Error::other(e.to_string())
     }
     let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let abi = ABI::V3;

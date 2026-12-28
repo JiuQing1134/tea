@@ -510,10 +510,7 @@ fn is_simple_shell_command(command: &str) -> bool {
         return false;
     }
     let first = command.split_whitespace().next().unwrap_or("");
-    if first.is_empty() || first.contains('=') {
-        return false;
-    }
-    true
+    !first.is_empty() && !first.contains('=')
 }
 
 /// Minimal quote-aware whitespace tokenizer for an already-validated simple
