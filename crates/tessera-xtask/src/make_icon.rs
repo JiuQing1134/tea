@@ -1,7 +1,8 @@
-//! Generates the Tessera application icon: a green rounded tile with the hand-lettered
-//! (script font) English word "Tea". Writes `crates/tessera-native/icons/{icon.png,
-//! icon-128.png, icon-32.png, icon.ico}` — the same icon used by the window, exe resource,
-//! installer, uninstaller and the in-app brand mark.
+//! Generates the Tessera application icon: a green full-bleed square tile (opaque, no
+//! transparent corners, clean gradient with no border ring) and the hand-lettered (script
+//! font) English word "Tea". Writes `crates/tessera-native/icons/{icon.png, icon-128.png,
+//! icon-32.png, icon.ico}` — the same icon used by the window, exe resource, installer,
+//! uninstaller and the in-app brand mark.
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,6 @@ const FONT_CANDIDATES: &[&str] = &[
 // Green palette (matches theme.rs brand_* tokens for the default light theme).
 const BG_TOP: [u8; 3] = [0xea, 0xf8, 0xed];
 const BG_BOTTOM: [u8; 3] = [0x9f, 0xd9, 0xb2];
-const BORDER: [u8; 3] = [0x3f, 0x8f, 0x5c];
 const INK: [u8; 3] = [0x14, 0x53, 0x2d];
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -59,45 +59,29 @@ fn blend(dst: &mut [u8], idx: usize, color: [u8; 3], alpha: f32) {
     dst[idx + 3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-/// Signed distance to a rounded rectangle centred at the origin with half-size `half`
-/// and corner radius `r` (negative inside).
-fn sd_round_rect(px: f32, py: f32, half: f32, r: f32) -> f32 {
-    let qx = px.abs() - (half - r);
-    let qy = py.abs() - (half - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
+/// Paint the icon background as a **full-bleed opaque square** (256×256, alpha = 255
+/// everywhere) with a clean vertical green gradient and **no border ring**. The old
+/// rounded tile sat on a transparent background: at small icon sizes the transparent
+/// corners were averaged with their black RGB by the downscaler, producing a dark
+/// translucent fringe behind the four corners ("black stuff behind the corners") and a
+/// silhouette that no longer looked square. A thin inner border ring was also tried, but
+/// after downscaling to 16–48 px it aliased into a broken/dotted line, so the tile is now
+/// just the clean gradient square (the script "Tea" word sits on top).
 fn draw_tile(buf: &mut [u8]) {
-    let half = SIZE as f32 / 2.0;
-    let inset = 6.0f32;
-    let hh = half - inset; // half-size of the rounded tile
-    let radius = 54.0f32;
-    let border_w = 5.0f32;
+    let inv = 1.0 / (SIZE as f32 - 1.0);
     for y in 0..SIZE {
+        let t = (y as f32 * inv).clamp(0.0, 1.0);
+        let col = [
+            lerp(BG_TOP[0] as f32, BG_BOTTOM[0] as f32, t).round().clamp(0.0, 255.0) as u8,
+            lerp(BG_TOP[1] as f32, BG_BOTTOM[1] as f32, t).round().clamp(0.0, 255.0) as u8,
+            lerp(BG_TOP[2] as f32, BG_BOTTOM[2] as f32, t).round().clamp(0.0, 255.0) as u8,
+        ];
         for x in 0..SIZE {
-            let px = x as f32 + 0.5 - half;
-            let py = y as f32 + 0.5 - half;
-            let d = sd_round_rect(px, py, hh, radius);
             let idx = (y * SIZE + x) * 4;
-            // tile body (1px anti-aliased edge)
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let t = ((y as f32) / SIZE as f32).clamp(0.0, 1.0);
-                let col = [
-                    lerp(BG_TOP[0] as f32, BG_BOTTOM[0] as f32, t),
-                    lerp(BG_TOP[1] as f32, BG_BOTTOM[1] as f32, t),
-                    lerp(BG_TOP[2] as f32, BG_BOTTOM[2] as f32, t),
-                ];
-                blend(buf, idx, [col[0].round() as u8, col[1].round() as u8, col[2].round() as u8], cov);
-                // border ring: inside the edge, width border_w
-                let ring = (d + border_w).clamp(0.0, 1.0); // 0 at the inner edge of the ring, 1 outside
-                let border_alpha = cov * ring;
-                if border_alpha > 0.0 {
-                    blend(buf, idx, BORDER, border_alpha * 0.9);
-                }
-            }
+            buf[idx] = col[0];
+            buf[idx + 1] = col[1];
+            buf[idx + 2] = col[2];
+            buf[idx + 3] = 255;
         }
     }
 }
@@ -163,25 +147,58 @@ fn draw_text(buf: &mut [u8], font: &FontVec, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Box-filter downscale of the 256×256 RGBA buffer to `size`×`size`.
+/// Area-average downscale of the 256×256 RGBA buffer to any `size`×`size` (exact
+/// fractional pixel coverage + premultiplied alpha). The previous integer box filter was
+/// only correct for power-of-two targets: for 48 px it sampled only a 240×240 corner of
+/// the image (256 / 48 = 5), cropping the right/bottom edges and breaking the square shape;
+/// averaging non-premultiplied RGBA also darkened transparent edges toward black.
 fn downscale(src: &[u8], size: usize) -> Vec<u8> {
     let mut out = vec![0u8; size * size * 4];
-    let factor = SIZE / size;
-    let area = (factor * factor) as f32;
+    if size == 0 {
+        return out;
+    }
+    let scale = SIZE as f64 / size as f64; // source pixels per destination pixel
     for y in 0..size {
+        let y0 = y as f64 * scale;
+        let y1 = (y + 1) as f64 * scale;
+        let sy0 = y0.floor() as usize;
+        let sy1 = (y1.ceil() as usize).min(SIZE);
         for x in 0..size {
-            let mut acc = [0f32; 4];
-            for dy in 0..factor {
-                for dx in 0..factor {
-                    let si = ((y * factor + dy) * SIZE + (x * factor + dx)) * 4;
-                    for c in 0..4 {
-                        acc[c] += src[si + c] as f32;
+            let x0 = x as f64 * scale;
+            let x1 = (x + 1) as f64 * scale;
+            let sx0 = x0.floor() as usize;
+            let sx1 = (x1.ceil() as usize).min(SIZE);
+            let mut acc = [0f64; 4];
+            let mut wsum = 0f64;
+            for sy in sy0..sy1 {
+                let wy = ((sy + 1) as f64).min(y1) - (sy as f64).max(y0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for sx in sx0..sx1 {
+                    let wx = ((sx + 1) as f64).min(x1) - (sx as f64).max(x0);
+                    if wx <= 0.0 {
+                        continue;
                     }
+                    let w = wx * wy;
+                    let si = (sy * SIZE + sx) * 4;
+                    let a = src[si + 3] as f64 / 255.0;
+                    for c in 0..3 {
+                        acc[c] += src[si + c] as f64 * a * w;
+                    }
+                    acc[3] += a * w;
+                    wsum += w;
                 }
             }
             let di = (y * size + x) * 4;
-            for c in 0..4 {
-                out[di + c] = (acc[c] / area).round().clamp(0.0, 255.0) as u8;
+            if wsum > 0.0 {
+                let alpha = acc[3] / wsum;
+                if alpha > 0.0 {
+                    for c in 0..3 {
+                        out[di + c] = ((acc[c] / wsum) / alpha).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                out[di + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -253,4 +270,59 @@ pub fn run() -> Result<(), String> {
     write_ico(&dir.join("icon.ico"), &ico_images)?;
     println!("icons written to {} (icon.png 256, icon-128.png, icon-32.png, icon.ico [256,128,64,48,32,16])", dir.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_is_full_bleed_opaque_square() {
+        let mut buf = vec![0u8; SIZE * SIZE * 4];
+        draw_tile(&mut buf);
+        assert!(buf.chunks_exact(4).all(|p| p[3] == 255), "the icon must be fully opaque (no transparent corners)");
+        let px = |x: usize, y: usize| {
+            let i = (y * SIZE + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        assert_eq!(px(0, 0), [BG_TOP[0], BG_TOP[1], BG_TOP[2], 255], "top-left corner is the opaque top gradient colour");
+        assert_eq!(px(SIZE - 1, 0), [BG_TOP[0], BG_TOP[1], BG_TOP[2], 255]);
+        assert_eq!(px(0, SIZE - 1), [BG_BOTTOM[0], BG_BOTTOM[1], BG_BOTTOM[2], 255], "bottom corners are the bottom gradient colour");
+        assert_eq!(px(SIZE - 1, SIZE - 1), [BG_BOTTOM[0], BG_BOTTOM[1], BG_BOTTOM[2], 255]);
+        assert!(px(SIZE / 2, 0)[1] > 200, "top edge is green tile colour, not a dark fringe: {:?}", px(SIZE / 2, 0));
+        // Clean gradient only: every pixel in a row is identical (no border ring that could
+        // alias into a dotted/broken line at small icon sizes).
+        for y in 0..SIZE {
+            let first = px(0, y);
+            assert!((0..SIZE).all(|x| px(x, y) == first), "row {y} must be a uniform gradient colour: {:?} vs {:?}", px(SIZE / 2, y), first);
+        }
+    }
+
+    #[test]
+    fn downscale_keeps_every_size_a_symmetric_opaque_square() {
+        let mut buf = vec![0u8; SIZE * SIZE * 4];
+        draw_tile(&mut buf);
+        for size in [128usize, 64, 48, 32, 16] {
+            let out = downscale(&buf, size);
+            assert_eq!(out.len(), size * size * 4);
+            assert!(out.chunks_exact(4).all(|p| p[3] == 255), "size {size}: fully opaque");
+            let px = |x: usize, y: usize| {
+                let i = (y * size + x) * 4;
+                [out[i], out[i + 1], out[i + 2]]
+            };
+            let tl = px(0, 0);
+            let tr = px(size - 1, 0);
+            let bl = px(0, size - 1);
+            let br = px(size - 1, size - 1);
+            assert_eq!(tl, tr, "size {size}: top corners match (no horizontal crop/stretch)");
+            assert_eq!(bl, br, "size {size}: bottom corners match (no horizontal crop/stretch)");
+            assert!(tl[1] > 200 && bl[1] > 120, "size {size}: corners keep the green gradient, never black: {tl:?} {bl:?}");
+        }
+        // 48 is not a divisor of 256: the old integer box filter cropped 16 px of the source.
+        let out = downscale(&buf, 48);
+        let top_left = [out[0], out[1], out[2]];
+        let i = 47 * 4;
+        let top_right = [out[i], out[i + 1], out[i + 2]];
+        assert_eq!(top_left, top_right, "48px row is left/right symmetric");
+    }
 }

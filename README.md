@@ -110,7 +110,7 @@ cargo run -p tessera-cli -- balance --provider deepseek
 ### 环境要求
 
 - **Rust**：仓库不再内置任何机器相关的工具链/路径配置——`.cargo/config.toml` 只保留可移植的 `xtask` 别名，仓库也没有 `rust-toolchain.toml` 钉死版本；任何装了 stable Rust（MSVC 或 GNU 工具链）的机器都可直接 `cargo build` / `cargo test` / `cargo xtask`。
-  - **Windows GNU 逃生门（作者本机，不在仓库里）**：没有 MSVC Build Tools 的 Windows 机器把机器相关设置放进用户级 `$CARGO_HOME/config.toml`（例如 `[build] target-dir = "C:/tessera-target"`、`rustflags = ["--sysroot=C:/rust-gnu", "-L", "C:/rust-dlltool/winapi-libs"]`、`[env] CC_x86_64_pc_windows_gnu` / `AR_x86_64_pc_windows_gnu` 指向 zig 包装器），并用 `rustup override set 1.99.1-x86_64-pc-windows-gnu` 为仓库目录指定 GNU 工具链、把 `C:/rust-dlltool` 与 `C:/rust-gnu/bin` 加入 `PATH`（`dlltool.exe` 链接时需要用）。这些改动只影响本机用户配置，不影响仓库可移植性。
+  - **Windows GNU 逃生门（作者本机，不在仓库里）**：没有 MSVC Build Tools 的 Windows 机器把机器相关设置放进用户级 `$CARGO_HOME/config.toml`（例如 `[build] target-dir = "E:/tessera-build/target"`、`rustflags = ["--sysroot=C:/rust-gnu", "-L", "C:/rust-dlltool/winapi-libs"]`、`[env] CC_x86_64_pc_windows_gnu` / `AR_x86_64_pc_windows_gnu` 指向 zig 包装器），并用 `rustup override set 1.99.1-x86_64-pc-windows-gnu` 为仓库目录指定 GNU 工具链、把 `C:/rust-dlltool` 与 `C:/rust-gnu/bin` 加入 `PATH`（`dlltool.exe` 链接时需要用）。这些改动只影响本机用户配置，不影响仓库可移植性。**本机规则（C12）**：编译放在 E 盘（源码副本 `E:\tessera-build\src` + 用户级 `target-dir = E:/tessera-build/target`），编译完成后的可执行文件与安装包复制到 D 盘（仓库 `release/`、`D:\Applications\Tessera`）。
 - **Python 3**（仅 `tessera ab` 的 Python 任务目标需要 `python` 在 PATH；构建、测试、打包、发布工具全部是 Rust）。
 - **不再需要 Node.js / WebView2**：桌面端是纯 Rust 原生应用（eframe / egui + glow / OpenGL）。运行需要可用的 OpenGL 驱动与系统字体（Windows 微软雅黑 + Malgun Gothic + Segoe Script；macOS PingFang + AppleSDGothicNeo；Linux Noto CJK —— 启动时探测系统字体文件，缺失时退回 egui 内置字体）。
 - 仓库里**没有 shell / PowerShell / Python 脚本**：开发者与 CI 任务全部由 `cargo xtask`（`crates/tessera-xtask`）提供（`.cargo/config.toml` 已配置 `xtask` 别名）。Windows GNU 工具链需要的 `dlltool` 等目录由 xtask 自动加入子进程 PATH。
@@ -118,14 +118,14 @@ cargo run -p tessera-cli -- balance --provider deepseek
 ### 快速构建（TL;DR）
 
 ```bash
-cargo build --release -p tessera-cli          # -> C:/tessera-target/release/tessera.exe
-cargo build --release -p tessera-native       # -> C:/tessera-target/release/tessera-native.exe
+cargo build --release -p tessera-cli          # -> E:/tessera-build/target/release/tessera.exe
+cargo build --release -p tessera-native       # -> E:/tessera-build/target/release/tessera-native.exe
 cargo xtask package-installer                 # 生成 release/Tessera_0.1.0_x64-setup.exe + SHA256SUMS.txt（需 NSIS makensis）
 cargo xtask release-check                     # 一键离线门禁：workspace 测试 / eval / CLI 冒烟 / 原生 UI 测试
 cargo xtask weak-proxy 11435                  # 弱模型工具调用格式修复代理（A/B 用）
 
 # 运行原生桌面端（sidecar 解析顺序：TESSERA_BIN > 可执行文件同目录 > target/{debug,release} > PATH）
-TESSERA_BIN=C:/tessera-target/release/tessera.exe C:/tessera-target/release/tessera-native.exe
+TESSERA_BIN=E:/tessera-build/target/release/tessera.exe E:/tessera-build/target/release/tessera-native.exe
 ```
 
 ### 1. 构建 CLI / Rust workspace
@@ -149,7 +149,7 @@ cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术�
 - `tessera-native` 通过 `tessera-host` 复用桌面宿主能力（工作区文件读写、`tessera rpc` 参数构建、服务商档案、Office 预览）。
 - 无头 UI 测试（`ui_tests.rs`）用合成的 egui 事件驱动真实 `ui::draw`，覆盖菜单、范围搜索与 Esc 优先级、六项活动栏视图、侧边栏/历史、设置、编辑器保存与冲突/草稿恢复、Composer、独立 Debug 窗口、Items/Activity 对话框及最小宽度抽屉，**不移动系统鼠标、不抢焦点**；`debug.rs` 单元测试用 `tessera-fake-dap` 跑通启动 → 命中断点 → 帧 / Locals / Watch → Evaluate → 单步 → 实时断点同步 → 终止。
 - 运行数据：主题 / 语言 / 面板宽度 / 最近工作区 / 服务商状态保存在 `<配置目录>/native-ui.json`；服务商档案在 `<配置目录>/providers.json`（与 CLI 共用配置目录，可用 `TESSERA_CONFIG_DIR` 覆盖）。
-- 图标：绿色圆角瓦片 + 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成，exe 资源 / 窗口 / 安装器 / 界面品牌瓦片共用。安装器升级时会清理旧 Tauri 版留下的 `tessera-desktop.exe` / `WebView2Loader.dll` / 旧开始菜单快捷方式，并（重新）创建指向 `tessera-native.exe` 与 `tessera.ico` 的桌面与开始菜单快捷方式——从旧版升级后桌面图标即变为绿色 Tea。安装器界面本身也做了绿色主题美化（mint 头部条 + 手写 Tea 品牌位图、渐变欢迎/完成侧栏、本地化欢迎/完成文案、完成页「立即运行 Tessera」+ 仓库链接、HiDPI 清单）；位图由 `cargo xtask make-installer-art` 用 Rust 生成。
+- 图标：绿色全幅不透明正方形渐变瓦片（纯净纵向渐变、无边框环、无透明角）+ 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成，exe 资源 / 窗口 / 安装器 / 界面品牌瓦片共用。安装器升级时会清理旧 Tauri 版留下的 `tessera-desktop.exe` / `WebView2Loader.dll` / 旧开始菜单快捷方式，并（重新）创建指向 `tessera-native.exe` 与 `tessera.ico` 的桌面与开始菜单快捷方式——从旧版升级后桌面图标即变为绿色 Tea。安装器界面本身也做了绿色主题美化（mint 头部条 + 手写 Tea 品牌位图、渐变欢迎/完成侧栏、本地化欢迎/完成文案、完成页「立即运行 Tessera」+ 仓库链接、HiDPI 清单）；位图由 `cargo xtask make-installer-art` 用 Rust 生成。
 
 ## 项目结构
 

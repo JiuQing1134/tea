@@ -44,12 +44,12 @@ Tessera 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（Op
 - **窗口放置**：Windows 下用 `SystemParametersInfoW(SPI_GETWORKAREA)` 取工作区（不含任务栏），按 DPI 换算后取 86% 尺寸并居中；其它平台回退到 eframe 居中。窗口不置顶、不改变 Z 序、不锁定鼠标。
 - **启动不闪黑框**：eframe 先以隐藏窗口创建并渲染首帧，再显示窗口。
 - **圆角**：Windows 11 通过 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, ROUND)` 请求系统圆角；macOS 用系统装饰窗口；Windows 10 / 其它 Linux 窗口管理器下为直角。
-- **图标**：`icons/icon.ico`（exe 资源）、`icons/icon-128.png`（窗口 / 任务栏）、`icons/icon.png`（256px）与界面品牌瓦片统一为绿色系手写体 "Tea"。由 `cargo xtask make-icon` 生成。
+- **图标**：`icons/icon.ico`（exe 资源，含 256/128/64/48/32/16）、`icons/icon-128.png`（窗口 / 任务栏）、`icons/icon.png`（256px）为**全幅不透明正方形**绿色渐变瓦片（alpha 全 255、纯净渐变无边框环、手写体 "Tea"，任意尺寸用面积重采样生成、无透明角/黑边/虚线环），界面内品牌瓦片仍由 egui 自绘圆角瓦片。由 `cargo xtask make-icon` 生成。
 
 ## 构建与测试
 
 ```bash
-cargo build --release -p tessera-native     # 产物在 C:/tessera-target/release/tessera-native.exe（约 25 MB）
+cargo build --release -p tessera-native     # 产物在 E:/tessera-build/target/release/tessera-native.exe（按规则 C12 在 E 盘编译，复制到 D 盘）（约 25 MB）
 cargo test -p tessera-native                # 39 个用例
 cargo xtask make-icon                       # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 cargo xtask release-check                   # 全量门禁（含本 crate 测试）
