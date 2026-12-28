@@ -508,6 +508,20 @@ pub(crate) fn debug_shortcut(app: &mut NativeApp, f5: bool, stop: bool, next: bo
     }
 }
 
+/// Pointer position while the widget `handle_id` is being dragged (egui computes the drag
+/// state at the start of the frame). Splitter drags read this BEFORE laying out the frame
+/// so the boundary follows the cursor 1:1 in the same frame, instead of applying a
+/// one-frame-late `drag_delta` after the old layout has already been drawn. Also keeps
+/// repainting at display rate while the drag is active so fast mouse moves stay in sync.
+pub(crate) fn dragging_pointer(ctx: &egui::Context, handle_id: egui::Id) -> Option<egui::Pos2> {
+    if ctx.is_being_dragged(handle_id) {
+        ctx.request_repaint();
+        ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()))
+    } else {
+        None
+    }
+}
+
 /// Ctrl+Shift+M / Run → Problems…: toggle the Problems dialog.
 pub fn toggle_problems(app: &mut NativeApp) {
     use crate::app::{ActivityTab, Dialog};
@@ -535,28 +549,35 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
         sidebar::draw_rail(app, ui, rail_rect, ctx);
     });
 
-    let side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - rail_w - 380.0).max(184.0)) } else { 0.0 };
+    let side_max = 360.0_f32.min((avail - rail_w - 380.0).max(184.0)).max(184.0);
+    let mut side_w = if app.sidebar_open { app.side_w.clamp(184.0, 360.0).min((avail - rail_w - 380.0).max(184.0)) } else { 0.0 };
     let mut main_left = body.min.x + rail_w;
     let main_right = body.max.x;
+    let side_resize_id = egui::Id::new("tessera-resize-side");
 
     if !narrow {
         if app.sidebar_open && side_w > 0.0 {
+            // Track the pointer 1:1 before laying out the sidebar and main column, so the
+            // divider is drawn at the cursor position in the same frame (no drag_delta lag).
+            if let Some(p) = dragging_pointer(ctx, side_resize_id) {
+                side_w = (p.x - main_left).clamp(184.0, side_max);
+                app.side_w = side_w;
+            }
             let side_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_left + side_w, body.max.y));
             ui.scope_builder(UiBuilder::new().max_rect(side_rect), |ui| {
                 sidebar::draw(app, ui, side_rect, ctx);
             });
             let rz = Rect::from_min_max(pos2(main_left + side_w - 3.0, body.min.y), pos2(main_left + side_w + 3.0, body.max.y));
-            let resp = ui.interact(rz, ui.id().with("rs-side"), Sense::click_and_drag());
+            let resp = ui.interact(rz, side_resize_id, Sense::click_and_drag());
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(CursorIcon::ResizeColumn);
                 let pal = app.theme.palette();
                 ui.painter().rect_filled(Rect::from_min_max(pos2(rz.center().x - 0.5, rz.top()), pos2(rz.center().x + 0.5, rz.bottom())), 0, pal.primary);
             }
-            if resp.dragged() {
-                app.side_w = (app.side_w + resp.drag_delta().x).clamp(184.0, 360.0);
-            }
             if resp.double_clicked() {
-                app.side_w = 240.0;
+                side_w = 240.0_f32.clamp(184.0, side_max);
+                app.side_w = side_w;
+                app.save_settings();
             }
             if resp.drag_stopped() {
                 app.save_settings();

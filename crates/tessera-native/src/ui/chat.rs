@@ -236,7 +236,14 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     // input card (double-click resets). Clamped so the timeline always keeps some room.
     let default_h = 134.0_f32;
     let max_h = ((rect.height() * 0.68).max(90.0)).min((rect.height() - 100.0).max(90.0));
-    let composer_h = app.settings.composer_h.unwrap_or(default_h).clamp(90.0, max_h.max(90.0));
+    let composer_resize_id = egui::Id::new("tessera-resize-composer");
+    let mut composer_h = app.settings.composer_h.unwrap_or(default_h).clamp(90.0, max_h.max(90.0));
+    // Track the pointer 1:1 before laying out, so the boundary follows the cursor in the
+    // same frame (no one-frame drag_delta lag).
+    if let Some(p) = crate::ui::dragging_pointer(ctx, composer_resize_id) {
+        composer_h = (rect.bottom() - p.y).clamp(90.0, max_h.max(90.0));
+        app.settings.composer_h = Some(composer_h);
+    }
     let queue_h = if app.queued_prompts.is_empty() { 0.0 } else { 34.0 };
     let msgs_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - composer_h - queue_h));
     let empty = app.state.items.is_empty() && app.state.stream.is_empty() && app.state.plan.is_none();
@@ -265,7 +272,6 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         });
     }
     // Queued messages strip sits between the timeline and the composer.
-    let mut composer_h = composer_h;
     if queue_h > 0.0 {
         let strip = Rect::from_min_max(
             pos2(rect.left() + 22.0, rect.bottom() - composer_h - queue_h + 2.0),
@@ -276,14 +282,10 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     // Drag handle on the message/composer boundary: drag up to grow the input area.
     let boundary_y = rect.bottom() - composer_h;
     let handle = Rect::from_min_max(pos2(rect.left() + 30.0, boundary_y - 4.0), pos2(rect.right() - 30.0, boundary_y + 4.0));
-    let hresp = ui.interact(handle, ui.id().with("composer-resize"), Sense::click_and_drag());
+    let hresp = ui.interact(handle, composer_resize_id, Sense::click_and_drag());
     if hresp.hovered() || hresp.dragged() {
         ctx.set_cursor_icon(CursorIcon::ResizeVertical);
         ui.painter().rect_filled(Rect::from_min_max(pos2(handle.left() + 8.0, boundary_y - 0.5), pos2(handle.right() - 8.0, boundary_y + 0.5)), 0, pal.primary);
-    }
-    if hresp.dragged() {
-        composer_h = (composer_h - hresp.drag_delta().y).clamp(90.0, max_h.max(90.0));
-        app.settings.composer_h = Some(composer_h);
     }
     if hresp.double_clicked() {
         app.settings.composer_h = None;

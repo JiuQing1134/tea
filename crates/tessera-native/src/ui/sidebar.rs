@@ -235,7 +235,16 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         let h = content_rect.height();
         let max_chats = (h - 100.0).max(bar_h);
         let default_chats = (h * 0.30).clamp(96.0, 170.0).min(max_chats);
-        let chats_h = if collapsed { bar_h } else { app.settings.sessions_h.unwrap_or(default_chats).clamp(60.0_f32.min(max_chats), max_chats) };
+        let chats_resize_id = egui::Id::new("tessera-resize-chats");
+        let mut chats_h = if collapsed { bar_h } else { app.settings.sessions_h.unwrap_or(default_chats).clamp(60.0_f32.min(max_chats), max_chats) };
+        // Track the pointer 1:1 before laying out, so the seam and both panes follow the
+        // cursor in the same frame (no one-frame drag_delta lag).
+        if !collapsed {
+            if let Some(p) = crate::ui::dragging_pointer(ctx, chats_resize_id) {
+                chats_h = (content_rect.bottom() - p.y).clamp(60.0_f32.min(max_chats), max_chats);
+                app.settings.sessions_h = Some(chats_h);
+            }
+        }
         let chats_rect = Rect::from_min_max(pos2(content_rect.left(), content_rect.bottom() - chats_h), content_rect.max);
         let tool_rect = Rect::from_min_max(content_rect.min, pos2(content_rect.right(), chats_rect.top() - 1.0));
         ui.scope_builder(UiBuilder::new().max_rect(tool_rect), |ui| {
@@ -272,7 +281,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         if !collapsed {
             let seam_y = chats_rect.top();
             let handle = Rect::from_min_max(pos2(content_rect.left(), seam_y - 4.0), pos2(content_rect.right(), seam_y + 4.0));
-            let resp = ui.interact(handle, ui.id().with("chats-resize"), Sense::click_and_drag());
+            let resp = ui.interact(handle, chats_resize_id, Sense::click_and_drag());
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(CursorIcon::ResizeVertical);
                 ui.painter().rect_filled(
@@ -280,10 +289,6 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                     0.0,
                     pal.primary,
                 );
-            }
-            if resp.dragged() {
-                let new_h = (chats_h - resp.drag_delta().y).clamp(60.0_f32.min(max_chats), max_chats);
-                app.settings.sessions_h = Some(new_h);
             }
             if resp.double_clicked() {
                 app.settings.sessions_h = None;

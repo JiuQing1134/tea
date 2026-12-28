@@ -49,18 +49,6 @@ impl Headless {
         self.step(vec![Event::Text(s.to_string())]);
         self.step(vec![]);
     }
-    /// Press at `from`, move to `to` while held, then release (synthetic pointer events,
-    /// never the OS mouse).
-    fn drag(&mut self, from: Pos2, to: Pos2) {
-        self.step(vec![Event::PointerMoved(from)]);
-        self.step(vec![]);
-        self.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
-        self.step(vec![]);
-        self.step(vec![Event::PointerMoved(to)]);
-        self.step(vec![]);
-        self.step(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-        self.step(vec![]);
-    }
     fn wait_for(&mut self, frames: usize, mut cond: impl FnMut(&NativeApp) -> bool) -> bool {
         for _ in 0..frames {
             std::thread::sleep(Duration::from_millis(15));
@@ -708,16 +696,30 @@ fn headless_ui_flow() {
     h.app.state.items.pop();
     h.step(vec![]);
 
-    // Drag the message/composer boundary to resize the input area.
+    // Drag the message/composer boundary to resize the input area — and verify that after
+    // EVERY mouse-move frame the stored height already matches the pointer (the update is
+    // applied before layout, so the boundary is drawn 1:1 under the cursor in the same
+    // frame; the old drag_delta version lagged one frame behind).
     h.app.sidebar_open = true;
     h.app.settings.composer_h = None;
     h.step(vec![]);
     h.step(vec![]);
     // Default composer 134 px tall → boundary y = 800 − 134 = 666 (main column x 286..1280).
-    h.drag(pos2(620.0, 666.0), pos2(620.0, 626.0));
+    let from = pos2(620.0, 666.0);
+    h.step(vec![Event::PointerMoved(from)]);
+    h.step(vec![]);
+    h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    for y in [654.0_f32, 642.0, 626.0, 618.0] {
+        h.step(vec![Event::PointerMoved(pos2(620.0, y))]);
+        let got = h.app.settings.composer_h.expect("composer height follows every drag frame");
+        let expected = 800.0 - y;
+        assert!((got - expected).abs() < 0.75, "composer boundary must track the pointer in the same frame: pointer y={y}, height={got}, expected={expected}");
+    }
+    h.step(vec![Event::PointerButton { pos: pos2(620.0, 618.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
     h.step(vec![]);
     let ch = h.app.settings.composer_h.expect("dragging the boundary stores a custom composer height");
-    assert!(ch > 150.0, "dragging the boundary up grows the composer: {ch}");
+    assert!((ch - 182.0).abs() < 0.75, "released composer height matches the last pointer position: {ch}");
     h.app.settings.composer_h = None;
     h.step(vec![]);
     h.step(vec![]);
@@ -728,17 +730,42 @@ fn headless_ui_flow() {
     h.step(vec![]);
     h.step(vec![]);
     // Content height 704 → default chats height clamp(211, 96, 170) = 170 → seam y = 786 − 170 = 616.
-    h.drag(pos2(150.0, 616.0), pos2(150.0, 576.0));
+    let from = pos2(150.0, 616.0);
+    h.step(vec![Event::PointerMoved(from)]);
+    h.step(vec![]);
+    h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    for y in [606.0_f32, 596.0, 584.0, 574.0] {
+        h.step(vec![Event::PointerMoved(pos2(150.0, y))]);
+        let got = h.app.settings.sessions_h.expect("history pane height follows every drag frame");
+        let expected = 786.0 - y;
+        assert!((got - expected).abs() < 0.75, "history seam must track the pointer in the same frame: pointer y={y}, height={got}, expected={expected}");
+    }
+    h.step(vec![Event::PointerButton { pos: pos2(150.0, 574.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
     h.step(vec![]);
     let sh = h.app.settings.sessions_h.expect("dragging the history seam stores a custom height");
-    assert!(sh > 190.0, "dragging the seam up grows the chat-history pane: {sh}");
+    assert!((sh - 212.0).abs() < 0.75, "released history-pane height matches the last pointer position: {sh}");
     h.app.settings.sessions_h = None;
     h.step(vec![]);
-    // The sidebar/main boundary still resizes the sidebar width by dragging.
+    // The sidebar/main boundary resizes the sidebar width by dragging, also per frame.
     h.app.side_w = 240.0;
-    h.drag(pos2(286.0, 400.0), pos2(326.0, 400.0));
+    let from = pos2(286.0, 400.0);
+    h.step(vec![Event::PointerMoved(from)]);
     h.step(vec![]);
-    assert!((h.app.side_w - 280.0).abs() < 1.5, "dragging the sidebar edge resizes the sidebar: {}", h.app.side_w);
+    h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    for x in [294.0_f32, 304.0, 318.0] {
+        h.step(vec![Event::PointerMoved(pos2(x, 400.0))]);
+        let expected = x - crate::ui::sidebar::RAIL_W;
+        assert!(
+            (h.app.side_w - expected).abs() < 1.0,
+            "sidebar edge must track the pointer in the same frame: pointer x={x}, side_w={}, expected={expected}",
+            h.app.side_w
+        );
+    }
+    h.step(vec![Event::PointerButton { pos: pos2(318.0, 400.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    assert!((h.app.side_w - 272.0).abs() < 1.0, "released sidebar width matches the last pointer position: {}", h.app.side_w);
     h.app.side_w = 240.0;
     h.app.save_settings();
     h.step(vec![]);
