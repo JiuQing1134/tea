@@ -102,6 +102,14 @@ impl Headless {
     }
 }
 
+/// X centre of the title-bar sidebar toggle on the 1280-px test window. macOS draws native
+/// traffic lights on the left and has no custom window controls on the right, so the
+/// toggle sits 132 px closer to the right edge than on Windows/Linux.
+fn titlebar_toggle_x() -> f32 {
+    let controls = if cfg!(target_os = "macos") { 0.0 } else { 3.0 * 44.0 };
+    1280.0 - controls - 8.0 - 15.0
+}
+
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "tessera_native_ui_{tag}_{}_{}",
@@ -139,10 +147,11 @@ fn headless_ui_flow() {
     assert!(h.app.dialog.is_none());
     assert!(h.app.menu_open.is_none());
 
-    // ---- title bar: only the sidebar toggle remains (x = right − 132 controls − 8 − 15) ----
-    h.click(1125.0, 17.5);
+    // ---- title bar: only the sidebar toggle remains (placement differs on macOS) ----
+    let toggle_x = titlebar_toggle_x();
+    h.click(toggle_x, 17.5);
     assert!(!h.app.sidebar_open, "titlebar sidebar toggle collapses the sidebar");
-    h.click(1125.0, 17.5);
+    h.click(toggle_x, 17.5);
     assert!(h.app.sidebar_open);
 
     // ---- left activity rail: 6 view icons + settings gear pinned at the bottom ----
@@ -633,9 +642,10 @@ fn headless_ui_flow() {
     assert!(!h.app.sidebar_open, "clicking the active view icon on the rail collapses the sidebar");
     h.click(rail_x, rail_cy(0));
     assert!(h.app.sidebar_open, "clicking the same rail icon again reopens the sidebar");
-    h.click(1125.0, 17.5); // titlebar PanelLeft toggle still collapses it too
+    let toggle_x = titlebar_toggle_x();
+    h.click(toggle_x, 17.5); // titlebar PanelLeft toggle still collapses it too
     assert!(!h.app.sidebar_open, "titlebar sidebar toggle collapses the sidebar");
-    h.click(1125.0, 17.5);
+    h.click(toggle_x, 17.5);
     assert!(h.app.sidebar_open);
 
     // ---- collapsible settings cards (persisted titles) ----

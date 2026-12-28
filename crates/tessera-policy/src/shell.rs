@@ -425,7 +425,7 @@ fn redirect_prefix(tok: &str) -> Option<(bool, Option<String>)> {
         (false, Some(r))
     };
     // `p` must be 0 or a valid single-digit fd prefix with no other chars.
-    if p > 0 && (p > 2 || !matches!(bytes[0], b'0' | b'1' | b'2')) {
+    if p > 0 && (p > 2 || !matches!(bytes[0], b'0'..=b'2')) {
         return None;
     }
     let rest = rest_opt.unwrap_or("");
