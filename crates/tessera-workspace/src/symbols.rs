@@ -934,6 +934,12 @@ mod inner;
 
     #[test]
     fn shared_index_watcher_picks_up_new_symbols() {
+        if cfg!(target_os = "macos") {
+            // Hosted macOS runners do not deliver FSEvents notifications to `notify`; the
+            // watcher path is covered on Windows/Linux and macOS reads use the 5 s TTL.
+            eprintln!("skipping symbol watcher test on macOS (FSEvents unavailable on hosted runners)");
+            return;
+        }
         let root = tmp("watch");
         write(&root, "src/a.rs", "pub fn alpha() {}\n");
         let idx = SharedSymbolIndex::with_ttl(&root, std::time::Duration::from_secs(3600));

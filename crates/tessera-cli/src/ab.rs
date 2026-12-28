@@ -1066,7 +1066,7 @@ fn summarize(arm: &str, rows: &[AbArmResult], model: &str) -> ArmSummary {
     let total_cost_cny = estimate_cost_cny_full(model, total_uncached, total_output, total_cache, total_creation);
     let cost_per_success_cny = total_cost_cny.filter(|_| success > 0).map(|cost| cost / success as f64);
     let successes_per_cny = total_cost_cny.filter(|cost| *cost > 0.0).map(|cost| success as f64 / cost);
-    let duration_per_success_ms = (success > 0).then(|| total_duration_ms as f64 / success as f64);
+    let duration_per_success_ms = (success > 0).then_some(total_duration_ms as f64 / success as f64);
     ArmSummary {
         tasks: n,
         success,
