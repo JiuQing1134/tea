@@ -105,7 +105,26 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
             "message/user" => {
                 flush_pending(&mut messages, &mut pending);
                 if let Some(content) = e.data.get("content").and_then(|v| v.as_str()) {
-                    messages.push(Message::user(content));
+                    let images: Vec<tessera_protocol::ImageRef> =
+                        e.data.get("images").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                    if images.is_empty() {
+                        messages.push(Message::user(content));
+                    } else {
+                        // Reconstruct the multimodal user message: text first, then each
+                        // attached image read back from its file (missing files become a
+                        // short text note so resumed history stays valid).
+                        let mut blocks: Vec<Block> = Vec::new();
+                        if !content.is_empty() {
+                            blocks.push(Block::text(content));
+                        }
+                        for img in &images {
+                            match Block::image_from_file(std::path::Path::new(&img.path)) {
+                                Ok(b) => blocks.push(b),
+                                Err(err) => blocks.push(Block::text(format!("[image unavailable: {err}]"))),
+                            }
+                        }
+                        messages.push(Message::user_blocks(blocks));
+                    }
                 }
             }
             "message/assistant" => {

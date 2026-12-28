@@ -88,6 +88,7 @@ pub enum Dialog {
     HostStatus,
     Problems,
     EventsOutput,
+    Sources,
 }
 
 impl Dialog {
@@ -98,6 +99,7 @@ impl Dialog {
             Dialog::HostStatus => "Host, balance & session",
             Dialog::Problems => "Problems",
             Dialog::EventsOutput => "Events & output",
+            Dialog::Sources => "Skill & plugin repositories",
         }
     }
 }
@@ -274,6 +276,40 @@ pub struct CatalogState {
     pub detail: Option<Value>,
 }
 
+/// A prompt queued client-side (sent while a turn is running / connecting, or
+/// kept for retry when the sidecar rejected it). Images travel with the prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub images: Vec<crate::images::PendingImage>,
+}
+
+impl QueuedPrompt {
+    /// RPC `prompt` command with optional image attachments.
+    pub fn command(&self) -> Value {
+        let mut v = json!({"type": "prompt", "text": self.text});
+        if !self.images.is_empty() {
+            let imgs: Vec<Value> = self.images.iter().map(|i| json!({"path": i.path, "media_type": i.media_type})).collect();
+            v["images"] = json!(imgs);
+        }
+        v
+    }
+}
+
+/// Connected skill / plugin repositories (sources) shown in the Sources dialog.
+#[derive(Default, Clone)]
+pub struct SourcesState {
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Connected sources (`SourceRecord` JSON).
+    pub list: Vec<Value>,
+    /// Built-in presets with their connected flag (`PresetInfo` JSON).
+    pub presets: Vec<Value>,
+    /// Free-form repository URL or local folder input.
+    pub add_input: String,
+}
+
 #[derive(Clone)]
 pub struct ProfileView {
     pub id: String,
@@ -394,6 +430,8 @@ pub enum Pending {
     Prompt {
         /// Prompt text, kept so a rejected request can be re-queued instead of lost.
         text: String,
+        /// Image attachments of the prompt (also re-queued on rejection).
+        images: Vec<crate::images::PendingImage>,
         /// True for the synthetic "continue after the step limit" prompt.
         auto: bool,
     },
@@ -469,7 +507,7 @@ pub struct NativeApp {
     pub next_req_id: u64,
     pub expecting_exit: bool,
     pub start_in_flight: u8,
-    pub pending_prompt: Option<String>,
+    pub pending_prompt: Option<QueuedPrompt>,
     pub pending_dispatch: Option<(String, Option<String>)>,
     /// Session history events loaded for this session (the newest window plus
     /// any older pages paged in). Kept separate from `state.events`, which is
@@ -544,7 +582,16 @@ pub struct NativeApp {
     pub awaiting_turn_start: bool,
     /// Messages submitted while a turn is running; sent automatically when it ends
     /// (or immediately with Esc when idle).
-    pub queued_prompts: Vec<String>,
+    pub queued_prompts: Vec<QueuedPrompt>,
+    /// Images attached to the next prompt (pasted from the clipboard or dropped
+    /// onto the window). Cleared when the prompt is accepted/queued.
+    pub pending_images: Vec<crate::images::PendingImage>,
+    /// Decoded textures for thumbnails, keyed by attachment path (composer + timeline).
+    pub image_textures: HashMap<String, egui::TextureHandle>,
+    /// Attachment paths whose texture could not be decoded (avoid retrying every frame).
+    pub image_texture_failed: HashSet<String>,
+    /// Connected repositories dialog state (Skills / Plugins views).
+    pub sources: SourcesState,
     /// A manual "Compact now" requested while a turn was running: runs on turn end.
     pub pending_compact: bool,
     /// When the last queued/deferred request was rejected with "turn already running"
@@ -693,6 +740,10 @@ impl NativeApp {
             composer_ime_active: false,
             awaiting_turn_start: false,
             queued_prompts: Vec::new(),
+            pending_images: Vec::new(),
+            image_textures: HashMap::new(),
+            image_texture_failed: HashSet::new(),
+            sources: SourcesState::default(),
             pending_compact: false,
             drain_retry_at: None,
             auto_continues_used: 0,
@@ -1623,16 +1674,138 @@ impl NativeApp {
         self.active_tab = "agent".into();
     }
 
+    // ------------------------------------------------------------------ image attachments
+
+    /// Save PNG bytes into the workspace attachment folder and add it to the composer's
+    /// pending images. Returns true when attached.
+    pub fn attach_image_png(&mut self, png: &[u8], width: u32, height: u32, ctx: &egui::Context) -> bool {
+        if self.pending_images.len() >= crate::images::MAX_PENDING_IMAGES {
+            self.state.toast("warn", tv("Up to {n} images per message.", &[("n", &crate::images::MAX_PENDING_IMAGES.to_string())]));
+            return false;
+        }
+        let ws = self.root_path.clone();
+        let path = match crate::images::save_png(ws.as_deref(), png) {
+            Ok(p) => p,
+            Err(e) => {
+                self.state.toast("error", format!("{}: {e}", t("Could not attach image")));
+                return false;
+            }
+        };
+        let key = path.display().to_string();
+        self.pending_images.push(crate::images::PendingImage { path: key.clone(), media_type: "image/png".into(), width, height });
+        self.ensure_image_texture(&key, png, ctx);
+        true
+    }
+
+    fn ensure_image_texture(&mut self, key: &str, png_bytes: &[u8], ctx: &egui::Context) {
+        if self.image_textures.contains_key(key) {
+            return;
+        }
+        if self.image_texture_failed.contains(key) {
+            return;
+        }
+        match crate::images::texture_from_png_bytes(ctx, key, png_bytes) {
+            Some(tex) => {
+                self.image_textures.insert(key.to_string(), tex);
+            }
+            None => {
+                self.image_texture_failed.insert(key.to_string());
+            }
+        }
+    }
+
+    /// Try to attach an image from the system clipboard (Ctrl+V). Returns true when an
+    /// image was attached (the caller should swallow the text paste).
+    pub fn attach_clipboard_image(&mut self, ctx: &egui::Context) -> bool {
+        if self.pending_images.len() >= crate::images::MAX_PENDING_IMAGES {
+            self.state.toast("warn", tv("Up to {n} images per message.", &[("n", &crate::images::MAX_PENDING_IMAGES.to_string())]));
+            return false;
+        }
+        let Some((png, w, h)) = crate::images::read_clipboard_image_png() else { return false };
+        if self.attach_image_png(&png, w, h, ctx) {
+            self.state.toast("info", tv("Image attached ({w}×{h})", &[("w", &w.to_string()), ("h", &h.to_string())]));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Attach an image file (e.g. dropped onto the window). The original file is
+    /// referenced in place (not copied). Returns true when attached.
+    pub fn attach_image_file(&mut self, path: &Path, ctx: &egui::Context) -> bool {
+        if self.pending_images.len() >= crate::images::MAX_PENDING_IMAGES {
+            self.state.toast("warn", tv("Up to {n} images per message.", &[("n", &crate::images::MAX_PENDING_IMAGES.to_string())]));
+            return false;
+        }
+        if !path.is_file() || !crate::images::is_image_path(path) {
+            return false;
+        }
+        if self.pending_images.iter().any(|i| Path::new(&i.path) == path) {
+            return false;
+        }
+        let media_type = crate::images::media_type_for(path).to_string();
+        let (w, h) = if media_type == "image/png" { crate::images::png_dimensions(path) } else { (0, 0) };
+        let key = path.display().to_string();
+        self.pending_images.push(crate::images::PendingImage { path: key.clone(), media_type, width: w, height: h });
+        if let Ok(bytes) = std::fs::read(path) {
+            self.ensure_image_texture(&key, &bytes, ctx);
+        }
+        true
+    }
+
+    /// Remove a pending image (before sending). Files saved into the attachments folder
+    /// are deleted; referenced original files are left alone.
+    pub fn remove_pending_image(&mut self, idx: usize) {
+        if idx >= self.pending_images.len() {
+            return;
+        }
+        let img = self.pending_images.remove(idx);
+        let attachments = crate::images::attachments_dir(self.root_path.as_deref());
+        if Path::new(&img.path).starts_with(&attachments) {
+            let _ = std::fs::remove_file(&img.path);
+        }
+        self.image_textures.remove(&img.path);
+        self.image_texture_failed.remove(&img.path);
+    }
+
+    /// Cached thumbnail texture for an image path (used by the timeline user bubbles).
+    pub fn texture_for_image(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.image_textures.get(path) {
+            return Some(t.clone());
+        }
+        if self.image_texture_failed.contains(path) || path.is_empty() {
+            return None;
+        }
+        match crate::images::texture_from_file(ctx, path, Path::new(path)) {
+            Some(tex) => {
+                self.image_textures.insert(path.to_string(), tex.clone());
+                Some(tex)
+            }
+            None => {
+                self.image_texture_failed.insert(path.to_string());
+                None
+            }
+        }
+    }
+
     /// Returns true when the text was accepted (and the composer can be cleared).
     /// While a turn is running (or a session is still starting) the message is queued and
     /// sent automatically when the turn ends (also triggered with Esc).
+    /// Any images attached to the composer (`pending_images`) travel with the prompt.
     pub fn send_prompt(&mut self, text: String, ctx: &egui::Context) -> bool {
         let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
+        let images = std::mem::take(&mut self.pending_images);
+        if trimmed.is_empty() && images.is_empty() {
             return false;
         }
         if self.composer_mode == ComposerMode::Task {
+            if !images.is_empty() {
+                self.pending_images = images;
+                self.state.toast("warn", t("Images are only supported in Chat mode"));
+                return false;
+            }
             if self.connecting {
+                self.pending_images = images;
                 return false;
             }
             let ok = self.dispatch_task(trimmed.clone(), ctx);
@@ -1641,31 +1814,34 @@ impl NativeApp {
             }
             return ok;
         }
+        let prompt = QueuedPrompt { text: trimmed.clone(), images };
         if self.state.connection != Connection::Connected {
             if self.state.workspace.is_empty() {
+                self.pending_images = prompt.images;
                 self.state.toast("warn", t("Open a workspace folder first"));
                 return false;
             }
             if self.connecting || self.pending_rpc_start.is_some() {
-                self.queued_prompts.push(trimmed.clone());
+                self.queued_prompts.push(prompt);
                 self.remember_prompt(&trimmed);
                 return true;
             }
-            self.pending_prompt = Some(trimmed.clone());
+            self.pending_prompt = Some(prompt);
             self.start_session(None, ctx);
             self.remember_prompt(&trimmed);
             return true;
         }
         if self.state.is_busy() || self.awaiting_turn_start || self.connecting {
-            self.queued_prompts.push(trimmed.clone());
+            self.queued_prompts.push(prompt);
             self.remember_prompt(&trimmed);
             let n = self.queued_prompts.len();
             self.state.toast("info", tv("Queued ({n}) — it will be sent when the current turn ends.", &[("n", &n.to_string())]));
             return true;
         }
         self.auto_continues_used = 0;
-        let text = trimmed.clone();
-        if self.rpc_request(json!({"type": "prompt", "text": trimmed.clone()}), Pending::Prompt { text, auto: false }).is_some() {
+        let cmd = prompt.command();
+        let pending = Pending::Prompt { text: prompt.text.clone(), images: prompt.images.clone(), auto: false };
+        if self.rpc_request(cmd, pending).is_some() {
             self.awaiting_turn_start = true;
         }
         self.remember_prompt(&trimmed);
@@ -1682,10 +1858,10 @@ impl NativeApp {
         if self.pending_compact && self.compact_context() {
             self.pending_compact = false;
         }
-        let Some(text) = self.queued_prompts.first().cloned() else { return false };
+        let Some(item) = self.queued_prompts.first().cloned() else { return false };
         self.auto_continues_used = 0;
-        let pending = Pending::Prompt { text: text.clone(), auto: false };
-        if self.rpc_request(json!({"type": "prompt", "text": text}), pending).is_some() {
+        let pending = Pending::Prompt { text: item.text.clone(), images: item.images.clone(), auto: false };
+        if self.rpc_request(item.command(), pending).is_some() {
             self.queued_prompts.remove(0);
             self.awaiting_turn_start = true;
             true
@@ -1730,7 +1906,7 @@ impl NativeApp {
                 tv("Continuing automatically ({n}/{max})", &[("n", &n.to_string()), ("max", &MAX_AUTO_CONTINUES.to_string())]),
             );
             let prompt = "Continue from where you left off. The previous turn reached its step limit before the task was finished; resume without repeating completed work and complete the remaining steps.".to_string();
-            let pending = Pending::Prompt { text: prompt.clone(), auto: true };
+            let pending = Pending::Prompt { text: prompt.clone(), images: Vec::new(), auto: true };
             if self.rpc_request(json!({"type": "prompt", "text": prompt}), pending).is_some() {
                 self.awaiting_turn_start = true;
             } else {
@@ -2232,7 +2408,7 @@ impl NativeApp {
                     self.state.toast("error", tv("Approval revoke failed: {error}", &[("error", err)]));
                 }
             }
-            Pending::Prompt { text, auto } => {
+            Pending::Prompt { text, images, auto } => {
                 if !ok {
                     // The prompt was rejected: release the soft busy latch so the next
                     // message is not queued forever.
@@ -2246,10 +2422,14 @@ impl NativeApp {
                         if auto {
                             self.auto_continues_used = self.auto_continues_used.saturating_sub(1);
                         }
-                        if !text.trim().is_empty() {
-                            self.queued_prompts.insert(0, text);
+                        if !text.trim().is_empty() || !images.is_empty() {
+                            self.queued_prompts.insert(0, QueuedPrompt { text, images });
                             self.schedule_drain_retry(ctx);
                         }
+                    } else if !auto && !err.is_empty() {
+                        // A real synchronous rejection (e.g. missing image attachment):
+                        // surface the reason instead of failing silently.
+                        self.state.toast("error", err.to_string());
                     }
                 }
             }
@@ -2427,7 +2607,10 @@ impl NativeApp {
             }
             self.state.toast("success", msg);
             if let Some(p) = self.pending_prompt.take() {
-                self.send_prompt(p, &egui::Context::default());
+                let pending = Pending::Prompt { text: p.text.clone(), images: p.images.clone(), auto: false };
+                if self.rpc_request(p.command(), pending).is_some() {
+                    self.awaiting_turn_start = true;
+                }
             }
             if let Some((prompt, item_id)) = self.pending_dispatch.take() {
                 let mut cmd = json!({"type": "task_dispatch", "prompt": prompt});
@@ -2479,18 +2662,22 @@ impl NativeApp {
                 match res {
                     Ok(v) => {
                         self.skills.installed = v.get("skills").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                        // Listing also refreshes the catalog search results (installed first).
-                        self.skills.results = self
-                            .skills
-                            .installed
-                            .iter()
-                            .map(|s| {
-                                let mut o = s.clone();
-                                o["source"] = json!("installed");
-                                o["installed"] = json!(true);
-                                o
-                            })
-                            .collect();
+                        // Listing also refreshes the catalog results (bundled, installed,
+                        // external Claude Code / Codex / DeepSeek skills and connected repos).
+                        self.skills.results = if let Some(results) = v.get("results").and_then(|x| x.as_array()) {
+                            results.clone()
+                        } else {
+                            self.skills
+                                .installed
+                                .iter()
+                                .map(|s| {
+                                    let mut o = s.clone();
+                                    o["source"] = json!("installed");
+                                    o["installed"] = json!(true);
+                                    o
+                                })
+                                .collect()
+                        };
                         self.skills.error = None;
                     }
                     Err(e) => self.skills.error = Some(e),
@@ -2524,10 +2711,39 @@ impl NativeApp {
                 match res {
                     Ok(v) => {
                         self.plugins.installed = v.get("plugins").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                        self.plugins.results = self.plugins.installed.clone();
+                        self.plugins.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_else(|| self.plugins.installed.clone());
                         self.plugins.error = None;
                     }
                     Err(e) => self.plugins.error = Some(e),
+                }
+            }
+            CliResult::SourcesList(res) => {
+                self.sources.loading = false;
+                self.sources.loaded = true;
+                match res {
+                    Ok(v) => {
+                        self.sources.list = v.get("sources").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.sources.presets = v.get("presets").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.sources.error = None;
+                    }
+                    Err(e) => self.sources.error = Some(e),
+                }
+            }
+            CliResult::SourcesChanged { verb, result } => {
+                self.sources.loading = false;
+                match result {
+                    Ok(_) => {
+                        self.state.toast("success", verb);
+                        self.sources.add_input.clear();
+                        self.load_sources(ctx);
+                        // Connected repositories change the Skills/Plugins catalogs.
+                        self.load_skills(ctx);
+                        self.load_plugins(ctx);
+                    }
+                    Err(e) => {
+                        self.sources.error = Some(e.clone());
+                        self.state.toast("error", e);
+                    }
                 }
             }
             CliResult::PluginsSearch { query, result } => {
@@ -2787,7 +3003,8 @@ impl NativeApp {
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
             let list = tessera_workspace::skills::list_installed(&root, &cfg);
-            CliResult::SkillsList(serde_json::to_value(json!({"skills": list})).map_err(|e| e.to_string()))
+            let results = tessera_workspace::skills::search_all(&root, &cfg, "", tessera_workspace::home_dir().as_deref());
+            CliResult::SkillsList(serde_json::to_value(json!({"skills": list, "results": results})).map_err(|e| e.to_string()))
         });
     }
 
@@ -2799,7 +3016,7 @@ impl NativeApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
-            let res = tessera_workspace::skills::search(&root, &cfg, &q);
+            let res = tessera_workspace::skills::search_all(&root, &cfg, &q, tessera_workspace::home_dir().as_deref());
             CliResult::SkillsSearch { query: q, result: serde_json::to_value(json!({"results": res})).map_err(|e| e.to_string()) }
         });
     }
@@ -2831,7 +3048,8 @@ impl NativeApp {
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
             let list = tessera_workspace::plugins::list(&root, &cfg);
-            CliResult::PluginsList(serde_json::to_value(json!({"plugins": list})).map_err(|e| e.to_string()))
+            let results = tessera_workspace::plugins::search_all(&root, &cfg, "", tessera_workspace::home_dir().as_deref());
+            CliResult::PluginsList(serde_json::to_value(json!({"plugins": list, "results": results})).map_err(|e| e.to_string()))
         });
     }
 
@@ -2843,8 +3061,65 @@ impl NativeApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
-            let res = tessera_workspace::plugins::search(&root, &cfg, &q);
+            let res = tessera_workspace::plugins::search_all(&root, &cfg, &q, tessera_workspace::home_dir().as_deref());
             CliResult::PluginsSearch { query: q, result: serde_json::to_value(json!({"results": res})).map_err(|e| e.to_string()) }
+        });
+    }
+
+    // ------------------------------------------------------------------ skill / plugin repositories
+
+    pub fn load_sources(&mut self, ctx: &egui::Context) {
+        let cfg = tessera_workspace::config_dir();
+        self.sources.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let list = tessera_workspace::sources::list_sources(&cfg);
+            let presets = tessera_workspace::sources::presets(&cfg);
+            let v = serde_json::to_value(json!({"sources": list, "presets": presets})).map_err(|e| e.to_string());
+            CliResult::SourcesList(v)
+        });
+    }
+
+    /// Connect a repository (URL / owner/repo / preset id / local folder). Runs in the
+    /// background because remote sources are cloned with git.
+    pub fn add_source(&mut self, target: &str, ctx: &egui::Context) {
+        let cfg = tessera_workspace::config_dir();
+        let target = target.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        self.sources.loading = true;
+        self.sources.error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tessera_workspace::sources::add_source(&cfg, &target, None).map(|rec| json!({"source": rec}));
+            CliResult::SourcesChanged { verb: t("Repository connected").to_string(), result: res.map_err(|e| e.to_string()) }
+        });
+    }
+
+    pub fn remove_source(&mut self, id: &str, ctx: &egui::Context) {
+        let cfg = tessera_workspace::config_dir();
+        let id = id.to_string();
+        self.sources.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tessera_workspace::sources::remove_source(&cfg, &id).map(|_| json!({}));
+            CliResult::SourcesChanged { verb: t("Repository removed").to_string(), result: res.map_err(|e| e.to_string()) }
+        });
+    }
+
+    pub fn refresh_source(&mut self, id: &str, ctx: &egui::Context) {
+        let cfg = tessera_workspace::config_dir();
+        let id = id.to_string();
+        self.sources.loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = tessera_workspace::sources::refresh_source(&cfg, &id).map(|rec| json!({"source": rec}));
+            CliResult::SourcesChanged { verb: t("Repository refreshed").to_string(), result: res.map_err(|e| e.to_string()) }
         });
     }
 

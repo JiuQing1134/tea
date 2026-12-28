@@ -46,7 +46,7 @@ impl Tool for SkillTool {
             }
             None => ToolResult::error(
                 &call.id,
-                format!("skill `{name}` not found under project .tessera/skills or .claude/skills, global skills, or enabled plugin skills"),
+                format!("skill `{name}` not found under project .tessera/skills, .claude/skills, .agents/skills or .dsh/skills, global skills, enabled plugin skills, or installed Claude Code / Codex / DeepSeek skills"),
             ),
         }
     }
@@ -117,10 +117,12 @@ fn find_in_skill_root(root: &std::path::Path, name: &str) -> Option<(std::path::
     None
 }
 
-/// Resolution order: project `.tessera/skills` and `.claude/skills`, then
-/// global `<config_dir>/skills`, then enabled plugin skills.
+/// Resolution order: project `.tessera/skills`, `.claude/skills`, `.agents/skills`
+/// and `.dsh/skills`, then global `<config_dir>/skills`, then enabled Tessera
+/// plugin skills, then skills installed by Claude Code / Codex / DeepSeek
+/// Harness on this machine (read-only external sources).
 fn lookup_skill(cwd: &std::path::Path, config_dir: &std::path::Path, name: &str) -> Option<(std::path::PathBuf, String)> {
-    for root in [cwd.join(".tessera").join("skills"), cwd.join(".claude").join("skills")] {
+    for root in tessera_context::prompt::project_skill_roots(cwd) {
         if let Some(hit) = find_in_skill_root(&root, name) {
             return Some(hit);
         }
@@ -128,7 +130,19 @@ fn lookup_skill(cwd: &std::path::Path, config_dir: &std::path::Path, name: &str)
     if let Some(hit) = find_in_skill_root(&config_dir.join("skills"), name) {
         return Some(hit);
     }
-    find_in_plugins(config_dir, name)
+    if let Some(hit) = find_in_plugins(config_dir, name) {
+        return Some(hit);
+    }
+    if let Some(home) = tessera_context::prompt::default_home_dir() {
+        for s in tessera_context::prompt::discover_external_skills(cwd, &home) {
+            if s.name == name {
+                if let Ok(content) = std::fs::read_to_string(&s.path) {
+                    return Some((s.path, content));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Skills contributed by enabled plugins (mirrors

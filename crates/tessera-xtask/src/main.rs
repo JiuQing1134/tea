@@ -24,6 +24,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn repo_root() -> PathBuf {
+    // Prefer the checkout the command was run from: a cached xtask binary shared through
+    // a common target dir may have `CARGO_MANIFEST_DIR` baked from another checkout.
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("Cargo.toml").is_file() && cwd.join("crates").join("tessera-xtask").is_dir() {
+            return cwd;
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("crates/tessera-xtask must live inside the repository").to_path_buf()
 }
 

@@ -312,14 +312,15 @@ fn scan_plugin_skills(config_dir: &Path, out: &mut Vec<(String, String)>) {
 }
 
 /// Discover lazy skills from (in precedence order): project
-/// `.tessera/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`, global
+/// `.tessera/skills/*/SKILL.md`, `.claude/skills`, `.agents/skills` (Codex /
+/// DeepSeek shared layout) and `.dsh/skills` (DeepSeek Harness), global
 /// `<config_dir>/skills/*/SKILL.md`, and enabled plugin skills
 /// `<config_dir>/plugins/<name>/skills/*/SKILL.md`. Only frontmatter
 /// `name` + `description` are read here; the body is loaded later by the
 /// `skill` tool. Project skills override global/plugin skills with the same name.
 pub fn discover_skills_in(cwd: &Path, config_dir: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    for root in [cwd.join(".tessera").join("skills"), cwd.join(".claude").join("skills")] {
+    for root in project_skill_roots(cwd) {
         scan_skill_root(&root, &mut out);
     }
     scan_skill_root(&config_dir.join("skills"), &mut out);
@@ -328,10 +329,251 @@ pub fn discover_skills_in(cwd: &Path, config_dir: &Path) -> Vec<(String, String)
     out
 }
 
+/// Project-local skill roots understood by the three agent ecosystems:
+/// Tessera's own `.tessera/skills`, Claude Code's `.claude/skills`, the
+/// Codex/DeepSeek shared `.agents/skills`, and DeepSeek Harness `.dsh/skills`.
+pub fn project_skill_roots(cwd: &Path) -> Vec<PathBuf> {
+    vec![cwd.join(".tessera").join("skills"), cwd.join(".claude").join("skills"), cwd.join(".agents").join("skills"), cwd.join(".dsh").join("skills")]
+}
+
+/// The current user's home directory (`HOME` / `USERPROFILE`).
+pub fn default_home_dir() -> Option<PathBuf> {
+    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().map(PathBuf::from).filter(|p| p.is_dir())
+}
+
+/// A skill installed by another agent (Claude Code, Codex, DeepSeek Harness) on
+/// this machine. Read-only from Tessera's point of view: listed in the skills
+/// index and loadable by the `skill` tool without copying it into Tessera's
+/// own store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSkill {
+    pub name: String,
+    pub description: String,
+    /// `claude` | `codex` | `deepseek`
+    pub ecosystem: &'static str,
+    /// Human-readable location label (`~/.claude/skills`, plugin name, ...).
+    pub origin: String,
+    /// `SKILL.md` file path.
+    pub path: PathBuf,
+    /// Plugin that contributed the skill, if any.
+    pub plugin: Option<String>,
+}
+
+/// Roots owned by Claude Code / Codex / DeepSeek Harness for this workspace and
+/// user. Returns `(root_dir, ecosystem, origin_label, skip_hidden_dirs)`.
+pub fn external_skill_roots(cwd: &Path, home: &Path) -> Vec<(PathBuf, &'static str, String, bool)> {
+    vec![
+        (cwd.join(".agents").join("skills"), "codex", ".agents/skills (project)".to_string(), true),
+        (cwd.join(".dsh").join("skills"), "deepseek", ".dsh/skills (project)".to_string(), true),
+        (home.join(".claude").join("skills"), "claude", "~/.claude/skills".to_string(), true),
+        (home.join(".agents").join("skills"), "codex", "~/.agents/skills".to_string(), true),
+        (home.join(".codex").join("skills"), "codex", "~/.codex/skills".to_string(), true),
+        // DeepSeek Harness keeps its bundled system skills under `.system`; skip dot dirs.
+        (home.join(".dsh").join("skills"), "deepseek", "~/.dsh/skills".to_string(), true),
+    ]
+}
+
+fn scan_external_root(root: &Path, ecosystem: &'static str, origin: &str, skip_hidden: bool, out: &mut Vec<ExternalSkill>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        if skip_hidden && dir.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false) {
+            continue;
+        }
+        let skill = dir.join("SKILL.md");
+        let Some((name, description)) = read_skill_in_dir(&dir) else {
+            // Claude plugin layout: skills/<group>/<name>/SKILL.md — keep looking one level down.
+            continue;
+        };
+        if out.iter().any(|s| s.name == name) {
+            continue;
+        }
+        out.push(ExternalSkill { name, description, ecosystem, origin: origin.to_string(), path: skill, plugin: None });
+    }
+}
+
+/// Skill directories contributed by one plugin root: explicit manifest
+/// `skills` entries (string or array) when present, otherwise `skills/*/SKILL.md`.
+fn plugin_skill_dirs_loose(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let manifest = ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"]
+        .iter()
+        .map(|rel| root.join(rel))
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    if let Some(v) = &manifest {
+        let listed: Vec<String> = match v.get("skills") {
+            Some(serde_json::Value::String(s)) => vec![s.clone()],
+            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        };
+        for rel in listed {
+            let clean = rel.trim().trim_start_matches("./").trim_end_matches('/');
+            let rel_path = Path::new(clean);
+            let safe = !clean.is_empty() && !rel_path.is_absolute() && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !safe {
+                continue;
+            }
+            let dir = root.join(rel_path);
+            if dir.join("SKILL.md").is_file() {
+                out.push(dir);
+            } else if dir.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+                    kids.sort();
+                    for kid in kids {
+                        if kid.join("SKILL.md").is_file() {
+                            out.push(kid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(root.join("skills")) {
+            let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+            kids.sort();
+            for kid in kids {
+                if kid.join("SKILL.md").is_file() {
+                    out.push(kid);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn scan_plugin_root_skills(plugin_root: &Path, plugin_name: &str, ecosystem: &'static str, origin: &str, out: &mut Vec<ExternalSkill>) {
+    for dir in plugin_skill_dirs_loose(plugin_root) {
+        let Some((name, description)) = read_skill_in_dir(&dir) else { continue };
+        if out.iter().any(|s| s.name == name) {
+            continue;
+        }
+        out.push(ExternalSkill { name, description, ecosystem, origin: origin.to_string(), path: dir.join("SKILL.md"), plugin: Some(plugin_name.to_string()) });
+    }
+}
+
+fn walk_plugin_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || out.len() > 200 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+    kids.sort();
+    for kid in kids {
+        let hidden = kid.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false);
+        if hidden && kid.file_name().and_then(|n| n.to_str()) != Some(".claude-plugin") && kid.file_name().and_then(|n| n.to_str()) != Some(".codex-plugin") {
+            continue;
+        }
+        if kid.file_name().and_then(|n| n.to_str()) == Some("skills") || kid.join("SKILL.md").is_file() {
+            continue;
+        }
+        let is_plugin =
+            ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"].iter().any(|rel| kid.join(rel).is_file());
+        if is_plugin {
+            out.push(kid);
+        } else {
+            walk_plugin_roots(&kid, depth - 1, out);
+        }
+    }
+}
+
+/// Claude Code plugins installed on this machine: `<home>/.claude/plugins/installed_plugins.json`
+/// (`plugins: {"name@marketplace": [{installPath}, ...]}`), with a scan of
+/// `<home>/.claude/plugins/cache/<marketplace>/<plugin>/<version>` as fallback.
+fn claude_installed_plugin_dirs(home: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let root = home.join(".claude").join("plugins");
+    let raw = std::fs::read_to_string(root.join("installed_plugins.json")).ok();
+    if let Some(v) = raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
+        if let Some(plugins) = v.get("plugins").and_then(|p| p.as_object()) {
+            for (key, val) in plugins {
+                let name = key.split('@').next().unwrap_or(key).to_string();
+                let installs = val.as_array().cloned().unwrap_or_default();
+                for inst in installs {
+                    if let Some(path) = inst.get("installPath").and_then(|p| p.as_str()) {
+                        let p = PathBuf::from(path);
+                        if p.is_dir() && !out.iter().any(|(_, existing)| existing == &p) {
+                            out.push((name.clone(), p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        // Fallback: cache/<marketplace>/<plugin>/<version>/ with a plugin manifest.
+        let cache = root.join("cache");
+        if let Ok(markets) = std::fs::read_dir(&cache) {
+            for market in markets.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
+                for plugin in std::fs::read_dir(&market).into_iter().flatten().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
+                    let pname = plugin.file_name().and_then(|n| n.to_str()).unwrap_or("plugin").to_string();
+                    for ver in std::fs::read_dir(&plugin).into_iter().flatten().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
+                        let has_manifest = [".claude-plugin/plugin.json", "plugin.json", "skills"].iter().any(|rel| ver.join(rel).exists());
+                        if has_manifest {
+                            out.push((pname.clone(), ver));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Discover skills installed by Claude Code, Codex and DeepSeek Harness on this
+/// machine (user roots, project roots for the other agents, and installed
+/// plugins from those agents). Order: Claude Code first, then Codex, then
+/// DeepSeek; duplicate names keep the first.
+pub fn discover_external_skills(cwd: &Path, home: &Path) -> Vec<ExternalSkill> {
+    let mut out: Vec<ExternalSkill> = Vec::new();
+    // User + project roots, ordered Claude → Codex → DeepSeek.
+    let mut roots = external_skill_roots(cwd, home);
+    roots.sort_by_key(|(_, eco, _, _)| match *eco {
+        "claude" => 0,
+        "codex" => 1,
+        _ => 2,
+    });
+    for (root, eco, origin, skip_hidden) in &roots {
+        scan_external_root(root, eco, origin, *skip_hidden, &mut out);
+    }
+    // Claude Code installed plugins.
+    for (name, dir) in claude_installed_plugin_dirs(home) {
+        scan_plugin_root_skills(&dir, &name, "claude", &format!("Claude Code plugin: {name}"), &mut out);
+    }
+    // Codex installed plugins (~/.codex/plugins/<...>).
+    let mut codex_roots = Vec::new();
+    walk_plugin_roots(&home.join(".codex").join("plugins"), 4, &mut codex_roots);
+    for dir in codex_roots {
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin").to_string();
+        scan_plugin_root_skills(&dir, &name, "codex", &format!("Codex plugin: {name}"), &mut out);
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 /// Discover skills using the default config dir (`TESSERA_CONFIG_DIR` /
-/// `%APPDATA%`/tessera / `~/.config/tessera`).
+/// `%APPDATA%`/tessera / `~/.config/tessera`), plus the skills installed by
+/// Claude Code, Codex and DeepSeek Harness on this machine (read-only:
+/// Tessera-owned skills win on name conflicts).
 pub fn discover_skills(cwd: &Path) -> Vec<(String, String)> {
-    discover_skills_in(cwd, &skills_config_dir())
+    let mut out = discover_skills_in(cwd, &skills_config_dir());
+    if let Some(home) = default_home_dir() {
+        for s in discover_external_skills(cwd, &home) {
+            if !out.iter().any(|(n, _)| *n == s.name) {
+                out.push((s.name, s.description));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -478,5 +720,64 @@ mod tests {
         assert!(s.starts_with("BASE"));
         assert!(!s.contains("# Project rules"));
         assert!(!s.contains("# Skills index"));
+    }
+
+    #[test]
+    fn discovers_external_skills_from_claude_codex_and_deepseek_homes() {
+        let root = tmp("external");
+        let home = root.join("home");
+        let cwd = root.join("ws");
+        let write = |p: &Path, content: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+        // User-level skills of the three ecosystems.
+        write(&home.join(".claude/skills/claude-skill/SKILL.md"), "---\nname: claude-skill\ndescription: from claude\n---\n");
+        write(&home.join(".agents/skills/agents-skill/SKILL.md"), "---\nname: agents-skill\ndescription: from agents dir\n---\n");
+        write(&home.join(".codex/skills/codex-skill/SKILL.md"), "---\nname: codex-skill\ndescription: from codex\n---\n");
+        write(&home.join(".dsh/skills/deepseek-skill/SKILL.md"), "---\nname: deepseek-skill\ndescription: from deepseek\n---\n");
+        // DeepSeek's bundled `.system` dir is ignored.
+        write(&home.join(".dsh/skills/.system/hidden-skill/SKILL.md"), "---\nname: hidden-skill\ndescription: system\n---\n");
+        // Project-level shared roots.
+        write(&cwd.join(".agents/skills/proj-agents/SKILL.md"), "---\nname: proj-agents\ndescription: project agents\n---\n");
+        write(&cwd.join(".dsh/skills/proj-dsh/SKILL.md"), "---\nname: proj-dsh\ndescription: project dsh\n---\n");
+        // Claude Code installed plugin (installed_plugins.json + plugin skills).
+        let plug = home.join(".claude/plugins/cache/market/demo-plugin/1.2.0");
+        write(&plug.join(".claude-plugin/plugin.json"), r#"{"name":"demo-plugin","skills":["./skills/plug-a","./skills/plug-b"]}"#);
+        write(&plug.join("skills/plug-a/SKILL.md"), "---\nname: plug-a\ndescription: plugin skill a\n---\n");
+        write(&plug.join("skills/plug-b/SKILL.md"), "---\nname: plug-b\ndescription: plugin skill b\n---\n");
+        write(
+            &home.join(".claude/plugins/installed_plugins.json"),
+            &format!(r#"{{"version":2,"plugins":{{"demo-plugin@market":[{{"installPath":{:?}}}]}}}}"#, plug.to_string_lossy()),
+        );
+        // Codex installed plugin under ~/.codex/plugins/<name>/.
+        let cplug = home.join(".codex/plugins/codex-plug");
+        write(&cplug.join(".codex-plugin/plugin.json"), r#"{"name":"codex-plug"}"#);
+        write(&cplug.join("skills/cx-skill/SKILL.md"), "---\nname: cx-skill\ndescription: codex plugin skill\n---\n");
+
+        let found = discover_external_skills(&cwd, &home);
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["agents-skill", "claude-skill", "codex-skill", "cx-skill", "deepseek-skill", "plug-a", "plug-b", "proj-agents", "proj-dsh"],
+            "{found:?}"
+        );
+        let by = |n: &str| found.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(by("claude-skill").ecosystem, "claude");
+        assert_eq!(by("agents-skill").ecosystem, "codex");
+        assert_eq!(by("codex-skill").ecosystem, "codex");
+        assert_eq!(by("deepseek-skill").ecosystem, "deepseek");
+        assert_eq!(by("plug-a").ecosystem, "claude");
+        assert_eq!(by("plug-a").plugin.as_deref(), Some("demo-plugin"));
+        assert!(by("plug-a").path.ends_with("SKILL.md"));
+        assert_eq!(by("cx-skill").ecosystem, "codex");
+        assert!(by("cx-skill").plugin.as_deref() == Some("codex-plug"));
+        assert!(!names.contains(&"hidden-skill"), "DeepSeek .system skills must be skipped");
+
+        // Missing directories are simply absent.
+        let empty_home = root.join("empty-home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        assert!(discover_external_skills(&root.join("empty-ws"), &empty_home).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

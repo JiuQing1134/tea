@@ -735,6 +735,14 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                             draw_activity_body(app, ui, ctx);
                         });
                     }
+                    Dialog::Sources => {
+                        if !app.sources.loaded && !app.sources.loading {
+                            app.load_sources(ctx);
+                        }
+                        egui::ScrollArea::vertical().id_salt("dialog-sources").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
+                            crate::ui::sources::draw(app, ui, ctx);
+                        });
+                    }
                 }
             });
         });

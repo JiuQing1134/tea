@@ -9,7 +9,7 @@
 //! callers to wire up; this module never executes them itself.
 
 use crate::is_valid_name;
-use crate::skills::{bundled_skill_content, plugin_skill_dirs, run_git_clone};
+use crate::skills::{bundled_skill_content, plugin_skill_dirs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -67,14 +67,23 @@ pub struct PluginSearchResult {
     pub version: String,
     pub description: String,
     pub author: String,
-    /// `builtin` for bundled catalog entries not installed, `installed`
-    /// otherwise.
+    /// `builtin` for bundled catalog entries, `installed` for plugins installed in
+    /// Tessera's store, `repo` for plugins offered by a connected repository,
+    /// `claude` / `codex` for plugins installed by those agents on this machine
+    /// (importable with one click).
     pub source: String,
     pub installed: bool,
     pub enabled: bool,
     pub skills: usize,
     pub hooks: usize,
     pub mcp: usize,
+    /// Ecosystem of the plugin (`claude` | `codex` | `deepseek` | ...); empty for
+    /// Tessera's own bundled/installed plugins.
+    #[serde(default)]
+    pub ecosystem: String,
+    /// Human-readable origin (repository name, `Claude Code · marketplace`, ...).
+    #[serde(default)]
+    pub origin: Option<String>,
     /// Human-readable detail view: manifest + contributed skill descriptions.
     pub content: Option<String>,
 }
@@ -293,6 +302,17 @@ fn score_plugin(tokens: &[String], hay: &str, name: &str) -> i64 {
 /// an AND over whitespace-separated tokens against name, description, author,
 /// version and contributed skill names.
 pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchResult> {
+    search_all(_cwd, config_dir, query, None)
+}
+
+/// Like [`search`], additionally listing:
+/// - plugins offered by connected repositories (`source: "repo"`, installed on
+///   demand via the Claude Code / Codex → Tessera converter);
+/// - plugins installed by Claude Code / Codex under `home` (`source: "claude"` /
+///   `"codex"`, importable with one click).
+///
+/// Pass `home = None` to skip the other agents' installations.
+pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Path>) -> Vec<PluginSearchResult> {
     let state = load_state(config_dir);
     let tokens: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut entries: Vec<(i64, PluginSearchResult)> = Vec::new();
@@ -328,6 +348,8 @@ pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchRe
             skills: summaries.len(),
             hooks: manifest.hooks.len(),
             mcp: manifest.mcp.len(),
+            ecosystem: String::new(),
+            origin: None,
             content: Some(detail_view(&manifest, &summaries)),
         };
         installed_names.push(manifest.name);
@@ -365,14 +387,97 @@ pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchRe
                 skills: summaries.len(),
                 hooks: manifest.hooks.len(),
                 mcp: manifest.mcp.len(),
+                ecosystem: String::new(),
+                origin: None,
                 content: Some(detail_view(&manifest, &summaries)),
             },
         ));
     }
+    // Plugins offered by connected repositories (Claude Code / Codex marketplaces and
+    // skill repositories).
+    let mut seen_names: Vec<String> = installed_names.clone();
+    seen_names.extend(BUNDLED_PLUGINS.iter().map(|b| b.name.to_string()));
+    for sp in crate::sources::catalog(config_dir).plugins {
+        if seen_names.iter().any(|n| n == &sp.name) {
+            continue;
+        }
+        let hay = format!("{} {} {} {} {}", sp.name, sp.description, sp.author, sp.ecosystem, sp.source_name).to_lowercase();
+        if !tokens.iter().all(|t| hay.contains(t)) {
+            continue;
+        }
+        seen_names.push(sp.name.clone());
+        let enabled = state.get(&sp.name).copied().unwrap_or(false);
+        let score = score_plugin(&tokens, &hay, &sp.name);
+        let what = match sp.ecosystem.as_str() {
+            "claude" => "Claude Code plugin",
+            "codex" => "Codex plugin",
+            "deepseek" => "DeepSeek plugin",
+            _ => "plugin",
+        };
+        let detail = format!(
+            "# {} {}\n\n{}\n\nauthor: {}\n{}\nrepository: {} ({})\nskills: {} · hooks: {} · mcp: {}\n\nInstalling converts {} into Tessera's plugin format (skills, commands/agents as skills, hooks → pre_tool/post_tool/turn_end, MCP servers). The plugin starts disabled; review it, then Enable it.\n",
+            sp.name, sp.version, sp.description, sp.author, what, sp.source_name, sp.ecosystem, sp.skills, sp.hooks, sp.mcp, what
+        );
+        entries.push((
+            score,
+            PluginSearchResult {
+                name: sp.name,
+                version: sp.version,
+                description: sp.description,
+                author: sp.author,
+                source: "repo".into(),
+                installed: sp.installed,
+                enabled: if sp.installed { enabled } else { true },
+                skills: sp.skills,
+                hooks: sp.hooks,
+                mcp: sp.mcp,
+                ecosystem: sp.ecosystem.clone(),
+                origin: Some(format!("{} · {}", sp.ecosystem, sp.source_name)),
+                content: Some(detail),
+            },
+        ));
+    }
+    // Plugins installed by Claude Code / Codex on this machine (one-click import).
+    if let Some(home) = home {
+        for ext in crate::sources::external_local_plugins(home) {
+            if seen_names.iter().any(|n| n == &ext.name) {
+                continue;
+            }
+            let hay = format!("{} {} {} {} {}", ext.name, ext.description, ext.author, ext.ecosystem, ext.origin).to_lowercase();
+            if !tokens.iter().all(|t| hay.contains(t)) {
+                continue;
+            }
+            seen_names.push(ext.name.clone());
+            let score = score_plugin(&tokens, &hay, &ext.name);
+            let detail = format!(
+                "# {} {}\n\n{}\n\nauthor: {}\norigin: {}\nskills: {} · hooks: {} · mcp: {}\n\nInstalled by {}. Importing converts it into Tessera's plugin format; the imported plugin starts disabled until enabled.\n",
+                ext.name, ext.version, ext.description, ext.author, ext.origin, ext.skills, ext.hooks, ext.mcp,
+                if ext.ecosystem == "claude" { "Claude Code" } else { "Codex" }
+            );
+            entries.push((
+                score,
+                PluginSearchResult {
+                    name: ext.name,
+                    version: ext.version,
+                    description: ext.description,
+                    author: ext.author,
+                    source: ext.ecosystem.clone(),
+                    installed: false,
+                    enabled: true,
+                    skills: ext.skills,
+                    hooks: ext.hooks,
+                    mcp: ext.mcp,
+                    ecosystem: ext.ecosystem.clone(),
+                    origin: Some(ext.origin.clone()),
+                    content: Some(detail),
+                },
+            ));
+        }
+    }
     if tokens.is_empty() {
         entries.sort_by(|a, b| b.1.installed.cmp(&a.1.installed).then_with(|| a.1.name.cmp(&b.1.name)));
     } else {
-        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
     }
     entries.into_iter().map(|(_, e)| e).collect()
 }
@@ -454,7 +559,20 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
             return Err(format!("invalid plugin name `{name}`"));
         }
         let Some(b) = BUNDLED_PLUGINS.iter().find(|p| p.name == name) else {
-            return Err(format!("no bundled plugin named `{name}` (available: {})", BUNDLED_PLUGINS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")));
+            // Not bundled: try plugins offered by connected repositories, then plugins
+            // installed by Claude Code / Codex on this machine (converted on import).
+            if let Ok(info) = crate::sources::install_source_plugin(config_dir, name) {
+                return Ok(info);
+            }
+            if let Some(home) = tessera_context::prompt::default_home_dir() {
+                if let Ok(info) = crate::sources::install_external_plugin(config_dir, name, &home) {
+                    return Ok(info);
+                }
+            }
+            return Err(format!(
+                "no bundled plugin named `{name}` (available: {}), no connected repository offers it, and no Claude Code / Codex plugin with that name is installed",
+                BUNDLED_PLUGINS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")
+            ));
         };
         let staging = root.join(tmp_name("tmp-install"));
         let result = (|| -> Result<PluginInfo, String> {
@@ -477,6 +595,12 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
         let src = PathBuf::from(path);
         if !src.is_dir() {
             return Err(format!("plugin path is not a directory: {}", src.display()));
+        }
+        // Claude Code / Codex plugin folder (manifest under `.claude-plugin` / `.codex-plugin`):
+        // convert into Tessera's plugin layout. A root `plugin.json` keeps the native path.
+        if !src.join("plugin.json").is_file() && crate::sources::find_external_manifest(&src).is_some() {
+            let hint = src.file_name().and_then(|n| n.to_str()).unwrap_or("plugin");
+            return crate::sources::convert_plugin_install(config_dir, &src, hint, &[], false);
         }
         let manifest = read_manifest(&src)?;
         let staging = root.join(tmp_name("tmp-install"));
@@ -501,9 +625,14 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
         return Err("url must start with https:// or git@".into());
     }
     let clone_dir = root.join(tmp_name("tmp-clone"));
-    let clone_res = run_git_clone(url, &clone_dir);
+    let clone_res = crate::sources::fetch_repo(url, &clone_dir);
     let result = (|| -> Result<PluginInfo, String> {
         clone_res?;
+        // Claude Code / Codex plugin repository (manifest under `.claude-plugin` etc.).
+        if !clone_dir.join("plugin.json").is_file() && crate::sources::find_external_manifest(&clone_dir).is_some() {
+            let hint = url.trim_end_matches('/').rsplit('/').next().unwrap_or("plugin").trim_end_matches(".git");
+            return crate::sources::convert_plugin_install(config_dir, &clone_dir, hint, &[], false);
+        }
         // plugin.json at root or one level deep.
         let plugin_src = if clone_dir.join("plugin.json").is_file() {
             clone_dir.clone()
@@ -512,12 +641,21 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
                 .map_err(|e| format!("read clone dir: {e}"))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
-                    p.is_dir() && !p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false) && p.join("plugin.json").is_file()
+                    p.is_dir()
+                        && !p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false)
+                        && (p.join("plugin.json").is_file() || crate::sources::find_external_manifest(p).is_some())
                 })
                 .collect();
             candidates.sort();
-            candidates.into_iter().next().ok_or_else(|| "repository does not contain a plugin.json (root or one level deep)".to_string())?
+            candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| "repository does not contain a plugin.json or Claude Code / Codex plugin manifest (root or one level deep)".to_string())?
         };
+        if !plugin_src.join("plugin.json").is_file() && crate::sources::find_external_manifest(&plugin_src).is_some() {
+            let hint = plugin_src.file_name().and_then(|n| n.to_str()).unwrap_or("plugin");
+            return crate::sources::convert_plugin_install(config_dir, &plugin_src, hint, &[], false);
+        }
         let _manifest = read_manifest(&plugin_src)?; // validates manifest before copying
         let staging = root.join(tmp_name("tmp-install"));
         let result = (|| -> Result<PluginInfo, String> {
@@ -811,6 +949,54 @@ mod tests {
         assert_eq!(i2.skills, 1);
         assert_eq!(list(&cwd, &cfg).len(), 1);
         assert!(cfg.join("plugins/office-kit/skills/docx-report/SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_all_lists_external_local_plugins_and_imports_them() {
+        let root = tmp("external");
+        let home = root.join("home");
+        let cfg = root.join("cfg");
+        let cwd = root.join("ws");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // Claude Code installed plugin listed in installed_plugins.json.
+        let plug = home.join(".claude/plugins/cache/demo-market/demo-plug/1.0.0");
+        std::fs::create_dir_all(plug.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(plug.join("skills/ext-skill")).unwrap();
+        std::fs::write(plug.join(".claude-plugin/plugin.json"), r#"{"name":"demo-plug","description":"From Claude","version":"1.0.0"}"#).unwrap();
+        std::fs::write(plug.join("skills/ext-skill/SKILL.md"), "---\nname: ext-skill\ndescription: ext\n---\n").unwrap();
+        std::fs::create_dir_all(home.join(".claude/plugins")).unwrap();
+        std::fs::write(
+            home.join(".claude/plugins/installed_plugins.json"),
+            format!(r#"{{"version":2,"plugins":{{"demo-plug@demo-market":[{{"installPath":{:?}}}]}}}}"#, plug.to_string_lossy()),
+        )
+        .unwrap();
+
+        // With home: listed as an importable Claude Code plugin.
+        let all = search_all(&cwd, &cfg, "", Some(&home));
+        let ext = all.iter().find(|p| p.name == "demo-plug").expect("external plugin listed");
+        assert_eq!(ext.source, "claude");
+        assert_eq!(ext.ecosystem, "claude");
+        assert!(!ext.installed);
+        assert_eq!(ext.skills, 1);
+        assert!(ext.origin.as_deref().unwrap().contains("demo-market"));
+        // Without home: absent.
+        assert!(search_all(&cwd, &cfg, "", None).iter().all(|p| p.name != "demo-plug"));
+
+        // Import by name converts it into Tessera's plugin store (disabled until enabled).
+        let info = crate::sources::install_external_plugin(&cfg, "demo-plug", &home).unwrap();
+        assert_eq!(info.name, "demo-plug");
+        assert!(!info.enabled);
+        assert!(cfg.join("plugins/demo-plug/skills/ext-skill/SKILL.md").is_file());
+        crate::plugins::set_enabled(&cfg, "demo-plug", true).unwrap();
+        let skills = tessera_context::discover_skills_in(&cwd, &cfg);
+        assert!(skills.iter().any(|(n, _)| n == "ext-skill"), "{skills:?}");
+        // Once imported the external entry is hidden (the installed Tessera entry wins).
+        let after = search_all(&cwd, &cfg, "", Some(&home));
+        let matches: Vec<&PluginSearchResult> = after.iter().filter(|p| p.name == "demo-plug").collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].source, "installed");
+        assert!(matches[0].installed && matches[0].enabled);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -51,6 +51,9 @@ enum Cmd {
     Skills(ide::SkillsCli),
     /// Search/install/enable/remove plugins (bundled catalog, local path, or git URL).
     Plugins(ide::PluginsCli),
+    /// Connect Claude Code / Codex / DeepSeek skill & plugin repositories
+    /// (list, add, remove, refresh, catalog).
+    Sources(ide::SourcesCli),
     /// Debug a program with a DAP adapter (debugpy for Python; lldb-dap for Rust/C/C++).
     Debug(debug_cli::DebugCli),
     /// Print environment probe (config, keys, sandbox availability).
@@ -750,6 +753,7 @@ async fn main() {
         Cmd::Search(a) => ide::search(a),
         Cmd::Skills(a) => ide::skills_cmd(a),
         Cmd::Plugins(a) => ide::plugins_cmd(a),
+        Cmd::Sources(a) => ide::sources_cmd(a),
         Cmd::Debug(a) => debug_cli::run(a).await,
         Cmd::Doctor => run::doctor(),
     };

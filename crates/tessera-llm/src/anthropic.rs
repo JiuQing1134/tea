@@ -64,6 +64,12 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
                                 "is_error": is_error
                             }));
                         }
+                        Block::Image { media_type, data } if !data.is_empty() => {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": media_type, "data": data}
+                            }));
+                        }
                         _ => {}
                     }
                 }
@@ -500,6 +506,29 @@ mod tests {
         assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "tu_1");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
         assert_eq!(body["max_tokens"], 512);
+    }
+
+    #[test]
+    fn user_image_blocks_serialize_as_anthropic_base64_images() {
+        let req = ModelRequest {
+            model: "anthropic-test".into(),
+            messages: vec![
+                Message::system("sys"),
+                tessera_protocol::user_message_with_images("what is this?", &[]),
+                Message::user_blocks(vec![Block::text("look"), Block::Image { media_type: "image/png".into(), data: "QUJD".into() }]),
+            ],
+            tools: vec![],
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let body = build_request(&req);
+        let blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], json!({"type": "text", "text": "look"}));
+        assert_eq!(blocks[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}));
+        // Plain text-only messages still serialize as a single text block.
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
     }
 
     #[test]

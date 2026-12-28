@@ -56,7 +56,33 @@ pub fn build_request_with_caps(req: &ModelRequest, caps: &ModelCaps) -> Value {
                         messages.push(json!({"role": "user", "content": rest}));
                     }
                 } else {
-                    messages.push(json!({"role": "user", "content": m.text()}));
+                    let images: Vec<(&str, &str)> = m
+                        .content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Image { media_type, data } if !data.is_empty() => Some((media_type.as_str(), data.as_str())),
+                            _ => None,
+                        })
+                        .collect();
+                    if images.is_empty() {
+                        messages.push(json!({"role": "user", "content": m.text()}));
+                    } else {
+                        // Multimodal user message: text part (when non-empty) + one
+                        // `image_url` data URL per inline image. Plain text-only user
+                        // messages keep the simple string content shape.
+                        let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+                        let text = m.text();
+                        if !text.is_empty() {
+                            parts.push(json!({"type": "text", "text": text}));
+                        }
+                        for (media_type, data) in images {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {"url": format!("data:{media_type};base64,{data}")}
+                            }));
+                        }
+                        messages.push(json!({"role": "user", "content": parts}));
+                    }
                 }
             }
             Role::Assistant => {
@@ -486,6 +512,39 @@ mod tests {
         assert_eq!(body["messages"][3]["tool_call_id"], "c1");
         assert_eq!(body["tools"][0]["function"]["name"], "read");
         assert_eq!(body["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn user_image_blocks_serialize_as_openai_content_parts() {
+        let req = ModelRequest {
+            model: "deepseek-chat".into(),
+            messages: vec![
+                Message::system("sys"),
+                Message::user("plain text stays a string"),
+                Message::user_blocks(vec![
+                    Block::text("look"),
+                    Block::Image { media_type: "image/jpeg".into(), data: "QUJD".into() },
+                    Block::Image { media_type: "image/png".into(), data: "REVG".into() },
+                ]),
+                Message::user_blocks(vec![Block::Image { media_type: "image/png".into(), data: "WFla".into() }]),
+            ],
+            tools: vec![],
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let body = build_request(&req);
+        // Plain user message keeps the simple string `content` shape.
+        assert_eq!(body["messages"][1]["content"], "plain text stays a string");
+        let parts = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], json!({"type": "text", "text": "look"}));
+        assert_eq!(parts[1], json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}}));
+        assert_eq!(parts[2], json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,REVG"}}));
+        // Image-only message: no empty text part.
+        let only = body["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0]["type"], "image_url");
     }
 
     #[test]

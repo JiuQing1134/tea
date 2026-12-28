@@ -29,12 +29,26 @@ pub struct CatalogEntry {
     pub description: String,
     pub tags: Vec<String>,
     /// `builtin` for bundled catalog entries, `installed` for installed
-    /// skills that are not part of the bundled catalog.
+    /// skills that are not part of the bundled catalog, `external` for skills
+    /// installed by Claude Code / Codex / DeepSeek Harness on this machine,
+    /// `repo` for skills offered by a connected repository.
     pub source: &'static str,
     pub installed: bool,
+    /// True when Tessera manages the installed copy (bundled, tunneled via
+    /// local path, connected repo) and `remove` may delete it. External skills
+    /// owned by other agents are listed read-only with `managed: false`.
+    #[serde(default = "default_true")]
+    pub managed: bool,
+    /// Ecosystem the skill comes from (`claude` | `codex` | `deepseek` | ...).
+    #[serde(default)]
+    pub ecosystem: String,
     pub origin: Option<String>,
     /// Full `SKILL.md` content for the detail view (when readable).
     pub content: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 struct BundledSkill {
@@ -226,7 +240,12 @@ pub fn list_installed(cwd: &Path, config_dir: &Path) -> Vec<SkillInfo> {
             out.push(info);
         }
     };
-    for (root, origin) in [(cwd.join(".tessera/skills"), ".tessera/skills"), (cwd.join(".claude/skills"), ".claude/skills")] {
+    for (root, origin) in [
+        (cwd.join(".tessera/skills"), ".tessera/skills"),
+        (cwd.join(".claude/skills"), ".claude/skills"),
+        (cwd.join(".agents/skills"), ".agents/skills"),
+        (cwd.join(".dsh/skills"), ".dsh/skills"),
+    ] {
         for dir in list_dir_sorted(&root) {
             let skill_file = dir.join("SKILL.md");
             let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
@@ -277,6 +296,14 @@ pub fn list_installed(cwd: &Path, config_dir: &Path) -> Vec<SkillInfo> {
 /// With an empty query installed skills come first, then the rest of the
 /// bundled catalog (each group sorted by name).
 pub fn search(cwd: &Path, config_dir: &Path, query: &str) -> Vec<CatalogEntry> {
+    search_all(cwd, config_dir, query, None)
+}
+
+/// Like [`search`], additionally listing the skills installed by Claude Code,
+/// Codex and DeepSeek Harness under `home` (read-only, `source: "external"`)
+/// and the skills offered by connected repositories under `config_dir`
+/// (`source: "repo"`). Pass `home = None` to skip the other agents' stores.
+pub fn search_all(cwd: &Path, config_dir: &Path, query: &str, home: Option<&Path>) -> Vec<CatalogEntry> {
     let installed = list_installed(cwd, config_dir);
     let tokens: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut entries: Vec<(i64, CatalogEntry)> = Vec::new();
@@ -297,6 +324,8 @@ pub fn search(cwd: &Path, config_dir: &Path, query: &str) -> Vec<CatalogEntry> {
                 tags: b.tags.iter().map(|t| t.to_string()).collect(),
                 source: "builtin",
                 installed: inst.is_some(),
+                managed: true,
+                ecosystem: String::new(),
                 origin: inst.map(|s| format!("{} ({})", s.source, s.origin.clone().unwrap_or_default())),
                 content: Some(b.content.to_string()),
             },
@@ -311,6 +340,7 @@ pub fn search(cwd: &Path, config_dir: &Path, query: &str) -> Vec<CatalogEntry> {
         if !tokens.iter().all(|t| hay.contains(t)) {
             continue;
         }
+        seen.push(s.name.clone());
         let score = score_skill(&tokens, &s.name, &s.description, "");
         let content = s.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|c| c.chars().take(32_000).collect());
         entries.push((
@@ -321,7 +351,66 @@ pub fn search(cwd: &Path, config_dir: &Path, query: &str) -> Vec<CatalogEntry> {
                 tags: Vec::new(),
                 source: "installed",
                 installed: true,
+                managed: true,
+                ecosystem: String::new(),
                 origin: Some(format!("{} ({})", s.source, s.origin.clone().unwrap_or_default())),
+                content,
+            },
+        ));
+    }
+    // Skills installed by Claude Code / Codex / DeepSeek Harness on this machine.
+    if let Some(home) = home {
+        for ext in tessera_context::prompt::discover_external_skills(cwd, home) {
+            if seen.iter().any(|n| n == &ext.name) {
+                continue;
+            }
+            let hay = format!("{} {} {}", ext.name, ext.description, ext.ecosystem).to_lowercase();
+            if !tokens.iter().all(|t| hay.contains(t)) {
+                continue;
+            }
+            seen.push(ext.name.clone());
+            let score = score_skill(&tokens, &ext.name, &ext.description, ext.ecosystem);
+            let content = std::fs::read_to_string(&ext.path).ok().map(|c| c.chars().take(32_000).collect());
+            entries.push((
+                score,
+                CatalogEntry {
+                    name: ext.name,
+                    description: ext.description,
+                    tags: vec![ext.ecosystem.to_string()],
+                    source: "external",
+                    installed: true,
+                    managed: false,
+                    ecosystem: ext.ecosystem.to_string(),
+                    origin: Some(format!("{} · {}", ext.ecosystem, ext.origin)),
+                    content,
+                },
+            ));
+        }
+    }
+    // Skills offered by connected repositories.
+    for sk in crate::sources::catalog(config_dir).skills {
+        if seen.iter().any(|n| n == &sk.name) {
+            continue;
+        }
+        let hay = format!("{} {} {} {}", sk.name, sk.description, sk.ecosystem, sk.source_name).to_lowercase();
+        if !tokens.iter().all(|t| hay.contains(t)) {
+            continue;
+        }
+        seen.push(sk.name.clone());
+        let score = score_skill(&tokens, &sk.name, &sk.description, &sk.ecosystem);
+        let content = std::fs::read_to_string(Path::new(&sk.dir).join("SKILL.md")).ok().map(|c| c.chars().take(32_000).collect());
+        let tags: Vec<String> = sk.plugin.clone().into_iter().collect();
+        entries.push((
+            score,
+            CatalogEntry {
+                name: sk.name,
+                description: sk.description,
+                tags,
+                source: "repo",
+                installed: sk.installed,
+                managed: true,
+                ecosystem: sk.ecosystem.clone(),
+                origin: Some(format!("{} · {}", sk.ecosystem, sk.source_name)),
                 content,
             },
         ));
@@ -389,7 +478,14 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
             return Err(format!("invalid skill name `{name}` (use [a-z0-9][a-z0-9_-]*)"));
         }
         let Some(bundled) = BUNDLED_SKILLS.iter().find(|s| s.name == name) else {
-            return Err(format!("no bundled skill named `{name}` (available: {})", BUNDLED_SKILLS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")));
+            // Not a bundled skill: try the connected repositories (Claude Code / Codex /
+            // DeepSeek skill repos etc.).
+            return crate::sources::install_source_skill(config_dir, name).map_err(|_| {
+                format!(
+                    "no bundled skill named `{name}` (available: {}) and no connected repository provides it",
+                    BUNDLED_SKILLS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+                )
+            });
         };
         let dir = skills_root.join(name);
         let file = dir.join("SKILL.md");
@@ -398,7 +494,7 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
     }
     if let Some(path) = path {
         let p = PathBuf::from(path);
-        let file = if p.is_dir() { p.join("SKILL.md") } else { p.clone() };
+        let (file, src_dir) = if p.is_dir() { (p.join("SKILL.md"), Some(p.clone())) } else { (p.clone(), None) };
         if !file.is_file() {
             return Err(format!("no SKILL.md found at {}", file.display()));
         }
@@ -414,8 +510,30 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
         if !is_valid_name(&skill_name) {
             return Err(format!("invalid skill name `{skill_name}` in {}", file.display()));
         }
-        let target = skills_root.join(&skill_name).join("SKILL.md");
-        crate::write_atomic(&target, content.as_bytes())?;
+        let dest = skills_root.join(&skill_name);
+        if let Some(dir) = src_dir {
+            // Copy the whole skill directory (references/scripts/assets companions included).
+            let staging = skills_root.join(format!(
+                ".tmp-skill-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+            ));
+            let res = crate::sources::copy_skill_dir(&dir, &staging, false);
+            if let Err(e) = res {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+            if dest.exists() {
+                let _ = std::fs::remove_dir_all(&dest);
+            }
+            if let Err(e) = std::fs::rename(&staging, &dest) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(format!("install to {}: {e}", dest.display()));
+            }
+        } else {
+            crate::write_atomic(&dest.join("SKILL.md"), content.as_bytes())?;
+        }
+        let target = dest.join("SKILL.md");
         return Ok(skill_info_for(config_dir, &skill_name, &description, &target));
     }
     // url
@@ -428,7 +546,7 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
-    let clone_res = run_git_clone(url, &tmp);
+    let clone_res = crate::sources::fetch_repo(url, &tmp);
     let result = (|| -> Result<SkillInfo, String> {
         clone_res?;
         let (skill_file, dir_fallback) = find_skill_md(&tmp).ok_or_else(|| "repository does not contain a SKILL.md (root or one level deep)".to_string())?;
@@ -437,8 +555,27 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
         if !is_valid_name(&skill_name) {
             return Err(format!("invalid skill name `{skill_name}` in repository SKILL.md"));
         }
-        let target = skills_root.join(&skill_name).join("SKILL.md");
-        crate::write_atomic(&target, content.as_bytes())?;
+        let src_dir = skill_file.parent().unwrap_or(&tmp);
+        // A SKILL.md at the repository root: copy only SKILL.md + companion markdown/dirs.
+        let root_skill = src_dir == tmp.as_path();
+        let staging = skills_root.join(format!(
+            ".tmp-skill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        ));
+        if let Err(e) = crate::sources::copy_skill_dir(src_dir, &staging, root_skill) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        let dest = skills_root.join(&skill_name);
+        if dest.exists() {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+        if let Err(e) = std::fs::rename(&staging, &dest) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("install to {}: {e}", dest.display()));
+        }
+        let target = dest.join("SKILL.md");
         Ok(skill_info_for(config_dir, &skill_name, &description, &target))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
@@ -606,6 +743,59 @@ mod tests {
         let list = list_installed(&cwd, &cfg);
         assert!(list.iter().any(|s| s.name == "proj-skill" && s.source == "project"));
         assert!(list.iter().any(|s| s.name == "local-skill" && s.source == "global"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_all_lists_external_agent_skills_and_connected_repo_skills() {
+        let root = tmp("search_all");
+        let cfg = root.join("cfg");
+        let cwd = root.join("ws");
+        let home = root.join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // External skill installed by Claude Code.
+        let ext = home.join(".claude/skills/claude-only");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("SKILL.md"), "---\nname: claude-only\ndescription: from claude code\n---\n# body\n").unwrap();
+        // External skill from DeepSeek Harness.
+        let dsh = home.join(".dsh/skills/dsh-only");
+        std::fs::create_dir_all(&dsh).unwrap();
+        std::fs::write(dsh.join("SKILL.md"), "---\nname: dsh-only\ndescription: from deepseek harness\n---\n").unwrap();
+        // Connected local repo with a skill.
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("skills/repo-skill")).unwrap();
+        std::fs::write(repo.join("skills/repo-skill/SKILL.md"), "---\nname: repo-skill\ndescription: from connected repo\n---\n").unwrap();
+        crate::sources::add_source(&cfg, repo.to_str().unwrap(), None).unwrap();
+
+        // Without home: only bundled + repo skills; external skills are absent.
+        let plain = search(&cwd, &cfg, "");
+        assert!(!plain.iter().any(|e| e.name == "claude-only" || e.name == "dsh-only"));
+        let repo_entry = plain.iter().find(|e| e.name == "repo-skill").expect("repo skill listed");
+        assert_eq!(repo_entry.source, "repo");
+        assert_eq!(repo_entry.ecosystem, "generic");
+        assert!(!repo_entry.installed);
+        assert!(repo_entry.managed);
+
+        let all = search_all(&cwd, &cfg, "", Some(&home));
+        let claude = all.iter().find(|e| e.name == "claude-only").unwrap();
+        assert_eq!(claude.source, "external");
+        assert!(claude.installed && !claude.managed);
+        assert_eq!(claude.ecosystem, "claude");
+        assert!(claude.origin.as_deref().unwrap().contains("claude"));
+        let dsh = all.iter().find(|e| e.name == "dsh-only").unwrap();
+        assert_eq!(dsh.ecosystem, "deepseek");
+        // Query filtering matches ecosystem / description too.
+        let hits = search_all(&cwd, &cfg, "deepseek", Some(&home));
+        assert!(hits.iter().any(|e| e.name == "dsh-only"));
+        // Installing a repo skill by name works through the regular install path.
+        let info = install(&cwd, &cfg, Some("repo-skill"), None, None).unwrap();
+        assert_eq!(info.name, "repo-skill");
+        assert!(cfg.join("skills/repo-skill/SKILL.md").is_file());
+        let again = search_all(&cwd, &cfg, "", Some(&home));
+        assert!(again.iter().find(|e| e.name == "repo-skill").unwrap().installed);
+        // Removing the Tessera copy does not touch external stores.
+        assert!(remove(&cwd, &cfg, "repo-skill").unwrap());
+        assert!(ext.join("SKILL.md").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

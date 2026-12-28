@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tessera-protocol = { path = "../tessera-protocol" }
+tessera-context = { path = "../tessera-context" }
 tessera-runner = { path = "../tessera-runner" }
 tessera-office = { path = "../tessera-office" }
 tessera-dap = { path = "../tessera-dap" }

@@ -4,7 +4,7 @@
 
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
-use tessera_workspace::{index, plugins, skills};
+use tessera_workspace::{index, plugins, skills, sources};
 
 // ─────────────────────────── search ───────────────────────────
 
@@ -190,7 +190,7 @@ pub fn skills_cmd(a: SkillsCli) -> anyhow::Result<i32> {
             Ok(0)
         }
         SkillsCmd::Search { query } => {
-            let rows = skills::search(&cwd, &cfg, &query);
+            let rows = skills::search_all(&cwd, &cfg, &query, tessera_workspace::home_dir().as_deref());
             if a.json {
                 println!("{}", serde_json::json!({"results": rows}));
             } else if rows.is_empty() {
@@ -294,7 +294,7 @@ pub fn plugins_cmd(a: PluginsCli) -> anyhow::Result<i32> {
             Ok(0)
         }
         PluginsCmd::Search { query } => {
-            let rows = plugins::search(&cwd, &cfg, &query);
+            let rows = plugins::search_all(&cwd, &cfg, &query, tessera_workspace::home_dir().as_deref());
             if a.json {
                 println!("{}", serde_json::json!({"results": rows}));
             } else if rows.is_empty() {
@@ -367,5 +367,147 @@ pub fn plugins_cmd(a: PluginsCli) -> anyhow::Result<i32> {
                 Ok(2)
             }
         },
+    }
+}
+
+// ─────────────────────────── skill / plugin repositories (sources) ───────────────────────────
+
+#[derive(Args)]
+pub struct SourcesCli {
+    #[command(subcommand)]
+    cmd: SourcesCmd,
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum SourcesCmd {
+    /// List connected repositories and the built-in Claude Code / Codex / DeepSeek presets
+    List,
+    /// Connect a repository (https:// or git@ URL, owner/repo, preset id, or local folder)
+    Add {
+        target: String,
+        #[arg(long)]
+        ecosystem: Option<String>,
+    },
+    /// Disconnect a repository (remote clones are removed; installed skills/plugins stay)
+    Remove { id: String },
+    /// Refresh one repository (git pull) or all of them
+    Refresh { id: Option<String> },
+    /// List skills and plugins offered by connected repositories
+    Catalog {
+        #[arg(default_value = "")]
+        query: String,
+    },
+}
+
+pub fn sources_cmd(a: SourcesCli) -> anyhow::Result<i32> {
+    let cfg = tessera_workspace::config_dir();
+    match a.cmd {
+        SourcesCmd::List => {
+            let sources = sources::list_sources(&cfg);
+            let presets = sources::presets(&cfg);
+            if a.json {
+                println!("{}", serde_json::json!({"sources": sources, "presets": presets}));
+            } else {
+                for p in &presets {
+                    println!("{:<10} {:<26} {:<9} {}", if p.connected { "connected" } else { "preset" }, p.id, p.ecosystem, p.url);
+                }
+                for s in &sources {
+                    println!(
+                        "{:<10} {:<26} {:<9} skills={} plugins={}  {}",
+                        if s.remote { "remote" } else { "local" },
+                        s.id,
+                        s.ecosystem,
+                        s.skills,
+                        s.plugins,
+                        s.path
+                    );
+                }
+                if sources.is_empty() {
+                    println!("no repositories connected (try `tessera sources add claude-plugins-official`)");
+                }
+            }
+            Ok(0)
+        }
+        SourcesCmd::Add { target, ecosystem } => match sources::add_source(&cfg, &target, ecosystem.as_deref()) {
+            Ok(rec) => {
+                if a.json {
+                    println!("{}", serde_json::json!({"source": rec}));
+                } else {
+                    eprintln!("connected `{}` ({}, {}): {} skills, {} plugins → {}", rec.name, rec.kind, rec.ecosystem, rec.skills, rec.plugins, rec.path);
+                }
+                Ok(0)
+            }
+            Err(e) => {
+                eprintln!("sources add error: {e}");
+                Ok(2)
+            }
+        },
+        SourcesCmd::Remove { id } => match sources::remove_source(&cfg, &id) {
+            Ok(()) => {
+                println!("{}", serde_json::json!({"removed": id}));
+                Ok(0)
+            }
+            Err(e) => {
+                eprintln!("sources remove error: {e}");
+                Ok(2)
+            }
+        },
+        SourcesCmd::Refresh { id } => {
+            let ids: Vec<String> = match id {
+                Some(id) => vec![id],
+                None => sources::list_sources(&cfg).into_iter().map(|s| s.id).collect(),
+            };
+            let mut ok = 0;
+            let mut failed = 0;
+            let mut out = Vec::new();
+            for id in &ids {
+                match sources::refresh_source(&cfg, id) {
+                    Ok(rec) => {
+                        ok += 1;
+                        out.push(serde_json::json!({"source": rec}));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("sources refresh `{id}` error: {e}");
+                    }
+                }
+            }
+            if a.json {
+                println!("{}", serde_json::json!({"refreshed": out, "ok": ok, "failed": failed}));
+            } else if ids.is_empty() {
+                println!("no repositories connected");
+            }
+            Ok(if failed > 0 { 2 } else { 0 })
+        }
+        SourcesCmd::Catalog { query } => {
+            let cat = sources::catalog(&cfg);
+            let q = query.trim().to_lowercase();
+            let match_q = |hay: &str| q.is_empty() || q.split_whitespace().all(|t| hay.to_lowercase().contains(t));
+            let skills: Vec<&sources::SourceSkill> = cat.skills.iter().filter(|s| match_q(&format!("{} {} {}", s.name, s.description, s.ecosystem))).collect();
+            let plugins: Vec<&sources::SourcePlugin> =
+                cat.plugins.iter().filter(|p| match_q(&format!("{} {} {}", p.name, p.description, p.ecosystem))).collect();
+            if a.json {
+                println!("{}", serde_json::json!({"skills": skills, "plugins": plugins, "warnings": cat.warnings}));
+            } else {
+                for s in &skills {
+                    println!("skill  {:<28} {:<9} {}  [{}]", s.name, s.ecosystem, s.description, s.source_name);
+                }
+                for p in &plugins {
+                    println!(
+                        "plugin {:<28} {:<9} skills={} hooks={} mcp={}  [{}] {}",
+                        p.name, p.ecosystem, p.skills, p.hooks, p.mcp, p.source_name, p.description
+                    );
+                }
+                if skills.is_empty() && plugins.is_empty() {
+                    println!("nothing in the connected repositories (try `tessera sources add claude-skills`)");
+                }
+                for w in &cat.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Ok(0)
+        }
     }
 }

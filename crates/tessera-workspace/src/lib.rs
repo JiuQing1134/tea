@@ -6,10 +6,17 @@ pub mod index;
 pub mod plugins;
 pub mod sessions;
 pub mod skills;
+pub mod sources;
 pub mod symbols;
 pub mod symbols_ts;
 
 use std::path::PathBuf;
+
+/// The current user's home directory (`HOME` / `USERPROFILE`), used to locate
+/// skills and plugins installed by Claude Code, Codex and DeepSeek Harness.
+pub fn home_dir() -> Option<PathBuf> {
+    tessera_context::prompt::default_home_dir()
+}
 
 /// Config directory used for installed skills/plugins. Same resolution order
 /// as `tessera_config::default_config_dir` (kept local so this crate stays

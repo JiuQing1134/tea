@@ -465,9 +465,36 @@ impl RpcServer {
                             });
                             let _ = out_tx.send(RpcOut::ok(id, "get_events", Some(data)));
                         }
-                        RpcCommand::Prompt { text } => {
+                        RpcCommand::Prompt { text, images } => {
                             if active_cancel.is_some() {
                                 let _ = out_tx.send(RpcOut::err(id, "prompt", "turn already running"));
+                                continue;
+                            }
+                            // Validate image attachments up front so the client gets a
+                            // clear synchronous error instead of a failed turn.
+                            if images.len() > tessera_protocol::MAX_IMAGES_PER_PROMPT {
+                                let _ = out_tx.send(RpcOut::err(
+                                    id,
+                                    "prompt",
+                                    format!("too many images (max {} per prompt)", tessera_protocol::MAX_IMAGES_PER_PROMPT),
+                                ));
+                                continue;
+                            }
+                            if let Some(err) = images.iter().find_map(|img| {
+                                let path = std::path::Path::new(&img.path);
+                                if !path.is_file() {
+                                    Some(format!("image not found: {}", img.path))
+                                } else {
+                                    match std::fs::metadata(path) {
+                                        Ok(m) if m.len() as usize > tessera_protocol::MAX_IMAGE_BYTES => {
+                                            Some(format!("image is larger than {} MiB: {}", tessera_protocol::MAX_IMAGE_BYTES / (1024 * 1024), img.path))
+                                        }
+                                        Ok(m) if m.len() == 0 => Some(format!("image is empty: {}", img.path)),
+                                        _ => None,
+                                    }
+                                }
+                            }) {
+                                let _ = out_tx.send(RpcOut::err(id, "prompt", err));
                                 continue;
                             }
                             let _ = out_tx.send(RpcOut::ok(
@@ -489,9 +516,9 @@ impl RpcServer {
                             let done = done_tx.clone();
                             tokio::spawn(async move {
                                 let outcome = if prior.is_empty() {
-                                    runner.run_turn(&text, &cfg, cancel_child).await
+                                    runner.run_turn_with_images(&text, &images, &cfg, cancel_child).await
                                 } else {
-                                    runner.resume_turn(prior, &text, &cfg, cancel_child).await
+                                    runner.resume_turn_with_images(prior, &text, &images, &cfg, cancel_child).await
                                 };
                                 let _ = done.send(outcome);
                             });

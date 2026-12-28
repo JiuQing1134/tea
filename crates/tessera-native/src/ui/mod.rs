@@ -14,6 +14,7 @@ pub mod menu;
 pub mod overlays;
 pub mod settings;
 pub mod sidebar;
+pub mod sources;
 pub mod title_search;
 pub mod titlebar;
 
@@ -238,6 +239,13 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     }
     while let Ok(msg) = app.rx.try_recv() {
         app.handle_msg(msg, ctx);
+    }
+    // Dropping image files onto the window attaches them to the composer.
+    let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+    for path in dropped {
+        if crate::images::is_image_path(&path) && app.attach_image_file(&path, ctx) {
+            app.state.toast("info", format!("{}: {}", crate::i18n::t("Image attached"), path.display()));
+        }
     }
     // Retry a queued/deferred request that the sidecar rejected mid-turn-end (hooks
     // still finishing): drain again shortly until the active turn is released.

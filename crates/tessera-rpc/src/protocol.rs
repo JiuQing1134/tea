@@ -21,6 +21,9 @@ pub enum RpcCommand {
     },
     Prompt {
         text: String,
+        /// Optional image attachments (files on disk, saved by the client).
+        #[serde(default)]
+        images: Vec<tessera_protocol::ImageRef>,
     },
     /// Immediately compact the current session history (manual Context "Compact" button).
     Compact,
@@ -209,7 +212,17 @@ mod tests {
         assert_eq!(f.command, RpcCommand::GetState);
 
         let f: CommandFrame = serde_json::from_str(r#"{"id":"2","type":"prompt","text":"hi"}"#).unwrap();
-        assert_eq!(f.command, RpcCommand::Prompt { text: "hi".into() });
+        assert_eq!(f.command, RpcCommand::Prompt { text: "hi".into(), images: vec![] });
+        // Prompt with image attachments (path + media type; media_type defaults to PNG).
+        let f: CommandFrame =
+            serde_json::from_str(r#"{"type":"prompt","text":"look","images":[{"path":"a.png"},{"path":"b.jpg","media_type":"image/jpeg"}]}"#).unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::Prompt {
+                text: "look".into(),
+                images: vec![tessera_protocol::ImageRef::new("a.png", "image/png"), tessera_protocol::ImageRef::new("b.jpg", "image/jpeg"),],
+            }
+        );
 
         let f: CommandFrame = serde_json::from_str(r#"{"type":"get_events","after_seq":5,"limit":10}"#).unwrap();
         assert_eq!(f.command, RpcCommand::GetEvents { after_seq: 5, limit: Some(10) });

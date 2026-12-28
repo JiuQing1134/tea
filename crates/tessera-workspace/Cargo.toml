@@ -6,6 +6,10 @@ license.workspace = true
 
 [dependencies]
 tessera-context = { path = "../tessera-context" }
+reqwest.workspace = true
+flate2 = "1"
+futures-util.workspace = true
+tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ignore = "0.4"

@@ -455,7 +455,7 @@ fn headless_ui_flow() {
     // in this test so the spawn fails afterwards) and the composer is cleared / remembered.
     h.key(Key::Enter, Modifiers::NONE);
     assert_eq!(h.app.composer_text, "", "Enter sends the message and clears the composer");
-    assert_eq!(h.app.pending_prompt.as_deref(), Some("hi there"), "Enter queues the prompt for the session");
+    assert_eq!(h.app.pending_prompt.as_ref().map(|p| p.text.as_str()), Some("hi there"), "Enter queues the prompt for the session");
     assert_eq!(h.app.composer_history.last().map(String::as_str), Some("hi there"), "sent prompts are remembered for ↑ recall");
     h.app.pending_prompt = None;
     h.app.start_error.clear();
@@ -613,7 +613,7 @@ fn headless_ui_flow() {
     h.app.state.connection = crate::state::Connection::Connected;
     h.app.state.busy = true;
     assert!(h.app.send_prompt("queued while running".into(), &h.ctx), "a message sent while a turn runs is accepted into the queue");
-    assert_eq!(h.app.queued_prompts, vec!["queued while running".to_string()]);
+    assert_eq!(h.app.queued_prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["queued while running"]);
     h.step(vec![]);
     h.step(vec![]); // draws the queued-messages strip between timeline and composer
                     // Esc while a turn is running asks the sidecar to cancel it (no sidecar here → toast).
@@ -633,7 +633,7 @@ fn headless_ui_flow() {
     h.app.state.busy = false;
     h.app.state.connection = crate::state::Connection::Connected;
     h.app.rpc = Some(crate::rpc::RpcHandle { pid: 0, stdin: None });
-    h.app.pending.insert("c-race".into(), crate::app::Pending::Prompt { text: "retry me".into(), auto: false });
+    h.app.pending.insert("c-race".into(), crate::app::Pending::Prompt { text: "retry me".into(), images: vec![], auto: false });
     h.app.awaiting_turn_start = true;
     h.app.handle_msg(
         crate::rpc::UiMsg::Record(
@@ -641,7 +641,11 @@ fn headless_ui_flow() {
         ),
         &h.ctx,
     );
-    assert_eq!(h.app.queued_prompts, vec!["retry me".to_string()], "a rejected prompt returns to the head of the queue");
+    assert_eq!(
+        h.app.queued_prompts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+        vec!["retry me"],
+        "a rejected prompt returns to the head of the queue"
+    );
     assert!(h.app.drain_retry_at.is_some(), "a rejected prompt schedules a retry");
     assert!(!h.app.awaiting_turn_start, "the failed prompt releases the soft busy latch");
     // A turn that ended at the step limit posts an automatic-continuation notice.
@@ -769,6 +773,146 @@ fn headless_ui_flow() {
     h.app.side_w = 240.0;
     h.app.save_settings();
     h.step(vec![]);
+
+    // ---- round 33: image attachments in the composer + timeline ----
+    h.app.set_active_tab("agent");
+    h.app.state.connection = crate::state::Connection::Disconnected;
+    h.app.state.busy = false;
+    h.app.pending_images.clear();
+    h.app.composer_text.clear();
+    h.app.queued_prompts.clear();
+    // Attach a 2×2 PNG (the same call the Ctrl+V clipboard handler uses).
+    let png = crate::images::encode_png_rgba(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255], 2, 2).unwrap();
+    assert!(h.app.attach_image_png(&png, 2, 2, &h.ctx), "PNG bytes attach to the composer");
+    assert_eq!(h.app.pending_images.len(), 1);
+    let img_path = h.app.pending_images[0].path.clone();
+    assert!(std::path::Path::new(&img_path).is_file(), "attachment is saved on disk: {img_path}");
+    assert!(img_path.replace('\\', "/").contains(".tessera/attachments/"), "{img_path}");
+    assert!(h.app.image_textures.contains_key(&img_path), "thumbnail texture decoded");
+    h.step(vec![]);
+    h.step(vec![]); // composer draws the pending thumbnail row with the input below it
+                    // Sending with empty text but an image is allowed and carries the attachment.
+    h.app.composer_text.clear();
+    assert!(h.app.send_prompt(String::new(), &h.ctx), "image-only prompt is accepted");
+    assert!(h.app.pending_images.is_empty(), "attachments move into the queued prompt");
+    let sent = h.app.pending_prompt.as_ref().expect("stored for session start");
+    assert_eq!(sent.text, "");
+    assert_eq!(sent.images.len(), 1);
+    assert_eq!(sent.images[0].path, img_path);
+    let cmd = sent.command();
+    assert_eq!(cmd["images"][0]["path"], img_path.as_str());
+    assert_eq!(cmd["images"][0]["media_type"], "image/png");
+    h.app.pending_prompt = None;
+    h.app.start_error.clear();
+    // A turn/started event with images produces a user item carrying the attachments
+    // (rendered as thumbnails in the user bubble).
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Record(serde_json::json!({
+            "type": "event",
+            "event": {"seq": 910_001, "ts": "2026-12-28T00:00:00Z", "type": "turn/started", "data": {"input": "describe", "images": [{"path": img_path, "media_type": "image/png"}]}}
+        })),
+        &h.ctx,
+    );
+    h.step(vec![]);
+    h.step(vec![]);
+    let user_item = h.app.state.items.iter().rev().find(|it| matches!(it, crate::state::Item::User { .. })).unwrap();
+    assert!(matches!(user_item, crate::state::Item::User { text, images, .. } if text == "describe" && images.len() == 1 && images[0].path == img_path));
+    // A prompt queued while a turn runs keeps its attachments too.
+    h.app.state.connection = crate::state::Connection::Connected;
+    h.app.state.busy = true;
+    assert!(h.app.attach_image_file(std::path::Path::new(&img_path), &h.ctx));
+    assert!(h.app.send_prompt("with image".into(), &h.ctx));
+    assert_eq!(h.app.queued_prompts.len(), 1);
+    assert_eq!(h.app.queued_prompts[0].images.len(), 1);
+    assert_eq!(h.app.queued_prompts[0].command()["images"][0]["path"], img_path.as_str());
+    h.app.queued_prompts.clear();
+    h.app.state.busy = false;
+    h.app.state.connection = crate::state::Connection::Disconnected;
+    // Removing a pending image deletes the saved attachment file.
+    assert!(h.app.attach_image_png(&png, 2, 2, &h.ctx));
+    let rm_path = h.app.pending_images.last().unwrap().path.clone();
+    h.app.remove_pending_image(h.app.pending_images.len() - 1);
+    assert!(!std::path::Path::new(&rm_path).exists(), "removed pending attachment is deleted");
+    assert!(h.app.pending_images.is_empty());
+
+    // ---- round 33: skill / plugin repositories (Sources dialog) ----
+    // A local repository in Claude Code marketplace format.
+    let repo = temp_dir("src-repo");
+    std::fs::create_dir_all(repo.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        repo.join(".claude-plugin/marketplace.json"),
+        r#"{"name":"demo","plugins":[{"name":"demo-plug","description":"Demo Claude plugin","source":"./plugins/demo-plug"}]}"#,
+    )
+    .unwrap();
+    let plug = repo.join("plugins/demo-plug");
+    std::fs::create_dir_all(plug.join(".claude-plugin")).unwrap();
+    std::fs::write(plug.join(".claude-plugin/plugin.json"), r#"{"name":"demo-plug","version":"1.0.0","description":"Demo Claude plugin"}"#).unwrap();
+    std::fs::create_dir_all(plug.join("skills/demo-skill")).unwrap();
+    std::fs::write(plug.join("skills/demo-skill/SKILL.md"), "---\nname: demo-skill\ndescription: from a connected Claude repo\n---\n# Demo\n").unwrap();
+    std::fs::create_dir_all(repo.join("extra/repo-only")).unwrap();
+    std::fs::write(repo.join("extra/repo-only/SKILL.md"), "---\nname: repo-only\ndescription: repo-only skill\n---\n").unwrap();
+
+    h.app.left_view = LeftView::Skills;
+    h.app.skills.query.clear();
+    h.app.dialog = Some(Dialog::Sources);
+    h.app.load_sources(&h.ctx);
+    assert!(h.wait_for(200, |a| a.sources.loaded), "sources list loads");
+    assert!(!h.app.sources.presets.is_empty(), "official Claude Code / Codex / DeepSeek presets are listed");
+    let preset_ecos: Vec<String> = h.app.sources.presets.iter().filter_map(|p| p.get("ecosystem").and_then(|e| e.as_str()).map(str::to_string)).collect();
+    assert!(
+        preset_ecos.iter().any(|e| e == "claude") && preset_ecos.iter().any(|e| e == "codex") && preset_ecos.iter().any(|e| e == "deepseek"),
+        "{preset_ecos:?}"
+    );
+    h.step(vec![]);
+    h.step(vec![]); // draws the Sources dialog (presets + connected list) without panicking
+                    // Connect the local repo through the app action (same code path as the dialog button).
+    h.app.add_source(repo.to_string_lossy().as_ref(), &h.ctx);
+    assert!(h.wait_for(300, |a| a.sources.list.len() == 1), "local repository connects: {:?}", h.app.sources.error);
+    assert_eq!(h.app.sources.list[0]["kind"], "claude-marketplace");
+    assert_eq!(h.app.sources.list[0]["ecosystem"], "claude");
+    h.step(vec![]);
+    // The skills catalog now lists the repo skill; installing copies the whole skill dir.
+    h.app.search_skills(&h.ctx);
+    assert!(h.wait_for(200, |a| a.skills.results.iter().any(|r| r["name"] == "repo-only")), "repo skill appears in the Skills catalog");
+    let repo_entry = h.app.skills.results.iter().find(|r| r["name"] == "repo-only").unwrap().clone();
+    assert_eq!(repo_entry["source"], "repo");
+    assert_eq!(repo_entry["ecosystem"], "claude");
+    assert_eq!(repo_entry["managed"], true);
+    h.app.dialog = None;
+    h.step(vec![]);
+    h.step(vec![]); // renders the repo badge card in the Skills panel
+    h.app.skill_action(Some("repo-only"), None, None, false, &h.ctx);
+    assert!(h.wait_for(300, |a| a.skills.error.is_none() && root.join("skills/repo-only/SKILL.md").is_file()), "repo skill installs into the Tessera store");
+    // Plugins catalog lists the Claude plugin from the repo and installs it (converted, disabled).
+    h.app.left_view = LeftView::Plugins;
+    h.app.search_plugins(&h.ctx);
+    assert!(
+        h.wait_for(200, |a| a.plugins.results.iter().any(|r| r["name"] == "demo-plug" && r["source"] == "repo")),
+        "repo plugin appears in the Plugins catalog: {:?}",
+        h.app.plugins.results
+    );
+    h.step(vec![]);
+    h.step(vec![]); // renders the plugin eco badge
+    h.app.plugin_action("install", "demo-plug", &h.ctx);
+    assert!(h.wait_for(300, |_a| root.join("plugins/demo-plug/plugin.json").is_file()), "repo plugin converts + installs: {:?}", h.app.plugins.error);
+    assert!(root.join("plugins/demo-plug/skills/demo-skill/SKILL.md").is_file());
+    h.app.plugin_action("enable", "demo-plug", &h.ctx);
+    assert!(
+        h.wait_for(200, |_a| root.join("plugins/state.json").is_file()
+            && std::fs::read_to_string(root.join("plugins/state.json")).map(|s| s.contains("\"demo-plug\": true")).unwrap_or(false)),
+        "plugin enables"
+    );
+    assert!(
+        h.wait_for(200, |a| a.plugins.results.iter().any(|r| r["name"] == "demo-plug" && r["installed"] == true && r["enabled"] == true)),
+        "catalog reflects the installed + enabled plugin"
+    );
+    // Disconnect removes the registry entry (local folder stays).
+    let src_id = h.app.sources.list[0]["id"].as_str().unwrap().to_string();
+    h.app.remove_source(&src_id, &h.ctx);
+    assert!(h.wait_for(300, |a| a.sources.list.is_empty()), "source disconnects");
+    assert!(repo.join(".claude-plugin/marketplace.json").is_file(), "local repo folder is untouched");
+    h.app.dialog = None;
+    let _ = std::fs::remove_dir_all(&repo);
 
     // ---- close the workspace-tied background work quietly ----
     h.app.stop_session();

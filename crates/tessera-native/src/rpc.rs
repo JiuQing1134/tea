@@ -54,6 +54,8 @@ pub enum CliResult {
     PluginsList(Result<Value, String>),
     PluginsSearch { query: String, result: Result<Value, String> },
     PluginsChanged(Result<Value, String>),
+    SourcesList(Result<Value, String>),
+    SourcesChanged { verb: String, result: Result<Value, String> },
     FetchModels { seq: u64, result: Result<Value, String> },
     FileSearch { seq: u64, query: String, result: Result<Value, String> },
     ContentSearch { seq: u64, query: String, result: Result<Value, String> },

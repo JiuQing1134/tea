@@ -439,6 +439,15 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
 
 pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
+    // Repositories entry: manage Claude Code / Codex / DeepSeek skill & plugin repos.
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if crate::ui::text_button(ui, pal, &t("Repositories"), BtnStyle::Soft, true).clicked() {
+                app.dialog = Some(crate::app::Dialog::Sources);
+                app.load_sources(ctx);
+            }
+        });
+    });
     let changed = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"));
     if changed {
         app.search_skills(ctx);
@@ -454,6 +463,9 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
         let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let managed = r.get("managed").and_then(|v| v.as_bool()).unwrap_or(true);
+        let ecosystem = r.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let origin = r.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string();
         egui::Frame::new()
             .fill(pal.surface_2)
             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -466,14 +478,19 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
                     ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
+                    if source == "external" || source == "repo" {
+                        let label = crate::ui::sources::eco_label(&ecosystem).unwrap_or(if source == "repo" { "Repository" } else { "External" });
+                        crate::ui::pill(ui, pal, label, pal.violet, pal.violet_soft, crate::ui::alpha(pal.violet, 70)).on_hover_text(origin.clone());
+                        ui.add_space(2.0);
+                    }
                     ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if installed {
+                        if installed && managed {
                             if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.skills.loading).clicked() {
                                 app.skill_action(Some(&name), None, None, true, ctx);
                             }
-                        } else if crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.skills.loading).clicked() {
+                        } else if !installed && crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.skills.loading).clicked() {
                             app.skill_action(Some(&name), None, None, false, ctx);
                         }
                         if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
@@ -481,7 +498,6 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
                         }
                     });
                 });
-                let _ = source;
             });
         ui.add_space(3.0);
     }
@@ -492,6 +508,14 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
 
 pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if crate::ui::text_button(ui, pal, &t("Repositories"), BtnStyle::Soft, true).clicked() {
+                app.dialog = Some(crate::app::Dialog::Sources);
+                app.load_sources(ctx);
+            }
+        });
+    });
     let changed = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"));
     if changed {
         app.search_plugins(ctx);
@@ -507,6 +531,9 @@ pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context
         let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let enabled = r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ecosystem = r.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let origin = r.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
         egui::Frame::new()
             .fill(pal.surface_2)
             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -519,6 +546,11 @@ pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
                     ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
+                    if !ecosystem.is_empty() && source != "installed" {
+                        let label = crate::ui::sources::eco_label(&ecosystem).unwrap_or("External");
+                        crate::ui::pill(ui, pal, label, pal.violet, pal.violet_soft, crate::ui::alpha(pal.violet, 70)).on_hover_text(origin.clone());
+                        ui.add_space(2.0);
+                    }
                     ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
                     if installed && !enabled {
                         ui.add_space(3.0);

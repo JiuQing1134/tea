@@ -42,12 +42,19 @@ pub enum NoticeLevel {
     Error,
 }
 
+/// Image attachment reference shown in a user timeline item (from `turn/started.images`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserImage {
+    pub path: String,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug)]
 // Sequence/time/stop metadata is retained for replay-sensitive timeline
 // inspection even where the compact renderer currently shows only text.
 #[allow(dead_code)]
 pub enum Item {
-    User { seq: u64, text: String, ts: Option<String> },
+    User { seq: u64, text: String, ts: Option<String>, images: Vec<UserImage> },
     Assistant { seq: u64, text: String, reasoning: String, usage: Option<Value>, stop_reason: Option<String>, elapsed_ms: u64 },
     Tool { call_id: String, name: String, args: Value, status: String, preview: String, exit_code: Option<i64>, duration_ms: u64, seq: u64, result_seq: u64 },
     Notice { seq: u64, level: NoticeLevel, title: String, detail: String },
@@ -490,7 +497,20 @@ impl ChatState {
                 self.verify = None;
                 self.stream.clear();
                 self.last_item_at = Some(std::time::Instant::now());
-                self.push_item(Item::User { seq, text: get("input"), ts });
+                let images: Vec<UserImage> = d
+                    .get("images")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|img| {
+                                let path = img.get("path").and_then(|p| p.as_str()).filter(|p| !p.is_empty())?.to_string();
+                                let media_type = img.get("media_type").and_then(|m| m.as_str()).unwrap_or("image/png").to_string();
+                                Some(UserImage { path, media_type })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.push_item(Item::User { seq, text: get("input"), ts, images });
             }
             "plan/updated" => {
                 self.plan = Some(Plan {

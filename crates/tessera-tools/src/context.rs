@@ -144,6 +144,10 @@ impl ContextView {
                         let label = if *is_error { "tool error" } else { "tool result" };
                         preview_parts.push(format!("[{label}] {}", truncate_chars(&one_line(&inner), 80)));
                     }
+                    Block::Image { .. } => {
+                        has_text = true;
+                        preview_parts.push("[image]".into());
+                    }
                 }
             }
             let kind = match (has_text, has_reasoning, has_calls, has_results) {

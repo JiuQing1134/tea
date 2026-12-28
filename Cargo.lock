@@ -3855,7 +3855,9 @@ dependencies = [
 name = "tessera-native"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "eframe",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -3962,6 +3964,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tessera-context",
  "tessera-dap",
  "tessera-office",
  "tessera-protocol",
@@ -3975,13 +3978,17 @@ dependencies = [
 name = "tessera-workspace"
 version = "0.1.0"
 dependencies = [
+ "flate2",
+ "futures-util",
  "ignore",
  "memchr",
  "notify",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "tessera-context",
+ "tokio",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",

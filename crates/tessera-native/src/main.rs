@@ -14,6 +14,7 @@ mod folder_picker;
 mod fonts;
 mod i18n;
 mod icons;
+mod images;
 mod platform;
 mod pricing;
 mod rpc;

@@ -11,6 +11,8 @@ use tessera_protocol::{Block, Message, ToolSpec};
 pub const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 pub const TOOL_CALL_OVERHEAD_TOKENS: u64 = 8;
 pub const TOOL_RESULT_OVERHEAD_TOKENS: u64 = 8;
+/// Flat estimate for one inline image block (provider image tokenization varies widely).
+pub const IMAGE_TOKENS: u64 = 800;
 
 pub fn estimate_text_tokens(s: &str) -> u64 {
     let mut ascii = 0u64;
@@ -31,6 +33,7 @@ pub fn estimate_block_tokens(b: &Block) -> u64 {
         Block::Reasoning { text, signature } => estimate_text_tokens(text) + signature.as_deref().map(estimate_text_tokens).unwrap_or(0) + 4,
         Block::ToolCall { name, arguments, .. } => estimate_text_tokens(name) + estimate_text_tokens(&arguments.to_string()) + TOOL_CALL_OVERHEAD_TOKENS,
         Block::ToolResult { content, .. } => content.iter().map(estimate_block_tokens).sum::<u64>() + TOOL_RESULT_OVERHEAD_TOKENS,
+        Block::Image { .. } => IMAGE_TOKENS,
     }
 }
 

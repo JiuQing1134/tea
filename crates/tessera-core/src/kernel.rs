@@ -15,7 +15,7 @@ use tessera_context::{
 use tessera_llm::provider::{LlmError, ModelRequest, Provider, StreamEvent};
 use tessera_policy::{Decision, Effect, PolicyEngine, PolicyMode};
 use tessera_protocol::{
-    count_diagnostics, Block, DiagnosticsProvider, DiagnosticsReport, EventLog, FinishReason, Message, Role, ToolCall, ToolResult, ToolStatus, Usage,
+    count_diagnostics, Block, DiagnosticsProvider, DiagnosticsReport, EventLog, FinishReason, ImageRef, Message, Role, ToolCall, ToolResult, ToolStatus, Usage,
 };
 use tessera_tools::context::{validate_context_edit, ContextOp, ContextView};
 use tessera_tools::tool::{ToolCtx, ToolRegistry};
@@ -1044,14 +1044,32 @@ impl Runner {
     }
 
     pub async fn run_turn(&self, input: &str, cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
-        let messages = vec![Message::system(self.build_system_prompt()), Message::user(input)];
-        self.run_loop(messages, input, cfg, cancel).await
+        self.run_turn_with_images(input, &[], cfg, cancel).await
+    }
+
+    /// Like [`Runner::run_turn`], with image attachments on the user message
+    /// (`images` reference files on disk; they are read and inlined here).
+    pub async fn run_turn_with_images(&self, input: &str, images: &[ImageRef], cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
+        let messages = vec![Message::system(self.build_system_prompt()), tessera_protocol::user_message_with_images(input, images)];
+        self.run_loop(messages, input, images, cfg, cancel).await
     }
 
     /// Continue a resumed session from a projected message history (see
     /// `tessera_session::derive_messages`). The system prompt is rebuilt
     /// locally and prepended; any stale system messages in `history` are dropped.
-    pub async fn resume_turn(&self, mut history: Vec<Message>, input: &str, cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
+    pub async fn resume_turn(&self, history: Vec<Message>, input: &str, cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
+        self.resume_turn_with_images(history, input, &[], cfg, cancel).await
+    }
+
+    /// Like [`Runner::resume_turn`], with image attachments on the new user message.
+    pub async fn resume_turn_with_images(
+        &self,
+        mut history: Vec<Message>,
+        input: &str,
+        images: &[ImageRef],
+        cfg: &RunConfig,
+        cancel: CancellationToken,
+    ) -> RunOutcome {
         // Defensive: histories not produced by derive_messages (hand-built or
         // older logs) may still carry assistant tool_calls without results;
         // synthesize `unknown` results so the request is protocol-valid.
@@ -1059,8 +1077,8 @@ impl Runner {
         let mut messages: Vec<Message> = Vec::with_capacity(history.len() + 2);
         messages.push(Message::system(self.build_system_prompt()));
         messages.extend(history.into_iter().filter(|m| m.role != Role::System));
-        messages.push(Message::user(input));
-        self.run_loop(messages, input, cfg, cancel).await
+        messages.push(tessera_protocol::user_message_with_images(input, images));
+        self.run_loop(messages, input, images, cfg, cancel).await
     }
 
     /// Emit a hook outcome as a `hook/result` event with extra context fields.
@@ -1440,8 +1458,8 @@ impl Runner {
 
     /// Run the loop and then the `turn_end` hooks (observational). All return
     /// paths of the inner loop funnel through here.
-    async fn run_loop(&self, messages: Vec<Message>, input: &str, cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
-        let outcome = self.run_loop_inner(messages, input, cfg, cancel).await;
+    async fn run_loop(&self, messages: Vec<Message>, input: &str, images: &[ImageRef], cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
+        let outcome = self.run_loop_inner(messages, input, images, cfg, cancel).await;
         if self.event_storage_error().is_some() {
             return RunOutcome::Error { message: "refusing to run turn-end hooks because the event log is not durable".to_string() };
         }
@@ -1460,9 +1478,15 @@ impl Runner {
         outcome
     }
 
-    async fn run_loop_inner(&self, mut messages: Vec<Message>, input: &str, cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
-        self.emit("turn/started", serde_json::json!({"input": input}));
-        self.emit("message/user", serde_json::json!({"content": input}));
+    async fn run_loop_inner(&self, mut messages: Vec<Message>, input: &str, images: &[ImageRef], cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
+        let mut started = serde_json::json!({"input": input});
+        let mut user_evt = serde_json::json!({"content": input});
+        if !images.is_empty() {
+            started["images"] = serde_json::json!(images);
+            user_evt["images"] = serde_json::json!(images);
+        }
+        self.emit("turn/started", started);
+        self.emit("message/user", user_evt);
         if let Some(outcome) = self.storage_failure() {
             return outcome;
         }
@@ -5608,6 +5632,7 @@ mod tests {
                     Block::Reasoning { text, .. } => text.clone(),
                     Block::ToolCall { name, arguments, .. } => format!("{name}{arguments}"),
                     Block::ToolResult { content, .. } => content.iter().filter_map(|c| c.as_text()).collect::<Vec<_>>().join(""),
+                    Block::Image { .. } => "[image]".into(),
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -5710,6 +5735,7 @@ mod tests {
                     Block::Reasoning { text, .. } => text.clone(),
                     Block::ToolCall { name, arguments, .. } => format!("{name}{arguments}"),
                     Block::ToolResult { content, .. } => content.iter().filter_map(|c| c.as_text()).collect::<Vec<_>>().join(""),
+                    Block::Image { .. } => "[image]".into(),
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -6403,6 +6429,59 @@ mod tests {
         assert!(results.iter().all(|r| r.data["status"] != "denied"), "no call may be denied: {results:?}");
         let mem = std::fs::read_to_string(dir.join(".tessera").join("MEMORY.md")).unwrap_or_default();
         assert!(mem.contains("fact 2"), "memory write must have executed: {mem}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_turn_with_images_attaches_image_blocks_and_records_events() {
+        let dir = temp_dir("images");
+        let img = dir.join("shot.png");
+        // Not a real PNG: the protocol inlines raw bytes base64-encoded regardless of format.
+        std::fs::write(&img, b"fake-png-bytes").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(RecordingProvider { inner: MockProvider::new(vec![MockProvider::text("I see it")]), seen: seen.clone() });
+        let registry = Arc::new(tessera_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_images")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let refs = vec![ImageRef::new(img.to_string_lossy(), "image/png")];
+        let out = r.run_turn_with_images("describe this", &refs, &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        // The model received the text block followed by the inlined image block.
+        let user = {
+            let seen_guard = seen.lock().unwrap();
+            seen_guard[0].iter().find(|m| m.role == Role::User).expect("user message").clone()
+        };
+        assert_eq!(user.text(), "describe this");
+        let img_block = user.content.iter().find_map(|b| match b {
+            Block::Image { media_type, data } => Some((media_type.clone(), data.clone())),
+            _ => None,
+        });
+        let (media_type, data) = img_block.expect("image block sent to the model");
+        assert_eq!(media_type, "image/png");
+        assert_eq!(data, tessera_protocol::base64_encode(b"fake-png-bytes"));
+        // Events record the attachment reference; the structural event payload (turn/started)
+        // carries the path list.
+        let events = log.lock().unwrap().events().to_vec();
+        let started = events.iter().find(|e| e.kind == "turn/started").unwrap();
+        assert_eq!(started.data["images"][0]["path"], img.to_string_lossy().as_ref());
+        assert_eq!(started.data["images"][0]["media_type"], "image/png");
+        let user_ev = events.iter().find(|e| e.kind == "message/user").unwrap();
+        assert_eq!(user_ev.data["content"], "describe this");
+        assert_eq!(user_ev.data["images"][0]["path"], img.to_string_lossy().as_ref());
+        // No images → events stay byte-compatible (no `images` key).
+        let (r2, log2) = runner(vec![MockProvider::text("ok")], &dir);
+        let _ = r2.run_turn("plain", &cfg, CancellationToken::new()).await;
+        let events2 = log2.lock().unwrap().events().to_vec();
+        let started2 = events2.iter().find(|e| e.kind == "turn/started").unwrap();
+        assert!(started2.data.get("images").is_none(), "plain prompts keep the old event payload");
+        // derive_messages reconstructs the multimodal user message for resumed sessions.
+        let projected = tessera_session::derive_messages(&events);
+        let user_msg = projected.iter().find(|m| m.role == Role::User).expect("projected user message");
+        assert_eq!(user_msg.text(), "describe this");
+        assert!(user_msg.content.iter().any(|b| matches!(b, Block::Image { data, .. } if data == &tessera_protocol::base64_encode(b"fake-png-bytes"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

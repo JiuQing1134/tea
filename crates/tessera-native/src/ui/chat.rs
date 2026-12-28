@@ -264,10 +264,29 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             top += 30.0;
         }
         let inner = Rect::from_min_max(pos2(msgs_rect.left() + 22.0, top), pos2(msgs_rect.right() - 22.0, msgs_rect.bottom() - 4.0));
+        // Decode any user-message image thumbnails before borrowing the timeline state
+        // immutably (texture cache lives on the app).
+        let image_paths: Vec<String> = app
+            .state
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::User { images, .. } => Some(images.iter().map(|i| i.path.clone()).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for path in image_paths {
+            let _ = app.texture_for_image(ctx, &path);
+        }
+        let pal_t = app.theme.palette();
+        let textures = &app.image_textures;
+        let timeline_state = &app.state;
+        let model = app.settings.model.clone();
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                draw_timeline(ui, app.theme.palette(), &app.state, &app.settings.model);
+                draw_timeline(ui, pal_t, timeline_state, &model, textures);
             });
         });
     }
@@ -307,7 +326,8 @@ fn draw_queue_strip(app: &mut NativeApp, ui: &mut Ui, rect: Rect) {
     if n == 0 || rect.width() < 160.0 {
         return;
     }
-    let first = crate::ui::truncate(&app.queued_prompts[0], 80);
+    let first = crate::ui::truncate(&app.queued_prompts[0].text, 80);
+    let first = if first.trim().is_empty() && !app.queued_prompts[0].images.is_empty() { format!("[{}]", t("Image")) } else { first };
     let more = if n > 1 { format!(" +{}", n - 1) } else { String::new() };
     let busy = app.state.is_busy() || app.connecting || app.awaiting_turn_start;
     let inner = Rect::from_min_max(pos2(rect.left() + 4.0, rect.center().y - 13.0), pos2(rect.right() - 4.0, rect.center().y + 13.0));
@@ -391,7 +411,7 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
     });
 }
 
-fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str) {
+fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &str, textures: &std::collections::HashMap<String, egui::TextureHandle>) {
     if let Some(plan) = &st.plan {
         egui::Frame::new()
             .fill(pal.surface)
@@ -415,11 +435,42 @@ fn draw_timeline(ui: &mut Ui, pal: &Palette, st: &ChatState, fallback_model: &st
     }
     for item in &st.items {
         match item {
-            Item::User { text, .. } => {
+            Item::User { text, images, .. } => {
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     egui::Frame::new().fill(pal.user_bubble).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                         ui.set_max_width((ui.available_width() * 0.72).max(120.0));
-                        ui.add(egui::Label::new(RichText::new(text).size(13.5).color(Color32::WHITE)).wrap());
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            if !images.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    for img in images {
+                                        if let Some(tex) = textures.get(&img.path) {
+                                            let [tw, th] = tex.size();
+                                            let scale = (230.0 / tw.max(1) as f32).min(1.0);
+                                            let size = vec2((tw as f32 * scale).max(8.0), (th as f32 * scale).max(8.0));
+                                            let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
+                                            ui.painter().add(egui::Shape::image(
+                                                tex.id(),
+                                                r,
+                                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            ));
+                                            let resp = resp.on_hover_text(img.path.clone());
+                                            crate::ui::accessible_button(&resp, t("Attached image"));
+                                        } else {
+                                            crate::ui::pill(ui, pal, &format!("🖼 {}", t("Image")), Color32::WHITE, pal.surface_2, pal.border)
+                                                .on_hover_text(img.path.clone());
+                                        }
+                                    }
+                                });
+                                if !text.trim().is_empty() {
+                                    ui.add_space(2.0);
+                                }
+                            }
+                            if !text.trim().is_empty() {
+                                ui.add(egui::Label::new(RichText::new(text).size(13.5).color(Color32::WHITE)).wrap());
+                            }
+                        });
                     });
                 });
                 ui.add_space(6.0);
@@ -638,13 +689,31 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     let inner = rect.shrink2(vec2(14.0, 10.0));
     let bottom_h = 30.0;
     let input_bottom = (inner.bottom() - bottom_h - 4.0).max(inner.top() + 10.0);
-    let input_rect = Rect::from_min_max(inner.min, pos2(inner.right(), input_bottom));
+    // Pending image thumbnails sit above the text input inside the composer card.
+    let thumbs_h = if app.pending_images.is_empty() { 0.0 } else { 54.0 };
+    let thumbs_rect = Rect::from_min_max(inner.min, pos2(inner.right(), (inner.top() + thumbs_h).min(input_bottom)));
+    let input_top = if thumbs_h > 0.0 { (inner.top() + thumbs_h + 4.0).min(input_bottom) } else { inner.top() };
+    let input_rect = Rect::from_min_max(pos2(inner.left(), input_top), pos2(inner.right(), input_bottom));
     let bar_top = (inner.bottom() - bottom_h).max(input_rect.bottom() + 2.0);
 
     // Input box. A stable id lets ↑/↓ recall sent prompts before the TextEdit sees the keys
     // (and lets us move the caret to the end of a recalled prompt).
     let composer_id = egui::Id::new("composer-input");
     let focused_prev = ctx.memory(|m| m.has_focus(composer_id));
+    // Ctrl+V with an image on the clipboard attaches the image instead of pasting text.
+    let paste_key = focused_prev
+        && ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if (modifiers.ctrl || modifiers.command) && !modifiers.alt))
+        });
+    if paste_key && app.attach_clipboard_image(ctx) {
+        // Swallow the text-paste event that came with this Ctrl+V (if the clipboard
+        // carried both text and an image).
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+        });
+    }
     // IME guard: while a preedit (composition) is active, Enter confirms the candidate
     // instead of sending. A Commit event in the same frame as Enter consumes the Enter
     // without sending; the next Enter sends the committed text.
@@ -721,6 +790,44 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 }
                 app.composer_cursor_end = true;
             }
+        }
+    }
+    // Pending image thumbnails (hover for details, ✕ removes the attachment).
+    if !app.pending_images.is_empty() && thumbs_h > 0.0 {
+        let imgs = app.pending_images.clone();
+        let mut remove_idx: Option<usize> = None;
+        let mut tui = ui.new_child(UiBuilder::new().max_rect(thumbs_rect).layout(Layout::left_to_right(Align::Center)));
+        tui.spacing_mut().item_spacing.x = 6.0;
+        for (i, img) in imgs.iter().enumerate() {
+            let (r, _resp) = tui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+            tui.painter().rect_filled(r, CornerRadius::same(8), pal.surface_2);
+            if let Some(tex) = app.image_textures.get(&img.path) {
+                let [tw, th] = tex.size();
+                let scale = (46.0 / tw.max(1) as f32).min(46.0 / th.max(1) as f32);
+                let img_rect = Rect::from_center_size(r.center(), vec2((tw as f32 * scale).max(2.0), (th as f32 * scale).max(2.0)));
+                tui.painter().add(egui::Shape::image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE));
+            } else {
+                let name: String = std::path::Path::new(&img.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| crate::ui::truncate(n, 8))
+                    .unwrap_or_else(|| t("Image").to_string());
+                tui.painter().text(r.center(), Align2::CENTER_CENTER, name, FontId::proportional(9.5), pal.muted);
+            }
+            tui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+            let xr = Rect::from_min_size(pos2(r.right() - 15.0, r.top() - 3.0), vec2(18.0, 18.0));
+            let xresp = tui.interact(xr, tui.id().with(("pending-img-remove", i)), Sense::click());
+            tui.painter().circle_filled(xr.center(), 8.0, pal.surface);
+            tui.painter().circle_stroke(xr.center(), 8.0, Stroke::new(1.0_f32, pal.border_strong));
+            icons::draw(tui.painter(), Rect::from_center_size(xr.center(), vec2(9.0, 9.0)), Icon::Close, pal.text_2);
+            if xresp.on_hover_text(t("Remove image")).clicked() {
+                remove_idx = Some(i);
+            }
+            let tip = if img.width > 0 { format!("{}×{} · {}", img.width, img.height, img.path) } else { img.path.clone() };
+            let _ = _resp.on_hover_text(tip);
+        }
+        if let Some(i) = remove_idx {
+            app.remove_pending_image(i);
         }
     }
     let mut child = ui.new_child(UiBuilder::new().max_rect(input_rect));
