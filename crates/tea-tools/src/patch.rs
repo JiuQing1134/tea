@@ -815,6 +815,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_patch_waits_for_workspace_locks_on_all_targets() {
+        let (ctx, root) = ws("lockwait");
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        read(&ctx, "r1", "a.txt").await;
+        read(&ctx, "r2", "b.txt").await;
+
+        // Another agent holds the lock on b.txt while the patch touches a.txt and b.txt.
+        let guard = crate::lock::acquire_workspace_lock(&ctx.cwd, &root.join("b.txt"), "other-agent:7", "edit", std::time::Duration::from_secs(2)).unwrap();
+        let ctx2 = ctx.clone();
+        let call = patch_call("p1", "*** Begin Patch\n*** Update File: a.txt\n@@\n-a\n+A\n*** Update File: b.txt\n@@\n-b\n+B\n*** End Patch");
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(ApplyPatchTool.execute(&call, &ctx2))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a\n", "no target may be written while any lock is still held");
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "b\n");
+        drop(guard);
+        let r = handle.join().unwrap();
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "A\n");
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "B\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn crlf_file_patch_multiline_hunk_succeeds_and_stays_crlf() {
         let (ctx, root) = ws("crlf");
         let original = "line one\r\nline two\r\nline three\r\nline four\r\n";

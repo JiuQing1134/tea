@@ -43,19 +43,13 @@ pub const MAX_LOCK_TIMEOUT_MS: u64 = 60_000;
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Metadata written into a held lock file for diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockMetadata {
     pub owner: String,
     pub pid: u32,
     pub tool: String,
     pub path: String,
     pub acquired_ms: u64,
-}
-
-impl Default for LockMetadata {
-    fn default() -> Self {
-        Self { owner: String::new(), pid: 0, tool: String::new(), path: String::new(), acquired_ms: 0 }
-    }
 }
 
 /// RAII guard for a locked workspace target. Dropping it releases both the
@@ -139,11 +133,8 @@ fn release_in_process(key: &Path) {
 /// Default lock timeout from `TEA_FILE_LOCK_TIMEOUT_MS` (milliseconds),
 /// defaulting to 3000 ms and clamped to `0..=60000`.
 pub fn default_lock_timeout() -> Duration {
-    let ms = std::env::var("TEA_FILE_LOCK_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_LOCK_TIMEOUT_MS)
-        .min(MAX_LOCK_TIMEOUT_MS);
+    let ms =
+        std::env::var("TEA_FILE_LOCK_TIMEOUT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_LOCK_TIMEOUT_MS).min(MAX_LOCK_TIMEOUT_MS);
     Duration::from_millis(ms)
 }
 
@@ -278,13 +269,7 @@ pub fn acquire_workspace_lock(workspace_root: &Path, target: &Path, owner: &str,
 /// locking overlapping sets in different orders never deadlock. If any lock
 /// fails/times out, all guards already acquired are released before returning
 /// the error.
-pub fn acquire_workspace_locks(
-    workspace_root: &Path,
-    targets: &[PathBuf],
-    owner: &str,
-    tool: &str,
-    timeout: Duration,
-) -> Result<Vec<FileLockGuard>, String> {
+pub fn acquire_workspace_locks(workspace_root: &Path, targets: &[PathBuf], owner: &str, tool: &str, timeout: Duration) -> Result<Vec<FileLockGuard>, String> {
     let mut keys: Vec<(PathBuf, PathBuf)> = targets.iter().map(|t| (normalize_lock_target(workspace_root, t), t.clone())).collect();
     keys.sort_by(|a, b| a.0.cmp(&b.0));
     keys.dedup_by(|a, b| a.0 == b.0);
@@ -595,7 +580,8 @@ mod tests {
             .map(|_| ())
             .expect_err("b is held by another writer");
         assert!(err.contains("locked by holder"), "{err}");
-        let a_guard = acquire_workspace_lock(&root, &a, "owner", "write", Duration::from_millis(200)).expect("a must have been released after the failed multi-lock");
+        let a_guard =
+            acquire_workspace_lock(&root, &a, "owner", "write", Duration::from_millis(200)).expect("a must have been released after the failed multi-lock");
         drop(a_guard);
         drop(held);
         let _ = std::fs::remove_dir_all(&root);
@@ -609,15 +595,10 @@ mod tests {
         // in-process table) and having written its metadata.
         let lock_path = lock_file_path(&root, &target);
         std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-        let mut holder = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
+        let mut holder = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path).unwrap();
         fs2::FileExt::lock_exclusive(&holder).unwrap();
-        let meta = LockMetadata {
-            owner: "other-proc:abc".into(),
-            pid: 424242,
-            tool: "edit".into(),
-            path: target.to_string_lossy().into_owned(),
-            acquired_ms: 1,
-        };
+        let meta =
+            LockMetadata { owner: "other-proc:abc".into(), pid: 424242, tool: "edit".into(), path: target.to_string_lossy().into_owned(), acquired_ms: 1 };
         holder.write_all(&serde_json::to_vec(&meta).unwrap()).unwrap();
         holder.flush().unwrap();
         write_meta_mirror(&lock_path, &meta);

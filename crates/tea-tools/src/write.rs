@@ -200,6 +200,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn write_waits_for_workspace_lock_held_by_another_writer() {
+        let (ctx, _path) = setup("lockwait", "x\n");
+        let target = ctx.resolve("created.txt");
+        let guard = acquire_workspace_lock(&ctx.cwd, &target, "other-agent:9", "edit", std::time::Duration::from_secs(2)).unwrap();
+        let call = ToolCall { id: "w-lock".into(), name: "write".into(), arguments: json!({"path": "created.txt", "content": "hello\n"}) };
+        let ctx2 = ctx.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(WriteTool.execute(&call, &ctx2))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(!target.exists(), "write must wait while another writer holds the workspace file lock");
+        drop(guard);
+        let r = handle.join().unwrap();
+        assert!(!r.status.is_error(), "{}", r.preview);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello\n");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn dangling_symlink_target_is_rejected_without_creating_outside_file() {
