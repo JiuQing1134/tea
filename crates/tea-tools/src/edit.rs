@@ -1,3 +1,4 @@
+use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -47,6 +48,13 @@ impl Tool for EditTool {
         if let Err(e) = ctx.reject_unsafe_write_path(&path) {
             return ToolResult::error(&call.id, e);
         }
+        // Cross-process workspace lock: held from before reading the file until
+        // after the write and ledger update.
+        let owner = format!("{}:{}", std::process::id(), call.id);
+        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "edit", default_lock_timeout()) {
+            Ok(guard) => guard,
+            Err(e) => return ToolResult::error(&call.id, e),
+        };
 
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,

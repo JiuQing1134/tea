@@ -90,6 +90,12 @@ pub enum AgentsCmd {
         /// While waiting, automatically accept pending approval requests (opt-in).
         #[arg(long)]
         auto_approve: bool,
+        /// Run the agent in its own git worktree (default: auto when the workspace is a git repo with a commit).
+        #[arg(long, conflicts_with = "no_isolate")]
+        isolate: bool,
+        /// Do not create a git worktree; run directly in the shared workspace.
+        #[arg(long)]
+        no_isolate: bool,
     },
     /// Auto-guide a managed agent toward a goal until it ends its final message with [TEA_DONE].
     Guide {
@@ -113,13 +119,40 @@ pub enum AgentsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Answer a pending Codex approval request (accept | acceptForSession | decline | cancel).
+    /// Answer a pending Codex / ACP approval request (accept | acceptForSession | decline | cancel).
     Approve {
         id: String,
         #[arg(long)]
         request: String,
         #[arg(long, default_value = "accept")]
         decision: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the unified diff of an isolated agent's worktree (not applied to the main workspace).
+    Diff {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply an isolated agent worktree's full delta to the clean main workspace (unstaged).
+    Apply {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an isolated agent's worktree and branch.
+    Cleanup {
+        id: String,
+        /// Remove even if the agent is busy or the worktree has uncommitted changes.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Acknowledge a file-conflict pause and allow future prompts for this agent again.
+    Resume {
+        id: String,
         #[arg(long)]
         json: bool,
     },
@@ -132,12 +165,17 @@ pub fn run(cli: AgentsCli) -> anyhow::Result<i32> {
         AgentsCmd::Send { id, text, now, wait, wait_secs, auto_approve, json } => cmd_send(&id, &text.join(" "), now, wait, wait_secs, auto_approve, json),
         AgentsCmd::Interrupt { id, json } => cmd_stop(&id, false, json),
         AgentsCmd::Stop { id, json } => cmd_stop(&id, true, json),
-        AgentsCmd::Spawn { provider, agent, prompt, cwd, model, permission, json, wait_secs, auto_approve } => {
-            cmd_spawn(provider, agent, prompt, cwd, model, permission, json, wait_secs, auto_approve)
+        AgentsCmd::Spawn { provider, agent, prompt, cwd, model, permission, json, wait_secs, auto_approve, isolate, no_isolate } => {
+            let isolate = if isolate { Some(true) } else if no_isolate { Some(false) } else { None };
+            cmd_spawn(provider, agent, prompt, cwd, model, permission, json, wait_secs, auto_approve, isolate)
         }
         AgentsCmd::Guide { id, goal, max_nudges, stay, auto_approve, json } => cmd_guide(&id, &goal, max_nudges, stay, auto_approve, json),
         AgentsCmd::Unguide { id, json } => cmd_unguide(&id, json),
         AgentsCmd::Approve { id, request, decision, json } => cmd_approve(&id, &request, &decision, json),
+        AgentsCmd::Diff { id, json } => cmd_diff(&id, json),
+        AgentsCmd::Apply { id, json } => cmd_apply(&id, json),
+        AgentsCmd::Cleanup { id, force, json } => cmd_cleanup(&id, force, json),
+        AgentsCmd::Resume { id, json } => cmd_resume(&id, json),
     }
 }
 
@@ -186,6 +224,17 @@ fn cmd_list(json: bool, _all: bool) -> anyhow::Result<i32> {
     if let Some((k, d)) = snap.directives.iter().find(|(_, d)| d.active) {
         println!("\nGuiding {k}: {:?} ({}/{})", d.goal, d.nudges, d.max_nudges);
     }
+    for a in &snap.agents {
+        if a.paused {
+            println!("\nPAUSED {}: {}", a.key, a.conflict_note.as_deref().unwrap_or("file conflict"));
+        }
+        if let Some(wt) = &a.worktree {
+            println!("WORKTREE {}: {} (branch {})", a.key, wt.path, wt.branch);
+        }
+    }
+    for c in &snap.conflicts {
+        println!("\nCONFLICT [{}] {}", c.kind, c.message);
+    }
     Ok(0)
 }
 
@@ -219,6 +268,12 @@ fn cmd_show(id: &str, json: bool, limit: usize) -> anyhow::Result<i32> {
         println!("workspace: {ws}");
     }
     println!("key: {id}");
+    if let Some(wt) = &agent.worktree {
+        println!("worktree: {} (branch {}, base {}, repo {})", wt.path, wt.branch, wt.base_ref, wt.repo_root);
+    }
+    if agent.paused {
+        println!("paused: {}", agent.conflict_note.as_deref().unwrap_or("file conflict"));
+    }
     let caps = &agent.capabilities;
     println!(
         "control: follow_up={} steer={} interrupt={} stop={} fork={} fork_required={} same_session={}",
@@ -320,6 +375,7 @@ fn cmd_spawn(
     json: bool,
     wait_secs: u64,
     auto_approve: bool,
+    isolate: Option<bool>,
 ) -> anyhow::Result<i32> {
     let provider = Provider::parse(&provider).map_err(|e| anyhow!(e))?;
     let cwd = cwd.unwrap_or(std::env::current_dir()?);
@@ -434,3 +490,57 @@ fn cmd_approve(id: &str, request: &str, decision: &str, json: bool) -> anyhow::R
     }
     Ok(0)
 }
+
+fn cmd_diff(id: &str, json: bool) -> anyhow::Result<i32> {
+    let mut hub = hub();
+    hub.refresh();
+    let diff = hub.agent_diff(id).map_err(|e| anyhow!(e))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "agent": id, "diff": diff, "bytes": diff.len()}))?);
+    } else if diff.trim().is_empty() {
+        println!("No changes in the worktree of {id}.");
+    } else {
+        print!("{diff}");
+        if !diff.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_apply(id: &str, json: bool) -> anyhow::Result<i32> {
+    let mut hub = hub();
+    hub.refresh();
+    let msg = hub.agent_apply(id).map_err(|e| anyhow!(e))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "agent": id, "message": msg}))?);
+    } else {
+        println!("{msg}");
+    }
+    Ok(0)
+}
+
+fn cmd_cleanup(id: &str, force: bool, json: bool) -> anyhow::Result<i32> {
+    let mut hub = hub();
+    hub.refresh();
+    let msg = hub.agent_cleanup(id, force).map_err(|e| anyhow!(e))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "agent": id, "message": msg}))?);
+    } else {
+        println!("{msg}");
+    }
+    Ok(0)
+}
+
+fn cmd_resume(id: &str, json: bool) -> anyhow::Result<i32> {
+    let mut hub = hub();
+    hub.refresh();
+    let msg = hub.resume_agent(id).map_err(|e| anyhow!(e))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "agent": id, "message": msg}))?);
+    } else {
+        println!("{msg}");
+    }
+    Ok(0)
+}
+

@@ -246,6 +246,7 @@ fn drain_events(hub: &mut tea_agents::Hub, ctx: &egui::Context, tx: &Sender<crat
             HubEvent::Status { text } => emit(ctx, tx, AgentMsg::Status(text)),
             HubEvent::Toast { level, text } => emit(ctx, tx, AgentMsg::Toast { level, text }),
             HubEvent::Error(e) => emit(ctx, tx, AgentMsg::Error(e)),
+            HubEvent::Diff { .. } => {}
             HubEvent::Directive { .. } => {}
         }
     }
@@ -471,7 +472,7 @@ impl NativeApp {
         };
         self.ensure_agents_bridge(ctx);
         self.agents.status = crate::i18n::t("Starting agent…");
-        self.agent_cmd_quiet(HubCommand::Spawn { provider: form.provider, agent_id, cwd, prompt, model, permission });
+        self.agent_cmd_quiet(HubCommand::Spawn { provider: form.provider, agent_id, cwd, prompt, model, permission, isolate: None });
         self.agents.new_agent.prompt.clear();
     }
 

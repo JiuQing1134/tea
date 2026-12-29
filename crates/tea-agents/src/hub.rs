@@ -7,12 +7,13 @@ use crate::claude::{ClaudeAdapter, ClaudeLiveAgent, ClaudeTranscript, SpawnResul
 use crate::codex::{self, CodexRuntime, CodexThreadInfo, RuntimeThread};
 use crate::paths::AgentPaths;
 use crate::tea;
+use crate::worktree;
 use crate::types::*;
-use crate::util::{collapse_ws, now_secs, read_json, truncate_chars};
+use crate::util::{collapse_ws, now_ms, now_secs, read_json, truncate_chars};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const TURN_DONE_MARKER: &str = "[TEA_DONE]";
@@ -34,6 +35,18 @@ struct PersistedState {
     /// Codex thread ids Tea has started / forked / adopted.
     #[serde(default)]
     codex_owned: Vec<String>,
+    /// Per-agent isolated worktrees (`agent key` → metadata).
+    #[serde(default)]
+    worktrees: BTreeMap<String, WorktreeInfo>,
+}
+
+/// Why an agent's future prompts are paused by the conflict coordinator.
+#[derive(Debug, Clone)]
+struct PauseInfo {
+    conflict_key: String,
+    path: String,
+    other: String,
+    at: i64,
 }
 
 struct PendingRaw {
@@ -67,6 +80,13 @@ pub struct Hub {
     codex_extra_home: Option<PathBuf>,
     /// Force the isolated Codex home after a cloud-config failure on the real home.
     codex_force_isolated: bool,
+    /// Isolated git worktrees assigned to hub-spawned agents.
+    worktrees: BTreeMap<String, WorktreeInfo>,
+    worktree_seq: u64,
+    /// Agents paused by the conflict coordinator (key → pause reason).
+    paused: HashMap<String, PauseInfo>,
+    /// Detected file overlaps (conflict map key → info).
+    conflicts: BTreeMap<String, ConflictInfo>,
     tea_sessions: Vec<AgentSummary>,
     timeline_cache: HashMap<String, (u64, i64, AgentTimeline)>,
     events: Vec<HubEvent>,
@@ -108,6 +128,10 @@ impl Hub {
             codex_rollouts: HashMap::new(),
             codex_extra_home: None,
             codex_force_isolated: isolated_ready,
+            worktrees: state.worktrees,
+            worktree_seq: 0,
+            paused: HashMap::new(),
+            conflicts: BTreeMap::new(),
             tea_sessions: Vec::new(),
             timeline_cache: HashMap::new(),
             events: Vec::new(),
@@ -143,6 +167,7 @@ impl Hub {
             directives: self.directives.clone(),
             claude_bg: self.managed_bg.clone(),
             codex_owned: self.managed_codex.iter().cloned().collect(),
+            worktrees: self.worktrees.clone(),
         };
         if let Ok(mut bytes) = serde_json::to_vec_pretty(&state) {
             bytes.push(b'\n');
@@ -240,6 +265,7 @@ impl Hub {
             approvals,
             directives: self.directives.iter().map(|(k, d)| (k.clone(), d.clone())).collect(),
             warnings: [self.claude_warning.clone(), self.codex_warning.clone()].into_iter().flatten().collect(),
+            conflicts: self.conflicts.values().cloned().collect(),
         };
     }
 
@@ -250,6 +276,13 @@ impl Hub {
         self.merge_acp(&mut map);
         for s in self.tea_sessions.clone() {
             map.insert(s.key.clone(), s);
+        }
+        for s in map.values_mut() {
+            s.worktree = self.worktrees.get(&s.key).cloned();
+            if let Some(p) = self.paused.get(&s.key) {
+                s.paused = true;
+                s.conflict_note = Some(format!("Paused: file conflict on `{}` with {} (resolve it, then resume this agent)", p.path, p.other));
+            }
         }
         let mut counts: HashMap<String, u32> = HashMap::new();
         for p in self.all_approvals() {
@@ -302,6 +335,9 @@ impl Hub {
                     capabilities: caps,
                     last_assistant: tr.last_assistant.clone(),
                     pending_approvals: 0,
+                    worktree: None,
+                    paused: false,
+                    conflict_note: None,
                     transcript_path: Some(tr.path.clone()),
                 },
             );
@@ -380,6 +416,9 @@ impl Hub {
                     capabilities: claude_caps(None, true),
                     last_assistant: String::new(),
                     pending_approvals: 0,
+                    worktree: None,
+                    paused: false,
+                    conflict_note: None,
                     transcript_path: None,
                 },
             );
@@ -414,6 +453,9 @@ impl Hub {
                     capabilities: caps,
                     last_assistant: info.last_assistant.clone(),
                     pending_approvals: 0,
+                    worktree: None,
+                    paused: false,
+                    conflict_note: None,
                     transcript_path: info.path.clone(),
                 },
             );
@@ -526,6 +568,9 @@ impl Hub {
                     capabilities: caps,
                     last_assistant,
                     pending_approvals: st.pending.len() as u32,
+                    worktree: None,
+                    paused: false,
+                    conflict_note: None,
                     transcript_path: None,
                 },
             );
@@ -538,16 +583,19 @@ impl Hub {
         let now_i = Instant::now();
         self.run_discovery(now_i);
         self.build_agents(now_secs());
+        // Merge coordinator: detect overlapping file edits, pause shared-workspace later
+        // writers, and record merge risks for isolated worktrees.
+        self.update_conflicts();
+        self.build_agents(now_secs());
         self.flush_queues(Instant::now());
         self.process_directives(Instant::now());
         if self.force_scan {
             self.pump_codex();
             self.run_discovery(Instant::now());
-            self.build_agents(now_secs());
-        } else {
-            // Directive nudges / queue sends may have changed counts; refresh summaries.
-            self.build_agents(now_secs());
         }
+        // Sends/nudges may have spawned or changed state; refresh summaries (and conflicts
+        // only on the next refresh so a just-sent turn is not interrupted immediately).
+        self.build_agents(now_secs());
         self.snapshot.clone()
     }
 
@@ -772,6 +820,12 @@ impl Hub {
             self.refresh();
         }
         let agent = self.agents.iter().find(|a| a.key == key).cloned().ok_or_else(|| format!("unknown agent: {key}"))?;
+        if let Some(p) = self.paused.get(key) {
+            return Err(format!(
+                "Agent {key} is paused because of a file conflict on `{}` with {}; resolve the overlap and run `te agents resume {key}` first.",
+                p.path, p.other
+            ));
+        }
         match agent.provider {
             Provider::Claude => self.send_claude(&agent, text, force),
             Provider::Codex => self.send_codex(&agent, text),
@@ -799,6 +853,7 @@ impl Hub {
             queued: busy,
             forked: false,
             short_id: None,
+            worktree: None,
             message: if busy { "Message queued for the ACP agent's next turn.".into() } else { "Sent to the ACP agent.".into() },
         })
     }
@@ -849,6 +904,7 @@ impl Hub {
                     queued: true,
                     forked: false,
                     short_id: agent.short_id.clone(),
+                    worktree: None,
                     message: format!("{} is working; message queued until the turn ends.", agent.display_title()),
                 });
             }
@@ -870,6 +926,7 @@ impl Hub {
                 queued: false,
                 forked,
                 short_id: Some(final_short),
+                worktree: None,
                 message: if forked {
                     "Claude started a copy; Tea continues in the copy.".into()
                 } else {
@@ -888,7 +945,7 @@ impl Hub {
         } else {
             "Session resumed in the background under the same id.".into()
         };
-        Ok(SendOutcome { key: new_key, provider: Provider::Claude, queued: false, forked, short_id: Some(final_short), message })
+        Ok(SendOutcome { key: new_key, provider: Provider::Claude, queued: false, forked, short_id: Some(final_short), worktree: None, message })
     }
 
     fn send_codex(&mut self, agent: &AgentSummary, text: &str) -> Result<SendOutcome, String> {
@@ -983,6 +1040,7 @@ impl Hub {
             queued: false,
             forked,
             short_id: None,
+            worktree: None,
             message: if forked {
                 "External Codex session forked; Tea now controls the copy (the original is untouched).".into()
             } else {
@@ -993,6 +1051,15 @@ impl Hub {
 
     // ------------------------------------------------------------------ spawn / interrupt / stop
 
+    fn next_worktree_id(&mut self) -> String {
+        self.worktree_seq = self.worktree_seq.wrapping_add(1);
+        let x = (now_ms() as u64) ^ ((std::process::id() as u64) << 17) ^ self.worktree_seq.wrapping_mul(0x9e37_79b9);
+        format!("agent_{:08x}", (x as u32) ^ ((x >> 32) as u32))
+    }
+
+    /// Spawn a new agent. In a git repository with at least one commit the new agent gets
+    /// its own worktree (`.tea/worktrees/agents/<id>`, branch `tea/agent-<id>`) unless
+    /// isolation is disabled (`isolate: Some(false)` or `TEA_AGENT_ISOLATE=0`).
     pub fn spawn(&mut self, req: SpawnRequest) -> Result<SendOutcome, String> {
         let cwd = req.cwd.trim().to_string();
         let prompt = req.prompt.trim().to_string();
@@ -1006,11 +1073,81 @@ impl Hub {
         if !cwd_path.is_dir() {
             return Err(format!("workspace is not a directory: {cwd}"));
         }
-        let model = req.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
-        let permission = req.permission.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        let supported = worktree::worktree_supported(&cwd_path);
+        let env_disabled = std::env::var("TEA_AGENT_ISOLATE").map(|v| v.trim() == "0").unwrap_or(false);
+        let isolate = match req.isolate {
+            Some(true) => {
+                if !supported {
+                    return Err("worktree isolation requires a git repository with at least one commit".into());
+                }
+                true
+            }
+            Some(false) => false,
+            None => supported && !env_disabled,
+        };
+        let prepared: Option<worktree::CreatedWorktree> = if isolate {
+            let mut last_err = String::new();
+            let mut created = None;
+            for _ in 0..5 {
+                let id = self.next_worktree_id();
+                match worktree::create_worktree(&cwd_path, &id) {
+                    Ok(w) => {
+                        created = Some(w);
+                        break;
+                    }
+                    Err(e) => {
+                        let retry = e.contains("already exists");
+                        last_err = e;
+                        if !retry {
+                            break;
+                        }
+                    }
+                }
+            }
+            match created {
+                Some(w) => Some(w),
+                None => return Err(format!("could not create isolated git worktree: {last_err}")),
+            }
+        } else {
+            None
+        };
+        let effective_cwd = prepared.as_ref().map(|w| w.path.clone()).unwrap_or_else(|| cwd_path.clone());
+        let result = self.spawn_with_provider(&req, &effective_cwd, &prompt);
+        match result {
+            Ok(mut out) => {
+                if let Some(w) = prepared {
+                    let info = WorktreeInfo {
+                        id: w.worktree_id.clone(),
+                        repo_root: w.repo_root.to_string_lossy().to_string(),
+                        path: w.path.to_string_lossy().to_string(),
+                        branch: w.branch.clone(),
+                        base_ref: w.base_ref.clone(),
+                        created_at: now_secs(),
+                    };
+                    out.message.push_str(&format!(" Isolated git worktree: {} (branch {}).", w.path.display(), w.branch));
+                    out.worktree = Some(info.clone());
+                    self.worktrees.insert(out.key.clone(), info);
+                    self.save_state();
+                    self.force_scan = true;
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                if let Some(w) = prepared {
+                    let _ = worktree::remove_worktree(&w.repo_root, &w.path, &w.branch, true);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn spawn_with_provider(&mut self, req: &SpawnRequest, cwd_path: &Path, prompt: &str) -> Result<SendOutcome, String> {
+        let model = req.model.clone().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        let permission = req.permission.clone().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        let cwd_str = cwd_path.to_string_lossy().to_string();
         match req.provider {
             Provider::Claude => {
-                let res = self.claude.start_new(&prompt, &cwd_path, model.as_deref(), permission.as_deref())?;
+                let res = self.claude.start_new(prompt, cwd_path, model.as_deref(), permission.as_deref())?;
                 let (sid, short) = self.resolve_claude_background("", &res, 12)?;
                 let key = format!("claude:{sid}");
                 Ok(SendOutcome {
@@ -1019,11 +1156,12 @@ impl Hub {
                     queued: false,
                     forked: false,
                     short_id: Some(short),
+                    worktree: None,
                     message: "Claude Code background session started.".into(),
                 })
             }
             Provider::Codex => {
-                let mut params = json!({"cwd": cwd});
+                let mut params = json!({"cwd": cwd_str.clone()});
                 if let Some(m) = &model {
                     params["model"] = json!(m);
                 }
@@ -1034,7 +1172,7 @@ impl Hub {
                     tid.clone(),
                     RuntimeThread {
                         id: tid.clone(),
-                        cwd: cwd2.or(Some(cwd)),
+                        cwd: cwd2.or(Some(cwd_str)),
                         model: model.clone(),
                         path,
                         active_turn: None,
@@ -1055,7 +1193,7 @@ impl Hub {
                 self.pump_codex();
                 self.force_scan = true;
                 let key = format!("codex:{tid}");
-                Ok(SendOutcome { key, provider: Provider::Codex, queued: false, forked: false, short_id: None, message: "Codex thread started.".into() })
+                Ok(SendOutcome { key, provider: Provider::Codex, queued: false, forked: false, short_id: None, worktree: None, message: "Codex thread started.".into() })
             }
             Provider::Acp => {
                 let agent_id = req
@@ -1065,7 +1203,7 @@ impl Hub {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "ACP spawn requires an agent id (for example gemini, opencode, goose).".to_string())?
                     .to_string();
-                let handle = spawn_acp_session(&agent_id, &cwd_path, Some(prompt.clone()))?;
+                let handle = spawn_acp_session(&agent_id, cwd_path, Some(prompt.to_string()))?;
                 let key = handle.key.clone();
                 self.acp.insert(key.clone(), handle);
                 self.force_scan = true;
@@ -1075,11 +1213,83 @@ impl Hub {
                     queued: false,
                     forked: false,
                     short_id: None,
+                    worktree: None,
                     message: format!("ACP agent {agent_id} started."),
                 })
             }
             Provider::Tea => Err("Tea sessions are started from Tea Chats; choose Claude Code, Codex or an ACP agent here.".into()),
         }
+    }
+
+    fn require_worktree(&mut self, key: &str) -> Result<(AgentSummary, WorktreeInfo), String> {
+        if !self.agents.iter().any(|a| a.key == key) {
+            self.refresh();
+        }
+        let agent = self.agents.iter().find(|a| a.key == key).cloned().ok_or_else(|| format!("unknown agent: {key}"))?;
+        let wt = self
+            .worktrees
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("Agent {key} has no isolated worktree (it was not spawned with isolation, or its worktree was cleaned up)."))?;
+        Ok((agent, wt))
+    }
+
+    /// Unified diff of an isolated agent's worktree against the commit it branched from.
+    pub fn agent_diff(&mut self, key: &str) -> Result<String, String> {
+        let (_agent, wt) = self.require_worktree(key)?;
+        let path = PathBuf::from(&wt.path);
+        if !path.is_dir() {
+            return Err(format!("agent worktree does not exist: {}", wt.path));
+        }
+        worktree::diff_worktree(&path)
+    }
+
+    /// Apply the complete worktree delta to the clean main workspace (unstaged, checked
+    /// first). Refuses while the agent is still busy or when the main workspace is dirty.
+    pub fn agent_apply(&mut self, key: &str) -> Result<String, String> {
+        let (agent, wt) = self.require_worktree(key)?;
+        if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+            return Err("Agent is still working; wait for it to finish, stop it, or interrupt before applying its worktree.".into());
+        }
+        let repo = PathBuf::from(&wt.repo_root);
+        let path = PathBuf::from(&wt.path);
+        worktree::apply_worktree(&repo, &path)?;
+        self.force_scan = true;
+        let msg = format!("Applied worktree {} ({}) to {}; changes are unstaged in the main workspace.", wt.id, wt.branch, wt.repo_root);
+        self.emit(HubEvent::Toast { level: "success".into(), text: msg.clone() });
+        Ok(msg)
+    }
+
+    /// Remove an agent's isolated worktree and branch (refuses dirty worktrees unless forced).
+    pub fn agent_cleanup(&mut self, key: &str, force: bool) -> Result<String, String> {
+        let (agent, wt) = self.require_worktree(key)?;
+        if !force && (agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput)) {
+            return Err("Agent is still working; stop it first or pass force to clean up its worktree.".into());
+        }
+        worktree::remove_worktree(Path::new(&wt.repo_root), Path::new(&wt.path), &wt.branch, force)?;
+        self.worktrees.remove(key);
+        self.conflicts.retain(|_, c| !c.agents.contains(&key.to_string()));
+        self.save_state();
+        self.force_scan = true;
+        let msg = format!("Removed worktree {} ({}) and branch {}.", wt.path, wt.id, wt.branch);
+        self.emit(HubEvent::Toast { level: "info".into(), text: msg.clone() });
+        Ok(msg)
+    }
+
+    /// Acknowledge a file-conflict pause and allow future prompts for this agent again.
+    pub fn resume_agent(&mut self, key: &str) -> Result<String, String> {
+        let Some(p) = self.paused.remove(key) else {
+            return Ok(format!("Agent {key} is not paused."));
+        };
+        for c in self.conflicts.values_mut() {
+            if c.later.as_deref() == Some(key) || c.agents.iter().any(|a| a == key) {
+                c.paused = false;
+            }
+        }
+        self.force_scan = true;
+        let msg = format!("Resumed {key}; conflict on `{}` with {} acknowledged. Apply/merge or clean up the worktrees before sending new edits.", p.path, p.other);
+        self.emit(HubEvent::Toast { level: "info".into(), text: msg.clone() });
+        Ok(msg)
     }
 
     pub fn interrupt(&mut self, key: &str) -> Result<String, String> {
@@ -1191,6 +1401,9 @@ impl Hub {
             self.refresh();
         }
         let agent = self.agents.iter().find(|a| a.key == key).cloned().ok_or_else(|| format!("unknown agent: {key}"))?;
+        if self.paused.contains_key(key) {
+            return Err(format!("Agent {key} is paused because of a file conflict; resolve it and run `te agents resume {key}` before enabling auto-guidance."));
+        }
         if !agent.capabilities.follow_up || agent.capabilities.fork_required {
             return Err("Take this agent over first (send it a message so Tea has a managed copy), then enable auto-guidance.".into());
         }
@@ -1231,6 +1444,9 @@ impl Hub {
                 }
             }
             let Some(agent) = self.agents.iter().find(|a| a.key == key).cloned() else { continue };
+            if self.paused.contains_key(&key) {
+                continue;
+            }
             if !agent.capabilities.follow_up || agent.capabilities.fork_required {
                 continue;
             }
@@ -1273,6 +1489,9 @@ impl Hub {
         for key in keys {
             let Some(mut d) = self.directives.get(&key).cloned() else { continue };
             let Some(agent) = self.agents.iter().find(|a| a.key == key).cloned() else { continue };
+            if self.paused.contains_key(&key) {
+                continue;
+            }
             if !agent.capabilities.follow_up || agent.capabilities.fork_required {
                 continue;
             }
@@ -1374,6 +1593,151 @@ impl Hub {
 
     // ------------------------------------------------------------------ worker command entry
 
+    // ------------------------------------------------------------------ merge coordinator
+
+    /// Detect agents that modified the same repository/workspace path:
+    /// - two agents sharing one working directory → pause the later writer (interrupt it
+    ///   when Tea controls it) and notify;
+    /// - isolated worktrees → record a merge-conflict risk (they never share files; the
+    ///   conflict is resolved when applying the second worktree).
+    fn update_conflicts(&mut self) {
+        let now = now_secs();
+        let agents = self.agents.clone();
+        // (scope, relative path) → agent key → (isolated, first_touch_ts)
+        let mut overlaps: BTreeMap<(String, String), BTreeMap<String, (bool, i64)>> = BTreeMap::new();
+        for agent in &agents {
+            if agent.provider == Provider::Tea {
+                continue;
+            }
+            if let Some(wt) = self.worktrees.get(&agent.key) {
+                let wt_path = PathBuf::from(&wt.path);
+                if !wt_path.is_dir() {
+                    continue;
+                }
+                let scope = normalize_scope(Path::new(&wt.repo_root));
+                let touched = agent.started_at.unwrap_or(now);
+                for path in worktree::changed_paths(&wt_path) {
+                    overlaps.entry((scope.clone(), path)).or_default().entry(agent.key.clone()).or_insert((true, touched));
+                }
+                continue;
+            }
+            // Shared-workspace agents: infer written paths from write-like tool calls in
+            // the timeline. Only live sessions participate in write-conflict pausing.
+            if !agent.live {
+                continue;
+            }
+            let Some(ws) = agent.workspace.clone() else { continue };
+            let ws_path = PathBuf::from(&ws);
+            let scope = normalize_scope(&ws_path);
+            let timeline = self.timeline_for(agent, 240);
+            let busy = agent.status.is_busy();
+            let mut per_path: BTreeMap<String, i64> = BTreeMap::new();
+            for ev in &timeline.events {
+                if ev.kind != AgentEventKind::ToolCall {
+                    continue;
+                }
+                let ts = ev.timestamp.unwrap_or(agent.updated_at.unwrap_or(now));
+                if !busy && now.saturating_sub(ts) > 3600 {
+                    continue;
+                }
+                for raw in write_paths_from_event(ev) {
+                    if let Some(rel) = normalize_relative_path(&raw, &ws_path) {
+                        per_path.entry(rel).and_modify(|t| *t = (*t).min(ts)).or_insert(ts);
+                    }
+                }
+            }
+            for (path, ts) in per_path {
+                overlaps.entry((scope.clone(), path)).or_default().entry(agent.key.clone()).or_insert((false, ts));
+            }
+        }
+
+        let existing = self.conflicts.clone();
+        let mut next: BTreeMap<String, ConflictInfo> = BTreeMap::new();
+        for ((scope, path), claims) in overlaps {
+            if claims.len() < 2 {
+                continue;
+            }
+            let mut list: Vec<(String, bool, i64)> = claims.into_iter().map(|(k, (iso, ts))| (k, iso, ts)).collect();
+            list.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            let mut involved: Vec<String> = list.iter().map(|c| c.0.clone()).collect();
+            involved.sort();
+            involved.dedup();
+            let all_shared = list.iter().all(|c| !c.1);
+            let kind = if all_shared { "shared_write" } else { "merge_risk" };
+            let map_key = format!("{kind}|{scope}|{path}");
+            if let Some(mut old) = existing.get(&map_key).cloned() {
+                old.agents = involved;
+                next.insert(map_key, old);
+                continue;
+            }
+            if all_shared {
+                let (later, _, _) = list.last().cloned().expect("at least two claims");
+                let other = list.iter().filter(|c| c.0 != later).map(|c| c.0.clone()).collect::<Vec<_>>().join(", ");
+                let mut notes: Vec<String> = Vec::new();
+                if let Some(later_agent) = agents.iter().find(|a| a.key == later).cloned() {
+                    if later_agent.status.is_busy() {
+                        match later_agent.provider {
+                            Provider::Claude => {
+                                if let Err(e) = self.stop_claude(&later_agent) {
+                                    notes.push(format!("could not interrupt: {e}"));
+                                }
+                            }
+                            Provider::Codex => {
+                                if let Err(e) = self.interrupt_codex(&later_agent) {
+                                    notes.push(format!("could not interrupt: {e}"));
+                                }
+                            }
+                            Provider::Acp => notes.push("ACP turns cannot be interrupted yet; its current turn may still write".into()),
+                            Provider::Tea => {}
+                        }
+                    }
+                }
+                let mut message = format!(
+                    "File conflict on `{path}`: {other} and {later} both modified it in the shared workspace. Paused {later} to prevent an overwrite; resolve the overlap, then run `te agents resume {later}`."
+                );
+                if !notes.is_empty() {
+                    message.push_str(&format!(" ({})", notes.join("; ")));
+                }
+                next.insert(
+                    map_key,
+                    ConflictInfo { path: path.clone(), agents: involved, kind: "shared_write".into(), later: Some(later.clone()), paused: true, message: message.clone() },
+                );
+                self.emit(HubEvent::Toast { level: "warning".into(), text: message });
+            } else {
+                let names = list.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join(" and ");
+                let message = format!(
+                    "Merge conflict risk on `{path}`: {names} both changed it in isolated worktrees. Apply one worktree first, then resolve or rebase the other before applying it."
+                );
+                next.insert(
+                    map_key,
+                    ConflictInfo { path: path.clone(), agents: involved, kind: "merge_risk".into(), later: None, paused: false, message: message.clone() },
+                );
+                self.emit(HubEvent::Toast { level: "warning".into(), text: message });
+            }
+        }
+        self.conflicts = next;
+        self.sync_paused_from_conflicts();
+    }
+
+    /// Maintain `paused` from conflict entries; auto-resume agents whose overlap cleared.
+    fn sync_paused_from_conflicts(&mut self) {
+        let now = now_secs();
+        let mut next: HashMap<String, PauseInfo> = HashMap::new();
+        for c in self.conflicts.values() {
+            if c.kind == "shared_write" && c.paused {
+                if let Some(later) = &c.later {
+                    let other = c.agents.iter().filter(|a| *a != later).cloned().collect::<Vec<_>>().join(", ");
+                    next.entry(later.clone()).or_insert_with(|| PauseInfo { conflict_key: c.key(), path: c.path.clone(), other, at: now });
+                }
+            }
+        }
+        let cleared: Vec<String> = self.paused.keys().filter(|k| !next.contains_key(*k)).cloned().collect();
+        self.paused = next;
+        for key in cleared {
+            self.emit(HubEvent::Toast { level: "info".into(), text: format!("File conflict cleared; resumed {key}.") });
+        }
+    }
+
     pub fn handle_command(&mut self, cmd: HubCommand) -> Result<(), String> {
         match cmd {
             HubCommand::Refresh => {
@@ -1403,8 +1767,8 @@ impl Hub {
                 self.emit(HubEvent::Toast { level: "info".into(), text: msg });
                 Ok(())
             }
-            HubCommand::Spawn { provider, agent_id, cwd, prompt, model, permission } => {
-                let outcome = self.spawn(SpawnRequest { provider, agent_id, cwd, prompt, model, permission })?;
+            HubCommand::Spawn { provider, agent_id, cwd, prompt, model, permission, isolate } => {
+                let outcome = self.spawn(SpawnRequest { provider, agent_id, cwd, prompt, model, permission, isolate })?;
                 self.emit(HubEvent::Focus { key: outcome.key.clone() });
                 self.emit(HubEvent::Toast { level: "success".into(), text: outcome.message.clone() });
                 Ok(())
@@ -1424,6 +1788,23 @@ impl Hub {
             }
             HubCommand::AnswerApproval { key, request_id, decision } => {
                 self.answer_approval(&key, &request_id, &decision)?;
+                Ok(())
+            }
+            HubCommand::AgentDiff { key } => {
+                let diff = self.agent_diff(&key)?;
+                self.emit(HubEvent::Diff { key, diff });
+                Ok(())
+            }
+            HubCommand::AgentApply { key } => {
+                self.agent_apply(&key)?;
+                Ok(())
+            }
+            HubCommand::AgentCleanup { key, force } => {
+                self.agent_cleanup(&key, force)?;
+                Ok(())
+            }
+            HubCommand::ResumeAgent { key } => {
+                self.resume_agent(&key)?;
                 Ok(())
             }
             HubCommand::Shutdown => Ok(()),
@@ -1522,6 +1903,121 @@ fn codex_rollout_status(info: &CodexThreadInfo, now: i64) -> AgentStatus {
         AgentStatus::Unknown => AgentStatus::Unknown,
         _ => AgentStatus::Offline,
     }
+}
+
+fn normalize_scope(path: &Path) -> String {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canon.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Normalize a path reported by an agent tool call to a workspace-relative slash path.
+/// Returns None for paths outside the workspace or under `.tea/`.
+fn normalize_relative_path(raw: &str, workspace: &Path) -> Option<String> {
+    let raw = raw.trim().trim_matches('"').trim_matches('\'');
+    if raw.is_empty() || raw.contains('\n') || raw.len() > 1024 {
+        return None;
+    }
+    let p = Path::new(raw);
+    let rel = if p.is_absolute() {
+        let ws = normalize_scope(workspace);
+        let target = normalize_scope(p);
+        if target == ws {
+            return None;
+        }
+        let prefix = format!("{ws}/");
+        target.strip_prefix(&prefix)?.to_string()
+    } else {
+        let s = raw.replace('\\', "/");
+        let s = s.trim_start_matches("./").to_string();
+        if s.is_empty() || s == ".." || s.starts_with("../") {
+            return None;
+        }
+        s
+    };
+    if rel.is_empty() || rel.starts_with(".tea/") {
+        None
+    } else {
+        Some(rel)
+    }
+}
+
+fn collect_paths_from_json(v: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                match k.as_str() {
+                    "path" | "file_path" | "filePath" | "notebook_path" | "target_file" | "filename" | "file" => {
+                        if let Some(s) = val.as_str() {
+                            if !s.trim().is_empty() {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                    "changes" => {
+                        if let Some(obj) = val.as_object() {
+                            for p in obj.keys() {
+                                out.push(p.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                collect_paths_from_json(val, out, depth + 1);
+            }
+        }
+        Value::Array(arr) => {
+            for x in arr {
+                collect_paths_from_json(x, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract file paths a write-like tool call touched. Read-only tools (Read/Grep/Glob …)
+/// are ignored via the title filter.
+fn write_paths_from_event(ev: &AgentEvent) -> Vec<String> {
+    let title = ev.title.clone().unwrap_or_default();
+    let tl = title.to_ascii_lowercase();
+    let write_like = ["write", "edit", "patch", "file change", "filechange", "create", "delete", "move", "rename", "notebook"].iter().any(|k| tl.contains(k));
+    if !write_like {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(detail) = ev.detail.as_deref() {
+        if let Ok(v) = serde_json::from_str::<Value>(detail) {
+            collect_paths_from_json(&v, &mut out, 0);
+        }
+        if tl.contains("file change") || tl.contains("filechange") || tl.contains("patch") {
+            for line in detail.lines() {
+                if let Some(idx) = line.rfind(" (") {
+                    let p = line[..idx].trim();
+                    if !p.is_empty() && (p.contains('/') || p.contains('\\') || p.contains('.')) {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if (tl.contains("file change") || tl.contains("filechange")) && out.is_empty() {
+        for part in ev.text.split(',') {
+            let p = part.trim();
+            let p = p.strip_prefix("add ").or_else(|| p.strip_prefix("update ")).or_else(|| p.strip_prefix("delete ")).or_else(|| p.strip_prefix("move ")).unwrap_or(p).trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn codex_steer_miss(err: &str) -> bool {

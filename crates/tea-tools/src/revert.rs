@@ -1,5 +1,6 @@
 use crate::artifact::ArtifactStore;
 use crate::edit::make_diff;
+use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -46,6 +47,13 @@ impl Tool for RevertTool {
         if let Err(e) = ctx.reject_unsafe_write_path(&path) {
             return ToolResult::error(&call.id, e);
         }
+        // Cross-process workspace lock: held from before reading the current
+        // content until after the restore and ledger update.
+        let owner = format!("{}:{}", std::process::id(), call.id);
+        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "revert", default_lock_timeout()) {
+            Ok(guard) => guard,
+            Err(e) => return ToolResult::error(&call.id, e),
+        };
         let old = std::fs::read_to_string(&path).unwrap_or_default();
         {
             let mut ledger = match ctx.ledger.lock() {

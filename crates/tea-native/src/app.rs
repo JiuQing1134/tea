@@ -160,6 +160,8 @@ pub enum SettingsPage {
     Trust,
     Host,
     Agents,
+    /// App version, `~/.tea` location and sidecar binary (last nav group "Tea").
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -676,6 +678,11 @@ pub struct NativeApp {
     /// Screen rects of the theme-dot options drawn by Settings → Appearance (used by the
     /// headless UI tests to click a theme).
     pub theme_item_rects: Vec<(crate::theme::ThemeId, egui::Rect)>,
+    /// Screen rects of the grouped page rows in the Settings nav (Appearance / Providers /
+    /// … / About), recorded for the headless UI tests.
+    pub settings_nav_rects: Vec<(SettingsPage, egui::Rect)>,
+    /// Screen rect of the Settings nav "Back" row.
+    pub settings_nav_back_rect: Option<egui::Rect>,
     /// Screen rects of the "File opening" option cards drawn by Settings → Appearance
     /// (`"split"` / `"tabs"`), recorded for the headless UI tests.
     pub file_mode_item_rects: Vec<(String, egui::Rect)>,
@@ -901,6 +908,8 @@ impl NativeApp {
             menu_open: None,
             menu_title_rects: Vec::new(),
             theme_item_rects: Vec::new(),
+            settings_nav_rects: Vec::new(),
+            settings_nav_back_rect: None,
             file_mode_item_rects: Vec::new(),
             link_rects: Vec::new(),
             menu_popup_rect: None,
@@ -1076,8 +1085,9 @@ impl NativeApp {
                         "plugins" => SettingsPage::Plugins,
                         "agent" => SettingsPage::AgentSession,
                         "trust" => SettingsPage::Trust,
-                        "host" => SettingsPage::Host,
+                        "host" | "usage" | "runtime" => SettingsPage::Host,
                         "agents" => SettingsPage::Agents,
+                        "about" => SettingsPage::About,
                         _ => SettingsPage::Appearance,
                     };
                     self.refresh_trust();

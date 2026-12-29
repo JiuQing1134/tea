@@ -1,4 +1,5 @@
 use crate::artifact::ArtifactStore;
+use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -37,6 +38,13 @@ impl Tool for WriteTool {
         if let Err(e) = ctx.reject_unsafe_write_path(&path) {
             return ToolResult::error(&call.id, e);
         }
+        // Cross-process workspace lock: held from before the fingerprint/ledger
+        // check until after the write and ledger update (closes the TOCTOU window).
+        let owner = format!("{}:{}", std::process::id(), call.id);
+        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "write", default_lock_timeout()) {
+            Ok(guard) => guard,
+            Err(e) => return ToolResult::error(&call.id, e),
+        };
         let current_fp = FileFingerprint::read(&path);
         let pre_image: Option<String> =
             if current_fp.exists { std::fs::read_to_string(&path).ok().and_then(|old| ArtifactStore::new(&ctx.artifact_dir).save(&old).ok()) } else { None };

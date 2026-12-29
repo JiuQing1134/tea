@@ -142,6 +142,9 @@ pub fn scan_session_file(events_path: &Path, workspace_hint: Option<&str>, now: 
         capabilities: Capabilities::read_only(),
         last_assistant,
         pending_approvals: 0,
+        worktree: None,
+        paused: false,
+        conflict_note: None,
         transcript_path: Some(events_path.to_path_buf()),
     })
 }

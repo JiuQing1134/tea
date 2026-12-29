@@ -150,6 +150,46 @@ impl Capabilities {
     }
 }
 
+/// Git worktree allocated to a hub-spawned agent for isolated edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorktreeInfo {
+    pub id: String,
+    /// Main repository root (the workspace the user opened).
+    pub repo_root: String,
+    /// Worktree directory the agent runs in (`<repo>/.tea/worktrees/agents/<id>`).
+    pub path: String,
+    /// Branch checked out in the worktree (`tea/agent-<id>`).
+    pub branch: String,
+    /// Commit the worktree branched from.
+    pub base_ref: String,
+    pub created_at: i64,
+}
+
+/// Overlap detected by the hub's merge coordinator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConflictInfo {
+    /// Repository-relative (worktree) or workspace-relative (shared) path.
+    pub path: String,
+    /// Agents that changed the same path.
+    pub agents: Vec<String>,
+    /// `shared_write` (same working directory, later writer paused) or `merge_risk`
+    /// (isolated worktrees; merging both changes will conflict).
+    pub kind: String,
+    /// The later writer, when it could be identified.
+    pub later: Option<String>,
+    /// True while a `shared_write` later writer is paused.
+    pub paused: bool,
+    pub message: String,
+}
+
+impl ConflictInfo {
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.kind, self.path)
+    }
+}
+
 /// One agent row in the fleet list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -182,6 +222,12 @@ pub struct AgentSummary {
     pub capabilities: Capabilities,
     pub last_assistant: String,
     pub pending_approvals: u32,
+    /// Isolated git worktree assigned at spawn (None for shared-workspace agents).
+    pub worktree: Option<WorktreeInfo>,
+    /// True while the conflict coordinator has paused this agent's future prompts.
+    pub paused: bool,
+    /// Human-readable pause/conflict reason.
+    pub conflict_note: Option<String>,
     #[serde(skip)]
     pub transcript_path: Option<PathBuf>,
 }
@@ -330,6 +376,8 @@ pub struct HubSnapshot {
     pub approvals: Vec<PendingApproval>,
     pub directives: Vec<(String, Directive)>,
     pub warnings: Vec<String>,
+    /// File-level overlaps detected by the hub's merge coordinator.
+    pub conflicts: Vec<ConflictInfo>,
 }
 
 /// Commands accepted by the hub worker thread.
@@ -340,10 +388,28 @@ pub enum HubCommand {
     Send { key: String, text: String, force: bool },
     Interrupt { key: String },
     Stop { key: String },
-    Spawn { provider: Provider, agent_id: Option<String>, cwd: String, prompt: String, model: Option<String>, permission: Option<String> },
+    Spawn {
+        provider: Provider,
+        agent_id: Option<String>,
+        cwd: String,
+        prompt: String,
+        model: Option<String>,
+        permission: Option<String>,
+        /// Git worktree isolation: Some(true) requires a git repo with a commit,
+        /// Some(false) disables, None = auto (isolate when the workspace is a git repo).
+        isolate: Option<bool>,
+    },
     SetDirective { key: String, goal: String, auto_continue: bool, max_nudges: u32 },
     ClearDirective { key: String },
     AnswerApproval { key: String, request_id: String, decision: String },
+    /// Unified diff (`git diff HEAD`-equivalent) of an agent's isolated worktree.
+    AgentDiff { key: String },
+    /// Apply an isolated worktree's full delta to the clean main workspace.
+    AgentApply { key: String },
+    /// Remove an isolated worktree (and its branch).
+    AgentCleanup { key: String, force: bool },
+    /// Clear a conflict pause on an agent.
+    ResumeAgent { key: String },
     Shutdown,
 }
 
@@ -359,6 +425,10 @@ impl HubCommand {
             HubCommand::SetDirective { .. } => "set_directive",
             HubCommand::ClearDirective { .. } => "clear_directive",
             HubCommand::AnswerApproval { .. } => "answer_approval",
+            HubCommand::AgentDiff { .. } => "agent_diff",
+            HubCommand::AgentApply { .. } => "agent_apply",
+            HubCommand::AgentCleanup { .. } => "agent_cleanup",
+            HubCommand::ResumeAgent { .. } => "resume_agent",
             HubCommand::Shutdown => "shutdown",
         }
     }
@@ -369,6 +439,8 @@ impl HubCommand {
 pub enum HubEvent {
     Snapshot(HubSnapshot),
     Timeline(AgentTimeline),
+    /// Full diff of an isolated agent's worktree (response to `AgentDiff`).
+    Diff { key: String, diff: String },
     Directive { key: String, directive: Option<Directive> },
     Focus { key: String },
     Status { text: String },
@@ -385,12 +457,14 @@ pub struct SendOutcome {
     pub queued: bool,
     pub forked: bool,
     pub short_id: Option<String>,
+    /// Isolated worktree created for this spawn, when isolation was enabled.
+    pub worktree: Option<WorktreeInfo>,
     pub message: String,
 }
 
 impl Default for SendOutcome {
     fn default() -> Self {
-        Self { key: String::new(), provider: Provider::Tea, queued: false, forked: false, short_id: None, message: String::new() }
+        Self { key: String::new(), provider: Provider::Tea, queued: false, forked: false, short_id: None, worktree: None, message: String::new() }
     }
 }
 
@@ -404,4 +478,6 @@ pub struct SpawnRequest {
     pub prompt: String,
     pub model: Option<String>,
     pub permission: Option<String>,
+    /// Git worktree isolation: None = auto (git repos with a commit), Some(false) = off.
+    pub isolate: Option<bool>,
 }

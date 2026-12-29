@@ -1,4 +1,5 @@
 use crate::artifact::ArtifactStore;
+use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -159,6 +160,13 @@ impl Tool for OfficeCreateTool {
             Ok(f) => f,
             Err(e) => return ToolResult::error(&call.id, e.to_string()),
         };
+        // Cross-process workspace lock: held from before reading the existing
+        // file until after the write and ledger update.
+        let owner = format!("{}:{}", std::process::id(), call.id);
+        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "office_create", default_lock_timeout()) {
+            Ok(guard) => guard,
+            Err(e) => return ToolResult::error(&call.id, e),
+        };
         let existing = std::fs::read(&path).ok();
         let current_fp = FileFingerprint::read(&path);
         let pre_image: Option<String> =
@@ -301,6 +309,13 @@ impl Tool for OfficeEditTool {
         if replacements.is_empty() {
             return ToolResult::error(&call.id, "office_edit requires old_string/new_string or replacements[]");
         }
+        // Cross-process workspace lock: held from before reading the file until
+        // after the write and ledger update.
+        let owner = format!("{}:{}", std::process::id(), call.id);
+        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "office_edit", default_lock_timeout()) {
+            Ok(guard) => guard,
+            Err(e) => return ToolResult::error(&call.id, e),
+        };
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) => return ToolResult::error(&call.id, format!("read failed: {path_str}: {e}")),

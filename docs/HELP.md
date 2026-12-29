@@ -73,15 +73,22 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 
 ## 4. 设置中心
 
-`Ctrl+,` / `Ctrl+Alt+S` 或 `文件 → 设置…` 打开设置。设置是一个独立的固定尺寸顶层窗口（与主窗口并列，可拖动标题栏自由移动，但不可通过边缘拖动改变大小/最大化；点击主窗口或设置窗口即可各自置前），`Esc` 或返回关闭。左侧页面：
+`Ctrl+,` / `Ctrl+Alt+S` 或 `文件 → 设置…` 打开设置。设置是一个独立的固定尺寸顶层窗口（与主窗口并列，可拖动标题栏自由移动，但不可通过边缘拖动改变大小/最大化；点击主窗口或设置窗口即可各自置前），`Esc` 或返回关闭。左侧导航按偏好设置分组：
 
-- **外观与语言**：四套主题（Light / Cream / Green / Black）与 7 种界面语言（简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch）。
-- **模型与 API**：服务商预设一键配置——**DeepSeek**（`https://api.deepseek.com`，默认模型 `deepseek-flash`，可选 `deepseek-v4-pro`）、**Anthropic (Claude)**、**OpenAI**、**OpenRouter**、**Command Code**，以及 **自定义服务商（Custom provider）** 完整编辑器（wire 格式、Base URL、认证方式、默认模型、模型列表）。输入 API Key 即可创建或更新 profile，Key 以掩码显示，还可从端点获取模型列表。公网端点只允许 HTTPS，明文 HTTP 仅限本机 / 私网地址。
-- **提示词**：保存可复用的提示词模板，点击即可插入输入框。
-- **Skills / Plugins**：已安装列表、内置目录、技能仓库 / 插件仓库（各自页面顶部的「Repositories」分别管理对应作用域的仓库）及详情。
-- **智能体与会话**：策略（权限模式）、Plan / Verify 开关、推理强度、步骤超时、上下文窗口、服务商与模型。
-- **工作区信任**：信任状态与生效配置，以及会话安全区（taint 来源与清除、持久授权列表与撤销）。
-- **Host、余额与当前会话**：sidecar 路径、会话状态与余额。
+- **通用（General）**
+  - **外观与语言**：四套主题（Light / Cream / Green / Black）与 7 种界面语言（简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch）。
+  - **模型与 API**：服务商预设一键配置——**DeepSeek**（`https://api.deepseek.com`，默认模型 `deepseek-flash`，可选 `deepseek-v4-pro`）、**Anthropic (Claude)**、**OpenAI**、**OpenRouter**、**Command Code**，以及 **自定义服务商（Custom provider）** 完整编辑器（wire 格式、Base URL、认证方式、默认模型、模型列表）。输入 API Key 即可创建或更新 profile，Key 以掩码显示，还可从端点获取模型列表。公网端点只允许 HTTPS，明文 HTTP 仅限本机 / 私网地址。
+  - **智能体与会话**：策略（权限模式）、Plan / Verify 开关、推理强度、步骤超时、上下文窗口、服务商与模型、会话默认设置。
+  - **提示词**：保存可复用的提示词模板，点击即可插入输入框。
+- **工具（Tools）**
+  - **技能（Skills）**：已安装列表、内置目录、技能仓库（页顶「Skill repositories」只管理 skill 仓库）及详情。
+  - **插件（Plugins）**：已安装列表、内置目录、插件仓库（页顶「Plugin repositories」只管理 plugin 仓库）及详情。
+  - **Agents**：本机检测到的编程智能体、详情与 ACP 就绪状态。
+- **数据（Data）**
+  - **用量与运行（Usage & runtime）**：服务商余额/用量与当前会话运行状态。
+  - **工作区信任**：信任状态与生效配置，以及会话安全区（taint 来源与清除、持久授权列表与撤销）。
+- **Tea**
+  - **关于 Tea（About Tea）**：应用版本、平台、配置目录 `~/.tea`（`Config dir`）与 sidecar 二进制路径。
 
 > 桌面端不提供离线 mock：首次使用若没有任何可用服务商，会提示先配置一个预设或自定义服务商；也可以提前在环境变量里设置 `DEEPSEEK_API_KEY`（或 `ANTHROPIC_API_KEY` / `TEA_API_KEY`）。
 
@@ -347,15 +354,22 @@ Set it in the model popover (the model chip under the composer) or under Setting
 
 ## 4. Settings hub
 
-Open with `Ctrl+,` / `Ctrl+Alt+S` or `File → Settings…`. Settings is an independent fixed-size top-level window next to the main window: drag its header to move it anywhere on the desktop, but it cannot be resized by dragging edges or maximized; click the main or settings window to bring that window to front. `Esc` or Back closes it. Pages:
+Open with `Ctrl+,` / `Ctrl+Alt+S` or `File → Settings…`. Settings is an independent fixed-size top-level window next to the main window: drag its header to move it anywhere on the desktop, but it cannot be resized by dragging edges or maximized; click the main or settings window to bring that window to front. `Esc` or Back closes it. The left navigation is grouped like a preferences sidebar:
 
-- **Appearance & language** — four themes (Light / Cream / Green / Black) and seven UI languages (简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch).
-- **Models & API** — one-click provider presets: **DeepSeek** (`https://api.deepseek.com`, default model `deepseek-flash`, also `deepseek-v4-pro`), **Anthropic (Claude)**, **OpenAI**, **OpenRouter**, **Command Code**, plus **Custom provider** (full editor: wire format, base URL, auth style, default model, model list). Entering an API key creates or updates the profile; keys are masked; models can be fetched from the endpoint. Public endpoints must be HTTPS; plain HTTP is allowed only for loopback / private addresses.
-- **Prompts** — saved reusable prompt templates; click one to insert it into the composer.
-- **Skills / Plugins** — installed lists, bundled catalog, skill repositories / plugin repositories (each page's Repositories entry manages only its own scope), and detail views.
-- **Agent & session** — policy (permission mode), Plan / Verify toggles, reasoning effort, step timeout, context window, provider and model.
-- **Workspace trust** — trust status and effective config, plus the session safety area (taint source and clearing, persisted grants list and revocation).
-- **Host, balance & session** — sidecar path, session state and balance.
+- **General**
+  - **Appearance & language** — four themes (Light / Cream / Green / Black) and seven UI languages (简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch).
+  - **Models & API** — one-click provider presets: **DeepSeek** (`https://api.deepseek.com`, default model `deepseek-flash`, also `deepseek-v4-pro`), **Anthropic (Claude)**, **OpenAI**, **OpenRouter**, **Command Code**, plus **Custom provider** (full editor: wire format, base URL, auth style, default model, model list). Entering an API key creates or updates the profile; keys are masked; models can be fetched from the endpoint. Public endpoints must be HTTPS; plain HTTP is allowed only for loopback / private addresses.
+  - **Agent & session** — policy (permission mode), Plan / Verify toggles, reasoning effort, step timeout, context window, provider/model and session defaults.
+  - **Prompts** — saved reusable prompt templates; click one to insert it into the composer.
+- **Tools**
+  - **Skills** — installed list, bundled catalog, skill repositories (the page's Skill repositories entry manages only the skills scope) and details.
+  - **Plugins** — installed plugins, bundled catalog, plugin repositories (the page's Plugin repositories entry manages only the plugins scope) and details.
+  - **Agents** — locally detected coding agents, details and ACP readiness.
+- **Data**
+  - **Usage & runtime** — provider balance/usage and current session runtime state.
+  - **Workspace trust** — trust status and effective config, plus the session safety area (taint source and clearing, persisted grants list and revocation).
+- **Tea**
+  - **About Tea** — app version, platform, configuration directory `~/.tea` (`Config dir`) and the sidecar binary path.
 
 > The desktop app has no offline mock provider: on first run without a usable provider it asks you to configure a preset or custom provider; you can also set `DEEPSEEK_API_KEY` (or `ANTHROPIC_API_KEY` / `TEA_API_KEY`) in the environment beforehand.
 

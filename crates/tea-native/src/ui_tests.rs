@@ -127,6 +127,15 @@ fn titlebar_toggle_x() -> f32 {
     1280.0 - controls - 8.0 - 15.0
 }
 
+/// Centre of a Settings navigation row recorded by the grouped nav.
+fn settings_nav_center(app: &NativeApp, page: SettingsPage) -> Pos2 {
+    app.settings_nav_rects
+        .iter()
+        .find(|(p, _)| *p == page)
+        .map(|(_, r)| r.center())
+        .unwrap_or_else(|| panic!("settings nav row {page:?} missing (have {:?})", app.settings_nav_rects.iter().map(|(p, _)| *p).collect::<Vec<_>>()))
+}
+
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "tea_native_ui_{tag}_{}_{}",
@@ -258,26 +267,48 @@ fn headless_ui_flow() {
     h.click(light.center().x, light.center().y);
     assert_eq!(h.app.theme, crate::theme::ThemeId::Light, "clicking the Default dot switches back from Cream");
     assert_eq!(h.app.settings.theme, "light");
-    // Nav rows: back (36) + gap + item (38) + gap … inside the nav column; 3 pages now.
-    let nav_x = 300.0;
-    let nav_y0 = 84.0 + 36.0 + 8.0 + 10.0;
-    h.click(nav_x, nav_y0 + 38.0 + 8.0 + 2.0 + 19.0);
-    assert_eq!(h.app.settings_page, SettingsPage::Providers, "second nav row selects Models & API");
-    h.click(nav_x, nav_y0 + 2.0 * 48.0 + 19.0);
-    assert_eq!(h.app.settings_page, SettingsPage::Prompts, "third nav row selects Prompts (moved into Settings)");
-    // Round 32: every configurable area is reachable from the Settings nav — Skills,
-    // Plugins, Agent & session, Workspace trust and Host.
-    for (n, expected) in
-        [(3usize, SettingsPage::Skills), (4, SettingsPage::Plugins), (5, SettingsPage::AgentSession), (6, SettingsPage::Trust), (7, SettingsPage::Host)]
-    {
-        h.click(nav_x, nav_y0 + 19.0 + n as f32 * 48.0);
+    // Grouped settings nav — General (Appearance, Models & API, Agent & session, Prompts),
+    // Tools (Skills, Plugins, Agents), Data (Usage & runtime, Workspace trust), Tea (About Tea).
+    h.step(vec![]);
+    let nav_order: Vec<SettingsPage> = h.app.settings_nav_rects.iter().map(|(p, _)| *p).collect();
+    assert_eq!(
+        nav_order,
+        vec![
+            SettingsPage::Appearance,
+            SettingsPage::Providers,
+            SettingsPage::AgentSession,
+            SettingsPage::Prompts,
+            SettingsPage::Skills,
+            SettingsPage::Plugins,
+            SettingsPage::Agents,
+            SettingsPage::Host,
+            SettingsPage::Trust,
+            SettingsPage::About,
+        ],
+        "settings nav is grouped General / Tools / Data / Tea"
+    );
+    for expected in [
+        SettingsPage::Providers,
+        SettingsPage::AgentSession,
+        SettingsPage::Prompts,
+        SettingsPage::Skills,
+        SettingsPage::Plugins,
+        SettingsPage::Agents,
+        SettingsPage::Host,
+        SettingsPage::Trust,
+        SettingsPage::About,
+    ] {
+        let p = settings_nav_center(&h.app, expected);
+        h.click(p.x, p.y);
         h.step(vec![]);
         h.step(vec![]);
-        assert_eq!(h.app.settings_page, expected, "settings nav row {n} selects {expected:?}");
+        assert_eq!(h.app.settings_page, expected, "settings nav selects {expected:?}");
     }
-    h.click(nav_x, nav_y0 + 19.0);
+    let appearance_p = settings_nav_center(&h.app, SettingsPage::Appearance);
+    h.click(appearance_p.x, appearance_p.y);
     assert_eq!(h.app.settings_page, SettingsPage::Appearance);
-    h.click(nav_x, nav_y0 - 30.0); // Back row
+    let back = h.app.settings_nav_back_rect.expect("settings nav Back row rect");
+    h.click(back.center().x, back.center().y);
     assert!(!h.app.settings_open, "Back closes the settings sheet");
     // The gear toggles settings closed again, and highlights while open.
     h.click(rail_x, gear_y);
@@ -2015,8 +2046,8 @@ fn settings_os_window_native_viewport_flow() {
 
     // ---- nav click inside the settings window selects a page + updates the window title ----
     let title_before = n.builder().title.clone();
-    let nav_row_y = |row: f32| 14.0 + 36.0 + 8.0 + 10.0 + row * 48.0 + 19.0;
-    let _ = n.settings_click(100.0, nav_row_y(1.0));
+    let providers_nav = settings_nav_center(&n.app, SettingsPage::Providers);
+    let _ = n.settings_click(providers_nav.x, providers_nav.y);
     assert_eq!(n.app.settings_page, SettingsPage::Providers, "nav row in the settings window selects Models & API");
     n.step_main(vec![]);
     let title_after = n.builder().title.clone();

@@ -16,6 +16,7 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+fs2.workspace = true
 reqwest.workspace = true
 # Already in Cargo.lock (used by tea-workspace); linear-time regex engine
 # for grep's opt-in `regex: true` mode.

@@ -16,6 +16,7 @@ pub mod provider_catalog;
 pub mod tea;
 pub mod types;
 pub mod util;
+pub mod worktree;
 
 pub use hub::Hub;
 pub use paths::AgentPaths;

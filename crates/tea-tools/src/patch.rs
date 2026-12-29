@@ -40,6 +40,7 @@
 
 use crate::artifact::ArtifactStore;
 use crate::edit::{detect_eol, make_diff};
+use crate::lock::{acquire_workspace_locks, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -401,17 +402,53 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
     let mut actions: Vec<Action> = Vec::new();
     let mut preview_lines: Vec<String> = Vec::new();
     let mut changed: Vec<String> = Vec::new();
+
+    // Resolve every path the patch touches up front (including move
+    // destinations) and reject duplicate targets before any file is read, so
+    // all workspace locks can be taken in one sorted batch below.
     let mut touched: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    for op in ops {
+        let (path, move_to) = match op {
+            FileOp::Add { path, .. } | FileOp::Delete { path } => (path, None),
+            FileOp::Update { path, move_to, .. } => (path, move_to.as_deref()),
+        };
+        let pb = ctx.resolve(path);
+        if !seen.insert(pb.clone()) {
+            return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
+        }
+        touched.push(pb.clone());
+        if let Some(m) = move_to {
+            let dest = ctx.resolve(m);
+            if dest == pb {
+                return Err(format!("apply_patch: Move to `{m}` is the same as the source path"));
+            }
+            if !seen.insert(dest.clone()) {
+                return Err(format!("apply_patch: `{m}` is touched more than once in the patch"));
+            }
+            touched.push(dest);
+        }
+    }
+
+    // Refuse symlink traversal for every target before taking locks, claims or
+    // writing anything. This includes dangling final links that `exists()`
+    // reports as absent.
+    for p in &touched {
+        ctx.reject_unsafe_write_path(p)?;
+    }
+
+    // Cross-process workspace locks for ALL touched paths, acquired before any
+    // file is read or hunk validated and held through the write phase,
+    // rollback and ledger updates (sorted internally to prevent deadlocks).
+    let owner = format!("{}:{}", std::process::id(), call_id);
+    let _locks = acquire_workspace_locks(&ctx.cwd, &touched, &owner, "apply_patch", default_lock_timeout())?;
+
     {
         let ledger = ctx.ledger.lock().map_err(|_| "internal ledger error".to_string())?;
         for op in ops {
             match op {
                 FileOp::Add { path, lines } => {
                     let pb = ctx.resolve(path);
-                    if !seen.insert(pb.clone()) {
-                        return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
-                    }
                     if pb.exists() {
                         return Err(format!("apply_patch: Add File `{path}`: file already exists (use Update File, or Delete File + Add File)"));
                     }
@@ -420,15 +457,11 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                         content.push('\n');
                     }
                     actions.push(Action::Write { path: pb.clone(), content, previous: None });
-                    touched.push(pb);
                     changed.push(path.clone());
                     preview_lines.push(format!("A {path} (+{} lines)", lines.len()));
                 }
                 FileOp::Delete { path } => {
                     let pb = ctx.resolve(path);
-                    if !seen.insert(pb.clone()) {
-                        return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
-                    }
                     let old = std::fs::read_to_string(&pb).map_err(|e| format!("apply_patch: Delete File `{path}`: cannot read file: {e}"))?;
                     let fp = FileFingerprint::read(&pb);
                     let d = ledger.decide_write(&pb, &fp, call_id);
@@ -437,15 +470,11 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     }
                     let handle = store.save(&old).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
                     actions.push(Action::Delete { path: pb.clone(), old });
-                    touched.push(pb);
                     changed.push(path.clone());
                     preview_lines.push(format!("D {path} (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
                 }
                 FileOp::Update { path, move_to, hunks } => {
                     let pb = ctx.resolve(path);
-                    if !seen.insert(pb.clone()) {
-                        return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
-                    }
                     let old = std::fs::read_to_string(&pb).map_err(|e| format!("apply_patch: Update File `{path}`: cannot read file: {e}"))?;
                     let fp = FileFingerprint::read(&pb);
                     let d = ledger.decide_write(&pb, &fp, call_id);
@@ -459,19 +488,11 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     let handle = store.save(&old).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
                     if let Some(m) = move_to {
                         let dest = ctx.resolve(m);
-                        if dest == pb {
-                            return Err(format!("apply_patch: Move to `{m}` is the same as the source path"));
-                        }
-                        if !seen.insert(dest.clone()) {
-                            return Err(format!("apply_patch: `{m}` is touched more than once in the patch"));
-                        }
                         if dest.exists() {
                             return Err(format!("apply_patch: Move to `{m}`: destination already exists"));
                         }
                         actions.push(Action::Write { path: dest.clone(), content: new_content.clone(), previous: None });
                         actions.push(Action::Delete { path: pb.clone(), old: old.clone() });
-                        touched.push(dest);
-                        touched.push(pb);
                         changed.push(path.clone());
                         changed.push(m.clone());
                         preview_lines.push(format!(
@@ -479,7 +500,6 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                         ));
                     } else {
                         actions.push(Action::Write { path: pb.clone(), content: new_content.clone(), previous: Some(old.clone()) });
-                        touched.push(pb);
                         changed.push(path.clone());
                         preview_lines.push(format!("M {path} (-{removed} +{added}) (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
                     }
@@ -493,13 +513,6 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                 }
             }
         }
-    }
-
-    // Refuse symlink traversal for every target before taking claims or
-    // writing anything. This includes dangling final links that `exists()`
-    // reports as absent.
-    for p in &touched {
-        ctx.reject_unsafe_write_path(p)?;
     }
 
     // Claim every touched path up front; roll back claims on conflict.

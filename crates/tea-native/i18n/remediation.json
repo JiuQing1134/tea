@@ -240,7 +240,14 @@
     "ACP agents run over the Agent Client Protocol; permission requests appear as approval cards.": "ACP Agent 通过 Agent Client Protocol 运行；权限请求会以审批卡片显示。",
     "The CLI must be installed on PATH; the session lives while Tea is running.": "CLI 必须已安装在 PATH 中；会话在 Tea 运行期间保持。",
     "This catalog agent has no ACP launch mode.": "这个目录中的 Agent 没有 ACP 启动模式。",
-    "ACP": "ACP"
+    "ACP": "ACP",
+    "General": "通用",
+    "Tools": "工具",
+    "Data": "数据",
+    "Usage & runtime": "用量与运行",
+    "About Tea": "关于 Tea",
+    "Provider balance and usage, sidecar host and the current session": "服务商用量与余额、sidecar 宿主与当前会话",
+    "App version, configuration directory and sidecar binary": "应用版本、配置目录与 sidecar 二进制"
   },
   "ja": {
     "No taint flag is set.": "taint フラグは設定されていません。",
@@ -483,7 +490,14 @@
     "ACP agents run over the Agent Client Protocol; permission requests appear as approval cards.": "ACP エージェントは Agent Client Protocol で動作し、権限リクエストは承認カードとして表示されます。",
     "The CLI must be installed on PATH; the session lives while Tea is running.": "CLI は PATH にインストールされている必要があります。セッションは Tea の実行中のみ保持されます。",
     "This catalog agent has no ACP launch mode.": "このカタログのエージェントには ACP 起動モードがありません。",
-    "ACP": "ACP"
+    "ACP": "ACP",
+    "General": "一般",
+    "Tools": "ツール",
+    "Data": "データ",
+    "Usage & runtime": "使用量と実行",
+    "About Tea": "Tea について",
+    "Provider balance and usage, sidecar host and the current session": "プロバイダーの残高・使用量、sidecar ホスト、現在のセッション",
+    "App version, configuration directory and sidecar binary": "アプリのバージョン、設定ディレクトリ、sidecar バイナリ"
   },
   "ko": {
     "No taint flag is set.": "taint 플래그가 설정되어 있지 않습니다.",
@@ -726,7 +740,14 @@
     "ACP agents run over the Agent Client Protocol; permission requests appear as approval cards.": "ACP 에이전트는 Agent Client Protocol로 실행되며 권한 요청은 승인 카드로 표시됩니다.",
     "The CLI must be installed on PATH; the session lives while Tea is running.": "CLI가 PATH에 설치되어 있어야 하며 세션은 Tea가 실행되는 동안 유지됩니다.",
     "This catalog agent has no ACP launch mode.": "이 카탈로그 에이전트에는 ACP 실행 모드가 없습니다.",
-    "ACP": "ACP"
+    "ACP": "ACP",
+    "General": "일반",
+    "Tools": "도구",
+    "Data": "데이터",
+    "Usage & runtime": "사용량 및 실행",
+    "About Tea": "Tea 정보",
+    "Provider balance and usage, sidecar host and the current session": "제공자 잔액 및 사용량, sidecar 호스트, 현재 세션",
+    "App version, configuration directory and sidecar binary": "앱 버전, 설정 디렉터리, sidecar 실행 파일"
   },
   "ru": {
     "No taint flag is set.": "Флаг taint не установлен.",
@@ -969,7 +990,14 @@
     "ACP agents run over the Agent Client Protocol; permission requests appear as approval cards.": "ACP-агенты работают по Agent Client Protocol; запросы разрешений появляются как карточки одобрения.",
     "The CLI must be installed on PATH; the session lives while Tea is running.": "CLI должен быть установлен в PATH; сессия живёт, пока запущен Tea.",
     "This catalog agent has no ACP launch mode.": "У этого агента из каталога нет режима запуска ACP.",
-    "ACP": "ACP"
+    "ACP": "ACP",
+    "General": "Общие",
+    "Tools": "Инструменты",
+    "Data": "Данные",
+    "Usage & runtime": "Использование и среда выполнения",
+    "About Tea": "О Tea",
+    "Provider balance and usage, sidecar host and the current session": "Баланс и использование провайдера, хост sidecar и текущая сессия",
+    "App version, configuration directory and sidecar binary": "Версия приложения, каталог конфигурации и бинарник sidecar"
   },
   "fr": {
     "No taint flag is set.": "Aucun indicateur taint n’est défini.",
@@ -1212,7 +1240,14 @@
     "ACP agents run over the Agent Client Protocol; permission requests appear as approval cards.": "Les agents ACP fonctionnent via l’Agent Client Protocol ; les demandes de permission s’affichent en cartes d’approbation.",
     "The CLI must be installed on PATH; the session lives while Tea is running.": "Le CLI doit être installé dans le PATH ; la session vit tant que Tea tourne.",
     "This catalog agent has no ACP launch mode.": "Cet agent du catalogue n’a pas de mode de lancement ACP.",
-    "ACP": "ACP"
+    "ACP": "ACP",
+    "General": "Général",
+    "Tools": "Outils",
+    "Data": "Données",
+    "Usage & runtime": "Utilisation et exécution",
+    "About Tea": "À propos de Tea",
+    "Provider balance and usage, sidecar host and the current session": "Solde et utilisation du fournisseur, hôte sidecar et session en cours",
+    "App version, configuration directory and sidecar binary": "Version de l’application, dossier de configuration et binaire sidecar"
   },
   "de": {
     "No taint flag is set.": "Kein taint-Flag ist gesetzt.",
@@ -1455,6 +1490,13 @@
     "ACP agents run over the Agent Client Protocol; permission requests appear as approval cards.": "ACP-Agenten laufen über das Agent Client Protocol; Berechtigungsanfragen erscheinen als Genehmigungskarten.",
     "The CLI must be installed on PATH; the session lives while Tea is running.": "Die CLI muss im PATH installiert sein; die Sitzung besteht, solange Tea läuft.",
     "This catalog agent has no ACP launch mode.": "Dieser Katalog-Agent hat keinen ACP-Startmodus.",
-    "ACP": "ACP"
+    "ACP": "ACP",
+    "General": "Allgemein",
+    "Tools": "Werkzeuge",
+    "Data": "Daten",
+    "Usage & runtime": "Nutzung & Laufzeit",
+    "About Tea": "Über Tea",
+    "Provider balance and usage, sidecar host and the current session": "Guthaben und Nutzung des Anbieters, Sidecar-Host und aktuelle Sitzung",
+    "App version, configuration directory and sidecar binary": "App-Version, Konfigurationsverzeichnis und Sidecar-Binary"
   }
 }

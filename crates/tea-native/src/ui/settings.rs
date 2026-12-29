@@ -22,8 +22,9 @@ fn page_title(p: SettingsPage) -> &'static str {
         SettingsPage::Plugins => "Plugins",
         SettingsPage::AgentSession => "Agent & session",
         SettingsPage::Trust => "Workspace trust",
-        SettingsPage::Host => "Host, balance & session",
+        SettingsPage::Host => "Usage & runtime",
         SettingsPage::Agents => "Agents",
+        SettingsPage::About => "About Tea",
     }
 }
 
@@ -37,8 +38,9 @@ fn page_sub(p: SettingsPage) -> &'static str {
         SettingsPage::Plugins => "Installed plugins and the bundled catalog — install, enable, disable or inspect",
         SettingsPage::AgentSession => "Agent permissions, reasoning, planning, verification and step budget for new and current sessions",
         SettingsPage::Trust => "Workspace trust, session safety and persisted approvals",
-        SettingsPage::Host => "Sidecar binary, session state and provider balance",
+        SettingsPage::Host => "Provider balance and usage, sidecar host and the current session",
         SettingsPage::Agents => "Supported coding agents, local detection and ACP readiness",
+        SettingsPage::About => "App version, configuration directory and sidecar binary",
     }
 }
 
@@ -395,23 +397,27 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
             }
             SettingsPage::AgentSession => session_defaults(app, ui),
             SettingsPage::Trust => trust(app, ui),
-            SettingsPage::Host => about(app, ui, ctx),
+            SettingsPage::Host => usage_runtime(app, ui, ctx),
             SettingsPage::Agents => crate::ui::catalog::agents_page(app, ui, ctx),
+            SettingsPage::About => about_page(app, ui, ctx),
             SettingsPage::Home => appearance(app, ui, ctx),
         });
     });
 }
 
-/// Left-hand category list inside the settings sheet (mirrors a sidebar: back + pages).
-/// Every configurable area — including Skills, Plugins, agent/session defaults, workspace
-/// trust and host status — is reachable from here.
+/// Left-hand category list inside the settings sheet: back row + grouped pages
+/// (General / Tools / Data / Tea). Skills and Plugins live under Tools; usage/balance and
+/// workspace trust under Data; app info under Tea.
 fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Context) {
     let pal = app.theme.palette();
+    app.settings_nav_rects.clear();
+    app.settings_nav_back_rect = None;
     ui.set_width(ui.available_width());
     ui.with_layout(Layout::top_down(Align::Min), |ui| {
         let w = ui.available_width();
-        // Back row (returns to the app)
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+        // Back row (returns to the app).
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+        app.settings_nav_back_rect = Some(rect);
         crate::ui::accessible_button(&resp, t("Back"));
         let pressed = resp.is_pointer_button_down_on();
         let hovered = resp.hovered();
@@ -442,86 +448,115 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
         if resp.clicked() {
             close_settings(app, ctx);
         }
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        // Grouped nav (small muted group captions like a preferences sidebar).
+        let groups: [(&str, &[(SettingsPage, Icon, &str)]); 4] = [
+            (
+                "General",
+                &[
+                    (SettingsPage::Appearance, Icon::Sparkle, "Appearance & language"),
+                    (SettingsPage::Providers, Icon::Settings, "Models & API"),
+                    (SettingsPage::AgentSession, Icon::Sliders, "Agent & session"),
+                    (SettingsPage::Prompts, Icon::Prompts, "Prompts"),
+                ],
+            ),
+            (
+                "Tools",
+                &[
+                    (SettingsPage::Skills, Icon::Skills, "Skills"),
+                    (SettingsPage::Plugins, Icon::Plugins, "Plugins"),
+                    (SettingsPage::Agents, Icon::Agents, "Agents"),
+                ],
+            ),
+            ("Data", &[(SettingsPage::Host, Icon::Info, "Usage & runtime"), (SettingsPage::Trust, Icon::Shield, "Workspace trust")]),
+            ("Tea", &[(SettingsPage::About, Icon::Info, "About Tea")]),
+        ];
         let avail_h = ui.available_height().max(40.0);
         egui::ScrollArea::vertical().id_salt("settings-nav-scroll").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
-            let items: [(SettingsPage, Icon, &str); 9] = [
-                (SettingsPage::Appearance, Icon::Sparkle, "Appearance & language"),
-                (SettingsPage::Providers, Icon::Settings, "Models & API"),
-                (SettingsPage::Prompts, Icon::Prompts, "Prompts"),
-                (SettingsPage::Skills, Icon::Skills, "Skills"),
-                (SettingsPage::Plugins, Icon::Plugins, "Plugins"),
-                (SettingsPage::AgentSession, Icon::Sliders, "Agent & session"),
-                (SettingsPage::Trust, Icon::Shield, "Workspace trust"),
-                (SettingsPage::Host, Icon::Info, "Host, balance & session"),
-                (SettingsPage::Agents, Icon::Agents, "Agents"),
-            ];
-            for (p, icon, label) in items {
-                let active = page == p;
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
-                crate::ui::accessible_button(&resp, t(label));
-                let pressed = resp.is_pointer_button_down_on();
-                let hovered = resp.hovered();
-                let fill = if pressed && !active {
-                    pal.primary_soft_2
-                } else if active {
-                    pal.selected
-                } else if hovered {
-                    pal.surface_3
+            // Compact preferences-sidebar rhythm: explicit spacing only (no 8 px automatic gaps
+            // between rows), so all four groups fit without scrolling in the fixed window.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (group_index, (group_key, items)) in groups.iter().enumerate() {
+                if group_index > 0 {
+                    ui.add_space(10.0);
                 } else {
-                    Color32::TRANSPARENT
-                };
-                if fill != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
+                    ui.add_space(2.0);
                 }
-                if hovered || pressed {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let fg = if active {
-                    pal.primary_ink
-                } else if hovered || pressed {
-                    pal.text
-                } else {
-                    pal.text_2
-                };
-                icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)), icon, fg);
+                let group_label = if *group_key == "Tea" { "Tea".to_string() } else { t(group_key) };
+                let (head_rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
                 ui.painter().text(
-                    pos2(rect.left() + 36.0, rect.center().y),
+                    pos2(head_rect.left() + 12.0, head_rect.center().y),
                     Align2::LEFT_CENTER,
-                    crate::ui::truncate_width(ui.painter(), &t(label), FontId::proportional(13.0), (rect.width() - 36.0 - 8.0).max(20.0)),
-                    FontId::proportional(13.0),
-                    if active { pal.primary_ink } else { pal.text },
+                    crate::ui::truncate_width(ui.painter(), &group_label, FontId::proportional(11.0), (w - 20.0).max(20.0)),
+                    FontId::proportional(11.0),
+                    pal.muted,
                 );
-                if resp.clicked() && !active {
-                    app.settings_page = p;
-                    match p {
-                        SettingsPage::Providers => {
-                            app.refresh_profiles();
-                            app.profile_draft = None;
-                        }
-                        SettingsPage::Skills => {
-                            if !app.skills.loaded {
-                                app.load_skills(ctx);
-                            }
-                        }
-                        SettingsPage::Plugins => {
-                            if !app.plugins.loaded {
-                                app.load_plugins(ctx);
-                            }
-                        }
-                        SettingsPage::Trust => {
-                            app.refresh_trust();
-                            app.refresh_persisted_approvals();
-                        }
-                        _ => {}
-                    }
-                }
                 ui.add_space(2.0);
+                for &(p, icon, label) in *items {
+                    let active = page == p;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+                    app.settings_nav_rects.push((p, rect));
+                    crate::ui::accessible_button(&resp, t(label));
+                    let pressed = resp.is_pointer_button_down_on();
+                    let hovered = resp.hovered();
+                    let fill = if pressed && !active {
+                        pal.primary_soft_2
+                    } else if active {
+                        pal.selected
+                    } else if hovered {
+                        pal.surface_3
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if fill != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
+                    }
+                    if hovered || pressed {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fg = if active {
+                        pal.primary_ink
+                    } else if hovered || pressed {
+                        pal.text
+                    } else {
+                        pal.text_2
+                    };
+                    icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)), icon, fg);
+                    ui.painter().text(
+                        pos2(rect.left() + 36.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        crate::ui::truncate_width(ui.painter(), &t(label), FontId::proportional(13.0), (rect.width() - 36.0 - 8.0).max(20.0)),
+                        FontId::proportional(13.0),
+                        if active { pal.primary_ink } else { pal.text },
+                    );
+                    if resp.clicked() && !active {
+                        app.settings_page = p;
+                        match p {
+                            SettingsPage::Providers => {
+                                app.refresh_profiles();
+                                app.profile_draft = None;
+                            }
+                            SettingsPage::Skills => {
+                                if !app.skills.loaded {
+                                    app.load_skills(ctx);
+                                }
+                            }
+                            SettingsPage::Plugins => {
+                                if !app.plugins.loaded {
+                                    app.load_plugins(ctx);
+                                }
+                            }
+                            SettingsPage::Trust => {
+                                app.refresh_trust();
+                                app.refresh_persisted_approvals();
+                            }
+                            _ => {}
+                        }
+                    }
+                    ui.add_space(2.0);
+                }
             }
         });
-        // Round 31 R8: the status summary that used to sit at the bottom of the nav
-        // column (theme · language / saved providers / policy / workspace trust) was
-        // removed — the user asked for those four lines not to be shown separately.
     });
 }
 
@@ -2147,15 +2182,21 @@ pub(crate) fn trust(app: &mut NativeApp, ui: &mut Ui) {
     }
 }
 
-pub(crate) fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+fn host_info_section(app: &mut NativeApp, ui: &mut Ui, title: &str) {
     let pal = app.theme.palette();
-    let collapsed_10 = app.settings.collapsed_sections.iter().any(|s| s == "Host");
-    if section(pal, ui, "Host", collapsed_10, |ui| {
+    let collapsed = app.settings.collapsed_sections.iter().any(|s| s == title);
+    if section(pal, ui, title, collapsed, |ui| {
         ui.label(
             RichText::new(format!("Tea {} · native Rust UI (egui) · {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH))
                 .size(12.0)
                 .color(pal.text),
         );
+        let cfg_line = format!("{}: {}", t("Config dir"), app.cfg_dir.display());
+        let cfg_show = crate::ui::truncate_width(ui.painter(), &cfg_line, FontId::monospace(11.0), (ui.available_width() - 4.0).max(40.0));
+        let cfg_resp = ui.label(RichText::new(cfg_show.clone()).font(FontId::monospace(11.0)).color(pal.text_2));
+        if cfg_show != cfg_line {
+            cfg_resp.on_hover_text(&cfg_line);
+        }
         let bin = tea_host::sidecar::resolve_tea_bin();
         match &bin {
             Ok(p) => {
@@ -2176,8 +2217,12 @@ pub(crate) fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             }
         };
     }) {
-        app.toggle_section("Host");
+        app.toggle_section(title);
     };
+}
+
+fn session_balance_sections(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
     let collapsed_11 = app.settings.collapsed_sections.iter().any(|s| s == "Session");
     if section(pal, ui, "Session", collapsed_11, |ui| {
         let st = &app.state;
@@ -2233,6 +2278,22 @@ pub(crate) fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }) {
         app.toggle_section("Balance");
     };
+}
+
+/// "Host, balance & session" dialog (Help menu): host info + live session + provider balance.
+pub(crate) fn about(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    host_info_section(app, ui, "Host");
+    session_balance_sections(app, ui, ctx);
+}
+
+/// Settings → Data → Usage & runtime: provider balance/usage plus the live session.
+fn usage_runtime(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    session_balance_sections(app, ui, ctx);
+}
+
+/// Settings → Tea → About Tea: version, `~/.tea` config directory and sidecar binary.
+fn about_page(app: &mut NativeApp, ui: &mut Ui, _ctx: &egui::Context) {
+    host_info_section(app, ui, "About Tea");
 }
 
 #[cfg(test)]
