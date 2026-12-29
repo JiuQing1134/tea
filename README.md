@@ -35,6 +35,13 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 - **扩展机制**：`[[hooks]]`（`pre_tool` / `post_tool` / `turn_end`，可阻断工具调用；子进程只继承最小确定性环境与用户显式 `pass_env`）；Skills（内置 catalog + 项目 / 全局 / 插件技能，`.tea/skills/*/SKILL.md`；`skill` 工具按同样的优先级查找项目 → 全局 `<配置目录>/skills` → 已启用插件技能）；第三方 Plugins 安装后默认停用，审查后显式启用才会加载 skills / hooks / MCP；`web_fetch`（私网 / 回环地址拦截与 DNS 钉扎）。
 - **Claude Code / Codex / DeepSeek 生态接入**：连接技能与插件仓库（`<配置目录>/sources.json` + 浅克隆/压缩包/稀疏技能下载缓存；**批量并行接入**：一次可接入多个仓库（UI 预设多选 / 多行输入，CLI `te sources add a b c`），最多 4 个并行抓取 + 单次注册表写入；抓取加速：GitHub API 一次取大小与默认分支、压缩包优先试默认分支、稀疏技能下载 24 并发、`catalog()` 进程内扫描缓存（按源 id/路径/更新时间/目录 mtime，增删刷新即失效）；预设 `anthropics/claude-plugins-official`、`anthropics/skills`、`openai/skills`、`deepseek-ai/deepseek-harness`，也可接任意 git URL / 本地文件夹）——Claude Code（`.claude-plugin/marketplace.json`、`plugin.json`、`skills/`、`commands/*.md`、`agents/*.md`、`hooks/hooks.json`、`.mcp.json`）、Codex（`.agents/plugins/marketplace.json`、`.codex-plugin/plugin.json`、`skills/**`）、DeepSeek Harness（`.dsh/skills`、`.agents/skills`）仓库统一解析；技能整目录安装到 `<配置目录>/skills/`；插件一键转换为 Tea 插件格式（技能、commands/agents → 技能、`PreToolUse`/`PostToolUse`/`Stop` → `pre_tool`/`post_tool`/`turn_end` 并替换 `${CLAUDE_PLUGIN_ROOT}`、MCP 服务器，默认停用待启用）。本机 `~/.claude/skills`、`~/.agents/skills`、`~/.codex/skills`、`~/.dsh/skills`、Claude/Codex 已安装插件中的技能与插件自动发现（只读列出 / 可一键导入）；`te sources` 管理仓库。
 - **子代理**：嵌套 `Runner`、独立上下文 / 预算 / 超时 / 子日志、只读默认、深度上限可配；子事件经父日志实时推送（`subagent/event`）；`subagent/ended` 带 token 用量供桌面端展示。
+- **多 Agent 中央控制（`crates/tea-agents`，Agents 视图 / `te agents`）**：把 **Claude Code、Codex、ACP 生态与 Tea 自身会话**收进一个多 Agent 列表——发现、接管、对话/引导、监控、审批、多 Agent 并行与自动指导。
+  - **Claude Code**：`claude agents --json --all` 发现运行中的交互/后台会话 + 扫描 `~/.claude/projects/**/*.jsonl`；新会话 `claude --bg`，续聊用 `stop` + `--bg --resume <session-id>`（不带 flags，避免被复制成新会话）；正在运行的交互会话由 Claude 自己派生副本接管，原会话不被并发写入；忙时消息自动排队，`Steer now` 中断并发送；`Stop` 保留对话可再唤醒。
+  - **Codex**：读取 `~/.codex/sessions/**/rollout-*.jsonl`（并兼容 Tea 隔离 home）；通过 `codex app-server` JSON-RPC 执行 `thread/start`、`thread/resume`、`thread/fork`、`turn/start`、`turn/steer`、`turn/interrupt`、审批回执（命令 / 文件变更）。外部线程首次发送会先 fork（带 rollout `path`）再由 Tea 控制副本，避免并发写扩散；真实 `~/.codex` 因过期 ChatGPT 凭据卡在 cloud-config 时自动回退到 `~/.tea/codex-home`（仅复制 `config.toml`、无 `auth.json`）。
+  - **ACP 协议**：内置 Agent Client Protocol 客户端（NDJSON JSON-RPC：`initialize` → `session/new` → `session/prompt`、`session/update` 流式时间线、`session/request_permission` 审批卡片、`fs/read_text_file`），目录中 **23 个 Agent** 带 ACP 启动参数（Gemini CLI、OpenCode、Goose、Cline、Cursor、Copilot、Kimi、Droid、Qwen Code、CodeBuddy、Grok 等），可在 New agent 中直接启动并多轮对话。
+  - **Tea**：`~/.tea/projects/*/sessions/*/events.jsonl` 只读镜像到同一列表与时间线，对话仍在 Chats 中继续。
+  - **自动指导（Guide to completion）**：为 Agent 设置目标与最大督促次数，Tea 在空闲时检查最终回复是否以 `[TEA_DONE]` 结尾，否则持续下达下一步督促；指令与托管关系持久化到 `~/.tea/agents-state.json`。
+  - **Agent / Provider 目录与品牌图标**：**51 个 Agent**（49 个内嵌 96×96 图标，标记本机是否安装/找到配置与 ACP 就绪；Settings → Agents）与 **59 个模型服务商 / 编程套餐 / 中转 / 本地服务**（56 个内嵌 64×64 图标；Settings → Models & API → Provider library，点击即预填端点、协议与默认模型）。图标来源与商标声明见 `crates/tea-agents/assets/*-ICON-SOURCES.md`。
 - **调试（DAP）**：`tea-dap` 客户端 + `debug` 工具 + `te debug` CLI + 原生桌面 Debug 面板；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件 `condition`、命中次数 `hitCondition`、日志点 `logMessage`）、步进、栈帧、Locals、Evaluate；桌面面板另有断点 gutter / 条件编辑 / F5·Shift+F5·F10·F11 / 监视表达式（持久化、每次停下自动求值）/ 多会话 / 断点实时同步。
 - **编排（Items / Tasks）**：持久化 Item / Task，每个 Task 独立会话 + 审批 + 验证报告；跨线程/进程文件锁与唯一原子临时文件；信号量并发；git 仓库自动 worktree 隔离（`task diff` / `task apply` / `task cleanup`），Apply 要求主工作区 tracked 状态干净且先做 `git apply --check`；`pause` / `cancel` / `steer`。
 - **IDE 工作区能力**：Everything 风格文件索引（watcher 增量）、内容搜索、tree-sitter 精确符号索引（Rust / Python / JS / TS / C / C++ / Go，其余语言正则回退）、历史会话全文搜索。
@@ -78,6 +85,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 | `te approvals` | `list / revoke / clear` 持久化授权 |
 | `te taint` | `status / clear` 会话 taint 标记 |
 | `te mcp` | `list` 连接配置的 MCP 服务器并列出工具 |
+| `te agents` | 多 Agent 控制：`list / show / send [--now|--wait|--auto-approve] / spawn --provider claude\|codex\|acp [--agent ID] / interrupt / stop / guide [--stay] / unguide / approve` |
 | `te balance` | DeepSeek 账户余额 |
 | `te models` | 列出 OpenAI 兼容 / Anthropic Messages 端点暴露的模型（Key 取自环境变量；桌面端「获取模型列表」即调用它） |
 | `te ab` | 真实模型 / 弱模型 A/B 基准 |
@@ -160,6 +168,7 @@ cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术�
 ```
 crates/
   tea-protocol      消息 / 工具 / 事件 / Usage 类型，事件日志与脱敏
+  tea-agents        多 Agent 控制面（Claude Code / Codex / ACP 客户端与托管 / Tea 只读镜像 / 51 Agent 与 59 Provider 目录 + 品牌图标 / 假 CLI 测试桩）
   tea-llm           Provider trait；DeepSeek / OpenAI-compatible、Anthropic、Mock；SSE、余额
   tea-tools         内置工具（read / write / edit / apply_patch / shell / verify / web_fetch / office / debug / memory / job…）与沙箱
   tea-policy        权限策略引擎与 shell 静态分析
@@ -187,7 +196,8 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
-- 最近一次全量验证（第三十二轮桌面端 bug 修复，2026-12-28）：Rust workspace **578** 用例（tea-native 39、tea-xtask 8、tea-host 14）全部通过，`tea-eval` **22/22**；`cargo fmt --all -- --check`、`cargo clippy --offline -p tea-native -p tea-host -p tea-llm -p tea-rpc -p tea-core -p tea-cli --all-targets -- -D warnings`、`cargo test --offline --workspace` 与 `cargo xtask release-check` 均通过；RPC 冒烟 12/12。第 32 轮修复见 [RELEASE.md](RELEASE.md) §18；第 31 轮界面改动见 §17；R1–R12 的修复范围、验收项与记录见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。主体已在本地 commit `7c1c9fc`（未推送），独立审查修复尚未提交；安装包未重建。
+- 多 Agent 控制面（第四十二轮，2026-12-29）：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **824** / eval **22/22** / CLI smoke ok / native **140**）；`cargo fmt --all -- --check` 与 `cargo clippy -p tea-agents -p tea-cli -p tea-native --all-targets -- -D warnings` 通过；`tea-agents` 另含 47 单元 + 14 ACP + 4 假 CLI 端到端（Claude 接管/排队/自动指导、Codex fork/steer/审批、ACP 权限与多轮）；真实本机验证 Claude 后台 spawn→时间线→同会话续聊→stop、Codex spawn（隔离 home）→跨进程 resume 续聊。详见 `TEA-PLAN.md` §30 与 [crates/tea-agents/README.md](crates/tea-agents/README.md)。
+- 第三十二轮桌面端 bug 修复验证（2026-12-28，历史记录）：Rust workspace **578** 用例（tea-native 39、tea-xtask 8、tea-host 14）全部通过，`tea-eval` **22/22**；`cargo fmt --all -- --check`、`cargo clippy --offline -p tea-native -p tea-host -p tea-llm -p tea-rpc -p tea-core -p tea-cli --all-targets -- -D warnings`、`cargo test --offline --workspace` 与 `cargo xtask release-check` 均通过；RPC 冒烟 12/12。第 32 轮修复见 [RELEASE.md](RELEASE.md) §18；第 31 轮界面改动见 §17；R1–R12 的修复范围、验收项与记录见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。
 - 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计，旧 usage 口径，仅作历史记录）；新 usage 口径下经 Command Code 中转重跑 `deepseek/deepseek-v4.1-flash`（14 任务 × 2 臂 × 3 次）与前沿档 `google/gemini-4-neon`（14 任务 × 2 臂 × 1 次）真实 A/B；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：新口径 `deepseek/deepseek-v4.1-flash` 上 baseline **40/42（95%）** vs tea **40/42（95%）**（task-macro 差 +0.0%，CI [−11.9%, +9.5%]）；前沿档 `google/gemini-4-neon`（1 次重复，n=14）baseline **11/14（79%）** vs tea **11/14（79%）**（task-macro 差 +0.0%，CI [−21.4%, +21.4%]）——均**没有成功率提升的证据**；`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本（DeepSeek 未缓存输入 3.55×、输出 +96%、平均耗时 2.29×；缓存命中 93.0% vs 96.4%）。旧口径（2026-12-28 之前）的 DeepSeek 42/42 与无 approver guard-off 失败等只作历史记录，token/缓存/成本不可与新口径比较。真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）；本机中转上 Claude/GPT 前沿模型返回 `insufficient credits`，未做更多前沿模型重复——不宣称任何「媲美前沿模型」结论。详见 [docs/reports/README.md](docs/reports/README.md)。
@@ -195,6 +205,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 ## 已知限制
 
 - Windows 安装包**未签名**（无证书；可信代码签名按用户要求放弃，不再提供签名脚本）。
+- 多 Agent 限制：外部运行中的 Claude 交互会话只能接管**副本**，外部 Codex 线程只能 fork 后控制；ACP 会话随 Tea 进程退出且暂不支持中断/停止；51 个 Agent 目录中具备实时控制的是 Claude Code、Codex 与 23 个 ACP Agent（其余提供图标、本机检测与配置路径）；Codex 隔离 home（`~/.tea/codex-home`）下的线程只在 Tea 内可见；部分 Agent/Provider 图标为字母占位（来源与商标声明见 `crates/tea-agents/assets/*-ICON-SOURCES.md`）。
 - 桌面端不内嵌终端；它通过 `Run` 菜单打开系统终端，因此终端能力与快捷键由所用终端程序决定。
 - 原生桌面端 Debug 窗口已实现（Program/Args/Adapter、gutter 断点、条件断点、F5/Shift+F5/F10/F11/Shift+F11、调用栈、变量、求值、监视持久化、多会话、断点实时同步）；界面条件编辑只覆盖 `condition`（hitCondition / logMessage 见 `debug` 工具与 CLI）；变量只展开一层；编辑器有轻量词法语法高亮、无 LSP 补全；Linux 与 macOS 未经真机验证。
 - 最小窗口 1000×640；达到最小宽度时左右面板自动切换为浮层抽屉，聊天与输入框保持全宽。

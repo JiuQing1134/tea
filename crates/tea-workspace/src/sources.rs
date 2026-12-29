@@ -4,25 +4,41 @@
 //! (`.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`), Codex
 //! (`.agents/plugins/marketplace.json`, `.codex-plugin/plugin.json`) and
 //! DeepSeek Harness (`.dsh/skills`, `.agents/skills`), plus any repository that
-//! ships `SKILL.md` files. A connected source is either a local directory or a
-//! shallow git clone cached under `<config_dir>/sources/<id>/`.
+//! ships `SKILL.md` files.
 //!
-//! From a connected source Tea lists *skills* and *plugins*:
-//! - installing a skill copies the whole skill directory into
-//!   `<config_dir>/skills/<name>/` (usable right away by the `skill` tool);
+//! Connections are **scoped**: every record belongs either to the `skills`
+//! scope (connected from the Skills view) or to the `plugins` scope (connected
+//! from the Plugins view). A skills-scoped repository only contributes to the
+//! Skills catalog; a plugins-scoped repository only contributes to the Plugins
+//! catalog. The same URL may be connected once in each scope as two independent
+//! records.
+//!
+//! A connected source is either a local directory (scanned in place) or a
+//! remote GitHub repository (connected by URL only: nothing is cloned or
+//! downloaded at connect time). Remote repositories are browsed lazily through
+//! the GitHub REST API: only a small metadata catalog (tree + parsed skill /
+//! plugin metadata, cached under `<config_dir>/sources-meta/`) is kept. When a
+//! skill or plugin is installed, only the selected entry's files are downloaded
+//! (via `raw.githubusercontent.com`) into Tea's store:
+//! - installing a skill writes `<config_dir>/skills/<name>/` (usable right away
+//!   by the `skill` tool);
 //! - installing a plugin converts it into Tea's native plugin layout
 //!   `<config_dir>/plugins/<name>/` (normalized `plugin.json`, skills copied,
 //!   Claude/Codex `commands/*.md` and `agents/*.md` turned into skills, hooks
 //!   mapped to `pre_tool` / `post_tool` / `turn_end`, MCP servers mapped to
 //!   Tea MCP entries). Converted plugins start disabled, like every other
 //!   third-party plugin, and are enabled explicitly after review.
+//!
+//! Uninstalled entries stay remote and take no local disk space beyond the
+//! small metadata cache. No git subprocess is spawned for repository
+//! connections, browsing, refresh or installation.
 
 use crate::plugins::{PluginHook, PluginInfo};
 use crate::skills::{run_git_clone, SkillInfo};
 use crate::{is_valid_name, normalize_rel_path, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -32,6 +48,72 @@ const MAX_SCAN_DIRS: usize = 20_000;
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SKILL_FILES: usize = 200;
 const MAX_SKILL_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Canonical scope of a repository connected from the Skills view.
+pub const SCOPE_SKILLS: &str = "skills";
+/// Canonical scope of a repository connected from the Plugins view.
+pub const SCOPE_PLUGINS: &str = "plugins";
+/// Valid repository scopes.
+pub const SCOPES: &[&str] = &[SCOPE_SKILLS, SCOPE_PLUGINS];
+
+/// Normalize a user-supplied scope (`skills`/`plugins`, singular accepted) to
+/// its canonical value. Returns `None` for anything else.
+pub fn normalize_scope(scope: &str) -> Option<&'static str> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "skills" | "skill" => Some(SCOPE_SKILLS),
+        "plugins" | "plugin" => Some(SCOPE_PLUGINS),
+        _ => None,
+    }
+}
+
+/// Legacy records written before scopes existed have an empty `scope`.
+/// Migration rule: `kind == "skills"` → `skills`; every other kind
+/// (`claude-marketplace`, `codex-marketplace`, `plugin`, `dsh-plugin`,
+/// `unknown`) → `plugins`. This keeps the old `codex-skills` record (kind
+/// `skills`) in the Skills scope.
+fn legacy_scope_for_kind(kind: &str) -> &'static str {
+    if kind.trim().eq_ignore_ascii_case("skills") {
+        SCOPE_SKILLS
+    } else {
+        SCOPE_PLUGINS
+    }
+}
+
+/// Build a `git` command that never flashes a console window on Windows and
+/// never waits for stdin input. Used by the remaining direct-URL install
+/// fallback (`run_git_clone`); connected repositories never spawn git.
+#[allow(unused_mut)]
+pub(crate) fn git_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd
+}
+
+/// Normalize a loaded record: canonical scope, inferring legacy records.
+fn normalize_record(mut rec: SourceRecord) -> SourceRecord {
+    rec.scope = match normalize_scope(&rec.scope) {
+        Some(s) => s.to_string(),
+        None => legacy_scope_for_kind(&rec.kind).to_string(),
+    };
+    rec
+}
+
+/// Counts stored on a record only describe what its scope contributes:
+/// a skills-scoped source reports its skills, a plugins-scoped source its
+/// plugins.
+fn scoped_counts(scope: &str, skills: usize, plugins: usize) -> (usize, usize) {
+    if scope == SCOPE_SKILLS {
+        (skills, 0)
+    } else {
+        (0, plugins)
+    }
+}
 
 /// Serializes registry mutations (`add_sources` / `remove_source` / `refresh_source`) so
 /// concurrent batch workers never lose a `sources.json` update.
@@ -49,23 +131,31 @@ pub struct SourceRecord {
     /// Git URL or local directory path given when connecting.
     #[serde(default)]
     pub url: String,
-    /// Directory holding the repository (cached clone or the local folder).
+    /// Directory holding the repository for local-folder sources; empty for
+    /// remote (URL-only) sources, which keep no clone on disk.
+    #[serde(default)]
     pub path: String,
-    /// `claude-marketplace` | `codex-marketplace` | `plugin` | `skills` | `dsh-plugin` | `unknown`
+    /// `claude-marketplace` | `codex-marketplace` | `plugin` | `skills` | `dsh-plugin` | `github` | `unknown`
     #[serde(default)]
     pub kind: String,
     /// `claude` | `codex` | `deepseek` | `generic`
     #[serde(default)]
     pub ecosystem: String,
+    /// Repository scope: `skills` or `plugins`. Legacy records without a scope
+    /// are normalized on load (see module docs / `legacy_scope_for_kind`).
+    #[serde(default)]
+    pub scope: String,
     #[serde(default)]
     pub added_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// Skills contributed to the Skills catalog (0 for plugins-scope records).
     #[serde(default)]
     pub skills: usize,
+    /// Plugins contributed to the Plugins catalog (0 for skills-scope records).
     #[serde(default)]
     pub plugins: usize,
-    /// True for git-cloned (remote) sources; false for local directories.
+    /// True for remote (URL-only) sources; false for local directories.
     #[serde(default)]
     pub remote: bool,
 }
@@ -77,17 +167,23 @@ pub struct PresetInfo {
     pub url: String,
     pub ecosystem: String,
     pub description: String,
+    /// `skills` or `plugins`: the scope this preset connects into.
+    #[serde(default)]
+    pub scope: String,
     pub connected: bool,
 }
 
-/// One-click repositories of the three agent ecosystems.
-pub const PRESETS: &[(&str, &str, &str, &str, &str)] = &[
+/// One-click repositories of the three agent ecosystems:
+/// `(id, name, url, ecosystem, description, scope, kind)`.
+pub const PRESETS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
     (
         "claude-plugins-official",
         "Claude Code plugins",
         "https://github.com/anthropics/claude-plugins-official",
         "claude",
         "Anthropic's official Claude Code plugin marketplace (commands, agents, skills, hooks, MCP)",
+        SCOPE_PLUGINS,
+        "claude-marketplace",
     ),
     (
         "claude-skills",
@@ -95,14 +191,26 @@ pub const PRESETS: &[(&str, &str, &str, &str, &str)] = &[
         "https://github.com/anthropics/skills",
         "claude",
         "Anthropic's official Agent Skills collection (documents, design, MCP, web)",
+        SCOPE_SKILLS,
+        "skills",
     ),
-    ("codex-skills", "Codex skills", "https://github.com/openai/skills", "codex", "OpenAI's Codex skills repository (skills/.curated, .agents/skills layout)"),
+    (
+        "codex-skills",
+        "Codex skills",
+        "https://github.com/openai/skills",
+        "codex",
+        "OpenAI's Codex skills repository (skills/.curated, .agents/skills layout)",
+        SCOPE_SKILLS,
+        "skills",
+    ),
     (
         "deepseek-harness",
         "DeepSeek Harness skills",
         "https://github.com/deepseek-ai/deepseek-harness",
         "deepseek",
         "DeepSeek Harness repository (.agents/skills, .dsh/skills)",
+        SCOPE_SKILLS,
+        "skills",
     ),
 ];
 
@@ -125,6 +233,15 @@ pub struct SourceSkill {
     /// True when the skill lives at the source repository root (copy only SKILL.md + companion dirs).
     #[serde(default)]
     pub root_skill: bool,
+    /// Repository URL when the skill lives in a remote repository (None for
+    /// local-folder sources). The skill's files are downloaded on demand when
+    /// installed; nothing is cached on disk.
+    #[serde(default)]
+    pub remote_url: Option<String>,
+    /// Directory of the skill inside `remote_url` (forward slashes; empty =
+    /// repository root).
+    #[serde(default)]
+    pub remote_dir: Option<String>,
     /// Already installed into Tea's global `<config_dir>/skills/<name>/`.
     #[serde(default)]
     pub installed: bool,
@@ -172,6 +289,15 @@ fn sources_root(config_dir: &Path) -> PathBuf {
     config_dir.join("sources")
 }
 
+/// Directory holding the small metadata caches of remote repositories.
+fn remote_meta_root(config_dir: &Path) -> PathBuf {
+    config_dir.join("sources-meta")
+}
+
+fn remote_meta_path(config_dir: &Path, scope: &str, id: &str) -> PathBuf {
+    remote_meta_root(config_dir).join(scope).join(format!("{id}.json"))
+}
+
 fn registry_path(config_dir: &Path) -> PathBuf {
     config_dir.join("sources.json")
 }
@@ -180,7 +306,10 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// All connected sources (registry order).
+/// All connected sources (registry order), with scopes normalized and legacy
+/// records migrated in memory (persisted on the next registry write).
+/// Remote records overlay the counts from their small metadata cache when
+/// available, so lists reflect the last browse / refresh.
 pub fn list_sources(config_dir: &Path) -> Vec<SourceRecord> {
     let Ok(raw) = std::fs::read_to_string(registry_path(config_dir)) else {
         return Vec::new();
@@ -188,7 +317,27 @@ pub fn list_sources(config_dir: &Path) -> Vec<SourceRecord> {
     let Ok(v) = serde_json::from_str::<Value>(&raw) else {
         return Vec::new();
     };
-    v.get("sources").cloned().and_then(|s| serde_json::from_value(s).ok()).unwrap_or_default()
+    let parsed: Vec<SourceRecord> = v.get("sources").cloned().and_then(|s| serde_json::from_value(s).ok()).unwrap_or_default();
+    let mut out: Vec<SourceRecord> = parsed.into_iter().map(normalize_record).collect();
+    for rec in &mut out {
+        if rec.remote {
+            if let Some(cache) = read_remote_disk_cache(config_dir, rec) {
+                let (skills, plugins) = scoped_counts(&rec.scope, cache.skills.len(), cache.plugins.len());
+                rec.skills = skills;
+                rec.plugins = plugins;
+            }
+        }
+    }
+    out
+}
+
+/// Connected sources of one scope (`skills` or `plugins`), registry order.
+/// Legacy records without a stored scope are included per the migration rule.
+pub fn list_sources_scoped(config_dir: &Path, scope: &str) -> Vec<SourceRecord> {
+    let Some(scope) = normalize_scope(scope) else {
+        return Vec::new();
+    };
+    list_sources(config_dir).into_iter().filter(|s| s.scope == scope).collect()
 }
 
 fn save_sources(config_dir: &Path, sources: &[SourceRecord]) -> Result<(), String> {
@@ -196,20 +345,35 @@ fn save_sources(config_dir: &Path, sources: &[SourceRecord]) -> Result<(), Strin
     write_atomic(&registry_path(config_dir), json.as_bytes())
 }
 
-/// Presets with their connected state (matched by URL).
-pub fn presets(config_dir: &Path) -> Vec<PresetInfo> {
+fn build_presets(config_dir: &Path, scope_filter: Option<&'static str>) -> Vec<PresetInfo> {
     let existing = list_sources(config_dir);
     PRESETS
         .iter()
-        .map(|(id, name, url, ecosystem, description)| PresetInfo {
+        .filter(|p| scope_filter.map(|s| p.5 == s).unwrap_or(true))
+        .map(|(id, name, url, ecosystem, description, scope, _kind)| PresetInfo {
             id: id.to_string(),
             name: name.to_string(),
             url: url.to_string(),
             ecosystem: ecosystem.to_string(),
             description: description.to_string(),
-            connected: existing.iter().any(|s| same_repo(&s.url, url)),
+            scope: scope.to_string(),
+            connected: existing.iter().any(|s| s.scope == *scope && same_repo(&s.url, url)),
         })
         .collect()
+}
+
+/// Presets with their connected state (matched by URL inside the preset's scope).
+pub fn presets(config_dir: &Path) -> Vec<PresetInfo> {
+    build_presets(config_dir, None)
+}
+
+/// Presets of one scope (`skills` or `plugins`) with connected state that only
+/// considers records in that same scope.
+pub fn presets_scoped(config_dir: &Path, scope: &str) -> Vec<PresetInfo> {
+    match normalize_scope(scope) {
+        Some(s) => build_presets(config_dir, Some(s)),
+        None => Vec::new(),
+    }
 }
 
 fn strip_repo_url(url: &str) -> String {
@@ -297,7 +461,7 @@ fn normalize_ecosystem(s: Option<&str>) -> Option<&'static str> {
 /// Turn user input (git URL, `owner/repo` shorthand, preset id) into a clone URL.
 fn normalize_remote(input: &str) -> Result<String, String> {
     let s = input.trim();
-    if let Some((_, _, url, _, _)) = PRESETS.iter().find(|(id, _, _, _, _)| *id == s) {
+    if let Some((_, _, url, _, _, _, _)) = PRESETS.iter().find(|(id, _, _, _, _, _, _)| *id == s) {
         return Ok(url.to_string());
     }
     if s.starts_with("https://") || s.starts_with("git@") {
@@ -777,6 +941,1396 @@ pub(crate) fn fetch_repo(url: &str, dest: &Path) -> Result<(), String> {
         return run_git_clone(url, dest).map_err(|git_err| format!("{}; git clone failed: {git_err}", errors.join("; ")));
     }
     run_git_clone(url, dest)
+}
+
+// ------------------------------------------------------------------ remote repositories (lazy GitHub API)
+
+const GITHUB_API_DEFAULT: &str = "https://api.github.com";
+const GITHUB_RAW_DEFAULT: &str = "https://raw.githubusercontent.com";
+const REMOTE_FETCH_CONCURRENCY: usize = 12;
+const MAX_REMOTE_API_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REMOTE_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REMOTE_SKILL_MD_BYTES: usize = 512 * 1024;
+const MAX_REMOTE_TREE_ENTRIES: usize = 100_000;
+const MAX_REMOTE_SKILLS: usize = 500;
+const MAX_REMOTE_PLUGINS: usize = 300;
+const MAX_REMOTE_WARNINGS: usize = 50;
+const MAX_REMOTE_TEXT: usize = 2000;
+/// Remote metadata is reused for 6 hours; `refresh` forces a refetch.
+const REMOTE_META_TTL_SECS: u64 = 6 * 60 * 60;
+/// After a failed remote fetch the stale cache is served (and retried after this delay)
+/// instead of hitting the network on every keystroke.
+const REMOTE_RETRY_SECS: u64 = 60;
+const COMPANION_DIRS: &[&str] = &["references", "scripts", "assets", "examples", "templates", "resources"];
+
+/// GitHub endpoints. `TEA_GITHUB_API_BASE` / `TEA_GITHUB_RAW_BASE` override the
+/// defaults (used by tests with a local mock GitHub server, and usable behind a
+/// proxy/mirror).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitHubEndpoints {
+    api: String,
+    raw: String,
+}
+
+impl GitHubEndpoints {
+    fn resolve() -> Self {
+        let api = std::env::var("TEA_GITHUB_API_BASE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| GITHUB_API_DEFAULT.to_string());
+        let raw = std::env::var("TEA_GITHUB_RAW_BASE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| GITHUB_RAW_DEFAULT.to_string());
+        Self { api: api.trim().trim_end_matches('/').to_string(), raw: raw.trim().trim_end_matches('/').to_string() }
+    }
+
+    fn is_custom(&self) -> bool {
+        self.api != GITHUB_API_DEFAULT || self.raw != GITHUB_RAW_DEFAULT
+    }
+}
+
+/// Small metadata catalog of one remote repository, cached under
+/// `<config_dir>/sources-meta/<scope>/<id>.json` (never repo files).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct RemoteMetaCache {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    fetched_at: u64,
+    #[serde(default)]
+    branch: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    ecosystem: String,
+    #[serde(default)]
+    skills: Vec<SourceSkill>,
+    #[serde(default)]
+    plugins: Vec<SourcePlugin>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteBlob {
+    path: String,
+    size: Option<u64>,
+    symlink: bool,
+}
+
+/// Index over a GitHub `git/trees/...?recursive=1` response.
+#[derive(Debug, Clone, Default)]
+struct RemoteTree {
+    blobs: Vec<RemoteBlob>,
+    file_set: HashSet<String>,
+    dir_set: HashSet<String>,
+    truncated: bool,
+}
+
+fn safe_tree_path(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && path.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+fn parse_remote_tree(v: &Value) -> RemoteTree {
+    let mut tree = RemoteTree { truncated: v.get("truncated").and_then(|t| t.as_bool()).unwrap_or(false), ..Default::default() };
+    let entries = v.get("tree").and_then(|t| t.as_array()).cloned().unwrap_or_default();
+    let mut blobs: Vec<RemoteBlob> = Vec::new();
+    for e in entries {
+        if e.get("type").and_then(|t| t.as_str()) != Some("blob") {
+            continue;
+        }
+        let Some(path) = e.get("path").and_then(|p| p.as_str()) else { continue };
+        let path = path.trim();
+        if !safe_tree_path(path) {
+            continue;
+        }
+        let symlink = e.get("mode").and_then(|m| m.as_str()) == Some("120000");
+        let size = e.get("size").and_then(|s| s.as_u64());
+        blobs.push(RemoteBlob { path: path.to_string(), size, symlink });
+        if blobs.len() >= MAX_REMOTE_TREE_ENTRIES {
+            tree.truncated = true;
+            break;
+        }
+    }
+    blobs.sort_by(|a, b| a.path.cmp(&b.path));
+    blobs.dedup_by(|a, b| a.path == b.path);
+    for b in &blobs {
+        tree.file_set.insert(b.path.clone());
+        let mut cur = b.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !tree.dir_set.insert(parent.to_string()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    tree.blobs = blobs;
+    tree
+}
+
+impl RemoteTree {
+    fn has_file(&self, path: &str) -> bool {
+        self.file_set.contains(path)
+    }
+
+    fn dir_exists(&self, dir: &str) -> bool {
+        if dir.is_empty() || dir == "." {
+            return true;
+        }
+        self.dir_set.contains(dir)
+    }
+
+    fn blobs_under(&self, prefix: &str) -> Vec<&RemoteBlob> {
+        let prefix = prefix.trim_matches('/');
+        if prefix.is_empty() {
+            self.blobs.iter().collect()
+        } else {
+            let with_slash = format!("{prefix}/");
+            self.blobs.iter().filter(|b| b.path.starts_with(&with_slash)).collect()
+        }
+    }
+}
+
+/// Join a repository-relative directory and a relative path (both `/` separated).
+fn join_repo_path(prefix: &str, rel: &str) -> String {
+    let p = prefix.trim_matches('/');
+    let r = rel.trim_matches('/');
+    if p.is_empty() {
+        r.to_string()
+    } else if r.is_empty() {
+        p.to_string()
+    } else {
+        format!("{p}/{r}")
+    }
+}
+
+/// Normalize a marketplace `path` value to a repo-relative directory (`""` =
+/// repository root, `None` = unsafe path).
+fn norm_repo_rel(raw: &str) -> Option<String> {
+    let clean = raw.trim();
+    if clean == "." || clean == "./" || clean == "./." {
+        return Some(String::new());
+    }
+    let clean = clean.trim_start_matches("./").trim_end_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    let p = Path::new(clean);
+    if p.is_absolute() || !p.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn raw_url(endpoints: &GitHubEndpoints, owner: &str, repo: &str, branch: &str, path: &str) -> String {
+    format!(
+        "{}/{}/{}/{}/{}",
+        endpoints.raw.trim_end_matches('/'),
+        owner,
+        repo,
+        percent_encode_path(branch.trim_matches('/')),
+        percent_encode_path(path.trim_start_matches('/'))
+    )
+}
+
+fn api_url(endpoints: &GitHubEndpoints, path: &str) -> String {
+    format!("{}/{}", endpoints.api.trim_end_matches('/'), path.trim_start_matches('/'))
+}
+
+fn http_client_for(endpoints: &GitHubEndpoints) -> Result<reqwest::Client, String> {
+    let mut builder =
+        reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15)).timeout(std::time::Duration::from_secs(60)).user_agent("tea");
+    if endpoints.is_custom() {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| format!("http client: {e}"))
+}
+
+async fn get_bytes_with(client: &reqwest::Client, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt;
+    let resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| format!("request {url}: {}", error_chain(&e)))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+        return Err(if snippet.is_empty() { format!("HTTP {status} for {url}") } else { format!("HTTP {status} for {url}: {snippet}") });
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("download failed from {url}: {}", error_chain(&e)))?;
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(format!("response too large (max {} KiB): {url}", max_bytes / 1024));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn fetch_raw_batch(
+    client: &reqwest::Client,
+    endpoints: &GitHubEndpoints,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    paths: &[String],
+    max_bytes: usize,
+) -> HashMap<String, Result<Vec<u8>, String>> {
+    use futures_util::StreamExt;
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for p in paths {
+        if seen.insert(p.clone()) {
+            unique.push(p.clone());
+        }
+    }
+    let futs = unique.into_iter().map(|path| {
+        let client = client.clone();
+        let url = raw_url(endpoints, owner, repo, branch, &path);
+        async move {
+            let res = get_bytes_with(&client, &url, max_bytes).await;
+            (path, res)
+        }
+    });
+    futures_util::stream::iter(futs).buffer_unordered(REMOTE_FETCH_CONCURRENCY).collect::<Vec<_>>().await.into_iter().collect()
+}
+
+async fn fetch_remote_tree_async(client: &reqwest::Client, endpoints: &GitHubEndpoints, owner: &str, repo: &str) -> Result<(String, RemoteTree), String> {
+    let info_url = api_url(endpoints, &format!("repos/{owner}/{repo}"));
+    let info_bytes = get_bytes_with(client, &info_url, MAX_REMOTE_API_BYTES).await.map_err(|e| format!("GitHub repository info failed: {e}"))?;
+    let info: Value = serde_json::from_slice(&info_bytes).map_err(|e| format!("GitHub repository info is not valid JSON: {e}"))?;
+    let branch = info.get("default_branch").and_then(|b| b.as_str()).map(str::trim).filter(|b| !b.is_empty()).unwrap_or("main").to_string();
+    let tree_url = api_url(endpoints, &format!("repos/{owner}/{repo}/git/trees/{}?recursive=1", percent_encode_path(&branch)));
+    let tree_bytes = get_bytes_with(client, &tree_url, MAX_REMOTE_API_BYTES).await.map_err(|e| format!("GitHub tree failed: {e}"))?;
+    let tree_json: Value = serde_json::from_slice(&tree_bytes).map_err(|e| format!("GitHub tree is not valid JSON: {e}"))?;
+    Ok((branch, parse_remote_tree(&tree_json)))
+}
+
+fn json_from_raw(cache: &HashMap<String, Result<Vec<u8>, String>>, path: &str) -> Option<Value> {
+    cache.get(path).and_then(|r| r.as_ref().ok()).and_then(|b| serde_json::from_slice::<Value>(b).ok())
+}
+
+fn remote_ecosystem_from_file(eco_from_file: &str, source_eco: &str) -> String {
+    if eco_from_file == "generic" || eco_from_file == "cursor" {
+        source_eco.to_string()
+    } else {
+        eco_from_file.to_string()
+    }
+}
+
+/// Directories containing `SKILL.md` in a remote repository tree, mirroring
+/// `visit_skill_dirs` (bounded depth 6, skip list, no descent below a skill dir).
+fn remote_repo_skill_dirs(tree: &RemoteTree) -> Vec<String> {
+    const SKIP: &[&str] = &[".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv", "venv"];
+    let mut dirs: Vec<String> = Vec::new();
+    for blob in &tree.blobs {
+        if blob.symlink {
+            continue;
+        }
+        let dir = if blob.path == "SKILL.md" {
+            ""
+        } else if let Some(prefix) = blob.path.strip_suffix("/SKILL.md") {
+            prefix
+        } else {
+            continue;
+        };
+        if dir.is_empty() {
+            dirs.push(String::new());
+            continue;
+        }
+        let comps: Vec<&str> = dir.split('/').collect();
+        if comps.len() > MAX_SCAN_DEPTH || comps.iter().any(|c| SKIP.contains(c)) {
+            continue;
+        }
+        dirs.push(dir.to_string());
+    }
+    let has_root = dirs.iter().any(|d| d.is_empty());
+    let set: HashSet<String> = dirs.iter().cloned().collect();
+    dirs.retain(|d| {
+        if d.is_empty() {
+            return true;
+        }
+        if has_root {
+            return false;
+        }
+        let mut cur = d.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if set.contains(parent) {
+                return false;
+            }
+            cur = parent;
+        }
+        true
+    });
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Mirror `expand_skill_rel` against a remote tree (plugin-relative path → 0..n dirs).
+fn remote_expand_skill_rel(tree: &RemoteTree, plugin_dir: &str, rel: &str, out: &mut Vec<String>) {
+    let Some(clean) = safe_rel(rel) else { return };
+    let p = if clean == "." { plugin_dir.trim_matches('/').to_string() } else { join_repo_path(plugin_dir, clean) };
+    if tree.has_file(&join_repo_path(&p, "SKILL.md")) {
+        out.push(p);
+        return;
+    }
+    if !tree.dir_exists(&p) {
+        return;
+    }
+    let prefix = if p.is_empty() { String::new() } else { format!("{p}/") };
+    let mut kids: Vec<String> = Vec::new();
+    for blob in &tree.blobs {
+        if blob.symlink {
+            continue;
+        }
+        let Some(rest) = blob.path.strip_prefix(&prefix) else { continue };
+        let Some(kid) = rest.strip_suffix("/SKILL.md") else { continue };
+        if !kid.is_empty() && !kid.contains('/') {
+            kids.push(kid.to_string());
+        }
+    }
+    kids.sort();
+    kids.dedup();
+    for kid in kids {
+        out.push(join_repo_path(&p, &kid));
+    }
+}
+
+/// Mirror `default_plugin_skill_dirs` / `visit_skill_kids` against a remote tree.
+fn remote_default_plugin_skill_dirs(tree: &RemoteTree, plugin_dir: &str) -> Vec<String> {
+    let skills_root = join_repo_path(plugin_dir, "skills");
+    if skills_root.is_empty() {
+        return Vec::new();
+    }
+    let prefix = format!("{skills_root}/");
+    let mut direct: Vec<String> = Vec::new();
+    let mut nested: Vec<(String, String)> = Vec::new();
+    for blob in &tree.blobs {
+        if blob.symlink {
+            continue;
+        }
+        let Some(rest) = blob.path.strip_prefix(&prefix) else { continue };
+        let Some(dir_part) = rest.strip_suffix("/SKILL.md") else { continue };
+        let comps: Vec<&str> = dir_part.split('/').collect();
+        if comps.is_empty() || comps.iter().any(|c| c.is_empty() || c.starts_with('.')) {
+            continue;
+        }
+        if comps.len() == 1 {
+            direct.push(comps[0].to_string());
+        } else if comps.len() == 2 {
+            nested.push((comps[0].to_string(), comps[1].to_string()));
+        }
+    }
+    direct.sort();
+    direct.dedup();
+    let mut out: Vec<String> = Vec::new();
+    for kid in &direct {
+        out.push(join_repo_path(&skills_root, kid));
+    }
+    nested.sort();
+    nested.dedup();
+    for (cat, kid) in nested {
+        if direct.contains(&cat) {
+            continue;
+        }
+        out.push(join_repo_path(&skills_root, &format!("{cat}/{kid}")));
+    }
+    out
+}
+
+fn remote_count_markdown(tree: &RemoteTree, dir_path: &str) -> usize {
+    if dir_path.is_empty() {
+        return 0;
+    }
+    let prefix = format!("{dir_path}/");
+    let mut names: Vec<&str> = Vec::new();
+    for blob in &tree.blobs {
+        if blob.symlink {
+            continue;
+        }
+        let Some(rest) = blob.path.strip_prefix(&prefix) else { continue };
+        if rest.contains('/') {
+            continue;
+        }
+        let lower = rest.to_ascii_lowercase();
+        if lower.ends_with(".md") && rest.len() > 3 {
+            names.push(rest);
+        }
+    }
+    names.sort();
+    names.dedup();
+    names.len()
+}
+
+fn remote_resolve_skill_dirs(tree: &RemoteTree, plugin_dir: &str, manifest: &Value, extra_skills: &[String]) -> Vec<String> {
+    let mut declared = string_or_list(manifest.get("skills"));
+    declared.extend(extra_skills.iter().cloned());
+    let mut dirs: Vec<String> = Vec::new();
+    for rel in &declared {
+        remote_expand_skill_rel(tree, plugin_dir, rel, &mut dirs);
+    }
+    if dirs.is_empty() {
+        dirs = remote_default_plugin_skill_dirs(tree, plugin_dir);
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs
+}
+
+fn rel_from_plugin_root(plugin_dir: &str, full: &str) -> String {
+    let p = plugin_dir.trim_matches('/');
+    let rel = if p.is_empty() { full.trim_matches('/') } else { full.strip_prefix(&format!("{p}/")).unwrap_or(full.trim_matches('/')) };
+    if rel.is_empty() {
+        ".".to_string()
+    } else {
+        rel.to_string()
+    }
+}
+
+fn remote_manifest_extra_paths(tree: &RemoteTree, plugin_dir: &str, manifest: &Value, out: &mut Vec<String>) {
+    for key in ["hooks", "mcpServers"] {
+        if let Some(Value::String(rel)) = manifest.get(key) {
+            if let Some(clean) = safe_rel(rel) {
+                let p = if clean == "." { plugin_dir.trim_matches('/').to_string() } else { join_repo_path(plugin_dir, clean) };
+                if tree.has_file(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let hooks_default = join_repo_path(plugin_dir, "hooks/hooks.json");
+    if tree.has_file(&hooks_default) {
+        out.push(hooks_default);
+    }
+    let mcp_default = join_repo_path(plugin_dir, ".mcp.json");
+    if tree.has_file(&mcp_default) {
+        out.push(mcp_default);
+    }
+}
+
+fn remote_plugin_hooks_count(
+    manifest: &Value,
+    raw_cache: &HashMap<String, Result<Vec<u8>, String>>,
+    tree: &RemoteTree,
+    plugin_dir: &str,
+    placeholder_root: &str,
+) -> usize {
+    let mut hooks: Vec<PluginHook> = Vec::new();
+    let mut parsed = false;
+    if let Some(h) = manifest.get("hooks") {
+        match h {
+            Value::String(rel) => {
+                if let Some(clean) = safe_rel(rel) {
+                    let p = if clean == "." { plugin_dir.trim_matches('/').to_string() } else { join_repo_path(plugin_dir, clean) };
+                    if let Some(doc) = json_from_raw(raw_cache, &p) {
+                        hooks = parse_hooks_doc(&doc, placeholder_root);
+                        parsed = true;
+                    }
+                }
+            }
+            Value::Object(_) => {
+                hooks = parse_hooks_doc(h, placeholder_root);
+                parsed = true;
+            }
+            _ => {}
+        }
+    }
+    if !parsed {
+        let p = join_repo_path(plugin_dir, "hooks/hooks.json");
+        if tree.has_file(&p) {
+            if let Some(doc) = json_from_raw(raw_cache, &p) {
+                hooks = parse_hooks_doc(&doc, placeholder_root);
+            }
+        }
+    }
+    hooks.len()
+}
+
+fn remote_plugin_mcp_count(manifest: &Value, raw_cache: &HashMap<String, Result<Vec<u8>, String>>, tree: &RemoteTree, plugin_dir: &str) -> usize {
+    let mut mcp: Vec<Value> = Vec::new();
+    let mut parsed = false;
+    if let Some(m) = manifest.get("mcpServers") {
+        match m {
+            Value::String(rel) => {
+                if let Some(clean) = safe_rel(rel) {
+                    let p = if clean == "." { plugin_dir.trim_matches('/').to_string() } else { join_repo_path(plugin_dir, clean) };
+                    if let Some(doc) = json_from_raw(raw_cache, &p) {
+                        mcp = parse_mcp_doc(&doc);
+                        parsed = true;
+                    }
+                }
+            }
+            Value::Object(_) => {
+                mcp = parse_mcp_doc(m);
+                parsed = true;
+            }
+            _ => {}
+        }
+    }
+    if !parsed {
+        let p = join_repo_path(plugin_dir, ".mcp.json");
+        if tree.has_file(&p) {
+            if let Some(doc) = json_from_raw(raw_cache, &p) {
+                mcp = parse_mcp_doc(&doc);
+            }
+        }
+    }
+    mcp.len()
+}
+
+/// A skill discovered in a remote tree before its `SKILL.md` frontmatter is parsed.
+#[derive(Debug, Clone)]
+struct PendingSkill {
+    /// Directory path in the repository tree (`""` = repository root).
+    full_dir: String,
+    /// Directory shown to callers (relative to the plugin root, or repository root; `.` for root).
+    rel_dir: String,
+    plugin: Option<String>,
+    ecosystem: String,
+    remote_url: String,
+    remote_dir: String,
+}
+
+async fn fetch_remote_catalog_async(record: &SourceRecord, scope: &str, endpoints: &GitHubEndpoints) -> Result<RemoteMetaCache, String> {
+    let (owner, repo) = github_owner_repo(&record.url).ok_or_else(|| format!("only GitHub repositories can be browsed remotely: {}", record.url))?;
+    let client = http_client_for(endpoints)?;
+    let (branch, tree) = fetch_remote_tree_async(&client, endpoints, &owner, &repo).await?;
+    let want_skills = scope == SCOPE_SKILLS;
+    let want_plugins = scope == SCOPE_PLUGINS;
+    let source_eco = if record.ecosystem.is_empty() { "generic".to_string() } else { record.ecosystem.clone() };
+    let mut warnings: Vec<String> = Vec::new();
+    if tree.truncated {
+        warnings.push(format!("repository tree for `{}` is truncated; some entries may be missing", record.name));
+    }
+
+    let mut raw_cache: HashMap<String, Result<Vec<u8>, String>> = HashMap::new();
+    let marketplace_specs: [(&'static str, &'static str, &'static str); 3] = [
+        (".claude-plugin/marketplace.json", "claude-marketplace", "claude"),
+        (".agents/plugins/marketplace.json", "codex-marketplace", "codex"),
+        (".cursor-plugin/marketplace.json", "codex-marketplace", "cursor"),
+    ];
+    let market_paths: Vec<String> = marketplace_specs.iter().filter(|entry| tree.has_file(entry.0)).map(|entry| entry.0.to_string()).collect();
+    if !market_paths.is_empty() {
+        raw_cache.extend(fetch_raw_batch(&client, endpoints, &owner, &repo, &branch, &market_paths, MAX_REMOTE_JSON_BYTES).await);
+    }
+
+    #[derive(Clone)]
+    struct Draft {
+        name: String,
+        description: String,
+        version: String,
+        author: String,
+        ecosystem: String,
+        extra_skills: Vec<String>,
+        plugin_dir: String,
+        same_tree: bool,
+        external_url: Option<String>,
+        external_path: Option<String>,
+        scoped_to_repo_root: bool,
+    }
+
+    let mut drafts: Vec<Draft> = Vec::new();
+    let mut marketplace_kind: Option<(&'static str, &'static str)> = None;
+    let null = Value::Null;
+    for (mpath, mkind, meco) in marketplace_specs {
+        if !tree.has_file(mpath) {
+            continue;
+        }
+        if marketplace_kind.is_none() {
+            marketplace_kind = Some((mkind, meco));
+        }
+        let Some(doc) = json_from_raw(&raw_cache, mpath) else {
+            if let Some(Err(e)) = raw_cache.get(mpath) {
+                warnings.push(format!("marketplace `{mpath}` could not be loaded: {e}"));
+            }
+            continue;
+        };
+        let plugin_ecosystem = remote_ecosystem_from_file(meco, &source_eco);
+        let entries = doc.get("plugins").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+        for entry in entries {
+            let Some(obj) = entry.as_object() else { continue };
+            let name = obj.get("name").and_then(|n| n.as_str()).map(str::trim).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let description = obj.get("description").and_then(|d| d.as_str()).map(str::trim).unwrap_or("").to_string();
+            let version = obj.get("version").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+            let author = parse_author(obj.get("author"));
+            let extra_skills = string_or_list(obj.get("skills"));
+            let src = obj.get("source");
+            let draft: Option<Draft>;
+            match src {
+                Some(Value::String(s)) => match safe_rel(s) {
+                    Some(clean) => {
+                        let dir = if clean == "." { String::new() } else { clean.to_string() };
+                        if !tree.dir_exists(&dir) {
+                            warnings.push(format!("plugin `{name}`: source path `{s}` not found"));
+                            continue;
+                        }
+                        let scoped = dir.is_empty() && !extra_skills.is_empty();
+                        draft = Some(Draft {
+                            name: name.to_string(),
+                            description: description.clone(),
+                            version: version.clone(),
+                            author: author.clone(),
+                            ecosystem: plugin_ecosystem.clone(),
+                            extra_skills: extra_skills.clone(),
+                            plugin_dir: dir,
+                            same_tree: true,
+                            external_url: None,
+                            external_path: None,
+                            scoped_to_repo_root: scoped,
+                        });
+                    }
+                    None => {
+                        warnings.push(format!("plugin `{name}`: unsafe source path `{s}`"));
+                        continue;
+                    }
+                },
+                Some(Value::Object(o)) => {
+                    let kind = o.get("source").and_then(|s| s.as_str()).unwrap_or("");
+                    let path = o
+                        .get("path")
+                        .and_then(|p| p.as_str())
+                        .map(|p| p.trim().trim_start_matches("./").trim_end_matches('/').to_string())
+                        .filter(|p| !p.is_empty());
+                    if kind == "github" {
+                        match o.get("repo").and_then(|r| r.as_str()) {
+                            Some(repo_str) if !repo_str.trim().is_empty() => {
+                                draft = Some(Draft {
+                                    name: name.to_string(),
+                                    description: description.clone(),
+                                    version: version.clone(),
+                                    author: author.clone(),
+                                    ecosystem: plugin_ecosystem.clone(),
+                                    extra_skills: extra_skills.clone(),
+                                    plugin_dir: String::new(),
+                                    same_tree: false,
+                                    external_url: Some(format!("https://github.com/{}.git", repo_str.trim())),
+                                    external_path: path.clone(),
+                                    scoped_to_repo_root: false,
+                                });
+                            }
+                            _ => {
+                                warnings.push(format!("plugin `{name}`: github source without repo"));
+                                continue;
+                            }
+                        }
+                    } else if let Some(url) = o.get("url").and_then(|u| u.as_str()) {
+                        if same_repo(url, &record.url) {
+                            let dir = match &path {
+                                Some(p) => match norm_repo_rel(p) {
+                                    Some(d) => d,
+                                    None => {
+                                        warnings.push(format!("plugin `{name}`: unsafe source path `{p}`"));
+                                        continue;
+                                    }
+                                },
+                                None => String::new(),
+                            };
+                            if !tree.dir_exists(&dir) {
+                                warnings.push(format!("plugin `{name}`: path `{}` not found in source", path.clone().unwrap_or_default()));
+                                continue;
+                            }
+                            let scoped = dir.is_empty() && !extra_skills.is_empty();
+                            draft = Some(Draft {
+                                name: name.to_string(),
+                                description: description.clone(),
+                                version: version.clone(),
+                                author: author.clone(),
+                                ecosystem: plugin_ecosystem.clone(),
+                                extra_skills: extra_skills.clone(),
+                                plugin_dir: dir,
+                                same_tree: true,
+                                external_url: None,
+                                external_path: None,
+                                scoped_to_repo_root: scoped,
+                            });
+                        } else {
+                            draft = Some(Draft {
+                                name: name.to_string(),
+                                description: description.clone(),
+                                version: version.clone(),
+                                author: author.clone(),
+                                ecosystem: plugin_ecosystem.clone(),
+                                extra_skills: extra_skills.clone(),
+                                plugin_dir: String::new(),
+                                same_tree: false,
+                                external_url: Some(url.to_string()),
+                                external_path: path.clone(),
+                                scoped_to_repo_root: false,
+                            });
+                        }
+                    } else {
+                        warnings.push(format!("plugin `{name}`: unsupported source object"));
+                        continue;
+                    }
+                }
+                _ => {
+                    warnings.push(format!("plugin `{name}`: missing source"));
+                    continue;
+                }
+            }
+            if let Some(d) = draft {
+                drafts.push(d);
+            }
+        }
+    }
+
+    // Manifests for same-tree plugins (and the root manifest when there are no
+    // marketplace plugins at all, mirroring scan_source step 2).
+    let mut manifest_paths: Vec<Option<String>> = Vec::new();
+    let mut to_fetch: Vec<String> = Vec::new();
+    for d in &drafts {
+        if !d.same_tree {
+            manifest_paths.push(None);
+            continue;
+        }
+        let mp = PLUGIN_MANIFEST_CANDIDATES.iter().map(|c| join_repo_path(&d.plugin_dir, c)).find(|p| tree.has_file(p));
+        if let Some(p) = &mp {
+            to_fetch.push(p.clone());
+        }
+        manifest_paths.push(mp);
+    }
+    let root_manifest_path: Option<String> =
+        if drafts.is_empty() { PLUGIN_MANIFEST_CANDIDATES.iter().map(|c| c.to_string()).find(|p| tree.has_file(p)) } else { None };
+    if let Some(p) = &root_manifest_path {
+        to_fetch.push(p.clone());
+    }
+    if !to_fetch.is_empty() {
+        raw_cache.extend(fetch_raw_batch(&client, endpoints, &owner, &repo, &branch, &to_fetch, MAX_REMOTE_JSON_BYTES).await);
+    }
+
+    let mut manifest_vals: Vec<Option<Value>> = Vec::new();
+    for (d, mp) in drafts.iter().zip(manifest_paths.iter()) {
+        if !d.same_tree {
+            manifest_vals.push(None);
+            continue;
+        }
+        let val = mp.as_ref().and_then(|p| json_from_raw(&raw_cache, p));
+        if mp.is_some() && val.is_none() {
+            if let Some(Err(e)) = mp.as_ref().and_then(|p| raw_cache.get(p)) {
+                warnings.push(format!("plugin `{}`: manifest could not be loaded: {e}", d.name));
+            }
+        }
+        manifest_vals.push(val);
+    }
+    let root_manifest_val: Option<Value> = root_manifest_path.as_ref().map(|p| json_from_raw(&raw_cache, p).unwrap_or(Value::Null));
+
+    let mut extra_json_paths: Vec<String> = Vec::new();
+    for (d, val) in drafts.iter().zip(manifest_vals.iter()) {
+        if !d.same_tree {
+            continue;
+        }
+        remote_manifest_extra_paths(&tree, &d.plugin_dir, val.as_ref().unwrap_or(&null), &mut extra_json_paths);
+    }
+    if let Some(val) = &root_manifest_val {
+        remote_manifest_extra_paths(&tree, "", val, &mut extra_json_paths);
+    }
+    if want_plugins && !extra_json_paths.is_empty() {
+        raw_cache.extend(fetch_raw_batch(&client, endpoints, &owner, &repo, &branch, &extra_json_paths, MAX_REMOTE_JSON_BYTES).await);
+    }
+
+    let mut pending_skills: Vec<PendingSkill> = Vec::new();
+    let mut plugins: Vec<SourcePlugin> = Vec::new();
+    for (idx, d) in drafts.iter().enumerate() {
+        if d.same_tree {
+            let manifest_val = manifest_vals[idx].clone().unwrap_or(Value::Null);
+            let mut version = d.version.clone();
+            let mut description = d.description.clone();
+            let mut author = d.author.clone();
+            if version.is_empty() {
+                version = manifest_val.get("version").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+            }
+            if description.is_empty() {
+                description = manifest_val.get("description").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+            }
+            if author.is_empty() {
+                author = parse_author(manifest_val.get("author"));
+            }
+            let skill_dirs = remote_resolve_skill_dirs(&tree, &d.plugin_dir, &manifest_val, &d.extra_skills);
+            let commands_n = remote_count_markdown(&tree, &join_repo_path(&d.plugin_dir, "commands"));
+            let agents_n = remote_count_markdown(&tree, &join_repo_path(&d.plugin_dir, "agents"));
+            let placeholder = format!("<plugin:{}>", sanitize_name(&d.name));
+            let hooks_n = if want_plugins { remote_plugin_hooks_count(&manifest_val, &raw_cache, &tree, &d.plugin_dir, &placeholder) } else { 0 };
+            let mcp_n = if want_plugins { remote_plugin_mcp_count(&manifest_val, &raw_cache, &tree, &d.plugin_dir) } else { 0 };
+            if want_skills {
+                for sdir in &skill_dirs {
+                    pending_skills.push(PendingSkill {
+                        full_dir: sdir.clone(),
+                        rel_dir: rel_from_plugin_root(&d.plugin_dir, sdir),
+                        plugin: Some(d.name.clone()),
+                        ecosystem: d.ecosystem.clone(),
+                        remote_url: record.url.clone(),
+                        remote_dir: sdir.clone(),
+                    });
+                }
+            }
+            plugins.push(SourcePlugin {
+                name: d.name.clone(),
+                version,
+                description: description.chars().take(MAX_REMOTE_TEXT).collect(),
+                author,
+                entry_id: format!("{}::plugin::{}", record.id, sanitize_name(&d.name)),
+                source_id: record.id.clone(),
+                source_name: record.name.clone(),
+                ecosystem: d.ecosystem.clone(),
+                dir: String::new(),
+                extra_skills: d.extra_skills.clone(),
+                remote_url: Some(record.url.clone()),
+                remote_path: if d.plugin_dir.is_empty() { None } else { Some(d.plugin_dir.clone()) },
+                scoped_to_repo_root: d.scoped_to_repo_root,
+                skills: skill_dirs.len() + commands_n + agents_n,
+                hooks: hooks_n,
+                mcp: mcp_n,
+                installed: false,
+            });
+        } else {
+            plugins.push(SourcePlugin {
+                name: d.name.clone(),
+                version: d.version.clone(),
+                description: d.description.chars().take(MAX_REMOTE_TEXT).collect(),
+                author: d.author.clone(),
+                entry_id: format!("{}::plugin::{}", record.id, sanitize_name(&d.name)),
+                source_id: record.id.clone(),
+                source_name: record.name.clone(),
+                ecosystem: d.ecosystem.clone(),
+                dir: String::new(),
+                extra_skills: d.extra_skills.clone(),
+                remote_url: d.external_url.clone(),
+                remote_path: d.external_path.clone(),
+                scoped_to_repo_root: false,
+                skills: d.extra_skills.len(),
+                hooks: 0,
+                mcp: 0,
+                installed: false,
+            });
+        }
+    }
+
+    // Standalone plugin manifest at the repository root.
+    if plugins.is_empty() {
+        if let Some(val) = &root_manifest_val {
+            let meta_name = val.get("name").and_then(|n| n.as_str()).map(str::trim).filter(|n| !n.is_empty()).unwrap_or(record.name.as_str());
+            let plugin_name = sanitize_name(meta_name);
+            let version = val.get("version").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+            let description = val.get("description").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+            let author = parse_author(val.get("author"));
+            let skill_dirs = remote_resolve_skill_dirs(&tree, "", val, &[]);
+            let commands_n = remote_count_markdown(&tree, "commands");
+            let agents_n = remote_count_markdown(&tree, "agents");
+            let placeholder = format!("<plugin:{}>", sanitize_name(&record.name));
+            let hooks_n = if want_plugins { remote_plugin_hooks_count(val, &raw_cache, &tree, "", &placeholder) } else { 0 };
+            let mcp_n = if want_plugins { remote_plugin_mcp_count(val, &raw_cache, &tree, "") } else { 0 };
+            if want_skills {
+                for sdir in &skill_dirs {
+                    pending_skills.push(PendingSkill {
+                        full_dir: sdir.clone(),
+                        rel_dir: if sdir.is_empty() { ".".to_string() } else { sdir.clone() },
+                        plugin: Some(plugin_name.clone()),
+                        ecosystem: source_eco.clone(),
+                        remote_url: record.url.clone(),
+                        remote_dir: sdir.clone(),
+                    });
+                }
+            }
+            plugins.push(SourcePlugin {
+                name: plugin_name.clone(),
+                version,
+                description: description.chars().take(MAX_REMOTE_TEXT).collect(),
+                author,
+                entry_id: format!("{}::plugin::{}", record.id, plugin_name),
+                source_id: record.id.clone(),
+                source_name: record.name.clone(),
+                ecosystem: source_eco.clone(),
+                dir: String::new(),
+                extra_skills: Vec::new(),
+                remote_url: Some(record.url.clone()),
+                remote_path: None,
+                scoped_to_repo_root: false,
+                skills: skill_dirs.len() + commands_n + agents_n,
+                hooks: hooks_n,
+                mcp: mcp_n,
+                installed: false,
+            });
+        }
+    }
+
+    // Repository-wide skill scan, skipping directories already linked to plugins.
+    if want_skills {
+        let mut seen_dirs: HashSet<String> = pending_skills.iter().map(|p| p.full_dir.clone()).collect();
+        for dir in remote_repo_skill_dirs(&tree) {
+            if !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
+            pending_skills.push(PendingSkill {
+                full_dir: dir.clone(),
+                rel_dir: if dir.is_empty() { ".".to_string() } else { dir.clone() },
+                plugin: None,
+                ecosystem: source_eco.clone(),
+                remote_url: record.url.clone(),
+                remote_dir: dir,
+            });
+        }
+    }
+    if pending_skills.len() > MAX_REMOTE_SKILLS {
+        pending_skills.truncate(MAX_REMOTE_SKILLS);
+        warnings.push(format!("repository has more than {MAX_REMOTE_SKILLS} skills; only the first {MAX_REMOTE_SKILLS} are listed"));
+    }
+    if plugins.len() > MAX_REMOTE_PLUGINS {
+        plugins.truncate(MAX_REMOTE_PLUGINS);
+        warnings.push(format!("repository has more than {MAX_REMOTE_PLUGINS} plugins; only the first {MAX_REMOTE_PLUGINS} are listed"));
+    }
+
+    let skill_md_paths: Vec<String> = pending_skills.iter().map(|p| join_repo_path(&p.full_dir, "SKILL.md")).collect();
+    if !skill_md_paths.is_empty() {
+        raw_cache.extend(fetch_raw_batch(&client, endpoints, &owner, &repo, &branch, &skill_md_paths, MAX_REMOTE_SKILL_MD_BYTES).await);
+    }
+    let mut skills: Vec<SourceSkill> = Vec::new();
+    for p in pending_skills {
+        let md_path = join_repo_path(&p.full_dir, "SKILL.md");
+        let Some(Ok(bytes)) = raw_cache.get(&md_path) else { continue };
+        let content = String::from_utf8_lossy(bytes);
+        let fallback = p.full_dir.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("skill");
+        let (name, description) = tea_context::prompt::parse_skill_md(&content, fallback);
+        let description: String = description.chars().take(MAX_REMOTE_TEXT).collect();
+        let entry_id = match &p.plugin {
+            Some(plugin) => format!("{}::{}::{}", record.id, sanitize_name(plugin), p.rel_dir),
+            None => format!("{}::{}", record.id, p.rel_dir),
+        };
+        let root_skill = p.plugin.is_none() && p.full_dir.is_empty();
+        skills.push(SourceSkill {
+            name,
+            description,
+            entry_id,
+            source_id: record.id.clone(),
+            source_name: record.name.clone(),
+            ecosystem: p.ecosystem,
+            dir: String::new(),
+            rel_dir: p.rel_dir,
+            plugin: p.plugin,
+            root_skill,
+            remote_url: Some(p.remote_url),
+            remote_dir: Some(p.remote_dir),
+            installed: false,
+        });
+    }
+
+    skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.entry_id.cmp(&b.entry_id)));
+    skills.dedup_by(|a, b| a.entry_id == b.entry_id);
+    plugins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.entry_id.cmp(&b.entry_id)));
+    plugins.dedup_by(|a, b| a.entry_id == b.entry_id);
+
+    let (kind, eco_detected) = if let Some((k, e)) = marketplace_kind {
+        (k.to_string(), remote_ecosystem_from_file(e, &source_eco))
+    } else if tree.has_file(".claude-plugin/plugin.json") {
+        ("plugin".to_string(), "claude".to_string())
+    } else if tree.has_file(".codex-plugin/plugin.json") {
+        ("plugin".to_string(), "codex".to_string())
+    } else if tree.has_file(".cursor-plugin/plugin.json") {
+        ("plugin".to_string(), remote_ecosystem_from_file("cursor", &source_eco))
+    } else if tree.has_file("plugin.json") {
+        ("plugin".to_string(), source_eco.clone())
+    } else if !skills.is_empty() || tree.blobs.iter().any(|b| !b.symlink && (b.path == "SKILL.md" || b.path.ends_with("/SKILL.md"))) {
+        ("skills".to_string(), source_eco.clone())
+    } else {
+        ("unknown".to_string(), source_eco.clone())
+    };
+    let ecosystem = if eco_detected == "generic" && source_eco != "generic" { source_eco.clone() } else { eco_detected };
+    if warnings.len() > MAX_REMOTE_WARNINGS {
+        warnings.truncate(MAX_REMOTE_WARNINGS);
+    }
+    // Metadata caches are scope-specific: only keep what this scope surfaces.
+    if !want_skills {
+        skills.clear();
+    }
+    if !want_plugins {
+        plugins.clear();
+    }
+    Ok(RemoteMetaCache { url: record.url.clone(), fetched_at: now_secs(), branch, kind, ecosystem, skills, plugins, warnings })
+}
+
+fn fetch_remote_catalog_with(record: &SourceRecord, scope: &str, endpoints: &GitHubEndpoints) -> Result<RemoteMetaCache, String> {
+    let record = record.clone();
+    let scope = scope.to_string();
+    let endpoints = endpoints.clone();
+    std::thread::spawn(move || -> Result<RemoteMetaCache, String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("runtime: {e}"))?;
+        rt.block_on(fetch_remote_catalog_async(&record, &scope, &endpoints))
+    })
+    .join()
+    .map_err(|_| "remote metadata thread panicked".to_string())?
+}
+
+fn remote_cache() -> &'static Mutex<HashMap<String, RemoteMetaCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, RemoteMetaCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remote_mem_key(rec: &SourceRecord) -> String {
+    format!("{}|{}|{}", rec.scope, rec.id, rec.url)
+}
+
+fn read_remote_disk_cache(config_dir: &Path, rec: &SourceRecord) -> Option<RemoteMetaCache> {
+    let raw = std::fs::read_to_string(remote_meta_path(config_dir, &rec.scope, &rec.id)).ok()?;
+    let cache: RemoteMetaCache = serde_json::from_str(&raw).ok()?;
+    if cache.url != rec.url {
+        return None;
+    }
+    Some(cache)
+}
+
+fn write_remote_disk_cache(config_dir: &Path, rec: &SourceRecord, cache: &RemoteMetaCache) {
+    if let Ok(json) = serde_json::to_string_pretty(cache) {
+        let _ = write_atomic(&remote_meta_path(config_dir, &rec.scope, &rec.id), json.as_bytes());
+    }
+}
+
+/// Load the metadata catalog of a remote source: fresh memory cache → fresh
+/// disk cache → GitHub API fetch (bounded, small metadata only). When a
+/// non-forced refresh fails and a stale disk cache exists, the stale metadata
+/// is returned with a warning.
+fn remote_catalog_for(config_dir: &Path, rec: &SourceRecord, force: bool) -> Result<RemoteMetaCache, String> {
+    let key = remote_mem_key(rec);
+    let now = now_secs();
+    if !force {
+        {
+            let cache = remote_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&key) {
+                if hit.url == rec.url && now.saturating_sub(hit.fetched_at) < REMOTE_META_TTL_SECS {
+                    return Ok(hit.clone());
+                }
+            }
+        }
+        if let Some(disk) = read_remote_disk_cache(config_dir, rec) {
+            if now.saturating_sub(disk.fetched_at) < REMOTE_META_TTL_SECS {
+                remote_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, disk.clone());
+                return Ok(disk);
+            }
+        }
+    }
+    match fetch_remote_catalog_with(rec, &rec.scope, &GitHubEndpoints::resolve()) {
+        Ok(mut cache) => {
+            cache.url = rec.url.clone();
+            cache.fetched_at = now;
+            write_remote_disk_cache(config_dir, rec, &cache);
+            remote_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, cache.clone());
+            Ok(cache)
+        }
+        Err(e) => {
+            if !force {
+                if let Some(mut stale) = read_remote_disk_cache(config_dir, rec) {
+                    stale.warnings.push(format!("could not refresh remote metadata for `{}`: {e}; showing cached metadata", rec.name));
+                    let mut mem = stale.clone();
+                    mem.fetched_at = now.saturating_sub(REMOTE_META_TTL_SECS).saturating_add(REMOTE_RETRY_SECS);
+                    remote_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, mem);
+                    return Ok(stale);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RemoteDownloadedFile {
+    /// Path relative to the destination root (skill directory or plugin root).
+    rel: String,
+    bytes: Vec<u8>,
+}
+
+async fn download_remote_skill_files_async(
+    owner: String,
+    repo: String,
+    skill_dir: String,
+    root_skill: bool,
+    endpoints: GitHubEndpoints,
+) -> Result<Vec<RemoteDownloadedFile>, String> {
+    let client = http_client_for(&endpoints)?;
+    let (branch, tree) = fetch_remote_tree_async(&client, &endpoints, &owner, &repo).await?;
+    let prefix = skill_dir.trim_matches('/').to_string();
+    let skill_md = join_repo_path(&prefix, "SKILL.md");
+    if !tree.has_file(&skill_md) {
+        return Err(format!("skill directory has no SKILL.md in {owner}/{repo}: {}", if prefix.is_empty() { "." } else { prefix.as_str() }));
+    }
+    let mut known_bytes: u64 = tree.blobs.iter().find(|b| b.path == skill_md).and_then(|b| b.size).unwrap_or(0);
+    let mut selected: Vec<(String, String)> = vec![(skill_md.clone(), "SKILL.md".to_string())];
+    for blob in tree.blobs_under(&prefix) {
+        let rel = if prefix.is_empty() { blob.path.clone() } else { blob.path.strip_prefix(&format!("{prefix}/")).unwrap_or("").to_string() };
+        if rel.is_empty() || rel == "SKILL.md" {
+            continue;
+        }
+        if rel.split('/').any(|c| c.starts_with('.')) {
+            continue;
+        }
+        if blob.symlink {
+            if rel.contains('/') {
+                return Err(format!("skill contains a symlink (not allowed): {}", blob.path));
+            }
+            continue;
+        }
+        if root_skill {
+            let first = rel.split('/').next().unwrap_or("");
+            if rel.contains('/') {
+                if !COMPANION_DIRS.contains(&first) {
+                    continue;
+                }
+            } else if !rel.to_ascii_lowercase().ends_with(".md") {
+                continue;
+            }
+        }
+        known_bytes = known_bytes.saturating_add(blob.size.unwrap_or(0));
+        selected.push((blob.path.clone(), rel));
+    }
+    if selected.len() > MAX_SKILL_FILES || known_bytes > MAX_SKILL_BYTES {
+        return Err(format!("skill is too large (max {MAX_SKILL_FILES} files / {} MiB)", MAX_SKILL_BYTES / (1024 * 1024)));
+    }
+    let paths: Vec<String> = selected.iter().map(|(full, _)| full.clone()).collect();
+    let fetched = fetch_raw_batch(&client, &endpoints, &owner, &repo, &branch, &paths, MAX_SKILL_BYTES as usize).await;
+    let mut out: Vec<RemoteDownloadedFile> = Vec::new();
+    let mut total: u64 = 0;
+    for (full, rel) in selected {
+        match fetched.get(&full) {
+            Some(Ok(bytes)) => {
+                total += bytes.len() as u64;
+                if total > MAX_SKILL_BYTES {
+                    return Err(format!("skill is too large (max {MAX_SKILL_FILES} files / {} MiB)", MAX_SKILL_BYTES / (1024 * 1024)));
+                }
+                out.push(RemoteDownloadedFile { rel, bytes: bytes.clone() });
+            }
+            Some(Err(e)) => return Err(format!("download `{full}` failed: {e}")),
+            None => return Err(format!("download `{full}` failed: missing response")),
+        }
+    }
+    Ok(out)
+}
+
+fn download_remote_skill_files(
+    owner: &str,
+    repo: &str,
+    skill_dir: &str,
+    root_skill: bool,
+    endpoints: &GitHubEndpoints,
+) -> Result<Vec<RemoteDownloadedFile>, String> {
+    let owner = owner.to_string();
+    let repo = repo.to_string();
+    let skill_dir = skill_dir.to_string();
+    let endpoints = endpoints.clone();
+    std::thread::spawn(move || -> Result<Vec<RemoteDownloadedFile>, String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("runtime: {e}"))?;
+        rt.block_on(download_remote_skill_files_async(owner, repo, skill_dir, root_skill, endpoints))
+    })
+    .join()
+    .map_err(|_| "remote download thread panicked".to_string())?
+}
+
+/// Download only the selected skill's files and install them into
+/// `<config_dir>/skills/<name>/`.
+fn install_remote_skill_with(config_dir: &Path, skill: &SourceSkill, remote_url: &str, name: &str, endpoints: &GitHubEndpoints) -> Result<PathBuf, String> {
+    let (owner, repo) = github_owner_repo(remote_url).ok_or_else(|| format!("only GitHub repositories can be downloaded without git: {remote_url}"))?;
+    let skill_dir = skill.remote_dir.clone().unwrap_or_else(|| if skill.rel_dir == "." { String::new() } else { skill.rel_dir.clone() });
+    let files = download_remote_skill_files(&owner, &repo, &skill_dir, skill.root_skill, endpoints)?;
+    let skills_root = config_dir.join("skills");
+    let staging = skills_root.join(tmp_dir_name("tmp-skill"));
+    let write_res: Result<(), String> = (|| {
+        for f in &files {
+            let target = staging.join(&f.rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&target, &f.bytes).map_err(|e| format!("write {}: {e}", target.display()))?;
+        }
+        if !staging.join("SKILL.md").is_file() {
+            return Err("downloaded skill has no SKILL.md".into());
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let dest = skills_root.join(name);
+    if dest.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&dest) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("replace {}: {e}", dest.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("install to {}: {e}", dest.display()));
+    }
+    Ok(dest.join("SKILL.md"))
+}
+
+async fn download_remote_plugin_files_async(
+    owner: String,
+    repo: String,
+    plugin_dir: String,
+    scoped_to_repo_root: bool,
+    extra_skills: Vec<String>,
+    endpoints: GitHubEndpoints,
+) -> Result<Vec<RemoteDownloadedFile>, String> {
+    let client = http_client_for(&endpoints)?;
+    let (branch, tree) = fetch_remote_tree_async(&client, &endpoints, &owner, &repo).await?;
+    let mut prefix = plugin_dir.trim().trim_matches('/').trim_start_matches("./").trim_end_matches('/').to_string();
+    if prefix == "." {
+        prefix.clear();
+    }
+    if !tree.dir_exists(&prefix) {
+        return Err(format!("plugin directory `{}` not found in {owner}/{repo}", if prefix.is_empty() { "." } else { prefix.as_str() }));
+    }
+    let mut selected: Vec<String> = Vec::new();
+    if scoped_to_repo_root {
+        let manifest_path = PLUGIN_MANIFEST_CANDIDATES.iter().map(|c| join_repo_path(&prefix, c)).find(|p| tree.has_file(p));
+        let mut manifest_val = Value::Null;
+        if let Some(mp) = &manifest_path {
+            let fetched = fetch_raw_batch(&client, &endpoints, &owner, &repo, &branch, std::slice::from_ref(mp), MAX_REMOTE_JSON_BYTES).await;
+            if let Some(Ok(bytes)) = fetched.get(mp) {
+                manifest_val = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+            }
+        }
+        let mut declared = string_or_list(manifest_val.get("skills"));
+        declared.extend(extra_skills);
+        let mut dirs: Vec<String> = Vec::new();
+        for rel in &declared {
+            remote_expand_skill_rel(&tree, &prefix, rel, &mut dirs);
+        }
+        if dirs.is_empty() {
+            dirs = remote_default_plugin_skill_dirs(&tree, &prefix);
+        }
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        dirs.retain(|d| seen_dirs.insert(d.clone()));
+        let mut exact: HashSet<String> = HashSet::new();
+        for c in PLUGIN_MANIFEST_CANDIDATES {
+            let p = join_repo_path(&prefix, c);
+            if tree.has_file(&p) {
+                exact.insert(p);
+            }
+        }
+        for c in [".mcp.json", "hooks/hooks.json"] {
+            let p = join_repo_path(&prefix, c);
+            if tree.has_file(&p) {
+                exact.insert(p);
+            }
+        }
+        for key in ["hooks", "mcpServers"] {
+            if let Some(Value::String(rel)) = manifest_val.get(key) {
+                if let Some(clean) = safe_rel(rel) {
+                    let p = if clean == "." { prefix.clone() } else { join_repo_path(&prefix, clean) };
+                    if tree.has_file(&p) {
+                        exact.insert(p);
+                    }
+                }
+            }
+        }
+        let runtime_dirs: Vec<String> = ["commands", "agents", "hooks", "hooks-handlers", "scripts", "core", "lib"]
+            .iter()
+            .map(|d| join_repo_path(&prefix, d))
+            .filter(|p| !p.is_empty())
+            .collect();
+        for blob in &tree.blobs {
+            if blob.symlink {
+                continue;
+            }
+            let in_skill = dirs.iter().any(|d| !d.is_empty() && blob.path.starts_with(&format!("{d}/")));
+            let in_runtime = runtime_dirs.iter().any(|d| blob.path.starts_with(&format!("{d}/")));
+            if in_skill || in_runtime || exact.contains(&blob.path) {
+                selected.push(blob.path.clone());
+            }
+        }
+    } else {
+        selected = tree.blobs_under(&prefix).into_iter().filter(|b| !b.symlink).map(|b| b.path.clone()).collect();
+    }
+    selected.sort();
+    selected.dedup();
+    if selected.is_empty() {
+        return Err(format!("plugin has no downloadable files in {owner}/{repo}"));
+    }
+    if selected.len() > MAX_COPY_FILES {
+        return Err(format!("too many files (max {MAX_COPY_FILES})"));
+    }
+    let selected_set: HashSet<String> = selected.iter().cloned().collect();
+    let known_bytes: u64 = tree.blobs.iter().filter(|b| selected_set.contains(&b.path)).filter_map(|b| b.size).sum();
+    if known_bytes > MAX_COPY_BYTES {
+        return Err(format!("too large (max {} MiB)", MAX_COPY_BYTES / (1024 * 1024)));
+    }
+    let fetched = fetch_raw_batch(&client, &endpoints, &owner, &repo, &branch, &selected, MAX_COPY_BYTES as usize).await;
+    let prefix_slash = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
+    let mut out: Vec<RemoteDownloadedFile> = Vec::new();
+    let mut total: u64 = 0;
+    for full in selected {
+        let rel = if prefix_slash.is_empty() { full.clone() } else { full.strip_prefix(&prefix_slash).unwrap_or("").to_string() };
+        if rel.is_empty() {
+            continue;
+        }
+        match fetched.get(&full) {
+            Some(Ok(bytes)) => {
+                total += bytes.len() as u64;
+                if total > MAX_COPY_BYTES {
+                    return Err(format!("too large (max {} MiB)", MAX_COPY_BYTES / (1024 * 1024)));
+                }
+                out.push(RemoteDownloadedFile { rel, bytes: bytes.clone() });
+            }
+            Some(Err(e)) => return Err(format!("download `{full}` failed: {e}")),
+            None => return Err(format!("download `{full}` failed: missing response")),
+        }
+    }
+    Ok(out)
+}
+
+fn download_remote_plugin_files(
+    owner: &str,
+    repo: &str,
+    plugin_dir: &str,
+    scoped_to_repo_root: bool,
+    extra_skills: Vec<String>,
+    endpoints: &GitHubEndpoints,
+) -> Result<Vec<RemoteDownloadedFile>, String> {
+    let owner = owner.to_string();
+    let repo = repo.to_string();
+    let plugin_dir = plugin_dir.to_string();
+    let endpoints = endpoints.clone();
+    std::thread::spawn(move || -> Result<Vec<RemoteDownloadedFile>, String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("runtime: {e}"))?;
+        rt.block_on(download_remote_plugin_files_async(owner, repo, plugin_dir, scoped_to_repo_root, extra_skills, endpoints))
+    })
+    .join()
+    .map_err(|_| "remote download thread panicked".to_string())?
+}
+
+/// Download only the selected plugin's files into a temporary folder and
+/// convert them into Tea's plugin store, then remove the temporary folder.
+fn install_remote_plugin_with(config_dir: &Path, plugin: &SourcePlugin, remote_url: &str, endpoints: &GitHubEndpoints) -> Result<PluginInfo, String> {
+    let (owner, repo) = github_owner_repo(remote_url).ok_or_else(|| {
+        format!("plugin `{}` lives in a non-GitHub repository (`{remote_url}`); only GitHub repositories can be downloaded without git", plugin.name)
+    })?;
+    let plugin_dir = plugin.remote_path.clone().unwrap_or_default();
+    let files = download_remote_plugin_files(&owner, &repo, &plugin_dir, plugin.scoped_to_repo_root, plugin.extra_skills.clone(), endpoints)?;
+    let tmp = config_dir.join("sources").join(tmp_dir_name("tmp-remote"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let res = (|| -> Result<PluginInfo, String> {
+        if let Some(parent) = tmp.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        for f in &files {
+            let rel_path = Path::new(&f.rel);
+            if rel_path.is_absolute() || !rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return Err(format!("unsafe downloaded path: {}", f.rel));
+            }
+            let target = tmp.join(rel_path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&target, &f.bytes).map_err(|e| format!("write {}: {e}", target.display()))?;
+        }
+        convert_plugin_install(config_dir, &tmp, &plugin.name, &plugin.extra_skills, plugin.scoped_to_repo_root)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res
 }
 
 // ------------------------------------------------------------------ layout detection
@@ -1372,6 +2926,8 @@ fn scan_source(record: &SourceRecord) -> (Vec<SourcePlugin>, Vec<SourceSkill>, V
                         rel_dir: rel_s,
                         plugin: Some(name.to_string()),
                         root_skill: false,
+                        remote_url: None,
+                        remote_dir: None,
                         installed: installed_skill_names.contains(&sname_for_marker(sdir)),
                     });
                 }
@@ -1427,6 +2983,8 @@ fn scan_source(record: &SourceRecord) -> (Vec<SourcePlugin>, Vec<SourceSkill>, V
                     rel_dir: rel_s,
                     plugin: Some(plugin_name.clone()),
                     root_skill: false,
+                    remote_url: None,
+                    remote_dir: None,
                     installed: installed_skill_names.contains(&sname_for_marker(sdir)),
                 });
             }
@@ -1480,6 +3038,8 @@ fn scan_source(record: &SourceRecord) -> (Vec<SourcePlugin>, Vec<SourceSkill>, V
             rel_dir: rel,
             plugin: None,
             root_skill,
+            remote_url: None,
+            remote_dir: None,
             installed: installed_skill_names.contains(&sname_for_marker(&dir)),
         });
     }
@@ -1520,74 +3080,142 @@ fn scan_cache() -> &'static Mutex<HashMap<String, CachedScan>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Drop every cached source scan (called after add / remove / refresh mutations).
+/// Drop every cached local scan and remote metadata memory entry (called after
+/// add / remove / refresh mutations).
 fn clear_scan_cache() {
-    let mut cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.clear();
+    scan_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    remote_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 fn scan_cache_key(rec: &SourceRecord) -> String {
-    format!("{}|{}|{}|{}", rec.id, rec.path, rec.updated_at, rec.remote)
+    format!("{}|{}|{}|{}|{}", rec.scope, rec.id, rec.path, rec.updated_at, rec.remote)
 }
 
 fn source_root_stamp(path: &str) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Catalog of everything available from the connected sources.
-pub fn catalog(config_dir: &Path) -> SourceCatalog {
+/// Catalog of the connected sources in one scope: skills for `skills`, plugins
+/// for `plugins`. Local folders are scanned in place (cached by root mtime);
+/// remote repositories load their small metadata catalog (cached, fetched
+/// lazily through the GitHub API only when missing/stale or forced).
+fn catalog_scoped(config_dir: &Path, scope: &'static str) -> SourceCatalog {
     let mut out = SourceCatalog::default();
-    let sources = list_sources(config_dir);
+    let sources = list_sources_scoped(config_dir, scope);
+    let skills_dir = config_dir.join("skills");
+    let plugins_dir = config_dir.join("plugins");
     for rec in &sources {
-        let key = scan_cache_key(rec);
-        let stamp = source_root_stamp(&rec.path);
-        let cached = {
-            let cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(&key).filter(|c| c.stamp == stamp).map(|c| (c.plugins.clone(), c.skills.clone(), c.warnings.clone()))
-        };
-        let (mut plugins, mut skills, warnings) = match cached {
-            Some(hit) => hit,
-            None => {
-                // Scan without holding the cache mutex so concurrent catalog calls overlap.
-                let (plugins, skills, warnings) = scan_source(rec);
-                let mut cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
-                cache.insert(key, CachedScan { stamp, plugins: plugins.clone(), skills: skills.clone(), warnings: warnings.clone() });
-                (plugins, skills, warnings)
+        let (mut plugins, mut skills, warnings) = if rec.remote {
+            match remote_catalog_for(config_dir, rec, false) {
+                Ok(cache) => (cache.plugins, cache.skills, cache.warnings),
+                Err(e) => (Vec::new(), Vec::new(), vec![format!("source `{}`: {e}", rec.name)]),
+            }
+        } else {
+            let key = scan_cache_key(rec);
+            let stamp = source_root_stamp(&rec.path);
+            let cached = {
+                let cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+                cache.get(&key).filter(|c| c.stamp == stamp).map(|c| (c.plugins.clone(), c.skills.clone(), c.warnings.clone()))
+            };
+            match cached {
+                Some(hit) => hit,
+                None => {
+                    // Scan without holding the cache mutex so concurrent catalog calls overlap.
+                    let (plugins, skills, warnings) = scan_source(rec);
+                    let mut cache = scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache.insert(key, CachedScan { stamp, plugins: plugins.clone(), skills: skills.clone(), warnings: warnings.clone() });
+                    (plugins, skills, warnings)
+                }
             }
         };
-        // Recompute installed state against this config dir's store.
-        let skills_dir = config_dir.join("skills");
-        for s in &mut skills {
-            s.installed = skills_dir.join(&s.name).join("SKILL.md").is_file();
+        if scope == SCOPE_SKILLS {
+            // Recompute installed state against this config dir's store.
+            for s in &mut skills {
+                s.installed = skills_dir.join(&s.name).join("SKILL.md").is_file();
+            }
+            out.skills.extend(skills);
+        } else {
+            for p in &mut plugins {
+                p.installed = plugins_dir.join(&p.name).join("plugin.json").is_file();
+            }
+            out.plugins.extend(plugins);
         }
-        let plugins_dir = config_dir.join("plugins");
-        for p in &mut plugins {
-            p.installed = plugins_dir.join(&p.name).join("plugin.json").is_file();
-        }
-        out.skills.extend(skills);
-        out.plugins.extend(plugins);
         out.warnings.extend(warnings);
     }
-    out.skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source_id.cmp(&b.source_id)));
-    // The same directory can be reached through a marketplace plugin entry and the
-    // repository-wide SKILL.md scan (or two marketplace entries): keep one catalog entry.
-    let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    out.skills.retain(|s| seen_dirs.insert(path_key(Path::new(&s.dir))));
+    if scope == SCOPE_SKILLS {
+        out.skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source_id.cmp(&b.source_id)));
+        // The same local directory can be reached through a marketplace plugin entry and
+        // the repository-wide SKILL.md scan: keep one catalog entry. Remote entries have
+        // no local dir and are deduplicated by their unique entry id.
+        let mut seen_skills: HashSet<String> = HashSet::new();
+        out.skills.retain(|s| {
+            let key = if s.remote_url.is_some() { format!("entry:{}", s.entry_id) } else { format!("dir:{}", path_key(Path::new(&s.dir))) };
+            seen_skills.insert(key)
+        });
+    } else {
+        out.plugins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source_id.cmp(&b.source_id)));
+    }
+    out
+}
+
+/// Catalog of the connected **skills-scoped** repositories. Only `skills` is
+/// populated; plugins-scoped repositories never appear here.
+pub fn catalog_skills(config_dir: &Path) -> SourceCatalog {
+    catalog_scoped(config_dir, SCOPE_SKILLS)
+}
+
+/// Catalog of the connected **plugins-scoped** repositories. Only `plugins` is
+/// populated; skills-scoped repositories never appear here.
+pub fn catalog_plugins(config_dir: &Path) -> SourceCatalog {
+    catalog_scoped(config_dir, SCOPE_PLUGINS)
+}
+
+/// Legacy union catalog: skills from skills-scoped sources plus plugins from
+/// plugins-scoped sources. Each scope still contributes only its own kind.
+pub fn catalog(config_dir: &Path) -> SourceCatalog {
+    let mut out = catalog_skills(config_dir);
+    let plugins = catalog_plugins(config_dir);
+    out.plugins.extend(plugins.plugins);
+    out.warnings.extend(plugins.warnings);
     out.plugins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source_id.cmp(&b.source_id)));
     out
 }
 
 // ------------------------------------------------------------------ source management
 
+/// Find the unique record with `id` across every scope (legacy callers).
 fn find_record(config_dir: &Path, id: &str) -> Result<(Vec<SourceRecord>, usize), String> {
     let sources = list_sources(config_dir);
-    let idx = sources.iter().position(|s| s.id == id).ok_or_else(|| format!("source `{id}` is not connected"))?;
+    let mut matches = sources.iter().enumerate().filter(|(_, s)| s.id == id);
+    let Some((idx, _)) = matches.next() else {
+        return Err(format!("source `{id}` is not connected"));
+    };
+    if matches.next().is_some() {
+        return Err(format!("source `{id}` is connected in more than one scope; pass the scope (`{SCOPE_SKILLS}` or `{SCOPE_PLUGINS}`)"));
+    }
     Ok((sources, idx))
 }
 
-/// Progress event emitted by [`add_sources`] from its worker threads (and from the
-/// sequential planning phase for invalid inputs, which only emit `Finished`).
+fn find_record_scoped(sources: &[SourceRecord], scope: &str, id: &str) -> Result<usize, String> {
+    let Some(scope) = normalize_scope(scope) else {
+        return Err(format!("invalid scope `{scope}` (use `{SCOPE_SKILLS}` or `{SCOPE_PLUGINS}`)"));
+    };
+    sources.iter().position(|s| s.scope == scope && s.id == id).ok_or_else(|| format!("source `{id}` is not connected in the {scope} list"))
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Progress event emitted by [`add_sources`] / [`add_sources_scoped`] from its
+/// worker threads (and from the sequential planning phase for invalid inputs,
+/// which only emit `Finished`).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum SourceBatchEvent {
     Started { index: usize, target: String },
     Finished { index: usize, target: String, result: Result<SourceRecord, String> },
@@ -1603,30 +3231,38 @@ struct PlannedJob {
     eco_hint: Option<&'static str>,
     id: String,
     name: String,
+    scope: &'static str,
+    preset_kind: Option<&'static str>,
 }
 
-/// Fetch (remote) or inspect (local) one planned job and build its `SourceRecord`.
-/// Runs on a batch worker thread; never panics on normal filesystem/network errors.
+/// Build the `SourceRecord` for one planned job. Remote jobs only store the
+/// URL/scope/metadata (no clone, no network); local jobs scan the folder in place.
 fn run_planned_job(job: &PlannedJob) -> Result<SourceRecord, String> {
-    let path = if job.remote {
-        let dest = &job.path;
-        if dest.exists() {
-            let _ = std::fs::remove_dir_all(dest);
-        }
-        if let Err(e) = fetch_repo(&job.url, dest) {
-            let _ = std::fs::remove_dir_all(dest);
-            return Err(e);
-        }
-        dest.clone()
-    } else {
-        if !job.path.is_dir() {
-            return Err(format!("local folder does not exist: {}", job.path.display()));
-        }
-        job.path.clone()
-    };
+    let now = now_secs();
+    if job.remote {
+        let ecosystem = job.eco_hint.unwrap_or("generic").to_string();
+        let kind = job.preset_kind.unwrap_or("github").to_string();
+        return Ok(SourceRecord {
+            id: job.id.clone(),
+            name: job.name.clone(),
+            url: job.url.clone(),
+            path: String::new(),
+            kind,
+            ecosystem,
+            scope: job.scope.to_string(),
+            added_at: now,
+            updated_at: now,
+            skills: 0,
+            plugins: 0,
+            remote: true,
+        });
+    }
+    let path = job.path.clone();
+    if !path.is_dir() {
+        return Err(format!("local folder does not exist: {}", path.display()));
+    }
     let (kind, detected_eco) = detect_kind(&path, job.eco_hint);
     let ecosystem = if detected_eco != "generic" { detected_eco } else { job.eco_hint.unwrap_or("generic").to_string() };
-    let now = now_secs();
     let mut record = SourceRecord {
         id: job.id.clone(),
         name: job.name.clone(),
@@ -1634,29 +3270,26 @@ fn run_planned_job(job: &PlannedJob) -> Result<SourceRecord, String> {
         path: path.display().to_string(),
         kind,
         ecosystem,
+        scope: job.scope.to_string(),
         added_at: now,
         updated_at: now,
         skills: 0,
         plugins: 0,
-        remote: job.remote,
+        remote: false,
     };
     // Scan once to record counts (catalog() recomputes installed state later).
     let (plugins, skills, _) = scan_source(&record);
-    record.skills = skills.len();
-    record.plugins = plugins.len();
+    let (skills_n, plugins_n) = scoped_counts(job.scope, skills.len(), plugins.len());
+    record.skills = skills_n;
+    record.plugins = plugins_n;
     Ok(record)
 }
 
-/// Connect several repositories at once ("batch connect").
-///
-/// Returns one result per input, in input order. Inputs that are invalid or already
-/// connected yield `Err` in place; the remaining inputs are fetched and scanned in
-/// parallel (at most [`MAX_PARALLEL_FETCH`] at a time) and registered together with a
-/// single `sources.json` write. `on_event` reports `Started` / `Finished` per input.
-pub fn add_sources(
+fn add_sources_inner(
     config_dir: &Path,
     inputs: &[String],
     ecosystem_hint: Option<&str>,
+    fixed_scope: Option<&'static str>,
     on_event: &(dyn Fn(SourceBatchEvent) + Sync),
 ) -> Vec<Result<SourceRecord, String>> {
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1665,8 +3298,8 @@ pub fn add_sources(
     let mut planned: Vec<bool> = vec![false; n];
     let mut sources = list_sources(config_dir);
     let mut jobs: Vec<PlannedJob> = Vec::new();
-    let mut planned_urls: Vec<String> = Vec::new();
-    let mut planned_paths: Vec<PathBuf> = Vec::new();
+    let mut planned_urls: Vec<(&'static str, String)> = Vec::new();
+    let mut planned_paths: Vec<(&'static str, PathBuf)> = Vec::new();
     let mut used_ids: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
 
     // Phase 1 — sequential planning (duplicate checks + id reservation) under the lock.
@@ -1676,38 +3309,54 @@ pub fn add_sources(
             if target.is_empty() {
                 return Err("enter a repository URL or a local folder path".into());
             }
-            let (url, path, remote, eco_hint): (String, PathBuf, bool, Option<&'static str>) = if Path::new(&target).is_dir() {
+            let (url, local_path, remote, eco_hint): (String, Option<PathBuf>, bool, Option<&'static str>) = if Path::new(&target).is_dir() {
                 let p = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
-                (p.display().to_string(), p, false, normalize_ecosystem(ecosystem_hint))
+                (p.display().to_string(), Some(p), false, normalize_ecosystem(ecosystem_hint))
             } else {
                 let url = normalize_remote(&target)?;
+                if github_owner_repo(&url).is_none() {
+                    return Err("only GitHub repositories (https://github.com/owner/repo or owner/repo) can be connected; for other repositories, clone or copy them locally and connect the folder".into());
+                }
                 let base_eco = normalize_ecosystem(ecosystem_hint).unwrap_or_else(|| ecosystem_from_url(&url));
-                (url, PathBuf::new(), true, Some(if base_eco == "generic" { "generic" } else { base_eco }))
+                (url, None, true, Some(if base_eco == "generic" { "generic" } else { base_eco }))
+            };
+            let preset_match = if remote { PRESETS.iter().find(|(pid, _, purl, _, _, _, _)| *pid == target || same_repo(purl, &url)) } else { None };
+            let scope: &'static str = match fixed_scope {
+                Some(s) => s,
+                None => {
+                    if let Some(p) = preset_match {
+                        p.5
+                    } else if let Some(path) = &local_path {
+                        legacy_scope_for_kind(&detect_kind(path, eco_hint).0)
+                    } else {
+                        SCOPE_SKILLS
+                    }
+                }
             };
             if remote {
-                if sources.iter().any(|s| same_repo(&s.url, &url)) {
-                    return Err("this repository is already connected".into());
+                if sources.iter().any(|s| s.scope == scope && same_repo(&s.url, &url)) {
+                    return Err(format!("this repository is already connected in the {scope} list"));
                 }
-                if planned_urls.iter().any(|u| same_repo(u, &url)) {
+                if planned_urls.iter().any(|(sc, u)| *sc == scope && same_repo(u, &url)) {
                     return Err("duplicate target in this batch".into());
                 }
             } else {
+                let path = local_path.as_ref().unwrap();
                 let path_str = path.display().to_string();
-                if sources.iter().any(|s| same_repo(&s.path, &path_str) || s.path == path_str) {
-                    return Err("this repository is already connected".into());
+                if sources.iter().any(|s| s.scope == scope && (same_repo(&s.path, &path_str) || s.path == path_str)) {
+                    return Err(format!("this repository is already connected in the {scope} list"));
                 }
-                if planned_paths.iter().any(|p| p == &path) {
+                if planned_paths.iter().any(|(sc, p)| *sc == scope && p == path) {
                     return Err("duplicate target in this batch".into());
                 }
             }
             let base_id = if remote {
                 strip_repo_url(&url).rsplit('/').next().unwrap_or("source").to_string()
             } else {
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("source").to_string()
+                local_path.as_ref().unwrap().file_name().and_then(|n| n.to_str()).unwrap_or("source").to_string()
             };
             // A preset repository keeps its preset id (and friendly name) as the source id, so
             // `te sources refresh claude-skills` and the UI match what the user clicked.
-            let preset_match = PRESETS.iter().find(|(pid, _, purl, _, _)| *pid == target || (remote && same_repo(purl, &url)));
             let id_base = preset_match.map(|p| p.0.to_string()).unwrap_or_else(|| base_id.clone());
             let display_name = preset_match.map(|p| p.1.to_string()).unwrap_or_else(|| base_id.clone());
             let mut id = slug(&id_base);
@@ -1717,15 +3366,15 @@ pub fn add_sources(
                 k += 1;
             }
             used_ids.push(id.clone());
-            let dest = if remote { sources_root(config_dir).join(&id) } else { path.clone() };
-            Ok(PlannedJob { index, target: target.clone(), url, path: dest, remote, eco_hint, id, name: display_name })
+            let path = if remote { PathBuf::new() } else { local_path.unwrap() };
+            Ok(PlannedJob { index, target: target.clone(), url, path, remote, eco_hint, id, name: display_name, scope, preset_kind: preset_match.map(|p| p.6) })
         })();
         match outcome {
             Ok(job) => {
                 if job.remote {
-                    planned_urls.push(job.url.clone());
+                    planned_urls.push((job.scope, job.url.clone()));
                 } else {
-                    planned_paths.push(job.path.clone());
+                    planned_paths.push((job.scope, job.path.clone()));
                 }
                 planned[index] = true;
                 jobs.push(job);
@@ -1779,11 +3428,11 @@ pub fn add_sources(
         match save_sources(config_dir, &sources) {
             Ok(()) => clear_scan_cache(),
             Err(e) => {
-                // Roll back: drop the fresh clones and tell callers saving failed.
+                // Roll back: drop any fresh local cache and tell callers saving failed.
                 let msg = format!("save sources: {e}");
                 for r in final_results.iter_mut() {
                     if let Ok(rec) = r {
-                        if rec.remote && is_same_or_inside(&sources_root(config_dir), Path::new(&rec.path)) {
+                        if rec.remote && !rec.path.is_empty() && is_same_or_inside(&sources_root(config_dir), Path::new(&rec.path)) {
                             let _ = std::fs::remove_dir_all(&rec.path);
                         }
                         *r = Err(msg.clone());
@@ -1802,7 +3451,61 @@ pub fn add_sources(
     final_results
 }
 
-/// Connect a repository (git URL, `owner/repo`, preset id, or local folder).
+/// Connect several repositories into one explicit scope (`skills` or `plugins`).
+///
+/// Returns one result per input, in input order. Inputs that are invalid or
+/// already connected **in the same scope** yield `Err` in place; the same URL may
+/// be connected once in each scope as two independent records. Remote URLs are
+/// stored immediately (URL/scope/metadata only, no clone, no download); local
+/// folders are scanned in place. `on_event` reports `Started` / `Finished` per input.
+pub fn add_sources_scoped(
+    config_dir: &Path,
+    targets: &[String],
+    ecosystem_hint: Option<&str>,
+    scope: &str,
+    on_event: &(dyn Fn(SourceBatchEvent) + Sync),
+) -> Vec<Result<SourceRecord, String>> {
+    match normalize_scope(scope) {
+        Some(s) => add_sources_inner(config_dir, targets, ecosystem_hint, Some(s), on_event),
+        None => {
+            let msg = format!("invalid scope `{scope}` (use `{SCOPE_SKILLS}` or `{SCOPE_PLUGINS}`)");
+            let mut out = Vec::with_capacity(targets.len());
+            for (index, raw) in targets.iter().enumerate() {
+                let target = raw.trim().to_string();
+                let result = Err(msg.clone());
+                on_event(SourceBatchEvent::Finished { index, target, result: result.clone() });
+                out.push(result);
+            }
+            out
+        }
+    }
+}
+
+/// Connect several repositories at once ("batch connect") without an explicit
+/// scope. Backwards-compatible wrapper around [`add_sources_scoped`]: presets
+/// use their own scope, local folders are classified by detected kind (`skills`
+/// repos → skills, plugin/marketplace repos → plugins), other remote URLs
+/// default to the `skills` scope.
+pub fn add_sources(
+    config_dir: &Path,
+    inputs: &[String],
+    ecosystem_hint: Option<&str>,
+    on_event: &(dyn Fn(SourceBatchEvent) + Sync),
+) -> Vec<Result<SourceRecord, String>> {
+    add_sources_inner(config_dir, inputs, ecosystem_hint, None, on_event)
+}
+
+/// Connect a repository into an explicit scope (`skills` or `plugins`).
+/// Accepts an https/git GitHub URL, `owner/repo`, a preset id, or a local folder.
+pub fn add_source_scoped(config_dir: &Path, input: &str, ecosystem_hint: Option<&str>, scope: &str) -> Result<SourceRecord, String> {
+    add_sources_scoped(config_dir, &[input.to_string()], ecosystem_hint, scope, &|_| {})
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Err("enter a repository URL or a local folder path".into()))
+}
+
+/// Connect a repository (GitHub URL, `owner/repo`, preset id, or local folder)
+/// with automatic scope selection (see [`add_sources`]).
 pub fn add_source(config_dir: &Path, input: &str, ecosystem_hint: Option<&str>) -> Result<SourceRecord, String> {
     add_sources(config_dir, &[input.to_string()], ecosystem_hint, &|_| {})
         .into_iter()
@@ -1810,52 +3513,94 @@ pub fn add_source(config_dir: &Path, input: &str, ecosystem_hint: Option<&str>) 
         .unwrap_or_else(|| Err("enter a repository URL or a local folder path".into()))
 }
 
-/// Disconnect a source. Remote clones cached under `<config_dir>/sources/` are deleted;
-/// local folders are left untouched. Already-installed skills/plugins stay installed.
-pub fn remove_source(config_dir: &Path, id: &str) -> Result<(), String> {
-    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut sources, idx) = find_record(config_dir, id)?;
+fn remove_record_at(config_dir: &Path, mut sources: Vec<SourceRecord>, idx: usize) -> Result<(), String> {
     let rec = sources.remove(idx);
-    if rec.remote && is_same_or_inside(&sources_root(config_dir), Path::new(&rec.path)) {
-        let _ = std::fs::remove_dir_all(&rec.path);
+    if rec.remote {
+        // Remove the small metadata cache and any legacy cached clone from the old
+        // clone-based backend; local folders are never touched.
+        let _ = std::fs::remove_file(remote_meta_path(config_dir, &rec.scope, &rec.id));
+        remote_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&remote_mem_key(&rec));
+        if !rec.path.is_empty() && is_same_or_inside(&sources_root(config_dir), Path::new(&rec.path)) {
+            let shared = sources.iter().any(|s| !s.path.is_empty() && same_path(&s.path, &rec.path));
+            if !shared {
+                let _ = std::fs::remove_dir_all(&rec.path);
+            }
+        }
     }
     save_sources(config_dir, &sources)?;
     clear_scan_cache();
     Ok(())
 }
 
-/// Refresh a source: `git pull --ff-only` for remote clones, re-scan for local folders.
-pub fn refresh_source(config_dir: &Path, id: &str) -> Result<SourceRecord, String> {
+/// Disconnect a source of one scope (`skills` or `plugins`). Only that scope's
+/// record is removed; a same-URL record in the other scope stays intact and
+/// usable. Remote metadata caches / legacy clones are deleted; local folders
+/// are left untouched. Already-installed skills/plugins stay installed.
+pub fn remove_source_scoped(config_dir: &Path, scope: &str, id: &str) -> Result<(), String> {
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut sources, idx) = find_record(config_dir, id)?;
+    let sources = list_sources(config_dir);
+    let idx = find_record_scoped(&sources, scope, id)?;
+    remove_record_at(config_dir, sources, idx)
+}
+
+/// Legacy disconnect by id (ids are unique across scopes; a corrupted registry
+/// with the same id in both scopes returns an ambiguity error).
+pub fn remove_source(config_dir: &Path, id: &str) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (sources, idx) = find_record(config_dir, id)?;
+    remove_record_at(config_dir, sources, idx)
+}
+
+fn refresh_record_at(config_dir: &Path, mut sources: Vec<SourceRecord>, idx: usize) -> Result<SourceRecord, String> {
     let rec = sources[idx].clone();
-    if rec.remote {
-        let path = Path::new(&rec.path);
-        if path.join(".git").is_dir() {
-            let out = std::process::Command::new("git")
-                .args(["-C", &rec.path, "pull", "--ff-only", "--quiet"])
-                .output()
-                .map_err(|e| format!("failed to run git: {e}"))?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let git_err = format!("git pull failed: {}", stderr.trim().chars().take(400).collect::<String>());
-                // A git clone that cannot pull (blocked github.com, diverged shallow clone)
-                // can still be refreshed from the GitHub tarball / sparse download.
-                let _ = std::fs::remove_dir_all(path);
-                fetch_repo(&rec.url, path).map_err(|e| format!("{git_err}; re-download failed: {e}"))?;
+    let updated = if rec.remote {
+        // Remote refresh refetches only the small metadata catalog through the
+        // GitHub API (no git pull, no repo download) and updates counts/kind.
+        let mut cache = fetch_remote_catalog_with(&rec, &rec.scope, &GitHubEndpoints::resolve())?;
+        let now = now_secs();
+        cache.url = rec.url.clone();
+        cache.fetched_at = now;
+        write_remote_disk_cache(config_dir, &rec, &cache);
+        let (skills_n, plugins_n) = scoped_counts(&rec.scope, cache.skills.len(), cache.plugins.len());
+        let kind = if cache.kind.is_empty() { rec.kind.clone() } else { cache.kind.clone() };
+        let ecosystem = if cache.ecosystem.is_empty() { rec.ecosystem.clone() } else { cache.ecosystem.clone() };
+        let mut path = rec.path.clone();
+        if !path.is_empty() && is_same_or_inside(&sources_root(config_dir), Path::new(&path)) {
+            // Legacy cached clone from the old clone-based backend: reclaim the space.
+            let shared = sources.iter().enumerate().any(|(i, s)| i != idx && !s.path.is_empty() && same_path(&s.path, &path));
+            if !shared {
+                let _ = std::fs::remove_dir_all(&path);
             }
-        } else {
-            // Source was connected through the tarball / sparse download (no `.git`):
-            // re-fetch it the same way (tarball when small, sparse skills when large).
-            fetch_repo(&rec.url, path)?;
+            path.clear();
         }
-    }
-    let (plugins, skills, _) = scan_source(&rec);
-    let updated = SourceRecord { skills: skills.len(), plugins: plugins.len(), updated_at: now_secs(), ..rec };
+        SourceRecord { kind, ecosystem, path, skills: skills_n, plugins: plugins_n, updated_at: now, ..rec }
+    } else {
+        // Local folders are rescanned in place.
+        let (plugins, skills, _) = scan_source(&rec);
+        let (skills_n, plugins_n) = scoped_counts(&rec.scope, skills.len(), plugins.len());
+        SourceRecord { skills: skills_n, plugins: plugins_n, updated_at: now_secs(), ..rec }
+    };
     sources[idx] = updated.clone();
     save_sources(config_dir, &sources)?;
     clear_scan_cache();
     Ok(updated)
+}
+
+/// Refresh one source of one scope: remote repositories refetch their small
+/// metadata catalog (no git pull/download); local folders are rescanned. The
+/// same-URL record in the other scope is not touched.
+pub fn refresh_source_scoped(config_dir: &Path, scope: &str, id: &str) -> Result<SourceRecord, String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sources = list_sources(config_dir);
+    let idx = find_record_scoped(&sources, scope, id)?;
+    refresh_record_at(config_dir, sources, idx)
+}
+
+/// Legacy refresh by id (ids are unique across scopes).
+pub fn refresh_source(config_dir: &Path, id: &str) -> Result<SourceRecord, String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (sources, idx) = find_record(config_dir, id)?;
+    refresh_record_at(config_dir, sources, idx)
 }
 
 // ------------------------------------------------------------------ installing from sources
@@ -1932,9 +3677,11 @@ fn copy_skill_to_store(config_dir: &Path, src_dir: &Path, name: &str, root_skill
     Ok(dest.join("SKILL.md"))
 }
 
-/// Install one catalog skill (by `entry_id` or by unique name) into the global skill store.
+/// Install one catalog skill (by `entry_id` or by unique name) into the global
+/// skill store. Only skills-scoped repositories are searched. Remote skills
+/// download only that skill's files (no clone, no unrelated repository files).
 pub fn install_source_skill(config_dir: &Path, selector: &str) -> Result<SkillInfo, String> {
-    let cat = catalog(config_dir);
+    let cat = catalog_skills(config_dir);
     let skill = cat
         .skills
         .iter()
@@ -1942,12 +3689,17 @@ pub fn install_source_skill(config_dir: &Path, selector: &str) -> Result<SkillIn
         .or_else(|| cat.skills.iter().find(|s| s.name == selector))
         .ok_or_else(|| format!("no skill named `{selector}` in the connected repositories"))?
         .clone();
-    let src = PathBuf::from(&skill.dir);
-    if !src.join("SKILL.md").is_file() {
-        return Err(format!("skill directory is missing SKILL.md: {}", skill.dir));
-    }
     let name = if is_valid_name(&skill.name) { skill.name.clone() } else { sanitize_name(&skill.name) };
-    let path = copy_skill_to_store(config_dir, &src, &name, skill.root_skill)?;
+    let path = if let Some(url) = skill.remote_url.as_deref().filter(|u| !u.is_empty()) {
+        install_remote_skill_with(config_dir, &skill, url, &name, &GitHubEndpoints::resolve())?
+    } else {
+        let src = PathBuf::from(&skill.dir);
+        if !src.join("SKILL.md").is_file() {
+            return Err(format!("skill directory is missing SKILL.md: {}", skill.dir));
+        }
+        copy_skill_to_store(config_dir, &src, &name, skill.root_skill)?
+    };
+    let _ = tea_context::prompt::clear_hidden_skill(config_dir, &name);
     Ok(SkillInfo {
         name,
         description: skill.description,
@@ -2123,6 +3875,9 @@ pub fn convert_plugin_install(
         state.insert(name.clone(), false);
         let state_json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
         write_atomic(&state_path, state_json.as_bytes())?;
+        // An explicit import/install clears any previous "removed from Tea" mark.
+        let _ = tea_context::prompt::clear_hidden_plugin(config_dir, &name);
+        let _ = tea_context::prompt::clear_hidden_plugin_skills(config_dir, &name);
 
         Ok(PluginInfo {
             name: manifest.name.clone(),
@@ -2143,9 +3898,11 @@ pub fn convert_plugin_install(
     result
 }
 
-/// Install a catalog plugin (by `entry_id` or by unique name).
+/// Install a catalog plugin (by `entry_id` or by unique name). Only
+/// plugins-scoped repositories are searched. Remote plugins download only that
+/// plugin's files into a temporary folder, convert them, then delete the temp.
 pub fn install_source_plugin(config_dir: &Path, selector: &str) -> Result<PluginInfo, String> {
-    let cat = catalog(config_dir);
+    let cat = catalog_plugins(config_dir);
     let plugin = cat
         .plugins
         .iter()
@@ -2153,25 +3910,8 @@ pub fn install_source_plugin(config_dir: &Path, selector: &str) -> Result<Plugin
         .or_else(|| cat.plugins.iter().find(|p| p.name == selector))
         .ok_or_else(|| format!("no plugin named `{selector}` in the connected repositories"))?
         .clone();
-    if let Some(url) = &plugin.remote_url {
-        // The plugin files live in another repository: clone it to a temporary folder.
-        let tmp = config_dir.join("sources").join(tmp_dir_name("tmp-remote"));
-        let res = (|| -> Result<PluginInfo, String> {
-            fetch_repo(url, &tmp)?;
-            let root = match &plugin.remote_path {
-                Some(p) if !p.is_empty() => {
-                    let clean = safe_rel(p).ok_or_else(|| format!("unsafe remote path `{p}`"))?;
-                    tmp.join(clean)
-                }
-                _ => tmp.clone(),
-            };
-            if !root.is_dir() {
-                return Err(format!("plugin path `{}` not found in {}", plugin.remote_path.clone().unwrap_or_default(), url));
-            }
-            convert_plugin_install(config_dir, &root, &plugin.name, &plugin.extra_skills, false)
-        })();
-        let _ = std::fs::remove_dir_all(&tmp);
-        return res;
+    if let Some(url) = plugin.remote_url.as_deref().filter(|u| !u.is_empty()) {
+        return install_remote_plugin_with(config_dir, &plugin, url, &GitHubEndpoints::resolve());
     }
     let root = PathBuf::from(&plugin.dir);
     if !root.is_dir() {
@@ -2219,10 +3959,41 @@ fn walk_external_plugin_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Identity probe used to hide an external local plugin in `<config_dir>/hidden.json`.
+pub fn external_plugin_probe(p: &ExternalLocalPlugin) -> tea_context::prompt::HiddenEntry {
+    tea_context::prompt::HiddenEntry {
+        name: p.name.clone(),
+        ecosystem: p.ecosystem.clone(),
+        origin: p.origin.clone(),
+        path: Some(p.dir.clone()),
+        scope: "external".into(),
+    }
+}
+
+fn external_plugin_hidden(name: &str, dir: &Path, ecosystem: &str, origin: &str, hidden: &[tea_context::prompt::HiddenEntry]) -> bool {
+    tea_context::prompt::hidden_contains(
+        hidden,
+        &tea_context::prompt::HiddenEntry {
+            name: name.to_string(),
+            ecosystem: ecosystem.to_string(),
+            origin: origin.to_string(),
+            path: Some(dir.display().to_string()),
+            scope: "external".into(),
+        },
+    )
+}
+
 /// Plugins installed by Claude Code (`~/.claude/plugins`) and Codex (`~/.codex/plugins`)
 /// on this machine. They are listed in Tea's plugin catalog and can be imported
 /// (converted) into Tea's own plugin store with one click.
 pub fn external_local_plugins(home: &Path) -> Vec<ExternalLocalPlugin> {
+    external_local_plugins_filtered(home, &[])
+}
+
+/// Like [`external_local_plugins`], but skips entries recorded as removed from
+/// Tea (`hidden`) *before* deduplicating by name, so hiding a Claude Code
+/// plugin reveals a same-named Codex plugin instead of suppressing it.
+pub fn external_local_plugins_filtered(home: &Path, hidden: &[tea_context::prompt::HiddenEntry]) -> Vec<ExternalLocalPlugin> {
     let mut out: Vec<ExternalLocalPlugin> = Vec::new();
     let meta_of = |dir: &Path, name_hint: &str| {
         let meta = read_plugin_meta(dir, name_hint, &[], "<plugin>");
@@ -2274,6 +4045,10 @@ pub fn external_local_plugins(home: &Path) -> Vec<ExternalLocalPlugin> {
     }
     for (raw_name, dir, market) in claude {
         let name = sanitize_name(&raw_name);
+        let origin = if market.is_empty() { "Claude Code".to_string() } else { format!("Claude Code · {market}") };
+        if external_plugin_hidden(&name, &dir, "claude", &origin, hidden) {
+            continue;
+        }
         if out.iter().any(|p| p.name == name) {
             continue;
         }
@@ -2282,7 +4057,7 @@ pub fn external_local_plugins(home: &Path) -> Vec<ExternalLocalPlugin> {
             name,
             dir: dir.display().to_string(),
             ecosystem: "claude".into(),
-            origin: if market.is_empty() { "Claude Code".into() } else { format!("Claude Code · {market}") },
+            origin,
             description,
             version,
             author,
@@ -2298,6 +4073,9 @@ pub fn external_local_plugins(home: &Path) -> Vec<ExternalLocalPlugin> {
     for dir in codex_dirs {
         let raw_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin").to_string();
         let name = sanitize_name(&raw_name);
+        if external_plugin_hidden(&name, &dir, "codex", "Codex", hidden) {
+            continue;
+        }
         if out.iter().any(|p| p.name == name) {
             continue;
         }
@@ -2334,6 +4112,8 @@ pub fn install_external_plugin(config_dir: &Path, selector: &str, home: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     fn tmp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2400,35 +4180,63 @@ mod tests {
         let cfg = base.join("cfg");
 
         assert!(presets(&cfg).iter().any(|p| p.id == "claude-plugins-official" && !p.connected));
-        let rec = add_source(&cfg, repo.to_str().unwrap(), None).unwrap();
-        assert_eq!(rec.kind, "claude-marketplace");
-        assert_eq!(rec.ecosystem, "claude");
-        assert!(!rec.remote);
-        assert_eq!(rec.plugins, 2, "{rec:?}");
-        assert_eq!(rec.skills, 3, "{rec:?}"); // alpha-skill, explicit-one, loose-skill (plugin-linked copies dedupe by directory)
-        assert_eq!(list_sources(&cfg).len(), 1);
-        // Duplicate connect is rejected.
-        assert!(add_source(&cfg, repo.to_str().unwrap(), None).unwrap_err().contains("already connected"));
+        assert!(presets_scoped(&cfg, "plugins").iter().any(|p| p.id == "claude-plugins-official" && !p.connected && p.scope == "plugins"));
+        assert!(presets_scoped(&cfg, "skills").iter().all(|p| p.id != "claude-plugins-official"));
+        // Plugins scope: only plugins are contributed.
+        let rec_p = add_source_scoped(&cfg, repo.to_str().unwrap(), None, "plugins").unwrap();
+        assert_eq!(rec_p.scope, "plugins");
+        assert_eq!(rec_p.kind, "claude-marketplace");
+        assert_eq!(rec_p.ecosystem, "claude");
+        assert!(!rec_p.remote);
+        assert_eq!(rec_p.plugins, 2, "{rec_p:?}");
+        assert_eq!(rec_p.skills, 0, "plugins-scope records only count plugins");
+        assert_eq!(list_sources_scoped(&cfg, "plugins").len(), 1);
+        assert!(list_sources_scoped(&cfg, "skills").is_empty());
+        // Duplicate connect in the SAME scope is rejected.
+        assert!(add_source_scoped(&cfg, repo.to_str().unwrap(), None, "plugins").unwrap_err().contains("already connected"));
 
-        let cat = catalog(&cfg);
-        let pnames: Vec<&str> = cat.plugins.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(pnames, vec!["alpha", "doc-kit"], "{cat:?}");
-        let alpha = cat.plugins.iter().find(|p| p.name == "alpha").unwrap();
+        // The same local repo can be connected independently in the skills scope.
+        let rec_s = add_source_scoped(&cfg, repo.to_str().unwrap(), None, "skills").unwrap();
+        assert_eq!(rec_s.scope, "skills");
+        assert_eq!(rec_s.skills, 3, "{rec_s:?}"); // alpha-skill, explicit-one, loose-skill (plugin-linked copies dedupe by directory)
+        assert_eq!(rec_s.plugins, 0);
+        assert_ne!(rec_s.id, rec_p.id, "records keep distinct ids across scopes");
+        assert_eq!(list_sources(&cfg).len(), 2);
+
+        let pcat = catalog_plugins(&cfg);
+        let pnames: Vec<&str> = pcat.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(pnames, vec!["alpha", "doc-kit"], "{pcat:?}");
+        assert!(pcat.skills.is_empty(), "plugins catalog exposes no skills");
+        let alpha = pcat.plugins.iter().find(|p| p.name == "alpha").unwrap();
         assert_eq!(alpha.version, "1.1.0");
         assert_eq!(alpha.author, "Demo Author");
         // 1 skill dir + 1 converted command + 1 converted agent = 3 skills the plugin will provide.
         assert_eq!((alpha.skills, alpha.hooks, alpha.mcp), (3, 3, 2), "{alpha:?}");
-        let doc = cat.plugins.iter().find(|p| p.name == "doc-kit").unwrap();
+        let doc = pcat.plugins.iter().find(|p| p.name == "doc-kit").unwrap();
         assert!(doc.scoped_to_repo_root);
         assert_eq!(doc.skills, 1);
-        let snames: Vec<&str> = cat.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(snames, vec!["alpha-skill", "explicit-one", "loose-skill"], "{cat:?}");
-        assert!(cat.skills.iter().all(|s| !s.installed));
-        // Warnings are empty for a well-formed source.
-        assert!(cat.warnings.is_empty(), "{:?}", cat.warnings);
+        assert!(pcat.warnings.is_empty(), "{:?}", pcat.warnings);
 
-        // Remove disconnects but leaves the local folder untouched.
-        remove_source(&cfg, &rec.id).unwrap();
+        let scat = catalog_skills(&cfg);
+        let snames: Vec<&str> = scat.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(snames, vec!["alpha-skill", "explicit-one", "loose-skill"], "{scat:?}");
+        assert!(scat.plugins.is_empty(), "skills catalog exposes no plugins");
+        assert!(scat.skills.iter().all(|s| !s.installed));
+        assert!(scat.warnings.is_empty(), "{:?}", scat.warnings);
+
+        // Legacy union catalog contains both scopes' contributions.
+        let union = catalog(&cfg);
+        assert_eq!(union.plugins.len(), 2);
+        assert_eq!(union.skills.len(), 3);
+
+        // Removing the skills record leaves the plugins record usable and the local folder untouched.
+        remove_source_scoped(&cfg, "skills", &rec_s.id).unwrap();
+        assert!(list_sources_scoped(&cfg, "skills").is_empty());
+        assert_eq!(list_sources_scoped(&cfg, "plugins").len(), 1);
+        assert!(catalog_skills(&cfg).skills.is_empty());
+        assert_eq!(catalog_plugins(&cfg).plugins.len(), 2);
+        assert!(repo.join("extra/loose-skill/SKILL.md").is_file());
+        remove_source_scoped(&cfg, "plugins", &rec_p.id).unwrap();
         assert!(list_sources(&cfg).is_empty());
         assert!(repo.join("extra/loose-skill/SKILL.md").is_file());
         let _ = std::fs::remove_dir_all(&base);
@@ -2442,13 +4250,13 @@ mod tests {
         let cfg = base.join("cfg");
         let ws = base.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        add_source(&cfg, repo.to_str().unwrap(), None).unwrap();
+        add_source_scoped(&cfg, repo.to_str().unwrap(), None, "skills").unwrap();
 
         let info = install_source_skill(&cfg, "loose-skill").unwrap();
         assert_eq!(info.name, "loose-skill");
         assert_eq!(info.source, "global");
         assert!(cfg.join("skills/loose-skill/SKILL.md").is_file());
-        let cat = catalog(&cfg);
+        let cat = catalog_skills(&cfg);
         assert!(cat.skills.iter().find(|s| s.name == "loose-skill").unwrap().installed);
 
         // Install a skill with companion files: references/ is copied too.
@@ -2472,7 +4280,7 @@ mod tests {
         let cfg = base.join("cfg");
         let ws = base.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        add_source(&cfg, repo.to_str().unwrap(), None).unwrap();
+        add_source_scoped(&cfg, repo.to_str().unwrap(), None, "plugins").unwrap();
 
         let info = install_source_plugin(&cfg, "alpha").unwrap();
         assert_eq!(info.name, "alpha");
@@ -2524,7 +4332,7 @@ mod tests {
         assert_eq!(crate::plugins::enabled_plugin_hooks(&cfg).len(), 3);
         assert_eq!(crate::plugins::enabled_plugin_mcp(&cfg).len(), 2);
         // Catalog now marks the plugin installed.
-        assert!(catalog(&cfg).plugins.iter().find(|p| p.name == "alpha").unwrap().installed);
+        assert!(catalog_plugins(&cfg).plugins.iter().find(|p| p.name == "alpha").unwrap().installed);
 
         // Whole-repo-scoped plugin ("doc-kit"): only its listed skill is copied, not the repo.
         let doc = install_source_plugin(&cfg, "doc-kit").unwrap();
@@ -2549,20 +4357,31 @@ mod tests {
         // Hidden .curated folder as used by openai/skills.
         write(&repo.join("skills/.curated/curated-skill/SKILL.md"), "---\nname: curated-skill\ndescription: curated\n---\n");
         let cfg = base.join("cfg");
-        let rec = add_source(&cfg, repo.to_str().unwrap(), None).unwrap();
+        let rec = add_source_scoped(&cfg, repo.to_str().unwrap(), None, "plugins").unwrap();
+        assert_eq!(rec.scope, "plugins");
         assert_eq!(rec.kind, "codex-marketplace");
         assert_eq!(rec.ecosystem, "codex");
-        let cat = catalog(&cfg);
+        let cat = catalog_plugins(&cfg);
         assert_eq!(cat.plugins.len(), 1);
         assert_eq!(cat.plugins[0].name, "cxplug");
         assert_eq!(cat.plugins[0].ecosystem, "codex");
-        let snames: Vec<&str> = cat.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(snames, vec!["curated-skill", "cx-skill"], "{cat:?}");
+        assert!(cat.skills.is_empty());
+        // A plugins-scoped repository contributes no skills, even if it ships SKILL.md files.
+        assert!(catalog_skills(&cfg).skills.is_empty());
 
         let info = install_source_plugin(&cfg, "cxplug").unwrap();
         assert_eq!(info.version, "0.3.0");
         assert_eq!(info.skills, 1);
         assert!(cfg.join("plugins/cxplug/skills/cx-skill/SKILL.md").is_file());
+        // Skills installed only when the same repo is also connected in the skills scope.
+        assert!(install_source_skill(&cfg, "curated-skill").is_err());
+        let rec_s = add_source_scoped(&cfg, repo.to_str().unwrap(), None, "skills").unwrap();
+        assert_eq!(rec_s.scope, "skills");
+        assert_ne!(rec_s.id, rec.id);
+        let scat = catalog_skills(&cfg);
+        let snames: Vec<&str> = scat.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(snames, vec!["curated-skill", "cx-skill"], "{scat:?}");
+        assert!(scat.plugins.is_empty());
         install_source_skill(&cfg, "curated-skill").unwrap();
         assert!(cfg.join("skills/curated-skill/SKILL.md").is_file());
         let _ = std::fs::remove_dir_all(&base);
@@ -2626,6 +4445,7 @@ mod tests {
         write(&repo.join("skills/one/SKILL.md"), "---\nname: one\ndescription: first\n---\n");
         let cfg = base.join("cfg");
         let rec = add_source(&cfg, repo.to_str().unwrap(), None).unwrap();
+        assert_eq!(rec.scope, "skills", "a local skills-only repo defaults to the skills scope");
         assert_eq!((rec.kind.as_str(), rec.ecosystem.as_str(), rec.skills), ("skills", "generic", 1));
         write(&repo.join("skills/two/SKILL.md"), "---\nname: two\ndescription: second\n---\n");
         let refreshed = refresh_source(&cfg, &rec.id).unwrap();
@@ -2633,15 +4453,31 @@ mod tests {
         assert!(add_source(&cfg, "", None).is_err());
         assert!(add_source(&cfg, "http://insecure.example/x.git", None).is_err());
         assert!(add_source(&cfg, "not a repo at all", None).is_err());
+        // Non-GitHub remote URLs are rejected with a clear error (remote repos are lazy GitHub API only).
+        assert!(add_source_scoped(&cfg, "https://gitlab.com/a/b", None, "skills").unwrap_err().contains("only GitHub"));
+        // Invalid scopes are rejected per input.
+        let bad = add_sources_scoped(&cfg, &["https://github.com/a/b".to_string()], None, "nope", &|_| {});
+        assert!(bad[0].as_ref().unwrap_err().contains("invalid scope"));
         assert!(remove_source(&cfg, "missing").is_err());
+        assert!(remove_source_scoped(&cfg, "skills", "missing").is_err());
+        assert!(remove_source_scoped(&cfg, "bogus", &rec.id).is_err());
         // URL normalization for shorthand / presets.
         assert_eq!(normalize_remote("openai/skills").unwrap(), "https://github.com/openai/skills");
         assert_eq!(normalize_remote("claude-skills").unwrap(), "https://github.com/anthropics/skills");
         assert!(same_repo("https://github.com/anthropics/skills.git", "https://github.com/anthropics/skills/"));
         assert!(!same_repo("https://github.com/a/b", "https://github.com/a/c"));
-        // Presets cover all three ecosystems.
+        // Presets cover all three ecosystems and are split into scopes.
         let eco: Vec<&str> = PRESETS.iter().map(|p| p.3).collect();
         assert!(eco.contains(&"claude") && eco.contains(&"codex") && eco.contains(&"deepseek"));
+        let scoped_skill_presets = presets_scoped(&cfg, "skills");
+        let skill_presets: Vec<&str> = scoped_skill_presets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(skill_presets, vec!["claude-skills", "codex-skills", "deepseek-harness"]);
+        let scoped_plugin_presets = presets_scoped(&cfg, "plugins");
+        let plugin_presets: Vec<&str> = scoped_plugin_presets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(plugin_presets, vec!["claude-plugins-official"]);
+        assert!(scoped_skill_presets.iter().all(|p| p.scope == "skills"));
+        assert!(scoped_plugin_presets.iter().all(|p| p.scope == "plugins" && !p.connected));
+        assert!(presets_scoped(&cfg, "invalid").is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2783,6 +4619,587 @@ mod tests {
         remove_source(&cfg, &rec.id).unwrap();
         assert!(!scan_cache().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key), "remove clears the cache");
         assert!(catalog(&cfg).skills.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scoped_records_refresh_independently_and_preset_connected_state_is_scoped() {
+        let base = tmp("scope_isolation");
+        let repo = base.join("repo");
+        claude_source(&repo);
+        let cfg = base.join("cfg");
+
+        let rec_p = add_source_scoped(&cfg, repo.to_str().unwrap(), None, "plugins").unwrap();
+        let rec_s = add_source_scoped(&cfg, repo.to_str().unwrap(), None, "skills").unwrap();
+        assert_eq!(rec_p.scope, "plugins");
+        assert_eq!(rec_s.scope, "skills");
+        assert_ne!(rec_p.id, rec_s.id);
+        assert_eq!((rec_p.skills, rec_p.plugins), (0, 2));
+        assert_eq!((rec_s.skills, rec_s.plugins), (3, 0));
+
+        // Independent stored records: same local folder, different ids/scopes.
+        let skills_ids: Vec<String> = list_sources_scoped(&cfg, "skills").iter().map(|s| s.id.clone()).collect();
+        assert_eq!(skills_ids, vec![rec_s.id.clone()]);
+        let plugins_ids: Vec<String> = list_sources_scoped(&cfg, "plugins").iter().map(|s| s.id.clone()).collect();
+        assert_eq!(plugins_ids, vec![rec_p.id.clone()]);
+
+        // Sentinels so we can tell which record a refresh touched.
+        let mut all = list_sources(&cfg);
+        for s in &mut all {
+            s.updated_at = if s.scope == "skills" { 111 } else { 222 };
+        }
+        save_sources(&cfg, &all).unwrap();
+
+        // Change the local repo: add a new skill and a new plugin.
+        write(&repo.join("extra/second-skill/SKILL.md"), "---\nname: second-skill\ndescription: second\n---\n");
+        write(
+            &repo.join(".claude-plugin/marketplace.json"),
+            r#"{
+  "name": "demo-market",
+  "owner": {"name": "Demo"},
+  "plugins": [
+    {"name": "alpha", "description": "Alpha plugin", "source": "./plugins/alpha"},
+    {"name": "doc-kit", "description": "Explicit skills from the repo root", "source": "./", "skills": ["./skills/explicit-one"]},
+    {"name": "beta", "description": "Beta plugin", "source": "./plugins/beta"}
+  ]
+}"#,
+        );
+        write(&repo.join("plugins/beta/.claude-plugin/plugin.json"), r#"{"name":"beta","version":"0.1.0","description":"Beta"}"#);
+        write(&repo.join("plugins/beta/skills/beta-skill/SKILL.md"), "---\nname: beta-skill\ndescription: beta\n---\n");
+
+        // Refreshing the plugins record only touches the plugins record.
+        let refreshed_p = refresh_source_scoped(&cfg, "plugins", &rec_p.id).unwrap();
+        assert_eq!(refreshed_p.scope, "plugins");
+        assert_eq!((refreshed_p.skills, refreshed_p.plugins), (0, 3));
+        assert_ne!(refreshed_p.updated_at, 222);
+        let skills_after_p = list_sources_scoped(&cfg, "skills");
+        assert_eq!(skills_after_p[0].updated_at, 111, "refreshing plugins must not refresh the skills record");
+        assert_eq!(skills_after_p[0].skills, 3, "stored counts of the skills record are unchanged until it is refreshed");
+
+        // Refreshing the skills record only touches the skills record.
+        let refreshed_s = refresh_source_scoped(&cfg, "skills", &rec_s.id).unwrap();
+        assert_eq!((refreshed_s.skills, refreshed_s.plugins), (5, 0), "alpha-skill, explicit-one, beta-skill, loose-skill, second-skill");
+        let plugins_after_s = list_sources_scoped(&cfg, "plugins");
+        assert_eq!(plugins_after_s[0].updated_at, refreshed_p.updated_at);
+        assert_eq!(plugins_after_s[0].plugins, 3);
+        assert!(catalog_plugins(&cfg).plugins.iter().any(|p| p.name == "beta"));
+        assert!(catalog_skills(&cfg).skills.iter().any(|s| s.name == "second-skill"));
+
+        // Preset connected state only considers records in the same scope.
+        let wrong = add_source_scoped(&cfg, "claude-plugins-official", None, "skills").unwrap();
+        assert_eq!(wrong.scope, "skills");
+        assert!(wrong.remote && wrong.path.is_empty());
+        assert!(!presets_scoped(&cfg, "plugins").iter().find(|p| p.id == "claude-plugins-official").unwrap().connected);
+        let right = add_source_scoped(&cfg, "claude-plugins-official", None, "plugins").unwrap();
+        assert_eq!(right.scope, "plugins");
+        assert!(presets_scoped(&cfg, "plugins").iter().find(|p| p.id == "claude-plugins-official").unwrap().connected);
+        remove_source_scoped(&cfg, "plugins", &right.id).unwrap();
+        assert!(!presets_scoped(&cfg, "plugins").iter().find(|p| p.id == "claude-plugins-official").unwrap().connected);
+        // The skills-scope record of the same URL is still there.
+        assert!(list_sources_scoped(&cfg, "skills").iter().any(|s| s.id == wrong.id && s.scope == "skills"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_records_without_scope_are_inferred_from_kind() {
+        let base = tmp("legacy_scope");
+        let skill_repo = base.join("skill-repo");
+        write(&skill_repo.join("skills/legacy-skill/SKILL.md"), "---\nname: legacy-skill\ndescription: legacy\n---\n");
+        let market_repo = base.join("market-repo");
+        claude_source(&market_repo);
+        let cfg = base.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let legacy = json!({
+            "sources": [
+                {"id": "legacy-skills", "name": "Legacy Skills", "url": skill_repo.display().to_string(), "path": skill_repo.display().to_string(), "kind": "skills", "ecosystem": "codex", "added_at": 1, "updated_at": 1, "skills": 1, "plugins": 0, "remote": false},
+                {"id": "legacy-market", "name": "Legacy Market", "url": market_repo.display().to_string(), "path": market_repo.display().to_string(), "kind": "claude-marketplace", "ecosystem": "claude", "added_at": 1, "updated_at": 1, "skills": 0, "plugins": 2, "remote": false},
+                {"id": "legacy-plugin", "name": "Legacy Plugin", "url": "", "path": "", "kind": "dsh-plugin", "ecosystem": "deepseek", "added_at": 1, "updated_at": 1, "skills": 0, "plugins": 0, "remote": false}
+            ]
+        });
+        write(&registry_path(&cfg), &serde_json::to_string_pretty(&legacy).unwrap());
+
+        let all = list_sources(&cfg);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.iter().find(|s| s.id == "legacy-skills").unwrap().scope, "skills");
+        assert_eq!(all.iter().find(|s| s.id == "legacy-market").unwrap().scope, "plugins");
+        assert_eq!(all.iter().find(|s| s.id == "legacy-plugin").unwrap().scope, "plugins", "dsh-plugin is a plugin kind");
+        let skills_ids: Vec<String> = list_sources_scoped(&cfg, "skills").iter().map(|s| s.id.clone()).collect();
+        assert_eq!(skills_ids, vec!["legacy-skills"]);
+        let plugins_ids: Vec<String> = list_sources_scoped(&cfg, "plugins").iter().map(|s| s.id.clone()).collect();
+        assert_eq!(plugins_ids, vec!["legacy-market", "legacy-plugin"]);
+
+        let scat = catalog_skills(&cfg);
+        let snames: Vec<&str> = scat.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(snames, vec!["legacy-skill"], "plugins-scope legacy marketplace must not leak skills: {scat:?}");
+        assert!(scat.plugins.is_empty());
+        let pcat = catalog_plugins(&cfg);
+        let pnames: Vec<&str> = pcat.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(pnames, vec!["alpha", "doc-kit"], "{pcat:?}");
+        assert!(pcat.skills.is_empty());
+
+        // The inferred scope is persisted on the next registry write.
+        remove_source_scoped(&cfg, "plugins", "legacy-market").unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(registry_path(&cfg)).unwrap()).unwrap();
+        let saved = raw["sources"].as_array().unwrap();
+        assert!(saved.iter().any(|s| s["id"] == "legacy-skills" && s["scope"] == "skills"));
+        assert!(saved.iter().any(|s| s["id"] == "legacy-plugin" && s["scope"] == "plugins"));
+        assert!(!saved.iter().any(|s| s["id"] == "legacy-market"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_connect_is_lightweight_and_scoped_without_clone() {
+        let base = tmp("remote_connect");
+        let cfg = base.join("cfg");
+        // Connect by URL only: no network, no clone, no downloaded repo files.
+        let rec_s = add_source_scoped(&cfg, "https://github.com/example/demo-repo", None, "skills").unwrap();
+        assert!(rec_s.remote);
+        assert_eq!(rec_s.scope, "skills");
+        assert_eq!(rec_s.url, "https://github.com/example/demo-repo");
+        assert_eq!(rec_s.path, "", "remote sources keep no local clone path");
+        assert_eq!(rec_s.kind, "github");
+        assert_eq!(rec_s.ecosystem, "generic");
+        assert_eq!((rec_s.skills, rec_s.plugins), (0, 0), "no metadata is fetched at connect time");
+        assert!(!cfg.join("sources").exists(), "connecting must not create clone directories");
+        assert!(!cfg.join("sources-meta").exists(), "connecting must not write metadata files");
+
+        // Same URL independently connectable in the plugins scope.
+        let rec_p = add_source_scoped(&cfg, "example/demo-repo", None, "plugins").unwrap();
+        assert_eq!(rec_p.scope, "plugins");
+        assert_eq!(rec_p.url, rec_s.url);
+        assert!(rec_p.remote && rec_p.path.is_empty());
+        assert_ne!(rec_p.id, rec_s.id);
+        assert_eq!(list_sources_scoped(&cfg, "skills").len(), 1);
+        assert_eq!(list_sources_scoped(&cfg, "plugins").len(), 1);
+        assert!(add_source_scoped(&cfg, "https://github.com/example/demo-repo", None, "skills").unwrap_err().contains("already connected"));
+        assert!(add_source_scoped(&cfg, "https://github.com/example/demo-repo", None, "plugins").unwrap_err().contains("already connected"));
+
+        // Presets carry their scope and metadata without downloading anything.
+        let preset = add_source_scoped(&cfg, "codex-skills", None, "skills").unwrap();
+        assert_eq!(preset.url, "https://github.com/openai/skills");
+        assert_eq!(preset.kind, "skills");
+        assert_eq!(preset.ecosystem, "codex");
+        assert_eq!(preset.name, "Codex skills");
+        assert!(preset.remote && preset.path.is_empty());
+        assert!(presets_scoped(&cfg, "skills").iter().find(|p| p.id == "codex-skills").unwrap().connected);
+        assert!(presets_scoped(&cfg, "skills").iter().all(|p| p.id != "claude-plugins-official"));
+        assert!(!presets_scoped(&cfg, "plugins").iter().find(|p| p.id == "claude-plugins-official").unwrap().connected);
+        assert!(!cfg.join("sources").exists(), "no clone dir created for presets either");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---------------------------------------------------------------- remote GitHub (mock HTTP / pure parsers)
+
+    static REMOTE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let mut old = Vec::new();
+            for (k, v) in pairs {
+                old.push((*k, std::env::var_os(k)));
+                std::env::set_var(k, v);
+            }
+            Self(old)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    /// Tiny blocking-free HTTP/1.1 mock server for `TEA_GITHUB_API_BASE` /
+    /// `TEA_GITHUB_RAW_BASE` (one request per connection, `Connection: close`).
+    struct MockHttp {
+        base: String,
+        routes: Arc<Mutex<HashMap<String, (u16, Vec<u8>)>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHttp {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let routes: Arc<Mutex<HashMap<String, (u16, Vec<u8>)>>> = Arc::new(Mutex::new(HashMap::new()));
+            let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let routes_t = routes.clone();
+            let requests_t = requests.clone();
+            let stop_t = stop.clone();
+            let join = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                while !stop_t.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut buf: Vec<u8> = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let line = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+                            let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            requests_t.lock().unwrap_or_else(|e| e.into_inner()).push(target.clone());
+                            let (status, body) = routes_t
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&target)
+                                .cloned()
+                                .unwrap_or_else(|| (404, b"{\"message\":\"Not Found\"}".to_vec()));
+                            let reason = match status {
+                                200 => "OK",
+                                404 => "Not Found",
+                                _ => "Error",
+                            };
+                            let header = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { base, routes, requests, stop, join: Some(join) }
+        }
+
+        fn route(&self, path: &str, body: &str) {
+            self.routes.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_string(), (200, body.as_bytes().to_vec()));
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    impl Drop for MockHttp {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn mock_tree_json(paths: &[&str]) -> String {
+        let entries: Vec<Value> = paths.iter().map(|p| json!({"path": p, "type": "blob", "mode": "100644", "size": 32})).collect();
+        json!({"sha": "tree", "tree": entries, "truncated": false}).to_string()
+    }
+
+    fn mock_claude_repo_files() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                ".claude-plugin/marketplace.json",
+                r#"{
+  "name": "demo-market",
+  "owner": {"name": "Demo"},
+  "plugins": [
+    {"name": "alpha", "description": "Alpha plugin", "source": "./plugins/alpha"},
+    {"name": "doc-kit", "description": "Explicit skills from the repo root", "source": "./", "skills": ["./skills/explicit-one"]}
+  ]
+}"#,
+            ),
+            ("plugins/alpha/.claude-plugin/plugin.json", r#"{"name":"alpha","version":"1.1.0","description":"Alpha plugin","author":{"name":"Demo Author"}}"#),
+            ("plugins/alpha/skills/alpha-skill/SKILL.md", "---\nname: alpha-skill\ndescription: alpha skill body\n---\n# Alpha\n"),
+            ("plugins/alpha/skills/alpha-skill/references/notes.md", "reference notes\n"),
+            ("plugins/alpha/commands/do-thing.md", "---\ndescription: Run the thing\n---\nUse $ARGUMENTS wisely.\n"),
+            ("plugins/alpha/agents/reviewer.md", "---\nname: reviewer\ndescription: Reviews changes\n---\nYou review code.\n"),
+            (
+                "plugins/alpha/hooks/hooks.json",
+                r#"{"hooks":{
+  "PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"","timeout":10}]}],
+  "PostToolUse":[{"matcher":"Bash|Write","hooks":[{"type":"command","command":"echo post"}]}],
+  "Stop":[{"hooks":[{"type":"command","command":"echo done"}]}],
+  "UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo skipped"}]}]
+}}"#,
+            ),
+            (
+                "plugins/alpha/.mcp.json",
+                r#"{"mcpServers":{"demo-stdio":{"command":"node","args":["server.js"],"env":{"DEMO_KEY":"1"}},"demo-http":{"type":"http","url":"https://mcp.example.test/sse"}}}"#,
+            ),
+            ("plugins/alpha/scripts/helper.txt", "helper payload\n"),
+            ("skills/explicit-one/SKILL.md", "---\nname: explicit-one\ndescription: explicit skill\n---\n"),
+            ("skills/explicit-one/scripts/tool.txt", "x\n"),
+            ("extra/loose-skill/SKILL.md", "---\nname: loose-skill\ndescription: loose skill\n---\n"),
+            ("extra/loose-skill/references/notes.md", "loose notes\n"),
+            ("extra/loose-skill/.hidden/secret.txt", "do not download\n"),
+            ("extra/other-skill/SKILL.md", "---\nname: other-skill\ndescription: other\n---\n"),
+        ]
+    }
+
+    fn mock_setup_repo(mock: &MockHttp, owner: &str, repo: &str, files: &[(&'static str, &'static str)]) {
+        mock.route(&format!("/repos/{owner}/{repo}"), r#"{"default_branch":"main","size":1}"#);
+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        mock.route(&format!("/repos/{owner}/{repo}/git/trees/main?recursive=1"), &mock_tree_json(&paths));
+        for (path, body) in files {
+            mock.route(&format!("/{owner}/{repo}/main/{path}"), body);
+        }
+    }
+
+    #[test]
+    fn remote_tree_parsers_handle_truncation_symlinks_and_skill_layouts() {
+        let tree_json = json!({
+            "truncated": true,
+            "tree": [
+                {"path": "skills/a/SKILL.md", "type": "blob", "mode": "100644", "size": 10},
+                {"path": "link", "type": "blob", "mode": "120000", "size": 3},
+                {"path": "../escape", "type": "blob", "mode": "100644", "size": 3},
+                {"path": "some/dir", "type": "tree", "mode": "040000"},
+                {"path": "sub", "type": "commit", "mode": "160000"}
+            ]
+        });
+        let tree = parse_remote_tree(&tree_json);
+        assert!(tree.truncated);
+        assert!(tree.has_file("skills/a/SKILL.md"));
+        assert!(!tree.has_file("../escape"));
+        assert!(tree.dir_exists("skills/a"));
+        assert!(tree.dir_exists(""));
+        assert!(!tree.dir_exists("missing"));
+        assert!(tree.blobs.iter().find(|b| b.path == "link").unwrap().symlink);
+        assert_eq!(remote_repo_skill_dirs(&tree), vec!["skills/a".to_string()]);
+
+        let tree2 = parse_remote_tree(&json!({"tree": [
+            {"path": "SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "skills/a/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "skills/a/inner/SKILL.md", "type": "blob", "mode": "100644"}
+        ]}));
+        assert_eq!(remote_repo_skill_dirs(&tree2), vec![String::new()], "a root SKILL.md stops the repository-wide scan at the root");
+
+        let tree3 = parse_remote_tree(&json!({"tree": [
+            {"path": "skills/a/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "skills/a/inner/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "skills/b/deep/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "node_modules/pkg/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": ".curated/c/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "a/b/c/d/e/f/g/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "docs/top/SKILL.md", "type": "blob", "mode": "120000"}
+        ]}));
+        assert_eq!(
+            remote_repo_skill_dirs(&tree3),
+            vec![".curated/c".to_string(), "skills/a".to_string(), "skills/b/deep".to_string()],
+            "nested skill dirs, skip-listed dirs, too-deep dirs and symlinked SKILL.md are excluded"
+        );
+        assert_eq!(tree3.blobs_under("skills/a").len(), 2);
+        assert_eq!(tree3.blobs_under("").len(), 7);
+
+        // Plugin default skill layout: skills/<kid> and skills/<category>/<kid>, skipping hidden and nested.
+        let tree4 = parse_remote_tree(&json!({"tree": [
+            {"path": "plugins/p/skills/one/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "plugins/p/skills/one/nested/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "plugins/p/skills/cat/two/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "plugins/p/skills/.hidden/h/SKILL.md", "type": "blob", "mode": "100644"},
+            {"path": "plugins/p/commands/cmd.md", "type": "blob", "mode": "100644"},
+            {"path": "plugins/p/agents/ag.md", "type": "blob", "mode": "100644"}
+        ]}));
+        assert_eq!(remote_default_plugin_skill_dirs(&tree4, "plugins/p"), vec!["plugins/p/skills/one".to_string(), "plugins/p/skills/cat/two".to_string()]);
+        assert_eq!(remote_count_markdown(&tree4, "plugins/p/commands"), 1);
+        assert_eq!(remote_count_markdown(&tree4, "plugins/p/agents"), 1);
+        let mut expanded = Vec::new();
+        remote_expand_skill_rel(&tree4, "plugins/p", "skills/cat", &mut expanded);
+        assert_eq!(expanded, vec!["plugins/p/skills/cat/two".to_string()]);
+        expanded.clear();
+        remote_expand_skill_rel(&tree4, "plugins/p", "skills/one", &mut expanded);
+        assert_eq!(expanded, vec!["plugins/p/skills/one".to_string()]);
+    }
+
+    #[test]
+    fn remote_repository_browses_and_installs_lazily_via_github_api() {
+        let _env_guard = REMOTE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockHttp::start();
+        let files = mock_claude_repo_files();
+        mock_setup_repo(&mock, "acme", "demo", &files);
+        let _env = EnvGuard::set(&[("TEA_GITHUB_API_BASE", mock.base.as_str()), ("TEA_GITHUB_RAW_BASE", mock.base.as_str())]);
+
+        let base = tmp("remote_lazy");
+        let cfg = base.join("cfg");
+        let rec_s = add_source_scoped(&cfg, "https://github.com/acme/demo", None, "skills").unwrap();
+        let rec_p = add_source_scoped(&cfg, "https://github.com/acme/demo", None, "plugins").unwrap();
+        assert_ne!(rec_s.id, rec_p.id);
+        assert!(mock.requests().is_empty(), "connecting must not touch the network");
+
+        // ---- browse skills scope: metadata only ----
+        let scat = catalog_skills(&cfg);
+        let snames: Vec<&str> = scat.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(snames, vec!["alpha-skill", "explicit-one", "loose-skill", "other-skill"], "{scat:?}");
+        assert!(scat.plugins.is_empty());
+        assert!(scat.warnings.is_empty(), "{:?}", scat.warnings);
+        assert!(scat.skills.iter().all(|s| s.dir.is_empty() && s.remote_url.as_deref() == Some("https://github.com/acme/demo")));
+        let loose = scat.skills.iter().find(|s| s.name == "loose-skill").unwrap();
+        assert_eq!(loose.remote_dir.as_deref(), Some("extra/loose-skill"));
+        assert_eq!(loose.rel_dir, "extra/loose-skill");
+        let alpha_sk = scat.skills.iter().find(|s| s.name == "alpha-skill").unwrap();
+        assert_eq!(alpha_sk.plugin.as_deref(), Some("alpha"));
+        assert_eq!(alpha_sk.remote_dir.as_deref(), Some("plugins/alpha/skills/alpha-skill"));
+        // Only a small metadata cache exists on disk; no repository files were saved.
+        let meta_s = remote_meta_path(&cfg, "skills", &rec_s.id);
+        assert!(meta_s.is_file(), "metadata cache written under sources-meta");
+        assert!(std::fs::metadata(&meta_s).unwrap().len() < 128 * 1024);
+        assert!(!cfg.join("sources").exists(), "browsing must not create clone directories");
+        let before = mock.requests().len();
+        assert_eq!(catalog_skills(&cfg).skills.len(), 4);
+        assert_eq!(mock.requests().len(), before, "cached metadata must not refetch");
+
+        // ---- browse plugins scope ----
+        let pcat = catalog_plugins(&cfg);
+        let pnames: Vec<&str> = pcat.plugins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(pnames, vec!["alpha", "doc-kit"], "{pcat:?}");
+        assert!(pcat.skills.is_empty());
+        assert!(pcat.warnings.is_empty(), "{:?}", pcat.warnings);
+        let alpha = pcat.plugins.iter().find(|p| p.name == "alpha").unwrap();
+        assert_eq!(alpha.version, "1.1.0");
+        assert_eq!(alpha.author, "Demo Author");
+        assert_eq!((alpha.skills, alpha.hooks, alpha.mcp), (3, 3, 2), "{alpha:?}");
+        assert_eq!(alpha.remote_url.as_deref(), Some("https://github.com/acme/demo"));
+        assert_eq!(alpha.remote_path.as_deref(), Some("plugins/alpha"));
+        assert!(alpha.dir.is_empty());
+        let doc = pcat.plugins.iter().find(|p| p.name == "doc-kit").unwrap();
+        assert!(doc.scoped_to_repo_root);
+        assert_eq!(doc.skills, 1);
+        assert_eq!(doc.remote_path, None);
+        assert!(cfg.join("sources-meta").is_dir());
+        assert!(!cfg.join("sources").exists());
+
+        // ---- install one remote skill: only its own files are downloaded ----
+        let before_install = mock.requests().len();
+        let info = install_source_skill(&cfg, "loose-skill").unwrap();
+        assert_eq!(info.name, "loose-skill");
+        assert_eq!(info.source, "global");
+        assert!(cfg.join("skills/loose-skill/SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(cfg.join("skills/loose-skill/references/notes.md")).unwrap(), "loose notes\n");
+        assert!(!cfg.join("skills/loose-skill/.hidden").exists(), "hidden files are not downloaded");
+        assert!(!cfg.join("skills/other-skill").exists());
+        let new_reqs: Vec<String> = mock.requests()[before_install..].to_vec();
+        assert!(new_reqs.iter().any(|r| r.ends_with("/acme/demo/main/extra/loose-skill/SKILL.md")), "{new_reqs:?}");
+        assert!(new_reqs.iter().any(|r| r.ends_with("/acme/demo/main/extra/loose-skill/references/notes.md")), "{new_reqs:?}");
+        assert!(!new_reqs.iter().any(|r| r.contains("other-skill") || r.contains(".hidden")), "only the selected skill is fetched: {new_reqs:?}");
+        assert!(catalog_skills(&cfg).skills.iter().find(|s| s.name == "loose-skill").unwrap().installed);
+
+        // ---- install one remote plugin: only that plugin's subtree is downloaded ----
+        let before_plugin = mock.requests().len();
+        let pinfo = install_source_plugin(&cfg, "alpha").unwrap();
+        assert_eq!(pinfo.name, "alpha");
+        assert!(!pinfo.enabled);
+        assert_eq!((pinfo.version.as_str(), pinfo.hooks, pinfo.mcp, pinfo.skills), ("1.1.0", 3, 2, 3), "{pinfo:?}");
+        let dest = cfg.join("plugins/alpha");
+        assert!(dest.join("plugin.json").is_file());
+        assert!(dest.join("skills/alpha-skill/references/notes.md").is_file());
+        assert!(dest.join("skills/alpha-do-thing/SKILL.md").is_file());
+        assert!(dest.join("skills/alpha-reviewer/SKILL.md").is_file());
+        let plugin_reqs: Vec<String> = mock.requests()[before_plugin..].to_vec();
+        assert!(plugin_reqs.iter().any(|r| r.ends_with("/acme/demo/main/plugins/alpha/skills/alpha-skill/SKILL.md")), "{plugin_reqs:?}");
+        assert!(
+            plugin_reqs.iter().all(|r| !r.contains("other-skill") && !r.contains("extra/loose-skill") && !r.contains("skills/explicit-one")),
+            "only the selected plugin is fetched: {plugin_reqs:?}"
+        );
+        let sources_dir_empty = !cfg.join("sources").exists() || std::fs::read_dir(cfg.join("sources")).unwrap().next().is_none();
+        assert!(sources_dir_empty, "temporary download dir cleaned up");
+
+        // Whole-repo-scoped plugin (doc-kit): only listed skill + runtime dirs are fetched.
+        let before_doc = mock.requests().len();
+        let docinfo = install_source_plugin(&cfg, "doc-kit").unwrap();
+        assert_eq!(docinfo.skills, 1);
+        assert!(cfg.join("plugins/doc-kit/skills/explicit-one/SKILL.md").is_file());
+        assert!(!cfg.join("plugins/doc-kit/extra").exists());
+        let doc_reqs: Vec<String> = mock.requests()[before_doc..].to_vec();
+        assert!(doc_reqs.iter().any(|r| r.ends_with("/acme/demo/main/skills/explicit-one/SKILL.md")), "{doc_reqs:?}");
+        assert!(doc_reqs.iter().all(|r| !r.contains("extra/loose-skill") && !r.contains("other-skill") && !r.contains("plugins/alpha")), "{doc_reqs:?}");
+
+        // ---- refresh skills scope: metadata refetch, other scope untouched ----
+        let mut all = list_sources(&cfg);
+        for s in &mut all {
+            if s.scope == "plugins" {
+                s.updated_at = 222;
+            }
+        }
+        save_sources(&cfg, &all).unwrap();
+        let mut new_files = files.clone();
+        new_files.push(("extra/new-skill/SKILL.md", "---\nname: new-skill\ndescription: new\n---\n"));
+        let paths: Vec<&str> = new_files.iter().map(|(p, _)| *p).collect();
+        mock.route("/repos/acme/demo/git/trees/main?recursive=1", &mock_tree_json(&paths));
+        mock.route("/acme/demo/main/extra/new-skill/SKILL.md", "---\nname: new-skill\ndescription: new\n---\n");
+        let refreshed = refresh_source_scoped(&cfg, "skills", &rec_s.id).unwrap();
+        assert_eq!(refreshed.scope, "skills");
+        assert_eq!(refreshed.skills, 5, "alpha-skill, explicit-one, loose-skill, other-skill, new-skill");
+        assert_eq!(refreshed.plugins, 0);
+        let plugins_rec = list_sources_scoped(&cfg, "plugins");
+        assert_eq!(plugins_rec[0].updated_at, 222, "refreshing skills must not refresh the plugins record");
+        let scat3 = catalog_skills(&cfg);
+        assert!(scat3.skills.iter().any(|s| s.name == "new-skill"), "{scat3:?}");
+
+        // ---- removing the skills record keeps the plugins record usable ----
+        remove_source_scoped(&cfg, "skills", &rec_s.id).unwrap();
+        assert!(!meta_s.exists(), "metadata cache of the removed record is deleted");
+        assert!(catalog_skills(&cfg).skills.is_empty());
+        let pcat2 = catalog_plugins(&cfg);
+        assert_eq!(pcat2.plugins.len(), 2, "plugins-scope record and metadata cache stay intact");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_catalog_falls_back_to_stale_cache_on_fetch_failure() {
+        let _env_guard = REMOTE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockHttp::start(); // no routes: every request is 404
+        let _env = EnvGuard::set(&[("TEA_GITHUB_API_BASE", mock.base.as_str()), ("TEA_GITHUB_RAW_BASE", mock.base.as_str())]);
+        let base = tmp("remote_stale");
+        let cfg = base.join("cfg");
+        let rec = add_source_scoped(&cfg, "https://github.com/acme/offline", None, "skills").unwrap();
+        // Seed a stale metadata cache (fetched_at = 0) for the same URL.
+        let stale = RemoteMetaCache {
+            url: rec.url.clone(),
+            fetched_at: 0,
+            branch: "main".into(),
+            kind: "skills".into(),
+            ecosystem: "generic".into(),
+            skills: vec![SourceSkill {
+                name: "cached-skill".into(),
+                description: "from cache".into(),
+                entry_id: format!("{}::cached", rec.id),
+                source_id: rec.id.clone(),
+                source_name: rec.name.clone(),
+                ecosystem: "generic".into(),
+                dir: String::new(),
+                rel_dir: "skills/cached-skill".into(),
+                plugin: None,
+                root_skill: false,
+                remote_url: Some(rec.url.clone()),
+                remote_dir: Some("skills/cached-skill".into()),
+                installed: false,
+            }],
+            plugins: Vec::new(),
+            warnings: Vec::new(),
+        };
+        write_remote_disk_cache(&cfg, &rec, &stale);
+        let cat = catalog_skills(&cfg);
+        assert_eq!(cat.skills.len(), 1, "stale cache is used when GitHub cannot be reached");
+        assert_eq!(cat.skills[0].name, "cached-skill");
+        assert!(cat.warnings.iter().any(|w| w.contains("showing cached metadata")), "{:?}", cat.warnings);
+        // Explicit refresh reports the failure instead of silently using the stale cache.
+        assert!(refresh_source_scoped(&cfg, "skills", &rec.id).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

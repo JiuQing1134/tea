@@ -1,11 +1,13 @@
 //! UI rendering for the native Tea app: self-drawn title bar (brand, File / Edit /
 //! Run / Help menus, embedded global search box with its results dropdown, sidebar toggle,
-//! window controls), the left activity rail (Skills / Plugins / Files / Source Control /
-//! Items / Memory icons pinned under the brand wordmark + the settings gear at the bottom), the
-//! left sidebar (active view + bottom chat history with its New chat "+"), chat / editor
-//! main area, the independent debug window (immediate viewport), settings hub and the small
-//! dialogs / modals.
+//! window controls), the left activity rail (Chats / Skills / Plugins / Files / Source
+//! Control / Items / Memory icons pinned under the brand wordmark + settings gear at the
+//! bottom), the left sidebar (the active full-height view, including the Chats history /
+//! New chat manager), chat / editor main area, the independent debug window (immediate
+//! viewport), settings hub and the small dialogs / modals.
 
+pub mod agents;
+pub mod catalog;
 pub mod chat;
 pub mod debug;
 pub mod editor;
@@ -598,6 +600,37 @@ pub fn paint_click_feedback(ctx: &egui::Context, pal: &Palette) {
 
 // ------------------------------------------------------------------ top-level frame
 
+/// Run an immediate child-viewport pass (`show_viewport_immediate`, used by the Settings
+/// and Debug OS windows) while giving that window its own label text-selection state.
+///
+/// egui plugins live on the `Context` (shared by every viewport), and each child pass runs
+/// `on_begin_pass`/`on_end_pass`. `LabelSelectionState::on_end_pass` sees that the main
+/// viewport's selected labels were not visited during the child pass and clears/undoes the
+/// selection — so while Settings (or Debug) was open, selecting text in the main window
+/// silently stopped working. Swapping in a per-viewport saved state before the child pass
+/// and swapping it back afterwards preserves the main selection *and* lets each OS window
+/// keep its own selection working independently.
+pub(crate) fn with_viewport_label_selection<R>(ctx: &egui::Context, viewport: egui::ViewportId, f: impl FnOnce() -> R) -> R {
+    if ctx.embed_viewports() {
+        return f();
+    }
+    type LabelSelection = egui::text_selection::LabelSelectionState;
+    let Some(plugin) = ctx.plugin_opt::<LabelSelection>() else { return f() };
+    let key = egui::Id::new(("tea-label-selection", viewport));
+    let child = ctx.data_mut(|d| d.get_temp::<LabelSelection>(key)).unwrap_or_default();
+    let root = {
+        let mut guard = plugin.lock();
+        std::mem::replace(&mut *guard, child)
+    };
+    let out = f();
+    let child = {
+        let mut guard = plugin.lock();
+        std::mem::replace(&mut *guard, root)
+    };
+    ctx.data_mut(|d| d.insert_temp(key, child));
+    out
+}
+
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     // Before this frame draws/raises any window: on a pointer press remember whether the
     // settings window was in front. On desktop settings is its own OS window: clicking the
@@ -662,8 +695,8 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if app.close_confirm.is_none() {
                 app.close_confirm = Some(crate::app::CloseConfirm { intent: crate::app::CloseIntent::App, paths: dirty });
-                overlays::raise_window(ctx, "close-confirm");
             }
+            overlays::raise_window(ctx, "close-confirm");
         }
     }
     app.pump();
@@ -722,19 +755,22 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     if app.debug_window_open {
         let title = format!("Tea — {}", t("Debug"));
         let mut closed = false;
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("tea-debug-window"),
-            egui::ViewportBuilder::default().with_title(title).with_inner_size([340.0, 660.0]).with_min_inner_size([280.0, 360.0]).with_resizable(true),
-            |ctx, _class| {
-                let pal = app.theme.palette();
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.sidebar)).show(ctx, |ui| {
-                    crate::ui::debug::draw(app, ui, ctx);
-                });
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    closed = true;
-                }
-            },
-        );
+        let debug_viewport = egui::ViewportId::from_hash_of("tea-debug-window");
+        with_viewport_label_selection(ctx, debug_viewport, || {
+            ctx.show_viewport_immediate(
+                debug_viewport,
+                egui::ViewportBuilder::default().with_title(title).with_inner_size([340.0, 660.0]).with_min_inner_size([280.0, 360.0]).with_resizable(true),
+                |ctx, _class| {
+                    let pal = app.theme.palette();
+                    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.sidebar)).show(ctx, |ui| {
+                        crate::ui::debug::draw(app, ui, ctx);
+                    });
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        closed = true;
+                    }
+                },
+            );
+        });
         if closed {
             app.debug_window_open = false;
             ctx.request_repaint();
@@ -1359,6 +1395,14 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
 
 /// Main column: top bar (title + tabs) + content (chat / editor / split chat + editor).
 fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+    // Agents detail / new-agent form takes over the main column while selected; the
+    // active chat and any background sidecars keep running untouched underneath.
+    if app.agents.selected.is_some() {
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            crate::ui::agents::draw_detail(app, ui, rect, ctx);
+        });
+        return;
+    }
     let pal = app.theme.palette();
     // Subtle top gradient like the web UI (canvas-top → canvas over 240px).
     let top_h = 240.0_f32.min(rect.height());
@@ -1466,9 +1510,9 @@ pub(crate) fn edge_resize_dir(pointer: egui::Pos2, screen: Rect) -> Option<egui:
     }
 }
 
-/// Undecorated-window edge resizing (Windows/Linux). macOS keeps its native traffic
-/// lights and resize behaviour through the overlay-style title bar. Shared by the main
-/// window and the undecorated settings OS window (`settings::draw`).
+/// Undecorated-window edge resizing (Windows/Linux) for the main window. macOS keeps its
+/// native traffic lights and resize behaviour through the overlay-style title bar. The
+/// Settings OS window is intentionally fixed-size and does not call this.
 pub(crate) fn window_edges(ctx: &egui::Context) {
     if cfg!(target_os = "macos") {
         return;
@@ -1939,5 +1983,43 @@ mod split_view_tests {
         assert!(split_pane_rects(tight).2);
         let threshold = Rect::from_min_max(pos2(0.0, 0.0), pos2(SPLIT_MIN_PANE_W * 2.0 + 1.0, 500.0));
         assert!(!split_pane_rects(threshold).2);
+    }
+}
+
+#[cfg(test)]
+mod viewport_selection_tests {
+    use super::*;
+    use egui::text_selection::LabelSelectionState;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect};
+
+    fn frame(ctx: &egui::Context, time: f64, events: Vec<Event>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+        let input = RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::Area::new(egui::Id::new("select-test")).fixed_pos(pos2(20.0, 20.0)).show(ctx, |ui| {
+                ui.add(egui::Label::new("hello selectable world").selectable(true));
+            });
+        });
+    }
+
+    #[test]
+    fn child_viewport_pass_does_not_clear_main_label_selection() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        frame(&ctx, 0.0, vec![]);
+        frame(&ctx, 0.1, vec![Event::PointerMoved(pos2(24.0, 29.0))]);
+        frame(&ctx, 0.2, vec![Event::PointerButton { pos: pos2(24.0, 29.0), button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        frame(&ctx, 0.3, vec![Event::PointerMoved(pos2(140.0, 29.0))]);
+        assert!(ctx.plugin::<LabelSelectionState>().lock().has_selection(), "main viewport has an active label selection before the child pass");
+
+        ctx.set_embed_viewports(false);
+        let child = egui::ViewportId::from_hash_of("tea-test-child");
+        with_viewport_label_selection(&ctx, child, || {
+            assert!(!ctx.plugin::<LabelSelectionState>().lock().has_selection(), "child viewport starts with its own selection state");
+            // Simulate the child pass clearing/modifying its own state.
+            ctx.plugin::<LabelSelectionState>().lock().clear_selection();
+        });
+        assert!(ctx.plugin::<LabelSelectionState>().lock().has_selection(), "main selection survives the nested child viewport pass");
+        ctx.set_embed_viewports(true);
     }
 }

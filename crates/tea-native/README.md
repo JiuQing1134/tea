@@ -112,3 +112,13 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - 侧边栏内容区使用 solid 滚动条（占 10px 槽，静止时几乎不可见）；窄窗口使用抽屉，避免压缩聊天与编辑区。
 - Linux / macOS 未经真机验证（字体回退、圆角与交通灯布局仅按平台分支实现）。
 - 恢复草稿只覆盖手动编辑器内容；截断文件与 Office 只读预览不会写入草稿。清理 taint 只在没有活动回合时允许。
+
+## 第四十二轮（2026-12-29）：多 Agent 控制面（Agents 视图 + 51 Agent / 59 Provider 图标目录）
+
+- 活动栏新增第 8 项 **Agents**（`Icon::Agents` 三节点图标，追加在末尾，原 0–6 索引/坐标不变）；`LeftView::Agents` 持久 key `agents`。
+- `src/agents.rs`：`AgentsBridge` 后台工作线程（`tea_agents::Hub` + 现有 `UiMsg::Agents` 通道，`ctx.request_repaint()`）；`AgentsState`（列表、时间线、草稿、审批、指令表单、图标纹理缓存、测试用 rect 记录）；`brand_texture`（`image` 解码内嵌 PNG → egui 纹理）与 `paint_brand_tile`；测试/`TEA_AGENTS_DISABLE=1` 使用 detached bridge 并记录 `agent_cmd_log`。
+- `src/ui/agents.rs`：侧栏列表（New agent、筛选、warnings、会话卡片：品牌图标/状态点/标题/类型/工作区/摘要/时间）；主列详情（头部、提示横幅、审批卡片、Markdown/推理折叠/工具卡时间线、Guide to completion 面板、Composer + Send/Steer now、Stop）；New agent 表单（Claude Code / Codex / ACP agent，ACP 下拉带图标）。Agent 视图的选中、草稿、输入框与现有 Chat/后台 sidecar 状态完全隔离；打开文件/切换会话/新建对话会退出详情。
+- `src/ui/catalog.rs`：Settings → **Agents** 页（51 个 Agent 图标瓦片、安装/配置检测、ACP 徽标、搜索、配置路径提示）；Models & API → **Provider library**（59 个服务商，图标/名称/官网/分组/协议徽标/base URL/搜索，点击预填 `ProfileDraft` 并进入现有编辑器）。
+- `ui/settings.rs`：`SettingsPage::Agents` 标题/副标题/导航第 9 项；`section` 改为 `pub(crate)` 供 Provider library 复用；Providers 页在 quick setup 后插入 Provider library。
+- `ui/sidebar.rs` / `ui/mod.rs` / `icons.rs`：第 8 个活动栏图标、Agents 全高侧栏视图、主列详情接管、`draw_main` 提前分支；i18n `remediation.json` 6 语言各 241 键（+81）。
+- 测试：`agents_view_lists_agents_detail_and_new_form_keep_chat_state_isolated`（列表/详情/发送/Steer/Stop/Back/New agent/ACP 表单 + Chat 草稿与队列不受影响）、`settings_agents_catalog_and_provider_library_render_embedded_brand_icons`（Agent/Provider 图标纹理解码）；native 共 140 测试全过。

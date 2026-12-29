@@ -1,12 +1,55 @@
-//! "Skill & plugin repositories" dialog body: connect Claude Code / Codex /
-//! DeepSeek repositories (preset one-click, multi-select batch, or custom
-//! multi-line URL / local folder input), list connected repositories,
+//! Scoped repository dialog body: the Skills view / Settings → Skills manages skill
+//! repositories and the Plugins view / Settings → Plugins manages plugin repositories
+//! (official presets one-click, multi-select batch, or custom multi-line GitHub URL /
+//! local folder input), list the connected repositories of the current scope and
 //! refresh / remove them.
+//!
+//! Remote repositories connect by GitHub URL only — nothing is cloned or fully downloaded;
+//! Tea browses their lightweight metadata lazily and downloads only the selected entry on
+//! install. Local folders are scanned in place.
 
 use crate::app::NativeApp;
 use crate::i18n::{t, tv};
 use crate::ui::{alpha, Btn};
 use eframe::egui::{self, Align, CornerRadius, FontId, Layout, Margin, RichText, Stroke, Ui};
+use tea_workspace::sources::{SCOPE_PLUGINS, SCOPE_SKILLS};
+
+/// Canonical scope (`skills` / `plugins`) for a raw scope string; defaults to skills.
+pub fn scope_of(scope: &str) -> &'static str {
+    tea_workspace::sources::normalize_scope(scope).unwrap_or(SCOPE_SKILLS)
+}
+
+/// True when `scope` is the plugin-repository scope.
+pub fn is_plugins_scope(scope: &str) -> bool {
+    scope_of(scope) == SCOPE_PLUGINS
+}
+
+/// Translated dialog window title / scope entry label for a repository scope.
+pub fn scope_title_key(scope: &str) -> &'static str {
+    if is_plugins_scope(scope) {
+        "Plugin repositories"
+    } else {
+        "Skill repositories"
+    }
+}
+
+/// Explanation shown at the top of the dialog for the current scope.
+fn scope_description_key(scope: &str) -> &'static str {
+    if is_plugins_scope(scope) {
+        "Connect plugin repositories from GitHub (https://github.com/owner/repo or owner/repo) or a local folder. They only feed the Plugins panel. Nothing is cloned or fully downloaded when connecting: Tea browses repositories lazily and downloads only the plugin you choose to install."
+    } else {
+        "Connect skill repositories from GitHub (https://github.com/owner/repo or owner/repo) or a local folder. They only feed the Skills panel. Nothing is cloned or fully downloaded when connecting: Tea browses repositories lazily and downloads only the skill you choose to install."
+    }
+}
+
+/// Tooltip of the toolbar entry that opens the repository dialog for `scope`.
+pub fn scope_entry_tip_key(scope: &str) -> &'static str {
+    if is_plugins_scope(scope) {
+        "Connect, refresh or remove plugin repositories (GitHub URL or local folder)"
+    } else {
+        "Connect, refresh or remove skill repositories (GitHub URL or local folder)"
+    }
+}
 
 /// Human-readable label for an ecosystem id; `None` for unknown/empty.
 pub fn eco_label(eco: &str) -> Option<&'static str> {
@@ -40,22 +83,15 @@ pub fn parse_targets(input: &str) -> Vec<String> {
 
 pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
+    let scope = app.sources.scope_id();
+    let plugins_scope = is_plugins_scope(scope);
     app.sources.action_rects.clear();
-    ui.add(
-        egui::Label::new(
-            RichText::new(t(
-                "Connect Claude Code, Codex and DeepSeek skill & plugin repositories. Connected repositories add installable entries to the Skills and Plugins panels; skills and plugins already installed by those agents on this machine are listed automatically.",
-            ))
-            .size(11.5)
-            .color(pal.muted),
-        )
-        .wrap(),
-    );
+    ui.add(egui::Label::new(RichText::new(t(scope_description_key(scope))).size(11.5).color(pal.muted)).wrap());
     ui.add_space(6.0);
 
-    // ---- connect repositories by URL / owner/repo / local folder (one per line) ----
+    // ---- connect repositories by GitHub URL / owner/repo / local folder (one per line) ----
     let loading = app.sources.loading;
-    let hint = t("One repository per line: URL (https://…, owner/repo) or local folder path");
+    let hint = t("One repository per line: GitHub URL (https://…, owner/repo) or local folder path");
     ui.add(
         egui::TextEdit::multiline(&mut app.sources.add_input)
             .id_salt("sources-add-input")
@@ -163,9 +199,20 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    // Name + ecosystem pill on one centred line: reserve the measured pill width
+                    // so a long preset name truncates (full name on hover) instead of squeezing
+                    // the pill into wrapping.
+                    let eco = eco_label(&ecosystem);
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&name).size(12.0).color(pal.text).strong()).selectable(false));
-                        if let Some(label) = eco_label(&ecosystem) {
+                        let spacing = ui.spacing().item_spacing.x;
+                        let reserve = eco.map(|label| crate::ui::pill_width(ui, label) + spacing + 4.0).unwrap_or(0.0);
+                        let name_max = (ui.available_width() - reserve).max(40.0);
+                        let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), name_max);
+                        let name_resp = ui.add(egui::Label::new(RichText::new(name_show.clone()).size(12.0).color(pal.text).strong()).selectable(false));
+                        if name_show != name {
+                            name_resp.on_hover_text(&name);
+                        }
+                        if let Some(label) = eco {
                             crate::ui::pill(ui, pal, label, pal.violet, pal.violet_soft, alpha(pal.violet, 70));
                         }
                     });
@@ -256,6 +303,22 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let remote = s.get("remote").and_then(|r| r.as_bool()).unwrap_or(false);
         let skills = s.get("skills").and_then(|x| x.as_u64()).unwrap_or(0);
         let plugins = s.get("plugins").and_then(|x| x.as_u64()).unwrap_or(0);
+        // The backend only reports the count of the record's own scope.
+        let count = if plugins_scope { plugins } else { skills };
+        let count_label = if plugins_scope { tv("{n} plugins", &[("n", &count.to_string())]) } else { tv("{n} skills", &[("n", &count.to_string())]) };
+        // Remote (URL-only) records keep no local clone: show their repository URL. Local
+        // folders show the scanned directory path.
+        let location = if remote {
+            if url.is_empty() {
+                path.clone()
+            } else {
+                url.clone()
+            }
+        } else if path.is_empty() {
+            url.clone()
+        } else {
+            path.clone()
+        };
         let connecting = in_flight.contains(&url) || in_flight.contains(&id);
         egui::Frame::new()
             .fill(pal.surface_2)
@@ -265,22 +328,40 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    // Name + ecosystem + origin pills on one centred line: measure both pills
+                    // (the ecosystem label is wider than a fixed 60 px allowance) so long names
+                    // truncate instead of squeezing a pill into wrapping.
+                    let eco = eco_label(&ecosystem);
+                    let origin = if remote { t("Remote") } else { t("Local") };
                     ui.horizontal_wrapped(|ui| {
-                        let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), (ui.available_width() - 60.0).max(40.0));
-                        ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
-                        if let Some(label) = eco_label(&ecosystem) {
+                        let spacing = ui.spacing().item_spacing.x;
+                        let mut trailing_w = crate::ui::pill_width(ui, &origin);
+                        if let Some(label) = eco {
+                            trailing_w += crate::ui::pill_width(ui, label) + spacing;
+                        }
+                        let name_max = (ui.available_width() - trailing_w - spacing - 4.0).max(40.0);
+                        let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), name_max);
+                        let name_resp = ui.add(egui::Label::new(RichText::new(name_show.clone()).size(12.0).color(pal.text).strong()).selectable(false));
+                        if name_show != name {
+                            name_resp.on_hover_text(&name);
+                        }
+                        if let Some(label) = eco {
                             crate::ui::pill(ui, pal, label, pal.violet, pal.violet_soft, alpha(pal.violet, 70));
                         }
+                        crate::ui::pill(ui, pal, &origin, pal.muted, pal.surface_3, pal.border);
                     });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{kind} · {skills} skills · {plugins} plugins · {}", if remote { "git" } else { "local" }))
-                                .size(11.0)
-                                .color(pal.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&path, 90)).size(10.5).color(pal.muted)).wrap());
+                    ui.add(egui::Label::new(RichText::new(format!("{kind} · {count_label}")).size(11.0).color(pal.muted)).wrap());
+                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&location, 100)).size(10.5).color(pal.muted)).wrap()).on_hover_text(&location);
+                    if remote && count == 0 && !connecting && !loading {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(t("Metadata not browsed yet — it loads with the catalog, or press Refresh to fetch it now."))
+                                    .size(10.5)
+                                    .color(pal.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
                     ui.add_space(3.0);
                     ui.horizontal_wrapped(|ui| {
                         if connecting {

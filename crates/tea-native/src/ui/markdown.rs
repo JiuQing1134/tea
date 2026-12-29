@@ -25,9 +25,12 @@ use crate::theme::Palette;
 
 const BODY_SIZE: f32 = 13.5;
 const INLINE_CODE_SIZE: f32 = 12.5;
+/// Inline code is slightly smaller than the surrounding body text; derive it from the
+/// body size so the compact tool-preview renderer scales consistently.
+const INLINE_CODE_RATIO: f32 = INLINE_CODE_SIZE / BODY_SIZE;
 
-fn code_font() -> FontId {
-    FontId::monospace(12.2)
+fn code_font(size: f32) -> FontId {
+    FontId::monospace(size)
 }
 
 fn plain_format(font: FontId, color: Color32) -> TextFormat {
@@ -203,7 +206,12 @@ pub struct LinkCtx<'a> {
 
 // ------------------------------------------------------------------ inline parser
 
+#[cfg(test)]
 fn inline_job_links(text: &str, font: FontId, pal: &Palette, resolver: Option<&FileLinkResolver>) -> (LayoutJob, Vec<LinkSpan>) {
+    inline_job_links_sized(text, font, pal, resolver, INLINE_CODE_SIZE)
+}
+
+fn inline_job_links_sized(text: &str, font: FontId, pal: &Palette, resolver: Option<&FileLinkResolver>, code_size: f32) -> (LayoutJob, Vec<LinkSpan>) {
     let mut job = LayoutJob::default();
     let mut links: Vec<LinkSpan> = Vec::new();
     let mut rest = text;
@@ -219,7 +227,7 @@ fn inline_job_links(text: &str, font: FontId, pal: &Palette, resolver: Option<&F
         if let Some(after) = rest.strip_prefix('`') {
             if let Some(end) = after.find('`') {
                 let code = &after[..end];
-                let mut format = plain_format(FontId::monospace(INLINE_CODE_SIZE), pal.primary_ink);
+                let mut format = plain_format(FontId::monospace(code_size), pal.primary_ink);
                 format.background = pal.code_bg;
                 let link = resolver.and_then(|r| r.resolve(code));
                 if link.is_some() {
@@ -388,19 +396,20 @@ fn paragraph(ui: &mut Ui, pal: &Palette, lines: &[String], size: f32, ctx: &mut 
         return;
     }
     let joined = lines.join("\n");
-    let (mut job, spans) = inline_job_links(&joined, FontId::proportional(size), pal, ctx.resolver);
+    let (mut job, spans) = inline_job_links_sized(&joined, FontId::proportional(size), pal, ctx.resolver, size * INLINE_CODE_RATIO);
     job.wrap.max_width = ui.available_width().max(80.0);
     link_label(ui, job, &spans, ctx);
-    ui.add_space(7.0);
+    ui.add_space(7.0 * (size / BODY_SIZE).clamp(0.8, 1.2));
 }
 
-fn heading(ui: &mut Ui, pal: &Palette, level: usize, text: &str) {
+fn heading(ui: &mut Ui, pal: &Palette, level: usize, text: &str, body_size: f32) {
+    let scale = body_size / BODY_SIZE;
     let size = match level {
         1 => 17.0,
         2 => 15.5,
         3 => 14.5,
         _ => 13.5,
-    };
+    } * scale;
     let text = text.trim_end_matches('#').trim();
     ui.add(Label::new(RichText::new(text).size(size).color(pal.text).strong()).wrap().selectable(true));
     if level <= 2 {
@@ -410,30 +419,32 @@ fn heading(ui: &mut Ui, pal: &Palette, level: usize, text: &str) {
     }
 }
 
-fn list_item(ui: &mut Ui, pal: &Palette, marker: &str, text: &str, indent: usize, ctx: &mut LinkCtx<'_>) {
+fn list_item(ui: &mut Ui, pal: &Palette, marker: &str, text: &str, indent: usize, ctx: &mut LinkCtx<'_>, body_size: f32) {
+    let scale = body_size / BODY_SIZE;
     ui.horizontal(|ui| {
         ui.add_space((indent.min(4) * 14) as f32 + 4.0);
-        ui.add_sized([22.0, 18.0], Label::new(RichText::new(marker).size(12.5).color(pal.primary_ink)).halign(Align::Min));
+        ui.add_sized([22.0, 18.0], Label::new(RichText::new(marker).size(12.5 * scale).color(pal.primary_ink)).halign(Align::Min));
         let width = (ui.available_width() - 4.0).max(80.0);
-        let (mut job, spans) = inline_job_links(text, FontId::proportional(BODY_SIZE), pal, ctx.resolver);
+        let (mut job, spans) = inline_job_links_sized(text, FontId::proportional(body_size), pal, ctx.resolver, body_size * INLINE_CODE_RATIO);
         job.wrap.max_width = width;
         link_label(ui, job, &spans, ctx);
     });
     ui.add_space(3.0);
 }
 
-fn quote(ui: &mut Ui, pal: &Palette, lines: &[String], ctx: &mut LinkCtx<'_>) {
+fn quote(ui: &mut Ui, pal: &Palette, lines: &[String], ctx: &mut LinkCtx<'_>, body_size: f32) {
+    let size = 12.8 * (body_size / BODY_SIZE).clamp(0.85, 1.1);
     egui::Frame::new()
         .fill(pal.surface_2)
         .stroke(Stroke::new(1.0_f32, pal.border))
         .corner_radius(CornerRadius::same(crate::ui::R_MD))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            let (mut job, spans) = inline_job_links(&lines.join("\n"), FontId::proportional(12.8), pal, ctx.resolver);
+            let (mut job, spans) = inline_job_links_sized(&lines.join("\n"), FontId::proportional(size), pal, ctx.resolver, size * INLINE_CODE_RATIO);
             job.wrap.max_width = ui.available_width().max(80.0);
             link_label(ui, job, &spans, ctx);
         });
-    ui.add_space(7.0);
+    ui.add_space(7.0 * (body_size / BODY_SIZE).clamp(0.8, 1.2));
 }
 
 fn code_language_path(lang: &str) -> &'static str {
@@ -448,7 +459,8 @@ fn code_language_path(lang: &str) -> &'static str {
     }
 }
 
-fn code_block(ui: &mut Ui, pal: &Palette, lang: &str, code: &str, id: &str) {
+fn code_block(ui: &mut Ui, pal: &Palette, lang: &str, code: &str, id: &str, body_size: f32) {
+    let scale = (body_size / BODY_SIZE).clamp(0.8, 1.2);
     egui::Frame::new()
         .fill(pal.code_bg)
         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -457,11 +469,11 @@ fn code_block(ui: &mut Ui, pal: &Palette, lang: &str, code: &str, id: &str) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !lang.trim().is_empty() {
-                ui.label(RichText::new(lang.trim()).size(11.0).color(pal.muted));
+                ui.label(RichText::new(lang.trim()).size(11.0 * scale).color(pal.muted));
                 ui.add_space(3.0);
             }
             ScrollArea::horizontal().id_salt(("markdown-code", id)).auto_shrink([false, true]).show(ui, |ui| {
-                let job = crate::syntax::highlight(code_language_path(lang), code.trim_end_matches('\n'), &code_font(), pal);
+                let job = crate::syntax::highlight(code_language_path(lang), code.trim_end_matches('\n'), &code_font(12.2 * scale), pal);
                 ui.add(Label::new(job).selectable(true));
             });
         });
@@ -481,7 +493,7 @@ fn is_table_separator(line: &str) -> bool {
         })
 }
 
-fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str, ctx: &mut LinkCtx<'_>) {
+fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str, ctx: &mut LinkCtx<'_>, body_size: f32) {
     if rows.is_empty() {
         return;
     }
@@ -489,15 +501,17 @@ fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str, ctx: &mut L
     if columns == 0 {
         return;
     }
+    let scale = (body_size / BODY_SIZE).clamp(0.8, 1.2);
+    let cell_size = 12.2 * scale;
     ScrollArea::horizontal().id_salt(("markdown-table", id)).auto_shrink([false, true]).show(ui, |ui| {
         Grid::new(("markdown-grid", id)).striped(true).spacing([18.0, 7.0]).show(ui, |ui| {
             for (row_index, row) in rows.iter().enumerate() {
                 for column in 0..columns {
                     let value = row.get(column).map(String::as_str).unwrap_or("");
                     if row_index == 0 {
-                        ui.add(Label::new(RichText::new(value).size(12.2).color(pal.text).strong()).selectable(true));
+                        ui.add(Label::new(RichText::new(value).size(cell_size).color(pal.text).strong()).selectable(true));
                     } else {
-                        let (mut job, spans) = inline_job_links(value, FontId::proportional(12.2), pal, ctx.resolver);
+                        let (mut job, spans) = inline_job_links_sized(value, FontId::proportional(cell_size), pal, ctx.resolver, cell_size * INLINE_CODE_RATIO);
                         job.wrap.max_width = 230.0;
                         link_label(ui, job, &spans, ctx);
                     }
@@ -536,7 +550,13 @@ fn list_parts(line: &str) -> Option<(usize, String, String)> {
 /// Render assistant Markdown into `ui` using the active palette (no clickable file links;
 /// used by the Help window and other plain Markdown surfaces).
 pub fn draw(ui: &mut Ui, pal: &Palette, text: &str) {
-    draw_with_links(ui, pal, text, None, &mut |_: FileLink| {}, None);
+    draw_with_links_sized(ui, pal, text, None, &mut |_: FileLink| {}, None, BODY_SIZE);
+}
+
+/// Compact-size variant of [`draw`] for embedded previews (tool cards). `body_size` scales
+/// headings, lists, quotes, tables and code blocks proportionally.
+pub fn draw_sized(ui: &mut Ui, pal: &Palette, text: &str, body_size: f32) {
+    draw_with_links_sized(ui, pal, text, None, &mut |_: FileLink| {}, None, body_size);
 }
 
 /// Render assistant Markdown where inline code spans and Markdown links that resolve to
@@ -552,11 +572,24 @@ pub fn draw_with_links(
     on_open: &mut dyn FnMut(FileLink),
     rects: Option<&mut Vec<(FileLink, Rect)>>,
 ) {
-    let mut ctx = LinkCtx { resolver, on_open, rects };
-    draw_markdown(ui, pal, text, &mut ctx);
+    draw_with_links_sized(ui, pal, text, resolver, on_open, rects, BODY_SIZE);
 }
 
-fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>) {
+/// [`draw_with_links`] with an explicit body font size (compact embedded previews).
+pub fn draw_with_links_sized(
+    ui: &mut Ui,
+    pal: &Palette,
+    text: &str,
+    resolver: Option<&FileLinkResolver>,
+    on_open: &mut dyn FnMut(FileLink),
+    rects: Option<&mut Vec<(FileLink, Rect)>>,
+    body_size: f32,
+) {
+    let mut ctx = LinkCtx { resolver, on_open, rects };
+    draw_markdown(ui, pal, text, &mut ctx, body_size.clamp(10.0, 20.0));
+}
+
+fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>, body_size: f32) {
     let lines: Vec<&str> = text.split('\n').collect();
     let id = stable_id(text);
     let mut index = 0usize;
@@ -567,7 +600,7 @@ fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>) 
         let trimmed = line.trim();
 
         if trimmed.starts_with("```") {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
             paragraph_lines.clear();
             let language = trimmed.trim_start_matches('`').trim().to_string();
             index += 1;
@@ -579,12 +612,12 @@ fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>) 
             if index < lines.len() {
                 index += 1;
             }
-            code_block(ui, pal, &language, &code_lines.join("\n"), &format!("{id}-{index}"));
+            code_block(ui, pal, &language, &code_lines.join("\n"), &format!("{id}-{index}"), body_size);
             continue;
         }
 
         if trimmed.is_empty() {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
             paragraph_lines.clear();
             index += 1;
             continue;
@@ -592,36 +625,36 @@ fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>) 
 
         let heading_level = trimmed.chars().take_while(|ch| *ch == '#').count();
         if (1..=6).contains(&heading_level) && trimmed.chars().nth(heading_level) == Some(' ') {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
             paragraph_lines.clear();
-            heading(ui, pal, heading_level, trimmed.trim_start_matches('#').trim());
+            heading(ui, pal, heading_level, trimmed.trim_start_matches('#').trim(), body_size);
             index += 1;
             continue;
         }
 
         if let Some(item) = list_parts(line) {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
             paragraph_lines.clear();
             let (indent, marker, item_text) = item;
-            list_item(ui, pal, &marker, &item_text, indent, ctx);
+            list_item(ui, pal, &marker, &item_text, indent, ctx, body_size);
             index += 1;
             continue;
         }
 
         if trimmed.starts_with('>') {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
             paragraph_lines.clear();
             let mut quoted = Vec::new();
             while index < lines.len() && lines[index].trim_start().starts_with('>') {
                 quoted.push(lines[index].trim_start().trim_start_matches('>').trim_start().to_string());
                 index += 1;
             }
-            quote(ui, pal, &quoted, ctx);
+            quote(ui, pal, &quoted, ctx, body_size);
             continue;
         }
 
         if index + 1 < lines.len() && line.contains('|') && is_table_separator(lines[index + 1]) {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
             paragraph_lines.clear();
             let mut rows = vec![split_table_row(line)];
             index += 2;
@@ -629,12 +662,12 @@ fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>) 
                 rows.push(split_table_row(lines[index]));
                 index += 1;
             }
-            table(ui, pal, &rows, &format!("{id}-{index}"), ctx);
+            table(ui, pal, &rows, &format!("{id}-{index}"), ctx, body_size);
             continue;
         }
 
         if matches!(trimmed, "---" | "***" | "___") {
-            paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
             paragraph_lines.clear();
             ui.separator();
             ui.add_space(5.0);
@@ -645,7 +678,7 @@ fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>) 
         paragraph_lines.push(line.to_string());
         index += 1;
     }
-    paragraph(ui, pal, &paragraph_lines, BODY_SIZE, ctx);
+    paragraph(ui, pal, &paragraph_lines, body_size, ctx);
 }
 
 #[cfg(test)]
@@ -804,5 +837,34 @@ mod tests {
         });
         assert!(checked, "headless layout pass ran");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn scaled_inline_code_uses_the_requested_code_size() {
+        let pal = ThemeId::Light.palette();
+        let (job, _) = inline_job_links_sized("use `x` here", FontId::proportional(12.0), pal, None, 11.0);
+        let code = job.sections.iter().find(|s| &job.text[s.byte_range.clone()] == "x").expect("inline code section");
+        assert_eq!(code.format.font_id.size, 11.0);
+        // Default wrapper keeps the legacy 12.5 px inline-code size.
+        let (default_job, _) = inline_job_links("use `x` here", FontId::proportional(BODY_SIZE), pal, None);
+        let default_code = default_job.sections.iter().find(|s| &default_job.text[s.byte_range.clone()] == "x").unwrap();
+        assert_eq!(default_code.format.font_id.size, 12.5);
+    }
+
+    #[test]
+    fn sized_draw_renders_markdown_headlessly_without_panicking() {
+        let pal = ThemeId::Light.palette();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 800.0))), ..Default::default() };
+        let mut rendered_h = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(500.0);
+                let top = ui.cursor().top();
+                draw_sized(ui, pal, "# Title\n\n- **bold** item\n- second\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```", 12.0);
+                rendered_h = ui.cursor().top() - top;
+            });
+        });
+        assert!(rendered_h > 40.0, "compact Markdown rendered content (height {rendered_h})");
     }
 }

@@ -18,6 +18,7 @@ tea-host = { path = "../tea-host" }
 tea-office = { path = "../tea-office" }
 tea-workspace = { path = "../tea-workspace" }
 tea-dap = { path = "../tea-dap" }
+tea-agents = { path = "../tea-agents" }
 raw-window-handle = "0.6"
 tokio.workspace = true
 # Image attachments: read screenshots/images from the clipboard and encode/decode PNG.

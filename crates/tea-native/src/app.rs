@@ -23,8 +23,8 @@ use crate::settings::{self, UiSettings};
 use crate::state::{ChatState, Connection};
 use crate::theme::{Palette, ThemeId};
 
-/// The six views of the left sidebar, picked from the activity rail at the far left
-/// (icon strip: Skills · Plugins · Files · Source Control · Items · Memory).
+/// The views of the left sidebar, picked from the activity rail at the far left
+/// (icon strip: Skills · Plugins · Files · Source Control · Items · Memory · Chats).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LeftView {
     #[default]
@@ -34,6 +34,10 @@ pub enum LeftView {
     SourceControl,
     Items,
     Memory,
+    /// Full-sidebar chat history + New chat manager (the dedicated Chats rail icon).
+    Chats,
+    /// Multi-agent fleet (Tea / Claude Code / Codex sessions) + detail view.
+    Agents,
 }
 
 impl LeftView {
@@ -45,6 +49,8 @@ impl LeftView {
             LeftView::SourceControl => "source_control",
             LeftView::Items => "items",
             LeftView::Memory => "memory",
+            LeftView::Chats => "chats",
+            LeftView::Agents => "agents",
         }
     }
     /// Parse a persisted view key. The old `"changes"` value (round ≤ 30) maps to the
@@ -56,6 +62,8 @@ impl LeftView {
             "changes" | "source_control" => LeftView::SourceControl,
             "items" => LeftView::Items,
             "memory" => LeftView::Memory,
+            "chats" => LeftView::Chats,
+            "agents" => LeftView::Agents,
             _ => LeftView::Skills,
         }
     }
@@ -67,6 +75,8 @@ impl LeftView {
             LeftView::SourceControl => "Source Control",
             LeftView::Items => "Items",
             LeftView::Memory => "Memory",
+            LeftView::Chats => "Chats",
+            LeftView::Agents => "Agents",
         }
     }
 }
@@ -99,7 +109,9 @@ impl Dialog {
             Dialog::HostStatus => "Host, balance & session",
             Dialog::Problems => "Problems",
             Dialog::EventsOutput => "Events & output",
-            Dialog::Sources => "Skill & plugin repositories",
+            // The Sources dialog is scoped (skills or plugins); `ui::sources::scope_title_key`
+            // picks the actual title from `app.sources.scope`. This default is the skills title.
+            Dialog::Sources => "Skill repositories",
         }
     }
 }
@@ -147,6 +159,7 @@ pub enum SettingsPage {
     AgentSession,
     Trust,
     Host,
+    Agents,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -293,14 +306,22 @@ impl QueuedPrompt {
 }
 
 /// Connected skill / plugin repositories (sources) shown in the Sources dialog.
-#[derive(Default, Clone)]
+///
+/// Connections are scoped: the Skills view / Settings → Skills manages skill repositories
+/// (`scope == "skills"`) and the Plugins view / Settings → Plugins manages plugin
+/// repositories (`scope == "plugins"`). The dialog only ever lists, connects, refreshes
+/// and removes records of its current scope.
+#[derive(Clone)]
 pub struct SourcesState {
+    /// Repository scope the dialog currently shows: `skills` or `plugins`
+    /// (`tea_workspace::sources::SCOPE_SKILLS` / `SCOPE_PLUGINS`). Normalize with `scope_id`.
+    pub scope: String,
     pub loaded: bool,
     pub loading: bool,
     pub error: Option<String>,
-    /// Connected sources (`SourceRecord` JSON).
+    /// Connected sources of the current scope (`SourceRecord` JSON).
     pub list: Vec<Value>,
-    /// Built-in presets with their connected flag (`PresetInfo` JSON).
+    /// Built-in presets of the current scope with their connected flag (`PresetInfo` JSON).
     pub presets: Vec<Value>,
     /// Free-form repository URL or local folder input (one target per line).
     pub add_input: String,
@@ -312,6 +333,31 @@ pub struct SourcesState {
     /// `select-all`, `connect-selected`, `preset-select:<id>`, `preset-connect:<id>`).
     /// Used by the headless UI tests to click the batch-connect controls.
     pub action_rects: HashMap<String, egui::Rect>,
+}
+
+impl Default for SourcesState {
+    fn default() -> Self {
+        Self {
+            scope: tea_workspace::sources::SCOPE_SKILLS.to_string(),
+            loaded: false,
+            loading: false,
+            error: None,
+            list: Vec::new(),
+            presets: Vec::new(),
+            add_input: String::new(),
+            selected: std::collections::BTreeSet::new(),
+            in_flight: Vec::new(),
+            action_rects: HashMap::new(),
+        }
+    }
+}
+
+impl SourcesState {
+    /// Canonical scope (`skills` / `plugins`) of the dialog; unknown/empty values fall back
+    /// to the skills scope (the default).
+    pub fn scope_id(&self) -> &'static str {
+        tea_workspace::sources::normalize_scope(&self.scope).unwrap_or(tea_workspace::sources::SCOPE_SKILLS)
+    }
 }
 
 #[derive(Clone)]
@@ -423,6 +469,9 @@ pub struct SessionMenu {
     pub last_seq: u64,
     pub x: f32,
     pub y: f32,
+    /// egui time when the menu was opened; the overlay must not treat the click that
+    /// opened it as an outside-click that immediately dismisses it.
+    pub opened_at: f64,
 }
 
 /// Continuation for a pending RPC response, keyed by request id (`c1`, `c2`, …).
@@ -575,7 +624,23 @@ pub struct NativeApp {
     pub plugins_search_rect: Option<egui::Rect>,
     pub plugins_list_rect: Option<egui::Rect>,
     pub plugins_scroll_offset: f32,
+    /// Screen rect of the "Skill repositories" / "Plugin repositories" toolbar entry inside
+    /// the Skills / Plugins views, keyed by scope (`"skills"` / `"plugins"`), recorded for
+    /// the headless UI tests to click it.
+    pub sources_entry_rects: HashMap<String, egui::Rect>,
+    /// Screen rects recorded by the full-sidebar Chats view (New chat button + history list),
+    /// used by the headless UI tests to click them without hard-coded coordinates.
+    pub chats_new_rect: Option<egui::Rect>,
+    pub chats_list_rect: Option<egui::Rect>,
+    /// Visible session row rects and their trailing "…" action rects in the Chats view
+    /// (`(session id, rect)`), recorded for headless tests.
+    pub chats_row_rects: Vec<(String, egui::Rect)>,
+    pub chats_more_rects: Vec<(String, egui::Rect)>,
     pub dialog_tab: ActivityTab,
+    /// Window id to raise in `overlays::draw` on the next pass. Lets open paths that have no
+    /// `egui::Context` at hand (e.g. `close_tab` on a dirty tab) still bring an already-open
+    /// floating window back to the front.
+    pub pending_window_raise: Option<&'static str>,
     pub settings_open: bool,
     /// Whether the settings sheet was the front-most window just before the current pointer
     /// press (captured at frame start, before the click on the main UI raises the main
@@ -644,6 +709,10 @@ pub struct NativeApp {
     pub task_item_id: Option<String>,
     pub model_popup: bool,
     pub ws_popup: bool,
+    /// True while the native OS folder picker spawned by `pick_workspace_folder` is open.
+    /// Single-instance guard: re-triggering workspace selection raises the existing dialog
+    /// instead of spawning a duplicate; cleared when `UiMsg::FolderPicked` arrives.
+    pub folder_picker_open: bool,
     pub ws_path_input: String,
     pub ctx_popup: bool,
     pub composer_focus: bool,
@@ -746,7 +815,23 @@ pub struct NativeApp {
     pub persisted_approvals_loading: bool,
     pub persisted_approvals_error: Option<String>,
     pub approval_clear_confirm: bool,
+    // multi-agent hub (Agents view)
+    pub agents: crate::agents::AgentsState,
+    pub agents_bridge: Option<crate::agents::AgentsBridge>,
+    #[cfg(test)]
+    pub agent_cmd_log: Vec<tea_agents::types::HubCommand>,
     // misc
+}
+
+/// Single-instance guard for the native folder picker. Returns `true` when the caller may
+/// spawn a new picker (flipping the flag on); `false` when one is already open and the
+/// existing dialog should be raised instead.
+fn begin_folder_picker(open: &mut bool) -> bool {
+    if *open {
+        return false;
+    }
+    *open = true;
+    true
 }
 
 impl NativeApp {
@@ -760,6 +845,17 @@ impl NativeApp {
         crate::fonts::install(ctx);
         let cfg_dir = settings::config_dir();
         let mut settings = UiSettings::load(&cfg_dir);
+        // Make sure the Tea home has a visible `skills/` directory right after launch and
+        // mirror skills installed by other agents (Claude Code / Codex / DeepSeek) into it
+        // as Tea-managed copies for unified file-level management (sources stay untouched).
+        let _ = tea_workspace::skills::ensure_global_dir(&cfg_dir);
+        if !cfg!(test) {
+            if let Some(home) = tea_workspace::home_dir() {
+                let root =
+                    if settings.last_workspace.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(&settings.last_workspace) };
+                let _ = tea_workspace::skills::sync_external_skills(&root, &cfg_dir, &home);
+            }
+        }
         // Layout migration (round 31): the right sidebar is gone (old `right_open` /
         // `right_w` keys are ignored by serde). Bump the layout generation once; the old
         // `left_view` string `"changes"` is mapped to Source Control by `LeftView::from_key`.
@@ -790,7 +886,13 @@ impl NativeApp {
             plugins_search_rect: None,
             plugins_list_rect: None,
             plugins_scroll_offset: 0.0,
+            sources_entry_rects: HashMap::new(),
+            chats_new_rect: None,
+            chats_list_rect: None,
+            chats_row_rects: Vec::new(),
+            chats_more_rects: Vec::new(),
             dialog_tab: ActivityTab::Problems,
+            pending_window_raise: None,
             settings_open: false,
             settings_front_on_press: false,
             settings_window_pos: None,
@@ -826,6 +928,7 @@ impl NativeApp {
             task_item_id: None,
             model_popup: false,
             ws_popup: false,
+            folder_picker_open: false,
             ws_path_input: settings.last_workspace.clone(),
             ctx_popup: false,
             composer_focus: false,
@@ -898,6 +1001,10 @@ impl NativeApp {
             persisted_approvals_loading: false,
             persisted_approvals_error: None,
             approval_clear_confirm: false,
+            agents: crate::agents::AgentsState::new(),
+            agents_bridge: None,
+            #[cfg(test)]
+            agent_cmd_log: Vec::new(),
             state: ChatState::new(),
             tx,
             rx,
@@ -933,6 +1040,7 @@ impl NativeApp {
             LeftView::Plugins => app.load_plugins(ctx),
             LeftView::Files => app.refresh_explorer(),
             LeftView::Memory => app.load_memory(),
+            LeftView::Chats => app.refresh_sessions(ctx),
             _ => {}
         }
         app.apply_shot_state(ctx);
@@ -969,6 +1077,7 @@ impl NativeApp {
                         "agent" => SettingsPage::AgentSession,
                         "trust" => SettingsPage::Trust,
                         "host" => SettingsPage::Host,
+                        "agents" => SettingsPage::Agents,
                         _ => SettingsPage::Appearance,
                     };
                     self.refresh_trust();
@@ -985,8 +1094,7 @@ impl NativeApp {
                         "output" => (Dialog::EventsOutput, ActivityTab::Output),
                         _ => (Dialog::Problems, ActivityTab::Problems),
                     };
-                    self.dialog = Some(dlg);
-                    self.dialog_tab = tab;
+                    self.open_dialog(ctx, dlg, tab);
                     if matches!(dlg, Dialog::Trust) {
                         self.refresh_trust();
                         self.refresh_persisted_approvals();
@@ -1054,6 +1162,76 @@ impl NativeApp {
         }
     }
 
+    // ------------------------------------------------------------------ floating windows (single instance)
+
+    /// Open one of the small floating dialogs, or raise the existing window when the same
+    /// dialog is already open. `NativeApp::dialog` holds a single slot, so opening a
+    /// different dialog replaces it; re-triggering the open one keeps its current activity
+    /// tab and body state and just moves it back to the front. Like the title-bar menu
+    /// entries, opening a dialog closes the composer popovers and the embedded settings
+    /// sheet.
+    pub fn open_dialog(&mut self, ctx: &egui::Context, dlg: Dialog, tab: ActivityTab) {
+        self.settings_open = false;
+        self.model_popup = false;
+        self.ws_popup = false;
+        self.ctx_popup = false;
+        if self.dialog != Some(dlg) {
+            self.dialog = Some(dlg);
+            self.dialog_tab = tab;
+        }
+        crate::ui::overlays::raise_window(ctx, crate::ui::overlays::dialog_window_id(dlg));
+    }
+
+    /// Open or raise the Fork/Rewind dialog. Re-triggering it for the same session and
+    /// mode keeps the event number already typed; another session/mode replaces the draft.
+    pub fn open_branch_dialog(&mut self, ctx: &egui::Context, draft: BranchDraft) {
+        let same = self.branch_dialog.as_ref().map(|d| d.session == draft.session && d.mode == draft.mode).unwrap_or(false);
+        if !same {
+            self.branch_dialog = Some(draft);
+        }
+        crate::ui::overlays::raise_window(ctx, "branch");
+    }
+
+    /// Open or raise the Item editor. Re-triggering the same target (same editing id, or
+    /// New item again) keeps the in-progress draft; editing another item replaces it.
+    pub fn open_item_modal(&mut self, ctx: &egui::Context, draft: ItemDraft) {
+        let same = self.item_modal.as_ref().map(|d| d.editing_id == draft.editing_id).unwrap_or(false);
+        if !same {
+            self.item_modal = Some(draft);
+        }
+        crate::ui::overlays::raise_window(ctx, "item");
+    }
+
+    /// Open the blank New-item editor, or raise the existing one without discarding what
+    /// was already typed into it.
+    pub fn open_new_item(&mut self, ctx: &egui::Context) {
+        self.open_item_modal(ctx, ItemDraft { editing_id: None, title: String::new(), goal: String::new(), brief: String::new(), project: String::new() });
+    }
+
+    /// Open or raise the task steering dialog. Re-triggering it for the same task keeps
+    /// the typed instruction; another task replaces the draft.
+    pub fn open_task_steer(&mut self, ctx: &egui::Context, task_id: String) {
+        let same = self.task_steer.as_ref().map(|(id, _)| id == &task_id).unwrap_or(false);
+        if !same {
+            self.task_steer = Some((task_id, String::new()));
+        }
+        crate::ui::overlays::raise_window(ctx, "task-steer");
+    }
+
+    /// Open the single shared skill/plugin detail window and raise it. Skills and plugins
+    /// share the window, so opening one kind clears the other kind's stale detail (otherwise
+    /// the skill would keep winning in `draw_catalog_detail` and hide the clicked plugin).
+    pub fn open_catalog_detail(&mut self, ctx: &egui::Context, item: Value, is_plugin: bool) {
+        if is_plugin {
+            self.skills.detail = None;
+            self.plugins.detail = Some(item);
+        } else {
+            self.plugins.detail = None;
+            self.skills.detail = Some(item);
+        }
+        crate::ui::overlays::raise_window(ctx, "catalog-detail");
+    }
+
     // ------------------------------------------------------------------ workspace
 
     pub fn open_workspace(&mut self, path: &str, ctx: &egui::Context) {
@@ -1072,7 +1250,21 @@ impl NativeApp {
     /// Open the system folder picker on a background thread (the dialog is modal and
     /// blocking); the chosen folder comes back as `UiMsg::FolderPicked` and opens as the
     /// workspace.
-    pub fn pick_workspace_folder(&mut self) {
+    ///
+    /// Only one native picker may be open at a time: a second trigger while the picker is
+    /// still open raises that existing dialog (Windows) instead of spawning a duplicate
+    /// window. Returns `true` when a new picker was spawned, `false` when the existing one
+    /// was focused (or nothing new was opened).
+    pub fn pick_workspace_folder(&mut self) -> bool {
+        // Single-instance guard: never spawn a second native folder picker.
+        if !begin_folder_picker(&mut self.folder_picker_open) {
+            crate::folder_picker::focus_folder_dialog();
+            self.ws_popup = false;
+            return false;
+        }
+        // The workspace popup closes as soon as the native dialog opens so it does not
+        // linger behind/after the picker (it is reopened only by an explicit chip click).
+        self.ws_popup = false;
         let initial = if !self.state.workspace.is_empty() {
             Some(PathBuf::from(self.state.workspace.clone()))
         } else if !self.ws_path_input.trim().is_empty() {
@@ -1085,6 +1277,7 @@ impl NativeApp {
             let picked = crate::folder_picker::pick_folder(initial.as_deref());
             let _ = tx.send(UiMsg::FolderPicked(picked.map(|p| p.to_string_lossy().to_string())));
         });
+        true
     }
 
     pub fn set_workspace(&mut self, root: String, ctx: &egui::Context) {
@@ -1259,6 +1452,7 @@ impl NativeApp {
     }
 
     pub fn set_active_tab(&mut self, id: &str) {
+        self.agents.selected = None;
         self.active_tab = id.to_string();
         // In split mode the file tabs in the top bar act as the right-pane selector.
         if self.file_mode_split() {
@@ -1272,6 +1466,7 @@ impl NativeApp {
     }
 
     pub fn open_file(&mut self, path: &str) {
+        self.agents.selected = None;
         let id = format!("file:{path}");
         if self.tabs.iter().any(|t| t.id == id) {
             self.active_tab = id.clone();
@@ -1378,7 +1573,13 @@ impl NativeApp {
             self.files.get(p).filter(|b| b.dirty && !b.truncated && b.office.is_none()).map(|_| p.clone())
         });
         if let Some(path) = dirty {
-            self.close_confirm = Some(CloseConfirm { intent: CloseIntent::Tab(id.to_string()), paths: vec![path] });
+            // One confirmation window: while another confirmation is open it is raised as-is
+            // instead of being overwritten; otherwise open it for this tab.
+            if self.close_confirm.is_none() {
+                self.close_confirm = Some(CloseConfirm { intent: CloseIntent::Tab(id.to_string()), paths: vec![path] });
+            }
+            // `close_tab` has no egui context; `overlays::draw` raises this window next pass.
+            self.pending_window_raise = Some("close-confirm");
             return;
         }
         self.force_close_tab(id);
@@ -1418,7 +1619,9 @@ impl NativeApp {
         if dirty.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            self.close_confirm = Some(CloseConfirm { intent: CloseIntent::App, paths: dirty });
+            if self.close_confirm.is_none() {
+                self.close_confirm = Some(CloseConfirm { intent: CloseIntent::App, paths: dirty });
+            }
             crate::ui::overlays::raise_window(ctx, "close-confirm");
         }
     }
@@ -1843,6 +2046,7 @@ impl NativeApp {
     // ------------------------------------------------------------------ session control
 
     pub fn start_session(&mut self, resume: Option<String>, ctx: &egui::Context) {
+        self.agents.selected = None;
         // Clicking the chat that is already on screen must never cancel or restart a
         // running / starting conversation: treat it as a no-op.
         let active_sid = self.state.session_id.clone();
@@ -2308,6 +2512,7 @@ impl NativeApp {
     /// detached into the background (never cancelled): it stays reachable in the
     /// chat list with its turn continuing / its final result.
     pub fn new_chat(&mut self) {
+        self.agents.selected = None;
         if self.pending_rpc_start.is_some() {
             // The previous sidecar is already shutting down for a same-session
             // restart; drop the pending restart so it does not respawn on exit.
@@ -2889,10 +3094,15 @@ impl NativeApp {
                 let _ = success;
             }
             UiMsg::Cli(c) => self.handle_cli(c, ctx),
+            UiMsg::Agents(msg) => self.handle_agents_msg(msg),
             UiMsg::FolderPicked(path) => {
+                // The picker thread finished (folder chosen or cancelled): release the
+                // single-instance guard before acting on the result, and keep the workspace
+                // popup closed in both cases (cancelling must not leave it dangling).
+                self.folder_picker_open = false;
+                self.ws_popup = false;
                 if let Some(p) = path {
                     self.open_workspace(&p, ctx);
-                    self.ws_popup = false;
                 }
                 ctx.request_repaint();
             }
@@ -3456,11 +3666,15 @@ impl NativeApp {
                     Err(e) => self.plugins.error = Some(e),
                 }
             }
-            CliResult::SourcesList(res) => {
-                self.sources.loading = false;
-                self.sources.loaded = true;
-                match res {
-                    Ok(v) => {
+            CliResult::SourcesList(res) => match res {
+                Ok(v) => {
+                    // Drop a stale response for a scope the dialog no longer shows (the user
+                    // switched Skills ↔ Plugins repositories while the worker was running);
+                    // the newer load for the active scope clears `loading`.
+                    let scope = v.get("scope").and_then(|x| x.as_str()).unwrap_or("");
+                    if scope == self.sources.scope_id() {
+                        self.sources.loading = false;
+                        self.sources.loaded = true;
                         self.sources.list = v.get("sources").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         self.sources.presets = v.get("presets").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         // Selection only keeps preset ids that still exist and are not connected.
@@ -3475,9 +3689,13 @@ impl NativeApp {
                             .collect();
                         self.sources.selected.retain(|id| unconnected.contains(id));
                     }
-                    Err(e) => self.sources.error = Some(e),
                 }
-            }
+                Err(e) => {
+                    self.sources.loading = false;
+                    self.sources.loaded = true;
+                    self.sources.error = Some(e);
+                }
+            },
             CliResult::SourcesProgress { index, target, started, ok, error } => {
                 // `index`/`ok` are part of the progress payload (kept for future per-row state).
                 let _ = (index, ok);
@@ -3519,7 +3737,10 @@ impl NativeApp {
                         } else {
                             self.state.toast("error", t("No repository could be connected"));
                         }
-                        if ok > 0 {
+                        // Clear the input only when the dialog still shows the scope the batch
+                        // was connected into (the user may have switched scopes meanwhile).
+                        let same_scope = v.get("scope").and_then(|x| x.as_str()).map(|s| s == self.sources.scope_id()).unwrap_or(true);
+                        if ok > 0 && same_scope {
                             self.sources.add_input.clear();
                         }
                         // Keep the per-item failure lines visible across the list refresh.
@@ -3811,8 +4032,15 @@ impl NativeApp {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
+            let _ = tea_workspace::skills::ensure_global_dir(&cfg);
+            let home = tea_workspace::home_dir();
+            if !cfg!(test) {
+                if let Some(home) = home.as_deref() {
+                    let _ = tea_workspace::skills::sync_external_skills(&root, &cfg, home);
+                }
+            }
             let list = tea_workspace::skills::list_installed(&root, &cfg);
-            let results = tea_workspace::skills::search_all(&root, &cfg, "", tea_workspace::home_dir().as_deref());
+            let results = tea_workspace::skills::search_all(&root, &cfg, "", home.as_deref());
             CliResult::SkillsList(serde_json::to_value(json!({"skills": list, "results": results})).map_err(|e| e.to_string()))
         });
     }
@@ -3877,24 +4105,55 @@ impl NativeApp {
 
     // ------------------------------------------------------------------ skill / plugin repositories
 
+    /// Open the repository dialog scoped to `scope` (`skills` or `plugins`) and raise it.
+    /// Skills and Plugins manage their repositories independently: switching scope clears
+    /// the scope-specific dialog state (list, presets, selection and the in-progress input)
+    /// and reloads; re-opening the same scope keeps any typed input. The settings window
+    /// (embedded sheet or its own OS window) stays open behind the dialog; on desktop the
+    /// raise is queued for the main viewport by `raise_window`.
+    pub fn open_sources(&mut self, scope: &str, ctx: &egui::Context) {
+        let scope = tea_workspace::sources::normalize_scope(scope).unwrap_or(tea_workspace::sources::SCOPE_SKILLS);
+        let switched = self.sources.scope_id() != scope;
+        self.sources.scope = scope.to_string();
+        if switched {
+            self.sources.loaded = false;
+            self.sources.list.clear();
+            self.sources.presets.clear();
+            self.sources.add_input.clear();
+        }
+        self.sources.selected.clear();
+        self.sources.error = None;
+        // Close the composer popovers like `open_dialog` does; the single dialog slot is
+        // replaced so opening the other scope switches the open dialog in place.
+        self.model_popup = false;
+        self.ws_popup = false;
+        self.ctx_popup = false;
+        self.dialog = Some(Dialog::Sources);
+        self.load_sources(ctx);
+        crate::ui::overlays::raise_window(ctx, crate::ui::overlays::dialog_window_id(Dialog::Sources));
+    }
+
+    /// Load the connected repositories and presets of the dialog's current scope.
     pub fn load_sources(&mut self, ctx: &egui::Context) {
         let cfg = tea_workspace::config_dir();
+        let scope = self.sources.scope_id();
         self.sources.loading = true;
         self.sources.error = None;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
-            let list = tea_workspace::sources::list_sources(&cfg);
-            let presets = tea_workspace::sources::presets(&cfg);
-            let v = serde_json::to_value(json!({"sources": list, "presets": presets})).map_err(|e| e.to_string());
+            let list = tea_workspace::sources::list_sources_scoped(&cfg, scope);
+            let presets = tea_workspace::sources::presets_scoped(&cfg, scope);
+            let v = serde_json::to_value(json!({"scope": scope, "sources": list, "presets": presets})).map_err(|e| e.to_string());
             CliResult::SourcesList(v)
         });
     }
 
-    /// Connect one or more repositories (URL / owner/repo / preset id / local folder) as a
-    /// batch. Runs in the background because remote sources are fetched with git; per-item
-    /// progress streams back as `CliResult::SourcesProgress` and the summary as
-    /// `CliResult::SourcesBatchDone`.
+    /// Connect one or more repositories (GitHub URL / owner/repo / preset id / local folder)
+    /// as a batch into the dialog's current scope (`skills` or `plugins`). Remote URLs are
+    /// stored immediately (no clone / whole-repo download); local folders are scanned in
+    /// place. Per-item progress streams back as `CliResult::SourcesProgress` and the
+    /// summary as `CliResult::SourcesBatchDone`.
     pub fn add_sources(&mut self, targets: Vec<String>, ctx: &egui::Context) {
         let mut clean: Vec<String> = Vec::new();
         for target in targets {
@@ -3908,6 +4167,7 @@ impl NativeApp {
             return;
         }
         let cfg = tea_workspace::config_dir();
+        let scope = self.sources.scope_id();
         let total = clean.len();
         self.sources.loading = true;
         self.sources.error = None;
@@ -3931,7 +4191,7 @@ impl NativeApp {
                 let _ = events_tx.send(msg);
                 events_ctx.request_repaint();
             };
-            let results = tea_workspace::sources::add_sources(&cfg, &clean, None, &on_event);
+            let results = tea_workspace::sources::add_sources_scoped(&cfg, &clean, None, scope, &on_event);
             let mut ok = 0usize;
             let mut failed = 0usize;
             for r in &results {
@@ -3941,38 +4201,45 @@ impl NativeApp {
                     failed += 1;
                 }
             }
-            let payload = json!({"ok": ok, "failed": failed, "total": total});
+            let payload = json!({"ok": ok, "failed": failed, "total": total, "scope": scope});
             CliResult::SourcesBatchDone(serde_json::to_value(payload).map_err(|e| e.to_string()))
         });
     }
 
-    /// Connect a single repository (URL / owner/repo / preset id / local folder); thin
-    /// wrapper around `add_sources` (kept for callers/tests that connect one target).
+    /// Connect a single repository (GitHub URL / owner/repo / preset id / local folder) into
+    /// the dialog's current scope; thin wrapper around `add_sources` (kept for callers/tests
+    /// that connect one target).
     #[allow(dead_code)]
     pub fn add_source(&mut self, target: &str, ctx: &egui::Context) {
         self.add_sources(vec![target.to_string()], ctx);
     }
 
+    /// Disconnect a repository of the dialog's current scope. Only that scope's record is
+    /// removed (the same URL connected in the other scope stays); local folders are untouched.
     pub fn remove_source(&mut self, id: &str, ctx: &egui::Context) {
         let cfg = tea_workspace::config_dir();
+        let scope = self.sources.scope_id();
         let id = id.to_string();
         self.sources.loading = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
-            let res = tea_workspace::sources::remove_source(&cfg, &id).map(|_| json!({}));
+            let res = tea_workspace::sources::remove_source_scoped(&cfg, scope, &id).map(|_| json!({}));
             CliResult::SourcesChanged { verb: t("Repository removed").to_string(), result: res.map_err(|e| e.to_string()) }
         });
     }
 
+    /// Refresh one repository of the dialog's current scope: remote repositories refetch
+    /// only their small metadata catalog (no clone / download); local folders are rescanned.
     pub fn refresh_source(&mut self, id: &str, ctx: &egui::Context) {
         let cfg = tea_workspace::config_dir();
+        let scope = self.sources.scope_id();
         let id = id.to_string();
         self.sources.loading = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
-            let res = tea_workspace::sources::refresh_source(&cfg, &id).map(|rec| json!({"source": rec}));
+            let res = tea_workspace::sources::refresh_source_scoped(&cfg, scope, &id).map(|rec| json!({"source": rec}));
             CliResult::SourcesChanged { verb: t("Repository refreshed").to_string(), result: res.map_err(|e| e.to_string()) }
         });
     }
@@ -4559,10 +4826,25 @@ mod round31_tests {
     use super::*;
 
     #[test]
+    fn folder_picker_guard_allows_only_one_open_dialog() {
+        let mut open = false;
+        assert!(begin_folder_picker(&mut open), "first trigger spawns the picker");
+        assert!(open);
+        assert!(!begin_folder_picker(&mut open), "second trigger must raise the existing picker, not spawn another");
+        assert!(open, "the guard stays set until FolderPicked arrives");
+        // `UiMsg::FolderPicked` clears the flag, after which a new picker may be opened.
+        open = false;
+        assert!(begin_folder_picker(&mut open), "after the picker closed a new one can open");
+        assert!(open);
+    }
+
+    #[test]
     fn left_view_keys_round_trip_and_legacy_changes_maps_to_source_control() {
-        for v in [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory] {
+        for v in [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory, LeftView::Chats] {
             assert_eq!(LeftView::from_key(v.key()), v);
         }
+        assert_eq!(LeftView::Chats.key(), "chats");
+        assert_eq!(LeftView::Chats.label_key(), "Chats");
         assert_eq!(LeftView::SourceControl.key(), "source_control");
         assert_eq!(LeftView::from_key("changes"), LeftView::SourceControl, "round-30 persisted `changes` maps to Source Control");
         assert_eq!(LeftView::from_key(" CHANGES "), LeftView::SourceControl);

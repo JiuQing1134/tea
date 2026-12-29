@@ -224,18 +224,15 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                             if bg != Color32::TRANSPARENT {
                                 ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
                             }
+                            // Two 11/10.5 px lines on a 15 px pitch, anchored symmetrically around
+                            // the row's centre so the pair is exactly centred in the 36 px row.
+                            let cy = rect.center().y;
                             let loc = format!("{path}:{line}:{col}");
                             let loc_show = crate::ui::truncate_width(ui.painter(), &loc, FontId::proportional(11.0), rect.width() - 20.0);
-                            ui.painter().text(
-                                pos2(rect.left() + 6.0, rect.top() + 11.0),
-                                Align2::LEFT_CENTER,
-                                loc_show,
-                                FontId::proportional(11.0),
-                                pal.primary_ink,
-                            );
+                            ui.painter().text(pos2(rect.left() + 6.0, cy - 7.5), Align2::LEFT_CENTER, loc_show, FontId::proportional(11.0), pal.primary_ink);
                             let prev_show = crate::ui::truncate_width(ui.painter(), &preview, FontId::monospace(10.5), rect.width() - 20.0);
                             let prev_col = if is_sel || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 };
-                            ui.painter().text(pos2(rect.left() + 6.0, rect.top() + 26.0), Align2::LEFT_CENTER, prev_show, FontId::monospace(10.5), prev_col);
+                            ui.painter().text(pos2(rect.left() + 6.0, cy + 7.5), Align2::LEFT_CENTER, prev_show, FontId::monospace(10.5), prev_col);
                             if resp.clicked() {
                                 clicked = Some(Hit::Content { path, line, col });
                             }

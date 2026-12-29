@@ -331,13 +331,15 @@ fn open_settings(app: &mut NativeApp, ctx: &egui::Context) {
 }
 
 fn open_dialog(app: &mut NativeApp, ctx: &egui::Context, dlg: Dialog, tab: ActivityTab) {
-    app.settings_open = false;
-    app.model_popup = false;
-    app.ws_popup = false;
-    app.ctx_popup = false;
-    app.dialog_tab = tab;
-    app.dialog = Some(dlg);
-    crate::ui::overlays::raise_window(ctx, crate::ui::overlays::dialog_window_id(dlg));
+    // Shared open/raise helper: re-triggering the dialog that is already open keeps its
+    // current tab/state and just raises the existing window instead of resetting it.
+    app.open_dialog(ctx, dlg, tab);
+}
+
+/// Viewport id of the independent debug OS window drawn by `ui::update` when
+/// `NativeApp::debug_window_open` is set (must match the id used there).
+fn debug_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("tea-debug-window")
 }
 
 /// Open `url` in the system default browser.
@@ -364,10 +366,20 @@ pub fn execute(app: &mut NativeApp, action: MenuAction, ctx: &egui::Context) {
         MenuAction::NewChat => app.new_chat(),
         MenuAction::OpenWorkspace => {
             app.set_active_tab("agent");
-            app.ws_popup = true;
-            app.ws_path_input = app.state.workspace.clone();
             app.model_popup = false;
             app.ctx_popup = false;
+            app.policy_popup = false;
+            app.subagent_popup = false;
+            if app.folder_picker_open && crate::folder_picker::focus_folder_dialog() {
+                // The native folder picker is already open: bring that existing dialog to
+                // the front instead of showing a second workspace chooser.
+                app.ws_popup = false;
+            } else if !app.ws_popup {
+                // Open the workspace popup; when it is already open, re-triggering keeps the
+                // in-progress path text instead of resetting it.
+                app.ws_popup = true;
+                app.ws_path_input = app.state.workspace.clone();
+            }
         }
         MenuAction::SessionDefaults => open_dialog(app, ctx, Dialog::SessionDefaults, ActivityTab::Problems),
         MenuAction::WorkspaceTrust => {
@@ -421,7 +433,14 @@ pub fn execute(app: &mut NativeApp, action: MenuAction, ctx: &egui::Context) {
         MenuAction::DebugNext => crate::ui::debug_shortcut(app, false, false, true, false, false),
         MenuAction::DebugStepIn => crate::ui::debug_shortcut(app, false, false, false, true, false),
         MenuAction::DebugStepOut => crate::ui::debug_shortcut(app, false, false, false, false, true),
-        MenuAction::OpenDebugWindow => app.debug_window_open = true,
+        MenuAction::OpenDebugWindow => {
+            if app.debug_window_open {
+                // Already open: focus the existing OS window instead of doing nothing.
+                ctx.send_viewport_cmd_to(debug_viewport_id(), egui::ViewportCommand::Focus);
+            } else {
+                app.debug_window_open = true;
+            }
+        }
         MenuAction::OpenExternalTerminal => app.open_external_terminal(),
         MenuAction::OpenProblems => open_dialog(app, ctx, Dialog::Problems, ActivityTab::Problems),
         MenuAction::OpenEventsOutput => open_dialog(app, ctx, Dialog::EventsOutput, ActivityTab::Events),

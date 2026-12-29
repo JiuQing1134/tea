@@ -40,6 +40,8 @@ pub enum Icon {
     Chat,
     /// Speech bubble with a plus — "New chat" nav row.
     ChatNew,
+    /// Three linked nodes — the multi-agent fleet view.
+    Agents,
     Items,
     Bell,
     Trash,
@@ -252,6 +254,15 @@ fn emit(sink: &mut ShapeSink, rect: Rect, icon: Icon, color: Color32) {
             seg(sink, r, &[(3.5, 5.0), (20.5, 5.0), (20.5, 16.5), (10.0, 16.5), (5.0, 20.5), (5.5, 16.5), (3.5, 16.5)], color, w, true);
             seg(sink, r, &[(12.0, 7.5), (12.0, 14.0)], color, w, false);
             seg(sink, r, &[(8.75, 10.75), (15.25, 10.75)], color, w, false);
+        }
+        Icon::Agents => {
+            // Three linked nodes: a coordinator on top and two workers below.
+            circle(sink, r, 12.0, 6.5, 2.7, None, Some((color, w)));
+            circle(sink, r, 5.8, 17.2, 2.7, None, Some((color, w)));
+            circle(sink, r, 18.2, 17.2, 2.7, None, Some((color, w)));
+            seg(sink, r, &[(10.5, 8.9), (7.1, 14.7)], color, w, false);
+            seg(sink, r, &[(13.5, 8.9), (16.9, 14.7)], color, w, false);
+            seg(sink, r, &[(8.5, 17.2), (15.5, 17.2)], color, w, false);
         }
         Icon::Plugins => {
             seg(sink, r, &[(9.0, 3.5), (9.0, 8.0)], color, w, false);

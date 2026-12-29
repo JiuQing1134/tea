@@ -105,15 +105,21 @@ fn find_in_skill_root(root: &std::path::Path, name: &str) -> Option<(std::path::
 /// plugin skills, then skills installed by Claude Code / Codex / DeepSeek
 /// Harness on this machine (read-only external sources).
 fn lookup_skill(cwd: &std::path::Path, config_dir: &std::path::Path, name: &str) -> Option<(std::path::PathBuf, String)> {
+    let hidden = tea_context::prompt::load_hidden(config_dir);
     for root in tea_context::prompt::project_skill_roots(cwd) {
-        if let Some(hit) = find_in_skill_root(&root, name) {
-            return Some(hit);
+        if let Some((path, content)) = find_in_skill_root(&root, name) {
+            let origin = root.strip_prefix(cwd).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            let ecosystem = tea_context::prompt::project_skill_ecosystem(&origin);
+            if skill_is_hidden(&hidden.skills, &path, &content, name, ecosystem, &origin, "project") {
+                continue;
+            }
+            return Some((path, content));
         }
     }
     if let Some(hit) = find_in_skill_root(&config_dir.join("skills"), name) {
         return Some(hit);
     }
-    if let Some(hit) = find_in_plugins(config_dir, name) {
+    if let Some(hit) = find_in_plugins(config_dir, &hidden.skills, name) {
         return Some(hit);
     }
     if let Some(home) = tea_context::prompt::default_home_dir() {
@@ -128,11 +134,40 @@ fn lookup_skill(cwd: &std::path::Path, config_dir: &std::path::Path, name: &str)
     None
 }
 
+/// True when the skill at `path`/`content` was removed from Tea's catalog (hidden registry).
+/// Both the requested name and the skill's effective name (frontmatter or folder name) are
+/// checked so directory-named and frontmatter-named skills both match their registry entry.
+fn skill_is_hidden(
+    hidden: &[tea_context::prompt::HiddenEntry],
+    path: &std::path::Path,
+    content: &str,
+    requested: &str,
+    ecosystem: &str,
+    origin: &str,
+    scope: &str,
+) -> bool {
+    let dir_name = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+    let effective = frontmatter_name(content).unwrap_or_else(|| dir_name.to_string());
+    let hit = [requested, effective.as_str(), dir_name].into_iter().filter(|n| !n.is_empty()).any(|n| {
+        tea_context::prompt::hidden_contains(
+            hidden,
+            &tea_context::prompt::HiddenEntry {
+                name: n.to_string(),
+                ecosystem: ecosystem.to_string(),
+                origin: origin.to_string(),
+                path: Some(path.display().to_string()),
+                scope: scope.to_string(),
+            },
+        )
+    });
+    hit
+}
+
 /// Skills contributed by enabled plugins (mirrors
 /// `tea_context::prompt::scan_plugin_skills`): each plugin may list
 /// explicit `skills` directories in `plugin.json`, otherwise
 /// `skills/*/SKILL.md` is scanned. Disabled plugins are skipped.
-fn find_in_plugins(config_dir: &std::path::Path, name: &str) -> Option<(std::path::PathBuf, String)> {
+fn find_in_plugins(config_dir: &std::path::Path, hidden: &[tea_context::prompt::HiddenEntry], name: &str) -> Option<(std::path::PathBuf, String)> {
     let plugins_root = config_dir.join("plugins");
     let entries = std::fs::read_dir(&plugins_root).ok()?;
     let state: std::collections::BTreeMap<String, bool> =
@@ -169,12 +204,16 @@ fn find_in_plugins(config_dir: &std::path::Path, name: &str) -> Option<(std::pat
                     continue;
                 };
                 let dir_name = skill.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-                if dir_name == name || frontmatter_name(&content).as_deref() == Some(name) {
+                if (dir_name == name || frontmatter_name(&content).as_deref() == Some(name))
+                    && !skill_is_hidden(hidden, &skill, &content, name, "tea", plugin_name, "plugin")
+                {
                     return Some((skill, content));
                 }
             }
-        } else if let Some(hit) = find_in_skill_root(&dir.join("skills"), name) {
-            return Some(hit);
+        } else if let Some((path, content)) = find_in_skill_root(&dir.join("skills"), name) {
+            if !skill_is_hidden(hidden, &path, &content, name, "tea", plugin_name, "plugin") {
+                return Some((path, content));
+            }
         }
     }
     None

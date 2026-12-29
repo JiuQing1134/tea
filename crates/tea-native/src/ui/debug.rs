@@ -386,7 +386,16 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 Some(r) => (format!("! {}", r.get("error").and_then(|v| v.as_str()).unwrap_or("error")), pal.danger),
                 None => ("—".to_string(), pal.muted),
             };
-            ui.add(egui::Label::new(RichText::new(format!("{expr} {val}")).size(11.0).color(col).monospace()).wrap());
+            // Single-line row: truncate by measured width to the room left beside the 16 px
+            // remove button (full expression + value in the hover tooltip) so a long watch
+            // never wraps the text while the Close icon stays centred on the row.
+            let line = format!("{expr} {val}");
+            let max_w = (ui.available_width() - 2.0).max(40.0);
+            let show = crate::ui::truncate_width(ui.painter(), &line, FontId::monospace(11.0), max_w);
+            let resp = ui.add(egui::Label::new(RichText::new(show.clone()).size(11.0).color(col).monospace()).selectable(false));
+            if show != line {
+                resp.on_hover_text(&line);
+            }
         });
     }
     let mut add_watch = false;

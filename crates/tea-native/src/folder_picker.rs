@@ -8,6 +8,11 @@
 
 use std::path::{Path, PathBuf};
 
+/// Window caption of the Windows folder dialog. Shared by the dialog itself (`SetTitle`)
+/// and [`focus_folder_dialog`], which locates the already-open dialog window by caption.
+#[cfg(windows)]
+pub(crate) const FOLDER_DIALOG_TITLE: &str = "Select workspace folder";
+
 /// Open the OS folder picker dialog and return the chosen folder, or `None` if cancelled
 /// (or unsupported on this platform). Blocking — call it from a background thread when
 /// driving a GUI.
@@ -68,6 +73,25 @@ pub fn pick_folder(initial: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Bring an already-open native folder picker (opened by [`pick_folder`]) back to the front.
+/// Returns `true` when an existing dialog window was found and activated.
+///
+/// This is the single-instance escape hatch for the UI: re-triggering workspace selection
+/// while the picker is already open must focus the existing dialog instead of spawning a
+/// second one. Windows locates the dialog's top-level window by its caption; the other
+/// platforms have no generic, dependency-free way to activate the picker process, so they
+/// return `false` (the UI-side guard still prevents duplicate pickers there).
+#[cfg(windows)]
+pub fn focus_folder_dialog() -> bool {
+    win32::focus_dialog()
+}
+
+/// Non-Windows fallback: nothing to raise.
+#[cfg(not(windows))]
+pub fn focus_folder_dialog() -> bool {
+    false
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn selected_path(stdout: Vec<u8>) -> Option<PathBuf> {
     let value = String::from_utf8_lossy(&stdout).trim().to_string();
@@ -79,6 +103,8 @@ mod win32 {
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
+
+    use super::FOLDER_DIALOG_TITLE;
 
     type Hresult = i32;
     type Hwnd = *mut c_void;
@@ -96,6 +122,9 @@ mod win32 {
 
     /// `SIGDN_FILESYSPATH` — ask the shell item for its Win32 filesystem path.
     const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
+
+    /// `ShowWindow` command: activate and display the window, restoring it when minimised.
+    const SW_RESTORE: i32 = 9;
 
     /// A Win32 `GUID` (matches the 16-byte C layout).
     #[repr(C)]
@@ -126,6 +155,21 @@ mod win32 {
     #[link(name = "shell32", kind = "raw-dylib")]
     extern "system" {
         fn SHCreateItemFromParsingName(path: *const u16, bind_ctx: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> Hresult;
+    }
+
+    #[link(name = "user32", kind = "raw-dylib")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Hwnd;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
     }
 
     // COM vtable layouts. Unused slots are opaque placeholders so the offsets of the
@@ -304,7 +348,7 @@ mod win32 {
                 ((*vt).set_options)(dialog.0, options | pick_folders);
             }
 
-            let title = wide("Select workspace folder");
+            let title = wide(FOLDER_DIALOG_TITLE);
             ((*vt).set_title)(dialog.0, title.as_ptr());
 
             // Open at the caller's folder when it exists on disk; on failure the dialog
@@ -341,6 +385,35 @@ mod win32 {
             let picked = from_wide_null(name);
             CoTaskMemFree(name as *const c_void);
             Some(picked)
+        }
+    }
+
+    /// Bring the folder dialog opened by [`pick_folder`] (on its worker thread) back to the
+    /// front. Looks the top-level dialog window up by the caption set in [`show_dialog`] and
+    /// verifies it belongs to this process (visible + same PID), so an unrelated window that
+    /// happens to use the same caption is never touched. Returns `false` when no such window
+    /// exists yet (e.g. the worker thread has not created it) or it is not visible.
+    pub(super) fn focus_dialog() -> bool {
+        // SAFETY: plain Win32 window queries. `title` is a NUL-terminated UTF-16 buffer
+        // alive for the whole block; the HWND comes from `FindWindowW` and is only passed
+        // back to user32. `pid` is a valid stack out-pointer.
+        unsafe {
+            let title = wide(FOLDER_DIALOG_TITLE);
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
+                return false;
+            }
+            // `SW_RESTORE` activates the dialog and un-minimises it when needed; the user's
+            // click on our foreground main window lets this process take the foreground.
+            ShowWindow(hwnd, SW_RESTORE);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            true
         }
     }
 
@@ -403,6 +476,23 @@ mod win32 {
         fn public_picker_has_the_expected_signature() {
             // Compile-time signature check only; never opens a dialog.
             let _: fn(Option<&Path>) -> Option<PathBuf> = super::super::pick_folder;
+        }
+
+        #[test]
+        fn dialog_title_is_shared_with_the_focus_helper() {
+            let title = wide(FOLDER_DIALOG_TITLE);
+            assert_eq!(title.last().copied(), Some(0), "caption is NUL-terminated");
+            let decoded = String::from_utf16(&title[..title.len() - 1]).expect("valid UTF-16");
+            assert_eq!(decoded, "Select workspace folder");
+            // The focus helper searches for exactly this caption (same constant as SetTitle).
+            assert_eq!(super::super::FOLDER_DIALOG_TITLE, decoded);
+        }
+
+        #[test]
+        fn focus_returns_false_without_an_open_dialog() {
+            // Unit tests never open a native picker, so the lookup must fail cleanly rather
+            // than activating some other window.
+            assert!(!super::super::focus_folder_dialog());
         }
     }
 }

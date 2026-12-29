@@ -42,9 +42,11 @@ const EN_MARKER: &str = "<!-- lang:en -->";
 const PREFERRED_H: f32 = 660.0;
 const MIN_W: f32 = 420.0;
 const MAX_W: f32 = 840.0;
-/// Frame inner margins (20 top + 20 bottom) + title row (24) + spacing, subtracted from the
-/// card height to size the scrollable document body.
-const CHROME_H: f32 = 72.0;
+/// Card chrome around the scrollable document body, subtracted from the card height:
+/// 20 px top + 20 px bottom frame inner margin, 2 px frame stroke (1 px per side), the 28 px
+/// title row (`ui.horizontal` is at least `interact_size.y` tall), the 8 px default item
+/// spacing after that row and the explicit 2 px `add_space` before the scroll area.
+const CHROME_H: f32 = 80.0;
 
 fn open_id() -> egui::Id {
     egui::Id::new("tea-help-doc")

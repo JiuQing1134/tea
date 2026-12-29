@@ -17,10 +17,11 @@
 //! - the sidebar toggle and the window controls.
 //!
 //! Everything else lives where it belongs: the view icons (skills / plugins / files /
-//! source control / items / memory + settings gear) on the activity rail right under the
-//! brand wordmark, the active view + chat history (+ New chat) in the left sidebar, the debug
-//! panel in its own OS window, and the small dialogs (session defaults / trust / host /
-//! problems / events & output) floating over the main window.
+//! source control / items / memory / chats + settings gear) on the activity rail right under
+//! the brand wordmark, the active full-height view (including the Chats history manager with
+//! its New chat action) in the left sidebar, the debug panel in its own OS window, and the
+//! small dialogs (session defaults / trust / host / problems / events & output) floating
+//! over the main window.
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder, ViewportCommand,
@@ -240,7 +241,11 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
             .hint_text(RichText::new(hint).color(pal.titlebar_muted).size(12.5))
             .desired_width((cc_rect.width() - 48.0).max(40.0))
             .font(FontId::proportional(12.5))
-            .text_color(text_col);
+            .text_color(text_col)
+            // Fill the 26 px search box and centre the text vertically in it (the default
+            // top-aligned galley sits ~1 px high inside the taller allocated rect).
+            .min_size(vec2(0.0, 26.0))
+            .vertical_align(egui::Align::Center);
         // A single-line TextEdit surrenders focus when Enter is pressed, so remember whether
         // the search box was focused before this frame's widget ran (for Enter / ↑ / ↓ / Esc).
         let focused_prev = app.search.box_id.map(|id| ctx.memory(|m| m.focused()) == Some(id)).unwrap_or(false);
@@ -306,8 +311,10 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     // ---- right: sidebar toggle + window controls ----
     let mut x = rect.right();
     if WIN_CONTROLS {
+        // Window-control hit rects: 40×28 centred exactly on the bar's centre line inside each
+        // 44 px column, so the icons (drawn at the rect centre) sit on the title-bar midline.
         // Close
-        let r_close = Rect::from_min_max(pos2(x - 44.0, rect.top() + 2.0), pos2(x - 4.0, rect.bottom() - 3.0));
+        let r_close = Rect::from_center_size(pos2(x - 24.0, cy), vec2(40.0, 28.0));
         let resp = ui.interact(r_close, ui.id().with("wc-close"), Sense::click());
         crate::ui::accessible_button(&resp, t("Close"));
         let pressed = resp.is_pointer_button_down_on();
@@ -335,7 +342,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         x -= 44.0;
 
         // Maximize / restore
-        let r_max = Rect::from_min_max(pos2(x - 44.0, rect.top() + 2.0), pos2(x - 4.0, rect.bottom() - 3.0));
+        let r_max = Rect::from_center_size(pos2(x - 24.0, cy), vec2(40.0, 28.0));
         let resp = ui.interact(r_max, ui.id().with("wc-max"), Sense::click());
         crate::ui::accessible_button(&resp, if minimized_maximized { t("Restore") } else { t("Maximize") });
         let pressed = resp.is_pointer_button_down_on();
@@ -357,7 +364,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         x -= 44.0;
 
         // Minimize
-        let r_min = Rect::from_min_max(pos2(x - 44.0, rect.top() + 2.0), pos2(x - 4.0, rect.bottom() - 3.0));
+        let r_min = Rect::from_center_size(pos2(x - 24.0, cy), vec2(40.0, 28.0));
         let resp = ui.interact(r_min, ui.id().with("wc-min"), Sense::click());
         crate::ui::accessible_button(&resp, t("Minimize"));
         let pressed = resp.is_pointer_button_down_on();

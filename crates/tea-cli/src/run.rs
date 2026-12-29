@@ -1879,7 +1879,6 @@ pub fn doctor() -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn policy_rules_merge_user_config_trusted_project_and_exact_grants() {
@@ -2331,11 +2330,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
-
     #[test]
     fn sessions_delete_removes_session_and_errors_on_missing_or_traversal() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::CLI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("tea_cli_sessions_delete_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ws = root.join("ws");
@@ -2403,7 +2400,7 @@ mod tests {
 
     #[test]
     fn resolve_session_path_reads_new_root_migrates_legacy_and_honors_explicit_paths() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::CLI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("tea_cli_sessions_resolve_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ws = root.join("ws");

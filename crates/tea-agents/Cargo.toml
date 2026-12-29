@@ -1,0 +1,23 @@
+[package]
+name = "tea-agents"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Tea multi-agent hub: discover, adopt, monitor and steer Tea / Claude Code / Codex sessions"
+
+[[bin]]
+name = "tea-fake-claude"
+path = "src/bin/tea-fake-claude.rs"
+
+[[bin]]
+name = "tea-fake-app-server"
+path = "src/bin/tea-fake-app-server.rs"
+
+[[bin]]
+name = "tea-fake-acp"
+path = "src/bin/tea-fake-acp.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tea-config = { path = "../tea-config" }

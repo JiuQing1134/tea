@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use serde_json::Value;
 
-use crate::app::{ComposerMode, ItemDraft, NativeApp, ProfileView, SettingsPage, TabKind};
+use crate::app::{ComposerMode, NativeApp, ProfileView, SettingsPage, TabKind};
 use crate::i18n::{t, tv};
 use crate::icons::{self, Icon};
 use crate::state::{ChatState, Item, NoticeLevel, Plan};
@@ -52,9 +52,9 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let cy = rect.center().y;
 
     // ---- left: optional session chip + file/agent tabs ----
-    // No redundant "New chat / Chat" title: chat creation lives on the sidebar's "+" and
-    // the tab strip only appears once at least one file tab exists (the lone agent tab
-    // is the default view and needs no pill).
+    // No redundant "New chat / Chat" title: chat creation lives in the dedicated Chats view
+    // on the activity rail and the tab strip only appears once at least one file tab exists
+    // (the lone agent tab is the default view and needs no pill).
     let mut x = rect.left() + CHAT_PAD_X;
     let active_tab = app.tabs.iter().find(|t| t.id == app.active_tab).cloned();
     let is_file = active_tab.as_ref().map(|t| t.kind == TabKind::File).unwrap_or(false);
@@ -352,15 +352,17 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         let mut top = msgs_rect.top() + 8.0;
         if app.state.has_older {
             // Only the newest window of a long session was loaded: offer to page
-            // in the events before it instead of silently hiding them.
-            let strip = Rect::from_min_max(pos2(msgs_rect.left() + CHAT_PAD_X, top), pos2(msgs_rect.right() - CHAT_PAD_X, top + 26.0));
+            // in the events before it instead of silently hiding them. The strip is one full
+            // `text_button` row (28 px) so the label and the 28 px button share the same centre.
+            let strip_h = ui.spacing().interact_size.y.max(28.0);
+            let strip = Rect::from_min_max(pos2(msgs_rect.left() + CHAT_PAD_X, top), pos2(msgs_rect.right() - CHAT_PAD_X, top + strip_h));
             let mut sui = ui.new_child(UiBuilder::new().max_rect(strip).layout(Layout::left_to_right(Align::Center)));
             sui.spacing_mut().item_spacing.x = 8.0;
             sui.label(RichText::new(format!("… {}", t("Older events omitted"))).size(11.5).color(pal.muted));
             if crate::ui::text_button(&mut sui, pal, &t("Load older events"), Btn::Soft, true).clicked() {
                 app.request_older_events();
             }
-            top += 30.0;
+            top += strip_h + 4.0;
         }
         let inner = Rect::from_min_max(pos2(msgs_rect.left() + CHAT_PAD_X, top), pos2(msgs_rect.right() - CHAT_PAD_X, msgs_rect.bottom() - 4.0));
         // Decode any user-message image thumbnails before borrowing the timeline state
@@ -499,7 +501,10 @@ fn draw_queue_strip(app: &mut NativeApp, ui: &mut Ui, rect: Rect) {
     let first = if first.trim().is_empty() && !app.queued_prompts[0].images.is_empty() { format!("[{}]", t("Image")) } else { first };
     let more = if n > 1 { format!(" +{}", n - 1) } else { String::new() };
     let busy = app.state.is_busy() || app.connecting || app.awaiting_turn_start;
-    let inner = Rect::from_min_max(pos2(rect.left() + 4.0, rect.center().y - 13.0), pos2(rect.right() - 4.0, rect.center().y + 13.0));
+    // One full `text_button` row (28 px, `interact_size.y`) centred in the 30 px strip so the
+    // summary label and the 28 px buttons share the strip's centre line without overhanging.
+    let band_h = ui.spacing().interact_size.y.max(28.0);
+    let inner = Rect::from_min_max(pos2(rect.left() + 4.0, rect.center().y - band_h / 2.0), pos2(rect.right() - 4.0, rect.center().y + band_h / 2.0));
     let mut send_now = false;
     let mut clear = false;
     ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
@@ -546,8 +551,18 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
         ui.add_space(10.0);
         ui.label(RichText::new(t("Tea makes work reliable.")).size(21.0).color(pal.text).strong());
         ui.add_space(4.0);
-        ui.allocate_ui_with_layout(vec2(rect.width().min(560.0), 60.0), Layout::top_down(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(t("A local coding-agent harness with explicit gates — planner, read-before-edit ledger, approval modal, verify-on-stop and an independent verifier.")).size(12.5).color(pal.text_2)).wrap());
+        // Description: a measured reserve (at least 60 px so the hint below keeps its place),
+        // with the wrapped paragraph centred vertically inside it instead of pinned to the top
+        // with dead space underneath (or overflowing the reserve when it wraps to more lines).
+        let desc_text = t(
+            "A local coding-agent harness with explicit gates — planner, read-before-edit ledger, approval modal, verify-on-stop and an independent verifier.",
+        );
+        let desc_w = rect.width().clamp(120.0, 560.0);
+        let desc_h = ui.painter().layout(desc_text.clone(), FontId::proportional(12.5), pal.text_2, desc_w).size().y;
+        let desc_reserve = 60.0_f32.max(desc_h);
+        ui.allocate_ui_with_layout(vec2(desc_w, desc_reserve), Layout::top_down(Align::Center), |ui| {
+            ui.add_space(((desc_reserve - desc_h) / 2.0).max(0.0));
+            ui.add(egui::Label::new(RichText::new(desc_text).size(12.5).color(pal.text_2)).wrap());
         });
         ui.add_space(8.0);
         let hint = if connected {
@@ -571,9 +586,7 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(t("Configure a provider in Settings → Models & API")).size(12.0).color(pal.text),
-                        );
+                        ui.label(RichText::new(t("Configure a provider in Settings → Models & API")).size(12.0).color(pal.text));
                         if crate::ui::text_button(ui, pal, &t("Configure provider…"), Btn::Soft, true).clicked() {
                             app.model_popup = false;
                             app.ws_popup = false;
@@ -1171,7 +1184,7 @@ fn draw_timeline_item(
     ui: &mut Ui,
     pal: &Palette,
     item: &Item,
-    _st: &ChatState,
+    st: &ChatState,
     _fallback_model: &str,
     textures: &std::collections::HashMap<String, egui::TextureHandle>,
     links: &mut markdown::LinkCtx<'_>,
@@ -1218,8 +1231,13 @@ fn draw_timeline_item(
             draw_assistant(ui, pal, Id::new(("reasoning", *seq)), text, reasoning, false, links);
             ui.add_space(6.0);
         }
-        Item::Tool { name, args, status, preview, duration_ms, .. } => {
-            draw_tool_card(ui, pal, name, args, status, preview, *duration_ms);
+        Item::Tool { call_id, name, args, status, preview, duration_ms, seq, .. } => {
+            // Stable collapse-state key: session + call identity + seq survive streaming
+            // (tool/call → tool/result replaces the preview in place, seq never changes) and
+            // keep the open/closed choice while the card scrolls in and out of the virtual
+            // window or across frames.
+            let toggle_id = Id::new(("tool-open", st.session_id.as_deref().unwrap_or(""), *seq, call_id.as_str()));
+            draw_tool_card(ui, pal, toggle_id, name, args, status, preview, *duration_ms, links);
             ui.add_space(4.0);
         }
         Item::Notice { level, title, detail, .. } => {
@@ -1234,7 +1252,16 @@ fn draw_timeline_item(
                 icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, col);
                 ui.label(RichText::new(t(title)).size(12.0).color(col).strong());
                 if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(detail, 220)).size(11.5).color(pal.text_2)).wrap());
+                    // Keep the notice on one centred line: truncate the detail to the width
+                    // actually left beside the icon and title (full text in the hover tooltip)
+                    // so a long detail never wraps the row taller than its icon/title.
+                    let spacing = ui.spacing().item_spacing.x;
+                    let max_w = (ui.available_width() - spacing - 2.0).max(40.0);
+                    let show = crate::ui::truncate_width(ui.painter(), detail, FontId::proportional(11.5), max_w);
+                    let resp = ui.add(egui::Label::new(RichText::new(show.clone()).size(11.5).color(pal.text_2)).selectable(false));
+                    if show != *detail {
+                        resp.on_hover_text(detail.as_str());
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -1369,7 +1396,667 @@ fn answer_stats_bits(usage: &Value, model: &str, elapsed_ms: u64) -> Vec<String>
     bits
 }
 
-fn draw_tool_card(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, status: &str, preview: &str, duration_ms: u64) {
+/// Maximum number of preview characters rendered inside an expanded tool card. `read`
+/// previews can reach ~50 KB; capping keeps a pathological card from laying out tens of
+/// thousands of glyphs every frame while staying far above normal `limit=60` reads (a note is
+/// shown whenever the cap kicks in).
+const TOOL_PREVIEW_MAX_CHARS: usize = 24_000;
+
+/// Markdown body size inside a tool card: slightly smaller than chat replies so the rendered
+/// document reads as an embedded preview rather than a second assistant message.
+const TOOL_MARKDOWN_SIZE: f32 = 12.8;
+
+/// How a tool result preview should be formatted once expanded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewKind {
+    /// Rendered Markdown document (`.md` / `.markdown` / `.mdx` file content).
+    Markdown,
+    /// Syntax-highlighted source code (file extension decides the language).
+    Code,
+    /// Unified diff / `apply_patch` summary with per-line addition/deletion tints.
+    Diff,
+    /// Plain preformatted text (shell output, logs, messages, unknown files).
+    Text,
+}
+
+/// A raw tool preview after display normalisation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CleanedPreview {
+    /// Content with display line-number prefixes and trailing meta notes removed.
+    body: String,
+    /// 1-based first / last file line numbers when the preview was line-numbered.
+    first_line: u64,
+    last_line: u64,
+    /// True when the preview carried `N| content` display line numbers (`read` /
+    /// `read_handle`).
+    numbered: bool,
+    /// Trailing bracketed backend notes (`[truncated: …]`, `[pre-image: …]`, `[unchanged] …`).
+    notes: Vec<String>,
+}
+
+/// Parse a display line-number prefix such as `   64| text`, `64: text`, `64│ text` or a
+/// blank numbered line (`   65| `). Returns the 1-based line number and the line content with
+/// exactly one separating space removed (extra indentation is preserved for code/Markdown).
+fn parse_numbered_line(line: &str) -> Option<(u64, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let digits = i - digits_start;
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let n: u64 = line[digits_start..i].parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    let rest = &line[i..];
+    let rest = if let Some(r) = rest.strip_prefix('|') {
+        r.strip_prefix(' ').unwrap_or(r)
+    } else if let Some(r) = rest.strip_prefix('│') {
+        r.strip_prefix(' ').unwrap_or(r)
+    } else {
+        // Require a space (or nothing) after a colon so timestamps like `12:30:00` are not
+        // mistaken for line numbers.
+        let r = rest.strip_prefix(':')?;
+        if let Some(r) = r.strip_prefix(' ') {
+            r
+        } else if r.is_empty() {
+            r
+        } else {
+            return None;
+        }
+    };
+    Some((n, rest))
+}
+
+/// True for backend meta lines that trail a tool preview (and bare gap markers such as
+/// `...`), which are shown as subtle notes instead of file content.
+fn is_preview_meta_line(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "[truncated",
+        "[unchanged]",
+        "[artifact continues",
+        "[artifact truncated",
+        "[pre-image:",
+        "[diff truncated",
+        "...[diff truncated",
+        "[captured output saved",
+        "[full captured output saved",
+        "[output truncated",
+        "[line truncated",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p)) || matches!(trimmed, "..." | "…" | "[truncated]" | "... (truncated)")
+}
+
+/// Normalise a raw tool preview: pull trailing meta notes off, and if the text is a
+/// line-numbered file view (`read` / `read_handle` format) strip the display line numbers.
+fn clean_tool_preview(preview: &str) -> CleanedPreview {
+    let normalized = preview.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+
+    // 1) trailing meta / notice lines (blank separators between them are ignored).
+    let mut end = raw_lines.len();
+    let mut notes: Vec<String> = Vec::new();
+    while end > 0 {
+        let candidate = raw_lines[end - 1].trim();
+        if candidate.is_empty() {
+            end -= 1;
+            continue;
+        }
+        if is_preview_meta_line(candidate) {
+            notes.push(candidate.to_string());
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    notes.reverse();
+    let body_lines = &raw_lines[..end];
+
+    // 2) line-numbered detection: at least one numbered line, numbers strictly ascending,
+    //    and ≥ 80 % of considered lines carry a prefix.
+    let mut parsed: Vec<Option<(u64, &str)>> = Vec::with_capacity(body_lines.len());
+    let mut considered = 0usize;
+    let mut matched = 0usize;
+    let mut last_n = 0u64;
+    let mut ordered = true;
+    for &line in body_lines {
+        let parsed_line = parse_numbered_line(line);
+        if let Some((n, _)) = parsed_line {
+            if n <= last_n {
+                ordered = false;
+            }
+            last_n = n;
+            matched += 1;
+            if !line.trim().is_empty() {
+                considered += 1;
+            }
+        } else if !line.trim().is_empty() && !is_preview_meta_line(line.trim()) {
+            considered += 1;
+        }
+        parsed.push(parsed_line);
+    }
+    let numbered = matched >= 1 && ordered && matched * 100 >= considered * 80;
+    if !numbered {
+        let mut kept: Vec<&str> = body_lines.iter().map(|&line| line.trim_end()).collect();
+        while kept.last().is_some_and(|line| line.trim().is_empty()) {
+            kept.pop();
+        }
+        let start = kept.iter().position(|line| !line.trim().is_empty()).unwrap_or(kept.len());
+        return CleanedPreview { body: kept[start..].join("\n"), first_line: 0, last_line: 0, numbered: false, notes };
+    }
+
+    let mut out_lines: Vec<&str> = Vec::with_capacity(body_lines.len());
+    let mut inline_notes: Vec<String> = Vec::new();
+    let mut first_line = 0u64;
+    let mut last_line = 0u64;
+    for (index, &line) in body_lines.iter().enumerate() {
+        if let Some((n, content)) = parsed[index] {
+            if first_line == 0 {
+                first_line = n;
+            }
+            last_line = n;
+            out_lines.push(content);
+        } else {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                out_lines.push("");
+            } else if is_preview_meta_line(trimmed) {
+                inline_notes.push(trimmed.to_string());
+            } else {
+                // Unrecognised gap line: keep it as content so nothing vanishes.
+                out_lines.push(line);
+            }
+        }
+    }
+    while out_lines.last().is_some_and(|line| line.trim().is_empty()) {
+        out_lines.pop();
+    }
+    // Notes keep document order: inline gap markers first, then trailing backend notes.
+    inline_notes.extend(notes);
+    CleanedPreview { body: out_lines.join("\n"), first_line, last_line, numbered: true, notes: inline_notes }
+}
+
+/// First path-like argument of a tool call (`path`, `file_path`, `filePath`, …).
+fn args_file_path(args: &Value) -> Option<String> {
+    const KEYS: [&str; 8] = ["path", "file_path", "filePath", "filename", "file_name", "file", "target", "notebook_path"];
+    let object = args.as_object()?;
+    for key in KEYS {
+        if let Some(value) = object.get(key).and_then(|v| v.as_str()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Lowercased extension of the file basename (empty when there is no extension).
+fn path_extension(path: &str) -> String {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+const MARKDOWN_EXTS: &[&str] = &["md", "markdown", "mdx"];
+
+fn is_markdown_path(path: &str) -> bool {
+    MARKDOWN_EXTS.contains(&path_extension(path).as_str())
+}
+
+/// Extensions rendered as a syntax-highlighted code block (even when the lightweight
+/// tokeniser only has a plain fallback, the monospace block + language caption still beat
+/// wrapped prose).
+fn is_code_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "py"
+            | "pyi"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "properties"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "psm1"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "rb"
+            | "php"
+            | "lua"
+            | "sql"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "xml"
+            | "svg"
+            | "vue"
+            | "svelte"
+            | "swift"
+            | "cs"
+            | "dart"
+            | "r"
+            | "scala"
+    )
+}
+
+fn is_read_like_tool(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "read" | "read_file" | "readfile" | "view" | "view_file" | "read_handle" | "cat" | "open_file")
+}
+
+fn looks_like_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 48_000 || !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return false;
+    }
+    serde_json::from_str::<Value>(trimmed).is_ok()
+}
+
+/// An `apply_patch` per-file summary line (`A path (+N lines)`, `M path (-a +b) …`,
+/// `D path (pre-image: …)`).
+fn looks_like_patch_summary(line: &str) -> bool {
+    let mut chars = line.chars();
+    let action = chars.next();
+    if !matches!(action, Some('A' | 'M' | 'D')) || chars.next() != Some(' ') {
+        return false;
+    }
+    line.contains(" (+") || line.contains(" (-") || line.contains("pre-image") || line.contains(" -> ")
+}
+
+/// True when preview text is a unified diff or an `apply_patch` summary rather than plain
+/// output.
+fn looks_like_diff(text: &str) -> bool {
+    let mut hunks = 0usize;
+    let mut changes = 0usize;
+    let mut summary = 0usize;
+    let mut total = 0usize;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        if (line.starts_with("@@ ") && line.contains("@@"))
+            || line.starts_with("*** Begin Patch")
+            || line.starts_with("*** Update File:")
+            || line.starts_with("*** Add File:")
+            || line.starts_with("*** Delete File:")
+        {
+            hunks += 1;
+        } else if (line.starts_with('+') && !line.starts_with("+++ ")) || (line.starts_with('-') && !line.starts_with("--- ")) {
+            changes += 1;
+        } else if looks_like_patch_summary(line) {
+            summary += 1;
+        }
+    }
+    if hunks > 0 && (changes > 0 || summary > 0 || text.contains("*** Begin Patch")) {
+        return true;
+    }
+    // apply_patch previews that only list touched files.
+    summary > 0 && summary == total
+}
+
+/// Decide how a cleaned tool preview should be rendered. `ok` is the tool result status:
+/// failed `read` calls carry an error message rather than file content, so they stay plain
+/// text instead of being interpreted by the file extension.
+fn classify_preview(name: &str, path: Option<&str>, cleaned: &CleanedPreview, ok: bool) -> PreviewKind {
+    let body = cleaned.body.trim_start();
+    let ext = path.map(path_extension).unwrap_or_default();
+    let markdown_ext = path.map(is_markdown_path).unwrap_or(false);
+    let code_ext = is_code_extension(&ext);
+    if cleaned.numbered {
+        // Line-numbered file content: the extension is authoritative; differences/other
+        // interpretations never apply to a `read` view.
+        if markdown_ext {
+            return PreviewKind::Markdown;
+        }
+        if code_ext {
+            return PreviewKind::Code;
+        }
+        if path.is_none() && looks_like_json(body) {
+            return PreviewKind::Code;
+        }
+        return PreviewKind::Text;
+    }
+    if looks_like_diff(body) {
+        return PreviewKind::Diff;
+    }
+    if body.is_empty() {
+        return PreviewKind::Text;
+    }
+    if ok && is_read_like_tool(name) {
+        if markdown_ext {
+            return PreviewKind::Markdown;
+        }
+        if code_ext {
+            return PreviewKind::Code;
+        }
+        if looks_like_json(body) {
+            return PreviewKind::Code;
+        }
+        return PreviewKind::Text;
+    }
+    if path.is_none() && looks_like_json(body) {
+        return PreviewKind::Code;
+    }
+    PreviewKind::Text
+}
+
+fn lang_display_name(ext: &str) -> String {
+    let name = match ext {
+        "rs" => "Rust",
+        "py" | "pyi" => "Python",
+        "js" | "mjs" | "cjs" | "jsx" => "JavaScript",
+        "ts" | "tsx" => "TypeScript",
+        "c" | "h" => "C",
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "C++",
+        "json" | "jsonc" => "JSON",
+        "md" | "markdown" | "mdx" => "Markdown",
+        "toml" => "TOML",
+        "yaml" | "yml" => "YAML",
+        "ini" | "cfg" | "conf" | "properties" => "INI",
+        "sh" | "bash" | "zsh" => "Shell",
+        "ps1" | "psm1" => "PowerShell",
+        "go" => "Go",
+        "java" => "Java",
+        "kt" | "kts" => "Kotlin",
+        "rb" => "Ruby",
+        "php" => "PHP",
+        "lua" => "Lua",
+        "sql" => "SQL",
+        "html" | "htm" => "HTML",
+        "css" => "CSS",
+        "scss" | "sass" | "less" => "SCSS",
+        "xml" | "svg" => "XML",
+        "swift" => "Swift",
+        "cs" => "C#",
+        "dart" => "Dart",
+        "" => return "Code".to_string(),
+        other => return other.to_ascii_uppercase(),
+    };
+    name.to_string()
+}
+
+fn preview_lang_label(path: Option<&str>, kind: PreviewKind, body: &str) -> String {
+    match kind {
+        PreviewKind::Markdown => "Markdown".to_string(),
+        PreviewKind::Diff => "Diff".to_string(),
+        PreviewKind::Text => "Text".to_string(),
+        PreviewKind::Code => {
+            let ext = match path {
+                Some(p) => path_extension(p),
+                None => {
+                    if looks_like_json(body) {
+                        "json".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            lang_display_name(&ext)
+        }
+    }
+}
+
+/// Cap `body` at `max` characters (char-boundary safe); returns `(shown, dropped_chars)`.
+fn cap_preview_chars(body: &str, max: usize) -> (String, usize) {
+    match body.char_indices().nth(max) {
+        Some((byte_index, _)) => (body[..byte_index].to_string(), body[byte_index..].chars().count()),
+        None => (body.to_string(), 0),
+    }
+}
+
+fn draw_preview_caption(ui: &mut Ui, pal: &Palette, label: &str, cleaned: &CleanedPreview) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(10.5).color(pal.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if cleaned.numbered && cleaned.first_line > 0 {
+                let range = if cleaned.last_line > cleaned.first_line {
+                    format!("L{}–{}", cleaned.first_line, cleaned.last_line)
+                } else {
+                    format!("L{}", cleaned.first_line)
+                };
+                ui.label(RichText::new(range).size(10.5).color(pal.muted));
+            }
+        });
+    });
+}
+
+fn draw_preview_notes(ui: &mut Ui, pal: &Palette, notes: &[String]) {
+    for note in notes {
+        ui.add_space(3.0);
+        ui.add(egui::Label::new(RichText::new(note.as_str()).size(10.8).color(pal.muted)).wrap().selectable(true));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffLineKind {
+    Hunk,
+    Add,
+    Del,
+    Meta,
+    Context,
+}
+
+fn classify_diff_line(line: &str) -> DiffLineKind {
+    if line.starts_with("@@") {
+        DiffLineKind::Hunk
+    } else if line.starts_with("+++ ") || line.starts_with("--- ") {
+        DiffLineKind::Meta
+    } else if line.starts_with('+') {
+        DiffLineKind::Add
+    } else if line.starts_with('-') {
+        DiffLineKind::Del
+    } else if line.starts_with("*** ") || line.starts_with("diff --git") || looks_like_patch_summary(line) {
+        DiffLineKind::Meta
+    } else {
+        DiffLineKind::Context
+    }
+}
+
+fn plain_text_format(font: &FontId, color: Color32) -> egui::text::TextFormat {
+    egui::text::TextFormat { font_id: font.clone(), color, ..Default::default() }
+}
+
+fn diff_line_job(line: &str, pal: &Palette, font: &FontId) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let base = plain_text_format(font, pal.text);
+    match classify_diff_line(line) {
+        DiffLineKind::Add | DiffLineKind::Del => {
+            let (color, tint) = if classify_diff_line(line) == DiffLineKind::Add { (pal.success, 26) } else { (pal.danger, 26) };
+            let (sign, rest) = line.split_at(1);
+            let mut marker = plain_text_format(font, color);
+            marker.background = alpha(color, tint);
+            let mut content = base;
+            content.background = alpha(color, tint);
+            job.append(sign, 0.0, marker);
+            job.append(rest, 0.0, content);
+        }
+        DiffLineKind::Hunk => {
+            let mut format = base;
+            format.color = pal.primary_ink;
+            job.append(line, 0.0, format);
+        }
+        DiffLineKind::Meta => {
+            if looks_like_patch_summary(line) {
+                let action = line.as_bytes()[0];
+                let color = match action {
+                    b'A' => pal.success,
+                    b'D' => pal.danger,
+                    _ => pal.primary_ink,
+                };
+                job.append(&line[..1], 0.0, plain_text_format(font, color));
+                job.append(&line[1..], 0.0, base);
+            } else {
+                job.append(line, 0.0, plain_text_format(font, pal.muted));
+            }
+        }
+        DiffLineKind::Context => job.append(line, 0.0, base),
+    }
+    job
+}
+
+fn draw_diff_preview(ui: &mut Ui, pal: &Palette, diff: &str, id_salt: Id) {
+    ui.add_space(3.0);
+    crate::ui::solid_scroll_style(ui);
+    let font = FontId::monospace(11.4);
+    egui::ScrollArea::horizontal().id_salt(("tool-diff-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for line in diff.split('\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let job = diff_line_job(line, pal, &font);
+            ui.add(egui::Label::new(job).selectable(true));
+        }
+    });
+}
+
+fn draw_code_preview(ui: &mut Ui, pal: &Palette, path: &str, code: &str, id_salt: Id) {
+    ui.add_space(3.0);
+    crate::ui::solid_scroll_style(ui);
+    egui::ScrollArea::horizontal().id_salt(("tool-code-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
+        let job = crate::syntax::highlight(path, code, &FontId::monospace(11.6), pal);
+        ui.add(egui::Label::new(job).selectable(true));
+    });
+}
+
+fn draw_text_preview(ui: &mut Ui, pal: &Palette, text: &str, id_salt: Id) {
+    ui.add_space(3.0);
+    crate::ui::solid_scroll_style(ui);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.append(text, 0.0, plain_text_format(&FontId::monospace(11.6), pal.text));
+    egui::ScrollArea::horizontal().id_salt(("tool-text-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
+        ui.add(egui::Label::new(job).selectable(true));
+    });
+}
+
+/// Render a tool result preview according to the tool call's file type: Markdown files are
+/// rendered as documents, source files as highlighted code, diffs with addition/deletion
+/// tints, and everything else as preformatted text.
+#[allow(clippy::too_many_arguments)]
+fn draw_tool_preview(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, preview: &str, id_salt: Id, ok: bool, links: &mut markdown::LinkCtx<'_>) {
+    let cleaned = clean_tool_preview(preview);
+    let path = args_file_path(args);
+    let kind = classify_preview(name, path.as_deref(), &cleaned, ok);
+    let (body, dropped_chars) = cap_preview_chars(&cleaned.body, TOOL_PREVIEW_MAX_CHARS);
+    let body = body.as_str();
+    if !body.trim().is_empty() {
+        let fill = match kind {
+            PreviewKind::Markdown => pal.surface_2,
+            _ => pal.code_bg,
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_MD))
+            .inner_margin(Margin::symmetric(11, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let label = preview_lang_label(path.as_deref(), kind, body);
+                draw_preview_caption(ui, pal, &label, &cleaned);
+                match kind {
+                    PreviewKind::Markdown => {
+                        ui.add_space(4.0);
+                        if links.resolver.is_some() {
+                            markdown::draw_with_links_sized(ui, pal, body, links.resolver, &mut *links.on_open, links.rects.as_deref_mut(), TOOL_MARKDOWN_SIZE);
+                        } else {
+                            markdown::draw_sized(ui, pal, body, TOOL_MARKDOWN_SIZE);
+                        }
+                    }
+                    PreviewKind::Code => {
+                        let highlight_path = match path.as_deref() {
+                            Some(p) => p.to_string(),
+                            None if looks_like_json(body) => "preview.json".to_string(),
+                            None => "preview.txt".to_string(),
+                        };
+                        draw_code_preview(ui, pal, &highlight_path, body, id_salt);
+                    }
+                    PreviewKind::Diff => draw_diff_preview(ui, pal, body, id_salt),
+                    PreviewKind::Text => draw_text_preview(ui, pal, body, id_salt),
+                }
+            });
+    }
+    if dropped_chars > 0 {
+        let note = tv("Preview truncated ({n} more characters)", &[("n", &dropped_chars.to_string())]);
+        draw_preview_notes(ui, pal, &[note]);
+    }
+    if !cleaned.notes.is_empty() {
+        draw_preview_notes(ui, pal, &cleaned.notes);
+    }
+}
+
+/// The `key: value · …` argument line (path emphasized), shown above an expanded preview.
+fn draw_args_summary(ui: &mut Ui, pal: &Palette, brief: &str) {
+    let font = FontId::monospace(11.0);
+    let shown = crate::ui::truncate(brief, 180);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = ui.available_width().max(80.0);
+    let mut first = true;
+    for part in shown.split(" · ") {
+        if !first {
+            job.append(" · ", 0.0, plain_text_format(&font, pal.muted));
+        }
+        first = false;
+        let is_path = part.starts_with("path:") || part.starts_with("file_path:") || part.starts_with("filePath:") || part.starts_with("file:");
+        let color = if is_path { pal.text } else { pal.text_2 };
+        job.append(part, 0.0, plain_text_format(&font, color));
+    }
+    ui.add(egui::Label::new(job).wrap().selectable(true));
+}
+
+/// One collapsible tool card. Header row (chevron + code icon + name + status pill +
+/// duration) toggles the body; the open/closed choice persists per tool call in egui temp
+/// data and defaults to open so finished results stay visible.
+#[allow(clippy::too_many_arguments)]
+fn draw_tool_card(
+    ui: &mut Ui,
+    pal: &Palette,
+    toggle_id: Id,
+    name: &str,
+    args: &Value,
+    status: &str,
+    preview: &str,
+    duration_ms: u64,
+    links: &mut markdown::LinkCtx<'_>,
+) {
     let ok = matches!(status, "ok" | "success" | "finished" | "completed");
     let running = status == "running";
     let (col, label) = if running {
@@ -1379,6 +2066,7 @@ fn draw_tool_card(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, status: 
     } else {
         (pal.danger, if status.is_empty() { "error".to_string() } else { status.to_string() })
     };
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(toggle_id)).unwrap_or(true);
     egui::Frame::new()
         .fill(pal.surface)
         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -1386,7 +2074,15 @@ fn draw_tool_card(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, status: 
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // Reserve the header-hover shape slot before the row widgets so the highlight
+            // paints behind them; it is filled only once the row rect is known.
+            let bg_idx = ui.painter().add(egui::Shape::Noop);
+            let row_start = ui.cursor().min;
+            let inner_width = ui.available_width();
+            let row = ui.horizontal(|ui| {
+                // Leading chevron mirrors the reasoning panel: down = open, right = collapsed.
+                let chevron = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+                crate::ui::icon_slot(ui, chevron, pal.muted, vec2(13.0, 18.0), 12.0);
                 // Allocate the leading icon slot through egui's layout (instead of painting at
                 // a hand-computed cursor offset + add_space) so the name starts after the icon
                 // with the normal item spacing and every widget shares the row's centre line.
@@ -1403,21 +2099,55 @@ fn draw_tool_card(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, status: 
                 let name_max = (ui.available_width() - reserved).max(40.0);
                 let name_show = crate::ui::truncate_width(ui.painter(), name, FontId::proportional(12.5), name_max);
                 let name_truncated = name_show != name;
-                let name_resp = ui.label(RichText::new(name_show).size(12.5).color(pal.text).strong());
+                let name_resp = ui.add(egui::Label::new(RichText::new(name_show).size(12.5).color(pal.text).strong()).selectable(false));
                 if name_truncated {
                     name_resp.on_hover_text(name);
                 }
                 crate::ui::pill(ui, pal, &label, col, alpha(col, 24), alpha(col, 60));
                 if let Some(dur) = duration_text {
-                    ui.label(RichText::new(dur).size(11.0).color(pal.muted));
+                    ui.add(egui::Label::new(RichText::new(dur).size(11.0).color(pal.muted)).selectable(false));
                 }
             });
-            let brief = summarize_args(args);
-            if !brief.is_empty() {
-                ui.label(RichText::new(crate::ui::truncate(&brief, 180)).font(FontId::monospace(11.0)).color(pal.text_2));
+            // Whole header row is one clickable toggle (chevron, icon, name, pill, duration).
+            let row_rect = Rect::from_min_max(
+                pos2(row_start.x - 4.0, row.response.rect.top() - 2.0),
+                pos2(row_start.x + inner_width + 4.0, row.response.rect.bottom() + 2.0),
+            );
+            let header = ui.interact(row_rect, toggle_id.with("header"), Sense::click());
+            crate::ui::accessible_button(&header, format!("{} {}", t(if open { "Collapse" } else { "Expand" }), name));
+            // `row_fill` uses the response's hover state; also accept a raw pointer-over-row
+            // check so the highlight stays consistent whichever child glyph is under the cursor.
+            let pressed = header.is_pointer_button_down_on();
+            let mut fill = crate::ui::row_fill(pal, &header, false);
+            if fill == Color32::TRANSPARENT && !pressed && ui.rect_contains_pointer(row_rect) {
+                fill = pal.selected;
             }
-            if !preview.is_empty() {
-                ui.add(egui::Label::new(RichText::new(crate::ui::truncate(preview, 1200)).font(FontId::monospace(11.0)).color(pal.text_2)).wrap());
+            if fill != Color32::TRANSPARENT {
+                ui.painter().set(bg_idx, egui::Shape::rect_filled(row_rect, CornerRadius::same(crate::ui::R_SM), fill));
+            }
+            if pressed || header.hovered() || ui.rect_contains_pointer(row_rect) {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if header.clicked() {
+                open = !open;
+                ui.ctx().data_mut(|d| d.insert_temp(toggle_id, open));
+            }
+            let _ = header.on_hover_text(format!("{} {}", t(if open { "Collapse" } else { "Expand" }), name));
+            if open {
+                let brief = summarize_args(args);
+                let has_preview = !preview.is_empty();
+                if !brief.is_empty() || has_preview {
+                    ui.add_space(5.0);
+                    if !brief.is_empty() {
+                        draw_args_summary(ui, pal, &brief);
+                    }
+                    if has_preview {
+                        if !brief.is_empty() {
+                            ui.add_space(5.0);
+                        }
+                        draw_tool_preview(ui, pal, name, args, preview, toggle_id, ok, links);
+                    }
+                }
             }
         });
 }
@@ -1742,11 +2472,17 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     });
     let ws_rect = ws_resp.rect;
     if ws_resp.clicked() {
-        app.ws_popup = !app.ws_popup;
+        if app.folder_picker_open && crate::folder_picker::focus_folder_dialog() {
+            // The native folder picker is already open: focus that existing window instead
+            // of opening the workspace popup again (one workspace chooser at a time).
+            app.ws_popup = false;
+        } else {
+            app.ws_popup = !app.ws_popup;
+            app.ws_path_input = app.state.workspace.clone();
+        }
         app.model_popup = false;
         app.ctx_popup = false;
         app.policy_popup = false;
-        app.ws_path_input = app.state.workspace.clone();
     }
     app.ws_anchor = Some(ws_rect);
 
@@ -1795,8 +2531,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             });
         let _ = combo.response.on_hover_text(t("Item this task is filed under"));
         if new_item {
-            app.item_modal = Some(ItemDraft { editing_id: None, title: String::new(), goal: String::new(), brief: String::new(), project: String::new() });
-            crate::ui::overlays::raise_window(ctx, "item");
+            app.open_new_item(ctx);
         }
     }
 
@@ -2634,10 +3369,7 @@ fn draw_model_popup(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if crate::ui::text_button(ui, pal, &t("All settings…"), Btn::Subtle, true).clicked() {
-                app.model_popup = false;
-                app.settings_open = false;
-                app.dialog = Some(crate::app::Dialog::SessionDefaults);
-                crate::ui::overlays::raise_window(ctx, "dialog-session");
+                app.open_dialog(ctx, crate::app::Dialog::SessionDefaults, crate::app::ActivityTab::Problems);
             }
         });
     });
@@ -2864,11 +3596,19 @@ fn draw_subagent_popup(app: &mut NativeApp, ui: &mut Ui) {
                     ui.set_width(ui.available_width());
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.horizontal(|ui| {
-                            let task_show =
-                                crate::ui::truncate_width(ui.painter(), &s.task, FontId::proportional(12.0), (ui.available_width() - 96.0).max(60.0));
-                            ui.add(egui::Label::new(RichText::new(task_show).size(12.0).color(pal.text).strong()).selectable(false));
+                            // Reserve the measured status pill width so the task title truncates
+                            // on one line instead of squeezing the pill into wrapping.
+                            let status_label = t(&s.status);
+                            let spacing = ui.spacing().item_spacing.x;
+                            let pill_w = crate::ui::pill_width(ui, &status_label);
+                            let task_max = (ui.available_width() - pill_w - spacing - 4.0).max(60.0);
+                            let task_show = crate::ui::truncate_width(ui.painter(), &s.task, FontId::proportional(12.0), task_max);
+                            let task_resp = ui.add(egui::Label::new(RichText::new(task_show.clone()).size(12.0).color(pal.text).strong()).selectable(false));
+                            if task_show != s.task {
+                                task_resp.on_hover_text(&s.task);
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                crate::ui::pill(ui, pal, &t(&s.status), col, bg, alpha(col, 60));
+                                crate::ui::pill(ui, pal, &status_label, col, bg, alpha(col, 60));
                             });
                         });
                         let mut meta: Vec<String> = Vec::new();
@@ -3195,5 +3935,199 @@ mod tests {
             !matches!(cache.prepare(&items, Some(&edited), 800.0, "en", "model", top), TimelinePass::Measure),
             "plan edits never trigger a full measuring pass"
         );
+    }
+
+    #[test]
+    fn tool_preview_strips_display_line_numbers_and_extracts_notes() {
+        // `read` format: right-aligned 5-digit number, `| `, content (blank lines are `65| `).
+        let raw = "   64| **观测指标**: 每阶段 token 数。\n   65| \n   66| --\n   67| \n   68| ## 反恶性循环协议（针对“压缩失真 → 再膨胀”）\n   69| \n   70|     indented code\n[truncated: showing lines 64..70 of 200; next offset=71]";
+        let cleaned = clean_tool_preview(raw);
+        assert!(cleaned.numbered);
+        assert_eq!((cleaned.first_line, cleaned.last_line), (64, 70));
+        assert_eq!(cleaned.body, "**观测指标**: 每阶段 token 数。\n\n--\n\n## 反恶性循环协议（针对“压缩失真 → 再膨胀”）\n\n    indented code");
+        assert_eq!(cleaned.notes, vec!["[truncated: showing lines 64..70 of 200; next offset=71]".to_string()]);
+        assert!(!cleaned.body.contains("64|"));
+
+        // Colon and box-drawing separators, blank numbered lines, extra indentation kept.
+        let colon = clean_tool_preview("1: first line\n2: \n3:   indented\n4: second");
+        assert!(colon.numbered);
+        assert_eq!(colon.body, "first line\n\n  indented\nsecond");
+        assert_eq!((colon.first_line, colon.last_line), (1, 4));
+        let bar = clean_tool_preview("10│ alpha\n11│     beta\n12│");
+        assert!(bar.numbered);
+        assert_eq!(bar.body, "alpha\n    beta");
+        assert_eq!((bar.first_line, bar.last_line), (10, 12));
+
+        // A gap marker inside a numbered read stays a subtle note, rest still stripped.
+        let gapped = clean_tool_preview("   1| one\n...\n   3| three\n[truncated]");
+        assert!(gapped.numbered);
+        assert_eq!(gapped.body, "one\nthree");
+        assert_eq!(gapped.notes, vec!["...".to_string(), "[truncated]".to_string()]);
+
+        // Shell output with timestamps is not line-numbered content and stays verbatim.
+        let shell = clean_tool_preview("12:30:01 INFO started\n12:30:02 INFO done");
+        assert!(!shell.numbered);
+        assert_eq!(shell.body, "12:30:01 INFO started\n12:30:02 INFO done");
+        assert!(shell.notes.is_empty());
+    }
+
+    #[test]
+    fn markdown_previews_are_cleaned_and_classified_by_extension() {
+        let raw = "    1| # 上下文方案\n    2| \n    3| **首选方案 3**：阶段性总结。\n    4| \n    5| | 指标 | 值 |\n    6| | --- | --- |\n    7| | token | 10 |\n    8| ```python\n    9| print('hi')\n   10| ```\n[truncated: showing lines 1..10 of 40; next offset=11]";
+        let cleaned = clean_tool_preview(raw);
+        assert!(cleaned.numbered);
+        assert!(cleaned.body.starts_with("# 上下文方案\n"));
+        assert!(cleaned.body.contains("**首选方案 3**"));
+        assert!(cleaned.body.contains("| token | 10 |"));
+        assert!(cleaned.body.contains("```python\nprint('hi')\n```"));
+        assert!(!cleaned.body.contains("1| "));
+        assert_eq!(cleaned.notes, vec!["[truncated: showing lines 1..10 of 40; next offset=11]".to_string()]);
+        assert_eq!(classify_preview("read", Some("docs/recommendation.md"), &cleaned, true), PreviewKind::Markdown);
+        assert_eq!(classify_preview("read_file", Some("NOTES.MDX"), &cleaned, true), PreviewKind::Markdown);
+        assert_eq!(classify_preview("read", Some("guide.markdown"), &cleaned, true), PreviewKind::Markdown);
+        assert_eq!(classify_preview("read", Some("notes.txt"), &cleaned, true), PreviewKind::Text);
+        assert_eq!(path_extension("C:\\repo\\v1.2\\README.MD"), "md");
+        assert_eq!(path_extension("Makefile"), "");
+        assert!(is_markdown_path("docs/a.mdx"));
+
+        // Path extraction from the tool-call args (the screenshot's args order).
+        let args = serde_json::json!({"limit": 60, "offset": 64, "path": "recommendation.md"});
+        assert_eq!(args_file_path(&args).as_deref(), Some("recommendation.md"));
+        assert_eq!(args_file_path(&serde_json::json!({"file_path": "src/lib.rs"})).as_deref(), Some("src/lib.rs"));
+        assert_eq!(args_file_path(&serde_json::json!({"filePath": "a.tsx"})).as_deref(), Some("a.tsx"));
+        assert_eq!(args_file_path(&serde_json::json!({"command": "ls"})), None);
+
+        // A failed read carries an error message, not numbered file content: stay plain text.
+        let err = clean_tool_preview("read failed: docs/recommendation.md: No such file or directory");
+        assert!(!err.numbered);
+        assert_eq!(classify_preview("read", Some("docs/recommendation.md"), &err, false), PreviewKind::Text);
+    }
+
+    #[test]
+    fn python_and_rust_previews_keep_indentation_and_map_to_code() {
+        let raw =
+            "    10| def add(a, b):\n    11|     \"\"\"Sum two numbers.\"\"\"\n    12|     # comment\n    13|     total = a + b\n    14|     return total\n";
+        let cleaned = clean_tool_preview(raw);
+        assert_eq!(
+            cleaned.body, "def add(a, b):\n    \"\"\"Sum two numbers.\"\"\"\n    # comment\n    total = a + b\n    return total",
+            "only the display prefix and its single separating space are removed; Python indentation stays"
+        );
+        assert_eq!((cleaned.first_line, cleaned.last_line), (10, 14));
+        let args = serde_json::json!({"limit": 60, "offset": 10, "path": "app/math_utils.py"});
+        let path = args_file_path(&args);
+        assert_eq!(classify_preview("read", path.as_deref(), &cleaned, true), PreviewKind::Code);
+        assert_eq!(preview_lang_label(path.as_deref(), PreviewKind::Code, &cleaned.body), "Python");
+        assert_eq!(crate::syntax::lang_for("app/math_utils.py"), crate::syntax::Lang::Python);
+
+        let rs = clean_tool_preview("    1| fn main() {\n    2|     let x = 1;\n    3| }");
+        assert_eq!(rs.body, "fn main() {\n    let x = 1;\n}");
+        assert_eq!(classify_preview("read", Some("src/main.rs"), &rs, true), PreviewKind::Code);
+        assert_eq!(preview_lang_label(Some("src/main.rs"), PreviewKind::Code, &rs.body), "Rust");
+
+        let toml = clean_tool_preview("    1| [package]\n    2| name = \"tea\"");
+        assert_eq!(classify_preview("read", Some("Cargo.toml"), &toml, true), PreviewKind::Code);
+        assert_eq!(preview_lang_label(Some("Cargo.toml"), PreviewKind::Code, &toml.body), "TOML");
+        assert_eq!(crate::syntax::lang_for("Cargo.toml"), crate::syntax::Lang::Config);
+        let sh = clean_tool_preview("    1| #!/bin/sh\n    2| if true; then echo hi; fi");
+        assert_eq!(classify_preview("read", Some("deploy.sh"), &sh, true), PreviewKind::Code);
+        assert_eq!(preview_lang_label(Some("deploy.sh"), PreviewKind::Code, &sh.body), "Shell");
+        // Extensions without a dedicated tokeniser still render as a captioned code block.
+        let html = clean_tool_preview("    1| <h1>Hi</h1>");
+        assert_eq!(classify_preview("read", Some("index.html"), &html, true), PreviewKind::Code);
+        assert_eq!(preview_lang_label(Some("index.html"), PreviewKind::Code, &html.body), "HTML");
+    }
+
+    #[test]
+    fn diff_previews_are_classified_and_colored_by_line_kind() {
+        let edit_preview = "@@ -10,2 +10,2 @@\n-   10| let x = 1;\n+   10| let x = 2;\n context\n[pre-image: abc123; use revert(path=\"src/main.rs\", handle=\"abc123\") to undo]";
+        let cleaned = clean_tool_preview(edit_preview);
+        assert!(!cleaned.numbered, "diff +/- prefixes are not display line numbers");
+        assert_eq!(cleaned.body, "@@ -10,2 +10,2 @@\n-   10| let x = 1;\n+   10| let x = 2;\n context");
+        assert_eq!(cleaned.notes, vec!["[pre-image: abc123; use revert(path=\"src/main.rs\", handle=\"abc123\") to undo]".to_string()]);
+        assert_eq!(classify_preview("edit", Some("src/main.rs"), &cleaned, true), PreviewKind::Diff);
+        assert_eq!(classify_diff_line("@@ -1,2 +1,2 @@"), DiffLineKind::Hunk);
+        assert_eq!(classify_diff_line("-   10| let x = 1;"), DiffLineKind::Del);
+        assert_eq!(classify_diff_line("+   10| let x = 2;"), DiffLineKind::Add);
+        assert_eq!(classify_diff_line(" context"), DiffLineKind::Context);
+
+        // apply_patch summary-only previews and `*** Begin Patch` diffs.
+        let patch = "A docs/new.md (+3 lines)\nD old.txt (pre-image: h1; revert(path=\"old.txt\", handle=\"h1\"))";
+        assert!(looks_like_diff(patch));
+        assert_eq!(classify_preview("apply_patch", None, &clean_tool_preview(patch), true), PreviewKind::Diff);
+        assert!(looks_like_diff("*** Begin Patch\n*** Update File: a.rs\n@@\n-a\n+b\n*** End Patch"));
+
+        // Plain shell output with a lone `+` line is not a diff.
+        assert!(!looks_like_diff("cargo test\nrunning 2 tests\n+1 passed\nok"));
+        let shell = clean_tool_preview("cargo test\nrunning 2 tests\nok\n[captured output saved: handle=h1. Use read_handle]");
+        assert_eq!(classify_preview("shell", None, &shell, true), PreviewKind::Text);
+        assert_eq!(shell.notes, vec!["[captured output saved: handle=h1. Use read_handle]".to_string()]);
+        // `write` result previews are messages, not file content, even for .md targets.
+        let write =
+            clean_tool_preview("wrote 5109 bytes (120 lines) to docs/README.md\n[pre-image: h9; use revert(path=\"docs/README.md\", handle=\"h9\") to undo]");
+        assert_eq!(classify_preview("write", Some("docs/README.md"), &write, true), PreviewKind::Text);
+        assert_eq!(write.notes.len(), 1);
+    }
+
+    #[test]
+    fn extensionless_previews_fall_back_to_json_or_plain_text() {
+        let json_preview = "{\n  \"name\": \"tea\",\n  \"count\": 3\n}";
+        let cleaned = clean_tool_preview(json_preview);
+        assert_eq!(classify_preview("web_fetch", None, &cleaned, true), PreviewKind::Code);
+        assert_eq!(preview_lang_label(None, PreviewKind::Code, &cleaned.body), "JSON");
+        let plain = clean_tool_preview("line one\nline two");
+        assert_eq!(classify_preview("shell", None, &plain, true), PreviewKind::Text);
+        assert_eq!(preview_lang_label(None, PreviewKind::Text, &plain.body), "Text");
+        // Numbered read without a path falls back to plain text unless it is JSON.
+        let numbered_json = clean_tool_preview("   1| {\n   2|   \"a\": 1\n   3| }");
+        assert_eq!(numbered_json.body, "{\n  \"a\": 1\n}");
+        assert_eq!(classify_preview("read", None, &numbered_json, true), PreviewKind::Code);
+        let numbered_plain = clean_tool_preview("   1| hello\n   2| world");
+        assert_eq!(classify_preview("read", None, &numbered_plain, true), PreviewKind::Text);
+    }
+
+    #[test]
+    fn preview_cap_truncates_on_char_boundaries() {
+        let body = "一二三四五";
+        let (shown, dropped) = cap_preview_chars(body, 2);
+        assert_eq!(shown, "一二");
+        assert_eq!(dropped, 3);
+        let (same, none) = cap_preview_chars(body, 99);
+        assert_eq!((same.as_str(), none), (body, 0));
+    }
+
+    #[test]
+    fn tool_card_is_open_by_default_and_collapses_via_persisted_state() {
+        fn render_card(ctx: &egui::Context, pal: &Palette, toggle_id: Id, args: &Value, preview: &str, links: &mut markdown::LinkCtx<'_>) -> f32 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 900.0))), ..Default::default() };
+            let mut height = 0.0f32;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(600.0);
+                    let top = ui.cursor().top();
+                    draw_tool_card(ui, pal, toggle_id, "read", args, "ok", preview, 2, links);
+                    height = ui.cursor().top() - top;
+                });
+            });
+            height
+        }
+        let pal = crate::theme::ThemeId::Light.palette();
+        let ctx = egui::Context::default();
+        let toggle_id = Id::new(("tool-open", "", 7u64, "call-7"));
+        let args = serde_json::json!({"limit": 60, "offset": 64, "path": "recommendation.md"});
+        let preview = "   64| # 标题\n   65| \n   66| **观测指标**: 每阶段 token 数。\n   67| \n   68| - 第一项\n   69| - 第二项\n";
+        let mut on_open = |_: markdown::FileLink| {};
+        let mut links = markdown::LinkCtx { resolver: None, on_open: &mut on_open, rects: None };
+        // Default state is expanded: renders args + preview document.
+        let open_h = render_card(&ctx, pal, toggle_id, &args, preview, &mut links);
+        // Collapsed via temp data: only the single header row remains.
+        ctx.data_mut(|d| d.insert_temp(toggle_id, false));
+        let closed_h = render_card(&ctx, pal, toggle_id, &args, preview, &mut links);
+        assert!(open_h > closed_h + 25.0, "expanded card ({open_h}) is taller than collapsed header ({closed_h})");
+        // State persists across frames until toggled again.
+        let still_closed_h = render_card(&ctx, pal, toggle_id, &args, preview, &mut links);
+        assert!((still_closed_h - closed_h).abs() < 0.01, "collapsed state survives across frames");
+        ctx.data_mut(|d| d.insert_temp(toggle_id, true));
+        let reopened_h = render_card(&ctx, pal, toggle_id, &args, preview, &mut links);
+        assert!((reopened_h - open_h).abs() < 0.5, "reopening restores the expanded height");
     }
 }

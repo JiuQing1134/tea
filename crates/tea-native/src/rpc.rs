@@ -142,6 +142,8 @@ pub enum UiMsg {
         success: bool,
     },
     Cli(CliResult),
+    /// Multi-agent hub event (discovery snapshot, timeline, focus, toast/error).
+    Agents(crate::agents::AgentMsg),
     /// Result of the native folder picker (path chosen, or None when cancelled).
     FolderPicked(Option<String>),
 }

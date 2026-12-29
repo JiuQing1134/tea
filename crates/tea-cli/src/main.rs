@@ -1,4 +1,5 @@
 mod ab;
+mod agents_cli;
 mod config;
 mod debug_cli;
 mod export;
@@ -6,6 +7,11 @@ mod ide;
 mod orchestrate;
 mod run;
 mod tui;
+
+/// Serializes unit tests that mutate process-wide environment variables
+/// (`TEA_CONFIG_DIR`, `HOME`, `USERPROFILE`) across test modules.
+#[cfg(test)]
+pub(crate) static CLI_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -52,10 +58,13 @@ enum Cmd {
     /// Search/install/enable/remove plugins (bundled catalog, local path, or git URL).
     Plugins(ide::PluginsCli),
     /// Connect Claude Code / Codex / DeepSeek skill & plugin repositories
-    /// (list, add, remove, refresh, catalog).
+    /// (list, add, remove, refresh, catalog; `--scope skills|plugins` selects the
+    /// scope; remote repositories are stored by URL only and browsed lazily).
     Sources(ide::SourcesCli),
     /// Debug a program with a DAP adapter (debugpy for Python; lldb-dap for Rust/C/C++).
     Debug(debug_cli::DebugCli),
+    /// Multi-agent hub: list/adopt/monitor/steer Claude Code, Codex and Tea sessions.
+    Agents(agents_cli::AgentsCli),
     /// Print environment probe (config, keys, sandbox availability).
     Doctor,
 }
@@ -772,6 +781,7 @@ async fn main() {
         Cmd::Plugins(a) => ide::plugins_cmd(a),
         Cmd::Sources(a) => ide::sources_cmd(a),
         Cmd::Debug(a) => debug_cli::run(a).await,
+        Cmd::Agents(a) => agents_cli::run(a),
         Cmd::Doctor => run::doctor(),
     };
     match code {

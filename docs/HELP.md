@@ -28,18 +28,18 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 ## 2. 界面与工作区
 
 - **工作区**：`文件 → 打开工作区…`（File → Open workspace…）选择项目文件夹，或点击输入框下方的文件夹 chip。项目级配置 `.tea/config.toml` 只有在信任该工作区后才生效（见第 3 节「工作区信任」）。
-- **布局**：最左侧活动栏依次为 Skills / Plugins / Files / Source Control / Items / Memory，底部是设置齿轮；侧边栏包含当前视图与底部对话历史（`+` 新建对话）；主列是聊天或文件标签页。调试器是独立窗口，从 `运行 → 打开调试窗口` 打开。
+- **布局**：最左侧活动栏依次为 Skills / Plugins / Files / Source Control / Items / Memory / Chats，底部是设置齿轮；点击活动栏的对话气泡（Chats）图标会在整个侧边栏显示聊天记录管理器（顶部「新建对话」按钮 + 会话列表，可选会话、查看运行状态、右键或「…」进行恢复 / Fork / Rewind / 复制 id / 删除），其他视图不再在底部常驻聊天记录小面板；主列是聊天或文件标签页。调试器是独立窗口，从 `运行 → 打开调试窗口` 打开。
 - **标题栏搜索**：居中的全局搜索框。`Ctrl+P` 只搜文件、`Ctrl+Shift+O` 只搜符号、`Ctrl+Shift+F` 只搜文件内容；输入后约 100 ms 防抖刷新结果，`↑ / ↓` 选择、`Enter` 打开、`Esc` 清空并关闭。
-- **Chat 模式（对话）**：输入框左下角切到「对话」。消息直接进入当前会话：流式回答、工具卡片、审批弹窗、Markdown 渲染。回合运行中仍可继续发送（进入队列，回合结束后自动发出，可在队列条上「立即发送 / 清空」）。支持粘贴（`Ctrl+V`）或拖放图片，每条消息最多 8 张；仅 Chat 模式支持图片。
+- **Chat 模式（对话）**：输入框左下角切到「对话」。消息直接进入当前会话：流式回答、工具卡片、审批弹窗、Markdown 渲染。工具卡片可点击标题行（read 旁的箭头/图标）折叠或展开；read 等工具输出按文件类型渲染（Markdown 渲染为文档、Python/Rust 等代码语法高亮、diff 红绿着色）。回合运行中仍可继续发送（进入队列，回合结束后自动发出，可在队列条上「立即发送 / 清空」）。支持粘贴（`Ctrl+V`）或拖放图片，每条消息最多 8 张；仅 Chat 模式支持图片。
 - **Task 模式**：切到「Task」后发送即把任务派发给编排器（Items / Tasks）。可在输入框下方选择归属的 Item（默认 Inbox，也可新建）。每个任务拥有独立会话、审批与验证报告；在 git 仓库中自动使用 worktree 隔离。在 Items 视图里可暂停、取消、引导（Steer）、查看差异（Diff）、应用（Apply）与清理（Cleanup）。
 - **Items / Tasks**：Item 是持久化的工作主题（标题、目标、简报、关联项目），把相关任务与交付物归在一起；Task 在后台并发执行（桌面端默认最多 3 个）。
 - **编辑器**：从 Files 视图打开文件成为标签页（语法高亮、Office 预览、断点 gutter）。`Ctrl+S` 保存；关闭未保存的标签页或窗口会先确认；手动修改的草稿按「工作区 + 路径」原子保存，重新打开时恢复。
-- **Skills / Plugins / Memory**：Skills 是按需加载的说明与流程（`SKILL.md`）；Plugins 打包技能、hooks 与 MCP 服务器（安装后默认停用，需显式启用）；Memory 查看并编辑工作区 `.tea/MEMORY.md`。可通过「技能与插件仓库」接入 Claude Code / Codex / DeepSeek 的仓库，安装其中的技能与插件。
+- **Skills / Plugins / Memory**：Skills 是按需加载的说明与流程（`SKILL.md`）；Plugins 打包技能、hooks 与 MCP 服务器（安装后默认停用，需显式启用）；Memory 查看并编辑工作区 `.tea/MEMORY.md`。技能仓库与插件仓库**分开管理、互不影响**：在 Skills 面板（或「设置 → Skills」）点「Skill repositories / 技能仓库」接入只供 Skills 目录使用的技能仓库；在 Plugins 面板（或「设置 → Plugins」）点「Plugin repositories / 插件仓库」接入只供 Plugins 目录使用的插件仓库，同一个仓库地址可分别在两个作用域各接入一次。远程仓库只需填 GitHub 地址（`https://github.com/owner/repo` 或 `owner/repo`）即可接入，**不会 git clone，也不会下载整个仓库**：Tea 通过 GitHub API 按需惰性拉取轻量元数据（列表与描述，缓存在 `~/.tea/sources-meta/`），只有安装某个技能或插件时才下载所选条目的文件；也支持接入本地文件夹（原地扫描）。所有已安装的技能与插件（包括来自 Claude Code / Codex / DeepSeek 目录或连接仓库的条目）卡片上都有「移除」按钮：Tea 自己目录下的副本会从磁盘删除；外部目录的条目只会从 Tea 隐藏（记录在 `~/.tea/hidden.json`），不会删除 `~/.claude`、`~/.codex` 等目录中的源文件，重新安装可恢复显示。
 - **Source Control**：只读查看工作区的 Working / Staged / 分支差异。
 - **终端**：`运行 → 打开外部终端`（Ctrl + 反引号键，或 `Alt+F12`）在系统终端中打开工作区目录；Tea 不内嵌终端。
 - **调试（DAP）**：独立调试窗口设置 Program / Args / Adapter（留空自动推断：Python → debugpy，Rust / C / C++ → lldb-dap）与「启动时暂停」；支持断点（条件、命中次数、日志点）、单步、调用栈、Locals、Evaluate 与 Watch 监视表达式。
 - **审批**：需要确认的工具调用会弹出审批框（工具、动作、资源、原因、预览）：拒绝、带反馈拒绝、允许一次、本会话允许、总是允许。审批门禁是阻塞的（fail-closed）；持久授权与 taint 状态可在 `设置 → 工作区信任` 中查看、逐项撤销或清空。
-- **会话操作**：在侧边栏底部的对话历史中右键，可 Fork / Rewind 会话。
+- **会话操作**：点击活动栏的 Chats（对话气泡）图标打开全侧边栏聊天记录管理器；点击「新建对话」创建新对话，点击会话行切换/恢复对话（运行中的对话继续在后台进行），点击行尾「…」或右键可恢复 / Fork / Rewind / 复制 session id / 删除会话。
 
 ## 3. 权限模式、推理强度与步骤超时
 
@@ -67,18 +67,18 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 
 ### 步骤超时（Step timeout）与其他会话设置
 
-- **步骤超时**：`设置 → 智能体与会话 → 步骤超时`，单位秒，**默认 120**，`0` = 不限，上限 3600。单个工具步骤超过该时长会被中断，并把带部分输出的超时结果返回给模型，由模型决定继续等待、读取更多输出或跳过。修改对下一回合生效。CLI 对应 `--step-timeout`（不传时 CLI 不限制）。
+- **步骤超时**：`设置 → 智能体与会话 → 步骤超时`，单位秒，**默认 120**，`0` = 不限，上限 3600。数字框可直接输入精确秒数（不可拖动数字调整）；下方提供带时间刻度（不限制 / 30s / 1m / 2m / 5m / 10m / 30m / 1h）的滑条，拖动或点击刻度即可调整并显示当前值。单个工具步骤超过该时长会被中断，并把带部分输出的超时结果返回给模型，由模型决定继续等待、读取更多输出或跳过。修改对下一回合生效。CLI 对应 `--step-timeout`（不传时 CLI 不限制）。
 - **先规划再执行（plan_first）/ 停止前验证（verify_gate）**：Plan 先生成 Done 清单；Verify 在改动文件后自动运行探测到的构建 / 测试计划，失败输出回灌模型继续修。
 - **上下文窗口（Context window）**：可选，按 token 覆盖模型默认窗口，启用证据保留压缩。输入框的上下文弹层中可随时「立即压缩」（Compact now）：空闲时立即压缩，运行中则在回合结束时压缩。
 
 ## 4. 设置中心
 
-`Ctrl+,` / `Ctrl+Alt+S` 或 `文件 → 设置…` 打开设置。它是可拖动标题移动的浮窗（非模态），`Esc` 关闭。左侧页面：
+`Ctrl+,` / `Ctrl+Alt+S` 或 `文件 → 设置…` 打开设置。设置是一个独立的固定尺寸顶层窗口（与主窗口并列，可拖动标题栏自由移动，但不可通过边缘拖动改变大小/最大化；点击主窗口或设置窗口即可各自置前），`Esc` 或返回关闭。左侧页面：
 
 - **外观与语言**：四套主题（Light / Cream / Green / Black）与 7 种界面语言（简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch）。
 - **模型与 API**：服务商预设一键配置——**DeepSeek**（`https://api.deepseek.com`，默认模型 `deepseek-flash`，可选 `deepseek-v4-pro`）、**Anthropic (Claude)**、**OpenAI**、**OpenRouter**、**Command Code**，以及 **自定义服务商（Custom provider）** 完整编辑器（wire 格式、Base URL、认证方式、默认模型、模型列表）。输入 API Key 即可创建或更新 profile，Key 以掩码显示，还可从端点获取模型列表。公网端点只允许 HTTPS，明文 HTTP 仅限本机 / 私网地址。
 - **提示词**：保存可复用的提示词模板，点击即可插入输入框。
-- **Skills / Plugins**：已安装列表、内置目录、技能与插件仓库及详情。
+- **Skills / Plugins**：已安装列表、内置目录、技能仓库 / 插件仓库（各自页面顶部的「Repositories」分别管理对应作用域的仓库）及详情。
 - **智能体与会话**：策略（权限模式）、Plan / Verify 开关、推理强度、步骤超时、上下文窗口、服务商与模型。
 - **工作区信任**：信任状态与生效配置，以及会话安全区（taint 来源与清除、持久授权列表与撤销）。
 - **Host、余额与当前会话**：sidecar 路径、会话状态与余额。
@@ -154,6 +154,8 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 | `TEA_LSP_CMD` | 覆盖 LSP 诊断命令 |
 | `TEA_SANDBOX` | 设为 `lowbox` 启用 Windows 低完整性写沙箱 |
 | `TEA_WEB_FETCH_ALLOW_PRIVATE` | 设为 `1` 允许 `web_fetch` 访问私网 / 回环地址 |
+| `TEA_CLAUDE_BIN` / `TEA_CODEX_BIN` | 指定 Claude Code / Codex CLI 可执行文件路径（默认从 PATH 查找） |
+| `TEA_ACP_BIN_<AGENT_ID>` | 指定某个 ACP 目录 Agent 的可执行文件（如 `TEA_ACP_BIN_GEMINI`） |
 
 默认模型：DeepSeek `deepseek-flash`，Anthropic `claude-sonnet-4-5`，mock `mock`。
 
@@ -174,7 +176,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 | `te search files / content / symbols <查询>` | 快速文件、内容（`--regex`、`--case-sensitive`）、符号搜索 |
 | `te skills list / search / install / remove` | 管理技能（`install` 支持 `--name` / `--path` / `--url`） |
 | `te plugins list / search / install / remove / enable / disable` | 管理插件 |
-| `te sources list / add <目标…> / remove / refresh / catalog` | 接入 Claude Code / Codex / DeepSeek 技能与插件仓库（`add` 可一次接多个目标并行抓取） |
+| `te sources list / add <目标…> / remove / refresh / catalog` | 管理技能仓库（`--scope skills`）与插件仓库（`--scope plugins`）；`add` 只保存 GitHub 地址或原地扫描本地文件夹（不 clone、不下载整个仓库），安装时才下载所选条目，可一次接多个目标 |
 | `te item list / show / create / update / delete` | 管理编排 Items |
 | `te task list / show / dispatch / cancel / pause / steer / cleanup / diff / apply` | 管理编排 Tasks |
 | `te mcp list` | 列出已配置 MCP 服务器暴露的工具 |
@@ -265,11 +267,24 @@ te run --help
 - **Tea 主目录 `~/.tea`**：与 `~/.claude`、`~/.codex` 同级的用户目录（Windows `C:\Users\<用户名>\.tea`，Linux / macOS `$HOME/.tea`），可用 `TEA_CONFIG_DIR` 直接覆盖整个目录，或设置 `TEA_HOME` 使用 `$TEA_HOME/.tea`（测试 / 隔离用）。目录内容：
   - `config.toml`：用户配置（provider、model、角色模型 planner / verifier / summarizer / subagent、`[[permissions]]`、`[[mcp.servers]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等）。
   - `native-ui.json`：桌面端设置（主题、语言、服务商 profile、新会话默认值、提示词、调试断点与监视表达式等）。
-  - `providers.json`、`approvals.toml`（持久「总是允许」授权）、`skills/`、`plugins/`、`sources/`（技能 / 插件仓库）、`native-drafts/`（编辑器草稿）等。
+  - `providers.json`、`approvals.toml`（持久「总是允许」授权）、`skills/`、`plugins/`、`sources.json`（已接入仓库注册表，按 `skills` / `plugins` 作用域分开存储）、`sources-meta/`（远程仓库的轻量元数据缓存，按作用域 / 仓库 id 存放，6 小时过期）、`native-drafts/`（编辑器草稿）等。`skills/` 是 Tea 全局技能目录，启动时自动创建；桌面端启动或刷新技能列表时，会把 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills`、`~/.dsh/skills` 等外部目录中的技能复制到 `~/.tea/skills/` 统一管理（已有同名目录不覆盖，已从 Tea 移除的不会重新导入，外部源文件始终保留）。
   - `projects/<项目键>/project.json`：记录该键对应的规范化工作区绝对路径与键名；`projects/<项目键>/sessions/<会话 id>/events.jsonl`：该工作区的全部会话事件日志。项目键由工作区文件夹名（清洗为小写字母、数字、`-`、`_`，最多 40 字符）与规范化路径（canonical、斜杠分隔、Windows 下小写）的 8 位十六进制稳定 FNV-1a 哈希组成，例如 `tea-a1b2c3d4`。
 - **旧目录迁移**：首次使用 `~/.tea` 时，会把旧版配置目录（Windows `%APPDATA%\tea`，Linux / macOS `$XDG_CONFIG_HOME/tea` 或 `~/.config/tea`）中缺失的文件 / 子目录一次性复制到 `~/.tea`（不覆盖 `~/.tea` 已有文件，不删除旧目录；设置 `TEA_CONFIG_DIR` / `TEA_HOME` 时不迁移）。旧版会话 `<工作区>/.tea/sessions/<id>` 仍可列出、查看、搜索与 resume，并在首次访问时尽力迁移到 `~/.tea/projects/<项目键>/sessions/`（复制成功后清理旧目录；工作区只读或迁移失败时退回读取旧路径）。
 - **工作区 `.tea`**（按项目保留，不随会话迁移）：`.tea/config.toml`（信任后生效）、`.tea/artifacts`、`.tea/exports`（`te sessions export` 默认输出目录）、`.tea/attachments`、`.tea/MEMORY.md`、`.tea/skills/`、`.tea/orchestrator.json`、`.tea/worktrees/`。
 - **sidecar 查找顺序**（桌面端）：`TEA_BIN` → 桌面程序同目录下的 `te`（或 `te-<triple>`）→ 构建目录 `target/debug/te` 或 `target/release/te` → `PATH`。
+
+### 6.7 多 Agent 控制（`te agents` 与桌面 Agents 视图）
+
+Tea 的 `crates/tea-agents` 把 Claude Code、Codex、ACP 生态 Agent 与 Tea 会话收进一个控制面；桌面端左侧活动栏最后一个「Agents」图标打开舰队列表与详情（时间线、输入框、审批卡片、Guide to completion 自动指导、New agent 表单），不影响正在运行的 Chats。
+
+- **Claude Code**：`te agents list` 通过 `claude agents --json --all` 发现运行中的交互/后台会话（并合并 `~/.claude/projects/**/*.jsonl` 历史）；`te agents spawn --provider claude --prompt …` 启动后台会话；`te agents send <key> …` 在空闲时 `stop` 后 `--bg --resume <session-id>` 继续同一会话，忙时排队（`--now` 中断并立即发送）。对正在运行的交互会话发送消息时由 Claude 自动派生副本（fork），原会话不被修改。
+- **Codex**：通过 `codex app-server` JSON-RPC（`thread/start`、`thread/resume`、`thread/fork`、`turn/start`、`turn/steer`、`turn/interrupt` + 审批回执）控制；外部会话首次发送先 fork 成 Tea 管理的副本。真实 `~/.codex` 因过期 ChatGPT 凭据卡在 cloud-config 时自动改用 `~/.tea/codex-home`（仅复制 `config.toml`，不含 `auth.json`）。CLI 的 `spawn` / `send` 会等待回合完成后打印最终回答。
+- **ACP Agent**：`te agents spawn --provider acp --agent gemini --prompt …`（目录中 23 个 ACP Agent：Gemini CLI、OpenCode、Goose、Cline、Cursor、Copilot、Kimi、Droid、Qwen Code、CodeBuddy、Grok 等）；`session/request_permission` 在桌面端显示为批准/拒绝卡片，CLI 等待时需显式 `--auto-approve` 才会自动批准。ACP 会话只在 Tea 进程存活期间存在，暂不支持中断。
+- **Tea 会话**：只读镜像进同一列表/时间线；继续对话请在 Chats 中打开。
+- **自动指导**：`te agents guide <key> --goal "…" [--stay]`（或桌面端 Guide to completion）：空闲时检查最后一条助手消息是否包含 `[TEA_DONE]`，否则发送下一步督促，最多 `--max-nudges` 次。
+- **目录与图标**：桌面 Settings → Agents 列出 51 个受支持 Agent（内嵌品牌图标、本机是否安装/找到配置、ACP 标记）；Settings → Models & API → Provider library 列出 59 个服务商（点击即打开预填的编辑器）。
+- **文件**：`~/.tea/agents-state.json`（指令、Claude 后台短 id、Tea 管理的 Codex 线程）；`~/.tea/codex-home/`（隔离回退 home）。
+
 
 <!-- lang:en -->
 # Tea Help
@@ -287,18 +302,18 @@ Tea is a pure-Rust coding and office agent harness plus a native desktop IDE (`t
 ## 2. Interface and workspaces
 
 - **Workspace** — `File → Open workspace…` picks the project folder, or click the folder chip under the composer. Project-level `.tea/config.toml` only takes effect after the workspace is trusted (see "Workspace trust" in section 3).
-- **Layout** — the left activity rail holds Skills / Plugins / Files / Source Control / Items / Memory with the settings gear at the bottom; the sidebar shows the active view and the chat history at the bottom (`+` new chat); the main column holds the chat or file tabs. The debugger is a separate window opened from `Run → Open debug window`.
+- **Layout** — the left activity rail holds Skills / Plugins / Files / Source Control / Items / Memory / Chats with the settings gear at the bottom; clicking the speech-bubble Chats icon fills the whole sidebar with the chat-history manager (a full-width New chat action plus the session list, with Resume / Fork / Rewind / Copy session id / Delete via the row "…" button or right-click); other views no longer pin a mini chat-history pane at the bottom. The main column holds the chat or file tabs. The debugger is a separate window opened from `Run → Open debug window`.
 - **Title-bar search** — the centered global search box. `Ctrl+P` searches files only, `Ctrl+Shift+O` symbols only, `Ctrl+Shift+F` file contents only; results refresh after a ~100 ms debounce, `↑ / ↓` select, `Enter` opens, `Esc` clears and closes.
-- **Chat mode** — the "Chat" toggle at the bottom-left of the composer sends messages straight into the current session: streaming answers, tool cards, approval dialogs, Markdown rendering. You can keep typing while a turn runs: messages queue and are sent when the turn ends (Send now / Clear on the queue bar). Paste (`Ctrl+V`) or drop images, up to 8 per message; images are supported in Chat mode only.
+- **Chat mode** — the "Chat" toggle at the bottom-left of the composer sends messages straight into the current session: streaming answers, tool cards, approval dialogs, Markdown rendering. Tool cards collapse/expand by clicking their header row (the chevron/icon next to the tool name); `read` previews render by file type (Markdown as formatted documents, Python/Rust/etc. as syntax-highlighted code, diffs with red/green lines). You can keep typing while a turn runs: messages queue and are sent when the turn ends (Send now / Clear on the queue bar). Paste (`Ctrl+V`) or drop images, up to 8 per message; images are supported in Chat mode only.
 - **Task mode** — switch the composer to "Task" to dispatch the prompt to the orchestrator (Items / Tasks). Pick the owning Item under the composer (Inbox by default, or create one). Each task gets its own session, approvals and verification report; git repositories isolate tasks in worktrees automatically. Manage tasks from the Items view: pause, cancel, steer, diff, apply and cleanup.
 - **Items / Tasks** — an Item is a durable work theme (title, goal, brief, associated projects) grouping related tasks and delivered files; tasks run concurrently in the background (up to 3 by default in the desktop app).
 - **Editor** — open files from the Files view as tabs (syntax highlighting, Office preview, breakpoint gutter). `Ctrl+S` saves; closing a dirty tab or the window asks first; manual edits are persisted atomically per workspace + path and restored when reopened.
-- **Skills / Plugins / Memory** — Skills are on-demand instructions and workflows (`SKILL.md`); Plugins bundle skills, hooks and MCP servers (disabled after install until you enable them); Memory shows and edits the workspace `.tea/MEMORY.md`. Connect Claude Code / Codex / DeepSeek repositories through the skill & plugin repositories dialog to install their skills and plugins.
+- **Skills / Plugins / Memory** — Skills are on-demand instructions and workflows (`SKILL.md`); Plugins bundle skills, hooks and MCP servers (disabled after install until you enable them); Memory shows and edits the workspace `.tea/MEMORY.md`. Skill repositories and plugin repositories are managed **separately and independently**: open "Skill repositories" from the Skills panel (or Settings → Skills) to connect repositories that feed only the Skills catalog; open "Plugin repositories" from the Plugins panel (or Settings → Plugins) for repositories that feed only the Plugins catalog. The same repository URL can be connected once in each scope. Remote repositories connect by GitHub URL only (`https://github.com/owner/repo` or `owner/repo`) — **nothing is cloned and the full repository is never downloaded**: Tea browses lightweight metadata (listing and descriptions, cached under `~/.tea/sources-meta/`) lazily through the GitHub API, and downloads only the files of the skill or plugin you choose to install. Local folders are also supported and scanned in place. Every installed skill and plugin (including entries from Claude Code / Codex / DeepSeek directories or connected repositories) has a Remove button: Tea-owned copies are deleted from disk, while external entries are only hidden from Tea in `~/.tea/hidden.json` — source files under `~/.claude`, `~/.codex`, etc. are never deleted, and reinstalling makes them visible again.
 - **Source Control** — read-only diffs for Working / Staged / branch changes.
 - **Terminal** — `Run → Open external terminal` (Ctrl + backtick key, or `Alt+F12`) opens the workspace folder in the system terminal; Tea has no embedded terminal.
 - **Debug (DAP)** — the separate debug window takes Program / Args / Adapter (auto-detected when empty: Python → debugpy, Rust / C / C++ → lldb-dap) and stop-on-entry; it supports breakpoints (condition, hit count, log message), stepping, call stack, Locals, Evaluate and Watch expressions.
 - **Approvals** — tool calls that need confirmation open an approval card (tool, action, resource, reason, preview): Deny, Deny with feedback, Allow once, Allow for session, Always allow. The gate is blocking and fail-closed; persisted grants and taint state are managed under Settings → Workspace trust.
-- **Session actions** — right-click a chat in the sidebar history to Fork / Rewind it.
+- **Session actions** — open the Chats view from the activity rail's speech-bubble icon; use the full-width New chat action to start a new conversation (the current one keeps running in the background), click a session row to switch/resume it, and use the row "…" button or right-click to Resume / Fork / Rewind / Copy session id / Delete.
 
 ## 3. Permission modes, reasoning effort and step timeout
 
@@ -326,18 +341,18 @@ Set it in the model popover (the model chip under the composer) or under Setting
 
 ### Step timeout and other session settings
 
-- **Step timeout** — Settings → Agent & session → Step timeout, in seconds, **default 120**, `0` = no limit, clamped to 3600. A tool step that runs longer is interrupted and a timeout observation with partial output is returned to the model, which decides whether to keep waiting, read more output or skip. Changes take effect on the next turn. CLI equivalent: `--step-timeout` (the CLI has no limit unless you pass it).
+- **Step timeout** — Settings → Agent & session → Step timeout, in seconds, **default 120**, `0` = no limit, clamped to 3600. Type exact seconds in the plain text box (the number cannot be dragged); a labeled track below (No limit / 30s / 1m / 2m / 5m / 10m / 30m / 1h) can be dragged or clicked to adjust it. A tool step that runs longer is interrupted and a timeout observation with partial output is returned to the model, which decides whether to keep waiting, read more output or skip. Changes take effect on the next turn. CLI equivalent: `--step-timeout` (the CLI has no limit unless you pass it).
 - **Plan before acting (plan_first) / Verify on stop (verify_gate)** — plan first (Done checklist); after file changes run the detected build / test verify plan automatically and feed failures back to the model.
 - **Context window** — optional token override of the model's context window; enables evidence-preserving compaction. The context popover in the composer offers Compact now at any time: immediately when idle, at turn end while running.
 
 ## 4. Settings hub
 
-Open with `Ctrl+,` / `Ctrl+Alt+S` or `File → Settings…`. It is a draggable, non-modal floating sheet; `Esc` closes it. Pages:
+Open with `Ctrl+,` / `Ctrl+Alt+S` or `File → Settings…`. Settings is an independent fixed-size top-level window next to the main window: drag its header to move it anywhere on the desktop, but it cannot be resized by dragging edges or maximized; click the main or settings window to bring that window to front. `Esc` or Back closes it. Pages:
 
 - **Appearance & language** — four themes (Light / Cream / Green / Black) and seven UI languages (简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch).
 - **Models & API** — one-click provider presets: **DeepSeek** (`https://api.deepseek.com`, default model `deepseek-flash`, also `deepseek-v4-pro`), **Anthropic (Claude)**, **OpenAI**, **OpenRouter**, **Command Code**, plus **Custom provider** (full editor: wire format, base URL, auth style, default model, model list). Entering an API key creates or updates the profile; keys are masked; models can be fetched from the endpoint. Public endpoints must be HTTPS; plain HTTP is allowed only for loopback / private addresses.
 - **Prompts** — saved reusable prompt templates; click one to insert it into the composer.
-- **Skills / Plugins** — installed lists, bundled catalog, skill & plugin repositories, and detail views.
+- **Skills / Plugins** — installed lists, bundled catalog, skill repositories / plugin repositories (each page's Repositories entry manages only its own scope), and detail views.
 - **Agent & session** — policy (permission mode), Plan / Verify toggles, reasoning effort, step timeout, context window, provider and model.
 - **Workspace trust** — trust status and effective config, plus the session safety area (taint source and clearing, persisted grants list and revocation).
 - **Host, balance & session** — sidecar path, session state and balance.
@@ -413,6 +428,8 @@ Notes:
 | `TEA_LSP_CMD` | Overrides the LSP diagnostics command |
 | `TEA_SANDBOX` | Set to `lowbox` to enable the Windows low-integrity write sandbox |
 | `TEA_WEB_FETCH_ALLOW_PRIVATE` | Set to `1` to let `web_fetch` reach private / loopback hosts |
+| `TEA_CLAUDE_BIN` / `TEA_CODEX_BIN` | Explicit Claude Code / Codex CLI executable paths (default: resolved on PATH) |
+| `TEA_ACP_BIN_<AGENT_ID>` | Executable override for one ACP catalog agent (e.g. `TEA_ACP_BIN_GEMINI`) |
 
 Default models: DeepSeek `deepseek-flash`, Anthropic `claude-sonnet-4-5`, mock `mock`.
 
@@ -433,7 +450,7 @@ Default models: DeepSeek `deepseek-flash`, Anthropic `claude-sonnet-4-5`, mock `
 | `te search files / content / symbols <QUERY>` | Fast file, content (`--regex`, `--case-sensitive`) and symbol search |
 | `te skills list / search / install / remove` | Manage skills (`install` accepts `--name` / `--path` / `--url`) |
 | `te plugins list / search / install / remove / enable / disable` | Manage plugins |
-| `te sources list / add <TARGET…> / remove / refresh / catalog` | Connect Claude Code / Codex / DeepSeek skill & plugin repositories (`add` takes several targets and fetches them in parallel) |
+| `te sources list / add <TARGET…> / remove / refresh / catalog` | Manage skill repositories (`--scope skills`) and plugin repositories (`--scope plugins`); `add` stores a GitHub URL or scans a local folder in place (no clone, no full-repo download) and downloads only the selected entry on install; several targets can be added at once |
 | `te item list / show / create / update / delete` | Manage orchestration Items |
 | `te task list / show / dispatch / cancel / pause / steer / cleanup / diff / apply` | Manage orchestration Tasks |
 | `te mcp list` | List the tools exposed by configured MCP servers |
@@ -524,8 +541,20 @@ te run --help
 - **Tea home `~/.tea`** — a user-folder directory next to `~/.claude` and `~/.codex` (Windows `C:\Users\<name>\.tea`, Linux / macOS `$HOME/.tea`). Override the whole directory with `TEA_CONFIG_DIR`, or set `TEA_HOME` to use `$TEA_HOME/.tea` (tests / isolation). Contents:
   - `config.toml` — user config (provider, model, role models planner / verifier / summarizer / subagent, `[[permissions]]`, `[[mcp.servers]]`, `[[hooks]]`, `[subagent]`, `[verify]`, …).
   - `native-ui.json` — desktop settings (theme, language, provider profiles, new-session defaults, prompts, debug breakpoints and watch expressions, …).
-  - `providers.json`, `approvals.toml` (persisted "always allow" grants), `skills/`, `plugins/`, `sources/` (skill / plugin repositories), `native-drafts/` (editor drafts), ….
+  - `providers.json`, `approvals.toml` (persisted "always allow" grants), `skills/`, `plugins/`, `sources.json` (connected repository registry, stored per `skills` / `plugins` scope), `sources-meta/` (lightweight remote metadata cache per scope / repository id, 6 h TTL), `native-drafts/` (editor drafts), …. `skills/` is Tea's global skills directory and is created automatically on launch; on desktop startup and whenever the Skills list refreshes, skills found in external agent stores (`~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`, `~/.dsh/skills`, …) are copied into `~/.tea/skills/` for unified management (existing copies are never overwritten, skills removed from Tea are not re-imported, and the external source files always stay untouched).
   - `projects/<project-key>/project.json` (normalized absolute workspace path + key) and `projects/<project-key>/sessions/<session id>/events.jsonl` (all session event logs for that workspace). The project key is the workspace folder name (sanitized to lowercase letters, digits, `-`, `_`, at most 40 chars) plus 8 hex digits of a stable FNV-1a hash of the normalized path (canonical, slash-separated, lowercased on Windows), e.g. `tea-a1b2c3d4`.
 - **Legacy migration**: the first time `~/.tea` is used, missing files / subdirectories from the legacy config directory (Windows `%APPDATA%\tea`; Linux / macOS `$XDG_CONFIG_HOME/tea` or `~/.config/tea`) are copied once into `~/.tea` (existing `~/.tea` files are never overwritten and the legacy directory is kept; skipped when `TEA_CONFIG_DIR` / `TEA_HOME` is set). Legacy sessions `<workspace>/.tea/sessions/<id>` stay listable, viewable, searchable and resumable, and are migrated best-effort into `~/.tea/projects/<project-key>/sessions/` on first access (the legacy directory is removed after a complete copy; if the workspace or home is read-only the legacy path keeps being read).
 - **Workspace `.tea`** (kept per project, not moved with sessions): `.tea/config.toml` (effective once trusted), `.tea/artifacts`, `.tea/exports` (default output of `te sessions export`), `.tea/attachments`, `.tea/MEMORY.md`, `.tea/skills/`, `.tea/orchestrator.json`, `.tea/worktrees/`.
 - **Sidecar lookup order** (desktop): `TEA_BIN` → `te` (or `te-<triple>`) next to the desktop executable → `target/debug/te` or `target/release/te` → `PATH`.
+
+### 6.7 Multi-agent control (`te agents` and the desktop Agents view)
+
+`crates/tea-agents` brings Claude Code, Codex, ACP agents and Tea sessions into one control plane. The last icon on the desktop activity rail (**Agents**) opens the fleet list and detail view (timeline, composer, approval cards, **Guide to completion**, new-agent form) without disturbing running Chats.
+
+- **Claude Code** — `te agents list` uses `claude agents --json --all` for live interactive/background sessions (merged with `~/.claude/projects/**/*.jsonl` history). `te agents spawn --provider claude --prompt …` starts a background session; `te agents send <key> …` stops an idle background session and wakes the same session with `--bg --resume <session-id>`; busy sessions queue (`--now` interrupts and sends immediately). Sending to a live interactive session makes Claude start a copy with the full context — the original is never written by Tea.
+- **Codex** — controlled through `codex app-server` JSON-RPC (`thread/start`, `thread/resume`, `thread/fork`, `turn/start`, `turn/steer`, `turn/interrupt` + approval replies). External sessions are forked into a Tea-managed copy on first send. When a real `~/.codex` blocks on its cloud-config bundle because of stale ChatGPT credentials, Tea retries with `~/.tea/codex-home` (a private copy of `config.toml` only, no `auth.json`). CLI `spawn` / `send` wait for the turn and print the final answer.
+- **ACP agents** — `te agents spawn --provider acp --agent gemini --prompt …` (23 ACP catalog agents: Gemini CLI, OpenCode, Goose, Cline, Cursor, Copilot, Kimi, Droid, Qwen Code, CodeBuddy, Grok, …). `session/request_permission` appears as Approve/Deny cards in the desktop app; a CLI wait only auto-approves with explicit `--auto-approve`. ACP sessions live while Tea is running; interrupt is not exposed yet.
+- **Tea sessions** — mirrored read-only into the same list/timeline; continue them in Chats.
+- **Auto-guidance** — `te agents guide <key> --goal "…" [--stay]` (or the desktop Guide panel) checks for `[TEA_DONE]` when the agent becomes idle and otherwise sends the next nudge, up to `--max-nudges`.
+- **Catalogs and icons** — Settings → Agents lists 51 supported agents (embedded brand icons, local install/config detection, ACP badge); Settings → Models & API → Provider library lists 59 providers (click to open the editor pre-filled).
+- **Files** — `~/.tea/agents-state.json` (directives, Claude background short ids, Tea-owned Codex threads); `~/.tea/codex-home/` (isolated fallback home).

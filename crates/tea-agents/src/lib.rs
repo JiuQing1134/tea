@@ -1,0 +1,22 @@
+//! Tea multi-agent hub.
+//!
+//! Pure discovery, protocol adaptation and orchestration for Tea's own sessions plus
+//! external coding agents (Claude Code, Codex, and any ACP-speaking CLI in the catalog).
+//! No egui / tokio dependencies, so both `te` (CLI) and `tea-native` can embed it.
+
+pub mod acp;
+pub mod acp_sessions;
+pub mod catalog;
+pub mod claude;
+pub mod cli;
+pub mod codex;
+pub mod hub;
+pub mod paths;
+pub mod provider_catalog;
+pub mod tea;
+pub mod types;
+pub mod util;
+
+pub use hub::Hub;
+pub use paths::AgentPaths;
+pub use types::*;

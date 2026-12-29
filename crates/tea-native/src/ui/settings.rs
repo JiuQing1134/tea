@@ -23,6 +23,7 @@ fn page_title(p: SettingsPage) -> &'static str {
         SettingsPage::AgentSession => "Agent & session",
         SettingsPage::Trust => "Workspace trust",
         SettingsPage::Host => "Host, balance & session",
+        SettingsPage::Agents => "Agents",
     }
 }
 
@@ -37,33 +38,31 @@ fn page_sub(p: SettingsPage) -> &'static str {
         SettingsPage::AgentSession => "Agent permissions, reasoning, planning, verification and step budget for new and current sessions",
         SettingsPage::Trust => "Workspace trust, session safety and persisted approvals",
         SettingsPage::Host => "Sidecar binary, session state and provider balance",
+        SettingsPage::Agents => "Supported coding agents, local detection and ACP readiness",
     }
 }
 
 /// Compact "Repositories" entry at the top of the Settings → Skills / Plugins pages: a
-/// muted caption plus a Soft button that opens the non-modal Sources dialog (connect
-/// Claude Code / Codex / DeepSeek skill & plugin repositories, or remove them). The sidebar
-/// Skills / Plugins views keep only their search box and result list.
-fn repositories_entry(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+/// muted scope caption ("Skill repositories" on the Skills page, "Plugin repositories" on
+/// the Plugins page) plus a Soft button that opens the non-modal Sources dialog scoped to
+/// that page. The sidebar Skills / Plugins toolbars have their own scoped repositories
+/// entry as well.
+fn repositories_entry(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, scope: &str) {
     let pal = app.theme.palette();
+    let scope = crate::ui::sources::scope_of(scope);
+    let title = t(crate::ui::sources::scope_title_key(scope));
     ui.horizontal(|ui| {
         // Truncate the caption to the room left beside the measured button so a long
         // translation never runs under / pushes out the right-aligned Repositories button.
         let btn_label = t("Repositories");
         let gap = ui.spacing().item_spacing.x;
         let btn_w = crate::ui::button_width(ui, &btn_label);
-        let caption = crate::ui::truncate_width(
-            ui.painter(),
-            &t("Skill & plugin repositories"),
-            FontId::proportional(11.5),
-            (ui.available_width() - btn_w - gap - 4.0).max(40.0),
-        );
-        ui.add(egui::Label::new(RichText::new(caption).size(11.5).color(pal.muted)).selectable(false));
+        let caption = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(11.5), (ui.available_width() - btn_w - gap - 4.0).max(40.0));
+        ui.add(egui::Label::new(RichText::new(caption).size(11.5).color(pal.muted)).selectable(false))
+            .on_hover_text(t(crate::ui::sources::scope_entry_tip_key(scope)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if crate::ui::text_button(ui, pal, &btn_label, Btn::Soft, true).clicked() {
-                app.dialog = Some(crate::app::Dialog::Sources);
-                app.load_sources(ctx);
-                crate::ui::overlays::raise_window(ctx, "dialog-sources");
+                app.open_sources(scope, ctx);
             }
         });
     });
@@ -75,11 +74,10 @@ pub(crate) fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("tea-settings-window")
 }
 
-/// Preferred / minimum inner size of the settings OS window.
+/// Fixed inner size of the settings OS window. The settings window is a movable but
+/// non-resizable panel (like a preferences window): dragging its edges must never resize it.
 const WINDOW_W: f32 = 940.0;
 const WINDOW_H: f32 = 660.0;
-const WINDOW_MIN_W: f32 = 600.0;
-const WINDOW_MIN_H: f32 = 420.0;
 
 /// egui temp-data flag: is the settings OS viewport currently alive (shown this pass)?
 fn live_id() -> egui::Id {
@@ -148,13 +146,19 @@ fn viewport_builder(title: String, pos: Option<egui::Pos2>) -> egui::ViewportBui
     let mut builder = egui::ViewportBuilder::default()
         .with_title(title)
         .with_inner_size([WINDOW_W, WINDOW_H])
-        .with_min_inner_size([WINDOW_MIN_W, WINDOW_MIN_H])
-        .with_resizable(true)
+        // Fixed size: min == max == inner size plus `resizable(false)` pins the window on
+        // every backend (Windows/Linux ignore edge drags, X11 size hints, macOS style mask).
+        .with_min_inner_size([WINDOW_W, WINDOW_H])
+        .with_max_inner_size([WINDOW_W, WINDOW_H])
+        .with_resizable(false)
+        .with_maximized(false)
+        .with_maximize_button(false)
         .with_app_id("dev.tea.settings");
     // Windows/Linux: Tea draws its own chrome (borderless window dragged from the content
-    // header via `ViewportCommand::StartDrag`, resized from the side/bottom edges via
-    // `window_edges`), matching the main Tea window. macOS keeps its native title bar and
-    // traffic lights and gets native drag/resize for free.
+    // header via `ViewportCommand::StartDrag`), matching the main Tea window. The window is
+    // fixed-size and is never resized from its edges (`window_edges` is not called for it).
+    // macOS keeps its native title bar and traffic lights; `with_resizable(false)` disables
+    // native edge resizing there too.
     #[cfg(target_os = "macos")]
     {
         builder = builder.with_decorations(true);
@@ -187,12 +191,14 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     let page = effective_page(app);
     let title = format!("Tea — {}", t(page_title(page)));
     let builder = viewport_builder(title, app.settings_window_pos);
-    ctx.show_viewport_immediate(viewport_id(), builder, |ctx, class| {
-        if class == egui::ViewportClass::Embedded {
-            draw_embedded(app, ctx);
-            return;
-        }
-        draw_window(app, ctx, !was_live);
+    crate::ui::with_viewport_label_selection(ctx, viewport_id(), || {
+        ctx.show_viewport_immediate(viewport_id(), builder, |ctx, class| {
+            if class == egui::ViewportClass::Embedded {
+                draw_embedded(app, ctx);
+                return;
+            }
+            draw_window(app, ctx, !was_live);
+        });
     });
     set_window_live(ctx, native && app.settings_open);
     if native && app.settings_open && !was_live {
@@ -250,8 +256,9 @@ fn draw_window(app: &mut NativeApp, ctx: &egui::Context, first_frame: bool) {
         let total = ui.max_rect();
         draw_sheet(app, ui, ctx, page, total, false);
     });
-    // Borderless window edge resizing on Windows/Linux (macOS uses native resize).
-    crate::ui::window_edges(ctx);
+    // The settings window is fixed-size: no `window_edges` resize bands or BeginResize
+    // commands are active here, so dragging its edges can never resize it (or push it
+    // off-screen).
     // Esc (or Ctrl+, / Ctrl+Alt+S) inside the settings window closes it, unless an egui
     // popup (e.g. the language ComboBox) is open and owns the key first.
     if app.settings_open && !ctx.is_popup_open() {
@@ -274,17 +281,14 @@ fn draw_window(app: &mut NativeApp, ctx: &egui::Context, first_frame: bool) {
 }
 
 /// Window-mode header drag strip: pressing and dragging it moves the OS window (custom
-/// borderless chrome on Windows/Linux; macOS uses the native title bar).
+/// borderless chrome on Windows/Linux; macOS uses the native title bar). The settings
+/// window is fixed-size, so double-clicking the header does not maximize it.
 fn drag_window_header(ui: &mut Ui, ctx: &egui::Context, rect: Rect) {
     #[cfg(not(target_os = "macos"))]
     {
         let resp = ui.interact(rect, egui::Id::new("tea-settings-window-drag"), Sense::click_and_drag());
-        let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
-        if resp.drag_started() && !maximized {
+        if resp.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        if resp.double_clicked() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
         }
         if resp.dragged() {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -379,19 +383,20 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                 if !app.skills.loaded && !app.skills.loading {
                     app.load_skills(ctx);
                 }
-                repositories_entry(app, ui, ctx);
+                repositories_entry(app, ui, ctx, "skills");
                 crate::ui::sidebar::draw_skills_embedded(app, ui, ctx);
             }
             SettingsPage::Plugins => {
                 if !app.plugins.loaded && !app.plugins.loading {
                     app.load_plugins(ctx);
                 }
-                repositories_entry(app, ui, ctx);
+                repositories_entry(app, ui, ctx, "plugins");
                 crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
             }
             SettingsPage::AgentSession => session_defaults(app, ui),
             SettingsPage::Trust => trust(app, ui),
             SettingsPage::Host => about(app, ui, ctx),
+            SettingsPage::Agents => crate::ui::catalog::agents_page(app, ui, ctx),
             SettingsPage::Home => appearance(app, ui, ctx),
         });
     });
@@ -440,7 +445,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
         ui.add_space(10.0);
         let avail_h = ui.available_height().max(40.0);
         egui::ScrollArea::vertical().id_salt("settings-nav-scroll").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
-            let items: [(SettingsPage, Icon, &str); 8] = [
+            let items: [(SettingsPage, Icon, &str); 9] = [
                 (SettingsPage::Appearance, Icon::Sparkle, "Appearance & language"),
                 (SettingsPage::Providers, Icon::Settings, "Models & API"),
                 (SettingsPage::Prompts, Icon::Prompts, "Prompts"),
@@ -449,6 +454,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                 (SettingsPage::AgentSession, Icon::Sliders, "Agent & session"),
                 (SettingsPage::Trust, Icon::Shield, "Workspace trust"),
                 (SettingsPage::Host, Icon::Info, "Host, balance & session"),
+                (SettingsPage::Agents, Icon::Agents, "Agents"),
             ];
             for (p, icon, label) in items {
                 let active = page == p;
@@ -536,9 +542,10 @@ fn sound_row(ui: &mut Ui, pal: &Palette, salt: &str, label: &str, value: &mut St
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(t(label)).size(12.0).color(pal.text_2));
         let mut pick: Option<&'static str> = None;
+        // No `.height(28.0)`: `ComboBox::height` is the popup menu's max height (not the
+        // button height), and 28 px clipped the four-tone list to roughly one row.
         egui::ComboBox::from_id_salt(salt)
             .selected_text(RichText::new(t(crate::sound::sound_display_key(&cur))).size(12.5).color(pal.text))
-            .height(28.0)
             .width(140.0)
             .show_ui(ui, |ui| {
                 for &id in crate::sound::SOUND_IDS {
@@ -556,7 +563,7 @@ fn sound_row(ui: &mut Ui, pal: &Palette, salt: &str, label: &str, value: &mut St
     });
 }
 
-fn section(pal: &Palette, ui: &mut Ui, title: &str, collapsed: bool, add: impl FnOnce(&mut Ui)) -> bool {
+pub(crate) fn section(pal: &Palette, ui: &mut Ui, title: &str, collapsed: bool, add: impl FnOnce(&mut Ui)) -> bool {
     let mut toggled = false;
     egui::Frame::new()
         .fill(pal.surface)
@@ -1135,6 +1142,8 @@ fn providers(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         }
         ctx.data_mut(|d| d.insert_temp(quick_id, quick.clone()));
     }
+    // Provider library with brand icons (official APIs, coding plans, relays, local).
+    crate::ui::catalog::provider_library_section(app, ui, ctx);
     let collapsed_2 = app.settings.collapsed_sections.iter().any(|s| s == "Saved providers");
     if section(pal, ui, "Saved providers", collapsed_2, |ui| {
         if profiles.is_empty() {
@@ -1542,6 +1551,286 @@ fn prompts(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
+// ------------------------------------------------------------------ step timeout control
+
+/// Preset stops of the step-timeout track, in seconds. Every segment between consecutive
+/// stops gets the same width on the track, so short useful values (30 s, 1 min, 2 min) are
+/// as easy to hit as the long ones while every whole second in 0..=3600 stays reachable.
+const STEP_TIMEOUT_STOPS: [u32; 8] = [0, 30, 60, 120, 300, 600, 1800, 3600];
+/// Upper bound of the step timeout (seconds), matching `app::clamp_step_timeout_secs`.
+const STEP_TIMEOUT_MAX: u32 = 3600;
+/// Height of the custom slider widget: tick-label row + track/thumb row.
+const STEP_TIMEOUT_SLIDER_H: f32 = 48.0;
+const STEP_TIMEOUT_LABEL_ROW_H: f32 = 16.0;
+const STEP_TIMEOUT_TRACK_BAND_H: f32 = 26.0;
+/// Horizontal inset of the track inside the widget, so the thumb never clips at 0 / max.
+const STEP_TIMEOUT_TRACK_INSET: f32 = 11.0;
+const STEP_TIMEOUT_TRACK_THICKNESS: f32 = 4.0;
+
+/// Preset stops along the step-timeout track (seconds).
+fn step_timeout_stops() -> &'static [u32] {
+    &STEP_TIMEOUT_STOPS
+}
+
+/// Track fraction (0..=1) for `secs` (clamped to 0..=3600). The track is piecewise-linear
+/// with equal-width segments between consecutive stops: stop `i` sits at `i / (n - 1)`.
+fn step_timeout_fraction_for_value(secs: u32) -> f32 {
+    let stops = step_timeout_stops();
+    let segs = (stops.len() - 1) as f32;
+    let v = secs.min(STEP_TIMEOUT_MAX) as f32;
+    for i in 0..stops.len() - 1 {
+        let (a, b) = (stops[i], stops[i + 1]);
+        if v <= b as f32 {
+            let t = (v - a as f32) / (b - a) as f32;
+            return (i as f32 + t) / segs;
+        }
+    }
+    1.0
+}
+
+/// Inverse of [`step_timeout_fraction_for_value`]: whole seconds (0..=3600) at track
+/// fraction `f` (clamped to 0..=1 and rounded to the nearest second).
+fn step_timeout_value_at_fraction(f: f32) -> u32 {
+    let stops = step_timeout_stops();
+    let f = if f.is_nan() { 0.0 } else { f.clamp(0.0, 1.0) };
+    let segs = (stops.len() - 1) as f32;
+    let pos = f * segs;
+    let i = (pos.floor() as usize).min(stops.len() - 2);
+    let t = (pos - i as f32).clamp(0.0, 1.0);
+    let a = stops[i] as f32;
+    let b = stops[i + 1] as f32;
+    (a + t * (b - a)).round().clamp(0.0, STEP_TIMEOUT_MAX as f32) as u32
+}
+
+/// Whole seconds under pointer `x` on a track spanning `track_left..=track_right`.
+fn step_timeout_value_at_x(x: f32, track_left: f32, track_right: f32) -> u32 {
+    let w = track_right - track_left;
+    if w <= 0.0 {
+        return 0;
+    }
+    step_timeout_value_at_fraction((x - track_left) / w)
+}
+
+/// Human-readable label for a timeout value: the i18n key `"No limit"` for 0, compact
+/// units otherwise (`30s`, `1m`, `2m`, `1m 30s`, `1h`).
+fn format_step_timeout_label(secs: u32) -> String {
+    let secs = secs.min(STEP_TIMEOUT_MAX);
+    if secs == 0 {
+        return "No limit".to_string();
+    }
+    if secs >= 3600 {
+        return "1h".to_string();
+    }
+    if secs >= 60 {
+        let (m, s) = (secs / 60, secs % 60);
+        return if s == 0 { format!("{m}m") } else { format!("{m}m {s}s") };
+    }
+    format!("{secs}s")
+}
+
+/// Parse the step-timeout text box: trimmed ASCII digits only, clamped to 0..=3600.
+/// `None` for empty or non-numeric input (the caller restores the current value).
+fn parse_step_timeout_input(input: &str) -> Option<u32> {
+    let s = input.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = s.bytes().fold(0_u32, |acc, b| acc.saturating_mul(10).saturating_add(u32::from(b - b'0')));
+    Some(n.min(STEP_TIMEOUT_MAX))
+}
+
+/// egui temp-data id: text currently in the step-timeout input box (never persisted).
+fn step_timeout_input_id() -> egui::Id {
+    egui::Id::new("tea-step-timeout-input")
+}
+
+/// egui temp-data id: live drag preview of the step-timeout track while the pointer is held.
+fn step_timeout_drag_id() -> egui::Id {
+    egui::Id::new("tea-step-timeout-drag")
+}
+
+/// Step-timeout control: a plain digits-only text box for exact seconds plus a dedicated
+/// draggable track below it (labeling the preset stops above each tick). Typing commits on
+/// Enter or focus loss; dragging the track previews live and commits once on release. The
+/// text box and the track always show the same value.
+fn step_timeout_control(app: &mut NativeApp, ui: &mut Ui, pal: &Palette) {
+    let ctx = ui.ctx().clone();
+    let current = app.settings.step_timeout_secs.min(STEP_TIMEOUT_MAX);
+    let input_id = step_timeout_input_id();
+    let drag_id = step_timeout_drag_id();
+    // While the track is being dragged its preview value drives both the track and the box.
+    let preview = ctx.data(|d| d.get_temp::<u32>(drag_id));
+    let shown = preview.unwrap_or(current);
+    let focused = ctx.memory(|m| m.has_focus(input_id));
+    let mut text = ctx.data(|d| d.get_temp::<String>(input_id)).unwrap_or_else(|| shown.to_string());
+    if !focused && text != shown.to_string() {
+        text = shown.to_string();
+    }
+    let mut typed_commit = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("Step timeout (seconds)")).size(12.0).color(pal.text_2));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .id(input_id)
+                .hint_text(RichText::new("0").size(12.0).color(pal.placeholder))
+                .desired_width(84.0)
+                .font(FontId::monospace(12.0))
+                .text_color(pal.text)
+                .margin(Margin::symmetric(8, 5))
+                .min_size(vec2(0.0, 28.0))
+                .vertical_align(Align::Center)
+                .horizontal_align(Align::RIGHT)
+                .char_limit(4),
+        );
+        // Digits only: non-digit characters (typed or pasted) are dropped immediately.
+        if text.bytes().any(|b| !b.is_ascii_digit()) {
+            text.retain(|c| c.is_ascii_digit());
+        }
+        ui.label(RichText::new(t("s")).size(11.5).color(pal.muted));
+        // Enter (which surrenders focus in a single-line TextEdit) or clicking away commits.
+        if resp.lost_focus() {
+            match parse_step_timeout_input(&text) {
+                Some(v) => {
+                    text = v.to_string();
+                    if v != current {
+                        typed_commit = Some(v);
+                    }
+                }
+                None => text = shown.to_string(),
+            }
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(input_id, text));
+    if let Some(v) = typed_commit {
+        app.set_step_timeout(v);
+    }
+
+    ui.label(RichText::new(t("Type exact seconds or drag the bar below to adjust.")).size(11.0).color(pal.muted));
+    let (_, track_commit) = step_timeout_slider(ui, pal, app.settings.step_timeout_secs.min(STEP_TIMEOUT_MAX));
+    if let Some(v) = track_commit {
+        app.set_step_timeout(v);
+    }
+}
+
+/// Dedicated draggable track for the step timeout: preset stop labels above the track,
+/// equal-width segments between stops, a filled portion up to the thumb and tick marks.
+/// Returns the value to display this frame plus `Some(secs)` on the frame the pointer is
+/// released (or clicks) so the caller commits it once through `set_step_timeout`.
+fn step_timeout_slider(ui: &mut Ui, pal: &Palette, current: u32) -> (u32, Option<u32>) {
+    let ctx = ui.ctx().clone();
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, STEP_TIMEOUT_SLIDER_H), Sense::click_and_drag());
+    let drag_id = step_timeout_drag_id();
+    let track_left = rect.left() + STEP_TIMEOUT_TRACK_INSET;
+    let track_right = rect.right() - STEP_TIMEOUT_TRACK_INSET;
+    let track_cy = rect.bottom() - STEP_TIMEOUT_TRACK_BAND_H / 2.0;
+    let label_cy = rect.top() + STEP_TIMEOUT_LABEL_ROW_H / 2.0;
+
+    let mut preview = ctx.data(|d| d.get_temp::<u32>(drag_id));
+    let mut committed = None;
+    let pointer_x = resp.interact_pointer_pos().map(|p| p.x);
+    if resp.is_pointer_button_down_on() {
+        if let Some(x) = pointer_x {
+            let v = step_timeout_value_at_x(x, track_left, track_right);
+            preview = Some(v);
+            ctx.data_mut(|d| d.insert_temp(drag_id, v));
+            ctx.request_repaint(); // let the text box mirror the preview on the next frame
+        }
+    } else if let Some(v) = preview {
+        // Released (the temp preview only exists while the pointer is held on the track):
+        // commit the previewed value once.
+        preview = None;
+        committed = Some(v);
+        ctx.data_mut(|d| d.remove::<u32>(drag_id));
+    } else if resp.clicked() {
+        // Synthetic press+release in the same frame: commit the clicked position directly.
+        if let Some(x) = pointer_x {
+            committed = Some(step_timeout_value_at_x(x, track_left, track_right));
+        }
+    }
+    // On the release frame the preview has been taken as `committed`: keep painting the
+    // committed value so the thumb never flashes back to the old value for one frame.
+    let value = committed.or(preview).unwrap_or(current.min(STEP_TIMEOUT_MAX));
+    let active = resp.is_pointer_button_down_on() || resp.dragged();
+    let hovered = resp.hovered();
+    let painter = ui.painter().clone();
+
+    let stops = step_timeout_stops();
+    let segs = (stops.len() - 1) as f32;
+    let track_w = track_right - track_left;
+    let tick_x = |i: usize| track_left + track_w * (i as f32 / segs);
+    let label_color = |stop: u32| if stop == value { pal.primary_ink } else { pal.muted };
+
+    // ---- stop labels above the track: first/last pinned to the edges so they never
+    // clip; inner labels are skipped when the available width cannot fit them all ----
+    let font = FontId::proportional(10.5);
+    let galleys: Vec<_> = stops.iter().map(|&stop| painter.layout_no_wrap(t(format_step_timeout_label(stop)), font.clone(), label_color(stop))).collect();
+    let last = stops.len() - 1;
+    let mut rects: Vec<Rect> = Vec::with_capacity(stops.len());
+    for (i, galley) in galleys.iter().enumerate() {
+        let size = galley.size();
+        let left = if i == 0 {
+            rect.left()
+        } else if i == last {
+            rect.right() - size.x
+        } else {
+            tick_x(i) - size.x / 2.0
+        };
+        rects.push(Rect::from_min_size(pos2(left, label_cy - size.y / 2.0), size));
+    }
+    let mut shown = vec![false; stops.len()];
+    shown[0] = true;
+    shown[last] = true;
+    for i in 1..last {
+        let r = rects[i].expand(3.0);
+        if !(0..stops.len()).any(|j| shown[j] && r.intersects(rects[j])) {
+            shown[i] = true;
+        }
+    }
+    for (i, (galley, r)) in galleys.into_iter().zip(rects).enumerate() {
+        if shown[i] {
+            painter.galley(r.min, galley, label_color(stops[i]));
+        }
+    }
+
+    // ---- track, filled portion up to the thumb, and a tick mark at every stop ----
+    let half = STEP_TIMEOUT_TRACK_THICKNESS / 2.0;
+    let track_rect = Rect::from_min_max(pos2(track_left, track_cy - half), pos2(track_right, track_cy + half));
+    painter.rect_filled(track_rect, CornerRadius::same(2), pal.surface_3);
+    let thumb_x = track_left + track_w * step_timeout_fraction_for_value(value);
+    if thumb_x > track_left + 0.5 {
+        let filled = Rect::from_min_max(track_rect.min, pos2(thumb_x, track_rect.max.y));
+        painter.rect_filled(filled, CornerRadius::same(2), pal.primary);
+    }
+    for i in 0..stops.len() {
+        let x = tick_x(i);
+        let col = if x <= thumb_x + 0.5 { crate::ui::mix(pal.primary, pal.surface, 0.55) } else { pal.border_strong };
+        painter.line_segment([pos2(x, track_cy - 5.0), pos2(x, track_cy + 5.0)], Stroke::new(1.5_f32, col));
+    }
+
+    // ---- thumb: a surface halo cleanly masks the track and ticks under it ----
+    let (halo_r, dot_r, inner_r) = if active {
+        (11.0, 8.0, Some(2.2_f32))
+    } else if hovered {
+        (10.0, 7.5, None)
+    } else {
+        (9.5, 7.0, None)
+    };
+    let thumb = pos2(thumb_x, track_cy);
+    painter.circle_filled(thumb, halo_r, pal.surface);
+    painter.circle_filled(thumb, dot_r, pal.primary);
+    if let Some(r) = inner_r {
+        painter.circle_filled(thumb, r, pal.surface);
+    }
+
+    let label = format!("{}: {}", t("Step timeout (seconds)"), t(format_step_timeout_label(value)));
+    resp.widget_info(|| egui::WidgetInfo::slider(true, value as f64, label.clone()));
+    if active || hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    (value, committed)
+}
+
 pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     let pal = app.theme.palette();
     let collapsed_4 = app.settings.collapsed_sections.iter().any(|s| s == "Policy");
@@ -1575,9 +1864,10 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
             let cur = app.settings.reasoning_effort.clone();
             let choices = crate::reasoning::effort_choices(&cur, &crate::reasoning::current_model(app));
             let mut pick: Option<String> = None;
+            // `ComboBox::height` limits the popup menu height, not the button: leave it at the
+            // default so every reasoning-effort choice is visible in the open menu.
             egui::ComboBox::from_id_salt("sd-reasoning-effort")
                 .selected_text(RichText::new(crate::reasoning::effort_label(&cur)).size(12.5).color(pal.text))
-                .height(28.0)
                 .width(180.0)
                 .show_ui(ui, |ui| {
                     for value in &choices {
@@ -1596,13 +1886,7 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     };
     let collapsed_step_timeout = app.settings.collapsed_sections.iter().any(|s| s == "Step timeout");
     if section(pal, ui, "Step timeout", collapsed_step_timeout, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(t("Step timeout (seconds)")).size(12.0).color(pal.text_2));
-            let mut n = app.settings.step_timeout_secs.min(3600);
-            if ui.add(egui::DragValue::new(&mut n).range(0..=3600).speed(1.0)).changed() && n != app.settings.step_timeout_secs {
-                app.set_step_timeout(n);
-            }
-        });
+        step_timeout_control(app, ui, pal);
         ui.label(
             RichText::new(t(
                 "Each tool step times out after this many seconds; the partial output is returned so the model can decide to keep waiting, read more output or skip. 0 = no limit.",
@@ -1642,8 +1926,8 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
                 .size(12.5)
                 .color(pal.text),
             )
-            .height(28.0)
             // 300 px at normal size, shrinking with the section at narrow window widths.
+            // (No `.height(28.0)`: that sets the popup menu's max height and clipped the list.)
             .width((ui.available_width() - 4.0).clamp(160.0, 300.0))
             .show_ui(ui, |ui| {
                 if !any_configured {
@@ -2055,12 +2339,15 @@ mod window_tests {
     }
 
     #[test]
-    fn settings_window_builder_is_independent_normal_resizable_window() {
+    fn settings_window_builder_is_independent_fixed_size_window() {
         let b = viewport_builder("Tea — Settings".into(), Some(pos2(42.0, 24.0)));
         assert_eq!(b.title.as_deref(), Some("Tea — Settings"));
         assert_eq!(b.inner_size, Some(vec2(WINDOW_W, WINDOW_H)));
-        assert_eq!(b.min_inner_size, Some(vec2(WINDOW_MIN_W, WINDOW_MIN_H)));
-        assert_eq!(b.resizable, Some(true));
+        assert_eq!(b.min_inner_size, Some(vec2(WINDOW_W, WINDOW_H)), "fixed size: min == inner");
+        assert_eq!(b.max_inner_size, Some(vec2(WINDOW_W, WINDOW_H)), "fixed size: max == inner");
+        assert_eq!(b.resizable, Some(false), "the settings window cannot be resized by dragging its edges");
+        assert_eq!(b.maximized, Some(false), "fixed-size window never opens maximized");
+        assert_eq!(b.maximize_button, Some(false), "no native maximize button");
         assert_eq!(b.window_level, None, "never always-on-top: the OS window manager orders main and settings");
         assert_eq!(b.position, Some(pos2(42.0, 24.0)));
         #[cfg(target_os = "macos")]
@@ -2070,5 +2357,103 @@ mod window_tests {
         // Without a known main-window rect no position is forced (the OS places the window).
         let b = viewport_builder("Tea — Settings".into(), None);
         assert_eq!(b.position, None);
+    }
+}
+
+#[cfg(test)]
+mod step_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn stops_are_the_documented_presets() {
+        assert_eq!(step_timeout_stops(), &[0, 30, 60, 120, 300, 600, 1800, 3600]);
+    }
+
+    #[test]
+    fn fraction_and_value_round_trip_for_every_second() {
+        for secs in 0..=STEP_TIMEOUT_MAX {
+            let f = step_timeout_fraction_for_value(secs);
+            assert!((0.0..=1.0).contains(&f), "fraction in range for {secs}: {f}");
+            assert_eq!(step_timeout_value_at_fraction(f), secs, "round trip at {secs}s (fraction {f})");
+        }
+    }
+
+    #[test]
+    fn presets_sit_at_equal_tick_centers() {
+        let stops = step_timeout_stops();
+        let segs = (stops.len() - 1) as f32;
+        for (i, &stop) in stops.iter().enumerate() {
+            let tick = i as f32 / segs;
+            assert!((step_timeout_fraction_for_value(stop) - tick).abs() < 1e-6, "stop {stop} at tick {i}");
+            assert_eq!(step_timeout_value_at_fraction(tick), stop, "tick {i} reads back {stop}");
+        }
+        // Equal-width segments: each segment spans exactly 1/7 of the track.
+        assert!((step_timeout_fraction_for_value(45) - 1.5 / 7.0).abs() < 1e-6, "45 s lies midway between 30 s and 1 min");
+        assert!((step_timeout_fraction_for_value(900) - 5.25 / 7.0).abs() < 1e-6, "900 s lies a quarter into the 10 min -> 30 min segment");
+    }
+
+    #[test]
+    fn piecewise_mapping_is_monotonic_and_clamps_endpoints() {
+        let mut prev = 0.0_f32;
+        for secs in 0..=STEP_TIMEOUT_MAX {
+            let f = step_timeout_fraction_for_value(secs);
+            assert!(f >= prev, "monotonic at {secs}s");
+            prev = f;
+        }
+        assert_eq!(step_timeout_fraction_for_value(0), 0.0);
+        assert_eq!(step_timeout_fraction_for_value(3600), 1.0);
+        assert_eq!(step_timeout_fraction_for_value(99_999), 1.0, "out of range clamps to the end");
+        assert_eq!(step_timeout_value_at_fraction(-1.0), 0, "left of the track clamps to 0");
+        assert_eq!(step_timeout_value_at_fraction(2.0), 3600, "right of the track clamps to 3600");
+        assert_eq!(step_timeout_value_at_fraction(f32::NAN), 0);
+        assert_eq!(step_timeout_value_at_fraction(0.0), 0);
+        assert_eq!(step_timeout_value_at_fraction(1.0), 3600);
+    }
+
+    #[test]
+    fn pointer_x_maps_through_track_geometry() {
+        // Track spans 100..=800 px; endpoints and centre land where expected.
+        assert_eq!(step_timeout_value_at_x(100.0, 100.0, 800.0), 0);
+        assert_eq!(step_timeout_value_at_x(800.0, 100.0, 800.0), 3600);
+        assert_eq!(step_timeout_value_at_x(50.0, 100.0, 800.0), 0, "pointer past the left end clamps");
+        assert_eq!(step_timeout_value_at_x(900.0, 100.0, 800.0), 3600, "pointer past the right end clamps");
+        // Tick 3 (2m) sits at 3/7 across the 700 px track.
+        assert_eq!(step_timeout_value_at_x(100.0 + 700.0 * 3.0 / 7.0, 100.0, 800.0), 120);
+        // Degenerate track never panics or overflows.
+        assert_eq!(step_timeout_value_at_x(50.0, 100.0, 100.0), 0);
+    }
+
+    #[test]
+    fn labels_format_presets_and_arbitrary_values() {
+        assert_eq!(format_step_timeout_label(0), "No limit");
+        assert_eq!(format_step_timeout_label(30), "30s");
+        assert_eq!(format_step_timeout_label(45), "45s");
+        assert_eq!(format_step_timeout_label(60), "1m");
+        assert_eq!(format_step_timeout_label(90), "1m 30s");
+        assert_eq!(format_step_timeout_label(120), "2m");
+        assert_eq!(format_step_timeout_label(125), "2m 5s");
+        assert_eq!(format_step_timeout_label(300), "5m");
+        assert_eq!(format_step_timeout_label(600), "10m");
+        assert_eq!(format_step_timeout_label(900), "15m");
+        assert_eq!(format_step_timeout_label(1800), "30m");
+        assert_eq!(format_step_timeout_label(3600), "1h");
+        assert_eq!(format_step_timeout_label(99_999), "1h", "out of range clamps before formatting");
+    }
+
+    #[test]
+    fn input_parser_accepts_digits_only_and_clamps() {
+        assert_eq!(parse_step_timeout_input("0"), Some(0));
+        assert_eq!(parse_step_timeout_input("120"), Some(120));
+        assert_eq!(parse_step_timeout_input(" 45 "), Some(45), "surrounding whitespace is trimmed");
+        assert_eq!(parse_step_timeout_input("3600"), Some(3600));
+        assert_eq!(parse_step_timeout_input("3601"), Some(3600), "above the cap clamps to 3600");
+        assert_eq!(parse_step_timeout_input("99999999999999999999"), Some(3600), "huge input saturates and clamps");
+        assert_eq!(parse_step_timeout_input(""), None, "empty restores the current value");
+        assert_eq!(parse_step_timeout_input("   "), None);
+        assert_eq!(parse_step_timeout_input("abc"), None);
+        assert_eq!(parse_step_timeout_input("12s"), None);
+        assert_eq!(parse_step_timeout_input("-5"), None);
+        assert_eq!(parse_step_timeout_input("1.5"), None);
+        assert_eq!(parse_step_timeout_input("１２０"), None, "full-width digits are rejected");
     }
 }

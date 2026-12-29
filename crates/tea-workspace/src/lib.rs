@@ -12,6 +12,14 @@ pub mod symbols_ts;
 
 use std::path::PathBuf;
 
+/// Persistent registry of skills/plugins removed from Tea's UI without
+/// deleting their source files (`<config_dir>/hidden.json`), implemented in
+/// `tea_context::prompt` so prompt assembly and the workspace catalog share it.
+pub use tea_context::prompt::{
+    clear_hidden_plugin, clear_hidden_plugin_skills, clear_hidden_skill, hidden_contains, hidden_entry_matches, hidden_registry_path, hide_plugin, hide_skill,
+    load_hidden, HiddenEntry, HiddenRegistry,
+};
+
 /// The current user's home directory (`HOME` / `USERPROFILE`), used to locate
 /// skills and plugins installed by Claude Code, Codex and DeepSeek Harness.
 pub fn home_dir() -> Option<PathBuf> {
@@ -20,9 +28,10 @@ pub fn home_dir() -> Option<PathBuf> {
 
 /// The user's Tea home directory (`~/.tea`, like `~/.claude` / `~/.codex`),
 /// holding `config.toml`, `providers.json`, `native-ui.json`,
-/// `approvals.toml`, `skills/`, `plugins/`, `sources/` and `projects/` (session
-/// logs). Delegates to [`tea_config::default_config_dir`] so every crate
-/// resolves (and migrates the legacy config dir) identically.
+/// `approvals.toml`, `hidden.json` (skills/plugins removed from Tea's UI),
+/// `skills/`, `plugins/`, `sources/` and `projects/` (session logs). Delegates
+/// to [`tea_config::default_config_dir`] so every crate resolves (and migrates
+/// the legacy config dir) identically.
 pub fn config_dir() -> PathBuf {
     tea_config::default_config_dir()
 }

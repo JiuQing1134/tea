@@ -15,7 +15,7 @@
 //! see `ui::settings`); `raise_window("settings")` focuses that native window, and dialogs
 //! opened from it are raised in the main window after bringing main to the front.
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder};
 use serde_json::Value;
 
 use crate::app::{ActivityTab, BranchDraft, Dialog, NativeApp, PromptDraft};
@@ -25,6 +25,11 @@ use crate::theme::Palette;
 use crate::ui::Btn;
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    // Open paths without an `egui::Context` (e.g. `close_tab` on a dirty tab) queue their
+    // window raise here; apply it before the floating windows are drawn this pass.
+    if let Some(window_id) = app.pending_window_raise.take() {
+        raise_window(ctx, window_id);
+    }
     draw_toasts(app, ctx);
     draw_session_menu(app, ctx);
     draw_delete_session_confirm(app, ctx);
@@ -109,6 +114,7 @@ fn window_area_id(window_id: &str) -> &str {
         "task-diff" => "task-diff-modal",
         "task-steer" => "task-steer-modal",
         "close-confirm" => "unsaved-close-modal",
+        "delete-session-confirm" => "delete-session-confirm-modal",
         "item" => "item-modal",
         "catalog-detail" => "catalog-detail",
         "prompt" => "prompt-modal",
@@ -246,8 +252,10 @@ fn draw_toasts(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                            icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(13.0, 13.0)), icon, col);
-                            ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&toast.text, 110)).size(12.0).color(pal.text)).wrap());
+                            let text = ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&toast.text, 110)).size(12.0).color(pal.text)).wrap());
+                            // Centre the icon on the label's actual rect: a single-line toast keeps
+                            // it on the row centre, a wrapped toast centres it on the text block.
+                            icons::draw(ui.painter(), Rect::from_center_size(pos2(r.center().x, text.rect.center().y), vec2(13.0, 13.0)), icon, col);
                         });
                     })
                     .response;
@@ -299,19 +307,33 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                 let cursor_min = ui.cursor().min;
                 let header_rect = Rect::from_min_size(pos2(cursor_min.x - 20.0, cursor_min.y - 20.0), vec2(ui.available_width().max(40.0) + 40.0, 20.0 + 40.0));
                 let _ = drag_region(ui, "approval", header_rect);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::same(10), pal.warning_soft);
-                    icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), Icon::Warn, pal.warning);
-                    ui.vertical(|ui| {
-                        ui.add(egui::Label::new(RichText::new(t("Approval required")).size(15.5).color(pal.text).strong()).selectable(false));
-                        let mut sub = t("Tea wants to use a tool that needs your permission");
-                        if count > 1 {
-                            sub.push_str(&tv(" · 1 of {count} pending", &[("count", &count.to_string())]));
-                        }
-                        ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(pal.muted)).selectable(false));
-                    });
-                });
+                // Header: a 34 px warning tile centred on the title + subtitle block (the
+                // subtitle may wrap in narrow cards, so measure the block instead of assuming a
+                // fixed two-line height; a nested `ui.vertical` would otherwise top-anchor).
+                {
+                    let spacing = ui.spacing().item_spacing.x;
+                    let title_text = t("Approval required");
+                    let mut sub = t("Tea wants to use a tool that needs your permission");
+                    if count > 1 {
+                        sub.push_str(&tv(" · 1 of {count} pending", &[("count", &count.to_string())]));
+                    }
+                    let avail = ui.available_width();
+                    let text_w = (avail - 34.0 - spacing).max(80.0);
+                    let title_h = ui.painter().layout(title_text.clone(), FontId::proportional(15.5), pal.text, text_w).size().y;
+                    let sub_h = ui.painter().layout(sub.clone(), FontId::proportional(11.5), pal.muted, text_w).size().y;
+                    let line_gap = 2.0_f32;
+                    let text_h = title_h + line_gap + sub_h;
+                    let row_h = text_h.max(34.0);
+                    let (row, _) = ui.allocate_exact_size(vec2(avail, row_h), Sense::hover());
+                    let tile = Rect::from_min_size(pos2(row.left(), row.center().y - 17.0), vec2(34.0, 34.0));
+                    ui.painter().rect_filled(tile, CornerRadius::same(10), pal.warning_soft);
+                    icons::draw(ui.painter(), Rect::from_center_size(tile.center(), vec2(18.0, 18.0)), Icon::Warn, pal.warning);
+                    let text_rect = Rect::from_min_size(pos2(row.left() + 34.0 + spacing, row.center().y - text_h / 2.0), vec2(text_w, text_h));
+                    let mut text_ui = ui.new_child(UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
+                    text_ui.spacing_mut().item_spacing.y = line_gap;
+                    text_ui.add(egui::Label::new(RichText::new(title_text).size(15.5).color(pal.text).strong()).selectable(false).wrap());
+                    text_ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(pal.muted)).selectable(false).wrap());
+                }
                 ui.add_space(8.0);
                 if let Some(tid) = &req.task_id {
                     let title = app
@@ -331,8 +353,8 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                     ("Why", if req.reason.is_empty() { t("policy requires confirmation") } else { req.reason.clone() }),
                 ];
                 // Size the key column to the widest localized label so labels never clip and
-                // the values stay aligned across rows (with a sane cap; very long labels wrap
-                // in the wrapped row layout).
+                // the values stay aligned across rows (with a sane cap; a key wider than the
+                // cap is truncated in its row).
                 let key_w = rows
                     .iter()
                     .map(|(k, _)| ui.painter().layout_no_wrap(t(*k), FontId::proportional(11.5), pal.muted).size().x)
@@ -346,11 +368,23 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            // Key/value rows: the key column is fixed-width and left-aligned;
+                            // both the key and the (possibly wrapped) value are centred vertically
+                            // on the row, so labels never float mid-cell or drift between lines.
+                            let spacing = ui.spacing().item_spacing.x;
+                            let key_font = FontId::proportional(11.5);
+                            let value_font = FontId::proportional(12.0);
                             for (k, v) in rows {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add_sized(vec2(key_w, 18.0), egui::Label::new(RichText::new(t(k)).size(11.5).color(pal.muted)));
-                                    ui.add(egui::Label::new(RichText::new(v).size(12.0).color(pal.text)).wrap());
-                                });
+                                let row_w = ui.available_width();
+                                let key_text = crate::ui::truncate_width(ui.painter(), &t(k), key_font.clone(), key_w);
+                                let key_gal = ui.painter().layout_no_wrap(key_text, key_font.clone(), pal.muted);
+                                let value_w = (row_w - key_w - spacing).max(60.0);
+                                let value_gal = ui.painter().layout(v.clone(), value_font.clone(), pal.text, value_w);
+                                let row_h = value_gal.size().y.max(key_gal.size().y).max(ui.spacing().interact_size.y);
+                                let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                                let cy = rect.center().y;
+                                ui.painter().galley(pos2(rect.left(), cy - key_gal.size().y / 2.0), key_gal, pal.muted);
+                                ui.painter().galley(pos2(rect.left() + key_w + spacing, cy - value_gal.size().y / 2.0), value_gal, pal.text);
                             }
                         });
                     });
@@ -474,6 +508,9 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
             });
     });
     let inside = area.response.rect.contains(click.unwrap_or(pos2(-1.0, -1.0)));
+    // The click that opened the menu (e.g. the row's "…" button, which sits outside the
+    // menu rect) is still in this frame's input; never let it immediately dismiss the menu.
+    let opened_now = (ctx.input(|i| i.time) - menu.opened_at).abs() < 1e-6;
     if let Some(a) = action {
         app.session_menu = None;
         match a {
@@ -482,17 +519,15 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
                 app.start_session(Some(id), ctx);
             }
             "fork" => {
-                app.branch_dialog = Some(BranchDraft { session: menu.id.clone(), mode: "fork".into(), seq: menu.last_seq.max(1).to_string() });
-                raise_window(ctx, "branch");
+                app.open_branch_dialog(ctx, BranchDraft { session: menu.id.clone(), mode: "fork".into(), seq: menu.last_seq.max(1).to_string() });
             }
             "rewind" => {
-                app.branch_dialog = Some(BranchDraft { session: menu.id.clone(), mode: "rewind".into(), seq: menu.last_seq.max(1).to_string() });
-                raise_window(ctx, "branch");
+                app.open_branch_dialog(ctx, BranchDraft { session: menu.id.clone(), mode: "rewind".into(), seq: menu.last_seq.max(1).to_string() });
             }
             "delete" => app.request_delete_session(&menu.id, ctx),
             _ => app.copy_text(ctx, &menu.id),
         }
-    } else if click.is_some() && !inside {
+    } else if click.is_some() && !inside && !opened_now {
         app.session_menu = None;
     }
 }
@@ -946,7 +981,13 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(inner_w);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                if window_header(ui, pal, win_id, &t(dlg.title_key()), true) {
+                // The repository dialog is scoped: its title names the current scope
+                // (skill repositories vs plugin repositories).
+                let title = match dlg {
+                    Dialog::Sources => t(crate::ui::sources::scope_title_key(app.sources.scope_id())),
+                    _ => t(dlg.title_key()),
+                };
+                if window_header(ui, pal, win_id, &title, true) {
                     close = true;
                 }
                 ui.add_space(4.0);
@@ -1044,12 +1085,15 @@ fn draw_activity_body(app: &mut NativeApp, ui: &mut egui::Ui, ctx: &egui::Contex
                     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
                 }
                 crate::ui::hand_cursor(ui, &resp);
+                // Two 11 px lines on a 15 px pitch, anchored symmetrically around the row's
+                // centre so the pair is exactly centred vertically in the 34 px row.
+                let cy = rect.center().y;
                 let loc = format!("{}:{}:{}", p.file, p.line, p.character);
                 let loc_show = crate::ui::truncate_width(ui.painter(), &loc, FontId::proportional(11.0), (rect.width() - 8.0).max(30.0));
-                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 10.0), Align2::LEFT_CENTER, loc_show, FontId::proportional(11.0), col);
+                ui.painter().text(pos2(rect.left() + 4.0, cy - 7.5), Align2::LEFT_CENTER, loc_show, FontId::proportional(11.0), col);
                 let msg_show = crate::ui::truncate_width(ui.painter(), &p.message, FontId::proportional(11.0), (rect.width() - 8.0).max(30.0));
                 let msg_col = if resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 };
-                ui.painter().text(pos2(rect.left() + 4.0, rect.top() + 25.0), Align2::LEFT_CENTER, msg_show, FontId::proportional(11.0), msg_col);
+                ui.painter().text(pos2(rect.left() + 4.0, cy + 7.5), Align2::LEFT_CENTER, msg_show, FontId::proportional(11.0), msg_col);
                 if resp.on_hover_text(format!("{}\n{}", p.message, p.code.clone().unwrap_or_default())).clicked() {
                     open = Some((p.file.clone(), p.line as usize, p.character.max(1) as usize));
                 }

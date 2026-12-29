@@ -15,6 +15,13 @@ pub enum Lang {
     Cpp,
     Json,
     Markdown,
+    /// TOML / YAML / INI-style configuration (`#` / `;` comments, quoted strings,
+    /// numbers and JSON-like booleans).
+    Config,
+    /// Shell scripts (sh / bash / zsh / PowerShell).
+    Shell,
+    /// Go source files.
+    Go,
     Plain,
 }
 
@@ -25,8 +32,11 @@ pub fn lang_for(path: &str) -> Lang {
         "py" | "pyi" => Lang::Python,
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Lang::JsTs,
         "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => Lang::Cpp,
-        "json" => Lang::Json,
-        "md" | "markdown" => Lang::Markdown,
+        "json" | "jsonc" => Lang::Json,
+        "md" | "markdown" | "mdx" => Lang::Markdown,
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "properties" => Lang::Config,
+        "sh" | "bash" | "zsh" | "ps1" | "psm1" => Lang::Shell,
+        "go" => Lang::Go,
         _ => Lang::Plain,
     }
 }
@@ -176,6 +186,42 @@ const CPP_KW: &[&str] = &[
     "while",
 ];
 const JSON_KW: &[&str] = &["true", "false", "null"];
+const CONFIG_KW: &[&str] = &["true", "false", "null"];
+const SHELL_KW: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "for", "foreach", "while", "until", "do", "done", "case", "esac", "in", "function", "filter", "param", "return",
+    "exit", "local", "export", "readonly", "declare", "set", "unset", "source", "alias", "echo", "cd", "test", "true", "false", "select", "time", "try",
+    "catch", "finally", "throw", "switch", "default", "break", "continue", "begin", "process", "end", "null",
+];
+const GO_KW: &[&str] = &[
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "false",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "nil",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "true",
+    "type",
+    "var",
+];
 
 fn is_keyword(lang: Lang, w: &str) -> bool {
     match lang {
@@ -184,6 +230,9 @@ fn is_keyword(lang: Lang, w: &str) -> bool {
         Lang::JsTs => JS_KW.contains(&w),
         Lang::Cpp => CPP_KW.contains(&w),
         Lang::Json => JSON_KW.contains(&w),
+        Lang::Config => CONFIG_KW.contains(&w),
+        Lang::Shell => SHELL_KW.contains(&w),
+        Lang::Go => GO_KW.contains(&w),
         _ => false,
     }
 }
@@ -219,14 +268,14 @@ fn highlight_code(lang: Lang, line: &str, pal: &Palette, out: &mut LineOut, bloc
     let mut i = 0usize;
     let mut prev_kw: Option<String> = None;
     let line_comment: &str = match lang {
-        Lang::Python => "#",
-        Lang::Rust | Lang::JsTs | Lang::Cpp => "//",
+        Lang::Python | Lang::Config | Lang::Shell => "#",
+        Lang::Rust | Lang::JsTs | Lang::Cpp | Lang::Go => "//",
         _ => "\u{0}", // never matches
     };
     let quotes: &[u8] = match lang {
-        Lang::Rust | Lang::Json => b"\"",
-        Lang::Python | Lang::JsTs => b"\"'`",
-        Lang::Cpp => b"\"'",
+        Lang::Rust | Lang::Json | Lang::Go => b"\"",
+        Lang::Python | Lang::JsTs | Lang::Shell => b"\"'`",
+        Lang::Cpp | Lang::Config => b"\"'",
         _ => b"",
     };
     while i < len {
@@ -247,7 +296,12 @@ fn highlight_code(lang: Lang, line: &str, pal: &Palette, out: &mut LineOut, bloc
             out.push(rest, pal.syn_comment, true);
             return;
         }
-        if matches!(lang, Lang::Rust | Lang::JsTs | Lang::Cpp) && rest.starts_with("/*") {
+        // INI-style `;` comments (never meaningful at the start of a TOML/YAML token either).
+        if lang == Lang::Config && rest.starts_with(';') {
+            out.push(rest, pal.syn_comment, true);
+            return;
+        }
+        if matches!(lang, Lang::Rust | Lang::JsTs | Lang::Cpp | Lang::Go) && rest.starts_with("/*") {
             *block_comment = true;
             continue;
         }
@@ -440,5 +494,30 @@ mod tests {
         assert_eq!(lang_for("a.RS"), Lang::Rust);
         assert_eq!(lang_for("x.py"), Lang::Python);
         assert_eq!(lang_for("x.unknown"), Lang::Plain);
+    }
+
+    #[test]
+    fn config_shell_and_go_languages_cover_common_preview_extensions() {
+        let pal = ThemeId::Light.palette();
+        let font = FontId::monospace(12.5);
+        assert_eq!(lang_for("config.toml"), Lang::Config);
+        assert_eq!(lang_for("workflow.yml"), Lang::Config);
+        assert_eq!(lang_for("settings.ini"), Lang::Config);
+        assert_eq!(lang_for("deploy.sh"), Lang::Shell);
+        assert_eq!(lang_for("run.ps1"), Lang::Shell);
+        assert_eq!(lang_for("main.go"), Lang::Go);
+        assert_eq!(lang_for("README.mdx"), Lang::Markdown);
+        let samples = [
+            ("a.toml", "# note\nname = \"tea\"\ncount = 3\nenabled = true\n"),
+            ("a.yaml", "key: 'value'  # trailing\nlist:\n  - 1\n  - null\n"),
+            ("a.ini", "; comment\n[section]\nvalue=42\n"),
+            ("a.sh", "if [ -f \"$f\" ]; then\n  echo 'ok' # done\nfi\n"),
+            ("a.go", "package main\n// entry\nfunc main() { println(\"hi\") /* x */ }\n"),
+        ];
+        for (path, src) in samples {
+            let job = highlight(path, src, &font, pal);
+            assert_eq!(text_of(&job), src, "coverage mismatch for {path}");
+            assert!(job.sections.iter().any(|s| s.format.color == pal.syn_comment), "{path} comments colored");
+        }
     }
 }

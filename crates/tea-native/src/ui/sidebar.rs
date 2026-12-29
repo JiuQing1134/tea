@@ -1,12 +1,14 @@
 //! Left side of the window:
 //! - the **activity rail** (`draw_rail`): a narrow vertical strip pinned to the far-left edge
 //!   right under the brand wordmark, with the view icons Skills · Plugins · Files · Source
-//!   Control · Items · Memory (the editor "activity bar" form) and the settings gear pinned
-//!   to its bottom; it stays visible while the sidebar itself is collapsed;
-//! - the **sidebar** (`draw`): the active view (its search box + list) on top and the chat
-//!   history anchored at the bottom (its "+" button creates a new chat).
+//!   Control · Items · Memory · Chats (the editor "activity bar" form) and the settings gear
+//!   pinned to its bottom; it stays visible while the sidebar itself is collapsed;
+//! - the **sidebar** (`draw`): the active view filling the full height between the title bar
+//!   and the window bottom. The **Chats** view (rail speech-bubble icon) is the dedicated
+//!   chat-history + New chat manager; the history is no longer pinned to the bottom of every
+//!   other view.
 
-use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
 use crate::app::{ItemDraft, LeftView, NativeApp, SessionMenu, SettingsPage};
@@ -17,8 +19,10 @@ use crate::ui::{deepen, hand_cursor, row_fill, Btn as BtnStyle};
 
 /// Width of the always-visible activity rail at the far left of the body.
 pub const RAIL_W: f32 = 46.0;
-/// The rail icons, top to bottom: Skills · Plugins · Files · Source Control · Items · Memory.
-const LEFT_TABS: [LeftView; 6] = [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory];
+/// The rail icons, top to bottom: Skills · Plugins · Files · Source Control · Items · Memory ·
+/// Chats · Agents.
+const LEFT_TABS: [LeftView; 8] =
+    [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory, LeftView::Chats, LeftView::Agents];
 
 fn view_icon(view: LeftView) -> Icon {
     match view {
@@ -28,11 +32,13 @@ fn view_icon(view: LeftView) -> Icon {
         LeftView::SourceControl => Icon::GitBranch,
         LeftView::Items => Icon::Items,
         LeftView::Memory => Icon::Memory,
+        LeftView::Chats => Icon::Chat,
+        LeftView::Agents => Icon::Agents,
     }
 }
 
 /// Switch the left sidebar to `view`. Loads the data that view needs (skills/plugins
-/// catalogs, git changes, file tree, Items & Tasks, agent memory).
+/// catalogs, git changes, file tree, Items & Tasks, agent memory, chat sessions).
 pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
     app.left_view = view;
     app.sidebar_open = true;
@@ -62,6 +68,13 @@ pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
         }
         LeftView::Memory => {
             app.load_memory();
+        }
+        LeftView::Chats => {
+            app.sessions_error = None;
+            app.refresh_sessions(ctx);
+        }
+        LeftView::Agents => {
+            app.refresh_agents(ctx);
         }
     }
     app.save_settings();
@@ -191,6 +204,8 @@ fn refresh_current_view(app: &mut NativeApp, ctx: &egui::Context) {
         }
         LeftView::Items => app.refresh_orch(),
         LeftView::Memory => app.load_memory(),
+        LeftView::Chats => app.refresh_sessions(ctx),
+        LeftView::Agents => app.refresh_agents(ctx),
     }
 }
 
@@ -208,15 +223,18 @@ fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> (
     let out = hint_box(pal).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
-            icons::draw(ui.painter(), Rect::from_center_size(ir.center(), vec2(13.0, 13.0)), Icon::Search, pal.muted);
+            // 28 px slot (same row height as `ui::text_field`) so the search glyph and the
+            // text share the row's centre line.
+            crate::ui::icon_slot(ui, Icon::Search, pal.muted, vec2(14.0, 28.0), 13.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(value)
                     .frame(false)
                     .hint_text(RichText::new(hint).color(pal.placeholder).size(12.5))
                     .desired_width(ui.available_width() - 2.0)
                     .font(FontId::proportional(12.5))
-                    .text_color(pal.text),
+                    .text_color(pal.text)
+                    .min_size(vec2(0.0, 28.0))
+                    .vertical_align(Align::Center),
             );
             resp.changed()
         })
@@ -248,9 +266,14 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     // The view icons live on the activity rail; the sidebar header simply names the active
     // view (like an editor's sidebar title) and offers its refresh action.
     let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
+    let header_title = match app.left_view {
+        LeftView::Chats if !app.sessions.is_empty() => format!("{} · {}", t("Chats"), app.sessions.len()),
+        LeftView::Agents if !app.agents.agents.is_empty() => format!("{} · {}", t("Agents"), app.agents.agents.len()),
+        view => t(view.label_key()).to_string(),
+    };
     ui.scope_builder(UiBuilder::new().max_rect(header_rect).layout(Layout::left_to_right(egui::Align::Center)), |ui| {
         ui.add_space(2.0);
-        ui.label(RichText::new(t(app.left_view.label_key())).size(13.0).color(pal.text).strong());
+        ui.label(RichText::new(header_title).size(13.0).color(pal.text).strong());
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::ui::refresh_icon_button(ui, pal, 24.0, t("Refresh"), "sidebar-header").clicked() {
                 refresh_current_view(app, ctx);
@@ -258,105 +281,48 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         });
     });
 
-    // ---- content: the active view on top, the chat history anchored at the bottom ----
-    // (The old footer — Settings row + local indicator — was removed in round 31: settings
-    // now lives on the activity rail's bottom gear and the local indicator is gone.)
+    // ---- content: the active view fills the whole sidebar below the header ----
+    // The old bottom chat-history mini pane and its horizontal resize seam were removed:
+    // chat history now lives in the dedicated full-height Chats view (`LeftView::Chats`),
+    // opened from the speech-bubble icon on the activity rail.
+    if app.left_view != LeftView::Chats {
+        app.chats_new_rect = None;
+        app.chats_list_rect = None;
+        app.chats_row_rects.clear();
+        app.chats_more_rects.clear();
+    }
+    if app.left_view != LeftView::Agents {
+        app.agents.clear_sidebar_rects();
+    }
     let content_rect = Rect::from_min_max(pos2(inner.left(), header_rect.bottom() + 2.0), inner.max);
     if content_rect.height() >= 60.0 {
-        let collapsed = app.settings.sessions_collapsed;
-        let bar_h = 30.0_f32;
-        let h = content_rect.height();
-        let max_chats = (h - 100.0).max(bar_h);
-        let default_chats = (h * 0.30).clamp(96.0, 170.0).min(max_chats);
-        let chats_resize_id = egui::Id::new("tea-resize-chats");
-        let mut chats_h = if collapsed { bar_h } else { app.settings.sessions_h.unwrap_or(default_chats).clamp(60.0_f32.min(max_chats), max_chats) };
-        // Track the pointer 1:1 before laying out, so the seam and both panes follow the
-        // cursor in the same frame (no one-frame drag_delta lag).
-        if !collapsed {
-            if let Some(p) = crate::ui::dragging_pointer(ctx, chats_resize_id) {
-                chats_h = (content_rect.bottom() - p.y).clamp(60.0_f32.min(max_chats), max_chats);
-                app.settings.sessions_h = Some(chats_h);
-            }
-        }
-        let chats_rect = Rect::from_min_max(pos2(content_rect.left(), content_rect.bottom() - chats_h), content_rect.max);
-        let tool_rect = Rect::from_min_max(content_rect.min, pos2(content_rect.right(), chats_rect.top() - 1.0));
-        ui.scope_builder(UiBuilder::new().max_rect(tool_rect), |ui| {
-            let ti = tool_rect.shrink2(vec2(2.0, 2.0));
-            ui.scope_builder(UiBuilder::new().max_rect(ti).layout(Layout::top_down(egui::Align::Min)), |ui| {
-                ui.set_width(ti.width());
-                ui.set_max_height(ti.height());
-                let avail = ui.available_height().max(20.0);
-                ui.scope(|ui| {
-                    crate::ui::solid_scroll_style(ui);
-                    // Skills / Plugins pin their toolbar (search box) at the top of the tool
-                    // pane and scroll only the result cards beneath it.
-                    match app.left_view {
-                        LeftView::Skills => draw_skills(app, ui, ctx),
-                        LeftView::Plugins => draw_plugins(app, ui, ctx),
-                        view => {
-                            egui::ScrollArea::vertical().id_salt(("left-view", view.key())).max_height(avail).auto_shrink([false, false]).show(ui, |ui| {
-                                match view {
-                                    LeftView::Files => draw_files(app, ui),
-                                    LeftView::SourceControl => draw_changes(app, ui, ctx),
-                                    LeftView::Items => draw_items(app, ui, ctx),
-                                    LeftView::Memory => draw_memory(app, ui, ctx),
-                                    LeftView::Skills | LeftView::Plugins => {}
-                                }
-                            });
-                        }
+        let ti = content_rect.shrink2(vec2(2.0, 2.0));
+        ui.scope_builder(UiBuilder::new().max_rect(ti).layout(Layout::top_down(egui::Align::Min)), |ui| {
+            ui.set_width(ti.width());
+            ui.set_max_height(ti.height());
+            let avail = ui.available_height().max(20.0);
+            ui.scope(|ui| {
+                crate::ui::solid_scroll_style(ui);
+                match app.left_view {
+                    LeftView::Chats => draw_chats(app, ui, ctx),
+                    LeftView::Agents => crate::ui::agents::draw_sidebar(app, ui, ctx),
+                    LeftView::Skills => draw_skills(app, ui, ctx),
+                    LeftView::Plugins => draw_plugins(app, ui, ctx),
+                    view => {
+                        egui::ScrollArea::vertical().id_salt(("left-view", view.key())).max_height(avail).auto_shrink([false, false]).show(
+                            ui,
+                            |ui| match view {
+                                LeftView::Files => draw_files(app, ui),
+                                LeftView::SourceControl => draw_changes(app, ui, ctx),
+                                LeftView::Items => draw_items(app, ui, ctx),
+                                LeftView::Memory => draw_memory(app, ui, ctx),
+                                LeftView::Skills | LeftView::Plugins | LeftView::Chats | LeftView::Agents => {}
+                            },
+                        );
                     }
-                });
+                }
             });
         });
-        ui.scope_builder(UiBuilder::new().max_rect(chats_rect), |ui| {
-            draw_sessions(app, ui, chats_rect, ctx);
-        });
-        // Drag the seam above the chat-history list to resize it (double-click resets to
-        // the default 30% height). Registered after the content so it wins hit-testing.
-        let seam_y = chats_rect.top();
-        if !collapsed {
-            let handle = Rect::from_min_max(pos2(content_rect.left(), seam_y - 4.0), pos2(content_rect.right(), seam_y + 4.0));
-            let resp = ui.interact(handle, chats_resize_id, Sense::click_and_drag());
-            let hot = resp.hovered() || resp.dragged() || resp.is_pointer_button_down_on();
-            if hot {
-                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
-            }
-            // Thin horizontal analog of the sidebar's vertical sash: 1 px seam + three small
-            // horizontal grip dots; hover/press/drag turns it into a slim primary bar with
-            // punched-out dots.
-            if hot {
-                ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 0.75), pos2(content_rect.right() - 2.0, seam_y + 0.75)),
-                    0.0,
-                    pal.primary,
-                );
-                for k in -1..=1 {
-                    ui.painter().circle_filled(pos2(content_rect.center().x + k as f32 * 4.0, seam_y), 1.15, pal.surface);
-                }
-            } else {
-                ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 1.0), pos2(content_rect.right() - 2.0, seam_y)),
-                    0.0,
-                    pal.border,
-                );
-                for k in -1..=1 {
-                    ui.painter().circle_filled(pos2(content_rect.center().x + k as f32 * 4.0, seam_y - 0.5), 1.0, pal.muted);
-                }
-            }
-            if resp.double_clicked() {
-                app.settings.sessions_h = None;
-                app.save_settings();
-            }
-            if resp.drag_stopped() {
-                app.save_settings();
-            }
-        } else {
-            ui.painter().rect_filled(
-                Rect::from_min_max(pos2(content_rect.left() + 2.0, seam_y - 1.0), pos2(content_rect.right() - 2.0, seam_y)),
-                0.0,
-                pal.border,
-            );
-        }
     }
 }
 
@@ -506,15 +472,35 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
     }
 }
 
-/// Skills toolbar: the search box (the Repositories entry lives in Settings → Skills).
-/// Drawn every frame outside the list's scroll area so it stays pinned at the top of the
-/// panel.
-fn skills_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+/// Compact "Skill repositories" / "Plugin repositories" entry below the search box: opens
+/// the shared Sources dialog scoped to this view (Skills manages only skill repositories,
+/// Plugins manages only plugin repositories). Its rect is recorded per scope for the
+/// headless tests.
+fn repositories_entry_button(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, scope: &str) {
+    let pal = app.theme.palette();
+    let label = t(crate::ui::sources::scope_title_key(scope));
+    let max_w = (ui.available_width() - 2.0).max(40.0);
+    let shown = crate::ui::truncate_width(ui.painter(), &label, FontId::proportional(12.5), max_w);
+    let resp = crate::ui::text_button(ui, pal, &shown, BtnStyle::Soft, true).on_hover_text(t(crate::ui::sources::scope_entry_tip_key(scope)));
+    app.sources_entry_rects.insert(scope.to_string(), resp.rect);
+    if resp.clicked() {
+        app.open_sources(scope, ctx);
+    }
+}
+
+/// Skills toolbar: the search box plus the scoped "Skill repositories" entry (the Settings
+/// → Skills page shows its own entry above the inline toolbar instead). Drawn every frame
+/// outside the list's scroll area so it stays pinned at the top of the panel.
+fn skills_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, show_repositories: bool) {
     let pal = app.theme.palette();
     let (changed, rect) = search_input(ui, pal, &mut app.skills.query, &t("Search skills…"));
     app.skills_search_rect = Some(rect);
     if changed {
         app.search_skills(ctx);
+    }
+    if show_repositories {
+        ui.add_space(4.0);
+        repositories_entry_button(app, ui, ctx, tea_workspace::sources::SCOPE_SKILLS);
     }
     ui.add_space(4.0);
 }
@@ -533,6 +519,7 @@ fn skills_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let managed = r.get("managed").and_then(|v| v.as_bool()).unwrap_or(true);
+        let removable = r.get("removable").and_then(|v| v.as_bool()).unwrap_or(installed && managed);
         let ecosystem = r.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let origin = r.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string();
         egui::Frame::new()
@@ -555,16 +542,20 @@ fn skills_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if installed && managed {
-                            if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.skills.loading).clicked() {
+                        if removable {
+                            let remove = crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.skills.loading);
+                            // External skills/plugins (Claude Code / Codex / repos) are only
+                            // hidden in Tea; their source files are never deleted.
+                            let remove = if !managed { remove.on_hover_text(t("Remove from Tea (keeps Claude/Codex source files)")) } else { remove };
+                            if remove.clicked() {
                                 app.skill_action(Some(&name), None, None, true, ctx);
                             }
-                        } else if !installed && crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.skills.loading).clicked() {
+                        }
+                        if !installed && crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.skills.loading).clicked() {
                             app.skill_action(Some(&name), None, None, false, ctx);
                         }
                         if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
-                            app.skills.detail = Some(r.clone());
-                            crate::ui::overlays::raise_window(ctx, "catalog-detail");
+                            app.open_catalog_detail(ctx, r.clone(), false);
                         }
                     });
                 });
@@ -580,7 +571,7 @@ fn skills_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 /// while only the result cards scroll beneath it. Changing the query changes the list's id
 /// salt, which resets the scroll position to the top.
 pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
-    skills_toolbar(app, ui, ctx);
+    skills_toolbar(app, ui, ctx, true);
     let query = app.skills.query.clone();
     let list_h = ui.available_height().max(24.0);
     let out = ui
@@ -600,19 +591,23 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
 /// Skills view rendered inline (toolbar + list, no inner scroll area) for the Settings
 /// sheet, whose page body already scrolls.
 pub(crate) fn draw_skills_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
-    skills_toolbar(app, ui, ctx);
+    skills_toolbar(app, ui, ctx, false);
     skills_results(app, ui, ctx);
 }
 
-/// Plugins toolbar: the search box (the Repositories entry lives in Settings → Plugins).
-/// Drawn every frame outside the list's scroll area so it stays pinned at the top of the
-/// panel.
-fn plugins_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+/// Plugins toolbar: the search box plus the scoped "Plugin repositories" entry (the
+/// Settings → Plugins page shows its own entry above the inline toolbar instead). Drawn
+/// every frame outside the list's scroll area so it stays pinned at the top of the panel.
+fn plugins_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, show_repositories: bool) {
     let pal = app.theme.palette();
     let (changed, rect) = search_input(ui, pal, &mut app.plugins.query, &t("Search plugins…"));
     app.plugins_search_rect = Some(rect);
     if changed {
         app.search_plugins(ctx);
+    }
+    if show_repositories {
+        ui.add_space(4.0);
+        repositories_entry_button(app, ui, ctx, tea_workspace::sources::SCOPE_PLUGINS);
     }
     ui.add_space(4.0);
 }
@@ -630,6 +625,7 @@ fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
         let enabled = r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let removable = r.get("removable").and_then(|v| v.as_bool()).unwrap_or(installed);
         let ecosystem = r.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let origin = r.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -658,10 +654,16 @@ fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if installed {
-                            if crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.plugins.loading).clicked() {
+                        if removable {
+                            let remove = crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.plugins.loading);
+                            // External (Claude Code / Codex) and repository entries are hidden
+                            // in Tea without touching their source directories.
+                            let remove = if !installed { remove.on_hover_text(t("Remove from Tea (keeps Claude/Codex source files)")) } else { remove };
+                            if remove.clicked() {
                                 app.plugin_action("remove", &name, ctx);
                             }
+                        }
+                        if installed {
                             let verb = if enabled { "disable" } else { "enable" };
                             if crate::ui::text_button(ui, pal, &t(if enabled { "Disable" } else { "Enable" }), BtnStyle::Ghost, !app.plugins.loading).clicked()
                             {
@@ -671,8 +673,7 @@ fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                             app.plugin_action("install", &name, ctx);
                         }
                         if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
-                            app.plugins.detail = Some(r.clone());
-                            crate::ui::overlays::raise_window(ctx, "catalog-detail");
+                            app.open_catalog_detail(ctx, r.clone(), true);
                         }
                     });
                 });
@@ -688,7 +689,7 @@ fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 /// while only the result cards scroll beneath it. Changing the query changes the list's id
 /// salt, which resets the scroll position to the top.
 pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
-    plugins_toolbar(app, ui, ctx);
+    plugins_toolbar(app, ui, ctx, true);
     let query = app.plugins.query.clone();
     let list_h = ui.available_height().max(24.0);
     let out = ui
@@ -708,7 +709,7 @@ pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context
 /// Plugins view rendered inline (toolbar + list, no inner scroll area) for the Settings
 /// sheet, whose page body already scrolls.
 pub(crate) fn draw_plugins_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
-    plugins_toolbar(app, ui, ctx);
+    plugins_toolbar(app, ui, ctx, false);
     plugins_results(app, ui, ctx);
 }
 
@@ -740,8 +741,7 @@ fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     ui.horizontal(|ui| {
         if crate::ui::text_button(ui, pal, &format!("+ {}", t("New item")), crate::ui::Btn::Soft, true).clicked() {
-            app.item_modal = Some(ItemDraft { editing_id: None, title: String::new(), goal: String::new(), brief: String::new(), project: String::new() });
-            crate::ui::overlays::raise_window(ctx, "item");
+            app.open_new_item(ctx);
         }
         if crate::ui::refresh_icon_button(ui, pal, 22.0, t("Refresh"), "items-refresh").clicked() {
             app.refresh_orch();
@@ -783,7 +783,17 @@ fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 ui.set_width(ui.available_width());
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(title.clone()).size(12.5).color(pal.text).strong()).wrap());
+                        // Reserve the measured widths of the two 20 px trailing icon buttons
+                        // and keep the title on one truncated line (hover shows the full title)
+                        // so the row stays a single 28 px band with title and buttons centred.
+                        let spacing = ui.spacing().item_spacing.x;
+                        let icons_w = 20.0 * 2.0 + spacing;
+                        let title_max = (ui.available_width() - icons_w - spacing - 4.0).max(48.0);
+                        let title_show = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(12.5), title_max);
+                        let title_resp = ui.add(egui::Label::new(RichText::new(title_show.clone()).size(12.5).color(pal.text).strong()).selectable(false));
+                        if title_show != title {
+                            title_resp.on_hover_text(&title);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if crate::ui::icon_button(ui, pal, crate::icons::Icon::Trash, 20.0, false, t("Delete")).clicked() {
                                 del_item = Some(id.clone());
@@ -825,8 +835,7 @@ fn draw_items(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         }
     }
     if let Some(d) = edit_item {
-        app.item_modal = Some(d);
-        crate::ui::overlays::raise_window(ctx, "item");
+        app.open_item_modal(ctx, d);
     }
     if let Some(id) = del_item {
         app.delete_item(&id);
@@ -854,10 +863,20 @@ fn draw_task_row(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, task: &V
             ui.set_width(ui.available_width());
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.horizontal(|ui| {
+                    // Reserve the measured status pill so the title truncates on one line
+                    // (full title on hover) and the row stays a centred 28 px band.
                     let label = if title.is_empty() { id.clone() } else { title.clone() };
-                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&label, 28)).size(12.0).color(pal.text)).wrap());
+                    let status_label = t(&status);
+                    let spacing = ui.spacing().item_spacing.x;
+                    let pill_w = crate::ui::pill_width(ui, &status_label);
+                    let title_max = (ui.available_width() - pill_w - spacing - 4.0).max(40.0);
+                    let title_show = crate::ui::truncate_width(ui.painter(), &label, FontId::proportional(12.0), title_max);
+                    let title_resp = ui.add(egui::Label::new(RichText::new(title_show.clone()).size(12.0).color(pal.text)).selectable(false));
+                    if title_show != label {
+                        title_resp.on_hover_text(&label);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        crate::ui::pill(ui, pal, &t(&status), fg, bg, crate::ui::alpha(fg, 60));
+                        crate::ui::pill(ui, pal, &status_label, fg, bg, crate::ui::alpha(fg, 60));
                     });
                 });
                 if let Some(stream) = app.state.orch.streams.get(&id) {
@@ -880,13 +899,11 @@ fn draw_task_row(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, task: &V
                             *action = Some(("cancel".into(), id.clone()));
                         }
                         if crate::ui::text_button(ui, pal, &t("Steer"), crate::ui::Btn::Ghost, true).clicked() {
-                            app.task_steer = Some((id.clone(), String::new()));
-                            crate::ui::overlays::raise_window(ctx, "task-steer");
+                            app.open_task_steer(ctx, id.clone());
                         }
                     } else if status == "paused" {
                         if crate::ui::text_button(ui, pal, &t("Steer"), crate::ui::Btn::Soft, true).clicked() {
-                            app.task_steer = Some((id.clone(), String::new()));
-                            crate::ui::overlays::raise_window(ctx, "task-steer");
+                            app.open_task_steer(ctx, id.clone());
                         }
                         if crate::ui::text_button(ui, pal, &t("Cancel"), crate::ui::Btn::DangerGhost, true).clicked() {
                             *action = Some(("cancel".into(), id.clone()));
@@ -950,133 +967,143 @@ fn draw_memory(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let _ = ctx;
 }
 
-// ------------------------------------------------------------------ sessions list
+// ------------------------------------------------------------------ chats view (full sidebar)
 
 fn fmt_time_short(iso: &str) -> String {
     iso.get(11..16).unwrap_or("").to_string()
 }
 
-fn draw_sessions(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+/// `LeftView::Chats`: the dedicated full-height chat-history manager opened from the
+/// speech-bubble icon on the activity rail. Top: a full-width New chat action; below: the
+/// scrollable list of sessions for the current workspace (active highlight, background
+/// running halo, context menu with Resume / Fork / Rewind / Copy id / Delete).
+fn draw_chats(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
-    // 2 px horizontal inset (was 4) aligns the Chats header with the sidebar title row.
-    let inner = rect.shrink2(vec2(2.0, 2.0));
-    ui.scope_builder(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-        ui.set_width(inner.width());
-        ui.set_max_height(inner.height());
-        ui.horizontal(|ui| {
-            let chev = if app.settings.sessions_collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
-            if crate::ui::icon_button(ui, pal, chev, 20.0, false, t("Collapse or expand sessions")).clicked() {
-                app.settings.sessions_collapsed = !app.settings.sessions_collapsed;
-                app.save_settings();
-            }
-            let title = if app.sessions.is_empty() { t("Chats") } else { format!("{} · {}", t("Chats"), app.sessions.len()) };
-            ui.label(RichText::new(title).size(12.0).color(pal.text_2).strong());
-            // "+" right next to the chat history creates a new chat; refresh reloads the list.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::ui::refresh_icon_button(ui, pal, 22.0, t("Refresh sessions"), "sessions-refresh").clicked() {
-                    app.refresh_sessions(ctx);
-                }
-                if crate::ui::icon_button(ui, pal, Icon::Plus, 22.0, false, t("New chat")).clicked() {
-                    app.new_chat();
-                }
-            });
-        });
-        ui.add_space(2.0);
-        if app.settings.sessions_collapsed {
-            return;
+    // Full-width New chat action at the top of the view.
+    let (new_rect, new_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let (fill, border, fg) = if new_resp.is_pointer_button_down_on() {
+        (deepen(pal.primary_soft_2, pal, 0.10), pal.primary, pal.primary_ink)
+    } else if new_resp.hovered() {
+        (pal.primary_soft_2, pal.primary, pal.primary_ink)
+    } else {
+        (pal.primary_soft, pal.primary_soft_2, pal.primary_ink)
+    };
+    ui.painter().rect_filled(new_rect, CornerRadius::same(crate::ui::R_MD), fill);
+    ui.painter().rect_stroke(new_rect, CornerRadius::same(crate::ui::R_MD), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    let icon_rect = Rect::from_center_size(pos2(new_rect.left() + 18.0, new_rect.center().y), vec2(15.0, 15.0));
+    icons::draw(ui.painter(), icon_rect, Icon::ChatNew, fg);
+    ui.painter().text(pos2(new_rect.left() + 32.0, new_rect.center().y), egui::Align2::LEFT_CENTER, t("New chat"), FontId::proportional(12.5), fg);
+    hand_cursor(ui, &new_resp);
+    crate::ui::accessible_button(&new_resp, t("New chat"));
+    app.chats_new_rect = Some(new_rect);
+    if new_resp.clicked() {
+        app.new_chat();
+    }
+    ui.add_space(8.0);
+    if let Some(e) = &app.sessions_error {
+        ui.add(egui::Label::new(RichText::new(e).size(11.5).color(pal.danger)).wrap());
+        ui.add_space(4.0);
+    }
+    let list_h = ui.available_height().max(30.0);
+    let mut resume: Option<String> = None;
+    let mut menu: Option<SessionMenu> = None;
+    let mut row_rects: Vec<(String, Rect)> = Vec::new();
+    let mut more_rects: Vec<(String, Rect)> = Vec::new();
+    let out = egui::ScrollArea::vertical().id_salt("chats-list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+        if app.sessions.is_empty() && app.sessions_error.is_none() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t("No sessions yet in this workspace. Send a message or start a session to create one.")).size(11.5).color(pal.muted),
+                )
+                .wrap(),
+            );
         }
-        if let Some(e) = &app.sessions_error {
-            ui.label(RichText::new(e).size(11.5).color(pal.danger));
-        }
-        let h = ui.available_height().max(30.0);
-        let mut resume: Option<String> = None;
-        let mut menu: Option<SessionMenu> = None;
-        egui::ScrollArea::vertical().id_salt("sessions-list").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-            if app.sessions.is_empty() && app.sessions_error.is_none() {
-                ui.label(RichText::new(t("No sessions yet in this workspace. Send a message or start a session to create one.")).size(11.5).color(pal.muted));
+        for s in app.sessions.clone() {
+            let id = s.get("session").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
             }
-            for s in app.sessions.clone() {
-                let id = s.get("session").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if id.is_empty() {
-                    continue;
+            let outcome = s.get("last_outcome").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+            let ok = outcome == "finished";
+            let active = app.state.session_id.as_deref() == Some(id.as_str()) && app.state.connection == crate::state::Connection::Connected;
+            // A detached sidecar may still be running a turn in the background;
+            // show an amber halo on its dot so parallel chats are visible at a glance.
+            let bg_busy = !active && app.background_busy(&id);
+            let prompt = s.get("first_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let time = fmt_time_short(s.get("created_at").and_then(|v| v.as_str()).unwrap_or(""));
+            let (row_rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+            let fill = row_fill(pal, &resp, active);
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(row_rect, CornerRadius::same(crate::ui::R_SM), fill);
+            }
+            hand_cursor(ui, &resp);
+            let dot_col = if active {
+                pal.primary
+            } else if bg_busy {
+                pal.warning
+            } else if ok {
+                pal.success
+            } else {
+                pal.muted
+            };
+            let dot_pos = pos2(row_rect.left() + 9.0, row_rect.center().y);
+            if bg_busy {
+                ui.painter().circle_filled(dot_pos, 5.5, pal.warning_soft);
+            }
+            ui.painter().circle_filled(dot_pos, 3.0, dot_col);
+            let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
+            crate::ui::accessible_button(&resp, format!("{} {}", t("Open chat"), title));
+            let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
+            // Reserve the right edge for the "..." actions button; the timestamp sits
+            // just to its left and the title is truncated to the pixels that remain
+            // (so long CJK titles never run under the time / button).
+            let more_rect = Rect::from_min_size(pos2(row_rect.right() - 28.0, row_rect.center().y - 11.0), vec2(22.0, 22.0));
+            ui.painter().text(
+                pos2(more_rect.left() - 4.0, row_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                time.clone(),
+                FontId::proportional(10.0),
+                pal.muted,
+            );
+            let time_w = ui.painter().layout_no_wrap(time, FontId::proportional(10.0), pal.muted).size().x;
+            let title_max = (more_rect.left() - 4.0 - time_w - 6.0 - (row_rect.left() + 20.0)).max(16.0);
+            let shown = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(12.0), title_max);
+            ui.painter().text(
+                pos2(row_rect.left() + 20.0, row_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                shown,
+                FontId::proportional(12.0),
+                if active || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 },
+            );
+            let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
+            row_rects.push((id.clone(), row_rect));
+            more_rects.push((id.clone(), more_rect));
+            crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false, &t("Session actions"));
+            let more = more.on_hover_text(t("Session actions"));
+            let resp = resp.on_hover_text(format!("{title}\n{}", id));
+            if more.clicked() {
+                menu = Some(SessionMenu { id: id.clone(), last_seq, x: more_rect.left(), y: row_rect.bottom(), opened_at: ctx.input(|i| i.time) });
+            } else if resp.clicked() {
+                // Clicking the chat that is already open is a no-op: it must never
+                // cancel a running turn or re-attach a sidecar onto itself.
+                let same_active = active || (app.connecting && app.state.session_id.as_deref() == Some(id.as_str()));
+                if !same_active {
+                    resume = Some(id.clone());
                 }
-                let outcome = s.get("last_outcome").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-                let ok = outcome == "finished";
-                let active = app.state.session_id.as_deref() == Some(id.as_str()) && app.state.connection == crate::state::Connection::Connected;
-                // A detached sidecar may still be running a turn in the background;
-                // show an amber halo on its dot so parallel chats are visible at a glance.
-                let bg_busy = !active && app.background_busy(&id);
-                let prompt = s.get("first_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let time = fmt_time_short(s.get("created_at").and_then(|v| v.as_str()).unwrap_or(""));
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                let fill = row_fill(pal, &resp, active);
-                if fill != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), fill);
-                }
-                hand_cursor(ui, &resp);
-                let dot_col = if active {
-                    pal.primary
-                } else if bg_busy {
-                    pal.warning
-                } else if ok {
-                    pal.success
-                } else {
-                    pal.muted
-                };
-                let dot_pos = pos2(rect.left() + 8.0, rect.center().y);
-                if bg_busy {
-                    ui.painter().circle_filled(dot_pos, 5.5, pal.warning_soft);
-                }
-                ui.painter().circle_filled(dot_pos, 3.0, dot_col);
-                let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
-                crate::ui::accessible_button(&resp, format!("{} {}", t("Open chat"), title));
-                let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
-                // Reserve the right edge for the "..." actions button; the timestamp sits
-                // just to its left and the title is truncated to the pixels that remain
-                // (so long CJK titles never run under the time / button).
-                let more_rect = Rect::from_min_size(pos2(rect.right() - 26.0, rect.center().y - 10.0), vec2(20.0, 20.0));
-                ui.painter().text(
-                    pos2(more_rect.left() - 4.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    time.clone(),
-                    FontId::proportional(10.0),
-                    pal.muted,
-                );
-                let time_w = ui.painter().layout_no_wrap(time, FontId::proportional(10.0), pal.muted).size().x;
-                let title_max = (more_rect.left() - 4.0 - time_w - 6.0 - (rect.left() + 18.0)).max(16.0);
-                let shown = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(12.0), title_max);
-                ui.painter().text(
-                    pos2(rect.left() + 18.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    shown,
-                    FontId::proportional(12.0),
-                    if active || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 },
-                );
-                let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
-                crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false, &t("Session actions"));
-                let more = more.on_hover_text(t("Session actions"));
-                let resp = resp.on_hover_text(format!("{title}\n{}", id));
-                if more.clicked() {
-                    menu = Some(SessionMenu { id: id.clone(), last_seq, x: more_rect.left(), y: rect.bottom() });
-                } else if resp.clicked() {
-                    // Clicking the chat that is already open is a no-op: it must never
-                    // cancel a running turn or re-attach a sidecar onto itself.
-                    let same_active = active || (app.connecting && app.state.session_id.as_deref() == Some(id.as_str()));
-                    if !same_active {
-                        resume = Some(id.clone());
-                    }
-                } else if resp.secondary_clicked() {
-                    if let Some(p) = resp.interact_pointer_pos() {
-                        menu = Some(SessionMenu { id: id.clone(), last_seq, x: p.x, y: p.y });
-                    }
+            } else if resp.secondary_clicked() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    menu = Some(SessionMenu { id: id.clone(), last_seq, x: p.x, y: p.y, opened_at: ctx.input(|i| i.time) });
                 }
             }
-        });
-        if let Some(id) = resume {
-            app.start_session(Some(id), ctx);
-        }
-        if let Some(m) = menu {
-            app.session_menu = Some(m);
         }
     });
+    app.chats_list_rect = Some(out.inner_rect);
+    app.chats_row_rects = row_rects;
+    app.chats_more_rects = more_rects;
+    if let Some(id) = resume {
+        app.start_session(Some(id), ctx);
+    }
+    if let Some(m) = menu {
+        app.session_menu = Some(m);
+    }
 }

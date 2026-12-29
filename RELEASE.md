@@ -825,3 +825,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
   - `release/tea-native-x86_64-pc-windows-gnu.exe` / `stage/tea-native.exe` 30,436,864 B SHA256 `8fdde71c89e29bc72465681eeb568bc01de609542eccc3e536f14b494af72da8`
   - `release/stage/tea.ico` 155,707 B `fc79935a…a2c4`；`release/stage/LICENSE.txt` 7,802 B `17fdae7b…1e6e`（MITNC-1.0 + 全员非商用自定义版，`LicenseRef-MITNC-1.0-NC`）。
 - 已静默安装到 `D:\Applications\Tea` 并核对：installed `tea-native.exe` `8fdde71c…` 与产物一致、`te.exe` `d5c3ef10…`、`LICENSE.txt` 7,802 B MITNC；新版本已启动；`te.exe --version` → `te 0.1.0`。
+
+## 26. 多 Agent 控制面：接管 Claude Code / Codex / ACP + 51 Agent / 59 Provider 目录与品牌图标（2026-12-29）
+
+详见 `TEA-PLAN.md` §30 与 `crates/tea-agents/README.md`。
+
+- **新 crate `crates/tea-agents`**（纯 Rust，std + serde + tea-config）：统一发现/接管/监控 Claude Code、Codex、ACP 生态与 Tea 会话；`Hub` 操作路由、忙时排队、审批、自动指导（`[TEA_DONE]`）、状态持久化 `~/.tea/agents-state.json`；`CodexRuntime` 支持真实 `codex app-server` 并在 cloud-config bundle 失败时自动回退到 `~/.tea/codex-home`（只复制 `config.toml`，无 `auth.json`）；ACP 客户端 + 每会话 worker 线程（NDJSON、`session/request_permission` → 审批卡片、多轮 prompt）。
+- **目录与图标**：`catalog.rs` 51 个 Agent（23 个 ACP 带启动 argv；49 个 96px PNG 图标；本机安装/配置检测）；`provider_catalog.rs` 59 个服务商（56 个 64px PNG 图标，覆盖 PackyCode / DeepSeek / Kimi For Coding / xAI (Grok) / Anthropic / OpenAI / Gemini / OpenRouter / 编程套餐 / 中转 / 本地服务等）；来源与商标记录在 `assets/*-ICON-SOURCES.md`。
+- **桌面端**：活动栏第 8 项 **Agents**（`LeftView::Agents`，原坐标不变）；侧栏舰队列表（图标/状态/筛选）+ 主列详情（时间线、审批卡片、Composer、Steer now、Guide to completion、New agent 含 Claude/Codex/ACP）；Settings → Agents 目录页；Models & API → Provider library 点击预填编辑器；i18n 6 语言各 +81 键（共 241）。
+- **CLI**：`te agents list/show/send/spawn/interrupt/stop/guide/unguide/approve`（`--provider claude|codex|acp --agent ID`、`--now`、`--wait`、`--auto-approve`、`--stay`）。
+- **安全**：不向终端注入按键；Claude 运行中交互会话由 CLI 自行复制，Tea 只接管副本；外部 Codex 线程先 `thread/fork` 再控制；Codex 隔离 home 不复制凭据；审批默认不自动通过（CLI 需显式 `--auto-approve`）；ACP `fs/write_text_file` 拒绝。
+- **验证**：`tea-agents` 单元/集成（47 lib + 14 ACP + 4 hub_fakes，含假 Claude/Codex/ACP 三套桩）；native **140** 通过（Agents UI 交互/状态隔离、ACP New agent、Settings 目录图标解码、i18n parity）；`cargo test --workspace` 60 套件 **777 passed / 0 failed**；`clippy -D warnings`（tea-agents / tea-cli / tea-native）通过；真实本机验证：Claude 后台会话 spawn → 时间线 → 同会话续聊 → stop；Codex spawn（自动隔离 home）→ 跨进程 `thread/resume` 续聊均成功。`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **824 passed / 0 failed**、eval **22/22**、CLI smoke ok、native **140 passed / 0 failed**）；`cargo fmt --all -- --check` 通过。修复了并行 UI 测试的环境变量竞态（`ENV_TEST_LOCK` 串行化 `headless_ui_flow` 与 `settings_os_window_native_viewport_flow`）。
+- **已知限制**：ACP 不支持中断/跨进程恢复；51 个 Agent 中仅 Claude Code、Codex 与 23 个 ACP Agent 具备实时控制（其余为目录/检测/配置路径）；8 个 Agent 与 iFlow 使用占位字母图标；未重建 NSIS 安装包。

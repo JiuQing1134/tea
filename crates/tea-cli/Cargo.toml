@@ -23,6 +23,7 @@ tea-mcp = { path = "../tea-mcp" }
 tea-orchestrator = { path = "../tea-orchestrator" }
 tea-workspace = { path = "../tea-workspace" }
 tea-dap = { path = "../tea-dap" }
+tea-agents = { path = "../tea-agents" }
 tokio.workspace = true
 tokio-util.workspace = true
 clap.workspace = true

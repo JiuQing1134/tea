@@ -3685,6 +3685,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tea-agents"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tea-config",
+]
+
+[[package]]
 name = "tea-cli"
 version = "0.1.0"
 dependencies = [
@@ -3695,6 +3704,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "tea-agents",
  "tea-config",
  "tea-core",
  "tea-dap",
@@ -3729,6 +3739,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tea-config",
  "tea-protocol",
 ]
 
@@ -3850,6 +3861,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tea-agents",
  "tea-config",
  "tea-dap",
  "tea-host",
@@ -3883,6 +3895,7 @@ dependencies = [
  "tea-protocol",
  "tea-session",
  "tea-tools",
+ "tea-workspace",
  "tokio",
  "tokio-util",
  "uuid",
@@ -3976,6 +3989,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tea-config",
  "tea-context",
  "tokio",
  "tree-sitter",

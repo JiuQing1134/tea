@@ -9,6 +9,12 @@ use crate::app::{ActivityTab, Dialog, LeftView, Menu, NativeApp, SettingsPage};
 use crate::ui;
 use crate::ui::menu::MenuAction;
 
+/// Serializes tests that mutate process-wide environment variables (`TEA_CONFIG_DIR`, …):
+/// `headless_ui_flow` and `settings_os_window_native_viewport_flow` both write
+/// `TEA_CONFIG_DIR`; without this lock they can clobber each other while running in
+/// parallel and make skill installs land in the wrong temp root.
+static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Headless {
     ctx: egui::Context,
     app: NativeApp,
@@ -135,6 +141,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 /// One sequential end-to-end headless flow (shares process-global env/config dir).
 #[test]
 fn headless_ui_flow() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = temp_dir("cfg");
     let ws = temp_dir("ws");
     std::fs::create_dir_all(ws.join("src")).unwrap();
@@ -165,7 +172,7 @@ fn headless_ui_flow() {
     h.click(toggle_x, 17.5);
     assert!(h.app.sidebar_open);
 
-    // ---- left activity rail: 6 view icons + settings gear pinned at the bottom ----
+    // ---- left activity rail: 7 view icons (… + Chats) + settings gear pinned at the bottom ----
     // Rail rect width 46 inset by (4,6) → card top = TITLEBAR_H + 6, centre x = 23.
     // Icons are 34px tiles with a 40px pitch; first centre = card top + 6 + 17.
     let rail_x = 4.0 + (crate::ui::sidebar::RAIL_W - 8.0) / 2.0;
@@ -204,24 +211,27 @@ fn headless_ui_flow() {
     h.click(rail_x, rail_cy(0));
     assert_eq!(h.app.left_view, LeftView::Skills);
 
-    // ---- chat history: the "+" next to the history title creates a new chat ----
-    // Sidebar card inset (2,4) → card top 40, inner inset (6,4) → header top 44, 28 high → content top 74;
-    // content bottom = 800 − 4 − 4 = 792; content height 718; history height = clamp(215.4, 96, 170) = 170
-    // → seam 622 (+2 pad → header 624, row centre 634).
-    let content_top = crate::ui::TITLEBAR_H + 4.0 + 4.0 + 28.0 + 2.0;
-    let content_bottom = 800.0 - 4.0 - 4.0;
-    let content_h = content_bottom - content_top;
-    let chats_h = (content_h * 0.30).clamp(96.0, 170.0).min((content_h - 100.0).max(30.0));
-    let chats_header_cy = content_bottom - chats_h + 2.0 + 10.0;
-    // Right-to-left in the history header: refresh (22px) at the inner right edge
-    // (RAIL_W + 240 − 2 − 6 − 2 = 276), then an 8px gap and the "+" (22px) ending at 254
-    // → centre x = 235 = inner right − 41.
-    let chats_inner_right = crate::ui::sidebar::RAIL_W + 240.0 - 2.0 - 6.0 - 2.0;
-    h.app.active_tab = "file:src/hello.txt".into(); // start on another tab so the click is what switches back
+    // ---- Chats view (dedicated rail icon): full-height history manager + New chat ----
+    // The old bottom mini chat-history pane is gone; history only shows in the Chats view.
+    assert!(h.app.chats_new_rect.is_none(), "the Skills view no longer pins a mini chat-history pane at the bottom");
+    h.click(rail_x, rail_cy(6));
+    assert_eq!(h.app.left_view, LeftView::Chats, "the speech-bubble icon on the rail opens the Chats view");
     h.step(vec![]);
-    h.click(chats_inner_right - 41.0, chats_header_cy);
-    assert_eq!(h.app.active_tab, "agent", "the + next to the chat history starts a new chat (agent tab)");
-    assert_eq!(h.app.left_view, LeftView::Skills, "New chat keeps the left sidebar view");
+    h.step(vec![]);
+    assert!(h.app.sidebar_open, "Chats opens the left sidebar");
+    let new_chat_rect = h.app.chats_new_rect.expect("the Chats view shows a full-width New chat action");
+    let chats_list_rect = h.app.chats_list_rect.expect("the Chats view shows the session list");
+    assert!(chats_list_rect.height() > 400.0, "the Chats list fills the sidebar height (not a bottom mini pane): {:?}", chats_list_rect);
+    h.app.active_tab = "file:src/hello.txt".into(); // start on another tab so the click is what switches back
+    h.click(new_chat_rect.center().x, new_chat_rect.center().y);
+    assert_eq!(h.app.active_tab, "agent", "the Chats New chat action starts a new chat (agent tab)");
+    assert_eq!(h.app.left_view, LeftView::Chats, "New chat keeps the Chats view open");
+    h.step(vec![]);
+    h.click(rail_x, rail_cy(0));
+    assert_eq!(h.app.left_view, LeftView::Skills);
+    h.step(vec![]);
+    assert!(h.app.chats_new_rect.is_none(), "leaving Chats removes the chat manager from the sidebar");
+    assert!(h.app.chats_list_rect.is_none(), "the mini history pane does not appear in other views");
 
     // ---- settings: the gear pinned to the bottom of the activity rail opens / closes it ----
     // Rail card bottom = 800 − 6; gear centre = card bottom − 6 − 17 = 771, x = 23.
@@ -734,15 +744,17 @@ fn headless_ui_flow() {
     assert_eq!(h.app.left_view, LeftView::Skills);
     h.step(vec![]);
 
-    // ---- collapsible chat history: collapsed → header bar at the very bottom ----
-    assert!(!h.app.settings.sessions_collapsed);
-    let chev_x = crate::ui::sidebar::RAIL_W + 2.0 + 6.0 + 2.0 + 10.0;
-    h.click(chev_x, chats_header_cy);
-    assert!(h.app.settings.sessions_collapsed, "the Chats header chevron collapses the history list");
-    // Collapsed bar at the very bottom: content bottom 786, bar 30 tall, inner pad 2 → chevron centre y = 768.
-    let bar_chev_y = content_bottom - 30.0 + 2.0 + 10.0;
-    h.click(chev_x, bar_chev_y);
-    assert!(!h.app.settings.sessions_collapsed, "clicking the bottom bar expands the history again");
+    // ---- the old collapsible bottom chat-history mini-pane is gone: Chats is always full height ----
+    assert!(!h.app.settings.sessions_collapsed, "no collapsible bottom chat pane exists any more");
+    h.click(rail_x, rail_cy(6));
+    assert_eq!(h.app.left_view, LeftView::Chats);
+    h.step(vec![]);
+    assert!(!h.app.settings.sessions_collapsed, "selecting Chats does not collapse the history into a bottom bar");
+    let list_rect = h.app.chats_list_rect.expect("Chats list rect");
+    assert!(list_rect.top() < 220.0 && list_rect.height() > 500.0, "the Chats list sits under the New chat action and fills the sidebar: {:?}", list_rect);
+    h.click(rail_x, rail_cy(0));
+    assert_eq!(h.app.left_view, LeftView::Skills);
+    h.step(vec![]);
 
     // ---- rail: clicking the active view icon collapses the sidebar; clicking it again reopens ----
     assert_eq!(h.app.left_view, LeftView::Skills);
@@ -915,29 +927,20 @@ fn headless_ui_flow() {
     h.step(vec![]);
     h.step(vec![]);
 
-    // Drag the tool-view / chat-history seam inside the sidebar to resize the history pane.
-    h.app.settings.sessions_collapsed = false;
+    // The old horizontal tool-view / chat-history resize seam is gone: dragging its old
+    // position must not write the retired `sessions_h` setting.
     h.app.settings.sessions_h = None;
     h.step(vec![]);
     h.step(vec![]);
-    // Content height 718 → default chats height clamp(215.4, 96, 170) = 170 → seam y = 792 − 170 = 622.
     let from = pos2(150.0, 622.0);
     h.step(vec![Event::PointerMoved(from)]);
     h.step(vec![]);
     h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
     h.step(vec![]);
-    for y in [606.0_f32, 596.0, 584.0, 574.0] {
-        h.step(vec![Event::PointerMoved(pos2(150.0, y))]);
-        let got = h.app.settings.sessions_h.expect("history pane height follows every drag frame");
-        let expected = 792.0 - y;
-        assert!((got - expected).abs() < 0.75, "history seam must track the pointer in the same frame: pointer y={y}, height={got}, expected={expected}");
-    }
+    h.step(vec![Event::PointerMoved(pos2(150.0, 574.0))]);
     h.step(vec![Event::PointerButton { pos: pos2(150.0, 574.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
     h.step(vec![]);
-    let sh = h.app.settings.sessions_h.expect("dragging the history seam stores a custom height");
-    assert!((sh - 218.0).abs() < 0.75, "released history-pane height matches the last pointer position: {sh}");
-    h.app.settings.sessions_h = None;
-    h.step(vec![]);
+    assert!(h.app.settings.sessions_h.is_none(), "there is no bottom chat-history seam to drag: {:?}", h.app.settings.sessions_h);
     // The sidebar/main boundary resizes the sidebar width by dragging, also per frame.
     h.app.side_w = 240.0;
     let from = pos2(286.0, 400.0);
@@ -1022,8 +1025,8 @@ fn headless_ui_flow() {
     assert!(!std::path::Path::new(&rm_path).exists(), "removed pending attachment is deleted");
     assert!(h.app.pending_images.is_empty());
 
-    // ---- round 33: skill / plugin repositories (Sources dialog) ----
-    // A local repository in Claude Code marketplace format.
+    // ---- round 33/36: scoped skill / plugin repositories (Sources dialog) ----
+    // A local repository in Claude Code marketplace format (offers both skills and plugins).
     let repo = temp_dir("src-repo");
     std::fs::create_dir_all(repo.join(".claude-plugin")).unwrap();
     std::fs::write(
@@ -1039,24 +1042,66 @@ fn headless_ui_flow() {
     std::fs::create_dir_all(repo.join("extra/repo-only")).unwrap();
     std::fs::write(repo.join("extra/repo-only/SKILL.md"), "---\nname: repo-only\ndescription: repo-only skill\n---\n").unwrap();
 
+    // The Skills view toolbar carries its own "Skill repositories" entry scoped to skills:
+    // clicking it opens the dialog listing only the skill presets.
+    h.app.set_active_tab("agent");
     h.app.left_view = LeftView::Skills;
     h.app.skills.query.clear();
-    h.app.dialog = Some(Dialog::Sources);
-    h.app.load_sources(&h.ctx);
-    assert!(h.wait_for(200, |a| a.sources.loaded), "sources list loads");
-    assert!(!h.app.sources.presets.is_empty(), "official Claude Code / Codex / DeepSeek presets are listed");
+    h.app.dialog = None;
+    h.step(vec![]);
+    h.step(vec![]);
+    let skill_entry = h.app.sources_entry_rects.get("skills").copied().expect("Skills toolbar records the repositories entry");
+    h.click(skill_entry.center().x, skill_entry.center().y);
+    assert_eq!(h.app.dialog, Some(Dialog::Sources), "the Skills toolbar entry opens the Sources dialog");
+    assert_eq!(h.app.sources.scope_id(), "skills", "opening from Skills scopes the dialog to skill repositories");
+    assert!(h.wait_for(200, |a| a.sources.loaded && !a.sources.loading), "skills source list loads");
+    assert!(!h.app.sources.presets.is_empty(), "official skill presets are listed");
+    assert!(h.app.sources.presets.iter().all(|p| p["scope"] == "skills"), "skills scope lists only skill presets: {:?}", h.app.sources.presets);
+    assert!(h.app.sources.presets.iter().any(|p| p["id"] == "claude-skills"), "claude-skills preset is listed in the skills scope");
+    assert!(h.app.sources.presets.iter().all(|p| p["id"] != "claude-plugins-official"), "the plugin preset is not listed in the skills scope");
     let preset_ecos: Vec<String> = h.app.sources.presets.iter().filter_map(|p| p.get("ecosystem").and_then(|e| e.as_str()).map(str::to_string)).collect();
     assert!(
         preset_ecos.iter().any(|e| e == "claude") && preset_ecos.iter().any(|e| e == "codex") && preset_ecos.iter().any(|e| e == "deepseek"),
         "{preset_ecos:?}"
     );
+    assert_eq!(crate::ui::sources::scope_title_key(&h.app.sources.scope), "Skill repositories", "the dialog title names skill repositories");
     h.step(vec![]);
-    h.step(vec![]); // draws the Sources dialog (presets + connected list) without panicking
-                    // Connect the local repo through the app action (same code path as the dialog button).
+    h.step(vec![]); // draws the skills-scoped Sources dialog (presets + connected list) without panicking
+    h.app.dialog = None;
+    h.step(vec![]);
+
+    // The Plugins view toolbar carries its own "Plugin repositories" entry scoped to plugins.
+    h.app.left_view = LeftView::Plugins;
+    h.step(vec![]);
+    h.step(vec![]);
+    let plugin_entry = h.app.sources_entry_rects.get("plugins").copied().expect("Plugins toolbar records the repositories entry");
+    h.click(plugin_entry.center().x, plugin_entry.center().y);
+    assert_eq!(h.app.dialog, Some(Dialog::Sources), "the Plugins toolbar entry opens the Sources dialog");
+    assert_eq!(h.app.sources.scope_id(), "plugins", "opening from Plugins scopes the dialog to plugin repositories");
+    assert!(h.wait_for(200, |a| a.sources.loaded && !a.sources.loading), "plugins source list loads");
+    assert!(h.app.sources.list.is_empty(), "the plugins scope starts with no connected repositories");
+    assert_eq!(h.app.sources.presets.len(), 1, "plugins scope lists only the official plugin preset: {:?}", h.app.sources.presets);
+    assert_eq!(h.app.sources.presets[0]["id"], "claude-plugins-official");
+    assert_eq!(h.app.sources.presets[0]["scope"], "plugins");
+    assert_eq!(crate::ui::sources::scope_title_key(&h.app.sources.scope), "Plugin repositories", "the dialog title names plugin repositories");
+    h.step(vec![]);
+    h.step(vec![]); // draws the plugins-scoped Sources dialog without panicking
+    h.app.dialog = None;
+    h.step(vec![]);
+
+    // Connect the local repo in the skills scope (same action as the dialog button).
+    h.app.left_view = LeftView::Skills;
+    h.app.open_sources("skills", &h.ctx);
+    assert_eq!(h.app.dialog, Some(Dialog::Sources));
+    assert_eq!(h.app.sources.scope_id(), "skills");
+    assert!(h.wait_for(200, |a| a.sources.loaded && !a.sources.loading), "skills source list reloads");
     h.app.add_source(repo.to_string_lossy().as_ref(), &h.ctx);
-    assert!(h.wait_for(300, |a| a.sources.list.len() == 1), "local repository connects: {:?}", h.app.sources.error);
+    assert!(h.wait_for(300, |a| a.sources.list.len() == 1 && !a.sources.loading), "local repository connects in the skills scope: {:?}", h.app.sources.error);
     assert_eq!(h.app.sources.list[0]["kind"], "claude-marketplace");
     assert_eq!(h.app.sources.list[0]["ecosystem"], "claude");
+    assert_eq!(h.app.sources.list[0]["scope"], "skills");
+    assert_eq!(h.app.sources.list[0]["plugins"], 0, "a skills-scoped record only reports skills");
+    assert!(h.app.sources.list[0]["skills"].as_u64().unwrap_or(0) >= 1, "a skills-scoped record reports its skills: {:?}", h.app.sources.list[0]);
     h.step(vec![]);
     // The skills catalog now lists the repo skill; installing copies the whole skill dir.
     h.app.search_skills(&h.ctx);
@@ -1067,9 +1112,41 @@ fn headless_ui_flow() {
     assert_eq!(repo_entry["managed"], true);
     h.app.dialog = None;
     h.step(vec![]);
-    h.step(vec![]); // renders the repo badge card in the Skills panel
+    h.step(vec![]); // renders the repo badge card in the Skills panel (with the toolbar repositories entry)
     h.app.skill_action(Some("repo-only"), None, None, false, &h.ctx);
     assert!(h.wait_for(300, |a| a.skills.error.is_none() && root.join("skills/repo-only/SKILL.md").is_file()), "repo skill installs into the Tea store");
+    // Scope isolation: the skills-scoped repo does NOT feed the Plugins catalog.
+    h.app.left_view = LeftView::Plugins;
+    h.app.plugins.query.clear();
+    h.app.search_plugins(&h.ctx);
+    assert!(h.wait_for(200, |a| !a.plugins.loading), "plugins catalog search finishes");
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(
+        !h.app.plugins.results.iter().any(|r| r["name"] == "demo-plug" && r["source"] == "repo"),
+        "a skills-scoped repository does not contribute to the Plugins catalog: {:?}",
+        h.app.plugins.results
+    );
+
+    // Connect the same local repo again in the plugins scope (independent record).
+    h.app.open_sources("plugins", &h.ctx);
+    assert_eq!(h.app.dialog, Some(Dialog::Sources));
+    assert_eq!(h.app.sources.scope_id(), "plugins");
+    assert!(h.wait_for(200, |a| a.sources.loaded && !a.sources.loading), "plugins source list reloads");
+    assert!(h.app.sources.list.is_empty(), "the skills-scoped record is not listed in the plugins scope");
+    assert!(h.app.sources.presets.iter().any(|p| p["id"] == "claude-plugins-official" && p["connected"] == false));
+    h.app.add_source(repo.to_string_lossy().as_ref(), &h.ctx);
+    assert!(
+        h.wait_for(300, |a| a.sources.list.len() == 1 && !a.sources.loading),
+        "the same local repo connects separately in the plugins scope: {:?}",
+        h.app.sources.error
+    );
+    assert_eq!(h.app.sources.list[0]["kind"], "claude-marketplace");
+    assert_eq!(h.app.sources.list[0]["scope"], "plugins");
+    assert_eq!(h.app.sources.list[0]["skills"], 0, "a plugins-scoped record only reports plugins");
+    assert!(h.app.sources.list[0]["plugins"].as_u64().unwrap_or(0) >= 1, "a plugins-scoped record reports its plugins: {:?}", h.app.sources.list[0]);
+    let plugin_src_id = h.app.sources.list[0]["id"].as_str().unwrap().to_string();
+    h.step(vec![]);
     // Plugins catalog lists the Claude plugin from the repo and installs it (converted, disabled).
     h.app.left_view = LeftView::Plugins;
     h.app.search_plugins(&h.ctx);
@@ -1079,7 +1156,7 @@ fn headless_ui_flow() {
         h.app.plugins.results
     );
     h.step(vec![]);
-    h.step(vec![]); // renders the plugin eco badge
+    h.step(vec![]); // renders the plugin eco badge and the toolbar repositories entry
     h.app.plugin_action("install", "demo-plug", &h.ctx);
     assert!(h.wait_for(300, |_a| root.join("plugins/demo-plug/plugin.json").is_file()), "repo plugin converts + installs: {:?}", h.app.plugins.error);
     assert!(root.join("plugins/demo-plug/skills/demo-skill/SKILL.md").is_file());
@@ -1093,13 +1170,27 @@ fn headless_ui_flow() {
         h.wait_for(200, |a| a.plugins.results.iter().any(|r| r["name"] == "demo-plug" && r["installed"] == true && r["enabled"] == true)),
         "catalog reflects the installed + enabled plugin"
     );
-    // Disconnect removes the registry entry (local folder stays).
-    let src_id = h.app.sources.list[0]["id"].as_str().unwrap().to_string();
-    h.app.remove_source(&src_id, &h.ctx);
-    assert!(h.wait_for(300, |a| a.sources.list.is_empty()), "source disconnects");
+    // Disconnecting in the plugins scope removes only that scope's record (local folder stays).
+    h.app.remove_source(&plugin_src_id, &h.ctx);
+    assert!(h.wait_for(300, |a| !a.sources.loading && a.sources.list.is_empty()), "plugins-scope source disconnects: {:?}", h.app.sources.error);
+    assert!(repo.join(".claude-plugin/marketplace.json").is_file(), "local repo folder is untouched");
+    // The skills-scope record of the same repo survives; refresh + remove work in that scope.
+    h.app.open_sources("skills", &h.ctx);
+    assert!(h.wait_for(200, |a| a.sources.loaded && !a.sources.loading), "skills source list reloads after the plugins-scope removal");
+    assert_eq!(h.app.sources.list.len(), 1, "the skills-scope record survives removing the plugins-scope one");
+    let skill_src_id = h.app.sources.list[0]["id"].as_str().unwrap().to_string();
+    assert_ne!(skill_src_id, plugin_src_id, "each scope keeps its own record");
+    h.app.refresh_source(&skill_src_id, &h.ctx);
+    assert!(h.wait_for(300, |a| !a.sources.loading && a.sources.list.len() == 1), "skills-scope source refreshes: {:?}", h.app.sources.error);
+    assert!(h.app.sources.list[0]["skills"].as_u64().unwrap_or(0) >= 1, "refresh keeps the scope counts");
+    h.app.remove_source(&skill_src_id, &h.ctx);
+    assert!(h.wait_for(300, |a| !a.sources.loading && a.sources.list.is_empty()), "skills-scope source disconnects: {:?}", h.app.sources.error);
     assert!(repo.join(".claude-plugin/marketplace.json").is_file(), "local repo folder is untouched");
     h.app.dialog = None;
     let _ = std::fs::remove_dir_all(&repo);
+    // Let the background catalog reloads triggered by the last disconnect settle before the
+    // scroll tests seed their own results.
+    assert!(h.wait_for(200, |a| !a.skills.loading && !a.plugins.loading), "background catalog reloads settle");
 
     // ---- round 34: pinned Skills/Plugins search box while the list scrolls ----
     assert_eq!(
@@ -1180,10 +1271,13 @@ fn headless_ui_flow() {
     std::fs::write(batch_b.join("skills/beta-skill/SKILL.md"), "---\nname: beta-skill\ndescription: batch b\n---\n").unwrap();
     let pa = batch_a.to_string_lossy().to_string();
     let pb = batch_b.to_string_lossy().to_string();
-    // Presets pointing at local folders so the batch runs without network.
+    // Presets pointing at local folders so the batch runs without network. The batch connects
+    // into the dialog's current scope (skills).
+    h.app.sources.scope = "skills".into();
+    h.app.sources.loaded = true;
     h.app.sources.presets = vec![
-        serde_json::json!({"id": "batch-a", "name": "Batch A", "url": pa, "ecosystem": "claude", "description": "local A", "connected": false}),
-        serde_json::json!({"id": "batch-b", "name": "Batch B", "url": pb, "ecosystem": "codex", "description": "local B", "connected": false}),
+        serde_json::json!({"id": "batch-a", "name": "Batch A", "url": pa, "ecosystem": "claude", "description": "local A", "scope": "skills", "connected": false}),
+        serde_json::json!({"id": "batch-b", "name": "Batch B", "url": pb, "ecosystem": "codex", "description": "local B", "scope": "skills", "connected": false}),
     ];
     h.app.sources.list.clear();
     h.app.sources.error = None;
@@ -1239,6 +1333,7 @@ fn headless_ui_flow() {
     assert!(h.app.sources.in_flight.is_empty(), "finished progress clears in-flight state");
     assert!(h.app.sources.error.as_deref().unwrap_or("").contains("boom"), "per-item failure surfaces in the dialog error line");
     h.app.dialog = None;
+    assert!(h.wait_for(200, |a| !a.skills.loading && !a.plugins.loading), "batch catalog reloads settle before cleanup");
     let _ = std::fs::remove_dir_all(&batch_a);
     let _ = std::fs::remove_dir_all(&batch_b);
 
@@ -1741,6 +1836,7 @@ fn raise_window_from_settings_viewport_focuses_main_and_queues_dialog_raise() {
 /// `draw_window`) is exercised in a headless test without creating any OS window.
 #[test]
 fn settings_os_window_native_viewport_flow() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use egui::{ViewportCommand as C, ViewportEvent, ViewportId, ViewportInfo};
     use std::sync::{Arc, Mutex};
 
@@ -1900,8 +1996,11 @@ fn settings_os_window_native_viewport_flow() {
     let b = n.builder();
     assert!(b.title.as_deref().map(|s| s.starts_with("Tea — ")).unwrap_or(false), "window title carries the page title: {:?}", b.title);
     assert_eq!(b.inner_size, Some(vec2(WIN_W, WIN_H)));
-    assert_eq!(b.min_inner_size, Some(vec2(600.0, 420.0)));
-    assert_eq!(b.resizable, Some(true));
+    assert_eq!(b.min_inner_size, Some(vec2(WIN_W, WIN_H)), "settings window is fixed-size (min = 940×660)");
+    assert_eq!(b.max_inner_size, Some(vec2(WIN_W, WIN_H)), "settings window is fixed-size (max = 940×660)");
+    assert_eq!(b.resizable, Some(false), "settings window cannot be resized by dragging");
+    assert_eq!(b.maximized, Some(false), "settings window does not maximize");
+    assert_eq!(b.maximize_button, Some(false), "settings window hides the maximize button");
     assert_eq!(b.window_level, None, "settings is a normal top-level window, never always-on-top");
     #[cfg(target_os = "macos")]
     assert_eq!(b.decorations, Some(true));
@@ -1948,20 +2047,25 @@ fn settings_os_window_native_viewport_flow() {
         n.step_main(vec![]);
         assert!(saw_start, "dragging the settings header emits ViewportCommand::StartDrag to move the OS window");
 
-        // Borderless window edge resize: side edge starts OS resize, never a north resize.
-        let west = pos2(2.0, 300.0);
-        n.settings_step(vec![Event::PointerMoved(west)]);
-        n.settings_step(vec![]);
-        n.settings_step(vec![Event::PointerButton { pos: west, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
-        assert!(n.settings_cmds.contains(&C::BeginResize(egui::ResizeDirection::West)), "left edge resizes the settings window: {:?}", n.settings_cmds);
-        assert!(
-            !n.settings_cmds
-                .iter()
-                .any(|c| matches!(c, C::BeginResize(egui::ResizeDirection::North | egui::ResizeDirection::NorthWest | egui::ResizeDirection::NorthEast))),
-            "side edges never start a north resize"
-        );
-        n.settings_step(vec![Event::PointerButton { pos: west, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-        n.settings_step(vec![]);
+        // Fixed-size settings window: the old borderless edge-resize bands are gone; pressing
+        // and dragging a side edge must NOT emit BeginResize (no resizing beyond the screen).
+        for edge in [pos2(2.0, 300.0), pos2(WIN_W - 2.0, 300.0), pos2(400.0, WIN_H - 2.0)] {
+            n.settings_step(vec![Event::PointerMoved(edge)]);
+            n.settings_step(vec![Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            n.settings_step(vec![Event::PointerMoved(pos2(edge.x + 40.0, edge.y + 20.0))]);
+            assert!(
+                !n.settings_cmds.iter().any(|c| matches!(c, C::BeginResize(_))),
+                "fixed-size settings window never starts an OS resize from {edge:?}: {:?}",
+                n.settings_cmds
+            );
+            n.settings_step(vec![Event::PointerButton {
+                pos: pos2(edge.x + 40.0, edge.y + 20.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            n.settings_step(vec![]);
+        }
     }
 
     // ---- clicking main puts main in front; the gear then re-focuses (not closes) settings ----
@@ -2178,4 +2282,286 @@ fn split_and_tabs_file_opening_and_clickable_chat_links() {
 
     h.app.stop_session();
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// The dedicated full-sidebar Chats view lists sessions with active/outcome styling and
+/// opens the same session context menu (more button + right-click); its New chat action
+/// starts a fresh chat without leaving the view.
+#[test]
+fn chats_view_lists_sessions_and_opens_session_menu() {
+    let cfg = temp_dir("chats_cfg");
+    let ws = temp_dir("chats_ws");
+
+    let mut h = Headless::new(1280.0, 800.0);
+    // Do not touch process-global env (other tests run in parallel and own TEA_CONFIG_DIR):
+    // point this app instance at its own temp config dir instead.
+    h.app.cfg_dir = cfg.clone();
+    h.app.sidebar_open = true;
+    h.app.side_w = 240.0;
+    h.app.root_path = Some(ws.clone());
+    h.app.state.workspace = ws.to_string_lossy().to_string();
+    h.app.sessions = vec![
+        serde_json::json!({
+            "session": "ses_alpha",
+            "first_prompt": "First chat title",
+            "created_at": "2026-12-29T09:15:00Z",
+            "last_outcome": "finished",
+            "last_seq": 42,
+        }),
+        serde_json::json!({
+            "session": "ses_beta",
+            "first_prompt": "Second chat",
+            "created_at": "2026-12-29T08:05:00Z",
+            "last_outcome": "cancelled",
+            "last_seq": 7,
+        }),
+    ];
+    h.app.sessions_error = None;
+    h.app.left_view = LeftView::Chats;
+    h.step(vec![]);
+    h.step(vec![]);
+
+    let new_rect = h.app.chats_new_rect.expect("Chats view shows the New chat action");
+    let list_rect = h.app.chats_list_rect.expect("Chats view shows the session list");
+    assert!(new_rect.height() >= 30.0, "New chat action is a full-height button: {new_rect:?}");
+    assert!(new_rect.bottom() <= list_rect.top(), "New chat sits above the session list: {new_rect:?} {list_rect:?}");
+    assert!(list_rect.height() > 500.0, "the session list occupies the full sidebar height: {list_rect:?}");
+
+    // The per-row "..." button opens the session context menu for that row.
+    let more_rect = h.app.chats_more_rects.iter().find(|(id, _)| id == "ses_alpha").map(|(_, r)| *r).expect("ses_alpha row actions button");
+    h.click(more_rect.center().x, more_rect.center().y);
+    let menu = h.app.session_menu.as_ref().expect("the row actions button opens the session menu");
+    assert_eq!(menu.id, "ses_alpha");
+    assert_eq!(menu.last_seq, 42);
+    h.app.session_menu = None;
+    h.step(vec![]);
+
+    // Right-clicking a row opens the same context menu at the pointer.
+    let row_beta = h.app.chats_row_rects.iter().find(|(id, _)| id == "ses_beta").map(|(_, r)| *r).expect("ses_beta row rect");
+    let p = pos2(row_beta.left() + 30.0, row_beta.center().y);
+    h.step(vec![Event::PointerMoved(p)]);
+    h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+    h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    let menu = h.app.session_menu.as_ref().expect("right-clicking a chat row opens the session menu");
+    assert_eq!(menu.id, "ses_beta");
+    assert_eq!(menu.last_seq, 7);
+    h.app.session_menu = None;
+    h.step(vec![]);
+
+    // New chat resets to the agent tab and keeps the Chats manager visible.
+    h.app.active_tab = "file:README.md".into();
+    h.step(vec![]);
+    let new_rect = h.app.chats_new_rect.expect("New chat rect");
+    h.click(new_rect.center().x, new_rect.center().y);
+    assert_eq!(h.app.active_tab, "agent", "New chat returns focus to the chat tab");
+    assert_eq!(h.app.left_view, LeftView::Chats, "New chat keeps the Chats view open");
+    h.step(vec![]);
+    assert!(h.app.chats_list_rect.is_some(), "the session list stays visible after New chat");
+
+    h.app.stop_session();
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn agents_view_lists_agents_detail_and_new_form_keep_chat_state_isolated() {
+    use crate::agents::{AgentMsg, NEW_AGENT_KEY};
+    use tea_agents::types::*;
+
+    let mut h = Headless::new(1280.0, 800.0);
+    let ws = temp_dir("agents-ws");
+    h.app.root_path = Some(ws.clone());
+    h.app.composer_text = "chat draft stays".into();
+    let before_queued = h.app.queued_prompts.len();
+
+    let claude = AgentSummary {
+        key: "claude:cc1".into(),
+        provider: Provider::Claude,
+        native_id: "cc1".into(),
+        title: "Claude worker".into(),
+        preview: "fix the bug".into(),
+        workspace: Some(ws.to_string_lossy().to_string()),
+        status: AgentStatus::Working,
+        live: true,
+        managed: true,
+        source: "background".into(),
+        capabilities: Capabilities {
+            follow_up: true,
+            steer: true,
+            steer_interrupts: true,
+            interrupt: true,
+            stop: true,
+            fork: true,
+            fork_required: false,
+            same_session: true,
+        },
+        updated_at: Some(tea_agents::util::now_secs()),
+        ..Default::default()
+    };
+    let codex = AgentSummary {
+        key: "codex:cx1".into(),
+        provider: Provider::Codex,
+        native_id: "cx1".into(),
+        title: "Codex reviewer".into(),
+        preview: "review the diff".into(),
+        workspace: Some(ws.to_string_lossy().to_string()),
+        status: AgentStatus::Idle,
+        live: true,
+        managed: true,
+        source: "app-server".into(),
+        capabilities: Capabilities {
+            follow_up: true,
+            steer: true,
+            steer_interrupts: false,
+            interrupt: true,
+            stop: true,
+            fork: true,
+            fork_required: false,
+            same_session: true,
+        },
+        updated_at: Some(tea_agents::util::now_secs()),
+        ..Default::default()
+    };
+    h.step(vec![]);
+    h.app.handle_agents_msg(AgentMsg::Snapshot(HubSnapshot { agents: vec![claude, codex], approvals: vec![], directives: vec![], warnings: vec![] }));
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Agents, &h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+
+    assert_eq!(h.app.left_view, LeftView::Agents);
+    assert_eq!(h.app.agents.agents.len(), 2);
+    assert!(h.app.agents.new_rect.is_some(), "New agent button is laid out");
+    assert_eq!(h.app.agents.row_rects.len(), 2, "both agents are listed: {:?}", h.app.agents.row_rects.iter().map(|(k, _)| k).collect::<Vec<_>>());
+    assert!(h.app.agent_cmd_log.iter().any(|c| matches!(c, tea_agents::types::HubCommand::Refresh)), "opening the view asks the hub to refresh");
+
+    // Click the Claude row -> detail loads through the bridge command log.
+    let row = h.app.agents.row_rects.iter().find(|(k, _)| k == "claude:cc1").expect("Claude row rect").1;
+    h.click(row.center().x, row.center().y);
+    assert_eq!(h.app.agents.selected.as_deref(), Some("claude:cc1"));
+    assert!(
+        h.app.agent_cmd_log.iter().any(|c| matches!(c, tea_agents::types::HubCommand::LoadTimeline { key } if key == "claude:cc1")),
+        "selecting an agent loads its timeline"
+    );
+
+    let tl = AgentTimeline {
+        key: "claude:cc1".into(),
+        events: vec![
+            AgentEvent::new("e1", AgentEventKind::User, "Please fix the build"),
+            AgentEvent::new("e2", AgentEventKind::Assistant, "Working on it."),
+            AgentEvent::new("e3", AgentEventKind::ToolCall, "cargo test").with_title("Shell"),
+        ],
+        total_events: 3,
+        truncated: false,
+        updated_at: tea_agents::util::now_secs(),
+        turn_open: true,
+    };
+    h.app.handle_agents_msg(AgentMsg::Timeline(tl));
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.agents.detail_rect.is_some(), "detail paints in the main column");
+    assert!(h.app.agents.composer_rect.is_some(), "composer is laid out");
+
+    // Send through the Agents composer; the chat draft and queue are untouched.
+    *h.app.agents.draft_mut("claude:cc1") = "Check the parser tests too".into();
+    h.step(vec![]);
+    let send = h.app.agents.send_rect.expect("Send button rect");
+    h.click(send.center().x, send.center().y);
+    assert!(
+        h.app.agent_cmd_log.iter().any(
+            |c| matches!(c, tea_agents::types::HubCommand::Send { key, text, force: false } if key == "claude:cc1" && text == "Check the parser tests too")
+        ),
+        "Send dispatches a hub command: {:?}",
+        h.app.agent_cmd_log
+    );
+    assert!(h.app.agents.draft("claude:cc1").is_empty(), "agent draft clears after sending");
+    assert_eq!(h.app.composer_text, "chat draft stays", "the active chat draft is not touched");
+    assert_eq!(h.app.queued_prompts.len(), before_queued);
+
+    // Steer now button appears for a busy Claude background session and uses force=true.
+    h.step(vec![]);
+    *h.app.agents.draft_mut("claude:cc1") = "Interrupt and do this instead".into();
+    h.step(vec![]);
+    let steer = h.app.agents.steer_rect.expect("Steer now button rect for busy Claude");
+    h.click(steer.center().x, steer.center().y);
+    assert!(
+        h.app.agent_cmd_log.iter().any(
+            |c| matches!(c, tea_agents::types::HubCommand::Send { key, text, force: true } if key == "claude:cc1" && text == "Interrupt and do this instead")
+        ),
+        "Steer now forces the send: {:?}",
+        h.app.agent_cmd_log
+    );
+
+    // Stop button dispatches Stop for the selected agent.
+    let stop = h.app.agents.stop_rect.expect("Stop button rect");
+    h.click(stop.center().x, stop.center().y);
+    assert!(h.app.agent_cmd_log.iter().any(|c| matches!(c, tea_agents::types::HubCommand::Stop { key } if key == "claude:cc1")));
+
+    // Back returns to the chat with the draft intact.
+    let back = h.app.agents.back_rect.expect("Back button rect");
+    h.click(back.center().x, back.center().y);
+    assert!(h.app.agents.selected.is_none());
+    assert_eq!(h.app.composer_text, "chat draft stays");
+    h.step(vec![]);
+
+    // New agent form: launch dispatches Spawn with the current workspace and prompt.
+    let new_rect = h.app.agents.new_rect.expect("New agent rect");
+    h.click(new_rect.center().x, new_rect.center().y);
+    assert_eq!(h.app.agents.selected.as_deref(), Some(NEW_AGENT_KEY));
+    h.step(vec![]);
+    assert!(h.app.agents.launch_rect.is_some(), "New agent form paints a Launch button");
+    h.app.agents.new_agent.prompt = "Audit the repo".into();
+    h.step(vec![]);
+    let launch = h.app.agents.launch_rect.expect("Launch rect");
+    h.click(launch.center().x, launch.center().y);
+    assert!(
+        h.app
+            .agent_cmd_log
+            .iter()
+            .any(|c| matches!(c, tea_agents::types::HubCommand::Spawn { provider: Provider::Claude, prompt, .. } if prompt == "Audit the repo")),
+        "Launch dispatches Spawn: {:?}",
+        h.app.agent_cmd_log
+    );
+    assert_eq!(h.app.composer_text, "chat draft stays");
+
+    // ACP tab: choose an ACP catalog agent and launch through the same Spawn command.
+    assert_eq!(h.app.agents.provider_tab_rects.len(), 3, "Claude, Codex and ACP tabs are laid out");
+    let acp_tab = h.app.agents.provider_tab_rects.iter().find(|(p, _)| *p == Provider::Acp).expect("ACP tab rect").1;
+    h.click(acp_tab.center().x, acp_tab.center().y);
+    assert_eq!(h.app.agents.new_agent.provider, Provider::Acp);
+    h.step(vec![]);
+    assert!(!h.app.agents.new_agent.agent_id.is_empty(), "an ACP catalog agent is preselected");
+    h.app.agents.new_agent.prompt = "Review with ACP".into();
+    h.step(vec![]);
+    let launch = h.app.agents.launch_rect.expect("ACP Launch rect");
+    h.click(launch.center().x, launch.center().y);
+    assert!(
+        h.app.agent_cmd_log.iter().any(|c| matches!(c, tea_agents::types::HubCommand::Spawn { provider: Provider::Acp, agent_id: Some(id), prompt, .. } if prompt == "Review with ACP" && !id.is_empty())),
+        "ACP Launch dispatches Spawn with a catalog agent id: {:?}",
+        h.app.agent_cmd_log
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn settings_agents_catalog_and_provider_library_render_embedded_brand_icons() {
+    let mut h = Headless::new(1280.0, 900.0);
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Agents;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.step(vec![]);
+    let agent_icons: Vec<&String> = h.app.agents.icon_textures.keys().filter(|k| k.starts_with("agentcat:")).collect();
+    assert!(agent_icons.len() >= 10, "Settings → Agents decodes the embedded agent catalog icons: {:?}", agent_icons);
+
+    h.app.settings_page = SettingsPage::Providers;
+    h.app.profile_draft = None;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.step(vec![]);
+    let provider_icons: Vec<&String> = h.app.agents.icon_textures.keys().filter(|k| k.starts_with("providercat:")).collect();
+    assert!(provider_icons.len() >= 10, "Models & API → Provider library decodes embedded provider icons: {:?}", provider_icons);
+    // Existing provider presets and custom editor still render in the same page.
+    assert!(h.app.profile_draft.is_none());
 }

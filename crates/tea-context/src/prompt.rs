@@ -9,6 +9,7 @@
 //!
 //! Everything is deterministic: no random ids, no timestamps in L0–L2.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const MAX_RULE_FILE_CHARS: usize = 16_000;
@@ -225,19 +226,43 @@ fn read_skill_in_dir(dir: &Path) -> Option<(String, String)> {
     Some(parse_skill_md(&content, fallback))
 }
 
-fn scan_skill_root(root: &Path, out: &mut Vec<(String, String)>) {
+fn scan_skill_root_where<F: Fn(&Path, &str) -> bool>(root: &Path, out: &mut Vec<(String, String)>, skip: F) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     dirs.sort();
     for dir in dirs {
+        let skill_file = dir.join("SKILL.md");
+        if !skill_file.is_file() {
+            continue;
+        }
         if let Some((name, desc)) = read_skill_in_dir(&dir) {
+            if skip(&skill_file, &name) {
+                continue;
+            }
             if !out.iter().any(|(n, _)| *n == name) {
                 out.push((name, desc));
             }
         }
     }
+}
+
+fn scan_skill_root(root: &Path, out: &mut Vec<(String, String)>) {
+    scan_skill_root_where(root, out, |_, _| false);
+}
+
+fn plugin_skill_hidden(hidden: &[HiddenEntry], plugin: &str, skill_file: &Path, skill_name: &str) -> bool {
+    hidden_contains(
+        hidden,
+        &HiddenEntry {
+            name: skill_name.to_string(),
+            ecosystem: "tea".to_string(),
+            origin: plugin.to_string(),
+            path: Some(skill_file.display().to_string()),
+            scope: "plugin".to_string(),
+        },
+    )
 }
 
 /// Enabled state of installed plugins (`<config_dir>/plugins/state.json`,
@@ -250,7 +275,7 @@ fn plugin_enabled_map(config_dir: &Path) -> std::collections::BTreeMap<String, b
 /// Skills contributed by enabled plugins: each plugin may list explicit
 /// `skills` directories in `plugin.json`, otherwise `skills/*/SKILL.md` is
 /// scanned. Disabled plugins are skipped.
-fn scan_plugin_skills(config_dir: &Path, out: &mut Vec<(String, String)>) {
+fn scan_plugin_skills(config_dir: &Path, hidden: &[HiddenEntry], out: &mut Vec<(String, String)>) {
     let plugins_root = config_dir.join("plugins");
     let Ok(entries) = std::fs::read_dir(&plugins_root) else {
         return;
@@ -282,7 +307,11 @@ fn scan_plugin_skills(config_dir: &Path, out: &mut Vec<(String, String)>) {
                 let rel_path = Path::new(&rel);
                 let safe = !rel_path.is_absolute() && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
                 if safe {
-                    if let Some((n, d)) = read_skill_in_dir(&dir.join(rel_path)) {
+                    let skill_dir = dir.join(rel_path);
+                    if let Some((n, d)) = read_skill_in_dir(&skill_dir) {
+                        if plugin_skill_hidden(hidden, &name, &skill_dir.join("SKILL.md"), &n) {
+                            continue;
+                        }
                         if !out.iter().any(|(x, _)| *x == n) {
                             out.push((n, d));
                         }
@@ -290,7 +319,7 @@ fn scan_plugin_skills(config_dir: &Path, out: &mut Vec<(String, String)>) {
                 }
             }
         } else {
-            scan_skill_root(&dir.join("skills"), out);
+            scan_skill_root_where(&dir.join("skills"), out, |skill_file, skill_name| plugin_skill_hidden(hidden, &name, skill_file, skill_name));
         }
     }
 }
@@ -303,12 +332,30 @@ fn scan_plugin_skills(config_dir: &Path, out: &mut Vec<(String, String)>) {
 /// `name` + `description` are read here; the body is loaded later by the
 /// `skill` tool. Project skills override global/plugin skills with the same name.
 pub fn discover_skills_in(cwd: &Path, config_dir: &Path) -> Vec<(String, String)> {
+    let hidden = load_hidden(config_dir);
     let mut out: Vec<(String, String)> = Vec::new();
-    for root in project_skill_roots(cwd) {
-        scan_skill_root(&root, &mut out);
+    for (root, origin) in [
+        (cwd.join(".tea").join("skills"), ".tea/skills"),
+        (cwd.join(".claude").join("skills"), ".claude/skills"),
+        (cwd.join(".agents").join("skills"), ".agents/skills"),
+        (cwd.join(".dsh").join("skills"), ".dsh/skills"),
+    ] {
+        let ecosystem = project_skill_ecosystem(origin);
+        scan_skill_root_where(&root, &mut out, |skill_file, skill_name| {
+            hidden_contains(
+                &hidden.skills,
+                &HiddenEntry {
+                    name: skill_name.to_string(),
+                    ecosystem: ecosystem.to_string(),
+                    origin: origin.to_string(),
+                    path: Some(skill_file.display().to_string()),
+                    scope: "project".to_string(),
+                },
+            )
+        });
     }
     scan_skill_root(&config_dir.join("skills"), &mut out);
-    scan_plugin_skills(config_dir, &mut out);
+    scan_plugin_skills(config_dir, &hidden.skills, &mut out);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -323,6 +370,200 @@ pub fn project_skill_roots(cwd: &Path) -> Vec<PathBuf> {
 /// The current user's home directory (`HOME` / `USERPROFILE`).
 pub fn default_home_dir() -> Option<PathBuf> {
     std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().map(PathBuf::from).filter(|p| p.is_dir())
+}
+
+// ------------------------------------------------------------------ hidden (removed) registry
+
+/// Stable identity of a skill/plugin the user removed from Tea's UI without
+/// deleting the original files owned by Claude Code / Codex / DeepSeek Harness
+/// or by a project directory.
+///
+/// Persisted in `<config_dir>/hidden.json`:
+/// `{ "version": 1, "skills": [HiddenEntry], "plugins": [HiddenEntry] }`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HiddenEntry {
+    pub name: String,
+    /// Ecosystem of the entry (`claude` | `codex` | `deepseek` | `tea` | ...).
+    /// Empty matches any ecosystem.
+    #[serde(default)]
+    pub ecosystem: String,
+    /// Stable origin label (`~/.claude/skills`, `.claude/skills`, plugin name,
+    /// repository label, ...).
+    #[serde(default)]
+    pub origin: String,
+    /// Source path (`SKILL.md` file or plugin directory), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `external` | `project` | `plugin` | `repo`
+    #[serde(default)]
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HiddenRegistry {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub skills: Vec<HiddenEntry>,
+    #[serde(default)]
+    pub plugins: Vec<HiddenEntry>,
+}
+
+static HIDDEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `<config_dir>/hidden.json` — registry of entries removed from Tea's UI.
+pub fn hidden_registry_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("hidden.json")
+}
+
+fn normalize_identity_path(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s = s.to_ascii_lowercase();
+    }
+    s
+}
+
+fn norm_hidden_path(p: &Option<String>) -> Option<String> {
+    p.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(normalize_identity_path)
+}
+
+fn ecosystem_compatible(a: &str, b: &str) -> bool {
+    a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b)
+}
+
+/// True when hidden entry `h` hides the probed skill/plugin identity.
+///
+/// Rules:
+/// - the name must always match;
+/// - ecosystem must match when both sides carry one;
+/// - the same normalized source path always matches — this also hides one
+///   physical root discovered through two routes (e.g. project `.agents/skills`
+///   is listed both as a project skill and as an external Codex skill);
+/// - entries with scope `project` otherwise only match by path, so removing a
+///   skill in one workspace never hides a same-named skill in another workspace;
+/// - `external` / `plugin` / `repo` entries fall back to matching
+///   `ecosystem` + `origin`, so the removal survives a moved home directory or
+///   a plugin cache version bump.
+pub fn hidden_entry_matches(h: &HiddenEntry, probe: &HiddenEntry) -> bool {
+    if h.name != probe.name {
+        return false;
+    }
+    if !ecosystem_compatible(&h.ecosystem, &probe.ecosystem) {
+        return false;
+    }
+    if let (Some(hp), Some(pp)) = (norm_hidden_path(&h.path), norm_hidden_path(&probe.path)) {
+        if hp == pp {
+            return true;
+        }
+    }
+    match h.scope.as_str() {
+        "project" => false,
+        _ => !h.origin.is_empty() && h.origin.eq_ignore_ascii_case(&probe.origin),
+    }
+}
+
+/// True when any entry in `hidden` matches `probe`.
+pub fn hidden_contains(hidden: &[HiddenEntry], probe: &HiddenEntry) -> bool {
+    hidden.iter().any(|h| hidden_entry_matches(h, probe))
+}
+
+/// Read `<config_dir>/hidden.json` (missing / malformed file = empty registry).
+pub fn load_hidden(config_dir: &Path) -> HiddenRegistry {
+    std::fs::read_to_string(hidden_registry_path(config_dir)).ok().and_then(|s| serde_json::from_str::<HiddenRegistry>(&s).ok()).unwrap_or_default()
+}
+
+fn save_hidden(config_dir: &Path, reg: &HiddenRegistry) -> Result<(), String> {
+    let path = hidden_registry_path(config_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(reg).map_err(|e| format!("serialize hidden registry: {e}"))?;
+    let tmp = path.with_file_name(format!(
+        ".hidden.json.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename to {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn hide_entry(config_dir: &Path, skill: bool, entry: &HiddenEntry) -> Result<(), String> {
+    if entry.name.trim().is_empty() {
+        return Err("hidden entry requires a name".into());
+    }
+    let _guard = HIDDEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = load_hidden(config_dir);
+    let list = if skill { &mut reg.skills } else { &mut reg.plugins };
+    if !hidden_contains(list, entry) {
+        list.push(entry.clone());
+    }
+    reg.version = 1;
+    save_hidden(config_dir, &reg)
+}
+
+/// Persist that a skill was removed from Tea (its source files are untouched).
+pub fn hide_skill(config_dir: &Path, entry: &HiddenEntry) -> Result<(), String> {
+    hide_entry(config_dir, true, entry)
+}
+
+/// Persist that a plugin was removed from Tea (its source files are untouched).
+pub fn hide_plugin(config_dir: &Path, entry: &HiddenEntry) -> Result<(), String> {
+    hide_entry(config_dir, false, entry)
+}
+
+fn clear_hidden<F: Fn(&HiddenEntry) -> bool>(config_dir: &Path, skill: bool, predicate: F) -> Result<bool, String> {
+    if !hidden_registry_path(config_dir).is_file() {
+        return Ok(false);
+    }
+    let _guard = HIDDEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = load_hidden(config_dir);
+    let list = if skill { &mut reg.skills } else { &mut reg.plugins };
+    let before = list.len();
+    list.retain(|e| !predicate(e));
+    let changed = list.len() != before;
+    if changed {
+        save_hidden(config_dir, &reg)?;
+    }
+    Ok(changed)
+}
+
+/// Clear the hidden mark for a skill name (explicit install makes it visible again).
+pub fn clear_hidden_skill(config_dir: &Path, name: &str) -> Result<bool, String> {
+    let name = name.trim();
+    clear_hidden(config_dir, true, |e| e.name == name)
+}
+
+/// Clear the hidden mark for a plugin name (explicit install makes it visible again).
+pub fn clear_hidden_plugin(config_dir: &Path, name: &str) -> Result<bool, String> {
+    let name = name.trim();
+    clear_hidden(config_dir, false, |e| e.name == name)
+}
+
+/// Clear hidden skills that were contributed by an installed Tea plugin with this name.
+pub fn clear_hidden_plugin_skills(config_dir: &Path, plugin: &str) -> Result<bool, String> {
+    let plugin = plugin.trim();
+    clear_hidden(config_dir, true, |e| e.scope == "plugin" && e.origin == plugin)
+}
+
+/// Ecosystem label for a project skill root origin (`.claude/skills` → `claude`, ...).
+pub fn project_skill_ecosystem(origin: &str) -> &'static str {
+    if origin.contains(".claude") {
+        "claude"
+    } else if origin.contains(".agents") {
+        "codex"
+    } else if origin.contains(".dsh") {
+        "deepseek"
+    } else {
+        "tea"
+    }
 }
 
 /// A skill installed by another agent (Claude Code, Codex, DeepSeek Harness) on
@@ -357,14 +598,14 @@ pub fn external_skill_roots(cwd: &Path, home: &Path) -> Vec<(PathBuf, &'static s
     ]
 }
 
-fn scan_external_root(root: &Path, ecosystem: &'static str, origin: &str, skip_hidden: bool, out: &mut Vec<ExternalSkill>) {
+fn scan_external_root(root: &Path, ecosystem: &'static str, origin: &str, skip_dot_dirs: bool, hidden: &[HiddenEntry], out: &mut Vec<ExternalSkill>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     dirs.sort();
     for dir in dirs {
-        if skip_hidden && dir.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false) {
+        if skip_dot_dirs && dir.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false) {
             continue;
         }
         let skill = dir.join("SKILL.md");
@@ -372,6 +613,16 @@ fn scan_external_root(root: &Path, ecosystem: &'static str, origin: &str, skip_h
             // Claude plugin layout: skills/<group>/<name>/SKILL.md — keep looking one level down.
             continue;
         };
+        let probe = HiddenEntry {
+            name: name.clone(),
+            ecosystem: ecosystem.to_string(),
+            origin: origin.to_string(),
+            path: Some(skill.display().to_string()),
+            scope: "external".to_string(),
+        };
+        if hidden_contains(hidden, &probe) {
+            continue;
+        }
         if out.iter().any(|s| s.name == name) {
             continue;
         }
@@ -432,13 +683,24 @@ fn plugin_skill_dirs_loose(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn scan_plugin_root_skills(plugin_root: &Path, plugin_name: &str, ecosystem: &'static str, origin: &str, out: &mut Vec<ExternalSkill>) {
+fn scan_plugin_root_skills(plugin_root: &Path, plugin_name: &str, ecosystem: &'static str, origin: &str, hidden: &[HiddenEntry], out: &mut Vec<ExternalSkill>) {
     for dir in plugin_skill_dirs_loose(plugin_root) {
         let Some((name, description)) = read_skill_in_dir(&dir) else { continue };
+        let skill_file = dir.join("SKILL.md");
+        let probe = HiddenEntry {
+            name: name.clone(),
+            ecosystem: ecosystem.to_string(),
+            origin: origin.to_string(),
+            path: Some(skill_file.display().to_string()),
+            scope: "external".to_string(),
+        };
+        if hidden_contains(hidden, &probe) {
+            continue;
+        }
         if out.iter().any(|s| s.name == name) {
             continue;
         }
-        out.push(ExternalSkill { name, description, ecosystem, origin: origin.to_string(), path: dir.join("SKILL.md"), plugin: Some(plugin_name.to_string()) });
+        out.push(ExternalSkill { name, description, ecosystem, origin: origin.to_string(), path: skill_file, plugin: Some(plugin_name.to_string()) });
     }
 }
 
@@ -515,8 +777,17 @@ fn claude_installed_plugin_dirs(home: &Path) -> Vec<(String, PathBuf)> {
 /// Discover skills installed by Claude Code, Codex and DeepSeek Harness on this
 /// machine (user roots, project roots for the other agents, and installed
 /// plugins from those agents). Order: Claude Code first, then Codex, then
-/// DeepSeek; duplicate names keep the first.
+/// DeepSeek; duplicate names keep the first. Skills hidden in
+/// `<config_dir>/hidden.json` are skipped (yielding the next same-named skill
+/// from another ecosystem/origin, if any).
 pub fn discover_external_skills(cwd: &Path, home: &Path) -> Vec<ExternalSkill> {
+    discover_external_skills_in(cwd, home, &skills_config_dir())
+}
+
+/// Like [`discover_external_skills`], reading the hidden registry from an
+/// explicit `config_dir` (used by the workspace catalog and tests).
+pub fn discover_external_skills_in(cwd: &Path, home: &Path, config_dir: &Path) -> Vec<ExternalSkill> {
+    let hidden = load_hidden(config_dir);
     let mut out: Vec<ExternalSkill> = Vec::new();
     // User + project roots, ordered Claude → Codex → DeepSeek.
     let mut roots = external_skill_roots(cwd, home);
@@ -525,22 +796,37 @@ pub fn discover_external_skills(cwd: &Path, home: &Path) -> Vec<ExternalSkill> {
         "codex" => 1,
         _ => 2,
     });
-    for (root, eco, origin, skip_hidden) in &roots {
-        scan_external_root(root, eco, origin, *skip_hidden, &mut out);
+    for (root, eco, origin, skip_dot_dirs) in &roots {
+        scan_external_root(root, eco, origin, *skip_dot_dirs, &hidden.skills, &mut out);
     }
-    // Claude Code installed plugins.
+    // Claude Code installed plugins (skipped entirely when the user removed the plugin).
     for (name, dir) in claude_installed_plugin_dirs(home) {
-        scan_plugin_root_skills(&dir, &name, "claude", &format!("Claude Code plugin: {name}"), &mut out);
+        if external_plugin_hidden(&hidden.plugins, &name, "claude") {
+            continue;
+        }
+        scan_plugin_root_skills(&dir, &name, "claude", &format!("Claude Code plugin: {name}"), &hidden.skills, &mut out);
     }
     // Codex installed plugins (~/.codex/plugins/<...>).
     let mut codex_roots = Vec::new();
     walk_plugin_roots(&home.join(".codex").join("plugins"), 4, &mut codex_roots);
     for dir in codex_roots {
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin").to_string();
-        scan_plugin_root_skills(&dir, &name, "codex", &format!("Codex plugin: {name}"), &mut out);
+        if external_plugin_hidden(&hidden.plugins, &name, "codex") {
+            continue;
+        }
+        scan_plugin_root_skills(&dir, &name, "codex", &format!("Codex plugin: {name}"), &hidden.skills, &mut out);
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// True when an external plugin removed from Tea's plugin catalog also hides
+/// the skills it contributed (matched by plugin name + ecosystem so hiding
+/// Claude's plugin leaves a same-named Codex plugin untouched).
+fn external_plugin_hidden(hidden_plugins: &[HiddenEntry], plugin_name: &str, ecosystem: &str) -> bool {
+    hidden_plugins
+        .iter()
+        .any(|h| h.scope == "external" && h.ecosystem.eq_ignore_ascii_case(ecosystem) && (h.name == plugin_name || h.name.eq_ignore_ascii_case(plugin_name)))
 }
 
 /// Discover skills using the default config dir (`TEA_CONFIG_DIR` /
@@ -762,6 +1048,92 @@ mod tests {
         let empty_home = root.join("empty-home");
         std::fs::create_dir_all(&empty_home).unwrap();
         assert!(discover_external_skills(&root.join("empty-ws"), &empty_home).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hidden_registry_filters_external_project_and_plugin_skills() {
+        let root = tmp("hidden");
+        let home = root.join("home");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        let write = |p: &Path, content: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+        // Same-named external skills in two ecosystems plus an unrelated one.
+        write(&home.join(".claude/skills/brand-guidelines/SKILL.md"), "---\nname: brand-guidelines\ndescription: from claude\n---\n");
+        write(&home.join(".codex/skills/brand-guidelines/SKILL.md"), "---\nname: brand-guidelines\ndescription: from codex\n---\n");
+        write(&home.join(".claude/skills/claude-keep/SKILL.md"), "---\nname: claude-keep\ndescription: keep me\n---\n");
+        // Project skills (Tea own .tea/skills, Claude project .claude/skills) and a plugin skill.
+        write(&cwd.join(".tea/skills/proj-hide/SKILL.md"), "---\nname: proj-hide\ndescription: project\n---\n");
+        write(&cwd.join(".claude/skills/proj-claude/SKILL.md"), "---\nname: proj-claude\ndescription: project claude\n---\n");
+        write(&cfg.join("plugins/plug/plugin.json"), r#"{"name":"plug","version":"1.0.0","description":"","author":""}"#);
+        write(&cfg.join("plugins/plug/skills/plug-hide/SKILL.md"), "---\nname: plug-hide\ndescription: plugin skill\n---\n");
+
+        let names = |v: Vec<(String, String)>| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert!(names(discover_skills_in(&cwd, &cfg)).contains(&"proj-hide".to_string()));
+        assert!(names(discover_skills_in(&cwd, &cfg)).contains(&"proj-claude".to_string()));
+        assert!(names(discover_skills_in(&cwd, &cfg)).contains(&"plug-hide".to_string()));
+        let ext = discover_external_skills_in(&cwd, &home, &cfg);
+        let claude = ext.iter().find(|s| s.name == "brand-guidelines").unwrap();
+        assert_eq!(claude.ecosystem, "claude");
+
+        // Hide Claude's brand-guidelines: identity is claude + ~/.claude/skills (+ path).
+        let hidden_claude = HiddenEntry {
+            name: "brand-guidelines".into(),
+            ecosystem: "claude".into(),
+            origin: "~/.claude/skills".into(),
+            path: Some(home.join(".claude/skills/brand-guidelines/SKILL.md").display().to_string()),
+            scope: "external".into(),
+        };
+        hide_skill(&cfg, &hidden_claude).unwrap();
+        let ext = discover_external_skills_in(&cwd, &home, &cfg);
+        let brand = ext.iter().find(|s| s.name == "brand-guidelines").expect("codex same-name skill stays visible");
+        assert_eq!(brand.ecosystem, "codex");
+        assert!(ext.iter().any(|s| s.name == "claude-keep"));
+        assert_eq!(load_hidden(&cfg).skills.len(), 1);
+        assert!(hidden_registry_path(&cfg).is_file());
+        // Origin fallback still matches when the home directory path changes.
+        let other_home = root.join("other-home");
+        write(&other_home.join(".claude/skills/brand-guidelines/SKILL.md"), "---\nname: brand-guidelines\ndescription: from claude\n---\n");
+        let ext2 = discover_external_skills_in(&cwd, &other_home, &cfg);
+        assert!(ext2.iter().all(|s| s.name != "brand-guidelines" || s.ecosystem != "claude"), "{ext2:?}");
+
+        // Hide project skills in cwd: filtered from prompt discovery, files stay.
+        let project_probe = |name: &str, origin: &str, path: &Path| HiddenEntry {
+            name: name.into(),
+            ecosystem: project_skill_ecosystem(origin).into(),
+            origin: origin.into(),
+            path: Some(path.display().to_string()),
+            scope: "project".into(),
+        };
+        hide_skill(&cfg, &project_probe("proj-hide", ".tea/skills", &cwd.join(".tea/skills/proj-hide/SKILL.md"))).unwrap();
+        hide_skill(&cfg, &project_probe("proj-claude", ".claude/skills", &cwd.join(".claude/skills/proj-claude/SKILL.md"))).unwrap();
+        let left = names(discover_skills_in(&cwd, &cfg));
+        assert!(!left.contains(&"proj-hide".to_string()) && !left.contains(&"proj-claude".to_string()), "{left:?}");
+        assert!(cwd.join(".tea/skills/proj-hide/SKILL.md").is_file());
+        assert!(cwd.join(".claude/skills/proj-claude/SKILL.md").is_file());
+        // Another workspace's same-named project skill is not hidden.
+        let other_ws = root.join("other-ws");
+        write(&other_ws.join(".tea/skills/proj-hide/SKILL.md"), "---\nname: proj-hide\ndescription: other\n---\n");
+        assert!(names(discover_skills_in(&other_ws, &cfg)).contains(&"proj-hide".to_string()));
+
+        // Hide a plugin-contributed skill (identity: plugin name + path).
+        let plug_skill = HiddenEntry {
+            name: "plug-hide".into(),
+            ecosystem: "tea".into(),
+            origin: "plug".into(),
+            path: Some(cfg.join("plugins/plug/skills/plug-hide/SKILL.md").display().to_string()),
+            scope: "plugin".into(),
+        };
+        hide_skill(&cfg, &plug_skill).unwrap();
+        assert!(!names(discover_skills_in(&cwd, &cfg)).contains(&"plug-hide".to_string()));
+        assert!(cfg.join("plugins/plug/skills/plug-hide/SKILL.md").is_file());
+        // Clearing hidden marks (explicit install) makes them visible again.
+        assert!(clear_hidden_skill(&cfg, "plug-hide").unwrap());
+        assert!(names(discover_skills_in(&cwd, &cfg)).contains(&"plug-hide".to_string()));
+        assert_eq!(load_hidden(&cfg).skills.len(), 3, "project + project + external remain");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

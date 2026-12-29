@@ -141,13 +141,15 @@ pub struct UiSettings {
     pub sound_exit: String,
     /// User-dragged composer height in pixels (None = default 134).
     pub composer_h: Option<f32>,
-    /// User-dragged chat-history pane height in the sidebar (None = default 30% clamp 96–170).
+    /// Legacy persisted height of the removed bottom chat-history mini pane (ignored; the
+    /// history now lives in the full-height `LeftView::Chats` view). Kept so old settings
+    /// files still deserialize cleanly.
     pub sessions_h: Option<f32>,
     pub active_profile_id: Option<String>,
     pub prompts: Vec<PromptItem>,
     /// Selected left-sidebar view (`skills` / `plugins` / `files` / `source_control` /
-    /// `items` / `memory`), chosen from the activity rail. Old configs may still carry
-    /// `changes`, which `LeftView::from_key` maps to Source Control.
+    /// `items` / `memory` / `chats`), chosen from the activity rail. Old configs may still
+    /// carry `changes`, which `LeftView::from_key` maps to Source Control.
     pub left_view: String,
     /// Persisted layout generation. < 3 triggers the round-31 migration (the right
     /// sidebar was removed; its old `right_open` / `right_w` keys are ignored by serde).
@@ -158,7 +160,7 @@ pub struct UiSettings {
     pub file_open_mode: String,
     /// Titles of settings cards collapsed by the user (remembered on this device).
     pub collapsed_sections: Vec<String>,
-    /// Whether the sessions list in the left sidebar is collapsed to its header.
+    /// Legacy flag for the removed collapsible bottom chat-history mini pane (ignored).
     pub sessions_collapsed: bool,
     // Debug panel (DAP): last launch form, breakpoints and watch expressions.
     pub debug_program: String,

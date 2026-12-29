@@ -84,6 +84,13 @@ pub struct PluginSearchResult {
     /// Human-readable origin (repository name, `Claude Code · marketplace`, ...).
     #[serde(default)]
     pub origin: Option<String>,
+    /// True when `plugins::remove` can remove this plugin from Tea: a
+    /// Tea-installed copy is deleted from `<config_dir>/plugins`, while
+    /// external (Claude Code / Codex) and connected-repository entries are
+    /// hidden in `<config_dir>/hidden.json` without touching their source
+    /// directories. Uninstalled bundled catalog entries are not removable.
+    #[serde(default)]
+    pub removable: bool,
     /// Human-readable detail view: manifest + contributed skill descriptions.
     pub content: Option<String>,
 }
@@ -305,6 +312,22 @@ pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchRe
     search_all(_cwd, config_dir, query, None)
 }
 
+/// Identity probe for a plugin installed by Claude Code / Codex on this machine.
+fn probe_for_external_plugin(p: &crate::sources::ExternalLocalPlugin) -> tea_context::prompt::HiddenEntry {
+    crate::sources::external_plugin_probe(p)
+}
+
+/// Identity probe for a plugin offered by a connected repository.
+fn probe_for_repo_plugin(sp: &crate::sources::SourcePlugin) -> tea_context::prompt::HiddenEntry {
+    tea_context::prompt::HiddenEntry {
+        name: sp.name.clone(),
+        ecosystem: sp.ecosystem.clone(),
+        origin: format!("{} · {}", sp.ecosystem, sp.source_name),
+        path: if sp.dir.is_empty() { None } else { Some(sp.dir.clone()) },
+        scope: "repo".into(),
+    }
+}
+
 /// Like [`search`], additionally listing:
 /// - plugins offered by connected repositories (`source: "repo"`, installed on
 ///   demand via the Claude Code / Codex → Tea converter);
@@ -314,6 +337,7 @@ pub fn search(_cwd: &Path, config_dir: &Path, query: &str) -> Vec<PluginSearchRe
 /// Pass `home = None` to skip the other agents' installations.
 pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Path>) -> Vec<PluginSearchResult> {
     let state = load_state(config_dir);
+    let hidden = tea_context::prompt::load_hidden(config_dir);
     let tokens: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut entries: Vec<(i64, PluginSearchResult)> = Vec::new();
     let mut installed_names: Vec<String> = Vec::new();
@@ -350,6 +374,7 @@ pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Pat
             mcp: manifest.mcp.len(),
             ecosystem: String::new(),
             origin: None,
+            removable: true,
             content: Some(detail_view(&manifest, &summaries)),
         };
         installed_names.push(manifest.name);
@@ -389,15 +414,18 @@ pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Pat
                 mcp: manifest.mcp.len(),
                 ecosystem: String::new(),
                 origin: None,
+                removable: false,
                 content: Some(detail_view(&manifest, &summaries)),
             },
         ));
     }
-    // Plugins offered by connected repositories (Claude Code / Codex marketplaces and
-    // skill repositories).
+    // Plugins offered by connected repositories (plugins-scoped repositories only).
     let mut seen_names: Vec<String> = installed_names.clone();
     seen_names.extend(BUNDLED_PLUGINS.iter().map(|b| b.name.to_string()));
-    for sp in crate::sources::catalog(config_dir).plugins {
+    for sp in crate::sources::catalog_plugins(config_dir).plugins {
+        if tea_context::prompt::hidden_contains(&hidden.plugins, &probe_for_repo_plugin(&sp)) {
+            continue;
+        }
         if seen_names.iter().any(|n| n == &sp.name) {
             continue;
         }
@@ -433,13 +461,14 @@ pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Pat
                 mcp: sp.mcp,
                 ecosystem: sp.ecosystem.clone(),
                 origin: Some(format!("{} · {}", sp.ecosystem, sp.source_name)),
+                removable: true,
                 content: Some(detail),
             },
         ));
     }
     // Plugins installed by Claude Code / Codex on this machine (one-click import).
     if let Some(home) = home {
-        for ext in crate::sources::external_local_plugins(home) {
+        for ext in crate::sources::external_local_plugins_filtered(home, &hidden.plugins) {
             if seen_names.iter().any(|n| n == &ext.name) {
                 continue;
             }
@@ -469,6 +498,7 @@ pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Pat
                     mcp: ext.mcp,
                     ecosystem: ext.ecosystem.clone(),
                     origin: Some(ext.origin.clone()),
+                    removable: true,
                     content: Some(detail),
                 },
             ));
@@ -536,6 +566,10 @@ fn finalize_install(config_dir: &Path, staging: &Path, manifest: &PluginManifest
     // explicitly enables the plugin after reviewing its detail page.
     state.insert(manifest.name.clone(), false);
     save_state(config_dir, &state)?;
+    // An explicit install clears any previous "removed from Tea" mark so the
+    // freshly installed copy (and its skills) is visible again.
+    let _ = tea_context::prompt::clear_hidden_plugin(config_dir, &manifest.name);
+    let _ = tea_context::prompt::clear_hidden_plugin_skills(config_dir, &manifest.name);
     info_from_dir(&dest, config_dir, &state).ok_or_else(|| "installed plugin is unreadable".to_string())
 }
 
@@ -673,22 +707,65 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
     result
 }
 
-/// Remove an installed plugin and its enable state.
-pub fn remove(_cwd: &Path, config_dir: &Path, name: &str) -> Result<bool, String> {
+/// Remove a plugin from Tea.
+///
+/// - An installed Tea plugin (`<config_dir>/plugins/<name>`) is deleted from
+///   disk together with its enable state, as before.
+/// - An external plugin installed by Claude Code / Codex or a plugin offered
+///   by a connected repository is recorded in `<config_dir>/hidden.json` and
+///   filtered from the catalog; the Claude Code / Codex source directory is
+///   never deleted.
+///
+/// Explicitly installing/importing a plugin with the same name clears its
+/// hidden mark. For external plugins the `home` directory is resolved with
+/// [`crate::home_dir`]; use [`remove_with_home`] to pass an explicit home.
+pub fn remove(cwd: &Path, config_dir: &Path, name: &str) -> Result<bool, String> {
+    remove_with_home(cwd, config_dir, name, crate::home_dir().as_deref())
+}
+
+/// Like [`remove`], but resolves Claude Code / Codex plugins under an explicit
+/// `home` directory.
+pub fn remove_with_home(_cwd: &Path, config_dir: &Path, name: &str, home: Option<&Path>) -> Result<bool, String> {
     let name = name.trim();
     if !is_valid_name(name) {
         return Err(format!("invalid plugin name `{name}`"));
     }
+    // 1) Tea-managed plugin store: delete the installed copy and its enable state.
     let dest = plugins_root(config_dir).join(name);
-    if !dest.is_dir() {
+    if dest.is_dir() {
+        std::fs::remove_dir_all(&dest).map_err(|e| format!("remove {}: {e}", dest.display()))?;
+        let mut state = load_state(config_dir);
+        if state.remove(name).is_some() {
+            let _ = save_state(config_dir, &state);
+        }
+        let _ = tea_context::prompt::clear_hidden_plugin(config_dir, name);
+        return Ok(true);
+    }
+    // 2) Uninstalled bundled catalog entries keep the existing error.
+    if BUNDLED_PLUGINS.iter().any(|b| b.name == name) {
         return Err(format!("plugin `{name}` is not installed"));
     }
-    std::fs::remove_dir_all(&dest).map_err(|e| format!("remove {}: {e}", dest.display()))?;
-    let mut state = load_state(config_dir);
-    if state.remove(name).is_some() {
-        let _ = save_state(config_dir, &state);
+    let hidden = tea_context::prompt::load_hidden(config_dir);
+    // 3) Connected-repository plugin entries: hide from the catalog.
+    let repo_match = crate::sources::catalog_plugins(config_dir)
+        .plugins
+        .into_iter()
+        .find(|p| p.name == name && !tea_context::prompt::hidden_contains(&hidden.plugins, &probe_for_repo_plugin(p)));
+    if let Some(sp) = repo_match {
+        let probe = probe_for_repo_plugin(&sp);
+        tea_context::prompt::hide_plugin(config_dir, &probe)?;
+        return Ok(true);
     }
-    Ok(true)
+    // 4) External plugins installed by Claude Code / Codex: hide, never touch their files.
+    if let Some(home) = home {
+        let ext_match = crate::sources::external_local_plugins_filtered(home, &hidden.plugins).into_iter().find(|p| p.name == name);
+        if let Some(ext) = ext_match {
+            let probe = probe_for_external_plugin(&ext);
+            tea_context::prompt::hide_plugin(config_dir, &probe)?;
+            return Ok(true);
+        }
+    }
+    Err(format!("plugin `{name}` is not installed"))
 }
 
 /// Enable or disable an installed plugin (persisted in `plugins/state.json`).
@@ -938,6 +1015,45 @@ mod tests {
     }
 
     #[test]
+    fn repo_plugin_search_and_install_only_use_plugins_scope() {
+        let root = tmp("repo_scope");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let repo = root.join("market-repo");
+        write_file(
+            &repo.join(".claude-plugin/marketplace.json"),
+            r#"{"name":"demo","plugins":[{"name":"scope-plug","description":"scoped plugin","source":"./plugins/scope-plug"}]}"#,
+        );
+        write_file(&repo.join("plugins/scope-plug/.claude-plugin/plugin.json"), r#"{"name":"scope-plug","version":"0.5.0","description":"scoped plugin"}"#);
+        write_file(&repo.join("plugins/scope-plug/skills/scope-plug-skill/SKILL.md"), "---\nname: scope-plug-skill\ndescription: scoped skill\n---\n");
+
+        // Connected only in the skills scope: it must not contribute plugins.
+        crate::sources::add_source_scoped(&cfg, repo.to_str().unwrap(), None, "skills").unwrap();
+        assert!(
+            search_all(&cwd, &cfg, "", None).iter().all(|p| p.name != "scope-plug" || p.source != "repo"),
+            "skills-scope repositories must not contribute plugins"
+        );
+        assert!(crate::sources::install_source_plugin(&cfg, "scope-plug").is_err());
+
+        // Connected independently in the plugins scope: now offered and installable.
+        let rec = crate::sources::add_source_scoped(&cfg, repo.to_str().unwrap(), None, "plugins").unwrap();
+        let hit = search_all(&cwd, &cfg, "", None).into_iter().find(|p| p.name == "scope-plug").expect("plugin from plugins-scope repo listed");
+        assert_eq!(hit.source, "repo");
+        assert_eq!(hit.ecosystem, "claude");
+        let info = crate::sources::install_source_plugin(&cfg, "scope-plug").unwrap();
+        assert_eq!(info.version, "0.5.0");
+        assert!(!info.enabled);
+        assert_eq!(info.skills, 1);
+
+        // Removing the plugins-scope record leaves the skills-scope record intact.
+        crate::sources::remove_source_scoped(&cfg, "plugins", &rec.id).unwrap();
+        assert_eq!(crate::sources::list_sources_scoped(&cfg, "skills").len(), 1);
+        assert!(search_all(&cwd, &cfg, "", None).iter().all(|p| p.name != "scope-plug" || p.source != "repo"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn installing_over_existing_plugin_replaces_it() {
         let root = tmp("replace");
         let cwd = root.join("ws");
@@ -997,6 +1113,129 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].source, "installed");
         assert!(matches[0].installed && matches[0].enabled);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn claude_plugin_fixture(home: &Path, name: &str, market: &str, skill: &str) -> PathBuf {
+        let plug = home.join(format!(".claude/plugins/cache/{market}/{name}/1.0.0"));
+        write_file(&plug.join(".claude-plugin/plugin.json"), &format!(r#"{{"name":"{name}","description":"From Claude","version":"1.0.0"}}"#));
+        write_file(&plug.join(format!("skills/{skill}/SKILL.md")), &format!("---\nname: {skill}\ndescription: ext\n---\n"));
+        write_file(
+            &home.join(".claude/plugins/installed_plugins.json"),
+            &format!(r#"{{"version":2,"plugins":{{"{name}@{market}":[{{"installPath":{:?}}}]}}}}"#, plug.to_string_lossy()),
+        );
+        plug
+    }
+
+    #[test]
+    fn external_plugin_remove_hides_without_deleting_source_and_persists() {
+        let root = tmp("hide_external");
+        let home = root.join("home");
+        let cfg = root.join("cfg");
+        let cwd = root.join("ws");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let plug = claude_plugin_fixture(&home, "demo-plug", "demo-market", "ext-skill");
+        // Same-named plugin installed by Codex (distinct ecosystem/origin).
+        let codex_plug = home.join(".codex/plugins/demo-plug");
+        write_file(&codex_plug.join(".codex-plugin/plugin.json"), r#"{"name":"demo-plug","description":"From Codex","version":"1.0.0"}"#);
+        write_file(&codex_plug.join("skills/cx-skill/SKILL.md"), "---\nname: cx-skill\ndescription: codex ext\n---\n");
+
+        let all = search_all(&cwd, &cfg, "", Some(&home));
+        let ext = all.iter().find(|p| p.name == "demo-plug").expect("external plugin listed");
+        assert_eq!(ext.source, "claude");
+        assert_eq!(ext.ecosystem, "claude");
+        assert!(!ext.installed && ext.removable);
+        // Both external plugins contribute skills to prompt discovery initially.
+        let prompted = tea_context::prompt::discover_external_skills_in(&cwd, &home, &cfg);
+        assert!(prompted.iter().any(|s| s.name == "ext-skill"));
+        assert!(prompted.iter().any(|s| s.name == "cx-skill"));
+
+        // Removing hides it from Tea; Claude Code's files stay untouched.
+        assert!(remove_with_home(&cwd, &cfg, "demo-plug", Some(&home)).unwrap());
+        assert!(plug.join(".claude-plugin/plugin.json").is_file(), "Claude plugin source files stay");
+        assert!(plug.join("skills/ext-skill/SKILL.md").is_file());
+        // The same-named Codex plugin becomes visible (distinct identity).
+        let all = search_all(&cwd, &cfg, "", Some(&home));
+        let ext = all.iter().find(|p| p.name == "demo-plug").expect("codex plugin visible after hiding claude one");
+        assert_eq!(ext.source, "codex");
+        assert_eq!(ext.ecosystem, "codex");
+        assert!(search_all(&cwd, &cfg, "claude", Some(&home)).iter().all(|p| p.name != "demo-plug"));
+        // The hidden Claude plugin no longer contributes skills; Codex's still do.
+        let prompted = tea_context::prompt::discover_external_skills_in(&cwd, &home, &cfg);
+        assert!(prompted.iter().all(|s| s.name != "ext-skill"), "hidden Claude plugin must not contribute skills");
+        assert!(prompted.iter().any(|s| s.name == "cx-skill"), "Codex plugin still contributes skills");
+        // Registry persists on disk.
+        let hidden = tea_context::prompt::load_hidden(&cfg);
+        assert_eq!(hidden.plugins.len(), 1);
+        assert_eq!(hidden.plugins[0].name, "demo-plug");
+        assert_eq!(hidden.plugins[0].ecosystem, "claude");
+        assert_eq!(hidden.plugins[0].scope, "external");
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(tea_context::prompt::hidden_registry_path(&cfg)).unwrap()).unwrap();
+        assert!(raw["plugins"].is_array());
+        // Hiding the Codex one too: no demo-plug remains visible; sources still intact.
+        assert!(remove_with_home(&cwd, &cfg, "demo-plug", Some(&home)).unwrap());
+        assert_eq!(tea_context::prompt::load_hidden(&cfg).plugins.len(), 2);
+        assert!(search_all(&cwd, &cfg, "", Some(&home)).iter().all(|p| p.name != "demo-plug"));
+        assert!(search_all(&cwd, &cfg, "demo", Some(&home)).iter().all(|p| p.name != "demo-plug"));
+        let prompted = tea_context::prompt::discover_external_skills_in(&cwd, &home, &cfg);
+        assert!(prompted.iter().all(|s| s.name != "ext-skill" && s.name != "cx-skill"), "{prompted:?}");
+        assert!(codex_plug.join(".codex-plugin/plugin.json").is_file());
+        assert!(plug.join(".claude-plugin/plugin.json").is_file());
+        // Installed plugins list stays empty (nothing was installed in Tea).
+        assert!(list(&cwd, &cfg).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn importing_external_plugin_clears_hidden_mark() {
+        let root = tmp("import_clears");
+        let home = root.join("home");
+        let cfg = root.join("cfg");
+        let cwd = root.join("ws");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let plug = claude_plugin_fixture(&home, "demo-plug", "demo-market", "ext-skill");
+        assert!(remove_with_home(&cwd, &cfg, "demo-plug", Some(&home)).unwrap());
+        assert!(search_all(&cwd, &cfg, "", Some(&home)).iter().all(|p| p.name != "demo-plug"));
+        assert_eq!(tea_context::prompt::load_hidden(&cfg).plugins.len(), 1);
+
+        // Explicit import/install clears the hidden mark and installs the Tea copy.
+        let info = crate::sources::install_external_plugin(&cfg, "demo-plug", &home).unwrap();
+        assert_eq!(info.name, "demo-plug");
+        assert!(!info.enabled);
+        assert!(tea_context::prompt::load_hidden(&cfg).plugins.is_empty(), "hidden mark cleared on import");
+        let all = search_all(&cwd, &cfg, "", Some(&home));
+        let installed: Vec<&PluginSearchResult> = all.iter().filter(|p| p.name == "demo-plug").collect();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].source, "installed");
+        assert!(installed[0].installed && installed[0].removable);
+        assert!(plug.join("skills/ext-skill/SKILL.md").is_file(), "source plugin stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_skill_can_be_hidden_and_reinstall_clears_it() {
+        let root = tmp("plugin_skill_hide");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cwd).unwrap();
+        install(&cwd, &cfg, Some("office-kit"), None, None).unwrap();
+        set_enabled(&cfg, "office-kit", true).unwrap();
+        assert!(crate::skills::list_installed(&cwd, &cfg).iter().any(|s| s.name == "docx-report" && s.source == "plugin"));
+        assert!(crate::skills::remove(&cwd, &cfg, "docx-report").unwrap());
+        assert!(cfg.join("plugins/office-kit/skills/docx-report/SKILL.md").is_file(), "plugin files stay");
+        assert!(crate::skills::list_installed(&cwd, &cfg).iter().all(|s| s.name != "docx-report"));
+        assert!(tea_context::prompt::discover_skills_in(&cwd, &cfg).iter().all(|(n, _)| n != "docx-report"));
+        // Reinstalling the plugin clears hidden plugin skills; enabling makes it visible again.
+        install(&cwd, &cfg, Some("office-kit"), None, None).unwrap();
+        assert!(tea_context::prompt::load_hidden(&cfg).skills.iter().all(|e| e.name != "docx-report"));
+        set_enabled(&cfg, "office-kit", true).unwrap();
+        assert!(tea_context::prompt::discover_skills_in(&cwd, &cfg).iter().any(|(n, _)| n == "docx-report"));
+        assert!(crate::skills::list_installed(&cwd, &cfg).iter().any(|s| s.name == "docx-report"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

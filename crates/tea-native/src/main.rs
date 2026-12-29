@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agents;
 mod app;
 mod debug;
 mod diff;
@@ -36,6 +37,7 @@ impl eframe::App for app::NativeApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_agents();
         self.shutdown_rpc();
     }
 
