@@ -13,6 +13,7 @@ pub mod debug;
 pub mod editor;
 pub mod help;
 pub mod markdown;
+pub mod mcp;
 pub mod menu;
 pub mod overlays;
 pub mod settings;

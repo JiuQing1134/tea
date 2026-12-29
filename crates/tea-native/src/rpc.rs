@@ -108,6 +108,20 @@ pub enum CliResult {
         scope: String,
         result: Result<Value, String>,
     },
+    /// MCP marketplace listing (network / cache read off the UI thread). `seq` tags the
+    /// request so a stale response for an ecosystem the user already left is ignored.
+    McpMarket {
+        seq: u64,
+        ecosystem: String,
+        refresh: bool,
+        result: Result<Vec<tea_workspace::mcp_market::McpMarketEntry>, String>,
+    },
+    /// MCP server connection test: `Ok({"transport", "tools", "server_info"})` when the
+    /// server accepted the session, `Err(message)` when connecting failed.
+    McpTest {
+        name: String,
+        result: Result<Value, String>,
+    },
 }
 
 pub enum UiMsg {

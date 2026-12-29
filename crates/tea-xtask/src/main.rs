@@ -408,6 +408,7 @@ Section "Tea" SecMain
   SetOutPath "$INSTDIR"
   File "{SRCDIR}\tea-native.exe"
   File "{SRCDIR}\te.exe"
+  File "{SRCDIR}\tea-mcp-bridge.exe"
   File "/oname=tea.ico" "{ICON}"
   File "{SRCDIR}\LICENSE.txt"
   ; Remove files left by the old (Tauri/WebView2, blue-icon) build so an upgrade never
@@ -446,6 +447,7 @@ SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\tea-native.exe"
   Delete "$INSTDIR\te.exe"
+  Delete "$INSTDIR\tea-mcp-bridge.exe"
   Delete "$INSTDIR\tea.ico"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\uninstall.exe"
@@ -493,8 +495,9 @@ fn sha256_hex(path: &Path) -> Result<String, String> {
 
 fn package_installer() -> Result<(), String> {
     let root = repo_root();
-    step("building release tea-cli + tea-native");
+    step("building release tea-cli + tea-native + tea-mcp-bridge");
     run_cargo(&["build", "--release", "-p", "tea-cli", "-p", "tea-native"])?;
+    run_cargo(&["build", "--release", "-p", "tea-agents", "--bin", "tea-mcp-bridge"])?;
 
     let rel = target_dir()?.join("release");
     let release_dir = root.join("release");
@@ -504,6 +507,7 @@ fn package_installer() -> Result<(), String> {
     for (src, dst) in [
         (rel.join(exe_name("tea-native")), stage.join("tea-native.exe")),
         (rel.join(exe_name("te")), stage.join("te.exe")),
+        (rel.join(exe_name("tea-mcp-bridge")), stage.join("tea-mcp-bridge.exe")),
         (root.join("crates").join("tea-native").join("icons").join("icon.ico"), stage.join("tea.ico")),
         (root.join("LICENSE"), stage.join("LICENSE.txt")),
     ] {
@@ -547,12 +551,15 @@ fn package_installer() -> Result<(), String> {
     // the GitHub release, so `sha256sum -c SHA256SUMS.txt` in release/ verifies all entries.
     let cli_out = release_dir.join("te-x86_64-pc-windows-gnu.exe");
     let native_out = release_dir.join("tea-native-x86_64-pc-windows-gnu.exe");
+    let bridge_out = release_dir.join("tea-mcp-bridge-x86_64-pc-windows-gnu.exe");
     std::fs::copy(stage.join("te.exe"), &cli_out).map_err(|e| format!("copy CLI: {e}"))?;
     std::fs::copy(stage.join("tea-native.exe"), &native_out).map_err(|e| format!("copy native: {e}"))?;
+    std::fs::copy(stage.join("tea-mcp-bridge.exe"), &bridge_out).map_err(|e| format!("copy bridge: {e}"))?;
     let hash = sha256_hex(&out)?;
     let cli_hash = sha256_hex(&cli_out)?;
     let native_hash = sha256_hex(&native_out)?;
-    let sum = format!("{hash} *Tea_{VERSION}_x64-setup.exe\n{cli_hash} *te-x86_64-pc-windows-gnu.exe\n{native_hash} *tea-native-x86_64-pc-windows-gnu.exe\n");
+    let bridge_hash = sha256_hex(&bridge_out)?;
+    let sum = format!("{hash} *Tea_{VERSION}_x64-setup.exe\n{cli_hash} *te-x86_64-pc-windows-gnu.exe\n{native_hash} *tea-native-x86_64-pc-windows-gnu.exe\n{bridge_hash} *tea-mcp-bridge-x86_64-pc-windows-gnu.exe\n");
     std::fs::write(release_dir.join("SHA256SUMS.txt"), &sum).map_err(|e| e.to_string())?;
     print!("{sum}");
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);

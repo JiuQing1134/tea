@@ -78,7 +78,9 @@ Tea implements the local equivalent in three layers:
      regions of the same file combine automatically; only real overlapping conflicts fail,
      report the conflicting files, and leave the main workspace untouched. Checks run in
      the clean merged integration tree (CLI auto-detects the project build/test plan with
-     `tea-runner`, unless `--no-detect`). Only if every check passes **and** main is still
+     `tea-runner`, unless `--no-detect`; when no plan is detected and no `--check` is
+     passed, the CLI refuses to merge unless `--no-detect` is given explicitly, because a
+     merge with no checks only detects textual git conflicts). Only if every check passes **and** main is still
      clean, the merge lands on the main workspace as a **real merge commit by default**
      (the agent branch becomes an ancestor, so cleanup can safely `git branch -d` it);
      `--no-commit` instead leaves the verified merge result as unstaged changes

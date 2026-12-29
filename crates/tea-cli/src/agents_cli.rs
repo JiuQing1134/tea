@@ -149,7 +149,8 @@ pub enum AgentsCmd {
         /// CI command to run in the integration worktree (repeatable; overrides auto-detection).
         #[arg(long = "check")]
         checks: Vec<String>,
-        /// Do not auto-detect the project's build/test plan when --check is omitted.
+        /// Allow merging without CI checks when --check is omitted and no project build/test
+        /// plan can be detected (explicit opt-in; conflicts are still checked by git).
         #[arg(long)]
         no_detect: bool,
         /// Deprecated: merging now creates a merge commit by default (kept for compatibility).
@@ -573,15 +574,20 @@ fn cmd_merge(id: &str, checks: Vec<String>, no_detect: bool, commit: bool, timeo
     if checks.is_empty() && !no_detect {
         let plan = tea_runner::detect_verify_plan(std::path::Path::new(&wt.repo_root));
         checks = plan.commands.iter().map(|c| c.display()).collect();
-        if !json {
-            if checks.is_empty() {
-                println!("No CI command detected for {} (pass --check CMD or --no-detect); merging with conflict checks only.", wt.repo_root);
-            } else {
-                println!("CI plan ({}) detected for {}:", plan.language, wt.repo_root);
-                for c in &checks {
-                    println!("  · {c}");
-                }
+        if !json && !checks.is_empty() {
+            println!("CI plan ({}) detected for {}:", plan.language, wt.repo_root);
+            for c in &checks {
+                println!("  · {c}");
             }
+        }
+        // A merge with no checks only detects textual git conflicts; semantic conflicts
+        // (e.g. an agent rewrote a type or variable another agent relies on) would land
+        // unverified. Require an explicit --no-detect opt-out instead of silently merging.
+        if checks.is_empty() {
+            return Err(anyhow!(
+                "No CI check available for {}: merging without checks would only detect textual git conflicts. Pass --check \"CMD\" (repeatable) to verify the merged result, or --no-detect to explicitly merge without checks.",
+                wt.repo_root
+            ));
         }
     }
     let outcome = hub.agent_merge(id, &checks, commit, timeout_secs).map_err(|e| anyhow!(e))?;

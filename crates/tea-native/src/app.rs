@@ -6,7 +6,7 @@
 
 use eframe::egui;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -156,6 +156,9 @@ pub enum SettingsPage {
     Prompts,
     Skills,
     Plugins,
+    /// Installed MCP servers (user / trusted project / plugin-provided) and the
+    /// Claude Code / Codex / DeepSeek marketplaces (Tools → MCP services).
+    Mcp,
     AgentSession,
     Trust,
     Host,
@@ -360,6 +363,430 @@ impl SourcesState {
     pub fn scope_id(&self) -> &'static str {
         tea_workspace::sources::normalize_scope(&self.scope).unwrap_or(tea_workspace::sources::SCOPE_SKILLS)
     }
+}
+
+// ------------------------------------------------------------------ MCP services (Settings → MCP services)
+
+/// Active tab of the Settings → MCP services page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum McpTab {
+    #[default]
+    Installed,
+    Market,
+}
+
+/// Where an installed MCP server comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpSource {
+    /// `~/.tea/mcp_config.toml` (editable, enable/disable/delete).
+    User,
+    /// Trusted project `.tea/mcp_config.toml` (read-only).
+    Project,
+    /// Enabled plugin manifest (read-only; follow the plugin's enabled state).
+    Plugin(String),
+}
+
+/// One row of the installed MCP servers list.
+#[derive(Clone, Debug)]
+pub struct McpInstalledRow {
+    pub source: McpSource,
+    /// Entry shown in the UI and used for connection tests. Plugin entries are converted
+    /// to this shape (relative `cwd` already resolved against the plugin directory).
+    pub entry: tea_config::McpServerEntry,
+    /// Validation / name-conflict error; the server is inactive while set.
+    pub error: Option<String>,
+}
+
+impl McpInstalledRow {
+    pub fn name(&self) -> &str {
+        self.entry.name.trim()
+    }
+    pub fn transport(&self) -> &'static str {
+        if self.entry.url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty()) {
+            "http"
+        } else {
+            "stdio"
+        }
+    }
+    pub fn is_user(&self) -> bool {
+        matches!(self.source, McpSource::User)
+    }
+    /// Summary line: command plus args for stdio servers, or the endpoint URL.
+    pub fn summary(&self) -> String {
+        if self.transport() == "http" {
+            self.entry.url.clone().unwrap_or_default()
+        } else {
+            let mut parts = vec![self.entry.command.trim().to_string()];
+            parts.extend(self.entry.args.iter().cloned());
+            parts.join(" ")
+        }
+    }
+}
+
+/// One tool reported by a successful MCP connection test.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpTestTool {
+    pub name: String,
+    pub full_name: String,
+    pub exposed: bool,
+    pub description: String,
+}
+
+/// Result of "Test" on an MCP server row.
+#[derive(Clone, Debug)]
+pub enum McpTestResult {
+    Running,
+    Connected { transport: String, tools: Vec<McpTestTool>, server_info: Option<Value> },
+    Failed(String),
+}
+
+/// Editable form state for adding / editing a user MCP server.
+#[derive(Clone, Debug, Default)]
+pub struct McpDraft {
+    /// Original name when editing an existing user server (the name is fixed).
+    pub editing: Option<String>,
+    pub name: String,
+    /// `"stdio"` or `"http"`.
+    pub transport: String,
+    pub command: String,
+    /// One argument per line.
+    pub args: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub env: Vec<(String, String)>,
+    pub pass_env: String,
+    pub inherit_env: bool,
+    pub cwd: String,
+    pub timeout_ms: String,
+    pub allow_tools: String,
+    pub oauth_enabled: bool,
+    pub oauth_authorization_server: String,
+    pub oauth_client_id: String,
+    pub oauth_client_secret_env: String,
+    pub oauth_client_secret: String,
+    pub oauth_scopes: String,
+    pub oauth_redirect_port: String,
+    pub oauth_token_file: String,
+    pub error: Option<String>,
+}
+
+impl McpDraft {
+    pub fn blank() -> Self {
+        Self { transport: "stdio".into(), ..Default::default() }
+    }
+
+    pub fn from_entry(entry: &tea_config::McpServerEntry) -> Self {
+        let transport = if entry.url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty()) { "http" } else { "stdio" };
+        let oauth = entry.oauth.as_ref();
+        Self {
+            editing: Some(entry.name.trim().to_string()),
+            name: entry.name.trim().to_string(),
+            transport: transport.into(),
+            command: entry.command.clone(),
+            args: entry.args.join("\n"),
+            url: entry.url.clone().unwrap_or_default(),
+            headers: entry.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            env: entry.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            pass_env: entry.pass_env.join("\n"),
+            inherit_env: entry.inherit_env,
+            cwd: entry.cwd.clone().unwrap_or_default(),
+            timeout_ms: entry.timeout_ms.map(|v| v.to_string()).unwrap_or_default(),
+            allow_tools: entry.allow_tools.as_ref().map(|v| v.join("\n")).unwrap_or_default(),
+            oauth_enabled: oauth.is_some(),
+            oauth_authorization_server: oauth.and_then(|o| o.authorization_server.clone()).unwrap_or_default(),
+            oauth_client_id: oauth.and_then(|o| o.client_id.clone()).unwrap_or_default(),
+            oauth_client_secret_env: oauth.and_then(|o| o.client_secret_env.clone()).unwrap_or_default(),
+            oauth_client_secret: oauth.and_then(|o| o.client_secret.clone()).unwrap_or_default(),
+            oauth_scopes: oauth.and_then(|o| o.scopes.as_ref()).map(|v| v.join(" ")).unwrap_or_default(),
+            oauth_redirect_port: oauth.and_then(|o| o.redirect_port).map(|p| p.to_string()).unwrap_or_default(),
+            oauth_token_file: oauth.and_then(|o| o.token_file.clone()).unwrap_or_default(),
+            error: None,
+        }
+    }
+
+    /// Parse the form into a validated config entry. `existing` supplies the preserved
+    /// `enabled` flag when editing an existing server.
+    pub fn to_entry(&self, existing: Option<&tea_config::McpServerEntry>) -> Result<tea_config::McpServerEntry, String> {
+        let name = match &self.editing {
+            Some(orig) => orig.trim().to_string(),
+            None => self.name.trim().to_string(),
+        };
+        if name.is_empty() {
+            return Err(t("MCP server name is required"));
+        }
+        let mut entry = tea_config::McpServerEntry { name, enabled: existing.map(|e| e.enabled).unwrap_or(true), ..Default::default() };
+        entry.timeout_ms = if self.timeout_ms.trim().is_empty() {
+            None
+        } else {
+            Some(self.timeout_ms.trim().parse::<u64>().map_err(|_| t("Timeout must be whole milliseconds (for example 30000)"))?)
+        };
+        let allow_tools = mcp_split_tools(&self.allow_tools);
+        entry.allow_tools = if allow_tools.is_empty() { None } else { Some(allow_tools) };
+        if self.transport == "http" {
+            if self.url.trim().is_empty() {
+                return Err(t("Enter the server URL"));
+            }
+            entry.url = Some(self.url.trim().to_string());
+            entry.headers = mcp_parse_kv_rows(&self.headers, true)?;
+            if self.oauth_enabled {
+                let redirect_port = if self.oauth_redirect_port.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.oauth_redirect_port.trim().parse::<u16>().map_err(|_| t("Redirect port must be a whole number between 0 and 65535"))?)
+                };
+                let scopes = mcp_split_list(&self.oauth_scopes);
+                entry.oauth = Some(tea_config::McpOAuthEntry {
+                    authorization_server: mcp_non_empty(&self.oauth_authorization_server),
+                    client_id: mcp_non_empty(&self.oauth_client_id),
+                    client_secret_env: mcp_non_empty(&self.oauth_client_secret_env),
+                    client_secret: mcp_non_empty(&self.oauth_client_secret),
+                    scopes: if scopes.is_empty() { None } else { Some(scopes) },
+                    redirect_port,
+                    token_file: mcp_non_empty(&self.oauth_token_file),
+                });
+            }
+        } else {
+            if self.command.trim().is_empty() {
+                return Err(t("Enter a command for the stdio server"));
+            }
+            entry.command = self.command.trim().to_string();
+            entry.args = self.args.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+            entry.env = mcp_parse_kv_rows(&self.env, false)?;
+            entry.pass_env = mcp_split_list(&self.pass_env);
+            entry.inherit_env = self.inherit_env;
+            entry.cwd = mcp_non_empty(&self.cwd);
+        }
+        tea_config::mcp_config::validate_server(&entry)?;
+        Ok(entry)
+    }
+}
+
+fn mcp_non_empty(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// Split comma / whitespace separated names (`pass_env`, OAuth scopes).
+fn mcp_split_list(s: &str) -> Vec<String> {
+    s.split(|c: char| c.is_whitespace() || c == ',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// Split tool names given one per line or comma separated (`allow_tools`).
+fn mcp_split_tools(s: &str) -> Vec<String> {
+    s.split(['\n', '\r', ',']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// Parse key/value form rows into a map (headers when `header` is true, otherwise env
+/// variables). Empty rows (empty key and value) are skipped; duplicate keys are rejected
+/// without echoing values.
+fn mcp_parse_kv_rows(rows: &[(String, String)], header: bool) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in rows {
+        let key = k.trim();
+        if key.is_empty() {
+            if v.is_empty() {
+                continue;
+            }
+            return Err(t(if header { "Header name cannot be empty" } else { "Environment variable name cannot be empty" }));
+        }
+        if out.contains_key(key) {
+            return Err(if header { tv("Duplicate header `{key}`", &[("key", key)]) } else { tv("Duplicate environment variable `{key}`", &[("key", key)]) });
+        }
+        out.insert(key.to_string(), v.clone());
+    }
+    Ok(out)
+}
+
+/// Cached marketplace listing for one ecosystem.
+#[derive(Clone, Default)]
+pub struct McpMarketState {
+    pub entries: Vec<tea_workspace::mcp_market::McpMarketEntry>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// Settings → MCP services UI state.
+pub struct McpUiState {
+    pub tab: McpTab,
+    pub installed: Vec<McpInstalledRow>,
+    pub installed_loaded: bool,
+    /// Workspace the installed list was built for (reloaded when the workspace changes).
+    pub installed_workspace: Option<PathBuf>,
+    pub installed_error: Option<String>,
+    /// Path caption shown under the page toolbar (`.../mcp_config.toml`).
+    pub config_path: String,
+    pub test_results: HashMap<String, McpTestResult>,
+    pub form: Option<McpDraft>,
+    pub confirm_delete: Option<String>,
+    /// Current marketplace ecosystem (`claude` / `codex` / `deepseek`).
+    pub market_ecosystem: String,
+    pub market: HashMap<String, McpMarketState>,
+    pub market_query: String,
+    /// Monotonic request tag: only the latest `McpMarket` response is applied.
+    pub market_seq: u64,
+    /// Required environment values typed for marketplace entries, keyed by entry id.
+    pub market_env: HashMap<String, BTreeMap<String, String>>,
+    /// Entry ids whose inline required-env form is expanded.
+    pub market_env_open: HashSet<String>,
+    /// Entry id whose "Replace existing server" confirmation is armed.
+    pub market_replace_armed: Option<String>,
+    /// Inline install errors keyed by marketplace entry id (never contain secrets).
+    pub market_install_error: HashMap<String, String>,
+    /// Screen rects of buttons/controls drawn by the MCP page (headless UI tests).
+    pub action_rects: HashMap<String, egui::Rect>,
+}
+
+impl Default for McpUiState {
+    fn default() -> Self {
+        Self {
+            tab: McpTab::Installed,
+            installed: Vec::new(),
+            installed_loaded: false,
+            installed_workspace: None,
+            installed_error: None,
+            config_path: String::new(),
+            test_results: HashMap::new(),
+            form: None,
+            confirm_delete: None,
+            market_ecosystem: "claude".to_string(),
+            market: HashMap::new(),
+            market_query: String::new(),
+            market_seq: 0,
+            market_env: HashMap::new(),
+            market_env_open: HashSet::new(),
+            market_replace_armed: None,
+            market_install_error: HashMap::new(),
+            action_rects: HashMap::new(),
+        }
+    }
+}
+
+/// Raw plugin-contributed MCP entry parsed from a plugin manifest (same lenient shape
+/// the CLI accepts).
+#[derive(serde::Deserialize)]
+struct PluginMcpEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    allow_tools: Option<Vec<String>>,
+    #[serde(default)]
+    oauth: Option<PluginMcpOAuth>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    inherit_env: bool,
+    #[serde(default)]
+    pass_env: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct PluginMcpOAuth {
+    #[serde(default)]
+    authorization_server: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    client_secret_env: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    redirect_port: Option<u16>,
+    #[serde(default)]
+    token_file: Option<String>,
+}
+
+fn plugin_mcp_entry(value: &Value) -> Option<tea_config::McpServerEntry> {
+    let entry: PluginMcpEntry = serde_json::from_value(value.clone()).ok()?;
+    Some(tea_config::McpServerEntry {
+        name: entry.name,
+        command: entry.command.unwrap_or_default(),
+        args: entry.args,
+        url: entry.url.filter(|u| !u.trim().is_empty()),
+        headers: Default::default(),
+        oauth: entry.oauth.map(|o| tea_config::McpOAuthEntry {
+            authorization_server: o.authorization_server,
+            client_id: o.client_id,
+            client_secret: o.client_secret,
+            client_secret_env: o.client_secret_env,
+            scopes: o.scopes,
+            redirect_port: o.redirect_port,
+            token_file: o.token_file,
+        }),
+        timeout_ms: entry.timeout_ms,
+        allow_tools: entry.allow_tools,
+        env: entry.env,
+        inherit_env: entry.inherit_env,
+        pass_env: entry.pass_env,
+        cwd: entry.cwd,
+        enabled: true,
+    })
+}
+
+fn mcp_server_config(s: &tea_config::McpServerEntry) -> tea_mcp::McpServerConfig {
+    tea_mcp::McpServerConfig {
+        name: s.name.clone(),
+        command: s.command.clone(),
+        args: s.args.clone(),
+        url: s.url.clone(),
+        headers: s.headers.clone(),
+        oauth: s.oauth.clone().map(|o| tea_mcp::McpOAuthConfig {
+            authorization_server: o.authorization_server,
+            client_id: o.client_id,
+            client_secret: o.client_secret,
+            client_secret_env: o.client_secret_env,
+            scopes: o.scopes,
+            redirect_port: o.redirect_port,
+            token_file: o.token_file,
+        }),
+        timeout_ms: s.timeout_ms,
+        allow_tools: s.allow_tools.clone(),
+        env: s.env.clone(),
+        inherit_env: s.inherit_env,
+        pass_env: s.pass_env.clone(),
+        cwd: s.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(PathBuf::from),
+    }
+}
+
+/// Connect to one MCP server on a private tokio runtime and list its tools. Runs on a
+/// worker thread (`rpc::spawn_work`), never on the UI thread.
+fn mcp_test_connect(cfg: &tea_mcp::McpServerConfig) -> Result<Value, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| format!("MCP test runtime: {e}"))?;
+    rt.block_on(async move {
+        let session = tea_mcp::McpSession::connect(cfg).await?;
+        let transport = if cfg.url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty()) { "http" } else { "stdio" };
+        let tools: Vec<Value> = session
+            .tools()
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "full_name": tea_mcp::full_tool_name(&session.name, &t.name),
+                    "exposed": session.tool_allowed(&t.name),
+                    "description": t.description,
+                })
+            })
+            .collect();
+        let server_info = session.server_info.clone();
+        session.shutdown().await;
+        Ok(json!({"transport": transport, "tools": tools, "server_info": server_info}))
+    })
 }
 
 #[derive(Clone)]
@@ -776,6 +1203,8 @@ pub struct NativeApp {
     // catalogs
     pub skills: CatalogState,
     pub plugins: CatalogState,
+    // MCP services (Settings → MCP services)
+    pub mcp: McpUiState,
     // items & tasks (left sidebar Items view)
     pub item_search: String,
     pub item_modal: Option<ItemDraft>,
@@ -971,6 +1400,7 @@ impl NativeApp {
             symbol_index: None,
             skills: CatalogState::default(),
             plugins: CatalogState::default(),
+            mcp: McpUiState::default(),
             item_search: String::new(),
             item_modal: None,
             task_diff: None,
@@ -1083,6 +1513,7 @@ impl NativeApp {
                         "prompts" => SettingsPage::Prompts,
                         "skills" => SettingsPage::Skills,
                         "plugins" => SettingsPage::Plugins,
+                        "mcp" => SettingsPage::Mcp,
                         "agent" => SettingsPage::AgentSession,
                         "trust" => SettingsPage::Trust,
                         "host" | "usage" | "runtime" => SettingsPage::Host,
@@ -1093,6 +1524,9 @@ impl NativeApp {
                     self.refresh_trust();
                     if self.settings_page == SettingsPage::Providers {
                         self.refresh_profiles();
+                    }
+                    if self.settings_page == SettingsPage::Mcp {
+                        self.reload_mcp_installed();
                     }
                 }
                 "dialog" => {
@@ -3808,6 +4242,50 @@ impl NativeApp {
                     Err(e) => self.state.toast("error", e),
                 }
             }
+            CliResult::McpMarket { seq, ecosystem, refresh, result } => {
+                // Stale response for an ecosystem the user already switched away from.
+                if seq != self.mcp.market_seq {
+                    return;
+                }
+                let _ = refresh;
+                let st = self.mcp.market.entry(ecosystem).or_default();
+                st.loading = false;
+                st.loaded = true;
+                match result {
+                    Ok(entries) => {
+                        st.entries = entries;
+                        st.error = None;
+                    }
+                    // Keep previously loaded entries visible alongside the error banner.
+                    Err(e) => st.error = Some(e),
+                }
+            }
+            CliResult::McpTest { name, result } => {
+                let outcome = match result {
+                    Ok(v) => {
+                        let transport = v.get("transport").and_then(|x| x.as_str()).unwrap_or("stdio").to_string();
+                        let tools = v
+                            .get("tools")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .map(|t| McpTestTool {
+                                        name: t.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                        full_name: t.get("full_name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                        exposed: t.get("exposed").and_then(|x| x.as_bool()).unwrap_or(true),
+                                        description: t.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let server_info = v.get("server_info").cloned().filter(|x| !x.is_null());
+                        McpTestResult::Connected { transport, tools, server_info }
+                    }
+                    Err(e) => McpTestResult::Failed(e),
+                };
+                self.mcp.test_results.insert(name, outcome);
+                ctx.request_repaint();
+            }
             CliResult::FetchModels { seq, result } => {
                 self.apply_fetch_models(seq, result);
             }
@@ -4271,6 +4749,267 @@ impl NativeApp {
             };
             CliResult::PluginsChanged(res.map_err(|e| e.to_string()))
         });
+    }
+
+    // ------------------------------------------------------------------ MCP services
+
+    /// Rebuild the installed MCP list (user + trusted project + enabled plugin servers).
+    /// Config reads are tiny, so this runs synchronously on the UI thread.
+    pub fn reload_mcp_installed(&mut self) {
+        let cfg_dir = self.cfg_dir.clone();
+        self.mcp.config_path = tea_config::mcp_config::user_mcp_config_path(&cfg_dir).display().to_string();
+        self.mcp.installed_workspace = self.root_path.clone();
+        self.mcp.installed_error = None;
+        if let Err(e) = tea_config::mcp_config::load_user_mcp_config(&cfg_dir) {
+            self.mcp.installed_error = Some(e);
+        }
+        let mut rows: Vec<McpInstalledRow> = Vec::new();
+        let mut reserved: Vec<String> = Vec::new();
+        // User servers, plus trusted-project servers when a workspace is open.
+        let configured: Vec<tea_config::McpServerInfo> = match &self.root_path {
+            Some(root) => tea_config::mcp_config::configured_servers(root, &cfg_dir),
+            None => tea_config::mcp_config::load_user_mcp_config(&cfg_dir)
+                .map(|cfg| cfg.servers.into_iter().map(|server| tea_config::McpServerInfo { source: tea_config::McpServerSource::User, server }).collect())
+                .unwrap_or_default(),
+        };
+        for info in configured {
+            let error = tea_config::mcp_config::validate_server(&info.server).err();
+            if error.is_none() {
+                reserved.push(info.server.name.trim().to_string());
+            }
+            let source = match info.source {
+                tea_config::McpServerSource::User => McpSource::User,
+                tea_config::McpServerSource::Project => McpSource::Project,
+            };
+            rows.push(McpInstalledRow { source, entry: info.server, error });
+        }
+        // Plugin-contributed servers (read-only; follow plugin enable/disable).
+        for (plugin, value) in tea_workspace::plugins::enabled_plugin_mcp_with_source(&cfg_dir) {
+            let Some(mut entry) = plugin_mcp_entry(&value) else {
+                rows.push(McpInstalledRow {
+                    source: McpSource::Plugin(plugin),
+                    entry: tea_config::McpServerEntry::default(),
+                    error: Some("invalid plugin MCP entry".to_string()),
+                });
+                continue;
+            };
+            // Relative `cwd` resolves against the plugin's own directory.
+            if let Some(cwd) = entry.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                let p = PathBuf::from(cwd);
+                let resolved = if p.is_absolute() { p } else { cfg_dir.join("plugins").join(&plugin).join(p) };
+                entry.cwd = Some(resolved.to_string_lossy().to_string());
+            }
+            let name = entry.name.trim().to_string();
+            let mut error = tea_config::mcp_config::validate_server(&entry).err();
+            if error.is_none() {
+                if !name.is_empty() && reserved.iter().any(|n| n == &name) {
+                    error = Some("name already in use by another MCP server".to_string());
+                } else if !name.is_empty() {
+                    reserved.push(name);
+                }
+            }
+            rows.push(McpInstalledRow { source: McpSource::Plugin(plugin), entry, error });
+        }
+        self.mcp.installed = rows;
+        self.mcp.installed_loaded = true;
+    }
+
+    /// Open Settings → MCP services (used by the nav and `TEA_UI_STATE=settings=mcp`).
+    pub fn open_mcp_page(&mut self, ctx: &egui::Context) {
+        self.settings_open = true;
+        self.settings_page = SettingsPage::Mcp;
+        self.reload_mcp_installed();
+        if self.mcp.tab == McpTab::Market {
+            self.ensure_mcp_market_loaded(ctx);
+        }
+    }
+
+    /// Settings-header Refresh on the MCP page: reload installed synchronously and re-fetch
+    /// the current marketplace ecosystem (`refresh = true` bypasses the 6 h cache).
+    pub fn refresh_mcp(&mut self, ctx: &egui::Context) {
+        self.reload_mcp_installed();
+        let eco = self.mcp.market_ecosystem.clone();
+        self.load_mcp_market(ctx, &eco, true);
+    }
+
+    pub fn select_mcp_tab(&mut self, tab: McpTab, ctx: &egui::Context) {
+        self.mcp.tab = tab;
+        if tab == McpTab::Market {
+            self.ensure_mcp_market_loaded(ctx);
+        }
+    }
+
+    fn ensure_mcp_market_loaded(&mut self, ctx: &egui::Context) {
+        let eco = self.mcp.market_ecosystem.clone();
+        let needs = self.mcp.market.get(&eco).map(|s| !s.loaded && !s.loading).unwrap_or(true);
+        if needs {
+            self.load_mcp_market(ctx, &eco, false);
+        }
+    }
+
+    pub fn select_mcp_ecosystem(&mut self, eco: &str, ctx: &egui::Context) {
+        let Some(eco) = tea_workspace::mcp_market::normalize_market_ecosystem(eco) else { return };
+        if self.mcp.market_ecosystem != eco {
+            self.mcp.market_ecosystem = eco.to_string();
+            self.mcp.market_query.clear();
+            self.mcp.market_replace_armed = None;
+        }
+        self.ensure_mcp_market_loaded(ctx);
+    }
+
+    /// Load the marketplace listing for `ecosystem` on a background worker. The response
+    /// is tagged with `seq`; only the latest request's response is applied.
+    pub fn load_mcp_market(&mut self, ctx: &egui::Context, ecosystem: &str, refresh: bool) {
+        let Some(eco) = tea_workspace::mcp_market::normalize_market_ecosystem(ecosystem) else { return };
+        self.mcp.market_seq = self.mcp.market_seq.wrapping_add(1);
+        let seq = self.mcp.market_seq;
+        self.mcp.market_ecosystem = eco.to_string();
+        {
+            let st = self.mcp.market.entry(eco.to_string()).or_default();
+            st.loading = true;
+        }
+        let cfg = self.cfg_dir.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let result = tea_workspace::mcp_market::list_mcp_market(&cfg, eco, refresh);
+            CliResult::McpMarket { seq, ecosystem: eco.to_string(), refresh, result }
+        });
+    }
+
+    pub fn start_add_mcp(&mut self) {
+        self.mcp.form = Some(McpDraft::blank());
+        self.mcp.confirm_delete = None;
+    }
+
+    pub fn start_edit_mcp(&mut self, name: &str) {
+        let name = name.trim();
+        let raw = self.mcp.installed.iter().find(|r| r.is_user() && r.name() == name).map(|r| r.entry.clone());
+        match raw {
+            Some(entry) => {
+                self.mcp.form = Some(McpDraft::from_entry(&entry));
+                self.mcp.confirm_delete = None;
+            }
+            None => self.state.toast("error", tv("MCP server `{name}` not found", &[("name", name)])),
+        }
+    }
+
+    /// Validate + save the add/edit form into `mcp_config.toml`. Returns true on success;
+    /// on failure the form stays open with an inline error.
+    pub fn save_mcp_draft(&mut self) -> bool {
+        let Some(draft) = self.mcp.form.clone() else { return false };
+        let existing = draft.editing.as_deref().and_then(|orig| self.mcp.installed.iter().find(|r| r.is_user() && r.name() == orig).map(|r| r.entry.clone()));
+        let entry = match draft.to_entry(existing.as_ref()) {
+            Ok(e) => e,
+            Err(e) => {
+                if let Some(f) = self.mcp.form.as_mut() {
+                    f.error = Some(e);
+                }
+                return false;
+            }
+        };
+        // Creating a new server must not silently overwrite an existing one.
+        if draft.editing.is_none() && self.mcp.installed.iter().any(|r| r.is_user() && r.name() == entry.name) {
+            if let Some(f) = self.mcp.form.as_mut() {
+                f.error = Some(tv("An MCP server named `{name}` already exists", &[("name", &entry.name)]));
+            }
+            return false;
+        }
+        match tea_config::mcp_config::upsert_mcp_server(&self.cfg_dir, &entry) {
+            Ok(_) => {
+                self.mcp.form = None;
+                self.reload_mcp_installed();
+                self.state.toast("success", t("MCP server saved"));
+                true
+            }
+            Err(e) => {
+                if let Some(f) = self.mcp.form.as_mut() {
+                    f.error = Some(e);
+                }
+                false
+            }
+        }
+    }
+
+    pub fn toggle_mcp_server(&mut self, name: &str, enabled: bool) {
+        let name = name.trim();
+        match tea_config::mcp_config::set_mcp_server_enabled(&self.cfg_dir, name, enabled) {
+            Ok(_) => {
+                self.reload_mcp_installed();
+                self.state.toast("success", t(if enabled { "MCP server enabled" } else { "MCP server disabled" }));
+            }
+            Err(e) => self.state.toast("error", e),
+        }
+    }
+
+    pub fn delete_mcp_server(&mut self, name: &str) {
+        let name = name.trim().to_string();
+        match tea_config::mcp_config::delete_mcp_server(&self.cfg_dir, &name) {
+            Ok(_) => {
+                if self.mcp.confirm_delete.as_deref() == Some(name.as_str()) {
+                    self.mcp.confirm_delete = None;
+                }
+                if self.mcp.form.as_ref().and_then(|f| f.editing.as_deref()) == Some(name.as_str()) {
+                    self.mcp.form = None;
+                }
+                self.mcp.test_results.remove(&name);
+                self.reload_mcp_installed();
+                self.state.toast("success", t("MCP server deleted"));
+            }
+            Err(e) => self.state.toast("error", e),
+        }
+    }
+
+    /// Connect to one MCP server off the UI thread and list its tools.
+    pub fn test_mcp_server(&mut self, name: &str, ctx: &egui::Context) {
+        let name = name.trim().to_string();
+        let Some(row) = self.mcp.installed.iter().find(|r| r.name() == name && r.error.is_none()) else {
+            self.state.toast("error", tv("MCP server `{name}` not found", &[("name", &name)]));
+            return;
+        };
+        let cfg = mcp_server_config(&row.entry);
+        self.mcp.test_results.insert(name.clone(), McpTestResult::Running);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let result = mcp_test_connect(&cfg);
+            CliResult::McpTest { name, result }
+        });
+    }
+
+    /// Install (or replace) a marketplace entry into `mcp_config.toml`, passing the
+    /// required environment values typed for `entry.id`. Errors stay inline on the card.
+    pub fn install_mcp_market_entry(&mut self, entry: &tea_workspace::mcp_market::McpMarketEntry, replace: bool) -> bool {
+        let id = entry.id.clone();
+        let mut provided: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(vals) = self.mcp.market_env.get(&id) {
+            for var in &entry.required_env {
+                if let Some(v) = vals.get(var).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    provided.insert(var.clone(), v.to_string());
+                }
+            }
+        }
+        match tea_workspace::mcp_market::install_market_entry_opts(&self.cfg_dir, entry, &provided, replace) {
+            Ok(saved) => {
+                self.mcp.market_install_error.remove(&id);
+                self.mcp.market_replace_armed = None;
+                self.mcp.market_env_open.remove(&id);
+                self.reload_mcp_installed();
+                self.state.toast("success", tv("Installed MCP server `{name}`", &[("name", &saved.name)]));
+                true
+            }
+            Err(e) => {
+                // Backend errors list missing variable names only, never values.
+                self.mcp.market_install_error.insert(id, e);
+                false
+            }
+        }
+    }
+
+    pub fn open_mcp_url(&mut self, url: &str) {
+        if let Err(e) = crate::ui::menu::open_url(url) {
+            self.state.toast("error", format!("{}: {e}", t("Could not open URL")));
+        }
     }
 
     // ------------------------------------------------------------------ debug (DAP)

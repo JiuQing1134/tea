@@ -20,6 +20,7 @@ fn page_title(p: SettingsPage) -> &'static str {
         SettingsPage::Prompts => "Prompts",
         SettingsPage::Skills => "Skills",
         SettingsPage::Plugins => "Plugins",
+        SettingsPage::Mcp => "MCP services",
         SettingsPage::AgentSession => "Agent & session",
         SettingsPage::Trust => "Workspace trust",
         SettingsPage::Host => "Usage & runtime",
@@ -36,6 +37,7 @@ fn page_sub(p: SettingsPage) -> &'static str {
         SettingsPage::Prompts => "Saved prompt templates — click one to insert it into the composer",
         SettingsPage::Skills => "Installed skills and the bundled catalog — install, remove or inspect",
         SettingsPage::Plugins => "Installed plugins and the bundled catalog — install, enable, disable or inspect",
+        SettingsPage::Mcp => "Installed MCP servers, plugin-provided MCP and marketplaces for Claude / Codex / DeepSeek",
         SettingsPage::AgentSession => "Agent permissions, reasoning, planning, verification and step budget for new and current sessions",
         SettingsPage::Trust => "Workspace trust, session safety and persisted approvals",
         SettingsPage::Host => "Provider balance and usage, sidecar host and the current session",
@@ -363,6 +365,7 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                     match page {
                         SettingsPage::Skills => app.load_skills(ctx),
                         SettingsPage::Plugins => app.load_plugins(ctx),
+                        SettingsPage::Mcp => app.refresh_mcp(ctx),
                         _ => {
                             app.refresh_profiles();
                             app.refresh_trust();
@@ -394,6 +397,12 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                 }
                 repositories_entry(app, ui, ctx, "plugins");
                 crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
+            }
+            SettingsPage::Mcp => {
+                if !app.mcp.installed_loaded || app.mcp.installed_workspace != app.root_path {
+                    app.reload_mcp_installed();
+                }
+                crate::ui::mcp::draw_page(app, ui, ctx);
             }
             SettingsPage::AgentSession => session_defaults(app, ui),
             SettingsPage::Trust => trust(app, ui),
@@ -465,6 +474,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                 &[
                     (SettingsPage::Skills, Icon::Skills, "Skills"),
                     (SettingsPage::Plugins, Icon::Plugins, "Plugins"),
+                    (SettingsPage::Mcp, Icon::Code, "MCP services"),
                     (SettingsPage::Agents, Icon::Agents, "Agents"),
                 ],
             ),
@@ -546,6 +556,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                                     app.load_plugins(ctx);
                                 }
                             }
+                            SettingsPage::Mcp => app.open_mcp_page(ctx),
                             SettingsPage::Trust => {
                                 app.refresh_trust();
                                 app.refresh_persisted_approvals();

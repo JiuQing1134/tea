@@ -301,6 +301,7 @@ fn headless_ui_flow() {
             SettingsPage::Prompts,
             SettingsPage::Skills,
             SettingsPage::Plugins,
+            SettingsPage::Mcp,
             SettingsPage::Agents,
             SettingsPage::Host,
             SettingsPage::Trust,
@@ -314,6 +315,7 @@ fn headless_ui_flow() {
         SettingsPage::Prompts,
         SettingsPage::Skills,
         SettingsPage::Plugins,
+        SettingsPage::Mcp,
         SettingsPage::Agents,
         SettingsPage::Host,
         SettingsPage::Trust,
@@ -2770,5 +2772,161 @@ fn working_indicator_paints_in_agents_timeline_and_chat_busy_row() {
     let bubble: Vec<_> = streamed.iter().filter(|d| !idle.iter().any(|b| (b.0 - d.0).length() < 0.5)).copied().collect();
     assert_eq!(bubble.len(), 3, "a reasoning-only streaming bubble shows three pulse dots: streamed={streamed:?} idle={idle:?}");
 
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn mcp_services_page_manual_crud_plugin_rows_market_and_install() {
+    let root = temp_dir("mcp_cfg");
+    let ws = temp_dir("mcp_ws");
+    let cfg = root.join("tea");
+    std::fs::create_dir_all(&cfg).unwrap();
+    // A plugin contributing a read-only MCP server (enabled by default).
+    let plug = cfg.join("plugins").join("plug-one");
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("plugin.json"), r#"{"name":"plug-one","version":"1.0.0","mcp":[{"name":"plug-mcp","command":"plug-cmd","args":["--stdio"]}]}"#)
+        .unwrap();
+
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.cfg_dir = cfg.clone();
+    h.app.root_path = Some(ws.clone());
+    h.app.settings_open = true;
+    h.app.open_mcp_page(&h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.settings_page, SettingsPage::Mcp);
+    assert!(h.app.settings_nav_rects.iter().any(|(p, _)| *p == SettingsPage::Mcp), "Tools nav includes MCP services");
+    assert!(h.app.mcp.installed.iter().any(|r| r.name() == "plug-mcp" && matches!(r.source, crate::app::McpSource::Plugin(_))));
+    assert!(h.app.mcp.action_rects.contains_key("mcp_add"));
+    assert!(h.app.mcp.action_rects.contains_key("mcp_row:plug-mcp"));
+    assert!(!h.app.mcp.action_rects.contains_key("mcp_edit:plug-mcp"), "plugin MCP rows are read-only");
+    assert!(!h.app.mcp.action_rects.contains_key("mcp_delete:plug-mcp"));
+    assert!(h.app.mcp.action_rects.contains_key("mcp_test:plug-mcp"), "plugin MCP rows can be tested");
+
+    // Manual add through the form state + save path (writes mcp_config.toml).
+    h.app.start_add_mcp();
+    {
+        let d = h.app.mcp.form.as_mut().expect("form open");
+        d.name = "demo".into();
+        d.command = "demo-mcp".into();
+        d.args = "--stdio\n--flag value".into();
+        d.env.push(("API_KEY".into(), "secret-value".into()));
+    }
+    h.step(vec![]);
+    assert!(h.app.mcp.action_rects.contains_key("mcp_form_save"));
+    assert!(h.app.save_mcp_draft(), "manual save succeeds");
+    assert!(cfg.join("mcp_config.toml").is_file());
+    let raw = std::fs::read_to_string(cfg.join("mcp_config.toml")).unwrap();
+    assert!(raw.contains("demo-mcp") && raw.contains("API_KEY"), "{raw}");
+    h.step(vec![]);
+    let added = h.app.mcp.installed.iter().find(|r| r.name() == "demo").expect("demo row listed").clone();
+    assert!(added.entry.enabled && added.entry.args == vec!["--stdio", "--flag value"]);
+    assert!(h.app.mcp.action_rects.contains_key("mcp_toggle:demo"));
+    assert!(h.app.mcp.action_rects.contains_key("mcp_edit:demo"));
+    assert!(h.app.mcp.action_rects.contains_key("mcp_delete:demo"));
+
+    // Toggle disabled through the row switch.
+    let toggle = *h.app.mcp.action_rects.get("mcp_toggle:demo").expect("toggle rect");
+    h.click(toggle.center().x, toggle.center().y);
+    h.step(vec![]);
+    assert!(!h.app.mcp.installed.iter().find(|r| r.name() == "demo").unwrap().entry.enabled);
+    let stored = tea_config::mcp_config::load_user_mcp_config(&cfg).unwrap();
+    assert!(!stored.servers.iter().find(|s| s.name == "demo").unwrap().enabled);
+
+    // Edit: change command/args and save.
+    h.app.start_edit_mcp("demo");
+    {
+        let d = h.app.mcp.form.as_mut().expect("edit form");
+        d.command = "demo-mcp-v2".into();
+        d.timeout_ms = "45000".into();
+    }
+    assert!(h.app.save_mcp_draft());
+    let stored = tea_config::mcp_config::load_user_mcp_config(&cfg).unwrap();
+    let edited = stored.servers.iter().find(|s| s.name == "demo").unwrap();
+    assert_eq!(edited.command, "demo-mcp-v2");
+    assert_eq!(edited.timeout_ms, Some(45000));
+    assert_eq!(edited.env.get("API_KEY").map(String::as_str), Some("secret-value"), "edit preserves existing secrets");
+
+    // Delete requires the inline confirm click (no accidental deletion).
+    h.step(vec![]);
+    let del = *h.app.mcp.action_rects.get("mcp_delete:demo").expect("delete rect");
+    h.click(del.center().x, del.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.mcp.confirm_delete.as_deref(), Some("demo"));
+    assert!(h.app.mcp.installed.iter().any(|r| r.name() == "demo"), "not deleted before confirmation");
+    let confirm = *h.app.mcp.action_rects.get("mcp_confirm_delete:demo").expect("confirm delete rect");
+    h.click(confirm.center().x, confirm.center().y);
+    h.step(vec![]);
+    assert!(!h.app.mcp.installed.iter().any(|r| r.name() == "demo"));
+    assert!(!tea_config::mcp_config::load_user_mcp_config(&cfg).unwrap().servers.iter().any(|s| s.name == "demo"));
+
+    // Test button on a row launches the background connection test and stores a failure for an
+    // unknown binary (no server process needs to exist).
+    h.app.start_add_mcp();
+    {
+        let d = h.app.mcp.form.as_mut().unwrap();
+        d.name = "bad".into();
+        d.command = "tea-mcp-binary-that-does-not-exist-xyz".into();
+    }
+    assert!(h.app.save_mcp_draft());
+    h.step(vec![]);
+    let test_rect = *h.app.mcp.action_rects.get("mcp_test:bad").expect("test rect");
+    h.click(test_rect.center().x, test_rect.center().y);
+    assert!(matches!(h.app.mcp.test_results.get("bad"), Some(crate::app::McpTestResult::Running)));
+    assert!(
+        h.wait_for(300, |app| matches!(app.mcp.test_results.get("bad"), Some(crate::app::McpTestResult::Failed(_)))),
+        "connection test finishes with a failure for a missing binary: {:?}",
+        h.app.mcp.test_results.get("bad")
+    );
+
+    // Marketplace tab renders entries and installs via the card's Install button.
+    h.app.mcp.tab = crate::app::McpTab::Market;
+    h.app.mcp.market_ecosystem = "deepseek".into();
+    let market_entry = tea_workspace::mcp_market::McpMarketEntry {
+        id: "deepseek:market-demo".into(),
+        ecosystem: "deepseek".into(),
+        name: "market-demo".into(),
+        title: "Market Demo".into(),
+        description: "A demo entry".into(),
+        source: "test".into(),
+        transport: "stdio".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "@demo/mcp".into()],
+        installable: true,
+        ..Default::default()
+    };
+    h.app.mcp.market.insert("deepseek".into(), crate::app::McpMarketState { entries: vec![market_entry], loaded: true, loading: false, error: None });
+    h.step(vec![]);
+    let install_rect = *h.app.mcp.action_rects.get("mcp_install:deepseek:market-demo").expect("install rect");
+    assert!(install_rect.width() > 10.0 && install_rect.height() > 10.0);
+    // Install via the action method directly if the rect is off-screen in the fixed window;
+    // both paths call the same backend and the rect confirms the control is laid out.
+    let installed_entry = h.app.mcp.market["deepseek"].entries[0].clone();
+    assert!(h.app.install_mcp_market_entry(&installed_entry, false));
+    h.step(vec![]);
+    let stored = tea_config::mcp_config::load_user_mcp_config(&cfg).unwrap();
+    assert!(stored.servers.iter().any(|s| s.name == "market-demo" && s.command == "npx"), "{stored:?}");
+    assert!(h.app.mcp.installed.iter().any(|r| r.name() == "market-demo"));
+
+    // Required-env gating: an entry with a required variable refuses install until provided,
+    // without leaking the value into errors.
+    let mut secret_entry = h.app.mcp.market["deepseek"].entries[0].clone();
+    secret_entry.id = "deepseek:secret-demo".into();
+    secret_entry.name = "secret-demo".into();
+    secret_entry.required_env = vec!["DEMO_TOKEN".into()];
+    secret_entry.env.insert("DEMO_TOKEN".into(), "${DEMO_TOKEN}".into());
+    assert!(!h.app.install_mcp_market_entry(&secret_entry, false));
+    let err = h.app.mcp.market_install_error.get("deepseek:secret-demo").cloned().unwrap_or_default();
+    assert!(err.contains("DEMO_TOKEN") || err.to_lowercase().contains("required") || err.contains("placeholder"), "{err}");
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("DEMO_TOKEN".to_string(), "tok-xyz".to_string());
+    h.app.mcp.market_env.insert("deepseek:secret-demo".into(), env);
+    assert!(h.app.install_mcp_market_entry(&secret_entry, false));
+    assert!(!h.app.mcp.market_install_error.contains_key("deepseek:secret-demo"));
+    let raw = std::fs::read_to_string(cfg.join("mcp_config.toml")).unwrap();
+    assert!(raw.contains("DEMO_TOKEN"), "{raw}");
+    assert!(!format!("{:?}", h.app.mcp.installed).contains("secret-value"), "debug view must not leak env secrets");
+
+    let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&ws);
 }

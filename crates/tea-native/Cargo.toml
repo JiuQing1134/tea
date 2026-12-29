@@ -17,6 +17,7 @@ tea-config = { path = "../tea-config" }
 tea-host = { path = "../tea-host" }
 tea-office = { path = "../tea-office" }
 tea-workspace = { path = "../tea-workspace" }
+tea-mcp = { path = "../tea-mcp" }
 tea-dap = { path = "../tea-dap" }
 tea-agents = { path = "../tea-agents" }
 raw-window-handle = "0.6"

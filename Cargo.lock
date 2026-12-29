@@ -3867,6 +3867,7 @@ dependencies = [
  "tea-config",
  "tea-dap",
  "tea-host",
+ "tea-mcp",
  "tea-office",
  "tea-workspace",
  "tokio",
