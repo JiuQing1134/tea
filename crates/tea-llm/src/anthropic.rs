@@ -359,6 +359,9 @@ pub struct AnthropicProvider {
     /// for Anthropic's own API (`api.anthropic.com`); relays can opt out via
     /// [`AnthropicProvider::with_cache_breakpoints`].
     prompt_cache: bool,
+    /// `CommandCode-Session-Id` value: `Some` only for the Command Code gateway,
+    /// which rejects requests without a stable per-conversation session id.
+    commandcode_session: Option<String>,
     client: reqwest::Client,
 }
 
@@ -377,7 +380,14 @@ impl AnthropicProvider {
             .build()
             .unwrap_or_default();
         let prompt_cache = base_url.contains("api.anthropic.com");
-        Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, client }
+        let commandcode_session = crate::provider::commandcode_session_id_for(&base_url);
+        Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, commandcode_session, client }
+    }
+
+    /// Override the `CommandCode-Session-Id` header value (`None` disables it).
+    pub fn with_commandcode_session(mut self, session: Option<String>) -> Self {
+        self.commandcode_session = session;
+        self
     }
 
     /// Explicitly enable or disable prompt-cache breakpoints.
@@ -418,6 +428,9 @@ impl Provider for AnthropicProvider {
         }
         let mut http = self.client.post(&url);
         http = if self.auth_bearer { http.header("Authorization", format!("Bearer {}", self.api_key)) } else { http.header("x-api-key", &self.api_key) };
+        if let Some(session) = &self.commandcode_session {
+            http = http.header(crate::provider::COMMANDCODE_SESSION_HEADER, session);
+        }
         let send =
             http.header("anthropic-version", "2023-06-01").header("content-type", "application/json").header("accept", "text/event-stream").json(&body).send();
         // Race the HTTP connect/response wait against cancellation so Stop
@@ -931,11 +944,28 @@ mod tests {
 
         let (base, rx) = capture_unauthorized().await;
         let p = AnthropicProvider::new(&base, "tok-relay").with_bearer(true);
-        assert!(p.stream(req, CancellationToken::new()).await.is_err());
+        assert!(p.stream(req.clone(), CancellationToken::new()).await.is_err());
         let head = rx.await.unwrap();
         let lower = head.to_ascii_lowercase();
         assert!(lower.contains("authorization: bearer tok-relay"), "{head}");
         assert!(!lower.contains("x-api-key:"), "{head}");
         assert!(lower.contains("anthropic-version: 2023-06-01"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn commandcode_session_header_is_sent_only_when_configured() {
+        // Command Code gateways reject requests without CommandCode-Session-Id.
+        let (base, rx) = capture_unauthorized().await;
+        let p = AnthropicProvider::new(&base, "tok").with_commandcode_session(Some("tea-session-1".into()));
+        assert!(p.stream(effort_req(None, Some(16)), CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap().to_ascii_lowercase();
+        assert!(head.contains("commandcode-session-id: tea-session-1"), "{head}");
+
+        // Ordinary relays never see the extra header.
+        let (base, rx) = capture_unauthorized().await;
+        let p = AnthropicProvider::new(&base, "tok");
+        assert!(p.stream(effort_req(None, Some(16)), CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap().to_ascii_lowercase();
+        assert!(!head.contains("commandcode-session-id"), "{head}");
     }
 }

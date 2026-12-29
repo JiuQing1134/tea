@@ -197,7 +197,7 @@ pub fn draw_editor_for(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui:
     ui.painter().rect_filled(card, CornerRadius::same(crate::ui::R_XL), pal.surface);
     ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     let body_inner = Rect::from_min_max(pos2(card.left() + 1.0, card.top() + 1.0), pos2(card.right() - 1.0, card.bottom() - 1.0));
-    let mut sa = egui::ScrollArea::both().id_salt(("editor-scroll", &path)).auto_shrink([false, false]);
+    let mut sa = egui::ScrollArea::both().scroll_source(crate::ui::wheel_scroll()).id_salt(("editor-scroll", &path)).auto_shrink([false, false]);
     if let Some(off) = scroll {
         sa = sa.vertical_scroll_offset(off);
     }
@@ -321,7 +321,7 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
     ui.painter().rect_stroke(card, CornerRadius::same(crate::ui::R_XL), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     ui.scope_builder(UiBuilder::new().max_rect(card), |ui| {
         crate::ui::solid_scroll_style(ui);
-        egui::ScrollArea::vertical().id_salt("office-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("office-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(14.0);
             ui.vertical_centered(|ui| {
                 ui.set_max_width((card.width() - 60.0).clamp(320.0, 900.0));
@@ -392,7 +392,7 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
                                 ui.add_space(8.0);
                                 let rows = tbl.as_array().cloned().unwrap_or_default();
                                 // Wide tables scroll horizontally instead of spilling past the card.
-                                egui::ScrollArea::horizontal().id_salt(("docx-table-scroll", ti)).show(ui, |ui| {
+                                egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("docx-table-scroll", ti)).show(ui, |ui| {
                                     egui::Grid::new(("docx-table", ti)).striped(true).show(ui, |ui| {
                                         for (ri, row) in rows.iter().enumerate() {
                                             if let Some(cells) = row.as_array() {
@@ -448,7 +448,7 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
                                     ui.set_width(ui.available_width());
                                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                         ui.label(RichText::new(name).size(13.0).color(pal.text).strong());
-                                        egui::ScrollArea::horizontal().id_salt(("xlsx-h", si)).show(ui, |ui| {
+                                        egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("xlsx-h", si)).show(ui, |ui| {
                                             egui::Grid::new(("xlsx-grid", si)).striped(true).show(ui, |ui| {
                                                 for row in &rows {
                                                     if let Some(cells) = row.as_array() {

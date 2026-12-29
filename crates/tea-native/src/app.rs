@@ -2624,6 +2624,15 @@ impl NativeApp {
         } else if !self.settings.base_url.trim().is_empty() {
             base_url = Some(self.settings.base_url.trim().to_string());
         }
+        // The Command Code gateway requires a stable `CommandCode-Session-Id` header per
+        // conversation (its `/messages` and `/chat/completions` routes answer 400
+        // `session_id_required` otherwise). Key resumed conversations to their session id
+        // and give each new conversation one fresh id for the lifetime of its sidecar.
+        let cc_session = match resume.as_deref().map(str::trim) {
+            Some(sid) if !sid.is_empty() => format!("tea-{sid}"),
+            _ => format!("tea-{}", uuid::Uuid::new_v4().simple()),
+        };
+        envs.push(("TEA_COMMANDCODE_SESSION_ID".into(), cc_session));
         let opts = RpcStartOptions {
             cwd: ws,
             provider: Some(provider_arg),

@@ -309,7 +309,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                     LeftView::Skills => draw_skills(app, ui, ctx),
                     LeftView::Plugins => draw_plugins(app, ui, ctx),
                     view => {
-                        egui::ScrollArea::vertical().id_salt(("left-view", view.key())).max_height(avail).auto_shrink([false, false]).show(
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("left-view", view.key())).max_height(avail).auto_shrink([false, false]).show(
                             ui,
                             |ui| match view {
                                 LeftView::Files => draw_files(app, ui),
@@ -577,7 +577,7 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
     let out = ui
         .scope(|ui| {
             crate::ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll())
                 .id_salt(("skills-list", query.as_str()))
                 .max_height(list_h)
                 .auto_shrink([false, false])
@@ -695,7 +695,7 @@ pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context
     let out = ui
         .scope(|ui| {
             crate::ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll())
                 .id_salt(("plugins-list", query.as_str()))
                 .max_height(list_h)
                 .auto_shrink([false, false])
@@ -1009,7 +1009,7 @@ fn draw_chats(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let mut menu: Option<SessionMenu> = None;
     let mut row_rects: Vec<(String, Rect)> = Vec::new();
     let mut more_rects: Vec<(String, Rect)> = Vec::new();
-    let out = egui::ScrollArea::vertical().id_salt("chats-list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+    let out = egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("chats-list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
         if app.sessions.is_empty() && app.sessions_error.is_none() {
             ui.add(
                 egui::Label::new(

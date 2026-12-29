@@ -260,6 +260,7 @@ fn draw_window(app: &mut NativeApp, ctx: &egui::Context, first_frame: bool) {
         let total = ui.max_rect();
         draw_sheet(app, ui, ctx, page, total, false);
     });
+    crate::selection::finish_frame(ctx);
     // The settings window is fixed-size: no `window_edges` resize bands or BeginResize
     // commands are active here, so dragging its edges can never resize it (or push it
     // off-screen).
@@ -380,7 +381,7 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
         // Solid (space-allocating) scrollbar: the floating default overlays the content and
         // collided with right-aligned controls such as the Repositories button.
         crate::ui::solid_scroll_style(ui);
-        ScrollArea::vertical().id_salt(("settings-scroll", page_title(page))).max_height(h).auto_shrink([false, false]).show(ui, |ui| match page {
+        ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("settings-scroll", page_title(page))).max_height(h).auto_shrink([false, false]).show(ui, |ui| match page {
             SettingsPage::Appearance => appearance(app, ui, ctx),
             SettingsPage::Providers => providers(app, ui, ctx),
             SettingsPage::Prompts => prompts(app, ui, ctx),
@@ -482,7 +483,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
             ("Tea", &[(SettingsPage::About, Icon::Info, "About Tea")]),
         ];
         let avail_h = ui.available_height().max(40.0);
-        egui::ScrollArea::vertical().id_salt("settings-nav-scroll").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("settings-nav-scroll").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
             // Compact preferences-sidebar rhythm: explicit spacing only (no 8 px automatic gaps
             // between rows), so all four groups fit without scrolling in the fixed window.
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1417,7 +1418,7 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 }
             });
         });
-        ScrollArea::vertical().id_salt("fetched-models").max_height(110.0).show(ui, |ui| {
+        ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("fetched-models").max_height(110.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for m in draft.models.clone() {
                     let picked = draft.picked.contains(&m);

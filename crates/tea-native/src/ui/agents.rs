@@ -196,7 +196,7 @@ pub fn draw_sidebar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         textures.push(icon_texture_for(ctx, &mut app.agents, a.provider, &icon_key, &icon_name));
         icons.push((icon_key, icon_name));
     }
-    egui::ScrollArea::vertical().id_salt("agents-list").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("agents-list").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width());
         for ((a, tex), (_, icon_name)) in agents.iter().zip(textures.iter()).zip(icons.iter()) {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::click());
@@ -421,7 +421,7 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             ui.set_width(tl_rect.width());
             ui.set_max_height(tl_rect.height());
             ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical().id_salt(("agent-timeline", selected.as_str())).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("agent-timeline", selected.as_str())).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.set_width(ui.available_width().max(120.0));
                 // approval cards
                 for ap in &approvals {
@@ -639,7 +639,7 @@ fn draw_event(ui: &mut Ui, pal: &crate::theme::Palette, ev: &AgentEvent, key: &s
                         ui.label(egui::RichText::new(format!("· {time}")).size(10.5).color(pal.muted));
                     }
                 });
-                ui.add(egui::Label::new(egui::RichText::new(&ev.text).size(12.8).color(pal.text)).wrap().selectable(true));
+                ui.add(egui::Label::new(egui::RichText::new(&ev.text).size(12.8).color(pal.text)).wrap().selectable(false));
             });
         }
         AgentEventKind::Assistant => {
@@ -662,7 +662,7 @@ fn draw_event(ui: &mut Ui, pal: &crate::theme::Palette, ev: &AgentEvent, key: &s
                 .id_salt(("agent-reasoning", key, idx, ev.id.as_str()))
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&ev.text).monospace().size(11.3).color(pal.text_2)).wrap().selectable(true));
+                    ui.add(egui::Label::new(egui::RichText::new(&ev.text).monospace().size(11.3).color(pal.text_2)).wrap().selectable(false));
                 });
         }
         AgentEventKind::ToolCall => {
@@ -691,7 +691,7 @@ fn draw_event(ui: &mut Ui, pal: &crate::theme::Palette, ev: &AgentEvent, key: &s
                         ui.add(
                             egui::Label::new(egui::RichText::new(tea_agents::util::truncate_chars(&ev.text, 1200)).monospace().size(11.3).color(pal.text_2))
                                 .wrap()
-                                .selectable(true),
+                                .selectable(false),
                         );
                     }
                     if let Some(detail) = ev.detail.as_deref().filter(|d| !d.trim().is_empty()) {
@@ -705,7 +705,7 @@ fn draw_event(ui: &mut Ui, pal: &crate::theme::Palette, ev: &AgentEvent, key: &s
                                         egui::RichText::new(tea_agents::util::truncate_chars(detail, 6000)).monospace().size(11.0).color(pal.text_2),
                                     )
                                     .wrap()
-                                    .selectable(true),
+                                    .selectable(false),
                                 );
                             });
                     }
@@ -729,7 +729,7 @@ fn draw_event(ui: &mut Ui, pal: &crate::theme::Palette, ev: &AgentEvent, key: &s
                             pal.text_2
                         }))
                         .wrap()
-                        .selectable(true),
+                        .selectable(false),
                     );
                 });
         }
@@ -877,7 +877,7 @@ fn draw_new_form(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         ui.scope_builder(UiBuilder::new().max_rect(form).layout(Layout::top_down(Align::Min)), |ui| {
             ui.set_width(form.width());
             ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical().id_salt("agent-new-form").auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("agent-new-form").auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(form.width());
                 ui.label(egui::RichText::new(t("Agent type")).size(12.0).color(pal.text_2).strong());
                 ui.add_space(4.0);

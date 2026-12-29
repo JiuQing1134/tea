@@ -14,7 +14,7 @@
 
 use eframe::egui;
 use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Galley, Grid, Label, Margin, Pos2, Rect, RichText, ScrollArea, Stroke, Ui};
+use eframe::egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Galley, Grid, Label, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -346,19 +346,19 @@ fn span_screen_rect(galley: &Galley, galley_pos: Pos2, range: &Range<usize>) -> 
     out
 }
 
-/// Draw a wrapped, selectable label exactly like `Label::new(job).wrap().selectable(true)`
-/// (same layout, painting and text-selection/copy behaviour), while keeping the laid-out
-/// galley for link hover/click hit testing. A click on a link span is only reported when
-/// egui registers a click (a drag-selection never does); drag selection/copy keeps working.
+/// Draw a wrapped label like `Label::new(job).wrap()` (same layout and painting), while
+/// keeping the laid-out galley for link hover/click hit testing. The label senses clicks
+/// so a plain click opens a link; drag selection is handled globally by `crate::selection`
+/// (a drag never registers as a click).
 fn link_label(ui: &mut Ui, job: LayoutJob, links: &[LinkSpan], ctx: &mut LinkCtx<'_>) {
-    let label = Label::new(job).wrap().selectable(true);
+    let label = Label::new(job).wrap().sense(Sense::click());
     let (galley_pos, galley, response) = label.layout_in_ui(ui);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text()));
 
     if ui.is_rect_visible(response.rect) {
         let response_color = ui.style().visuals.text_color();
         let underline = if response.has_focus() || response.highlighted() { Stroke::new(1.0_f32, response_color) } else { Stroke::NONE };
-        egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, galley_pos, galley.clone(), response_color, underline);
+        ui.painter().add(egui::epaint::TextShape::new(galley_pos, galley.clone(), response_color).with_underline(underline));
     }
 
     if links.is_empty() {
@@ -373,7 +373,7 @@ fn link_label(ui: &mut Ui, job: LayoutJob, links: &[LinkSpan], ctx: &mut LinkCtx
     }
 
     // Hover feedback only while not drag-selecting text over the link.
-    if !response.dragged() {
+    if !ui.input(|i| i.pointer.primary_down()) {
         if let Some(span) = response.hover_pos().and_then(|pointer| hit_link(&galley, links, pointer - galley_pos)) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             let text = format!("{}\n{}", t("Open file"), span.link.display);
@@ -411,7 +411,7 @@ fn heading(ui: &mut Ui, pal: &Palette, level: usize, text: &str, body_size: f32)
         _ => 13.5,
     } * scale;
     let text = text.trim_end_matches('#').trim();
-    ui.add(Label::new(RichText::new(text).size(size).color(pal.text).strong()).wrap().selectable(true));
+    ui.add(Label::new(RichText::new(text).size(size).color(pal.text).strong()).wrap().selectable(false));
     if level <= 2 {
         ui.add_space(4.0);
     } else {
@@ -472,9 +472,9 @@ fn code_block(ui: &mut Ui, pal: &Palette, lang: &str, code: &str, id: &str, body
                 ui.label(RichText::new(lang.trim()).size(11.0 * scale).color(pal.muted));
                 ui.add_space(3.0);
             }
-            ScrollArea::horizontal().id_salt(("markdown-code", id)).auto_shrink([false, true]).show(ui, |ui| {
+            ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("markdown-code", id)).auto_shrink([false, true]).show(ui, |ui| {
                 let job = crate::syntax::highlight(code_language_path(lang), code.trim_end_matches('\n'), &code_font(12.2 * scale), pal);
-                ui.add(Label::new(job).selectable(true));
+                ui.add(Label::new(job).selectable(false));
             });
         });
     ui.add_space(8.0);
@@ -503,13 +503,13 @@ fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str, ctx: &mut L
     }
     let scale = (body_size / BODY_SIZE).clamp(0.8, 1.2);
     let cell_size = 12.2 * scale;
-    ScrollArea::horizontal().id_salt(("markdown-table", id)).auto_shrink([false, true]).show(ui, |ui| {
+    ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("markdown-table", id)).auto_shrink([false, true]).show(ui, |ui| {
         Grid::new(("markdown-grid", id)).striped(true).spacing([18.0, 7.0]).show(ui, |ui| {
             for (row_index, row) in rows.iter().enumerate() {
                 for column in 0..columns {
                     let value = row.get(column).map(String::as_str).unwrap_or("");
                     if row_index == 0 {
-                        ui.add(Label::new(RichText::new(value).size(cell_size).color(pal.text).strong()).selectable(true));
+                        ui.add(Label::new(RichText::new(value).size(cell_size).color(pal.text).strong()).selectable(false));
                     } else {
                         let (mut job, spans) = inline_job_links_sized(value, FontId::proportional(cell_size), pal, ctx.resolver, cell_size * INLINE_CODE_RATIO);
                         job.wrap.max_width = 230.0;

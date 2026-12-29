@@ -398,7 +398,7 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                         ui.set_width(ui.available_width());
                         let preview = if req.preview.is_empty() { t("(no preview)") } else { req.preview.clone() };
                         crate::ui::solid_scroll_style(ui);
-                        egui::ScrollArea::vertical().id_salt("approval-preview").max_height(140.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("approval-preview").max_height(140.0).show(ui, |ui| {
                             ui.add(egui::Label::new(RichText::new(preview).font(FontId::monospace(11.0)).color(pal.text_2)).wrap());
                         });
                     });
@@ -656,7 +656,7 @@ fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         crate::ui::solid_scroll_style(ui);
-                        egui::ScrollArea::both().id_salt(("task-diff-scroll", &task_id)).max_height(h - 150.0).auto_shrink([false, false]).show(ui, |ui| {
+                        egui::ScrollArea::both().scroll_source(crate::ui::wheel_scroll()).id_salt(("task-diff-scroll", &task_id)).max_height(h - 150.0).auto_shrink([false, false]).show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(if diff.is_empty() { t("No changes.") } else { diff.clone() })
@@ -763,7 +763,7 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         crate::ui::solid_scroll_style(ui);
-                        egui::ScrollArea::vertical().id_salt("unsaved-paths").max_height((h - 170.0).max(70.0)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("unsaved-paths").max_height((h - 170.0).max(70.0)).show(ui, |ui| {
                             for path in &paths {
                                 ui.add(egui::Label::new(RichText::new(path).font(FontId::monospace(11.0)).color(pal.text)).wrap());
                             }
@@ -871,7 +871,7 @@ fn draw_catalog_detail(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         crate::ui::solid_scroll_style(ui);
-                        egui::ScrollArea::vertical().id_salt("catalog-content").max_height(300.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("catalog-content").max_height(300.0).show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(if content.is_empty() { crate::ui::truncate(&desc, 600) } else { content })
@@ -996,17 +996,17 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                 crate::ui::solid_scroll_style(ui);
                 match dlg {
                     Dialog::SessionDefaults => {
-                        egui::ScrollArea::vertical().id_salt("dialog-session-defaults").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-session-defaults").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
                             crate::ui::settings::session_defaults(app, ui);
                         });
                     }
                     Dialog::Trust => {
-                        egui::ScrollArea::vertical().id_salt("dialog-trust").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-trust").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
                             crate::ui::settings::trust(app, ui);
                         });
                     }
                     Dialog::HostStatus => {
-                        egui::ScrollArea::vertical().id_salt("dialog-host").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-host").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
                             crate::ui::settings::about(app, ui, ctx);
                         });
                     }
@@ -1018,7 +1018,7 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                             ActivityTab::Events => "events",
                             ActivityTab::Output => "output",
                         };
-                        egui::ScrollArea::vertical().id_salt(("dialog-activity", salt)).max_height(max_h - 110.0).auto_shrink([false, false]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("dialog-activity", salt)).max_height(max_h - 110.0).auto_shrink([false, false]).show(ui, |ui| {
                             draw_activity_body(app, ui, ctx);
                         });
                     }
@@ -1026,7 +1026,7 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                         if !app.sources.loaded && !app.sources.loading {
                             app.load_sources(ctx);
                         }
-                        egui::ScrollArea::vertical().id_salt("dialog-sources").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-sources").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
                             crate::ui::sources::draw(app, ui, ctx);
                         });
                     }

@@ -402,7 +402,7 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 if timeline_state.items.len() >= TIMELINE_VIRTUALIZE_MIN {
                     draw_timeline_virtual(ui, pal_t, timeline_state, &model, textures, &mut link_ctx);
                 } else {
-                    egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         draw_timeline(ui, pal_t, timeline_state, &model, textures, &mut link_ctx);
                     });
@@ -1099,7 +1099,7 @@ fn draw_timeline_virtual(
     let ctx = ui.ctx().clone();
     let lang = crate::i18n::lang().code();
     let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
-    egui::ScrollArea::vertical().id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show_viewport(ui, |ui, viewport| {
+    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let content_left = ui.max_rect().left();
         let content_top = ui.max_rect().top();
@@ -1880,7 +1880,7 @@ fn draw_preview_caption(ui: &mut Ui, pal: &Palette, label: &str, cleaned: &Clean
 fn draw_preview_notes(ui: &mut Ui, pal: &Palette, notes: &[String]) {
     for note in notes {
         ui.add_space(3.0);
-        ui.add(egui::Label::new(RichText::new(note.as_str()).size(10.8).color(pal.muted)).wrap().selectable(true));
+        ui.add(egui::Label::new(RichText::new(note.as_str()).size(10.8).color(pal.muted)).wrap().selectable(false));
     }
 }
 
@@ -1956,14 +1956,14 @@ fn draw_diff_preview(ui: &mut Ui, pal: &Palette, diff: &str, id_salt: Id) {
     ui.add_space(3.0);
     crate::ui::solid_scroll_style(ui);
     let font = FontId::monospace(11.4);
-    egui::ScrollArea::horizontal().id_salt(("tool-diff-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("tool-diff-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for line in diff.split('\n') {
             if line.is_empty() {
                 continue;
             }
             let job = diff_line_job(line, pal, &font);
-            ui.add(egui::Label::new(job).selectable(true));
+            ui.add(egui::Label::new(job).selectable(false));
         }
     });
 }
@@ -1971,9 +1971,9 @@ fn draw_diff_preview(ui: &mut Ui, pal: &Palette, diff: &str, id_salt: Id) {
 fn draw_code_preview(ui: &mut Ui, pal: &Palette, path: &str, code: &str, id_salt: Id) {
     ui.add_space(3.0);
     crate::ui::solid_scroll_style(ui);
-    egui::ScrollArea::horizontal().id_salt(("tool-code-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("tool-code-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
         let job = crate::syntax::highlight(path, code, &FontId::monospace(11.6), pal);
-        ui.add(egui::Label::new(job).selectable(true));
+        ui.add(egui::Label::new(job).selectable(false));
     });
 }
 
@@ -1983,8 +1983,8 @@ fn draw_text_preview(ui: &mut Ui, pal: &Palette, text: &str, id_salt: Id) {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     job.append(text, 0.0, plain_text_format(&FontId::monospace(11.6), pal.text));
-    egui::ScrollArea::horizontal().id_salt(("tool-text-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
-        ui.add(egui::Label::new(job).selectable(true));
+    egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("tool-text-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
+        ui.add(egui::Label::new(job).selectable(false));
     });
 }
 
@@ -2059,7 +2059,7 @@ fn draw_args_summary(ui: &mut Ui, pal: &Palette, brief: &str) {
         let color = if is_path { pal.text } else { pal.text_2 };
         job.append(part, 0.0, plain_text_format(&font, color));
     }
-    ui.add(egui::Label::new(job).wrap().selectable(true));
+    ui.add(egui::Label::new(job).wrap().selectable(false));
 }
 
 /// One collapsible tool card. Header row (chevron + code icon + name + status pill +
@@ -3598,7 +3598,7 @@ fn draw_subagent_popup(app: &mut NativeApp, ui: &mut Ui) {
     let subs = app.state.subagents.clone();
     // Solid scrollbar: the floating one overlaid the status pills at the right of each row.
     crate::ui::solid_scroll_style(ui);
-    egui::ScrollArea::vertical().id_salt("subagent-list").max_height(300.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("subagent-list").max_height(300.0).show(ui, |ui| {
         for s in &subs {
             let (col, bg) = if s.status == "running" {
                 (pal.primary_ink, pal.primary_soft)

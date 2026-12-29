@@ -3871,6 +3871,7 @@ dependencies = [
  "tea-office",
  "tea-workspace",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -20,6 +20,7 @@ mod platform;
 mod pricing;
 mod reasoning;
 mod rpc;
+mod selection;
 mod settings;
 mod sound;
 mod state;

@@ -194,6 +194,49 @@ pub(crate) fn stream_from_receiver(rx: tokio::sync::mpsc::Receiver<Result<Stream
     Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }))
 }
 
+/// Header the Command Code gateway requires on every request (both the
+/// Anthropic-compatible `/messages` and OpenAI-compatible `/chat/completions`
+/// endpoints reject requests without it with HTTP 400 `session_id_required`).
+pub const COMMANDCODE_SESSION_HEADER: &str = "CommandCode-Session-Id";
+
+/// True when `base_url` targets the Command Code gateway (`commandcode.ai` or a
+/// subdomain such as `api.commandcode.ai`).
+pub fn is_commandcode_base_url(base_url: &str) -> bool {
+    let rest = base_url.trim().split_once("://").map(|(_, r)| r).unwrap_or(base_url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "commandcode.ai" || host.ends_with(".commandcode.ai")
+}
+
+/// Stable `CommandCode-Session-Id` value for conversations on the Command Code
+/// gateway: `TEA_COMMANDCODE_SESSION_ID` when the host sets one (the desktop
+/// app passes one per conversation), otherwise a single value generated per
+/// process and reused for every request it makes.
+pub fn commandcode_session_id() -> String {
+    if let Ok(v) = std::env::var("TEA_COMMANDCODE_SESSION_ID") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("tea-{:x}-{:x}", std::process::id(), nanos)
+    })
+    .clone()
+}
+
+/// Session header value for `base_url`, or `None` for providers that don't need it.
+pub fn commandcode_session_id_for(base_url: &str) -> Option<String> {
+    is_commandcode_base_url(base_url).then(commandcode_session_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +273,22 @@ mod tests {
         }
         let err = normalize_reasoning_effort("bad level").unwrap_err();
         assert!(err.contains("invalid reasoning effort `bad level`"), "{err}");
+    }
+
+    #[test]
+    fn commandcode_hosts_need_a_session_header() {
+        assert!(is_commandcode_base_url("https://api.commandcode.ai/provider"));
+        assert!(is_commandcode_base_url("https://api.commandcode.ai/provider/v1"));
+        assert!(is_commandcode_base_url("HTTPS://CommandCode.AI"));
+        assert!(is_commandcode_base_url("https://commandcode.ai:443/provider"));
+        assert!(!is_commandcode_base_url("https://api.anthropic.com"));
+        assert!(!is_commandcode_base_url("https://notcommandcode.ai"));
+        assert!(!is_commandcode_base_url("https://evil.com/api.commandcode.ai"));
+        assert!(!is_commandcode_base_url("http://127.0.0.1:8080"));
+        let id = commandcode_session_id_for("https://api.commandcode.ai/provider").expect("Command Code needs a session id");
+        assert!(!id.trim().is_empty(), "session id must not be empty");
+        assert_eq!(Some(id.clone()), commandcode_session_id_for("https://api.commandcode.ai/provider"), "stable across calls");
+        assert_eq!(None, commandcode_session_id_for("https://api.anthropic.com"));
     }
 
     #[test]

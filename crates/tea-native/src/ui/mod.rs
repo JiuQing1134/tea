@@ -767,6 +767,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                     egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.sidebar)).show(ctx, |ui| {
                         crate::ui::debug::draw(app, ui, ctx);
                     });
+                    crate::selection::finish_frame(ctx);
                     if ctx.input(|i| i.viewport().close_requested()) {
                         closed = true;
                     }
@@ -824,6 +825,15 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     // Click feedback is painted last so it floats above the main window, floating sheets,
     // dialogs, popups and menus (see `paint_click_feedback`).
     paint_click_feedback(ctx, pal);
+    // Global drag text selection: runs after every widget painted its text so it can span
+    // whatever is visible in the active layer.
+    crate::selection::finish_frame(ctx);
+}
+
+/// Scroll source for Tea's scroll areas: mouse wheel and scroll bars only. Dragging the
+/// content with the primary button is reserved for global text selection (`selection`).
+pub fn wheel_scroll() -> egui::containers::scroll_area::ScrollSource {
+    egui::containers::scroll_area::ScrollSource::MOUSE_WHEEL | egui::containers::scroll_area::ScrollSource::SCROLL_BAR
 }
 
 /// Boolean snapshot of the global shortcuts whose key events were consumed this frame

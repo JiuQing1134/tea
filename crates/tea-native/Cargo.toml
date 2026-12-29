@@ -22,6 +22,7 @@ tea-dap = { path = "../tea-dap" }
 tea-agents = { path = "../tea-agents" }
 raw-window-handle = "0.6"
 tokio.workspace = true
+uuid.workspace = true
 # Image attachments: read screenshots/images from the clipboard and encode/decode PNG.
 # Both crates are already in the workspace lock file (egui-winit uses arboard too).
 arboard = "3.7.0"

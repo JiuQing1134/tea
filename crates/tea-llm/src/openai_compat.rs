@@ -338,6 +338,9 @@ fn parse_usage(u: &Value) -> Usage {
 pub struct OpenAiCompatProvider {
     base_url: String,
     api_key: String,
+    /// `CommandCode-Session-Id` value: `Some` only for the Command Code gateway,
+    /// which rejects requests without a stable per-conversation session id.
+    commandcode_session: Option<String>,
     client: reqwest::Client,
 }
 
@@ -357,7 +360,14 @@ impl OpenAiCompatProvider {
             .user_agent(concat!("tea/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { base_url, api_key: api_key.into(), client }
+        let commandcode_session = crate::provider::commandcode_session_id_for(&base_url);
+        Self { base_url, api_key: api_key.into(), commandcode_session, client }
+    }
+
+    /// Override the `CommandCode-Session-Id` header value (`None` disables it).
+    pub fn with_commandcode_session(mut self, session: Option<String>) -> Self {
+        self.commandcode_session = session;
+        self
     }
 
     pub fn from_env() -> Self {
@@ -380,14 +390,11 @@ impl Provider for OpenAiCompatProvider {
         // Race the HTTP connect/response wait against cancellation so Stop
         // takes effect immediately instead of waiting for the response or the
         // client timeout.
-        let send = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .json(&body)
-            .send();
+        let mut http = self.client.post(&url).bearer_auth(&self.api_key).header("content-type", "application/json").header("accept", "text/event-stream");
+        if let Some(session) = &self.commandcode_session {
+            http = http.header(crate::provider::COMMANDCODE_SESSION_HEADER, session);
+        }
+        let send = http.json(&body).send();
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(crate::cancelled_error()),
@@ -778,5 +785,53 @@ mod tests {
         assert!(p.capabilities("deepseek-chat").reasoning_replay);
         assert_eq!(p.capabilities("deepseek-chat").context_window, Some(128_000));
         assert!(!p.capabilities("gpt-4o").reasoning_replay);
+    }
+
+    #[tokio::test]
+    async fn commandcode_session_header_is_sent_only_when_configured() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn capture() -> (String, tokio::sync::oneshot::Receiver<String>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let mut head = String::new();
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    head.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if head.contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno").await;
+                let _ = tx.send(head);
+            });
+            (format!("http://{addr}"), rx)
+        }
+        let req = || ModelRequest {
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_output_tokens: Some(16),
+            temperature: None,
+            reasoning_effort: None,
+        };
+
+        let (base, rx) = capture().await;
+        let p = OpenAiCompatProvider::new(&base, "tok").with_commandcode_session(Some("tea-session-1".into()));
+        assert!(p.stream(req(), tokio_util::sync::CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap().to_ascii_lowercase();
+        assert!(head.contains("commandcode-session-id: tea-session-1"), "{head}");
+
+        let (base, rx) = capture().await;
+        let p = OpenAiCompatProvider::new(&base, "tok");
+        assert!(p.stream(req(), tokio_util::sync::CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap().to_ascii_lowercase();
+        assert!(!head.contains("commandcode-session-id"), "{head}");
     }
 }

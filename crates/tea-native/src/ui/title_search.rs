@@ -137,7 +137,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: 
                 // Solid scrollbar gutter: the floating bar used to overlay the right-aligned
                 // path/line labels of the result rows.
                 crate::ui::solid_scroll_style(ui);
-                let out = egui::ScrollArea::vertical().id_salt("title-search-scroll").max_height(MAX_DROPDOWN_H).auto_shrink([false, true]).show(ui, |ui| {
+                let out = egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("title-search-scroll").max_height(MAX_DROPDOWN_H).auto_shrink([false, true]).show(ui, |ui| {
                     let mut idx = 0usize;
                     // 1) Files
                     if matches!(scope, SearchScope::All | SearchScope::Files) && !files.is_empty() {
