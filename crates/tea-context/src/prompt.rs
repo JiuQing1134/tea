@@ -378,7 +378,8 @@ pub fn default_home_dir() -> Option<PathBuf> {
 /// deleting the original files owned by Claude Code / Codex / DeepSeek Harness
 /// or by a project directory.
 ///
-/// Persisted in `<config_dir>/hidden.json`:
+/// Persisted in `<config_dir>/hidden_config.json` (legacy `hidden.json` is read
+/// and migrated on load):
 /// `{ "version": 1, "skills": [HiddenEntry], "plugins": [HiddenEntry] }`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HiddenEntry {
@@ -411,9 +412,19 @@ pub struct HiddenRegistry {
 
 static HIDDEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `<config_dir>/hidden.json` — registry of entries removed from Tea's UI.
+/// Canonical hidden registry file name: `<config_dir>/hidden_config.json`.
+pub const HIDDEN_CONFIG_FILE: &str = "hidden_config.json";
+/// Legacy hidden registry file name: `<config_dir>/hidden.json`.
+pub const LEGACY_HIDDEN_CONFIG_FILE: &str = "hidden.json";
+
+/// `<config_dir>/hidden_config.json` — registry of entries removed from Tea's
+/// UI (legacy `hidden.json` is read and migrated on load).
 pub fn hidden_registry_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("hidden.json")
+    config_dir.join(HIDDEN_CONFIG_FILE)
+}
+
+fn legacy_hidden_registry_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(LEGACY_HIDDEN_CONFIG_FILE)
 }
 
 fn normalize_identity_path(path: &str) -> String {
@@ -471,9 +482,26 @@ pub fn hidden_contains(hidden: &[HiddenEntry], probe: &HiddenEntry) -> bool {
     hidden.iter().any(|h| hidden_entry_matches(h, probe))
 }
 
-/// Read `<config_dir>/hidden.json` (missing / malformed file = empty registry).
+/// Read `<config_dir>/hidden_config.json` (missing / malformed file = empty
+/// registry). When the new file is missing but the legacy `hidden.json` exists,
+/// the legacy registry is read and copied to the new name (best effort, legacy
+/// kept). If both exist the new file wins.
 pub fn load_hidden(config_dir: &Path) -> HiddenRegistry {
-    std::fs::read_to_string(hidden_registry_path(config_dir)).ok().and_then(|s| serde_json::from_str::<HiddenRegistry>(&s).ok()).unwrap_or_default()
+    let path = hidden_registry_path(config_dir);
+    let legacy = legacy_hidden_registry_path(config_dir);
+    let (raw, from_legacy) = match std::fs::read_to_string(&path) {
+        Ok(raw) => (Some(raw), false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::read_to_string(&legacy) {
+            Ok(raw) => (Some(raw), true),
+            Err(_) => (None, false),
+        },
+        Err(_) => (None, false),
+    };
+    let parsed = raw.and_then(|s| serde_json::from_str::<HiddenRegistry>(&s).ok());
+    if from_legacy && parsed.is_some() {
+        let _ = tea_config::migrate_config_file(config_dir, HIDDEN_CONFIG_FILE, LEGACY_HIDDEN_CONFIG_FILE);
+    }
+    parsed.unwrap_or_default()
 }
 
 fn save_hidden(config_dir: &Path, reg: &HiddenRegistry) -> Result<(), String> {
@@ -482,8 +510,9 @@ fn save_hidden(config_dir: &Path, reg: &HiddenRegistry) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(reg).map_err(|e| format!("serialize hidden registry: {e}"))?;
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or(HIDDEN_CONFIG_FILE);
     let tmp = path.with_file_name(format!(
-        ".hidden.json.tmp-{}-{}",
+        ".{stem}.tmp-{}-{}",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
@@ -520,7 +549,7 @@ pub fn hide_plugin(config_dir: &Path, entry: &HiddenEntry) -> Result<(), String>
 }
 
 fn clear_hidden<F: Fn(&HiddenEntry) -> bool>(config_dir: &Path, skill: bool, predicate: F) -> Result<bool, String> {
-    if !hidden_registry_path(config_dir).is_file() {
+    if !hidden_registry_path(config_dir).is_file() && !legacy_hidden_registry_path(config_dir).is_file() {
         return Ok(false);
     }
     let _guard = HIDDEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -778,8 +807,8 @@ fn claude_installed_plugin_dirs(home: &Path) -> Vec<(String, PathBuf)> {
 /// machine (user roots, project roots for the other agents, and installed
 /// plugins from those agents). Order: Claude Code first, then Codex, then
 /// DeepSeek; duplicate names keep the first. Skills hidden in
-/// `<config_dir>/hidden.json` are skipped (yielding the next same-named skill
-/// from another ecosystem/origin, if any).
+/// `<config_dir>/hidden_config.json` are skipped (yielding the next same-named
+/// skill from another ecosystem/origin, if any).
 pub fn discover_external_skills(cwd: &Path, home: &Path) -> Vec<ExternalSkill> {
     discover_external_skills_in(cwd, home, &skills_config_dir())
 }
@@ -1134,6 +1163,59 @@ mod tests {
         assert!(clear_hidden_skill(&cfg, "plug-hide").unwrap());
         assert!(names(discover_skills_in(&cwd, &cfg)).contains(&"plug-hide".to_string()));
         assert_eq!(load_hidden(&cfg).skills.len(), 3, "project + project + external remain");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_hidden_json_is_read_migrated_and_new_file_wins() {
+        let root = tmp("hidden_migration");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let legacy = cfg.join(LEGACY_HIDDEN_CONFIG_FILE);
+        let legacy_body = r#"{"version":1,"skills":[{"name":"old-skill","ecosystem":"claude","origin":"~/.claude/skills","scope":"external"}],"plugins":[]}"#;
+        std::fs::write(&legacy, legacy_body).unwrap();
+
+        // Legacy-only: registry loads and is copied to hidden_config.json.
+        let reg = load_hidden(&cfg);
+        assert_eq!(reg.skills.len(), 1);
+        assert_eq!(reg.skills[0].name, "old-skill");
+        assert!(hidden_registry_path(&cfg).is_file());
+        assert_eq!(hidden_registry_path(&cfg).file_name().and_then(|s| s.to_str()), Some("hidden_config.json"));
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body, "legacy file kept untouched");
+        assert_eq!(std::fs::read_to_string(hidden_registry_path(&cfg)).unwrap(), legacy_body);
+
+        // Clearing a hidden mark loaded from the legacy file removes the entry
+        // and writes only the new file.
+        assert!(clear_hidden_skill(&cfg, "old-skill").unwrap());
+        assert!(load_hidden(&cfg).skills.is_empty());
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body, "legacy file is never rewritten");
+
+        // Both exist: the new file wins.
+        std::fs::write(&legacy, r#"{"version":1,"skills":[{"name":"legacy-skill","ecosystem":"claude","origin":"o","scope":"external"}],"plugins":[]}"#)
+            .unwrap();
+        std::fs::write(
+            hidden_registry_path(&cfg),
+            r#"{"version":1,"skills":[{"name":"new-skill","ecosystem":"claude","origin":"o","scope":"external"}],"plugins":[]}"#,
+        )
+        .unwrap();
+        let reg = load_hidden(&cfg);
+        let names: Vec<&str> = reg.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["new-skill"], "hidden_config.json wins over legacy hidden.json");
+
+        // A legacy-only registry cleared without a prior load_hidden() still works.
+        let cfg2 = root.join("cfg2");
+        std::fs::create_dir_all(&cfg2).unwrap();
+        std::fs::write(cfg2.join(LEGACY_HIDDEN_CONFIG_FILE), legacy_body).unwrap();
+        assert!(clear_hidden_skill(&cfg2, "old-skill").unwrap());
+        assert!(load_hidden(&cfg2).skills.is_empty());
+        assert!(hidden_registry_path(&cfg2).is_file());
+
+        // Corrupt legacy with no new file yields an empty registry and is not copied.
+        let cfg3 = root.join("cfg3");
+        std::fs::create_dir_all(&cfg3).unwrap();
+        std::fs::write(cfg3.join(LEGACY_HIDDEN_CONFIG_FILE), "{broken").unwrap();
+        assert_eq!(load_hidden(&cfg3), HiddenRegistry::default());
+        assert!(!hidden_registry_path(&cfg3).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

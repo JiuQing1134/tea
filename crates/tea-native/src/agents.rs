@@ -90,6 +90,8 @@ pub struct AgentsState {
     pub approvals: Vec<PendingApproval>,
     pub directives: Vec<(String, Directive)>,
     pub warnings: Vec<String>,
+    /// File-level overlaps / merge risks reported by the hub coordinator.
+    pub conflicts: Vec<tea_agents::types::ConflictInfo>,
     pub timelines: HashMap<String, AgentTimeline>,
     pub selected: Option<String>,
     pub filter: AgentFilter,
@@ -118,6 +120,7 @@ pub struct AgentsState {
     pub directive_submit_rect: Option<egui::Rect>,
     pub approve_rects: Vec<(String, String, egui::Rect)>,
     pub provider_tab_rects: Vec<(Provider, egui::Rect)>,
+    pub resume_rect: Option<egui::Rect>,
 }
 
 impl Default for AgentsState {
@@ -133,6 +136,7 @@ impl AgentsState {
             approvals: Vec::new(),
             directives: Vec::new(),
             warnings: Vec::new(),
+            conflicts: Vec::new(),
             timelines: HashMap::new(),
             selected: None,
             filter: AgentFilter::All,
@@ -159,6 +163,7 @@ impl AgentsState {
             directive_submit_rect: None,
             approve_rects: Vec::new(),
             provider_tab_rects: Vec::new(),
+            resume_rect: None,
         }
     }
 
@@ -200,6 +205,7 @@ impl AgentsState {
         self.directive_submit_rect = None;
         self.approve_rects.clear();
         self.provider_tab_rects.clear();
+        self.resume_rect = None;
     }
 
     pub fn clear_sidebar_rects(&mut self) {
@@ -525,6 +531,14 @@ impl NativeApp {
         self.agents.directive_open = false;
     }
 
+    pub fn resume_selected_agent(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.agents.selected.clone() else { return };
+        if key == NEW_AGENT_KEY {
+            return;
+        }
+        self.agent_cmd(HubCommand::ResumeAgent { key }, ctx);
+    }
+
     pub fn answer_agent_approval(&mut self, key: &str, request_id: &str, decision: &str, ctx: &egui::Context) {
         self.agent_cmd(HubCommand::AnswerApproval { key: key.to_string(), request_id: request_id.to_string(), decision: decision.to_string() }, ctx);
     }
@@ -536,6 +550,7 @@ impl NativeApp {
                 self.agents.approvals = snap.approvals;
                 self.agents.directives = snap.directives;
                 self.agents.warnings = snap.warnings;
+                self.agents.conflicts = snap.conflicts;
             }
             AgentMsg::Timeline(tl) => {
                 self.agents.timelines.insert(tl.key.clone(), tl);

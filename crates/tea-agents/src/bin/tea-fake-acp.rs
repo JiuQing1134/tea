@@ -37,6 +37,8 @@
 //!                                   lines and no prompt response); `exit` exits with code 3
 //!                                   right after the startup notice.
 //! A `--fail <stage>` / `--fail=<stage>` argument is equivalent to TEA_FAKE_ACP_FAIL.
+//! `TEA_FAKE_ACP_MCP_CAPTURE=<file>` appends one JSON line per `session/new` /
+//! `session/load` with the received `mcpServers` array (and rejects non-array values).
 //!
 //! `session/load` accepts any session id (creating it in memory if unseen) and replays its
 //! stored assistant messages as `agent_message_chunk` notifications before answering `{}`,
@@ -128,6 +130,38 @@ fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
 }
 
+/// Validate the ACP `mcpServers` param when present (schema expects an array).
+fn validate_mcp_servers(params: &Value) -> Result<(), String> {
+    match params.get("mcpServers") {
+        None => Ok(()),
+        Some(Value::Array(_)) => Ok(()),
+        Some(_) => Err("mcpServers must be an array".into()),
+    }
+}
+
+/// When `TEA_FAKE_ACP_MCP_CAPTURE=<file>` is set, append one JSON line per
+/// `session/new` / `session/load` recording the received `mcpServers` so tests
+/// can assert session-scoped harness injection reaches the agent.
+fn capture_mcp_servers(method: &str, session_id: Option<&str>, params: &Value) {
+    let Ok(path) = std::env::var("TEA_FAKE_ACP_MCP_CAPTURE") else { return };
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return;
+    }
+    let record = json!({
+        "method": method,
+        "sessionId": session_id,
+        "cwd": params.get("cwd").cloned().unwrap_or(Value::Null),
+        "mcpServers": params.get("mcpServers").cloned().unwrap_or(Value::Null),
+    });
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", record);
+    }
+}
+
 fn parse_fail() -> Option<String> {
     let mut fail = env_string("TEA_FAKE_ACP_FAIL");
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -211,9 +245,14 @@ impl Fake {
                     self.send_error(id, -32603, "fake failure: session/new (fail=new)");
                     return;
                 }
+                if let Err(msg) = validate_mcp_servers(params) {
+                    self.send_error(id, -32602, &format!("session/new: {msg}"));
+                    return;
+                }
                 let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
                 self.next_session += 1;
                 let session_id = format!("fake-session-{}", self.next_session);
+                capture_mcp_servers("session/new", Some(&session_id), params);
                 self.sessions.insert(session_id.clone(), SessionState { cwd, history: Vec::new(), turns: 0 });
                 self.send_result(id, json!({"sessionId": session_id}));
             }
@@ -226,6 +265,11 @@ impl Fake {
                     self.send_error(id, -32602, "session/load: missing sessionId");
                     return;
                 };
+                if let Err(msg) = validate_mcp_servers(params) {
+                    self.send_error(id, -32602, &format!("session/load: {msg}"));
+                    return;
+                }
+                capture_mcp_servers("session/load", Some(&session_id), params);
                 let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
                 let history = self.session_mut(&session_id, &cwd).history.clone();
                 for text in history {

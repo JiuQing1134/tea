@@ -247,7 +247,19 @@
     "Usage & runtime": "用量与运行",
     "About Tea": "关于 Tea",
     "Provider balance and usage, sidecar host and the current session": "服务商用量与余额、sidecar 宿主与当前会话",
-    "App version, configuration directory and sidecar binary": "应用版本、配置目录与 sidecar 二进制"
+    "App version, configuration directory and sidecar binary": "应用版本、配置目录与 sidecar 二进制",
+    "Racking my brain…": "正在绞尽脑汁…",
+    "Brain cells at full throttle…": "脑细胞全速运转中…",
+    "Cooking up something big…": "正在憋大招…",
+    "Wrestling with bugs…": "正在和 bug 斗智斗勇…",
+    "Waiting for a lightbulb moment…": "正在等灵光一闪…",
+    "Busy as a bee…": "正在疯狂搬砖…",
+    "Don't rush me — sprinting…": "别催，正在飞奔…",
+    "Running on caffeine…": "咖啡因驱动中…",
+    "Hunting high and low for answers…": "正在翻箱倒柜找答案…",
+    "The CPU is getting toasty…": "处理器有点烫…",
+    "Thinking cap is on…": "正在开动小脑筋…",
+    "Brewing a good idea…": "正在酝酿好点子…"
   },
   "ja": {
     "No taint flag is set.": "taint フラグは設定されていません。",
@@ -497,7 +509,19 @@
     "Usage & runtime": "使用量と実行",
     "About Tea": "Tea について",
     "Provider balance and usage, sidecar host and the current session": "プロバイダーの残高・使用量、sidecar ホスト、現在のセッション",
-    "App version, configuration directory and sidecar binary": "アプリのバージョン、設定ディレクトリ、sidecar バイナリ"
+    "App version, configuration directory and sidecar binary": "アプリのバージョン、設定ディレクトリ、sidecar バイナリ",
+    "Racking my brain…": "脳みそを絞って考え中…",
+    "Brain cells at full throttle…": "脳細胞がフル稼働中…",
+    "Cooking up something big…": "奥の手を準備中…",
+    "Wrestling with bugs…": "バグと真剣勝負中…",
+    "Waiting for a lightbulb moment…": "ひらめきを待機中…",
+    "Busy as a bee…": "せっせと作業中…",
+    "Don't rush me — sprinting…": "急かさないで、全力疾走中…",
+    "Running on caffeine…": "カフェインで稼働中…",
+    "Hunting high and low for answers…": "あちこち答えを捜索中…",
+    "The CPU is getting toasty…": "CPUがちょっと熱い…",
+    "Thinking cap is on…": "頭をひねって考え中…",
+    "Brewing a good idea…": "いいアイデアを熟成中…"
   },
   "ko": {
     "No taint flag is set.": "taint 플래그가 설정되어 있지 않습니다.",
@@ -747,7 +771,19 @@
     "Usage & runtime": "사용량 및 실행",
     "About Tea": "Tea 정보",
     "Provider balance and usage, sidecar host and the current session": "제공자 잔액 및 사용량, sidecar 호스트, 현재 세션",
-    "App version, configuration directory and sidecar binary": "앱 버전, 설정 디렉터리, sidecar 실행 파일"
+    "App version, configuration directory and sidecar binary": "앱 버전, 설정 디렉터리, sidecar 실행 파일",
+    "Racking my brain…": "머리 굴리는 중…",
+    "Brain cells at full throttle…": "뇌세포 전속력 가동 중…",
+    "Cooking up something big…": "대박 한 방 준비 중…",
+    "Wrestling with bugs…": "버그와 한판 승부 중…",
+    "Waiting for a lightbulb moment…": "번쩍이는 아이디어 대기 중…",
+    "Busy as a bee…": "부지런히 작업 중…",
+    "Don't rush me — sprinting…": "재촉하지 마세요, 전력 질주 중…",
+    "Running on caffeine…": "카페인으로 돌아가는 중…",
+    "Hunting high and low for answers…": "이리저리 답을 찾는 중…",
+    "The CPU is getting toasty…": "CPU가 살짝 뜨거워요…",
+    "Thinking cap is on…": "꼼꼼히 생각하는 중…",
+    "Brewing a good idea…": "좋은 아이디어 숙성 중…"
   },
   "ru": {
     "No taint flag is set.": "Флаг taint не установлен.",
@@ -997,7 +1033,19 @@
     "Usage & runtime": "Использование и среда выполнения",
     "About Tea": "О Tea",
     "Provider balance and usage, sidecar host and the current session": "Баланс и использование провайдера, хост sidecar и текущая сессия",
-    "App version, configuration directory and sidecar binary": "Версия приложения, каталог конфигурации и бинарник sidecar"
+    "App version, configuration directory and sidecar binary": "Версия приложения, каталог конфигурации и бинарник sidecar",
+    "Racking my brain…": "Напрягаю извилины…",
+    "Brain cells at full throttle…": "Нейроны на полной скорости…",
+    "Cooking up something big…": "Готовлю кое-что мощное…",
+    "Wrestling with bugs…": "Сражаюсь с багами…",
+    "Waiting for a lightbulb moment…": "Ловлю озарение…",
+    "Busy as a bee…": "Пыхчу как пчёлка…",
+    "Don't rush me — sprinting…": "Не торопите — я уже лечу…",
+    "Running on caffeine…": "Работаю на кофеине…",
+    "Hunting high and low for answers…": "Роюсь в поисках ответа…",
+    "The CPU is getting toasty…": "Процессор слегка греется…",
+    "Thinking cap is on…": "Шевелю мозгами…",
+    "Brewing a good idea…": "Вынашиваю классную идею…"
   },
   "fr": {
     "No taint flag is set.": "Aucun indicateur taint n’est défini.",
@@ -1247,7 +1295,19 @@
     "Usage & runtime": "Utilisation et exécution",
     "About Tea": "À propos de Tea",
     "Provider balance and usage, sidecar host and the current session": "Solde et utilisation du fournisseur, hôte sidecar et session en cours",
-    "App version, configuration directory and sidecar binary": "Version de l’application, dossier de configuration et binaire sidecar"
+    "App version, configuration directory and sidecar binary": "Version de l’application, dossier de configuration et binaire sidecar",
+    "Racking my brain…": "Je me creuse les méninges…",
+    "Brain cells at full throttle…": "Neurones à plein régime…",
+    "Cooking up something big…": "Je prépare un gros coup…",
+    "Wrestling with bugs…": "Je lutte contre les bugs…",
+    "Waiting for a lightbulb moment…": "J’attends l’étincelle d’inspiration…",
+    "Busy as a bee…": "Je bosse comme une abeille…",
+    "Don't rush me — sprinting…": "Ne pressez pas, je fonce…",
+    "Running on caffeine…": "Je carbure à la caféine…",
+    "Hunting high and low for answers…": "Je fouille partout pour trouver la réponse…",
+    "The CPU is getting toasty…": "Le processeur chauffe un peu…",
+    "Thinking cap is on…": "Je mets mon bonnet de réflexion…",
+    "Brewing a good idea…": "Une bonne idée mijote…"
   },
   "de": {
     "No taint flag is set.": "Kein taint-Flag ist gesetzt.",
@@ -1497,6 +1557,18 @@
     "Usage & runtime": "Nutzung & Laufzeit",
     "About Tea": "Über Tea",
     "Provider balance and usage, sidecar host and the current session": "Guthaben und Nutzung des Anbieters, Sidecar-Host und aktuelle Sitzung",
-    "App version, configuration directory and sidecar binary": "App-Version, Konfigurationsverzeichnis und Sidecar-Binary"
+    "App version, configuration directory and sidecar binary": "App-Version, Konfigurationsverzeichnis und Sidecar-Binary",
+    "Racking my brain…": "Ich zermartere mir das Gehirn…",
+    "Brain cells at full throttle…": "Gehirnzellen auf Hochtouren…",
+    "Cooking up something big…": "Ich braue etwas Großes zusammen…",
+    "Wrestling with bugs…": "Ich ringe mit den Bugs…",
+    "Waiting for a lightbulb moment…": "Warte auf den Geistesblitz…",
+    "Busy as a bee…": "Fleißig wie ein Bienchen…",
+    "Don't rush me — sprinting…": "Nicht hetzen, ich renne schon…",
+    "Running on caffeine…": "Läuft auf Koffein…",
+    "Hunting high and low for answers…": "Suche überall nach der Antwort…",
+    "The CPU is getting toasty…": "Die CPU wird ganz schön warm…",
+    "Thinking cap is on…": "Denkmütze ist aufgesetzt…",
+    "Brewing a good idea…": "Eine gute Idee reift heran…"
   }
 }

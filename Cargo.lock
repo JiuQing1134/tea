@@ -3691,6 +3691,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tea-config",
+ "tea-context",
+ "tea-workspace",
 ]
 
 [[package]]

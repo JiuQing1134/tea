@@ -116,7 +116,7 @@ fn scoped_counts(scope: &str, skills: usize, plugins: usize) -> (usize, usize) {
 }
 
 /// Serializes registry mutations (`add_sources` / `remove_source` / `refresh_source`) so
-/// concurrent batch workers never lose a `sources.json` update.
+/// concurrent batch workers never lose a `sources_config.json` update.
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 /// Remote repositories fetched at once during a batch connect.
 const MAX_PARALLEL_FETCH: usize = 4;
@@ -298,8 +298,17 @@ fn remote_meta_path(config_dir: &Path, scope: &str, id: &str) -> PathBuf {
     remote_meta_root(config_dir).join(scope).join(format!("{id}.json"))
 }
 
+/// Canonical sources registry file name (`<config dir>/sources_config.json`).
+const SOURCES_CONFIG_FILE: &str = "sources_config.json";
+/// Legacy sources registry file name (`<config dir>/sources.json`).
+const LEGACY_SOURCES_CONFIG_FILE: &str = "sources.json";
+
 fn registry_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("sources.json")
+    config_dir.join(SOURCES_CONFIG_FILE)
+}
+
+fn legacy_registry_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(LEGACY_SOURCES_CONFIG_FILE)
 }
 
 fn now_secs() -> u64 {
@@ -310,14 +319,32 @@ fn now_secs() -> u64 {
 /// records migrated in memory (persisted on the next registry write).
 /// Remote records overlay the counts from their small metadata cache when
 /// available, so lists reflect the last browse / refresh.
+///
+/// Reads `<config dir>/sources_config.json`; when that file is missing the
+/// legacy `<config dir>/sources.json` is read and copied to the new name (best
+/// effort, legacy kept). If both exist the new file wins.
 pub fn list_sources(config_dir: &Path) -> Vec<SourceRecord> {
-    let Ok(raw) = std::fs::read_to_string(registry_path(config_dir)) else {
+    let path = registry_path(config_dir);
+    let legacy = legacy_registry_path(config_dir);
+    let (read_path, from_legacy) = if path.is_file() {
+        (path.clone(), false)
+    } else if legacy.is_file() {
+        (legacy.clone(), true)
+    } else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(&read_path) else {
         return Vec::new();
     };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else {
         return Vec::new();
     };
     let parsed: Vec<SourceRecord> = v.get("sources").cloned().and_then(|s| serde_json::from_value(s).ok()).unwrap_or_default();
+    if from_legacy {
+        // Best-effort copy of the valid legacy registry to the new file name;
+        // the legacy file is kept untouched.
+        let _ = tea_config::migrate_config_file(config_dir, SOURCES_CONFIG_FILE, LEGACY_SOURCES_CONFIG_FILE);
+    }
     let mut out: Vec<SourceRecord> = parsed.into_iter().map(normalize_record).collect();
     for rec in &mut out {
         if rec.remote {
@@ -5200,6 +5227,59 @@ mod tests {
         assert!(cat.warnings.iter().any(|w| w.contains("showing cached metadata")), "{:?}", cat.warnings);
         // Explicit refresh reports the failure instead of silently using the stale cache.
         assert!(refresh_source_scoped(&cfg, "skills", &rec.id).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_sources_json_is_read_migrated_and_new_file_wins() {
+        let base = tmp("sources_migration");
+        let cfg = base.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let legacy = legacy_registry_path(&cfg);
+        let legacy_body = serde_json::to_string_pretty(&json!({
+            "sources": [
+                {"id": "legacy-one", "name": "Legacy One", "url": "https://github.com/example/one", "path": "", "kind": "skills", "ecosystem": "codex", "added_at": 1, "updated_at": 1, "skills": 1, "plugins": 0, "remote": true, "scope": "skills"}
+            ]
+        }))
+        .unwrap();
+        write(&legacy, &legacy_body);
+
+        // Legacy-only: sources load and are copied to sources_config.json.
+        let listed = list_sources(&cfg);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].id, "legacy-one");
+        let new_path = registry_path(&cfg);
+        assert_eq!(new_path.file_name().and_then(|f| f.to_str()), Some("sources_config.json"));
+        assert!(new_path.is_file(), "legacy sources.json migrated to sources_config.json");
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body, "legacy file kept untouched");
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), legacy_body);
+
+        // Writes go to the new file; the legacy file is left alone.
+        let added = add_source_scoped(&cfg, "https://github.com/example/two", None, "skills").unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&new_path).unwrap()).unwrap();
+        assert!(saved["sources"].as_array().unwrap().iter().any(|s| s["id"] == added.id.as_str()));
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body);
+
+        // Both exist: the new file wins (legacy-only record is not resurrected).
+        write(
+            &legacy,
+            &serde_json::to_string_pretty(&json!({
+                "sources": [
+                    {"id": "legacy-two", "name": "Legacy Two", "url": "https://github.com/example/two2", "path": "", "kind": "skills", "ecosystem": "codex", "added_at": 1, "updated_at": 1, "skills": 0, "plugins": 0, "remote": true, "scope": "skills"}
+                ]
+            }))
+            .unwrap(),
+        );
+        let listed = list_sources(&cfg);
+        assert!(listed.iter().any(|s| s.id == "legacy-one"), "{listed:?}");
+        assert!(listed.iter().all(|s| s.id != "legacy-two"), "sources_config.json wins over legacy sources.json");
+
+        // Corrupt legacy with no new file: ignored and not copied.
+        let cfg2 = base.join("cfg2");
+        std::fs::create_dir_all(&cfg2).unwrap();
+        write(&legacy_registry_path(&cfg2), "{broken");
+        assert!(list_sources(&cfg2).is_empty());
+        assert!(!registry_path(&cfg2).exists(), "corrupt legacy registry is not copied");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -60,7 +60,7 @@ pub fn build_policy_rules(cwd: &std::path::Path, config_dir: &std::path::Path, e
     rules
 }
 
-/// Persists `AllowAlways` approvals to `<config dir>/approvals.toml`.
+/// Persists `AllowAlways` approvals to `<config dir>/approvals_config.toml`.
 pub struct FileGrantSink {
     pub config_dir: PathBuf,
     pub workspace: PathBuf,
@@ -253,6 +253,7 @@ pub(crate) fn plugin_wiring(config_dir: &std::path::Path) -> PluginWiring {
             command,
             args: entry.args,
             url,
+            headers: Default::default(),
             oauth,
             timeout_ms: entry.timeout_ms,
             allow_tools: entry.allow_tools,
@@ -281,38 +282,44 @@ pub(crate) fn hook_specs(eff: &tea_config::EffectiveConfig) -> Vec<tea_core::Hoo
     hook_specs_in(eff, &tea_config::default_config_dir())
 }
 
+fn server_entry_to_mcp_config(s: &tea_config::McpServerEntry) -> tea_mcp::McpServerConfig {
+    tea_mcp::McpServerConfig {
+        name: s.name.clone(),
+        command: s.command.clone(),
+        args: s.args.clone(),
+        url: s.url.clone(),
+        headers: s.headers.clone(),
+        oauth: s.oauth.clone().map(|o| tea_mcp::McpOAuthConfig {
+            authorization_server: o.authorization_server,
+            client_id: o.client_id,
+            client_secret: o.client_secret,
+            client_secret_env: o.client_secret_env,
+            scopes: o.scopes,
+            redirect_port: o.redirect_port,
+            token_file: o.token_file,
+        }),
+        timeout_ms: s.timeout_ms,
+        allow_tools: s.allow_tools.clone(),
+        env: s.env.clone(),
+        inherit_env: s.inherit_env,
+        pass_env: s.pass_env.clone(),
+        cwd: s.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(std::path::PathBuf::from),
+    }
+}
+
 fn mcp_server_configs_in(eff: &tea_config::EffectiveConfig, config_dir: &std::path::Path) -> Vec<tea_mcp::McpServerConfig> {
-    let mut cfgs: Vec<tea_mcp::McpServerConfig> = eff
-        .mcp_servers()
-        .into_iter()
-        .map(|s| tea_mcp::McpServerConfig {
-            name: s.name,
-            command: s.command,
-            args: s.args,
-            url: s.url,
-            oauth: s.oauth.map(|o| tea_mcp::McpOAuthConfig {
-                authorization_server: o.authorization_server,
-                client_id: o.client_id,
-                client_secret: o.client_secret,
-                client_secret_env: o.client_secret_env,
-                scopes: o.scopes,
-                redirect_port: o.redirect_port,
-                token_file: o.token_file,
-            }),
-            timeout_ms: s.timeout_ms,
-            allow_tools: s.allow_tools,
-            env: s.env,
-            inherit_env: s.inherit_env,
-            pass_env: s.pass_env,
-            cwd: s.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(std::path::PathBuf::from),
-        })
-        .collect();
+    // `mcp_servers()` already filters out disabled and invalid entries.
+    let mut cfgs: Vec<tea_mcp::McpServerConfig> = eff.mcp_servers().iter().map(server_entry_to_mcp_config).collect();
+    // Disabled (but otherwise valid) user/project servers keep their names
+    // reserved: disabling a server must not silently activate a plugin server
+    // with the same name.
+    let configured_names: Vec<String> = eff.all_mcp_servers().into_iter().map(|s| s.name).collect();
     let wiring = plugin_wiring(config_dir);
     for w in &wiring.mcp_warnings {
         eprintln!("plugin warning: {w}");
     }
     for (cfg, label) in wiring.mcp.into_iter().zip(wiring.mcp_labels) {
-        if cfgs.iter().any(|c| c.name == cfg.name) {
+        if configured_names.iter().any(|n| n == &cfg.name) {
             eprintln!("plugin warning: MCP server `{}` from {label} skipped: name already in use", cfg.name);
             continue;
         }
@@ -1100,7 +1107,13 @@ pub fn trust(args: TrustArgs) -> anyhow::Result<i32> {
             println!("workspace: {}", tea_config::normalize_workspace(&cwd));
             println!("trusted: {}", if eff.trusted { "yes" } else { "no" });
             println!("user config: {} ({})", eff.user_config_path.display(), if eff.user_config_path.is_file() { "present" } else { "missing" });
+            println!("user mcp config: {} ({})", eff.user_mcp_config_path.display(), if eff.user_mcp_config_path.is_file() { "present" } else { "missing" });
             println!("project config: {} ({})", eff.project_config_path.display(), if eff.project_config_path.is_file() { "present" } else { "missing" });
+            println!(
+                "project mcp config: {} ({})",
+                eff.project_mcp_config_path.display(),
+                if eff.project_mcp_config_path.is_file() { "present" } else { "missing" }
+            );
             println!("project config loaded: {}", eff.project_config_loaded);
             for w in &eff.warnings {
                 println!("warning: {w}");
@@ -1133,7 +1146,7 @@ pub struct ApprovalsArgs {
 }
 
 /// `te approvals list|clear`: inspect or revoke persisted "always allow"
-/// grants stored in `<config dir>/approvals.toml`.
+/// grants stored in `<config dir>/approvals_config.toml`.
 pub fn approvals(args: ApprovalsArgs) -> anyhow::Result<i32> {
     let cwd = match args.cwd {
         Some(c) => c,
@@ -1478,8 +1491,46 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// Server fields shared by `te mcp add` and `te mcp update`.
+#[derive(Debug, Clone, Default)]
+pub struct McpServerFields {
+    pub json_config: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub env: Vec<String>,
+    pub pass_env: Vec<String>,
+    pub inherit_env: bool,
+    pub no_inherit_env: bool,
+    pub cwd: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub allow_tools: Vec<String>,
+}
+
+impl McpServerFields {
+    fn has_flags(&self) -> bool {
+        self.command.is_some()
+            || !self.args.is_empty()
+            || self.url.is_some()
+            || !self.env.is_empty()
+            || !self.pass_env.is_empty()
+            || self.inherit_env
+            || self.no_inherit_env
+            || self.cwd.is_some()
+            || self.timeout_ms.is_some()
+            || !self.allow_tools.is_empty()
+    }
+}
+
 pub enum McpAction {
     List { json: bool },
+    Servers { json: bool },
+    Add { name: Option<String>, fields: McpServerFields, disabled: bool, json: bool },
+    Update { name: String, fields: McpServerFields, json: bool },
+    Remove { name: String, json: bool },
+    Enable { name: String, json: bool },
+    Disable { name: String, json: bool },
+    Test { name: String, json: bool },
 }
 
 pub struct McpArgs {
@@ -1487,37 +1538,68 @@ pub struct McpArgs {
     pub cwd: Option<PathBuf>,
 }
 
-/// `te mcp list`: connect to configured MCP servers and report their
-/// tools. Exit code 0 when every configured server connected (or none is
-/// configured), 1 when any server failed.
+/// `te mcp ...`: manage MCP servers and test connectivity.
+///
+/// `list` connects to the effective enabled servers (user `mcp_config.toml` +
+/// trusted project `.tea/mcp_config.toml` + enabled plugins) and reports their
+/// tools; `servers` lists all configured metadata (no secrets); `add`/`update`/
+/// `remove`/`enable`/`disable` edit the user `mcp_config.toml`; `test` connects
+/// to one configured server by name (even when disabled).
 pub async fn mcp(args: McpArgs) -> anyhow::Result<i32> {
     let cwd = match args.cwd.clone() {
         Some(c) => c,
         None => std::env::current_dir()?,
     };
-    let eff = tea_config::load_effective(&cwd);
+    let config_dir = tea_config::default_config_dir();
+    match args.cmd {
+        McpAction::List { json } => mcp_list(&cwd, &config_dir, json).await,
+        McpAction::Servers { json } => mcp_servers(&cwd, &config_dir, json),
+        McpAction::Add { name, fields, disabled, json } => mcp_add(&config_dir, name.as_deref(), &fields, disabled, json),
+        McpAction::Update { name, fields, json } => mcp_update(&config_dir, &name, &fields, json),
+        McpAction::Remove { name, json } => mcp_remove(&config_dir, &name, json),
+        McpAction::Enable { name, json } => mcp_set_enabled(&config_dir, &name, true, json),
+        McpAction::Disable { name, json } => mcp_set_enabled(&config_dir, &name, false, json),
+        McpAction::Test { name, json } => mcp_test(&cwd, &config_dir, &name, json).await,
+    }
+}
+
+fn mcp_tool_rows(session: &tea_mcp::McpSession) -> Vec<serde_json::Value> {
+    session
+        .tools()
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "full_name": tea_mcp::full_tool_name(&session.name, &t.name),
+                "exposed": session.tool_allowed(&t.name),
+                "description": t.description,
+            })
+        })
+        .collect()
+}
+
+fn print_mcp_tool_lines(server: &str, tools: &[serde_json::Value]) {
+    println!("server `{server}` connected ({} tool(s))", tools.len());
+    for t in tools {
+        let desc: String = t["description"].as_str().unwrap_or("").chars().take(80).collect();
+        let filtered = if t["exposed"] == true { "" } else { " (filtered by allow_tools)" };
+        println!("  {}  —  {}{}", t["full_name"].as_str().unwrap_or(""), desc, filtered);
+    }
+}
+
+async fn mcp_list(cwd: &std::path::Path, config_dir: &std::path::Path, json: bool) -> anyhow::Result<i32> {
+    let eff = tea_config::load_effective_in(cwd, config_dir);
     for w in &eff.warnings {
         eprintln!("config warning: {w}");
     }
-    let McpAction::List { json } = args.cmd;
-    let cfgs = mcp_server_configs(&eff);
+    // `mcp_servers()` / `mcp_server_configs_in` exclude disabled servers.
+    let cfgs = mcp_server_configs_in(&eff, config_dir);
     let mut rows: Vec<serde_json::Value> = Vec::new();
     let mut failed = 0usize;
     for cfg in &cfgs {
         match tea_mcp::McpSession::connect(cfg).await {
             Ok(session) => {
-                let tools: Vec<serde_json::Value> = session
-                    .tools()
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "name": t.name,
-                            "full_name": tea_mcp::full_tool_name(&session.name, &t.name),
-                            "exposed": session.tool_allowed(&t.name),
-                            "description": t.description,
-                        })
-                    })
-                    .collect();
+                let tools = mcp_tool_rows(&session);
                 rows.push(serde_json::json!({
                     "server": session.name,
                     "connected": true,
@@ -1546,23 +1628,464 @@ pub async fn mcp(args: McpArgs) -> anyhow::Result<i32> {
     if json {
         println!("{}", serde_json::Value::Array(rows));
     } else if cfgs.is_empty() {
-        println!("no MCP servers configured (add [[mcp.servers]] to config.toml)");
+        println!("no enabled MCP servers configured (add [[servers]] to {})", tea_config::user_mcp_config_path(config_dir).display());
     } else {
         for r in &rows {
             if r["connected"] == true {
                 let tools = r["tools"].as_array().cloned().unwrap_or_default();
-                println!("server `{}` connected ({} tool(s))", r["server"].as_str().unwrap_or(""), tools.len());
-                for t in tools {
-                    let desc: String = t["description"].as_str().unwrap_or("").chars().take(80).collect();
-                    let filtered = if t["exposed"] == true { "" } else { " (filtered by allow_tools)" };
-                    println!("  {}  —  {}{}", t["full_name"].as_str().unwrap_or(""), desc, filtered);
-                }
+                print_mcp_tool_lines(r["server"].as_str().unwrap_or(""), &tools);
             } else {
                 println!("server `{}` FAILED: {}", r["server"].as_str().unwrap_or(""), r["error"].as_str().unwrap_or(""));
             }
         }
     }
     Ok(if failed == 0 { 0 } else { 1 })
+}
+
+/// Metadata view of one MCP server (never includes env values or OAuth secrets).
+fn mcp_server_meta_json(server: &tea_config::McpServerEntry, source: &str, readonly: bool, enabled: bool, active: bool) -> serde_json::Value {
+    let url = server.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    let transport = if url.is_some() { "http" } else { "stdio" };
+    let valid = tea_config::mcp_config::validate_server(server);
+    let error = valid.as_ref().err().cloned();
+    serde_json::json!({
+        "name": server.name.trim(),
+        "source": source,
+        "readonly": readonly,
+        "enabled": enabled,
+        "active": active && valid.is_ok(),
+        "valid": valid.is_ok(),
+        "error": error,
+        "transport": transport,
+        "command": &server.command,
+        "args": &server.args,
+        "url": url,
+        "cwd": &server.cwd,
+        "timeout_ms": server.timeout_ms,
+        "allow_tools": &server.allow_tools,
+        "env_keys": server.env.keys().cloned().collect::<Vec<_>>(),
+        "header_keys": server.headers.keys().cloned().collect::<Vec<_>>(),
+        "pass_env": &server.pass_env,
+        "inherit_env": server.inherit_env,
+        "has_oauth": server.oauth.is_some(),
+    })
+}
+
+fn plugin_mcp_entry(value: &serde_json::Value) -> Option<tea_config::McpServerEntry> {
+    let entry: PluginMcpEntry = serde_json::from_value(value.clone()).ok()?;
+    Some(tea_config::McpServerEntry {
+        name: entry.name,
+        command: entry.command.unwrap_or_default(),
+        args: entry.args,
+        url: entry.url.filter(|u| !u.trim().is_empty()),
+        headers: Default::default(),
+        oauth: entry.oauth.map(|o| tea_config::McpOAuthEntry {
+            authorization_server: o.authorization_server,
+            client_id: o.client_id,
+            client_secret: o.client_secret,
+            client_secret_env: o.client_secret_env,
+            scopes: o.scopes,
+            redirect_port: o.redirect_port,
+            token_file: o.token_file,
+        }),
+        timeout_ms: entry.timeout_ms,
+        allow_tools: entry.allow_tools,
+        env: entry.env,
+        inherit_env: entry.inherit_env,
+        pass_env: entry.pass_env,
+        cwd: entry.cwd,
+        enabled: true,
+    })
+}
+
+fn mcp_servers(cwd: &std::path::Path, config_dir: &std::path::Path, json: bool) -> anyhow::Result<i32> {
+    let eff = tea_config::load_effective_in(cwd, config_dir);
+    for w in &eff.warnings {
+        eprintln!("config warning: {w}");
+    }
+    let configured = tea_config::mcp_config::configured_servers(cwd, config_dir);
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    // Structurally valid user/project names reserve their name from plugins,
+    // matching runtime (`mcp_server_configs_in`), including disabled entries.
+    let mut reserved: Vec<String> = Vec::new();
+    for info in &configured {
+        let source = info.source.as_str();
+        let readonly = info.source != tea_config::McpServerSource::User;
+        let valid = tea_config::mcp_config::validate_server(&info.server).is_ok();
+        if valid {
+            reserved.push(info.server.name.trim().to_string());
+        }
+        let active = info.server.enabled && valid;
+        rows.push(mcp_server_meta_json(&info.server, source, readonly, info.server.enabled, active));
+    }
+    // Plugin-contributed MCP servers (read-only; follow plugin enable/disable).
+    for (plugin, value) in tea_workspace::plugins::enabled_plugin_mcp_with_source(config_dir) {
+        let source = format!("plugin:{plugin}");
+        let Some(entry) = plugin_mcp_entry(&value) else {
+            rows.push(serde_json::json!({
+                "name": "",
+                "source": source,
+                "readonly": true,
+                "enabled": true,
+                "active": false,
+                "valid": false,
+                "error": "invalid plugin MCP entry",
+                "transport": "stdio",
+                "command": "",
+                "args": [],
+                "url": null,
+                "cwd": null,
+                "timeout_ms": null,
+                "allow_tools": null,
+                "env_keys": [],
+                "header_keys": [],
+                "pass_env": [],
+                "inherit_env": false,
+                "has_oauth": false,
+            }));
+            continue;
+        };
+        let name = entry.name.trim().to_string();
+        let valid = tea_config::mcp_config::validate_server(&entry);
+        let taken = !name.is_empty() && reserved.iter().any(|n| n == &name);
+        let active = valid.is_ok() && !name.is_empty() && !taken;
+        let mut row = mcp_server_meta_json(&entry, &source, true, true, active);
+        if taken && valid.is_ok() {
+            row["error"] = serde_json::json!("name already in use by another MCP server");
+        }
+        if valid.is_ok() && !name.is_empty() {
+            reserved.push(name);
+        }
+        rows.push(row);
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "config_dir": config_dir.display().to_string(),
+                "user_mcp_config_path": eff.user_mcp_config_path.display().to_string(),
+                "project_mcp_config_path": eff.project_mcp_config_path.display().to_string(),
+                "trusted": eff.trusted,
+                "warnings": eff.warnings.clone(),
+                "servers": rows,
+            })
+        );
+    } else {
+        println!("config dir: {}", config_dir.display());
+        println!("user mcp config: {}", eff.user_mcp_config_path.display());
+        println!("project mcp config: {} (workspace trusted: {})", eff.project_mcp_config_path.display(), eff.trusted);
+        if rows.is_empty() {
+            println!("no MCP servers configured");
+        }
+        for r in &rows {
+            let name = r["name"].as_str().unwrap_or("");
+            let source = r["source"].as_str().unwrap_or("");
+            let state = if r["active"] == true {
+                "active"
+            } else if r["valid"] != true {
+                "invalid"
+            } else if r["enabled"] != true {
+                "disabled"
+            } else {
+                "inactive"
+            };
+            let transport = r["transport"].as_str().unwrap_or("");
+            let target = if transport == "http" {
+                r["url"].as_str().unwrap_or("").to_string()
+            } else {
+                let args: Vec<&str> = r["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+                format!("{} {}", r["command"].as_str().unwrap_or(""), args.join(" ")).trim().to_string()
+            };
+            let env_keys: Vec<&str> = r["env_keys"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+            let env_part = if env_keys.is_empty() { String::new() } else { format!(" [env keys: {}]", env_keys.join(", ")) };
+            let readonly = if r["readonly"] == true { " readonly" } else { "" };
+            let err = r["error"].as_str().map(|e| format!(" — {e}")).unwrap_or_default();
+            println!("server `{name}` [{source}{readonly}] {state} {transport}{env_part}: {target}{err}");
+        }
+    }
+    Ok(0)
+}
+
+fn read_json_config_arg(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if let Some(path) = t.strip_prefix('@') {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("--json-config @file requires a file path".to_string());
+        }
+        return std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"));
+    }
+    Ok(t.to_string())
+}
+
+fn parse_server_entry_json(raw: &str, name_override: Option<&str>) -> Result<tea_config::McpServerEntry, String> {
+    let text = read_json_config_arg(raw)?;
+    let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("invalid --json-config JSON: {e}"))?;
+    let obj = value.as_object_mut().ok_or_else(|| "--json-config must be a JSON object describing one MCP server".to_string())?;
+    if let Some(name) = name_override {
+        obj.insert("name".to_string(), serde_json::Value::String(name.to_string()));
+    }
+    serde_json::from_value::<tea_config::McpServerEntry>(value).map_err(|e| format!("invalid MCP server definition: {e}"))
+}
+
+fn parse_env_flags(flags: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut env = std::collections::BTreeMap::new();
+    for raw in flags {
+        // Error messages deliberately never echo the raw flag: it may contain a secret.
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err("invalid --env entry (expected KEY=VALUE)".to_string());
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err("invalid --env entry (empty key before `=`)".to_string());
+        }
+        env.insert(key.to_string(), v.to_string());
+    }
+    Ok(env)
+}
+
+fn server_entry_from_fields(name: &str, fields: &McpServerFields, enabled: bool) -> Result<tea_config::McpServerEntry, String> {
+    let url = fields.url.as_deref().map(str::trim).filter(|u| !u.is_empty()).map(str::to_string);
+    Ok(tea_config::McpServerEntry {
+        name: name.trim().to_string(),
+        enabled,
+        command: fields.command.clone().unwrap_or_default(),
+        args: fields.args.clone(),
+        url,
+        headers: Default::default(),
+        oauth: None,
+        timeout_ms: fields.timeout_ms,
+        allow_tools: if fields.allow_tools.is_empty() { None } else { Some(fields.allow_tools.clone()) },
+        env: parse_env_flags(&fields.env)?,
+        inherit_env: fields.inherit_env,
+        pass_env: fields.pass_env.clone(),
+        cwd: fields.cwd.clone().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
+    })
+}
+
+fn print_saved_mcp_server(action: &str, entry: &tea_config::McpServerEntry, config_dir: &std::path::Path, count: usize, json: bool) {
+    let path = tea_config::user_mcp_config_path(config_dir);
+    if json {
+        let meta = mcp_server_meta_json(entry, "user", false, entry.enabled, entry.enabled);
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "action": action,
+                "path": path.display().to_string(),
+                "server": meta,
+                "count": count,
+            })
+        );
+    } else {
+        let state = if entry.enabled || action == "disabled" { "" } else { " (disabled)" };
+        println!("{action} MCP server `{}`{state} in {} ({count} configured)", entry.name, path.display());
+    }
+}
+
+fn mcp_add(config_dir: &std::path::Path, name: Option<&str>, fields: &McpServerFields, disabled: bool, json: bool) -> anyhow::Result<i32> {
+    let mut entry = if let Some(raw) = &fields.json_config {
+        if fields.has_flags() {
+            anyhow::bail!("use either --json-config or individual server flags, not both");
+        }
+        parse_server_entry_json(raw, name).map_err(anyhow::Error::msg)?
+    } else {
+        let Some(name) = name else {
+            anyhow::bail!("MCP server name is required (pass <name> or use --json-config)");
+        };
+        server_entry_from_fields(name, fields, true).map_err(anyhow::Error::msg)?
+    };
+    if disabled {
+        entry.enabled = false;
+    }
+    entry.name = entry.name.trim().to_string();
+    tea_config::mcp_config::validate_server(&entry).map_err(anyhow::Error::msg)?;
+    let existing = tea_config::mcp_config::load_user_mcp_config(config_dir).map_err(anyhow::Error::msg)?;
+    if existing.servers.iter().any(|s| s.name.trim() == entry.name) {
+        anyhow::bail!(
+            "MCP server `{}` already exists in {} (use `te mcp update` or `te mcp remove` first)",
+            entry.name,
+            tea_config::user_mcp_config_path(config_dir).display()
+        );
+    }
+    let saved = tea_config::mcp_config::upsert_mcp_server(config_dir, &entry).map_err(anyhow::Error::msg)?;
+    print_saved_mcp_server("added", &entry, config_dir, saved.servers.len(), json);
+    Ok(0)
+}
+
+fn mcp_update(config_dir: &std::path::Path, name: &str, fields: &McpServerFields, json: bool) -> anyhow::Result<i32> {
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!("MCP server name is required");
+    }
+    let current = tea_config::mcp_config::load_user_mcp_config(config_dir).map_err(anyhow::Error::msg)?;
+    let Some(existing) = current.servers.iter().find(|s| s.name.trim() == name).cloned() else {
+        anyhow::bail!("MCP server `{name}` not found in {}", tea_config::user_mcp_config_path(config_dir).display());
+    };
+    let mut updated = if let Some(raw) = &fields.json_config {
+        if fields.has_flags() {
+            anyhow::bail!("use either --json-config or individual server flags, not both");
+        }
+        // Full replacement: omitted fields take their defaults (`enabled`
+        // defaults to true unless the JSON says otherwise).
+        parse_server_entry_json(raw, Some(name)).map_err(anyhow::Error::msg)?
+    } else {
+        if !fields.has_flags() {
+            anyhow::bail!("nothing to update: pass --json-config or at least one server flag");
+        }
+        let mut e = existing;
+        if let Some(cmd) = &fields.command {
+            e.command = cmd.clone();
+        }
+        if !fields.args.is_empty() {
+            e.args = fields.args.clone();
+        }
+        if let Some(url) = &fields.url {
+            let t = url.trim();
+            e.url = if t.is_empty() { None } else { Some(t.to_string()) };
+        }
+        if !fields.env.is_empty() {
+            e.env = parse_env_flags(&fields.env).map_err(anyhow::Error::msg)?;
+        }
+        if !fields.pass_env.is_empty() {
+            e.pass_env = fields.pass_env.clone();
+        }
+        if fields.inherit_env {
+            e.inherit_env = true;
+        }
+        if fields.no_inherit_env {
+            e.inherit_env = false;
+        }
+        if let Some(cwd) = &fields.cwd {
+            let t = cwd.trim();
+            e.cwd = if t.is_empty() { None } else { Some(t.to_string()) };
+        }
+        if let Some(t) = fields.timeout_ms {
+            e.timeout_ms = Some(t);
+        }
+        if !fields.allow_tools.is_empty() {
+            e.allow_tools = Some(fields.allow_tools.clone());
+        }
+        e
+    };
+    updated.name = name.to_string();
+    tea_config::mcp_config::validate_server(&updated).map_err(anyhow::Error::msg)?;
+    let saved = tea_config::mcp_config::upsert_mcp_server(config_dir, &updated).map_err(anyhow::Error::msg)?;
+    print_saved_mcp_server("updated", &updated, config_dir, saved.servers.len(), json);
+    Ok(0)
+}
+
+fn mcp_remove(config_dir: &std::path::Path, name: &str, json: bool) -> anyhow::Result<i32> {
+    let name = name.trim();
+    let saved = tea_config::mcp_config::delete_mcp_server(config_dir, name).map_err(anyhow::Error::msg)?;
+    let path = tea_config::user_mcp_config_path(config_dir);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "action": "removed",
+                "path": path.display().to_string(),
+                "removed": name,
+                "count": saved.servers.len(),
+            })
+        );
+    } else {
+        println!("removed MCP server `{name}` from {} ({} configured)", path.display(), saved.servers.len());
+    }
+    Ok(0)
+}
+
+fn mcp_set_enabled(config_dir: &std::path::Path, name: &str, enabled: bool, json: bool) -> anyhow::Result<i32> {
+    let name = name.trim();
+    let saved = tea_config::mcp_config::set_mcp_server_enabled(config_dir, name, enabled).map_err(anyhow::Error::msg)?;
+    let entry = saved.servers.iter().find(|s| s.name.trim() == name).cloned().unwrap_or_default();
+    print_saved_mcp_server(if enabled { "enabled" } else { "disabled" }, &entry, config_dir, saved.servers.len(), json);
+    Ok(0)
+}
+
+async fn mcp_test(cwd: &std::path::Path, config_dir: &std::path::Path, name: &str, json: bool) -> anyhow::Result<i32> {
+    let eff = tea_config::load_effective_in(cwd, config_dir);
+    for w in &eff.warnings {
+        eprintln!("config warning: {w}");
+    }
+    let target = name.trim();
+    // Candidates: configured valid user/trusted-project servers (including
+    // disabled ones: `test` is an explicit action) plus enabled plugin MCP
+    // servers, with the same name precedence as runtime.
+    let mut candidates: Vec<(tea_mcp::McpServerConfig, String)> = Vec::new();
+    for info in tea_config::mcp_config::configured_servers(cwd, config_dir) {
+        if tea_config::mcp_config::validate_server(&info.server).is_err() {
+            continue;
+        }
+        let cfg = server_entry_to_mcp_config(&info.server);
+        if candidates.iter().any(|(c, _)| c.name == cfg.name) {
+            continue;
+        }
+        candidates.push((cfg, info.source.as_str().to_string()));
+    }
+    let wiring = plugin_wiring(config_dir);
+    for w in &wiring.mcp_warnings {
+        eprintln!("plugin warning: {w}");
+    }
+    for (cfg, label) in wiring.mcp.into_iter().zip(wiring.mcp_labels) {
+        if candidates.iter().any(|(c, _)| c.name == cfg.name) {
+            continue;
+        }
+        candidates.push((cfg, label));
+    }
+    let Some((cfg, source)) = candidates.into_iter().find(|(c, _)| c.name.trim() == target) else {
+        let err = format!("MCP server `{target}` not found (configured servers: run `te mcp servers`)");
+        if json {
+            println!("{}", serde_json::json!({"server": target, "source": null, "connected": false, "tools": [], "error": err}));
+        } else {
+            eprintln!("{err}");
+        }
+        return Ok(1);
+    };
+    let transport = if cfg.url.as_deref().is_some_and(|u| !u.trim().is_empty()) { "http" } else { "stdio" };
+    match tea_mcp::McpSession::connect(&cfg).await {
+        Ok(session) => {
+            let tools = mcp_tool_rows(&session);
+            let row = serde_json::json!({
+                "server": session.name,
+                "source": source,
+                "connected": true,
+                "transport": transport,
+                "server_info": session.server_info,
+                "tools": tools,
+                "error": serde_json::Value::Null,
+            });
+            session.shutdown().await;
+            if json {
+                println!("{row}");
+            } else {
+                let tools = row["tools"].as_array().cloned().unwrap_or_default();
+                println!("server `{}` ({source})", cfg.name);
+                print_mcp_tool_lines(&cfg.name, &tools);
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "server": cfg.name,
+                        "source": source,
+                        "connected": false,
+                        "transport": transport,
+                        "server_info": null,
+                        "tools": [],
+                        "error": e,
+                    })
+                );
+            } else {
+                println!("server `{}` FAILED: {e}", cfg.name);
+            }
+            Ok(1)
+        }
+    }
 }
 
 pub struct BalanceArgs {
@@ -1808,16 +2331,17 @@ pub fn doctor() -> anyhow::Result<i32> {
     println!("sandbox: {} — {}", sb.as_str(), sb.note());
     let web_private = std::env::var("TEA_WEB_FETCH_ALLOW_PRIVATE").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     println!("web_fetch: http/https only; private/loopback hosts {}", if web_private { "ALLOWED (TEA_WEB_FETCH_ALLOW_PRIVATE set)" } else { "blocked" });
-    let mcp_servers = eff.mcp_servers();
+    let mcp_servers = eff.all_mcp_servers();
     if mcp_servers.is_empty() {
         println!("mcp servers: none configured");
     } else {
         for s in &mcp_servers {
+            let state = if s.enabled { "" } else { " (disabled)" };
             if s.command.trim().is_empty() {
-                println!("mcp server `{}`: {} (http{})", s.name, s.url.as_deref().unwrap_or(""), if s.oauth.is_some() { ", oauth" } else { "" });
+                println!("mcp server `{}`{state}: {} (http{})", s.name, s.url.as_deref().unwrap_or(""), if s.oauth.is_some() { ", oauth" } else { "" });
             } else {
                 let cwd = s.cwd.as_deref().map(std::path::Path::new);
-                println!("mcp server `{}`: {} {}{}", s.name, s.command, s.args.join(" "), mcp_env_cwd_summary(&s.env, s.inherit_env, &s.pass_env, cwd));
+                println!("mcp server `{}`{state}: {} {}{}", s.name, s.command, s.args.join(" "), mcp_env_cwd_summary(&s.env, s.inherit_env, &s.pass_env, cwd));
             }
         }
     }
@@ -1898,6 +2422,10 @@ mod tests {
 
         // Untrusted workspace: project rules are ignored, unknown effect skipped.
         let eff = tea_config::load_effective_in(&ws, &cfg);
+        // Legacy `config.toml` was copied to `tea_config.toml` (legacy kept);
+        // the legacy project `.tea/config.toml` is still read in place.
+        assert!(cfg.join("tea_config.toml").is_file());
+        assert!(cfg.join("config.toml").is_file());
         let rules = build_policy_rules(&ws, &cfg, &eff);
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].scope, Scope::User);
@@ -1939,8 +2467,8 @@ mod tests {
         assert!(engine.check_shell("echo hello").is_ask(), "literal-star grant must not widen into a glob");
         assert!(engine.check_shell("echo *").is_allowed(), "exact literal command matches grant");
 
-        // FileGrantSink: a recorded AllowAlways lands in approvals.toml, scoped
-        // to this workspace only.
+        // FileGrantSink: a recorded AllowAlways lands in approvals_config.toml,
+        // scoped to this workspace only.
         let sink = FileGrantSink { config_dir: cfg.clone(), workspace: ws.clone(), ttl_days: None };
         sink.record_always(&ApprovalRequest {
             call_id: "c1".into(),
@@ -1951,6 +2479,7 @@ mod tests {
             preview: String::new(),
             rememberable: true,
         });
+        assert!(cfg.join("approvals_config.toml").is_file());
         let saved = tea_config::grants_for_workspace(&cfg, &ws);
         assert!(saved.iter().any(|g| g.resource == "echo persisted" && g.tool == "shell"), "{saved:?}");
         assert!(tea_config::grants_for_workspace(&cfg, &root.join("other")).is_empty());
@@ -2016,16 +2545,16 @@ mod tests {
         assert_eq!(sa.timeout_ms, 5000);
 
         // Explicit disable: verifier off, subagent off; default verifier follows verifier_model presence.
-        std::fs::write(cfg.join("config.toml"), "verifier_model = \"v\"\nverifier_enabled = false\n[subagent]\nenabled = false\n").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "verifier_model = \"v\"\nverifier_enabled = false\n[subagent]\nenabled = false\n").unwrap();
         let eff2 = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(verifier_model(&eff2, "main"), None, "explicitly disabled");
         assert!(subagent_config(&eff2).is_none(), "subagent disabled");
         // verifier_enabled = true without verifier_model → main model is used.
-        std::fs::write(cfg.join("config.toml"), "verifier_enabled = true\n").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "verifier_enabled = true\n").unwrap();
         let eff3 = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(verifier_model(&eff3, "main"), Some("main".to_string()));
         // Default: no verifier when neither verifier_enabled nor verifier_model is set.
-        std::fs::write(cfg.join("config.toml"), "").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "").unwrap();
         let eff4 = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(verifier_model(&eff4, "main"), None);
         let _ = std::fs::remove_dir_all(&root);
@@ -2050,27 +2579,27 @@ mod tests {
         assert_eq!(rm.subagent.as_deref(), Some("deepseek-flash"));
         assert_eq!(verifier_model(&eff, "deepseek-flash").as_deref(), Some("deepseek-v4-pro"));
         // Explicit role models override the preset; explicit verifier_enabled=false wins.
-        std::fs::write(cfg.join("config.toml"), "preset = \"balanced\"\nplanner_model = \"custom-p\"\nverifier_enabled = false\n").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "preset = \"balanced\"\nplanner_model = \"custom-p\"\nverifier_enabled = false\n").unwrap();
         let eff = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(role_models(&eff).planner.as_deref(), Some("custom-p"));
         assert_eq!(verifier_model(&eff, "deepseek-flash"), None);
         // Ultimate: all v4-pro. Fast: all flash.
-        std::fs::write(cfg.join("config.toml"), "preset = \"ultimate\"\n").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "preset = \"ultimate\"\n").unwrap();
         let eff = tea_config::load_effective_in(&ws, &cfg);
         let rm = role_models(&eff);
         assert_eq!(rm.summarizer.as_deref(), Some("deepseek-v4-pro"));
         assert_eq!(role_models(&eff).subagent.as_deref(), Some("deepseek-v4-pro"));
-        std::fs::write(cfg.join("config.toml"), "preset = \"fast\"\n").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "preset = \"fast\"\n").unwrap();
         let eff = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(role_models(&eff).planner.as_deref(), Some("deepseek-flash"));
         assert_eq!(verifier_model(&eff, "deepseek-flash").as_deref(), Some("deepseek-flash"));
         // Preset only applies to the DeepSeek provider.
-        std::fs::write(cfg.join("config.toml"), "preset = \"balanced\"\nprovider = \"mock\"\n").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "preset = \"balanced\"\nprovider = \"mock\"\n").unwrap();
         let eff = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(role_models(&eff).planner, None);
         assert_eq!(verifier_model(&eff, "mock"), None);
         // Unknown preset → warning + ignored.
-        std::fs::write(cfg.join("config.toml"), "preset = \"turbo\"\n").unwrap();
+        std::fs::write(cfg.join("tea_config.toml"), "preset = \"turbo\"\n").unwrap();
         let eff = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(eff.config.preset, None);
         assert!(eff.warnings.iter().any(|w| w.contains("preset `turbo`")), "{:?}", eff.warnings);
@@ -2439,5 +2968,70 @@ mod tests {
         assert!(err.to_string().contains("not found"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
         std::env::remove_var("TEA_CONFIG_DIR");
+    }
+
+    #[test]
+    fn mcp_server_configs_skip_disabled_servers_and_keep_reserved_names_from_plugins() {
+        let (root, ws, cfg) = plugin_wiring_root("disabled");
+        std::fs::write(
+            cfg.join("mcp_config.toml"),
+            "[[servers]]\nname = \"on\"\ncommand = \"user-on\"\n[[servers]]\nname = \"off\"\ncommand = \"user-off\"\nenabled = false\n[[servers]]\nname = \"broken\"\nenabled = false\n",
+        )
+        .unwrap();
+        write_plugin(
+            &cfg,
+            "p1",
+            r#"{
+              "name": "p1", "version": "1.0.0", "description": "disabled-name reservation",
+              "mcp": [
+                {"name": "on", "command": "plugin-on"},
+                {"name": "off", "command": "plugin-off"},
+                {"name": "fresh", "command": "plugin-fresh"}
+              ]
+            }"#,
+        );
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let enabled: Vec<String> = eff.mcp_servers().into_iter().map(|s| s.name).collect();
+        assert_eq!(enabled, vec!["on"], "disabled servers are excluded from mcp_servers()");
+        let all: Vec<String> = eff.all_mcp_servers().into_iter().map(|s| s.name).collect();
+        assert_eq!(all, vec!["on", "off"], "all_mcp_servers() keeps disabled valid entries only");
+        assert!(eff.warnings.iter().any(|w| w.contains("`broken`") && w.contains("empty command")), "{:?}", eff.warnings);
+
+        let mcps = mcp_server_configs_in(&eff, &cfg);
+        let names: Vec<&str> = mcps.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["on", "fresh"], "disabled `off` stays disabled and still reserves its name from the plugin: {names:?}");
+        assert_eq!(mcps[0].command, "user-on");
+        assert_eq!(mcps[1].command, "plugin-fresh");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_helpers_parse_env_flags_and_json_config() {
+        let env = parse_env_flags(&["API_TOKEN=a=b".to_string(), "MODE=readonly".to_string()]).unwrap();
+        assert_eq!(env.get("API_TOKEN").map(String::as_str), Some("a=b"));
+        assert_eq!(env.get("MODE").map(String::as_str), Some("readonly"));
+        assert!(parse_env_flags(&["NO_EQUALS".to_string()]).unwrap_err().contains("KEY=VALUE"));
+        assert!(parse_env_flags(&["=value".to_string()]).unwrap_err().contains("empty key"));
+
+        let parsed = parse_server_entry_json(r#"{"command":"npx","args":["-y","pkg"],"enabled":false}"#, Some("docs")).unwrap();
+        assert_eq!(parsed.name, "docs");
+        assert_eq!(parsed.command, "npx");
+        assert_eq!(parsed.args, vec!["-y", "pkg"]);
+        assert!(!parsed.enabled);
+        let defaulted = parse_server_entry_json(r#"{"command":"x"}"#, Some("plain")).unwrap();
+        assert!(defaulted.enabled, "enabled defaults to true when omitted from JSON");
+        assert!(parse_server_entry_json(r#"{"command":"x","bogus":1}"#, Some("x")).unwrap_err().contains("bogus"));
+        assert!(parse_server_entry_json(r#"[1,2]"#, None).unwrap_err().contains("JSON object"));
+
+        // @file input reads the JSON from disk.
+        let root = std::env::temp_dir().join(format!("tea_cli_mcp_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("server.json");
+        std::fs::write(&path, r#"{"name":"fromfile","url":"https://example.com/mcp"}"#).unwrap();
+        let from_file = parse_server_entry_json(&format!("@{}", path.display()), None).unwrap();
+        assert_eq!(from_file.name, "fromfile");
+        assert_eq!(from_file.url.as_deref(), Some("https://example.com/mcp"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

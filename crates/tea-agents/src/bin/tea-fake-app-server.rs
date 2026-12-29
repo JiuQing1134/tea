@@ -5,7 +5,9 @@
 //! turn/steer, turn/interrupt, plus optional approval requests
 //! (`TEA_FAKE_CODEX_APPROVAL=1`). Rollout files are written under
 //! `$TEA_FAKE_CODEX_DIR/sessions/...` in the same shape as real Codex rollouts, so the
-//! hub's real scanner/timeline code parses them.
+//! hub's real scanner/timeline code parses them. Per-thread `config` override objects
+//! passed to `thread/start` / `thread/fork` / `thread/resume` are stored on the thread
+//! as `injected_config` in `fake-threads.json` for assertions.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,6 +32,10 @@ struct Thread {
     updated_at: i64,
     #[serde(default)]
     path: String,
+    /// `config` overrides received on `thread/start`, `thread/fork` or `thread/resume`
+    /// (captured for assertions: Tea injects `mcp_servers.*` here per thread).
+    #[serde(default)]
+    injected_config: Value,
 }
 
 struct ActiveTurn {
@@ -148,7 +154,7 @@ impl Proc {
         })
     }
 
-    fn new_thread(&mut self, cwd: &str, source_id: Option<&str>, model: &str) -> Thread {
+    fn new_thread(&mut self, cwd: &str, source_id: Option<&str>, model: &str, injected_config: Value) -> Thread {
         self.next_thread += 1;
         let n = self.next_thread;
         let id = format!("{:08x}-0000-7000-8000-{:012x}", 0xabc00000u32.wrapping_add(n), n);
@@ -175,6 +181,7 @@ impl Proc {
             created_at: ts,
             updated_at: ts,
             path: path.to_string_lossy().to_string(),
+            injected_config,
         };
         if !Path::new(&t.path).is_file() {
             append(
@@ -310,7 +317,8 @@ fn main() {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or(".").to_string();
                 let model = params.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let t = p.new_thread(&cwd, None, &model);
+                let injected = params.get("config").cloned().unwrap_or(Value::Null);
+                let t = p.new_thread(&cwd, None, &model, injected);
                 if let Some(id) = &id {
                     let tj = p.thread_json(&t);
                     respond(
@@ -323,6 +331,16 @@ fn main() {
             Some("thread/resume") => {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 let tid = params.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
+                let mut config_updated = false;
+                if let Some(cfg) = params.get("config").filter(|c| c.is_object()) {
+                    if let Some(slot) = p.threads.iter_mut().find(|t| t.id == tid) {
+                        slot.injected_config = cfg.clone();
+                        config_updated = true;
+                    }
+                }
+                if config_updated {
+                    p.save_threads();
+                }
                 match p.find(tid).cloned() {
                     Some(t) => {
                         if let Some(id) = &id {
@@ -351,7 +369,8 @@ fn main() {
                     continue;
                 };
                 let model = params.get("model").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| src.model.clone());
-                let t = p.new_thread(&src.cwd, Some(&tid), &model);
+                let injected = params.get("config").cloned().unwrap_or(Value::Null);
+                let t = p.new_thread(&src.cwd, Some(&tid), &model, injected);
                 if let Some(id) = &id {
                     let tj = p.thread_json(&t);
                     respond(

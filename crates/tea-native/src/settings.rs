@@ -1,16 +1,27 @@
-//! Persisted UI settings for the native desktop app (`<config dir>/native-ui.json`).
+//! Persisted UI settings for the native desktop app (`<config dir>/ui_config.json`).
 //! Replaces the browser `localStorage` keys the web UI used (theme, language, panel
-//! chrome, composer defaults, recent workspaces, saved prompts).
+//! chrome, composer defaults, recent workspaces, saved prompts). The legacy
+//! `native-ui.json` is still read and copied to the new name on first load; new
+//! writes always target `ui_config.json`.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Canonical UI settings file name (`<config dir>/ui_config.json`).
+pub const UI_CONFIG_FILE: &str = "ui_config.json";
+/// Legacy UI settings file name (`<config dir>/native-ui.json`).
+pub const LEGACY_UI_CONFIG_FILE: &str = "native-ui.json";
 
 pub fn config_dir() -> PathBuf {
     tea_config::default_config_dir()
 }
 
 pub fn settings_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("native-ui.json")
+    config_dir.join(UI_CONFIG_FILE)
+}
+
+fn legacy_settings_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(LEGACY_UI_CONFIG_FILE)
 }
 
 /// Recoverable dirty editor buffer stored outside the workspace so a process
@@ -213,10 +224,30 @@ impl Default for UiSettings {
 impl UiSettings {
     /// Load settings; a missing file on first run picks a usable default
     /// provider (see [`first_run_provider`]); a corrupt file yields defaults.
+    /// When `ui_config.json` is missing but the legacy `native-ui.json` exists,
+    /// the legacy file is read and copied to the new name (best effort; the
+    /// legacy file is kept). If both exist, the new file wins.
     pub fn load(config_dir: &Path) -> UiSettings {
-        match std::fs::read_to_string(settings_path(config_dir)) {
-            Ok(raw) => serde_json::from_str::<UiSettings>(&raw).map(UiSettings::sanitized).unwrap_or_default(),
-            Err(_) => UiSettings { provider: first_run_provider(config_dir, |k| std::env::var(k).ok()), ..UiSettings::default() },
+        let path = settings_path(config_dir);
+        let legacy = legacy_settings_path(config_dir);
+        let (raw, from_legacy) = match std::fs::read_to_string(&path) {
+            Ok(raw) => (Some(raw), false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::read_to_string(&legacy) {
+                Ok(raw) => (Some(raw), true),
+                Err(_) => (None, false),
+            },
+            Err(_) => (None, false),
+        };
+        let parsed = raw.as_deref().and_then(|r| serde_json::from_str::<UiSettings>(r).ok());
+        if from_legacy && parsed.is_some() {
+            let _ = tea_config::migrate_config_file(config_dir, UI_CONFIG_FILE, LEGACY_UI_CONFIG_FILE);
+        }
+        match parsed {
+            Some(settings) => settings.sanitized(),
+            // File present but unreadable/corrupt: plain defaults (existing behavior).
+            None if raw.is_some() => UiSettings::default(),
+            // No settings file at all (first run): pick a usable default provider.
+            None => UiSettings { provider: first_run_provider(config_dir, |k| std::env::var(k).ok()), ..UiSettings::default() },
         }
     }
 
@@ -254,10 +285,10 @@ impl UiSettings {
     }
 }
 
-/// Default provider for a fresh install (no `native-ui.json` yet). Precedence:
+/// Default provider for a fresh install (no `ui_config.json` yet). Precedence:
 ///   1. the first saved provider profile that has an API key (`profile:<id>`);
-///   2. the `provider` from the user's tea `config.toml`, when the matching
-///      API-key environment variable is present;
+///   2. the `provider` from the user's tea `tea_config.toml` (or legacy
+///      `config.toml`), when the matching API-key environment variable is present;
 ///   3. `DEEPSEEK_API_KEY` / `TEA_API_KEY` in the environment → `deepseek`;
 ///   4. `ANTHROPIC_API_KEY` in the environment → `anthropic`;
 ///   5. otherwise the empty string ("no provider configured") — the welcome screen
@@ -407,7 +438,7 @@ mod tests {
         assert_eq!(first_run_provider(&d, |k| (k == "DEEPSEEK_API_KEY").then(|| "  ".to_string())), "");
         // Anthropic-only key → anthropic.
         assert_eq!(first_run_provider(&d, |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".to_string())), "anthropic");
-        // config.toml provider is followed only when its key env is present.
+        // User config (tea_config.toml) provider is followed only when its key env is present.
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(tea_config::user_config_path(&d), "provider = \"anthropic\"\n").unwrap();
         assert_eq!(first_run_provider(&d, no_env), "", "no key for config provider → unconfigured");
@@ -567,5 +598,50 @@ mod tests {
         ] {
             assert_eq!(parse_context_window(raw), None, "raw value {raw:?}");
         }
+    }
+
+    #[test]
+    fn legacy_native_ui_json_is_read_migrated_and_new_file_wins() {
+        let d = tmp("ui_migration");
+        std::fs::create_dir_all(&d).unwrap();
+        let legacy = d.join(LEGACY_UI_CONFIG_FILE);
+        let legacy_body = r#"{"theme":"green","provider":"deepseek","model":"deepseek-chat","sidebar_open":false}"#;
+        std::fs::write(&legacy, legacy_body).unwrap();
+
+        // Legacy-only: settings load from native-ui.json and are copied to ui_config.json.
+        let s = UiSettings::load(&d);
+        assert_eq!(s.theme, "green");
+        assert_eq!(s.provider, "deepseek");
+        assert_eq!(s.model, "deepseek-chat");
+        assert!(!s.sidebar_open);
+        let new_path = settings_path(&d);
+        assert_eq!(new_path.file_name().and_then(|f| f.to_str()), Some("ui_config.json"));
+        assert!(new_path.is_file(), "legacy native-ui.json migrated to ui_config.json");
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body, "legacy file kept untouched");
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), legacy_body);
+
+        // Saving writes only the new file; the legacy file is not touched.
+        let mut s2 = s.clone();
+        s2.theme = "light".into();
+        s2.save(&d).unwrap();
+        assert!(std::fs::read_to_string(&new_path).unwrap().contains("\"theme\": \"light\""));
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body);
+        assert_eq!(UiSettings::load(&d).theme, "light");
+
+        // Both exist: the new file wins.
+        std::fs::write(&legacy, r#"{"theme":"purple"}"#).unwrap();
+        assert_eq!(UiSettings::load(&d).theme, "light", "ui_config.json wins over legacy native-ui.json");
+        std::fs::write(&new_path, r#"{"theme":"blue"}"#).unwrap();
+        assert_eq!(UiSettings::load(&d).theme, "blue");
+
+        // Corrupt legacy with no new file yields defaults (and is not copied).
+        let d2 = tmp("ui_corrupt_legacy");
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(d2.join(LEGACY_UI_CONFIG_FILE), "{broken").unwrap();
+        let s = UiSettings::load(&d2);
+        assert_eq!(s, UiSettings::default(), "corrupt legacy settings yield defaults");
+        assert!(!settings_path(&d2).exists(), "corrupt legacy settings are not copied to ui_config.json");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
     }
 }

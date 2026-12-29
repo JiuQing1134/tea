@@ -141,6 +141,39 @@ pub enum AgentsCmd {
         #[arg(long)]
         json: bool,
     },
+    /// GitHub-style merge: three-way merge the agent branch in a temporary integration
+    /// worktree, run checks (auto-detected build/test by default), and land it as a real
+    /// merge commit on the main branch only if every check passes (--no-commit leaves it unstaged).
+    Merge {
+        id: String,
+        /// CI command to run in the integration worktree (repeatable; overrides auto-detection).
+        #[arg(long = "check")]
+        checks: Vec<String>,
+        /// Do not auto-detect the project's build/test plan when --check is omitted.
+        #[arg(long)]
+        no_detect: bool,
+        /// Deprecated: merging now creates a merge commit by default (kept for compatibility).
+        #[arg(long, conflicts_with = "no_commit")]
+        commit: bool,
+        /// Leave the verified merge result as unstaged changes instead of creating a merge commit.
+        #[arg(long)]
+        no_commit: bool,
+        /// Per-check timeout in seconds.
+        #[arg(long, default_value_t = 600)]
+        timeout_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// GitHub-style "update branch": merge the current main into the agent's branch so
+    /// conflicts surface in the worktree, resolve them, then run `merge` again.
+    Sync {
+        id: String,
+        /// Abort an in-progress sync merge in the worktree and restore it.
+        #[arg(long)]
+        abort: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove an isolated agent's worktree and branch.
     Cleanup {
         id: String,
@@ -166,7 +199,13 @@ pub fn run(cli: AgentsCli) -> anyhow::Result<i32> {
         AgentsCmd::Interrupt { id, json } => cmd_stop(&id, false, json),
         AgentsCmd::Stop { id, json } => cmd_stop(&id, true, json),
         AgentsCmd::Spawn { provider, agent, prompt, cwd, model, permission, json, wait_secs, auto_approve, isolate, no_isolate } => {
-            let isolate = if isolate { Some(true) } else if no_isolate { Some(false) } else { None };
+            let isolate = if isolate {
+                Some(true)
+            } else if no_isolate {
+                Some(false)
+            } else {
+                None
+            };
             cmd_spawn(provider, agent, prompt, cwd, model, permission, json, wait_secs, auto_approve, isolate)
         }
         AgentsCmd::Guide { id, goal, max_nudges, stay, auto_approve, json } => cmd_guide(&id, &goal, max_nudges, stay, auto_approve, json),
@@ -174,6 +213,10 @@ pub fn run(cli: AgentsCli) -> anyhow::Result<i32> {
         AgentsCmd::Approve { id, request, decision, json } => cmd_approve(&id, &request, &decision, json),
         AgentsCmd::Diff { id, json } => cmd_diff(&id, json),
         AgentsCmd::Apply { id, json } => cmd_apply(&id, json),
+        AgentsCmd::Merge { id, checks, no_detect, commit: _, no_commit, timeout_secs, json } => {
+            cmd_merge(&id, checks, no_detect, !no_commit, timeout_secs, json)
+        }
+        AgentsCmd::Sync { id, abort, json } => cmd_sync(&id, abort, json),
         AgentsCmd::Cleanup { id, force, json } => cmd_cleanup(&id, force, json),
         AgentsCmd::Resume { id, json } => cmd_resume(&id, json),
     }
@@ -382,8 +425,9 @@ fn cmd_spawn(
     let cwd = cwd.canonicalize().map_err(|e| anyhow!("workspace {}: {e}", cwd.display()))?;
     let mut hub = hub();
     hub.refresh();
-    let outcome =
-        hub.spawn(SpawnRequest { provider, agent_id: agent, cwd: cwd.to_string_lossy().to_string(), prompt, model, permission }).map_err(|e| anyhow!(e))?;
+    let outcome = hub
+        .spawn(SpawnRequest { provider, agent_id: agent, cwd: cwd.to_string_lossy().to_string(), prompt, model, permission, isolate })
+        .map_err(|e| anyhow!(e))?;
     let should_wait = provider == Provider::Codex || provider == Provider::Acp;
     let snap = if should_wait { wait_for_idle(&mut hub, &outcome.key, wait_secs.max(1), auto_approve) } else { hub.refresh() };
     print_warnings(&snap);
@@ -520,6 +564,64 @@ fn cmd_apply(id: &str, json: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+fn cmd_merge(id: &str, checks: Vec<String>, no_detect: bool, commit: bool, timeout_secs: u64, json: bool) -> anyhow::Result<i32> {
+    let mut hub = hub();
+    let snap = hub.refresh();
+    let agent = snap.agents.iter().find(|a| a.key == id).cloned().ok_or_else(|| anyhow!("unknown agent `{id}` (try `te agents list`)"))?;
+    let wt = agent.worktree.clone().ok_or_else(|| anyhow!("Agent {id} has no isolated worktree to merge."))?;
+    let mut checks = checks;
+    if checks.is_empty() && !no_detect {
+        let plan = tea_runner::detect_verify_plan(std::path::Path::new(&wt.repo_root));
+        checks = plan.commands.iter().map(|c| c.display()).collect();
+        if !json {
+            if checks.is_empty() {
+                println!("No CI command detected for {} (pass --check CMD or --no-detect); merging with conflict checks only.", wt.repo_root);
+            } else {
+                println!("CI plan ({}) detected for {}:", plan.language, wt.repo_root);
+                for c in &checks {
+                    println!("  · {c}");
+                }
+            }
+        }
+    }
+    let outcome = hub.agent_merge(id, &checks, commit, timeout_secs).map_err(|e| anyhow!(e))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "agent": id, "merge": outcome}))?);
+        return Ok(0);
+    }
+    for c in &outcome.checks {
+        println!("✓ {}", c.command);
+    }
+    if outcome.base_moved {
+        println!("Note: main HEAD moved since the worktree was created; three-way merged onto the newer HEAD.");
+    }
+    if outcome.committed {
+        println!("Merged {id} into the main branch {} with a merge commit.", wt.repo_root);
+        println!("Worktree kept for inspection; remove it with `te agents cleanup {id}` (the merged branch is deleted safely).");
+    } else {
+        println!("Merged {id} into the main workspace as unstaged changes (--no-commit); commit or stash them before the next merge.");
+        println!("Worktree kept; remove it with `te agents cleanup {id}` once satisfied (the unmerged branch is preserved).");
+    }
+    Ok(0)
+}
+
+fn cmd_sync(id: &str, abort: bool, json: bool) -> anyhow::Result<i32> {
+    let mut hub = hub();
+    hub.refresh();
+    let outcome = hub.agent_sync(id, abort).map_err(|e| anyhow!(e))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "agent": id, "sync": outcome}))?);
+        return Ok(0);
+    }
+    println!("{}", outcome.message);
+    if !outcome.clean {
+        println!("Conflicting files: {}", outcome.conflicts.join(", "));
+        println!("Resolve them in the agent worktree (or let the agent do it), stage with `git add <files>`, then run `te agents merge {id}`.");
+        println!("To cancel instead: `te agents sync {id} --abort`.");
+    }
+    Ok(0)
+}
+
 fn cmd_cleanup(id: &str, force: bool, json: bool) -> anyhow::Result<i32> {
     let mut hub = hub();
     hub.refresh();
@@ -543,4 +645,3 @@ fn cmd_resume(id: &str, json: bool) -> anyhow::Result<i32> {
     }
     Ok(0)
 }
-

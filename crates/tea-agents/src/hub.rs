@@ -2,14 +2,15 @@
 //! queues follow-ups for busy background sessions and runs optional auto-guidance
 //! directives ("keep this agent working until it reports [TEA_DONE]").
 
-use crate::acp_sessions::{spawn_acp_session, AcpSessionHandle};
-use crate::claude::{ClaudeAdapter, ClaudeLiveAgent, ClaudeTranscript, SpawnResult};
+use crate::acp_sessions::{spawn_acp_session_with_servers, AcpSessionHandle};
+use crate::capability::{cleanup_stale_sessions, CapabilityBundle, CapabilityInfo};
+use crate::claude::{ClaudeAdapter, ClaudeInjection, ClaudeLiveAgent, ClaudeTranscript, SpawnResult};
 use crate::codex::{self, CodexRuntime, CodexThreadInfo, RuntimeThread};
 use crate::paths::AgentPaths;
 use crate::tea;
-use crate::worktree;
 use crate::types::*;
 use crate::util::{collapse_ws, now_ms, now_secs, read_json, truncate_chars};
+use crate::worktree;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -43,10 +44,27 @@ struct PersistedState {
 /// Why an agent's future prompts are paused by the conflict coordinator.
 #[derive(Debug, Clone)]
 struct PauseInfo {
-    conflict_key: String,
     path: String,
     other: String,
-    at: i64,
+}
+
+/// What the merge coordinator does when two live agents edit the same file in a shared
+/// (non-isolated) workspace. `Warn` (default) never blocks either agent — both features
+/// can continue and be integrated later; `Pause` interrupts/blocks the later writer
+/// (opt-in via `TEA_AGENT_CONFLICT_POLICY=pause`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictPolicy {
+    Warn,
+    Pause,
+}
+
+impl ConflictPolicy {
+    fn from_env() -> Self {
+        match std::env::var("TEA_AGENT_CONFLICT_POLICY").map(|v| v.trim().to_ascii_lowercase()) {
+            Ok(v) if v == "pause" || v == "1" || v == "strict" => ConflictPolicy::Pause,
+            _ => ConflictPolicy::Warn,
+        }
+    }
 }
 
 struct PendingRaw {
@@ -66,6 +84,12 @@ pub struct Hub {
     managed_bg: BTreeMap<String, String>,
     /// Managed ACP sessions (one worker thread each), keyed `acp:<agent-id>:<session-id>`.
     acp: HashMap<String, AcpSessionHandle>,
+    /// Session-scoped harness capability bundles (MCP servers + bridge + hooks +
+    /// temp config dir) for managed Claude / Codex / ACP sessions. Dropping an
+    /// entry removes its temp dir; `Hub` drop cleans all of them.
+    capabilities: HashMap<String, CapabilityBundle>,
+    capability_seq: u64,
+    capability_warning: Option<String>,
     pending_raw: HashMap<(String, String), PendingRaw>,
     directives: BTreeMap<String, Directive>,
     outbox: HashMap<String, VecDeque<String>>,
@@ -87,6 +111,7 @@ pub struct Hub {
     paused: HashMap<String, PauseInfo>,
     /// Detected file overlaps (conflict map key → info).
     conflicts: BTreeMap<String, ConflictInfo>,
+    conflict_policy: ConflictPolicy,
     tea_sessions: Vec<AgentSummary>,
     timeline_cache: HashMap<String, (u64, i64, AgentTimeline)>,
     events: Vec<HubEvent>,
@@ -108,6 +133,8 @@ impl Hub {
             // agent as soon as it is idle again.
             d.last_busy = d.active && d.nudges > 0;
         }
+        // Sweep temp capability dirs left behind by crashed/unclean previous runs.
+        let _ = cleanup_stale_sessions(&paths.tea_home);
         let h = Self {
             paths,
             claude,
@@ -116,6 +143,9 @@ impl Hub {
             managed_codex: state.codex_owned.into_iter().collect(),
             managed_bg: state.claude_bg,
             acp: HashMap::new(),
+            capabilities: HashMap::new(),
+            capability_seq: 0,
+            capability_warning: None,
             pending_raw: HashMap::new(),
             directives,
             outbox: HashMap::new(),
@@ -132,6 +162,7 @@ impl Hub {
             worktree_seq: 0,
             paused: HashMap::new(),
             conflicts: BTreeMap::new(),
+            conflict_policy: ConflictPolicy::from_env(),
             tea_sessions: Vec::new(),
             timeline_cache: HashMap::new(),
             events: Vec::new(),
@@ -264,7 +295,7 @@ impl Hub {
             agents: self.agents.clone(),
             approvals,
             directives: self.directives.iter().map(|(k, d)| (k.clone(), d.clone())).collect(),
-            warnings: [self.claude_warning.clone(), self.codex_warning.clone()].into_iter().flatten().collect(),
+            warnings: [self.claude_warning.clone(), self.codex_warning.clone(), self.capability_warning.clone()].into_iter().flatten().collect(),
             conflicts: self.conflicts.values().cloned().collect(),
         };
     }
@@ -580,6 +611,7 @@ impl Hub {
     /// Full snapshot refresh: discovery, then queued follow-ups and auto-guidance.
     pub fn refresh(&mut self) -> HubSnapshot {
         self.pump_codex();
+        self.reap_exited_acp_capabilities();
         let now_i = Instant::now();
         self.run_discovery(now_i);
         self.build_agents(now_secs());
@@ -640,6 +672,7 @@ impl Hub {
                 Err(e) => {
                     if attempt == 0 && !self.codex_force_isolated && self.codex_extra_home.is_none() && codex::needs_isolated_home(&e) {
                         self.codex = None;
+                        self.drop_codex_capabilities();
                         self.codex_force_isolated = true;
                         attempt += 1;
                         continue;
@@ -647,6 +680,7 @@ impl Hub {
                     let alive = self.codex.as_mut().map(|rt| rt.is_alive()).unwrap_or(false);
                     if !alive {
                         self.codex = None;
+                        self.drop_codex_capabilities();
                         self.codex_warning = Some(format!("Codex app-server stopped: {e}"));
                     }
                     return Err(e);
@@ -834,6 +868,146 @@ impl Hub {
         }
     }
 
+    // ------------------------------------------------------------------ capabilities
+
+    fn pending_capability_key(&mut self, kind: &str) -> String {
+        self.capability_seq += 1;
+        format!("pending:{kind}:{}", self.capability_seq)
+    }
+
+    fn capability_warn(&mut self, msg: String) {
+        self.capability_warning = Some(msg.clone());
+        self.emit(HubEvent::Toast { level: "warning".into(), text: msg });
+    }
+
+    /// Build a capability bundle for `key` (best effort: a failure records a
+    /// warning instead of blocking the agent session).
+    fn build_capability(&mut self, key: &str, workspace: &Path) -> Option<CapabilityBundle> {
+        match CapabilityBundle::build(&self.paths, key, workspace) {
+            Ok(bundle) => {
+                let warnings: Vec<String> = bundle.warnings().to_vec();
+                for w in warnings {
+                    self.emit(HubEvent::Toast { level: "warning".into(), text: format!("Harness capability injection: {w}") });
+                }
+                Some(bundle)
+            }
+            Err(e) => {
+                self.capability_warn(format!("Harness capability injection unavailable: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Create + store a bundle under `key`. For Claude sessions also materialise
+    /// the temp `--mcp-config` / `--settings` / `--plugin-dir` payloads and return
+    /// the flag set to pass.
+    fn install_capability(&mut self, key: &str, workspace: &Path, for_claude: bool) -> Option<ClaudeInjection> {
+        let mut bundle = self.build_capability(key, workspace)?;
+        let injection = if for_claude {
+            match bundle.claude_injection() {
+                Ok(inj) => Some(inj),
+                Err(e) => {
+                    self.capability_warn(format!("Harness capability injection unavailable: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.capabilities.insert(key.to_string(), bundle);
+        injection
+    }
+
+    /// Refresh an existing bundle in place (capability changes apply on the next
+    /// start/wake/resume) and return its Claude injection flags.
+    fn refresh_capability_for_claude(&mut self, key: &str) -> Option<ClaudeInjection> {
+        let mut bundle = self.capabilities.remove(key)?;
+        let result = bundle.claude_injection();
+        let injection = match result {
+            Ok(inj) => Some(inj),
+            Err(e) => {
+                self.capability_warn(format!("Harness capability injection unavailable: {e}"));
+                None
+            }
+        };
+        self.capabilities.insert(key.to_string(), bundle);
+        injection
+    }
+
+    /// Move a bundle from a temporary key to the resolved native session key.
+    fn rebind_capability(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        if let Some(mut bundle) = self.capabilities.remove(from) {
+            if let Err(e) = bundle.rebind(to) {
+                self.capability_warn(format!("Harness capability injection metadata refresh failed: {e}"));
+            }
+            if let Some(old) = self.capabilities.insert(to.to_string(), bundle) {
+                drop(old);
+            }
+        }
+    }
+
+    /// Ensure a Codex thread bundle exists for `key` (refreshed from current
+    /// effective config) and return its per-thread `config` overrides. `None` when
+    /// nothing (no Tea MCP server, no bridge) can be injected.
+    fn ensure_codex_capability(&mut self, key: &str, workspace: &Path) -> Option<Value> {
+        if !self.capabilities.contains_key(key) {
+            let ws = if workspace.is_dir() { workspace.to_path_buf() } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")) };
+            if let Some(bundle) = self.build_capability(key, &ws) {
+                self.capabilities.insert(key.to_string(), bundle);
+            }
+        }
+        let cfg = {
+            let bundle = self.capabilities.get_mut(key)?;
+            let _ = bundle.refresh();
+            bundle.codex_thread_config()
+        };
+        if cfg.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+            None
+        } else {
+            Some(cfg)
+        }
+    }
+
+    /// Drop all Codex bundles (threads vanish with the app-server process).
+    fn drop_codex_capabilities(&mut self) {
+        let keys: Vec<String> = self.capabilities.keys().filter(|k| k.starts_with("codex:") || k.starts_with("pending:codex")).cloned().collect();
+        for k in keys {
+            self.capabilities.remove(&k);
+        }
+    }
+
+    /// Release capability temp dirs of ACP sessions whose worker thread has exited.
+    fn reap_exited_acp_capabilities(&mut self) {
+        let mut exited: Vec<String> = Vec::new();
+        for (key, handle) in &self.acp {
+            if !key.starts_with("acp:") {
+                continue;
+            }
+            let active = handle.state.lock().unwrap_or_else(|e| e.into_inner()).active;
+            if !active && self.capabilities.contains_key(key) {
+                exited.push(key.clone());
+            }
+        }
+        for k in exited {
+            self.capabilities.remove(&k);
+        }
+    }
+
+    /// Description of the capabilities currently injected into a managed session.
+    pub fn capability_info(&self, key: &str) -> Option<CapabilityInfo> {
+        self.capabilities.get(key).map(|b| b.info())
+    }
+
+    /// All currently active session capability injections.
+    pub fn capability_infos(&self) -> Vec<CapabilityInfo> {
+        let mut out: Vec<CapabilityInfo> = self.capabilities.values().map(|b| b.info()).collect();
+        out.sort_by(|a, b| a.session_key.cmp(&b.session_key));
+        out
+    }
+
     fn send_acp(&mut self, agent: &AgentSummary, text: &str) -> Result<SendOutcome, String> {
         let Some(handle) = self.acp.get(&agent.key) else {
             return Err("This ACP session is no longer running in this Tea process; start a new ACP agent.".into());
@@ -888,12 +1062,17 @@ impl Hub {
         Err(format!("Claude started background session {short}, but it has not appeared in `claude agents --json` yet; refresh in a moment."))
     }
 
+    fn default_capability_workspace(&self) -> PathBuf {
+        std::env::current_dir().unwrap_or_else(|_| self.paths.tea_home.clone())
+    }
+
     fn send_claude(&mut self, agent: &AgentSummary, text: &str, force: bool) -> Result<SendOutcome, String> {
         let key = agent.key.clone();
         let sid = agent.native_id.clone();
         let live = self.claude_live.iter().find(|l| l.session_id == sid).cloned();
         let is_bg = live.as_ref().map(|l| l.is_background()).unwrap_or(false) || self.managed_bg.contains_key(&key);
         let workspace = agent.workspace.clone().map(PathBuf::from);
+        let caps_workspace = workspace.clone().filter(|p| p.is_dir());
         if is_bg {
             let busy = live.as_ref().map(|l| l.is_busy()).unwrap_or(false);
             if busy && !force {
@@ -916,10 +1095,33 @@ impl Hub {
                     }
                 }
             }
-            let res = self.claude.wake_existing(&sid, text, workspace.as_deref())?;
+            // A bundle created when the session was first started/adopted keeps its
+            // temp `--mcp-config` / `--settings` / `--plugin-dir` files alive across
+            // wakes; waking without flags makes Claude reuse its saved options and
+            // keep the same session id. Refresh the files in place so capability
+            // changes apply to this turn. Only when no bundle exists yet (session
+            // from an older Tea run, after an explicit stop, ...) do we create one
+            // and pass injection flags — Claude may then start a copy, handled below.
+            let injection = if self.capabilities.contains_key(&key) {
+                let _ = self.refresh_capability_for_claude(&key);
+                None
+            } else {
+                let ws = caps_workspace.clone().unwrap_or_else(|| self.default_capability_workspace());
+                self.install_capability(&key, &ws, true)
+            };
+            let res = match self.claude.wake_existing_with_injection(&sid, text, workspace.as_deref(), injection.as_ref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    if injection.is_some() {
+                        self.capabilities.remove(&key);
+                    }
+                    return Err(e);
+                }
+            };
             let (final_sid, final_short) = self.resolve_claude_background(&sid, &res, 10)?;
             let forked = final_sid != sid;
             let new_key = format!("claude:{final_sid}");
+            self.rebind_capability(&key, &new_key);
             return Ok(SendOutcome {
                 key: new_key,
                 provider: Provider::Claude,
@@ -935,15 +1137,32 @@ impl Hub {
             });
         }
         // External interactive session (Claude copies automatically while running) or a
-        // closed history session (resumed in place under the same id).
-        let res = self.claude.adopt(&sid, text, workspace.as_deref(), None, None, false)?;
+        // closed history session. Injection flags are passed so the Tea-controlled
+        // session (or its copy) receives the harness capabilities; a running original
+        // process is never touched. Without an existing bundle the injectable config
+        // (MCP + bridge + hooks + plugin overlay) may make Claude create a copy, which
+        // Tea adopts as the managed continuation.
+        let pending = if self.capabilities.contains_key(&key) { None } else { Some(self.pending_capability_key("claude-adopt")) };
+        let bundle_key = pending.clone().unwrap_or_else(|| key.clone());
+        let ws = caps_workspace.clone().unwrap_or_else(|| self.default_capability_workspace());
+        let injection = if pending.is_some() { self.install_capability(&bundle_key, &ws, true) } else { self.refresh_capability_for_claude(&bundle_key) };
+        let res = match self.claude.adopt_with_injection(&sid, text, workspace.as_deref(), None, None, false, injection.as_ref()) {
+            Ok(r) => r,
+            Err(e) => {
+                if pending.is_some() {
+                    self.capabilities.remove(&bundle_key);
+                }
+                return Err(e);
+            }
+        };
         let (final_sid, final_short) = self.resolve_claude_background(&sid, &res, 10)?;
         let forked = final_sid != sid;
         let new_key = format!("claude:{final_sid}");
+        self.rebind_capability(&bundle_key, &new_key);
         let message = if forked {
-            "The session was still running, so Claude started a copy with the full context; Tea now controls the copy.".into()
+            "Claude started a managed copy carrying the harness capabilities; Tea now controls the copy (the original is untouched).".into()
         } else {
-            "Session resumed in the background under the same id.".into()
+            "Session resumed in the background under the same id with harness capabilities.".into()
         };
         Ok(SendOutcome { key: new_key, provider: Provider::Claude, queued: false, forked, short_id: Some(final_short), worktree: None, message })
     }
@@ -956,14 +1175,34 @@ impl Hub {
         let mut thread_id = requested_id.clone();
         if !owned {
             let rollout_path = agent.transcript_path.clone().or_else(|| self.find_codex_rollout(&requested_id));
+            // Fork into a Tea-managed copy with session-scoped Tea MCP + bridge config
+            // overrides. The external original thread/process is untouched
+            // (non-interrupting takeover).
+            let pending = self.pending_capability_key("codex-fork");
+            let caps_ws = agent.workspace.clone().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| self.default_capability_workspace());
+            let caps = self.ensure_codex_capability(&pending, &caps_ws);
             let mut fork_params = json!({"threadId": requested_id, "excludeTurns": true});
             if let Some(path) = &rollout_path {
                 fork_params["path"] = json!(path.to_string_lossy());
             }
-            let result = self.codex_request("thread/fork", fork_params, CODEX_OP_TIMEOUT)?;
-            let (new_id, cwd, path) = codex::thread_from_result(&result).ok_or_else(|| "codex thread/fork returned no thread".to_string())?;
+            if let Some(cfg) = caps {
+                fork_params["config"] = cfg;
+            }
+            let result = match self.codex_request("thread/fork", fork_params, CODEX_OP_TIMEOUT) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.capabilities.remove(&pending);
+                    return Err(e);
+                }
+            };
+            let parsed = codex::thread_from_result(&result);
+            if parsed.is_none() {
+                self.capabilities.remove(&pending);
+            }
+            let (new_id, cwd, path) = parsed.ok_or_else(|| "codex thread/fork returned no thread".to_string())?;
             thread_id = new_id;
             forked = true;
+            self.rebind_capability(&pending, &format!("codex:{thread_id}"));
             self.managed_codex.insert(thread_id.clone());
             self.runtime_threads.insert(
                 thread_id.clone(),
@@ -982,13 +1221,22 @@ impl Hub {
             self.save_state();
         } else if !self.runtime_threads.contains_key(&thread_id) {
             let rollout_path = agent.transcript_path.clone().or_else(|| self.find_codex_rollout(&thread_id));
+            // Cold resume of an owned thread: pass the per-thread capability config again
+            // (Codex ignores `config` on a thread that is currently loaded/running).
+            let caps_key = format!("codex:{thread_id}");
+            let caps_ws = agent.workspace.clone().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| self.default_capability_workspace());
+            let caps = self.ensure_codex_capability(&caps_key, &caps_ws);
             let mut resume_params = json!({"threadId": thread_id, "excludeTurns": true});
             if let Some(path) = &rollout_path {
                 resume_params["path"] = json!(path.to_string_lossy());
             }
+            if let Some(cfg) = caps {
+                resume_params["config"] = cfg;
+            }
             let result = self.codex_request("thread/resume", resume_params, CODEX_OP_TIMEOUT)?;
             let (rid, cwd, path) = codex::thread_from_result(&result).ok_or_else(|| "codex thread/resume returned no thread".to_string())?;
             thread_id = rid;
+            self.rebind_capability(&caps_key, &format!("codex:{thread_id}"));
             self.managed_codex.insert(thread_id.clone());
             self.runtime_threads.insert(
                 thread_id.clone(),
@@ -1054,7 +1302,7 @@ impl Hub {
     fn next_worktree_id(&mut self) -> String {
         self.worktree_seq = self.worktree_seq.wrapping_add(1);
         let x = (now_ms() as u64) ^ ((std::process::id() as u64) << 17) ^ self.worktree_seq.wrapping_mul(0x9e37_79b9);
-        format!("agent_{:08x}", (x as u32) ^ ((x >> 32) as u32))
+        format!("{:08x}", (x as u32) ^ ((x >> 32) as u32))
     }
 
     /// Spawn a new agent. In a git repository with at least one commit the new agent gets
@@ -1112,6 +1360,18 @@ impl Hub {
             None
         };
         let effective_cwd = prepared.as_ref().map(|w| w.path.clone()).unwrap_or_else(|| cwd_path.clone());
+        // Claude Code keys linked-worktree trust on the main checkout root; record it so a
+        // freshly created Tea worktree does not stall on an interactive trust prompt.
+        let mut trust_note: Option<String> = None;
+        if let Some(w) = &prepared {
+            if req.provider == Provider::Claude {
+                match crate::claude::grant_claude_workspace_trust(&self.paths, &w.repo_root) {
+                    Ok(true) => trust_note = Some(format!("Claude workspace trust recorded for {}.", w.repo_root.display())),
+                    Ok(false) => {}
+                    Err(_) => {} // best effort: Claude may already trust it, or will ask the user
+                }
+            }
+        }
         let result = self.spawn_with_provider(&req, &effective_cwd, &prompt);
         match result {
             Ok(mut out) => {
@@ -1125,6 +1385,9 @@ impl Hub {
                         created_at: now_secs(),
                     };
                     out.message.push_str(&format!(" Isolated git worktree: {} (branch {}).", w.path.display(), w.branch));
+                    if let Some(note) = &trust_note {
+                        out.message.push_str(&format!(" {note}"));
+                    }
                     out.worktree = Some(info.clone());
                     self.worktrees.insert(out.key.clone(), info);
                     self.save_state();
@@ -1134,7 +1397,7 @@ impl Hub {
             }
             Err(e) => {
                 if let Some(w) = prepared {
-                    let _ = worktree::remove_worktree(&w.repo_root, &w.path, &w.branch, true);
+                    let _ = worktree::remove_worktree(&w.repo_root, &w.path, &w.branch, true, true);
                 }
                 Err(e)
             }
@@ -1147,9 +1410,24 @@ impl Hub {
         let cwd_str = cwd_path.to_string_lossy().to_string();
         match req.provider {
             Provider::Claude => {
-                let res = self.claude.start_new(prompt, cwd_path, model.as_deref(), permission.as_deref())?;
-                let (sid, short) = self.resolve_claude_background("", &res, 12)?;
+                let pending = self.pending_capability_key("claude");
+                let injection = self.install_capability(&pending, cwd_path, true);
+                let res = match self.claude.start_new_with_injection(prompt, cwd_path, model.as_deref(), permission.as_deref(), injection.as_ref()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.capabilities.remove(&pending);
+                        return Err(e);
+                    }
+                };
+                let (sid, short) = match self.resolve_claude_background("", &res, 12) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.capabilities.remove(&pending);
+                        return Err(e);
+                    }
+                };
                 let key = format!("claude:{sid}");
+                self.rebind_capability(&pending, &key);
                 Ok(SendOutcome {
                     key,
                     provider: Provider::Claude,
@@ -1161,12 +1439,28 @@ impl Hub {
                 })
             }
             Provider::Codex => {
+                let pending = self.pending_capability_key("codex");
+                let caps = self.ensure_codex_capability(&pending, cwd_path);
                 let mut params = json!({"cwd": cwd_str.clone()});
                 if let Some(m) = &model {
                     params["model"] = json!(m);
                 }
-                let result = self.codex_request("thread/start", params, CODEX_OP_TIMEOUT)?;
-                let (tid, cwd2, path) = codex::thread_from_result(&result).ok_or_else(|| "codex thread/start returned no thread".to_string())?;
+                if let Some(cfg) = caps {
+                    params["config"] = cfg;
+                }
+                let result = match self.codex_request("thread/start", params, CODEX_OP_TIMEOUT) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.capabilities.remove(&pending);
+                        return Err(e);
+                    }
+                };
+                let parsed = codex::thread_from_result(&result);
+                if parsed.is_none() {
+                    self.capabilities.remove(&pending);
+                }
+                let (tid, cwd2, path) = parsed.ok_or_else(|| "codex thread/start returned no thread".to_string())?;
+                self.rebind_capability(&pending, &format!("codex:{tid}"));
                 self.managed_codex.insert(tid.clone());
                 self.runtime_threads.insert(
                     tid.clone(),
@@ -1193,7 +1487,15 @@ impl Hub {
                 self.pump_codex();
                 self.force_scan = true;
                 let key = format!("codex:{tid}");
-                Ok(SendOutcome { key, provider: Provider::Codex, queued: false, forked: false, short_id: None, worktree: None, message: "Codex thread started.".into() })
+                Ok(SendOutcome {
+                    key,
+                    provider: Provider::Codex,
+                    queued: false,
+                    forked: false,
+                    short_id: None,
+                    worktree: None,
+                    message: "Codex thread started.".into(),
+                })
             }
             Provider::Acp => {
                 let agent_id = req
@@ -1203,8 +1505,23 @@ impl Hub {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "ACP spawn requires an agent id (for example gemini, opencode, goose).".to_string())?
                     .to_string();
-                let handle = spawn_acp_session(&agent_id, cwd_path, Some(prompt.to_string()))?;
+                // Build the session-scoped MCP server list (Tea MCP + bridge) before
+                // `session/new`; the ACP agent starts/stops those stdio children itself.
+                let pending = self.pending_capability_key("acp");
+                let bundle = self.build_capability(&pending, cwd_path);
+                let mcp_servers = bundle.as_ref().map(|b| b.acp_mcp_servers()).unwrap_or_default();
+                if let Some(b) = bundle {
+                    self.capabilities.insert(pending.clone(), b);
+                }
+                let handle = match spawn_acp_session_with_servers(&agent_id, cwd_path, Some(prompt.to_string()), mcp_servers) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.capabilities.remove(&pending);
+                        return Err(e);
+                    }
+                };
                 let key = handle.key.clone();
+                self.rebind_capability(&pending, &key);
                 self.acp.insert(key.clone(), handle);
                 self.force_scan = true;
                 Ok(SendOutcome {
@@ -1234,14 +1551,21 @@ impl Hub {
         Ok((agent, wt))
     }
 
-    /// Unified diff of an isolated agent's worktree against the commit it branched from.
+    /// Base commit for showing/applying an agent's own delta: the merge-base of its branch
+    /// and the current main HEAD, so commits synced from main are not attributed to the agent.
+    fn wt_delta_base(wt: &WorktreeInfo) -> String {
+        worktree::agent_delta_base(Path::new(&wt.path), Path::new(&wt.repo_root)).unwrap_or_else(|| wt.base_ref.clone())
+    }
+
+    /// Unified diff of an isolated agent's worktree against its base (its own changes only).
     pub fn agent_diff(&mut self, key: &str) -> Result<String, String> {
         let (_agent, wt) = self.require_worktree(key)?;
         let path = PathBuf::from(&wt.path);
         if !path.is_dir() {
             return Err(format!("agent worktree does not exist: {}", wt.path));
         }
-        worktree::diff_worktree(&path)
+        let base = Self::wt_delta_base(&wt);
+        worktree::diff_worktree(&path, &base)
     }
 
     /// Apply the complete worktree delta to the clean main workspace (unstaged, checked
@@ -1253,11 +1577,63 @@ impl Hub {
         }
         let repo = PathBuf::from(&wt.repo_root);
         let path = PathBuf::from(&wt.path);
-        worktree::apply_worktree(&repo, &path)?;
+        let base = Self::wt_delta_base(&wt);
+        worktree::apply_worktree(&repo, &path, &base)?;
         self.force_scan = true;
         let msg = format!("Applied worktree {} ({}) to {}; changes are unstaged in the main workspace.", wt.id, wt.branch, wt.repo_root);
         self.emit(HubEvent::Toast { level: "success".into(), text: msg.clone() });
         Ok(msg)
+    }
+
+    /// CI-verified merge (Orca-style worktree → checks → land): the patch is replayed in a
+    /// temporary detached integration worktree, `checks` run there, and only when every
+    /// check passes and the main workspace is still clean is the same patch applied to the
+    /// main workspace. A failing check or conflict leaves the main workspace untouched.
+    /// With `commit`, the merged paths are staged and committed on the current branch.
+    pub fn agent_merge(&mut self, key: &str, checks: &[String], commit: bool, timeout_secs: u64) -> Result<worktree::MergeOutcome, String> {
+        let (agent, wt) = self.require_worktree(key)?;
+        if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+            return Err("Agent is still working; wait for it to finish, stop it, or interrupt before merging its worktree.".into());
+        }
+        let integration_id = format!("merge_{}", self.next_worktree_id());
+        let timeout = Duration::from_secs(timeout_secs.clamp(1, 3600));
+        let outcome =
+            worktree::merge_worktree(Path::new(&wt.repo_root), Path::new(&wt.path), &wt.branch, &wt.base_ref, checks, commit, timeout, &integration_id)?;
+        self.force_scan = true;
+        let msg = if commit {
+            format!(
+                "Merged {} ({}) into {} and committed ({} CI check(s) passed). Worktree kept for cleanup.",
+                wt.id,
+                wt.branch,
+                wt.repo_root,
+                outcome.checks.len()
+            )
+        } else {
+            format!(
+                "Merged {} ({}) into {} as unstaged changes ({} CI check(s) passed). Worktree kept for cleanup.",
+                wt.id,
+                wt.branch,
+                wt.repo_root,
+                outcome.checks.len()
+            )
+        };
+        self.emit(HubEvent::Toast { level: "success".into(), text: msg });
+        Ok(outcome)
+    }
+
+    /// GitHub-style "update branch": merge the current main HEAD into the agent's branch
+    /// inside its worktree so newer commits are included and conflicts surface as normal
+    /// conflict markers there (resolve + `git add`, then `te agents merge` again).
+    pub fn agent_sync(&mut self, key: &str, abort: bool) -> Result<worktree::SyncOutcome, String> {
+        let (agent, wt) = self.require_worktree(key)?;
+        if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+            return Err("Agent is still working; wait for it to finish, stop it, or interrupt before syncing its worktree with main.".into());
+        }
+        let outcome = worktree::sync_worktree_with_main(Path::new(&wt.path), Path::new(&wt.repo_root), &wt.branch, abort)?;
+        self.force_scan = true;
+        let level = if outcome.clean { "info" } else { "warning" };
+        self.emit(HubEvent::Toast { level: level.into(), text: outcome.message.clone() });
+        Ok(outcome)
     }
 
     /// Remove an agent's isolated worktree and branch (refuses dirty worktrees unless forced).
@@ -1266,12 +1642,18 @@ impl Hub {
         if !force && (agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput)) {
             return Err("Agent is still working; stop it first or pass force to clean up its worktree.".into());
         }
-        worktree::remove_worktree(Path::new(&wt.repo_root), Path::new(&wt.path), &wt.branch, force)?;
+        let branch_deleted = worktree::remove_worktree(Path::new(&wt.repo_root), Path::new(&wt.path), &wt.branch, force, false)?;
         self.worktrees.remove(key);
         self.conflicts.retain(|_, c| !c.agents.contains(&key.to_string()));
+        self.paused.remove(key);
+        self.sync_paused_from_conflicts();
         self.save_state();
         self.force_scan = true;
-        let msg = format!("Removed worktree {} ({}) and branch {}.", wt.path, wt.id, wt.branch);
+        let msg = if branch_deleted {
+            format!("Removed worktree {} ({}) and branch {}.", wt.path, wt.id, wt.branch)
+        } else {
+            format!("Removed worktree {} ({}); branch {} was kept because it has unmerged commits (merge it or delete it manually).", wt.path, wt.id, wt.branch)
+        };
         self.emit(HubEvent::Toast { level: "info".into(), text: msg.clone() });
         Ok(msg)
     }
@@ -1287,7 +1669,8 @@ impl Hub {
             }
         }
         self.force_scan = true;
-        let msg = format!("Resumed {key}; conflict on `{}` with {} acknowledged. Apply/merge or clean up the worktrees before sending new edits.", p.path, p.other);
+        let msg =
+            format!("Resumed {key}; conflict on `{}` with {} acknowledged. Apply/merge or clean up the worktrees before sending new edits.", p.path, p.other);
         self.emit(HubEvent::Toast { level: "info".into(), text: msg.clone() });
         Ok(msg)
     }
@@ -1298,7 +1681,7 @@ impl Hub {
         }
         let agent = self.agents.iter().find(|a| a.key == key).cloned().ok_or_else(|| format!("unknown agent: {key}"))?;
         match agent.provider {
-            Provider::Claude => self.stop_claude(&agent),
+            Provider::Claude => self.stop_claude_and_release(&agent),
             Provider::Codex => self.interrupt_codex(&agent),
             Provider::Acp => Err("ACP sessions do not support interrupt from Tea yet; wait for the turn to finish or answer its approval card.".into()),
             Provider::Tea => Err("Tea sessions are cancelled from Tea Chats (Esc / Stop).".into()),
@@ -1324,6 +1707,17 @@ impl Hub {
         Ok(format!("Stopped Claude background session {short}; the conversation is kept and can be woken with a new message."))
     }
 
+    /// Explicit `stop` / `interrupt` of a Claude session: stop the background
+    /// process and release its injected capability files (the capabilities end
+    /// with the session; a later wake creates a fresh bundle).
+    fn stop_claude_and_release(&mut self, agent: &AgentSummary) -> Result<String, String> {
+        let out = self.stop_claude(agent);
+        if out.is_ok() {
+            self.capabilities.remove(&agent.key);
+        }
+        out
+    }
+
     fn interrupt_codex(&mut self, agent: &AgentSummary) -> Result<String, String> {
         let tid = agent.native_id.clone();
         let owned = self.managed_codex.contains(&tid) || self.runtime_threads.get(&tid).map(|t| t.owned).unwrap_or(false);
@@ -1333,12 +1727,19 @@ impl Hub {
         self.ensure_codex()?;
         if !self.runtime_threads.contains_key(&tid) {
             let rollout_path = agent.transcript_path.clone().or_else(|| self.find_codex_rollout(&tid));
+            let caps_key = format!("codex:{tid}");
+            let caps_ws = agent.workspace.clone().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| self.default_capability_workspace());
+            let caps = self.ensure_codex_capability(&caps_key, &caps_ws);
             let mut resume_params = json!({"threadId": tid, "excludeTurns": true});
             if let Some(path) = &rollout_path {
                 resume_params["path"] = json!(path.to_string_lossy());
             }
+            if let Some(cfg) = caps {
+                resume_params["config"] = cfg;
+            }
             let result = self.codex_request("thread/resume", resume_params, CODEX_OP_TIMEOUT)?;
             let (rid, cwd, path) = codex::thread_from_result(&result).ok_or_else(|| "codex thread/resume returned no thread".to_string())?;
+            self.rebind_capability(&caps_key, &format!("codex:{rid}"));
             self.runtime_threads.insert(
                 rid.clone(),
                 RuntimeThread { id: rid, cwd: cwd.or_else(|| agent.workspace.clone()), model: agent.model.clone(), path, owned: true, ..Default::default() },
@@ -1402,7 +1803,9 @@ impl Hub {
         }
         let agent = self.agents.iter().find(|a| a.key == key).cloned().ok_or_else(|| format!("unknown agent: {key}"))?;
         if self.paused.contains_key(key) {
-            return Err(format!("Agent {key} is paused because of a file conflict; resolve it and run `te agents resume {key}` before enabling auto-guidance."));
+            return Err(format!(
+                "Agent {key} is paused because of a file conflict; resolve it and run `te agents resume {key}` before enabling auto-guidance."
+            ));
         }
         if !agent.capabilities.follow_up || agent.capabilities.fork_required {
             return Err("Take this agent over first (send it a message so Tea has a managed copy), then enable auto-guidance.".into());
@@ -1616,7 +2019,8 @@ impl Hub {
                 }
                 let scope = normalize_scope(Path::new(&wt.repo_root));
                 let touched = agent.started_at.unwrap_or(now);
-                for path in worktree::changed_paths(&wt_path) {
+                let base = Self::wt_delta_base(wt);
+                for path in worktree::changed_paths(&wt_path, &base) {
                     overlaps.entry((scope.clone(), path)).or_default().entry(agent.key.clone()).or_insert((true, touched));
                 }
                 continue;
@@ -1665,54 +2069,103 @@ impl Hub {
             let all_shared = list.iter().all(|c| !c.1);
             let kind = if all_shared { "shared_write" } else { "merge_risk" };
             let map_key = format!("{kind}|{scope}|{path}");
-            if let Some(mut old) = existing.get(&map_key).cloned() {
-                old.agents = involved;
-                next.insert(map_key, old);
-                continue;
-            }
+            let prev = existing.get(&map_key).cloned();
             if all_shared {
                 let (later, _, _) = list.last().cloned().expect("at least two claims");
                 let other = list.iter().filter(|c| c.0 != later).map(|c| c.0.clone()).collect::<Vec<_>>().join(", ");
-                let mut notes: Vec<String> = Vec::new();
-                if let Some(later_agent) = agents.iter().find(|a| a.key == later).cloned() {
-                    if later_agent.status.is_busy() {
-                        match later_agent.provider {
-                            Provider::Claude => {
-                                if let Err(e) = self.stop_claude(&later_agent) {
-                                    notes.push(format!("could not interrupt: {e}"));
-                                }
-                            }
-                            Provider::Codex => {
-                                if let Err(e) = self.interrupt_codex(&later_agent) {
-                                    notes.push(format!("could not interrupt: {e}"));
-                                }
-                            }
-                            Provider::Acp => notes.push("ACP turns cannot be interrupted yet; its current turn may still write".into()),
-                            Provider::Tea => {}
+                if self.conflict_policy == ConflictPolicy::Pause {
+                    // Keep an existing entry for the same later writer (including an
+                    // acknowledged paused=false from `te agents resume`), refreshing membership.
+                    // A new later writer is a fresh conflict and gets paused.
+                    if let Some(mut old) = prev.clone() {
+                        if old.kind == "shared_write" && old.later.as_deref() == Some(later.as_str()) {
+                            old.agents = involved;
+                            next.insert(map_key, old);
+                            continue;
                         }
                     }
+                    let mut notes: Vec<String> = Vec::new();
+                    if let Some(later_agent) = agents.iter().find(|a| a.key == later).cloned() {
+                        if later_agent.status.is_busy() {
+                            match later_agent.provider {
+                                Provider::Claude => {
+                                    if let Err(e) = self.stop_claude(&later_agent) {
+                                        notes.push(format!("could not interrupt: {e}"));
+                                    }
+                                }
+                                Provider::Codex => {
+                                    if let Err(e) = self.interrupt_codex(&later_agent) {
+                                        notes.push(format!("could not interrupt: {e}"));
+                                    }
+                                }
+                                Provider::Acp => notes.push("ACP turns cannot be interrupted yet; its current turn may still write".into()),
+                                Provider::Tea => {}
+                            }
+                        }
+                    }
+                    let mut message = format!(
+                        "File conflict on `{path}`: {other} and {later} both modified it in the shared workspace. Paused {later} to prevent an overwrite; resolve the overlap, then run `te agents resume {later}`."
+                    );
+                    if !notes.is_empty() {
+                        message.push_str(&format!(" ({})", notes.join("; ")));
+                    }
+                    next.insert(
+                        map_key,
+                        ConflictInfo {
+                            path: path.clone(),
+                            agents: involved,
+                            kind: "shared_write".into(),
+                            later: Some(later.clone()),
+                            paused: true,
+                            message: message.clone(),
+                        },
+                    );
+                    self.emit(HubEvent::Toast { level: "warning".into(), text: message });
+                } else {
+                    // Default: inform only. Both agents keep working (the user may need both
+                    // features); same-file edits in a shared directory are applied
+                    // sequentially and should be reviewed/merged afterwards. Worktree
+                    // isolation (the default for new agents in git repos) avoids this and
+                    // lets `te agents merge` combine non-overlapping edits automatically.
+                    let names = involved.join(", ");
+                    let message = format!(
+                        "Shared-file overlap on `{path}`: {names} both changed it in the shared workspace (later: {later}). Both continue; review and combine their changes when done, or use isolated worktrees (`te agents spawn` auto-isolates in git repos) so `te agents merge` can three-way merge them. Set TEA_AGENT_CONFLICT_POLICY=pause to pause the later writer automatically."
+                    );
+                    let changed = match &prev {
+                        None => true,
+                        Some(old) => old.kind != "shared_write" || old.later.as_deref() != Some(later.as_str()) || old.agents != involved,
+                    };
+                    next.insert(
+                        map_key,
+                        ConflictInfo {
+                            path: path.clone(),
+                            agents: involved,
+                            kind: "shared_write".into(),
+                            later: Some(later.clone()),
+                            paused: false,
+                            message: message.clone(),
+                        },
+                    );
+                    if changed {
+                        self.emit(HubEvent::Toast { level: "warning".into(), text: message });
+                    }
                 }
-                let mut message = format!(
-                    "File conflict on `{path}`: {other} and {later} both modified it in the shared workspace. Paused {later} to prevent an overwrite; resolve the overlap, then run `te agents resume {later}`."
-                );
-                if !notes.is_empty() {
-                    message.push_str(&format!(" ({})", notes.join("; ")));
-                }
-                next.insert(
-                    map_key,
-                    ConflictInfo { path: path.clone(), agents: involved, kind: "shared_write".into(), later: Some(later.clone()), paused: true, message: message.clone() },
-                );
-                self.emit(HubEvent::Toast { level: "warning".into(), text: message });
             } else {
                 let names = list.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join(" and ");
                 let message = format!(
-                    "Merge conflict risk on `{path}`: {names} both changed it in isolated worktrees. Apply one worktree first, then resolve or rebase the other before applying it."
+                    "Same-file change by {names} on `{path}` in isolated worktrees. Both continue safely; `te agents merge` now three-way merges each branch in turn, auto-combining non-overlapping edits and reporting conflicts without touching the main workspace."
                 );
+                let changed = match &prev {
+                    None => true,
+                    Some(old) => old.kind != "merge_risk" || old.agents != involved,
+                };
                 next.insert(
                     map_key,
                     ConflictInfo { path: path.clone(), agents: involved, kind: "merge_risk".into(), later: None, paused: false, message: message.clone() },
                 );
-                self.emit(HubEvent::Toast { level: "warning".into(), text: message });
+                if changed {
+                    self.emit(HubEvent::Toast { level: "warning".into(), text: message });
+                }
             }
         }
         self.conflicts = next;
@@ -1721,13 +2174,12 @@ impl Hub {
 
     /// Maintain `paused` from conflict entries; auto-resume agents whose overlap cleared.
     fn sync_paused_from_conflicts(&mut self) {
-        let now = now_secs();
         let mut next: HashMap<String, PauseInfo> = HashMap::new();
         for c in self.conflicts.values() {
             if c.kind == "shared_write" && c.paused {
                 if let Some(later) = &c.later {
                     let other = c.agents.iter().filter(|a| *a != later).cloned().collect::<Vec<_>>().join(", ");
-                    next.entry(later.clone()).or_insert_with(|| PauseInfo { conflict_key: c.key(), path: c.path.clone(), other, at: now });
+                    next.entry(later.clone()).or_insert_with(|| PauseInfo { path: c.path.clone(), other });
                 }
             }
         }
@@ -1799,15 +2251,33 @@ impl Hub {
                 self.agent_apply(&key)?;
                 Ok(())
             }
+            HubCommand::AgentMerge { key, checks, commit, timeout_secs } => {
+                self.agent_merge(&key, &checks, commit, timeout_secs)?;
+                Ok(())
+            }
             HubCommand::AgentCleanup { key, force } => {
                 self.agent_cleanup(&key, force)?;
+                Ok(())
+            }
+            HubCommand::SyncAgent { key, abort } => {
+                self.agent_sync(&key, abort)?;
                 Ok(())
             }
             HubCommand::ResumeAgent { key } => {
                 self.resume_agent(&key)?;
                 Ok(())
             }
-            HubCommand::Shutdown => Ok(()),
+            HubCommand::Shutdown => {
+                // Release every session-scoped capability bundle (temp config dirs).
+                // Codex threads live inside our app-server child, so stop it as well;
+                // Claude background daemon sessions persist but lose their injected
+                // temp config, as designed (capabilities end with the managed session).
+                self.capabilities.clear();
+                if let Some(mut rt) = self.codex.take() {
+                    rt.shutdown();
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2011,7 +2481,13 @@ fn write_paths_from_event(ev: &AgentEvent) -> Vec<String> {
     if (tl.contains("file change") || tl.contains("filechange")) && out.is_empty() {
         for part in ev.text.split(',') {
             let p = part.trim();
-            let p = p.strip_prefix("add ").or_else(|| p.strip_prefix("update ")).or_else(|| p.strip_prefix("delete ")).or_else(|| p.strip_prefix("move ")).unwrap_or(p).trim();
+            let p = p
+                .strip_prefix("add ")
+                .or_else(|| p.strip_prefix("update "))
+                .or_else(|| p.strip_prefix("delete "))
+                .or_else(|| p.strip_prefix("move "))
+                .unwrap_or(p)
+                .trim();
             if !p.is_empty() {
                 out.push(p.to_string());
             }

@@ -13,7 +13,7 @@ use crate::i18n::{t, tv};
 use crate::icons::{self, Icon};
 use crate::state::{ChatState, Item, NoticeLevel, Plan};
 use crate::theme::Palette;
-use crate::ui::{alpha, btn_state_colors, deepen, markdown, row_button_states, state_button, Btn};
+use crate::ui::{alpha, btn_state_colors, deepen, markdown, row_button_states, state_button, working, Btn};
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
@@ -1285,16 +1285,34 @@ fn draw_timeline_tail(ui: &mut Ui, pal: &Palette, st: &ChatState, links: &mut ma
         }
     }
     if st.is_busy() {
+        let now = ui.input(|i| i.time);
+        // Anchor the rotation to when this busy stretch began (first phrase gets a full beat)
+        // and vary it per session and per turn so long chats keep some variety.
+        let session_key = st.session_id.as_deref().unwrap_or("tea");
+        let busy_key = ("chat", session_key);
+        let elapsed = working::busy_elapsed(ui.ctx(), busy_key, now);
+        let rotation = working::offset_for(session_key) ^ (st.turn_seq as usize);
         ui.horizontal(|ui| {
-            ui.spinner();
-            let mut s = t("Tea is working");
-            if st.step > 0 {
-                s.push_str(&format!(" · {}", tv("step {n}", &[("n", &st.step.to_string())])));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            working::dots(ui, pal.text_2);
+            let full = working::phrase(elapsed, rotation);
+            let step = if st.step > 0 { format!(" · {}", tv("step {n}", &[("n", &st.step.to_string())])) } else { String::new() };
+            // Truncate the phrase (not the suffix) so a long translation never pushes the step
+            // counter off a narrow pane; the full phrase stays available as a tooltip.
+            let font = FontId::proportional(12.0);
+            let avail = (ui.available_width() - 4.0).max(80.0);
+            let step_w = if step.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(step.clone(), font.clone(), pal.text_2).size().x };
+            let shown = crate::ui::truncate_width(ui.painter(), &full, font, (avail - step_w).max(40.0));
+            let mut text = shown.clone();
+            text.push_str(&step);
+            let resp = ui.label(RichText::new(text).size(12.0).color(pal.text_2));
+            if shown != full {
+                resp.on_hover_text(full.as_str());
             }
-            s.push('…');
-            ui.label(RichText::new(s).size(12.0).color(pal.text_2));
         });
         ui.add_space(6.0);
+    } else {
+        working::reset_busy(ui.ctx(), ("chat", st.session_id.as_deref().unwrap_or("tea")));
     }
     if let Some(out) = &st.outcome {
         let outcome = out.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
@@ -1354,8 +1372,10 @@ fn draw_assistant(ui: &mut Ui, pal: &Palette, reasoning_id: Id, text: &str, reas
                     } else {
                         markdown::draw(ui, pal, text);
                     }
-                } else if streaming && !has_reasoning {
-                    ui.spinner();
+                } else if streaming {
+                    // Answer text hasn't arrived yet (fresh stream or reasoning-only): show the
+                    // thinking pulse, below the collapsed Reasoning header when there is one.
+                    working::dots(ui, pal.muted);
                 }
             });
         });

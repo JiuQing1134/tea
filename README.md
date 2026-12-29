@@ -41,6 +41,11 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
   - **ACP 协议**：内置 Agent Client Protocol 客户端（NDJSON JSON-RPC：`initialize` → `session/new` → `session/prompt`、`session/update` 流式时间线、`session/request_permission` 审批卡片、`fs/read_text_file`），目录中 **23 个 Agent** 带 ACP 启动参数（Gemini CLI、OpenCode、Goose、Cline、Cursor、Copilot、Kimi、Droid、Qwen Code、CodeBuddy、Grok 等），可在 New agent 中直接启动并多轮对话。
   - **Tea**：`~/.tea/projects/*/sessions/*/events.jsonl` 只读镜像到同一列表与时间线，对话仍在 Chats 中继续。
   - **自动指导（Guide to completion）**：为 Agent 设置目标与最大督促次数，Tea 在空闲时检查最终回复是否以 `[TEA_DONE]` 结尾，否则持续下达下一步督促；指令与托管关系持久化到 `~/.tea/agents-state.json`。
+  - **工作中指示**：Agents 时间线与 Chats 忙碌行不再使用 28 px 大圆弧 spinner，改为紧凑三点脉冲（3 个 2.5 px 圆点、亮度波从左到右、约 18.6×14 px、~30 fps 自请求重绘）并显示每 5 秒轮换的趣味状态短语（12 条 × 7 语言，按 Agent key / 会话与回合错开、每段忙碌从第一条完整显示，如「正在憋大招…」「别催，正在飞奔…」）；短语过长时在行内截断并悬停显示全文，`· 第 N 步` 后缀优先保留；流式回复只有推理、尚无正文时，助手气泡内（推理折叠标题下方）也显示同一三点。
+  - **同一文件并发修改的隔离与合并（参考 Orca 的 worktree/PR+CI 合并流）**：
+    - **每个新 Agent 自动独立 git worktree**（仓库有提交时默认开启；`--no-isolate` / `TEA_AGENT_ISOLATE=0` 关闭）：`.tea/worktrees/agents/<id>` + 分支 `tea/agent-<id>`，主工作区不被直接写入；`.tea/` 自动写入本仓 `.git/info/exclude`；为 Claude 自动登记主 checkout 根的 workspace trust（`TEA_CLAUDE_AUTO_TRUST=0` 关闭）。`te agents diff / apply / cleanup <key>` 查看、应用、清理；清理用安全的 `git branch -d`，未合并分支会保留。
+    - **工作区级跨进程文件锁**（Tea 工具写入路径）：`write / edit / apply_patch / office_create|edit / revert` 在读取指纹前获取 `<workspace>/.tea/locks/<hash>.lock`（进程内 claim + `fs2` 文件锁，崩溃自动释放），持有至写入与 FileLedger 更新完成，消除同文件 TOCTOU；多文件补丁按路径排序加锁避免死锁。仅覆盖 Tea 工具写入，shell 与外部 CLI 自身写入需靠 worktree 隔离。
+    - **合并协调 + CI 合并**：`Hub` 持续比较各 Agent 改动路径——独立 worktree 改同一相对路径标记 `merge_risk`，**两个 Agent 都继续工作**，之后由 `te agents merge` 做真正的三方 git 合并（不同功能的非重叠改动自动合并，只有真正重叠冲突才报告并保持主工作区不变）；共享工作区两个活跃 Agent 改同一路径默认 `shared_write` **仅警告、不暂停任何人**（两边可能都在做需要的功能），可设 `TEA_AGENT_CONFLICT_POLICY=pause` 切到严格模式（暂停/中断后写者，`te agents resume <key>` 恢复）；`te agents merge <key> [--check CMD]… [--no-commit]` 像 GitHub 分支一样「一个做完再合并一个」：先把 worktree 改动提交到 `tea/agent-<id>` 分支，在临时 detached integration worktree 中做**三方 `git merge`** 并运行检查（CLI 默认用 `tea-runner` 自动探测 build/test 计划），全部通过且主工作区仍干净才在主分支生成**真实 merge commit**（这是默认行为；分支成为祖先，cleanup 可安全 `git branch -d`）；`--no-commit` 则以未暂存改动落入。后面的 Agent 合并时，若与已合并内容不重叠会自动同时保留两边改动；真正冲突会停下且不改主工作区——用 `te agents sync <key>` 把当前 main 合进该 Agent 的分支/worktree（冲突标记只出现在冲突文件里，解决后 `git add` 再 `te agents merge`；`--abort` 可取消），无需让 Agent 重读或重写整个主文件。桌面 Agents 详情在严格模式暂停时显示冲突横幅与 Resume 按钮。
   - **Agent / Provider 目录与品牌图标**：**51 个 Agent**（49 个内嵌 96×96 图标，标记本机是否安装/找到配置与 ACP 就绪；Settings → Agents）与 **59 个模型服务商 / 编程套餐 / 中转 / 本地服务**（56 个内嵌 64×64 图标；Settings → Models & API → Provider library，点击即预填端点、协议与默认模型）。图标来源与商标声明见 `crates/tea-agents/assets/*-ICON-SOURCES.md`。
 - **调试（DAP）**：`tea-dap` 客户端 + `debug` 工具 + `te debug` CLI + 原生桌面 Debug 面板；Python → debugpy、Rust / C / C++ → lldb-dap；断点（含条件 `condition`、命中次数 `hitCondition`、日志点 `logMessage`）、步进、栈帧、Locals、Evaluate；桌面面板另有断点 gutter / 条件编辑 / F5·Shift+F5·F10·F11 / 监视表达式（持久化、每次停下自动求值）/ 多会话 / 断点实时同步。
 - **编排（Items / Tasks）**：持久化 Item / Task，每个 Task 独立会话 + 审批 + 验证报告；跨线程/进程文件锁与唯一原子临时文件；信号量并发；git 仓库自动 worktree 隔离（`task diff` / `task apply` / `task cleanup`），Apply 要求主工作区 tracked 状态干净且先做 `git apply --check`；`pause` / `cancel` / `steer`。
@@ -85,7 +90,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 | `te approvals` | `list / revoke / clear` 持久化授权 |
 | `te taint` | `status / clear` 会话 taint 标记 |
 | `te mcp` | `list` 连接配置的 MCP 服务器并列出工具 |
-| `te agents` | 多 Agent 控制：`list / show / send [--now|--wait|--auto-approve] / spawn --provider claude\|codex\|acp [--agent ID] / interrupt / stop / guide [--stay] / unguide / approve` |
+| `te agents` | 多 Agent 控制：`list / show / send [--now|--wait|--auto-approve] / spawn --provider claude\|codex\|acp [--agent ID] [--isolate\|--no-isolate] / interrupt / stop / guide [--stay] / unguide / approve / diff / apply / merge [--check CMD]… [--no-commit] / sync [--abort] / cleanup / resume` |
 | `te balance` | DeepSeek 账户余额 |
 | `te models` | 列出 OpenAI 兼容 / Anthropic Messages 端点暴露的模型（Key 取自环境变量；桌面端「获取模型列表」即调用它） |
 | `te ab` | 真实模型 / 弱模型 A/B 基准 |
@@ -206,6 +211,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 - Windows 安装包**未签名**（无证书；可信代码签名按用户要求放弃，不再提供签名脚本）。
 - 多 Agent 限制：外部运行中的 Claude 交互会话只能接管**副本**，外部 Codex 线程只能 fork 后控制；ACP 会话随 Tea 进程退出且暂不支持中断/停止；51 个 Agent 目录中具备实时控制的是 Claude Code、Codex 与 23 个 ACP Agent（其余提供图标、本机检测与配置路径）；Codex 隔离 home（`~/.tea/codex-home`）下的线程只在 Tea 内可见；部分 Agent/Provider 图标为字母占位（来源与商标声明见 `crates/tea-agents/assets/*-ICON-SOURCES.md`）。
+- 同一文件并发修改：自动 worktree 隔离只作用于 `te agents spawn`（及桌面 New agent）；接管/续聊外部已有会话仍在原目录。文件锁仅拦截 Tea 自身工具写入（shell、外部 CLI 的 Bash/Edit 不受 lock 文件约束）；共享工作区的冲突检测依赖转录中可识别的写入类工具调用，可能漏掉纯 shell 写入。`te agents merge` 的 CI 检查默认自动探测 Rust/Python/C/C++（其他项目请传 `--check`）；不含推送远端/PR/GitHub Merge Queue。Claude 自动信任只写入主 checkout 根条目，不改变 sandbox/权限策略。
 - 桌面端不内嵌终端；它通过 `Run` 菜单打开系统终端，因此终端能力与快捷键由所用终端程序决定。
 - 原生桌面端 Debug 窗口已实现（Program/Args/Adapter、gutter 断点、条件断点、F5/Shift+F5/F10/F11/Shift+F11、调用栈、变量、求值、监视持久化、多会话、断点实时同步）；界面条件编辑只覆盖 `condition`（hitCondition / logMessage 见 `debug` 工具与 CLI）；变量只展开一层；编辑器有轻量词法语法高亮、无 LSP 补全；Linux 与 macOS 未经真机验证。
 - 最小窗口 1000×640；达到最小宽度时左右面板自动切换为浮层抽屉，聊天与输入框保持全宽。

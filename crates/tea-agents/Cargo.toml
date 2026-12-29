@@ -17,7 +17,13 @@ path = "src/bin/tea-fake-app-server.rs"
 name = "tea-fake-acp"
 path = "src/bin/tea-fake-acp.rs"
 
+[[bin]]
+name = "tea-mcp-bridge"
+path = "src/bin/tea-mcp-bridge.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 tea-config = { path = "../tea-config" }
+tea-context = { path = "../tea-context" }
+tea-workspace = { path = "../tea-workspace" }

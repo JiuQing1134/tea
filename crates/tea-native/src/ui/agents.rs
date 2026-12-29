@@ -24,6 +24,7 @@ enum Action {
     Send { force: bool },
     StopAgent,
     Approval { key: String, request_id: String, decision: String },
+    ResumeAgent,
 }
 
 fn provider_icon(provider: Provider) -> (&'static str, &'static str) {
@@ -232,6 +233,9 @@ pub fn draw_sidebar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             // line 2: provider · status · workspace
             let kind_label = if a.provider == Provider::Acp { icon_name.as_str() } else { a.provider.display_name() };
             let mut meta = format!("{kind_label} · {}", status_label(a.status));
+            if a.paused {
+                meta.push_str(&format!(" · {}", t("Paused")));
+            }
             if !a.workspace_label().is_empty() {
                 meta.push_str(&format!(" · {}", a.workspace_label()));
             }
@@ -279,6 +283,7 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let directive = app.agents.directive_for(&selected).cloned();
     let directive_open = app.agents.directive_open;
     let status_text = app.agents.status.clone();
+    let conflict_note: Option<String> = app.agents.conflicts.iter().find(|c| c.agents.iter().any(|k| k == &selected)).map(|c| c.message.clone());
 
     let mut action: Option<Action> = None;
     let inner_l = rect.left() + 18.0;
@@ -377,6 +382,31 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         ui.painter().text(pos2(banner.left() + 8.0, banner.center().y), Align2::LEFT_CENTER, text, FontId::proportional(11.5), pal.text);
         tl_top = banner.bottom() + 6.0;
     }
+    if agent.paused {
+        let banner = Rect::from_min_size(pos2(inner_l, tl_top), vec2(inner_w, 34.0));
+        ui.painter().rect_filled(banner, egui::CornerRadius::same(8), pal.warning_soft);
+        ui.painter().rect_stroke(banner, egui::CornerRadius::same(8), Stroke::new(1.0_f32, pal.warning), egui::StrokeKind::Inside);
+        let btn_w = 86.0_f32;
+        let note = agent.conflict_note.clone().unwrap_or_else(|| t("Paused"));
+        let text = ui::truncate_width(ui.painter(), &note, FontId::proportional(11.5), (inner_w - btn_w - 24.0).max(60.0));
+        ui.painter().text(pos2(banner.left() + 8.0, banner.center().y), Align2::LEFT_CENTER, text, FontId::proportional(11.5), pal.text);
+        let r = Rect::from_min_size(pos2(banner.right() - btn_w - 4.0, banner.top() + 3.0), vec2(btn_w, 28.0));
+        let label = t("Resume");
+        let resp = ui.scope_builder(UiBuilder::new().max_rect(r), |ui| ui::text_button(ui, pal, &label, Btn::Primary, true)).inner;
+        app.agents.resume_rect = Some(r);
+        if resp.clicked() {
+            action = Some(Action::ResumeAgent);
+        }
+        tl_top = banner.bottom() + 6.0;
+    } else if let Some(note) = conflict_note {
+        // Warn mode (default): both agents keep working; show the overlap without pausing.
+        let banner = Rect::from_min_size(pos2(inner_l, tl_top), vec2(inner_w, 34.0));
+        ui.painter().rect_filled(banner, egui::CornerRadius::same(8), pal.warning_soft);
+        ui.painter().rect_stroke(banner, egui::CornerRadius::same(8), Stroke::new(1.0_f32, pal.warning), egui::StrokeKind::Inside);
+        let text = ui::truncate_width(ui.painter(), &note, FontId::proportional(11.5), inner_w - 16.0);
+        ui.painter().text(pos2(banner.left() + 8.0, banner.center().y), Align2::LEFT_CENTER, text, FontId::proportional(11.5), pal.text);
+        tl_top = banner.bottom() + 6.0;
+    }
 
     // ---- timeline + approvals ----
     let tl_rect = Rect::from_min_max(pos2(inner_l, tl_top), pos2(inner_r, timeline_rect.bottom().max(tl_top + 40.0)));
@@ -424,14 +454,27 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
                         }
                     }
                 }
+                let busy_key = ("agent", selected.as_str());
                 if working {
+                    let now = ui.input(|i| i.time);
+                    let elapsed = ui::working::busy_elapsed(ui.ctx(), busy_key, now);
+                    let rotation = ui::working::offset_for(&selected);
                     ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(egui::RichText::new(t("Working…")).size(11.5).color(pal.muted));
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui::working::dots(ui, pal.text_2);
+                        let full = ui::working::phrase(elapsed, rotation);
+                        let shown = ui::truncate_width(ui.painter(), &full, FontId::proportional(11.5), (ui.available_width() - 4.0).max(60.0));
+                        let resp = ui.label(egui::RichText::new(&shown).size(11.5).color(pal.muted));
+                        if shown != full {
+                            resp.on_hover_text(full.as_str());
+                        }
                     });
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
-                } else if agent.status == AgentStatus::WaitingApproval {
-                    ui.label(egui::RichText::new(t("Needs approval")).size(11.5).color(pal.warning).strong());
+                } else {
+                    ui::working::reset_busy(ui.ctx(), busy_key);
+                    if agent.status == AgentStatus::WaitingApproval {
+                        ui.label(egui::RichText::new(t("Needs approval")).size(11.5).color(pal.warning).strong());
+                    }
                 }
                 ui.add_space(6.0);
             });
@@ -1083,6 +1126,7 @@ fn apply_action(app: &mut NativeApp, action: Action, ctx: &egui::Context) {
         Action::Send { force } => app.send_agent_prompt(force, ctx),
         Action::StopAgent => app.stop_selected_agent(ctx),
         Action::Approval { key, request_id, decision } => app.answer_agent_approval(&key, &request_id, &decision, ctx),
+        Action::ResumeAgent => app.resume_selected_agent(ctx),
     }
 }
 

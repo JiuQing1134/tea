@@ -172,6 +172,41 @@ fn acp_load_session_resumes_existing_and_unknown_sessions() {
 }
 
 #[test]
+fn acp_new_and_load_session_inject_mcp_servers() {
+    let dir = TempDir::new("mcp");
+    let capture = dir.path().join("capture.jsonl");
+    let capture_str = capture.to_string_lossy().to_string();
+    let mut client = AcpClient::spawn(&launch(dir.path(), &[("TEA_FAKE_ACP_MCP_CAPTURE", &capture_str)], &[])).expect("spawn fake acp");
+    client.initialize().expect("initialize");
+    let servers = vec![
+        serde_json::json!({"name": "docs", "command": "docs-mcp", "args": ["--stdio"], "env": [{"name": "TOKEN", "value": "x"}]}),
+        serde_json::json!({"type": "http", "name": "remote", "url": "https://example.invalid/mcp", "headers": []}),
+    ];
+    let session = client.new_session_with_servers(dir.path(), &servers).expect("new session with mcp servers");
+    client.load_session_with_servers(&session, dir.path(), &servers).expect("load session with mcp servers");
+    client.shutdown();
+
+    let records: Vec<Value> = std::fs::read_to_string(&capture).unwrap().lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["method"], "session/new");
+    assert_eq!(records[0]["sessionId"], serde_json::json!(session));
+    assert_eq!(records[0]["mcpServers"], Value::Array(servers.clone()));
+    assert_eq!(records[1]["method"], "session/load");
+    assert_eq!(records[1]["sessionId"], serde_json::json!(session));
+    assert_eq!(records[1]["mcpServers"], Value::Array(servers));
+
+    // The default helpers keep sending an empty mcpServers array (backwards compatible).
+    let capture2 = dir.path().join("capture2.jsonl");
+    let capture2_str = capture2.to_string_lossy().to_string();
+    let mut plain = AcpClient::spawn(&launch(dir.path(), &[("TEA_FAKE_ACP_MCP_CAPTURE", &capture2_str)], &[])).expect("spawn fake acp 2");
+    plain.initialize().expect("initialize");
+    plain.new_session(dir.path()).expect("plain session");
+    plain.shutdown();
+    let rec: Value = serde_json::from_str(std::fs::read_to_string(&capture2).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(rec["mcpServers"], serde_json::json!([]));
+}
+
+#[test]
 fn acp_permission_callback_choice_is_sent_and_reflected() {
     let dir = TempDir::new("perm");
     let mut client = AcpClient::spawn(&launch(dir.path(), &[("TEA_FAKE_ACP_PERMISSION", "1")], &[])).expect("spawn fake acp");

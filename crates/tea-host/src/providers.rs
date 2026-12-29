@@ -1,6 +1,7 @@
 //! Provider profiles (Settings → 模型与 API / Models & API): named OpenAI-compatible or
 //! Anthropic Messages endpoints with their API key, stored host-side in
-//! `<config dir>/providers.json` (`%APPDATA%\tea\providers.json` on Windows).
+//! `<config dir>/providers_config.json` (legacy `providers.json` is read and
+//! copied to the new name on first load; new writes always target the new file).
 //!
 //! Security: the raw API key never crosses IPC back to the UI. `providers_list` /
 //! `providers_save` return a public view with `has_key` and a masked `key_hint`
@@ -98,8 +99,17 @@ pub struct StartProfile {
     pub auth: String,
 }
 
+/// Canonical providers config file name (`<config dir>/providers_config.json`).
+pub const PROVIDERS_FILE: &str = "providers_config.json";
+/// Legacy providers config file name (`<config dir>/providers.json`).
+pub const LEGACY_PROVIDERS_FILE: &str = "providers.json";
+
 pub fn providers_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("providers.json")
+    config_dir.join(PROVIDERS_FILE)
+}
+
+fn legacy_providers_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(LEGACY_PROVIDERS_FILE)
 }
 
 /// Normalize a provider kind (`anthropic` | `openai`), accepting common aliases.
@@ -252,12 +262,20 @@ fn normalize_models(v: &Value) -> Vec<String> {
 
 fn load_profiles_checked(config_dir: &Path) -> Result<Vec<ProviderProfile>, String> {
     let path = providers_path(config_dir);
-    let text = match std::fs::read_to_string(&path) {
+    let legacy = legacy_providers_path(config_dir);
+    let (read_path, from_legacy) = if path.is_file() {
+        (path.clone(), false)
+    } else if legacy.is_file() {
+        (legacy.clone(), true)
+    } else {
+        return Ok(Vec::new());
+    };
+    let text = match std::fs::read_to_string(&read_path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        Err(e) => return Err(format!("cannot read {}: {e}", read_path.display())),
     };
-    let v = serde_json::from_str::<Value>(&text).map_err(|e| format!("invalid provider file {}: {e}", path.display()))?;
+    let v = serde_json::from_str::<Value>(&text).map_err(|e| format!("invalid provider file {}: {e}", read_path.display()))?;
     let arr = v.get("profiles").and_then(|p| p.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
     let mut out: Vec<ProviderProfile> = Vec::new();
     for item in arr {
@@ -270,6 +288,11 @@ fn load_profiles_checked(config_dir: &Path) -> Result<Vec<ProviderProfile>, Stri
         p.kind = normalize_kind(&p.kind).unwrap_or_else(|_| "openai".to_string());
         p.auth = normalize_auth(&p.kind, &p.auth);
         out.push(p);
+    }
+    if from_legacy {
+        // Best-effort copy of the valid legacy profiles to the new file name;
+        // the legacy file is kept untouched.
+        let _ = tea_config::migrate_config_file(config_dir, PROVIDERS_FILE, LEGACY_PROVIDERS_FILE);
     }
     Ok(out)
 }
@@ -593,5 +616,57 @@ mod tests {
         assert_eq!(fresh.models, vec!["x".repeat(200)]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_providers_json_is_read_migrated_and_new_file_wins() {
+        let dir = tmp("migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(LEGACY_PROVIDERS_FILE);
+        let legacy_body = r#"{"version":1,"profiles":[{"id":"prv_old","name":"Legacy","kind":"openai","base_url":"https://legacy.example/v1","api_key":"sk-legacy-12345678"}]}"#;
+        std::fs::write(&legacy, legacy_body).unwrap();
+
+        // Legacy-only: profiles load and are copied to providers_config.json.
+        let loaded = load_profiles(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "prv_old");
+        let new_path = providers_path(&dir);
+        assert_eq!(new_path.file_name().and_then(|s| s.to_str()), Some("providers_config.json"));
+        assert!(new_path.is_file(), "legacy providers.json migrated to providers_config.json");
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body, "legacy file kept untouched");
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), legacy_body);
+
+        // New writes target the new file only.
+        let (_, id) = upsert(&dir, &json!({"name": "Fresh", "base_url": "https://fresh.example/v1", "api_key": "sk-fresh-12345678"})).unwrap();
+        assert!(id.starts_with("prv_"));
+        let new_after = std::fs::read_to_string(&new_path).unwrap();
+        assert!(new_after.contains("Fresh"));
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_body, "legacy file is never rewritten");
+
+        // Both exist: the new file wins.
+        std::fs::write(
+            &legacy,
+            r#"{"profiles":[{"id":"prv_legacy2","name":"Legacy2","kind":"openai","base_url":"https://legacy.example/v1","api_key":"sk-x"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_profiles(&dir);
+        assert!(loaded.iter().any(|p| p.name == "Fresh"), "{loaded:?}");
+        assert!(loaded.iter().all(|p| p.id != "prv_legacy2"), "new file wins over legacy providers.json");
+
+        // Corrupt new file: error for mutating callers, not overwritten, no legacy fallback.
+        std::fs::write(&new_path, "{broken").unwrap();
+        assert!(load_profiles(&dir).is_empty());
+        assert!(upsert(&dir, &json!({"name": "Replacement", "base_url": "http://127.0.0.1:11434"})).is_err());
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), "{broken");
+
+        // Corrupt legacy with no new file: load errors and the corrupt file is not copied.
+        let dir2 = tmp("corrupt_legacy");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join(LEGACY_PROVIDERS_FILE), "{broken").unwrap();
+        assert!(load_profiles(&dir2).is_empty());
+        assert!(upsert(&dir2, &json!({"name": "X", "base_url": "https://x.example/v1"})).is_err());
+        assert!(!providers_path(&dir2).exists(), "corrupt legacy providers.json is not copied");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

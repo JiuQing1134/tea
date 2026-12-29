@@ -126,7 +126,7 @@ pub struct McpOAuthConfig {
     pub token_file: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpServerConfig {
     pub name: String,
     /// stdio transport executable (empty when `url` is used).
@@ -134,6 +134,11 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     /// Streamable HTTP endpoint URL (mutually exclusive with `command`).
     pub url: Option<String>,
+    /// Extra HTTP headers sent with every Streamable HTTP request (POST, GET
+    /// SSE stream, DELETE, and server-request replies). Ignored for stdio
+    /// servers. Values may hold bearer tokens/secrets, so diagnostics and
+    /// `Debug` output print header names only (or `<redacted>`).
+    pub headers: BTreeMap<String, String>,
     /// OAuth 2.1 settings for an HTTP server.
     pub oauth: Option<McpOAuthConfig>,
     pub timeout_ms: Option<u64>,
@@ -154,6 +159,47 @@ pub struct McpServerConfig {
     /// Working directory for a stdio server process (`None` inherits the
     /// client's working directory). Ignored for HTTP servers.
     pub cwd: Option<PathBuf>,
+}
+
+struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.0.keys().map(|k| (k, "<redacted>"))).finish()
+    }
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("url", &self.url)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("oauth", &self.oauth)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("allow_tools", &self.allow_tools)
+            .field("env", &self.env)
+            .field("inherit_env", &self.inherit_env)
+            .field("pass_env", &self.pass_env)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
+}
+
+/// Valid RFC 9110 header-name token (no whitespace, colon, control chars, or
+/// non-ASCII bytes).
+fn http_header_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+        })
+}
+
+/// Header values must not contain CR, LF, or NUL (request-splitting safe).
+fn http_header_value_valid(value: &str) -> bool {
+    !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +223,7 @@ struct Proc {
 struct HttpState {
     name: String,
     url: String,
+    headers: BTreeMap<String, String>,
     oauth: Option<McpOAuthConfig>,
     opener: Opener,
     timeout: Duration,
@@ -351,11 +398,20 @@ impl SseParser {
 // ---------------------------------------------------------------------------
 
 impl HttpState {
-    fn new(name: String, url: String, oauth: Option<McpOAuthConfig>, opener: Opener, timeout: Duration, notify_tx: broadcast::Sender<String>) -> Self {
+    fn new(
+        name: String,
+        url: String,
+        headers: BTreeMap<String, String>,
+        oauth: Option<McpOAuthConfig>,
+        opener: Opener,
+        timeout: Duration,
+        notify_tx: broadcast::Sender<String>,
+    ) -> Self {
         let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap_or_else(|_| reqwest::Client::new());
         HttpState {
             name,
             url,
+            headers,
             oauth,
             opener,
             timeout,
@@ -369,6 +425,23 @@ impl HttpState {
             get_unsupported: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Attach the configured extra headers, then an OAuth bearer token when
+    /// one is available. A configured `Authorization` header is kept when no
+    /// OAuth token is present; an active bearer token takes precedence so the
+    /// request never carries two `Authorization` headers.
+    fn with_extra_headers(&self, mut req: reqwest::RequestBuilder, bearer: Option<&str>) -> reqwest::RequestBuilder {
+        for (name, value) in &self.headers {
+            if bearer.is_some() && name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            req = req.header(name, value);
+        }
+        if let Some(token) = bearer {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        req
     }
 
     async fn current_token(&self) -> Option<oauth::Token> {
@@ -463,9 +536,7 @@ impl HttpState {
         if let Some(sid) = self.session_id.lock().await.clone() {
             req = req.header("Mcp-Session-Id", sid);
         }
-        if let Some(t) = token {
-            req = req.header("Authorization", format!("Bearer {}", t.access_token));
-        }
+        req = self.with_extra_headers(req, token.map(|t| t.access_token.as_str()));
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => return PostOutcome::Transport(self.http_err(label, e)),
@@ -596,11 +667,8 @@ impl HttpState {
         if let Some(sid) = self.session_id.lock().await.clone() {
             req = req.header("Mcp-Session-Id", sid);
         }
-        if let Some(t) = self.token.lock().await.clone() {
-            if t.is_valid(now_unix()) {
-                req = req.header("Authorization", format!("Bearer {}", t.access_token));
-            }
-        }
+        let bearer = self.token.lock().await.clone().filter(|t| t.is_valid(now_unix())).map(|t| t.access_token);
+        req = self.with_extra_headers(req, bearer.as_deref());
         let _ = req.send().await;
     }
 
@@ -714,9 +782,7 @@ impl HttpState {
             .header("MCP-Protocol-Version", self.protocol_version.lock().await.clone())
             .header("Mcp-Session-Id", sid)
             .timeout(self.timeout);
-        if let Some(t) = token.as_ref() {
-            req = req.header("Authorization", format!("Bearer {}", t.access_token));
-        }
+        req = self.with_extra_headers(req, token.as_ref().map(|t| t.access_token.as_str()));
         let resp = match req.send().await {
             Ok(r) => r,
             Err(_) => return Ok(()),
@@ -764,9 +830,8 @@ impl HttpState {
                 .header("MCP-Protocol-Version", self.protocol_version.lock().await.clone())
                 .header("Mcp-Session-Id", sid)
                 .timeout(Duration::from_millis(500));
-            if let Some(t) = self.token.lock().await.clone() {
-                req = req.header("Authorization", format!("Bearer {}", t.access_token));
-            }
+            let bearer = self.token.lock().await.clone().map(|t| t.access_token);
+            req = self.with_extra_headers(req, bearer.as_deref());
             let _ = req.send().await;
         }
     }
@@ -1152,6 +1217,14 @@ impl McpSession {
                 return Err(format!("MCP server `{name}` env `{key}` value contains a NUL byte"));
             }
         }
+        for (key, value) in &cfg.headers {
+            if !http_header_name_valid(key) {
+                return Err(format!("MCP server `{name}` has an invalid HTTP header name {key:?} (must be a valid header token)"));
+            }
+            if !http_header_value_valid(value) {
+                return Err(format!("MCP server `{name}` header `{key}` value contains a CR, LF, or NUL byte"));
+            }
+        }
         for var in &cfg.pass_env {
             if var.is_empty() || var.contains('=') || var.contains('\0') {
                 return Err(format!("MCP server `{name}` has an invalid pass_env name {var:?} (must be non-empty and contain no `=` or NUL)"));
@@ -1169,7 +1242,7 @@ impl McpSession {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return Err(format!("MCP server `{name}` url must start with http:// or https://"));
             }
-            let http = Arc::new(HttpState::new(name.clone(), url, cfg.oauth.clone(), opener.clone(), timeout, notify_tx.clone()));
+            let http = Arc::new(HttpState::new(name.clone(), url, cfg.headers.clone(), cfg.oauth.clone(), opener.clone(), timeout, notify_tx.clone()));
             let dummy = Arc::new(Proc { stdin: Mutex::new(None), pending: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) });
             Arc::new(McpClient {
                 name: name.clone(),
@@ -1521,5 +1594,135 @@ mod tests {
         assert!(reg.names().is_empty());
         assert!(!reg.unregister("nope"));
         let _ = clone;
+    }
+
+    #[tokio::test]
+    async fn http_headers_are_sent_on_requests_validated_and_redacted_in_debug() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        type CapturedHeaders = Arc<StdMutex<Vec<(String, HashMap<String, String>)>>>;
+        let captured: CapturedHeaders = Arc::new(StdMutex::new(Vec::new()));
+        let captured_server = captured.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let captured_conn = captured_server.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(buf.len());
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("").to_string();
+                    let mut headers = HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let content_len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    while buf.len() < head_end + content_len {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&buf[head_end..buf.len().min(head_end + content_len)]).to_string();
+                    captured_conn.lock().unwrap_or_else(|e| e.into_inner()).push((req_line.clone(), headers));
+                    let resp_body = if req_line.starts_with("GET ") || req_line.starts_with("DELETE ") {
+                        None
+                    } else {
+                        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        let id = v.get("id").cloned().unwrap_or(json!(1));
+                        match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                            "initialize" => Some(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
+                                })
+                                .to_string(),
+                            ),
+                            "tools/list" => Some(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[]}}}}")),
+                            m if m.starts_with("notifications/") => Some(String::new()),
+                            _ => Some(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")),
+                        }
+                    };
+                    let status_line = match &resp_body {
+                        None => "HTTP/1.1 405 Method Not Allowed".to_string(),
+                        Some(b) if b.is_empty() => "HTTP/1.1 202 Accepted".to_string(),
+                        Some(_) => "HTTP/1.1 200 OK".to_string(),
+                    };
+                    let body_text = resp_body.unwrap_or_default();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_text}",
+                        body_text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        let cfg = McpServerConfig {
+            name: "hdr".into(),
+            command: String::new(),
+            args: vec![],
+            url: Some(format!("http://{addr}/mcp")),
+            headers: [("X-Test-Token".to_string(), "secret-abc".to_string()), ("Authorization".to_string(), "Bearer static-token".to_string())]
+                .into_iter()
+                .collect(),
+            oauth: None,
+            timeout_ms: Some(5000),
+            allow_tools: None,
+            env: Default::default(),
+            inherit_env: false,
+            pass_env: vec![],
+            cwd: None,
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("secret-abc") && !debug.contains("static-token"), "{debug}");
+        assert!(debug.contains("X-Test-Token") && debug.contains("<redacted>"), "{debug}");
+
+        let opener: Opener = Arc::new(|_url: &str| {});
+        let session = tokio::time::timeout(Duration::from_secs(10), McpSession::connect_with_opener(&cfg, opener.clone()))
+            .await
+            .expect("connect timed out")
+            .expect("connect with custom headers");
+        session.shutdown().await;
+        let captured_now = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let init_req = captured_now.iter().find(|(line, _)| line.starts_with("POST ") && line.contains("/mcp")).expect("at least one POST request captured");
+        assert_eq!(init_req.1.get("x-test-token").map(String::as_str), Some("secret-abc"), "{:?}", init_req.1);
+        assert_eq!(init_req.1.get("authorization").map(String::as_str), Some("Bearer static-token"), "{:?}", init_req.1);
+        assert!(init_req.1.contains_key("mcp-protocol-version"), "protocol header is still sent: {:?}", init_req.1);
+        assert!(
+            captured_now.iter().all(|(_, h)| h.get("x-test-token").map(String::as_str) == Some("secret-abc")),
+            "every HTTP request carries the configured headers: {captured_now:?}"
+        );
+        server.abort();
+
+        // Invalid header names/values are rejected before any network request.
+        let mut bad = cfg.clone();
+        bad.headers.clear();
+        bad.headers.insert("Bad Header".into(), "v".into());
+        let err = McpSession::connect_with_opener(&bad, opener.clone()).await.err().unwrap();
+        assert!(err.contains("invalid HTTP header name"), "{err}");
+        bad.headers.clear();
+        bad.headers.insert("X-Ok".into(), "line1\r\nline2".into());
+        let err = McpSession::connect_with_opener(&bad, opener).await.err().unwrap();
+        assert!(err.contains("CR, LF, or NUL"), "{err}");
+        assert!(!err.contains("line1"), "error must not echo the header value: {err}");
     }
 }

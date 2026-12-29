@@ -20,6 +20,7 @@ pub mod sidebar;
 pub mod sources;
 pub mod title_search;
 pub mod titlebar;
+pub mod working;
 
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder,

@@ -384,10 +384,20 @@ pub struct HubSnapshot {
 #[derive(Debug, Clone)]
 pub enum HubCommand {
     Refresh,
-    LoadTimeline { key: String },
-    Send { key: String, text: String, force: bool },
-    Interrupt { key: String },
-    Stop { key: String },
+    LoadTimeline {
+        key: String,
+    },
+    Send {
+        key: String,
+        text: String,
+        force: bool,
+    },
+    Interrupt {
+        key: String,
+    },
+    Stop {
+        key: String,
+    },
     Spawn {
         provider: Provider,
         agent_id: Option<String>,
@@ -399,17 +409,51 @@ pub enum HubCommand {
         /// Some(false) disables, None = auto (isolate when the workspace is a git repo).
         isolate: Option<bool>,
     },
-    SetDirective { key: String, goal: String, auto_continue: bool, max_nudges: u32 },
-    ClearDirective { key: String },
-    AnswerApproval { key: String, request_id: String, decision: String },
+    SetDirective {
+        key: String,
+        goal: String,
+        auto_continue: bool,
+        max_nudges: u32,
+    },
+    ClearDirective {
+        key: String,
+    },
+    AnswerApproval {
+        key: String,
+        request_id: String,
+        decision: String,
+    },
     /// Unified diff (`git diff HEAD`-equivalent) of an agent's isolated worktree.
-    AgentDiff { key: String },
+    AgentDiff {
+        key: String,
+    },
     /// Apply an isolated worktree's full delta to the clean main workspace.
-    AgentApply { key: String },
+    AgentApply {
+        key: String,
+    },
+    /// CI-verified merge: replay the patch in a temporary integration worktree, run checks,
+    /// then land it on the main workspace (optionally committing).
+    AgentMerge {
+        key: String,
+        checks: Vec<String>,
+        commit: bool,
+        timeout_secs: u64,
+    },
     /// Remove an isolated worktree (and its branch).
-    AgentCleanup { key: String, force: bool },
+    AgentCleanup {
+        key: String,
+        force: bool,
+    },
+    /// Merge main into an isolated agent branch so conflicts surface in its worktree
+    /// (`abort` cancels an in-progress sync merge).
+    SyncAgent {
+        key: String,
+        abort: bool,
+    },
     /// Clear a conflict pause on an agent.
-    ResumeAgent { key: String },
+    ResumeAgent {
+        key: String,
+    },
     Shutdown,
 }
 
@@ -427,7 +471,9 @@ impl HubCommand {
             HubCommand::AnswerApproval { .. } => "answer_approval",
             HubCommand::AgentDiff { .. } => "agent_diff",
             HubCommand::AgentApply { .. } => "agent_apply",
+            HubCommand::AgentMerge { .. } => "agent_merge",
             HubCommand::AgentCleanup { .. } => "agent_cleanup",
+            HubCommand::SyncAgent { .. } => "agent_sync",
             HubCommand::ResumeAgent { .. } => "resume_agent",
             HubCommand::Shutdown => "shutdown",
         }
@@ -440,11 +486,24 @@ pub enum HubEvent {
     Snapshot(HubSnapshot),
     Timeline(AgentTimeline),
     /// Full diff of an isolated agent's worktree (response to `AgentDiff`).
-    Diff { key: String, diff: String },
-    Directive { key: String, directive: Option<Directive> },
-    Focus { key: String },
-    Status { text: String },
-    Toast { level: String, text: String },
+    Diff {
+        key: String,
+        diff: String,
+    },
+    Directive {
+        key: String,
+        directive: Option<Directive>,
+    },
+    Focus {
+        key: String,
+    },
+    Status {
+        text: String,
+    },
+    Toast {
+        level: String,
+        text: String,
+    },
     Error(String),
 }
 

@@ -2,7 +2,11 @@
 //!
 //! It mirrors the subset of the real CLI that the hub uses:
 //! `agents --json [--all]`, `--bg [--resume <sid>] [--fork-session] [--model M]
-//! [--permission-mode P] -- <prompt>`, `stop <short>`, `rm <short>`, `logs <short>`.
+//! [--permission-mode P] [--mcp-config=F] [--settings=F] [--plugin-dir=D]
+//! [--strict-mcp-config] -- <prompt>`, `stop <short>`, `rm <short>`, `logs <short>`.
+//! Session-scoped injection flags count as "flags" (like the real CLI, passing any
+//! flag to `--resume` starts a copy); the `--mcp-config` / `--settings` file contents
+//! are captured on the session record at launch so tests can assert what was injected.
 //! State lives in `$TEA_FAKE_CLAUDE_DIR/state.json`; transcripts are written as
 //! `$TEA_FAKE_CLAUDE_DIR/projects/<project>/<sessionId>.jsonl` so the real transcript
 //! scanner in `claude.rs` parses them.
@@ -34,6 +38,12 @@ struct Rec {
     busy_until_ms: u64,
     #[serde(default)]
     saved_opts: Vec<String>,
+    /// Content of the `--mcp-config=<path>` file at launch (captured for assertions).
+    #[serde(default)]
+    mcp_config_json: Option<String>,
+    /// Content of the `--settings=<path>` file at launch (captured for assertions).
+    #[serde(default)]
+    settings_json: Option<String>,
 }
 
 fn default_state() -> String {
@@ -132,6 +142,14 @@ fn append_turn(dir: &Path, rec: &Rec, prompt: &str, reply: &str) {
         &path,
         &json!({"type":"assistant","uuid":format!("a-{n}"),"timestamp":ts,"message":{"role":"assistant","content":[{"type":"text","text":reply}]}}),
     );
+    if let Ok(tool_path) = std::env::var("TEA_FAKE_CLAUDE_TOOL_PATH") {
+        if !tool_path.trim().is_empty() {
+            append_line(
+                &path,
+                &json!({"type":"assistant","uuid":format!("t-{n}"),"timestamp":ts,"message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_fake","name":"Write","input":{"file_path":tool_path}}]}}),
+            );
+        }
+    }
     append_line(&path, &json!({"type":"system","subtype":"turn_duration","durationMs":50,"timestamp":ts,"uuid":format!("s-{n}")}));
 }
 
@@ -166,7 +184,7 @@ fn json_out(rec: &Rec) -> Value {
     }
 }
 
-fn new_rec(st: &mut State, cwd: &str, prompt: &str, opts: Vec<String>) -> Rec {
+fn new_rec(st: &mut State, cwd: &str, prompt: &str, opts: Vec<String>, mcp_config_json: Option<String>, settings_json: Option<String>) -> Rec {
     st.counter += 1;
     let short = format!("{:08x}", 0xabc00000u32.wrapping_add(st.counter));
     let session_id = format!("{short}-1111-4222-8333-{:012x}", st.counter);
@@ -181,9 +199,15 @@ fn new_rec(st: &mut State, cwd: &str, prompt: &str, opts: Vec<String>) -> Rec {
         state: "working".into(),
         busy_until_ms: now_ms() + turn_ms(),
         saved_opts: opts,
+        mcp_config_json,
+        settings_json,
     };
     st.agents.push(rec.clone());
     rec
+}
+
+fn read_first(paths: &[String]) -> Option<String> {
+    paths.last().and_then(|p| std::fs::read_to_string(p).ok())
 }
 
 fn find_existing(st: &State, dir: &Path, sid: &str) -> Option<(Option<usize>, Rec)> {
@@ -204,6 +228,8 @@ fn find_existing(st: &State, dir: &Path, sid: &str) -> Option<(Option<usize>, Re
                 state: "stopped".into(),
                 busy_until_ms: 0,
                 saved_opts: vec![],
+                mcp_config_json: None,
+                settings_json: None,
             },
         ));
     }
@@ -277,6 +303,8 @@ fn main() {
             let mut resume: Option<String> = None;
             let mut fork = false;
             let mut opts: Vec<String> = Vec::new();
+            let mut mcp_paths: Vec<String> = Vec::new();
+            let mut settings_paths: Vec<String> = Vec::new();
             let mut prompt = String::new();
             let mut i = 0;
             while i < args.len() {
@@ -297,11 +325,38 @@ fn main() {
                             opts.push(v.clone());
                         }
                     }
+                    "--mcp-config" | "--settings" | "--plugin-dir" => {
+                        let flag = args[i].clone();
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            // Normalize to the single-token form (`--flag=value`).
+                            opts.push(format!("{flag}={v}"));
+                            match flag.as_str() {
+                                "--mcp-config" => mcp_paths.push(v.clone()),
+                                "--settings" => settings_paths.push(v.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    "--strict-mcp-config" => opts.push("--strict-mcp-config".into()),
                     "--" => {
                         prompt = args[i + 1..].join(" ");
                         break;
                     }
                     other if other.starts_with("--resume=") => resume = other.strip_prefix("--resume=").map(str::to_string),
+                    other if other.starts_with("--mcp-config=") => {
+                        opts.push(other.to_string());
+                        if let Some(v) = other.strip_prefix("--mcp-config=") {
+                            mcp_paths.push(v.to_string());
+                        }
+                    }
+                    other if other.starts_with("--settings=") => {
+                        opts.push(other.to_string());
+                        if let Some(v) = other.strip_prefix("--settings=") {
+                            settings_paths.push(v.to_string());
+                        }
+                    }
+                    other if other.starts_with("--plugin-dir=") => opts.push(other.to_string()),
                     other => {
                         // Bare positional prompt (or unknown flag): treat the rest as prompt.
                         let _ = other;
@@ -316,9 +371,12 @@ fn main() {
                 std::process::exit(2);
             }
             let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| dir.to_string_lossy().to_string());
+            // Capture the injected files while they exist (temp dirs are removed after the session).
+            let mcp_json = read_first(&mcp_paths);
+            let settings_json = read_first(&settings_paths);
             match resume {
                 None => {
-                    let rec = new_rec(&mut st, &cwd, &prompt, opts);
+                    let rec = new_rec(&mut st, &cwd, &prompt, opts, mcp_json, settings_json);
                     save_state(&dir, &st);
                     append_turn(&dir, &rec, &prompt, &reply_for(&prompt));
                     println!("Starting background service…");
@@ -334,7 +392,7 @@ fn main() {
                     let interactive_running = old.kind == "interactive" && old.state != "stopped";
                     let copy = fork || !opts.is_empty() || old.kind == "background" && (running_bg || idx.is_none()) || interactive_running && idx.is_some();
                     if copy {
-                        let newrec = new_rec(&mut st, &cwd, &prompt, opts);
+                        let newrec = new_rec(&mut st, &cwd, &prompt, opts, mcp_json, settings_json);
                         // Copy the previous transcript into the new session.
                         if let Some(src) = find_transcript(&dir, &old.session_id) {
                             if let Ok(body) = std::fs::read(&src) {

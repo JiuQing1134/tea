@@ -1,15 +1,38 @@
 //! Layered configuration + workspace trust (Phase 1 / §16.5).
 //!
-//! Precedence: built-in defaults < user config < trusted project config
-//! (`.tea/config.toml`) < env vars (`TEA_*`, handled by CLI) < CLI flags.
-//! Untrusted workspaces never contribute project config. Secrets are NOT
-//! accepted in config files (env/keyring only); unknown keys make that config
-//! file invalid and are reported as warnings instead of being silently used.
+//! Precedence: built-in defaults < user config (`~/.tea/tea_config.toml`,
+//! legacy `config.toml` fallback) < trusted project config
+//! (`.tea/tea_config.toml`, legacy `.tea/config.toml` fallback) < env vars
+//! (`TEA_*`, handled by CLI) < CLI flags.
+//!
+//! MCP servers live in their own files: user `~/.tea/mcp_config.toml` and
+//! trusted project `.tea/mcp_config.toml` (top-level `[[servers]]`). The legacy
+//! `[mcp]` section in the general config is still read and migrated into
+//! `mcp_config.toml` on load. Untrusted workspaces never contribute project
+//! config. Secrets are NOT accepted in the general config files (env/keyring
+//! only); unknown keys make that config file invalid and are reported as
+//! warnings instead of being silently used.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+pub mod mcp_config;
+
+pub use mcp_config::{
+    configured_servers, delete_mcp_server, get_mcp_server, load_project_mcp_config, load_user_mcp_config, save_user_mcp_config, set_mcp_server_enabled,
+    upsert_mcp_server, validate_server as validate_mcp_server, McpServerInfo, McpServerSource,
+};
+
+/// File names of the user general config and its legacy predecessor.
+pub const USER_CONFIG_FILE: &str = "tea_config.toml";
+pub const LEGACY_USER_CONFIG_FILE: &str = "config.toml";
+/// Dedicated MCP server configuration file (`<config dir>/mcp_config.toml`).
+pub const MCP_CONFIG_FILE: &str = "mcp_config.toml";
+/// Persisted approval grants file and its legacy predecessor.
+pub const APPROVALS_FILE: &str = "approvals_config.toml";
+pub const LEGACY_APPROVALS_FILE: &str = "approvals.toml";
 
 /// Atomically replace a private configuration/state file.
 ///
@@ -133,9 +156,6 @@ pub struct PermissionRuleConfig {
     pub exact: bool,
 }
 
-/// One MCP stdio server (`[[mcp.servers]]`). User config servers are always
-/// available; project-config servers load only for trusted workspaces and can
-/// never redefine a user-configured server with the same name.
 /// One lifecycle hook (`[[hooks]]`): `event` is `pre_tool`, `post_tool` or
 /// `turn_end`; `command` runs via the platform shell in the workspace root.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,7 +172,8 @@ pub struct HookConfig {
     pub matcher: Option<String>,
 }
 
-/// OAuth 2.1 settings for a Streamable-HTTP MCP server (`[mcp.servers.oauth]`).
+/// OAuth 2.1 settings for a Streamable-HTTP MCP server (`[servers.oauth]` in
+/// `mcp_config.toml`, legacy `[mcp.servers.oauth]`).
 /// When present, the client performs MCP authorization discovery (RFC 9728
 /// protected-resource metadata → authorization-server metadata → PKCE S256
 /// authorization-code flow) and caches bearer tokens in `token_file`.
@@ -183,10 +204,23 @@ pub struct McpOAuthEntry {
     pub token_file: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+fn default_enabled() -> bool {
+    true
+}
+
+/// One MCP server (`[[servers]]` in `mcp_config.toml`; legacy `[[mcp.servers]]`
+/// in the general config). User config servers are always available unless
+/// `enabled = false`; project-config servers load only for trusted workspaces
+/// and can never redefine a user-configured server with the same name.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerEntry {
     pub name: String,
+    /// Whether the server is active (default `true`; configs without the field
+    /// keep working). Disabled servers stay in the config and are listed by
+    /// management UIs but are never connected/attached.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     /// Stdio transport: executable to spawn. Exactly one of `command` / `url`
     /// must be set.
     #[serde(default)]
@@ -197,6 +231,12 @@ pub struct McpServerEntry {
     /// Mutually exclusive with a non-empty `command`.
     #[serde(default)]
     pub url: Option<String>,
+    /// Extra HTTP headers sent with every Streamable HTTP request (ignored for
+    /// stdio servers). Stored under `[servers.headers]` in `mcp_config.toml`.
+    /// Values may hold bearer tokens/secrets: diagnostics and `Debug` output
+    /// print header names only (or `<redacted>`), never values.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     /// OAuth 2.1 settings for an HTTP server.
     #[serde(default)]
     pub oauth: Option<McpOAuthEntry>,
@@ -229,6 +269,57 @@ pub struct McpServerEntry {
     pub cwd: Option<String>,
 }
 
+impl Default for McpServerEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            oauth: None,
+            timeout_ms: None,
+            allow_tools: None,
+            env: BTreeMap::new(),
+            inherit_env: false,
+            pass_env: Vec::new(),
+            cwd: None,
+        }
+    }
+}
+
+/// Debug helper that prints header names with `<redacted>` values so secrets
+/// in `McpServerEntry.headers` never leak through `{:?}` formatting.
+struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.0.keys().map(|k| (k, "<redacted>"))).finish()
+    }
+}
+
+impl std::fmt::Debug for McpServerEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerEntry")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("url", &self.url)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("oauth", &self.oauth)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("allow_tools", &self.allow_tools)
+            .field("env", &self.env)
+            .field("inherit_env", &self.inherit_env)
+            .field("pass_env", &self.pass_env)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
+}
+
+/// Top-level `mcp_config.toml` document (`[[servers]]`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
@@ -308,7 +399,10 @@ pub struct FileConfig {
     /// when the workspace is trusted; user rules always apply (User scope).
     #[serde(default)]
     pub permissions: Vec<PermissionRuleConfig>,
-    /// MCP stdio servers (`[[mcp.servers]]`).
+    /// Legacy MCP servers (`[mcp]` / `[[mcp.servers]]`). Still parsed for
+    /// backwards compatibility in user and project configs; user entries are
+    /// migrated to `mcp_config.toml` on load and new code reads/writes MCP
+    /// through that dedicated file.
     #[serde(default)]
     pub mcp: Option<McpConfig>,
     /// Lifecycle hooks (`[[hooks]]`). Project hooks apply only when trusted.
@@ -344,9 +438,22 @@ pub struct FileConfig {
 pub struct EffectiveConfig {
     pub config: FileConfig,
     pub trusted: bool,
+    /// True when the project general config (`.tea/tea_config.toml` or legacy
+    /// `.tea/config.toml`) was parsed and merged (trusted workspace only).
     pub project_config_loaded: bool,
+    /// True when the dedicated project MCP file (`.tea/mcp_config.toml`) was
+    /// parsed and merged (trusted workspace only).
+    pub project_mcp_config_loaded: bool,
+    /// User general config file that was read (`tea_config.toml`, or legacy
+    /// `config.toml` if the migration copy could not be written).
     pub user_config_path: PathBuf,
+    /// Project general config file that was read (`.tea/tea_config.toml`, or
+    /// legacy `.tea/config.toml`; canonical new path when none exists).
     pub project_config_path: PathBuf,
+    /// Canonical user MCP config path (`<config dir>/mcp_config.toml`).
+    pub user_mcp_config_path: PathBuf,
+    /// Canonical project MCP config path (`<workspace>/.tea/mcp_config.toml`).
+    pub project_mcp_config_path: PathBuf,
     pub warnings: Vec<String>,
 }
 
@@ -361,9 +468,18 @@ impl EffectiveConfig {
             .collect()
     }
 
-    /// Valid MCP server entries: non-empty name and exactly one transport
-    /// (`command` for stdio or `http(s)://` `url` for Streamable HTTP).
+    /// Valid, enabled MCP server entries: non-empty name and exactly one
+    /// transport (`command` for stdio or `http(s)://` `url` for Streamable
+    /// HTTP), merged from user config then trusted project config without
+    /// overriding user names. Disabled servers (`enabled = false`) are
+    /// excluded — this is the set that is connected/attached.
     pub fn mcp_servers(&self) -> Vec<McpServerEntry> {
+        self.config.mcp.as_ref().map(|m| m.servers.iter().filter(|s| s.enabled && mcp_entry_valid(s)).cloned().collect()).unwrap_or_default()
+    }
+
+    /// Valid MCP server entries regardless of `enabled` (management views and
+    /// diagnostics). Disabled entries are included; invalid entries are not.
+    pub fn all_mcp_servers(&self) -> Vec<McpServerEntry> {
         self.config.mcp.as_ref().map(|m| m.servers.iter().filter(|s| mcp_entry_valid(s)).cloned().collect()).unwrap_or_default()
     }
 
@@ -449,30 +565,36 @@ fn overlay(base: &mut FileConfig, top: &FileConfig) {
 
 /// True when an MCP server entry has a name and exactly one valid transport.
 fn mcp_entry_valid(s: &McpServerEntry) -> bool {
-    if s.name.trim().is_empty() {
-        return false;
-    }
-    let has_cmd = !s.command.trim().is_empty();
-    let url = s.url.as_deref().map(str::trim).unwrap_or("");
-    let has_url = !url.is_empty();
-    (has_cmd ^ has_url)
-        && (!has_url || url.starts_with("http://") || url.starts_with("https://"))
-        && s.env.iter().all(|(k, v)| mcp_env_entry_valid(k, v))
-        && s.pass_env.iter().all(|n| mcp_env_key_valid(n))
-        && !s.cwd.as_deref().map(|c| c.contains('\0')).unwrap_or(false)
+    mcp_config::validate_server(s).is_ok()
 }
 
 /// An environment variable *name* is valid when it is non-empty and contains
 /// neither `=` (the OS convention `KEY=VALUE` cannot represent it
 /// unambiguously) nor a NUL byte.
-fn mcp_env_key_valid(key: &str) -> bool {
+pub(crate) fn mcp_env_key_valid(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
 /// An extra MCP environment variable is valid when the key is valid and the
 /// value contains no NUL byte.
-fn mcp_env_entry_valid(key: &str, value: &str) -> bool {
+pub(crate) fn mcp_env_entry_valid(key: &str, value: &str) -> bool {
     mcp_env_key_valid(key) && !value.contains('\0')
+}
+
+/// An HTTP header name is valid when it is a non-empty RFC 9110 token
+/// (`tchar` only; no whitespace, colon, separators, or non-ASCII bytes).
+pub(crate) fn mcp_header_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+        })
+}
+
+/// An HTTP header entry is valid when its name is a valid header token and its
+/// value contains no CR, LF, or NUL byte (header-injection safe). Values are
+/// never echoed by callers' error messages.
+pub(crate) fn mcp_header_entry_valid(name: &str, value: &str) -> bool {
+    mcp_header_name_valid(name) && !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
 fn non_empty_var(key: &str) -> Option<String> {
@@ -591,12 +713,60 @@ pub fn default_config_dir() -> PathBuf {
     dir
 }
 
+/// User general harness config: `<config dir>/tea_config.toml` (legacy
+/// `<config dir>/config.toml` is read and copied on first load).
 pub fn user_config_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("config.toml")
+    config_dir.join(USER_CONFIG_FILE)
 }
 
+/// Legacy user general config name (`<config dir>/config.toml`).
+pub fn legacy_user_config_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(LEGACY_USER_CONFIG_FILE)
+}
+
+/// Canonical user MCP config: `<config dir>/mcp_config.toml`.
+pub fn user_mcp_config_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(MCP_CONFIG_FILE)
+}
+
+/// Project general harness config: `<workspace>/.tea/tea_config.toml` (legacy
+/// `.tea/config.toml` is still read when the new file is absent).
 pub fn project_config_path(workspace: &Path) -> PathBuf {
-    workspace.join(".tea").join("config.toml")
+    workspace.join(".tea").join(USER_CONFIG_FILE)
+}
+
+/// Legacy project general config name (`<workspace>/.tea/config.toml`).
+pub fn legacy_project_config_path(workspace: &Path) -> PathBuf {
+    workspace.join(".tea").join(LEGACY_USER_CONFIG_FILE)
+}
+
+/// Canonical project MCP config: `<workspace>/.tea/mcp_config.toml` (legacy
+/// `[mcp]` in the project general config is still read when absent).
+pub fn project_mcp_config_path(workspace: &Path) -> PathBuf {
+    workspace.join(".tea").join(MCP_CONFIG_FILE)
+}
+
+/// Best-effort one-time copy of `legacy_path` to `new_path` when the new file
+/// is missing. The copy is atomic (owner-private on Unix), the legacy file is
+/// left in place, and all I/O errors are swallowed so migration never breaks
+/// startup. Returns `true` when the new file was written.
+pub fn migrate_file_if_missing(new_path: &Path, legacy_path: &Path) -> bool {
+    if new_path.exists() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(legacy_path) else {
+        return false;
+    };
+    write_private_atomic(new_path, &bytes).is_ok()
+}
+
+/// Best-effort file-name migration inside `config_dir`: when `new_name` is
+/// missing and `legacy_name` exists, copies the legacy bytes to the new file
+/// (the legacy file is kept for safety). Returns `true` when the new file was
+/// written. Callers still fall back to reading the legacy file if this returns
+/// `false` (e.g. read-only directory).
+pub fn migrate_config_file(config_dir: &Path, new_name: &str, legacy_name: &str) -> bool {
+    migrate_file_if_missing(&config_dir.join(new_name), &config_dir.join(legacy_name))
 }
 
 /// Canonical, slash-normalized workspace identity used for trust checks.
@@ -627,7 +797,7 @@ fn parse_config_file(path: &Path, warnings: &mut Vec<String>) -> Option<FileConf
 /// Read a user config without losing the distinction between "missing" and
 /// "present but corrupt". Mutating commands must use this variant: silently
 /// replacing a corrupt config with defaults would erase unrelated settings.
-fn read_config_strict(path: &Path) -> std::io::Result<Option<FileConfig>> {
+pub(crate) fn read_config_strict(path: &Path) -> std::io::Result<Option<FileConfig>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -641,10 +811,129 @@ fn read_config_strict(path: &Path) -> std::io::Result<Option<FileConfig>> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid config file {}: {e}", path.display())))
 }
 
-pub fn load_user_config(config_dir: &Path) -> (FileConfig, Vec<String>) {
+/// Strictly read the user general config: `tea_config.toml` when present,
+/// else legacy `config.toml` (new file wins when both exist; no migration copy
+/// is performed here). `Ok(None)` when neither file exists.
+pub(crate) fn read_user_general_strict(config_dir: &Path) -> std::io::Result<Option<FileConfig>> {
+    let new = user_config_path(config_dir);
+    let legacy = legacy_user_config_path(config_dir);
+    let path = if new.is_file() {
+        new
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return Ok(None);
+    };
+    read_config_strict(&path)
+}
+
+/// Existing general config path to read: the new `tea_config.toml` when
+/// present, else the legacy `config.toml` (best-effort copied to the new name
+/// after validating it; a corrupt legacy file is never copied and is reported
+/// by the normal parse/warning path instead).
+fn user_general_read_path(config_dir: &Path) -> Option<PathBuf> {
+    let new = user_config_path(config_dir);
+    if new.is_file() {
+        return Some(new);
+    }
+    let legacy = legacy_user_config_path(config_dir);
+    if !legacy.is_file() {
+        return None;
+    }
+    match read_config_strict(&legacy) {
+        Ok(Some(_)) => {
+            let migrated = migrate_config_file(config_dir, USER_CONFIG_FILE, LEGACY_USER_CONFIG_FILE);
+            Some(if migrated { new } else { legacy })
+        }
+        _ => Some(legacy),
+    }
+}
+
+/// Resolve the user MCP config leniently into `general.mcp`:
+/// - `mcp_config.toml` present: it wins (corrupt → warning, ignored);
+/// - absent: the legacy `[mcp]` section of the general config is used and
+///   copied to `mcp_config.toml` (best effort) so later writes target the new
+///   file and the legacy section is no longer needed.
+fn resolve_user_mcp_lenient(config_dir: &Path, general: &mut FileConfig, warnings: &mut Vec<String>) {
+    let mcp_path = user_mcp_config_path(config_dir);
+    let resolved = if mcp_path.is_file() {
+        match mcp_config::read_mcp_config_strict(&mcp_path) {
+            Ok(Some(m)) => Some(m),
+            Ok(None) => None,
+            Err(e) => {
+                warnings.push(format!("ignored invalid config {}: {e}", mcp_path.display()));
+                None
+            }
+        }
+    } else if let Some(legacy) = general.mcp.take() {
+        if let Ok(bytes) = toml::to_string_pretty(&legacy) {
+            let _ = write_private_atomic(&mcp_path, bytes.as_bytes());
+        }
+        Some(legacy)
+    } else {
+        None
+    };
+    general.mcp = resolved;
+}
+
+/// Load the user general config and its MCP config. Returns
+/// `(config, warnings, general_file_actually_read)`.
+fn load_user_config_internal(config_dir: &Path) -> (FileConfig, Vec<String>, Option<PathBuf>) {
     let mut warnings = Vec::new();
-    let cfg = parse_config_file(&user_config_path(config_dir), &mut warnings).unwrap_or_default();
+    let mut read_path = None;
+    let mut cfg = match user_general_read_path(config_dir) {
+        Some(path) => {
+            let parsed = parse_config_file(&path, &mut warnings).unwrap_or_default();
+            read_path = Some(path);
+            parsed
+        }
+        None => FileConfig::default(),
+    };
+    resolve_user_mcp_lenient(config_dir, &mut cfg, &mut warnings);
+    (cfg, warnings, read_path)
+}
+
+/// Load the user config: `tea_config.toml` (legacy `config.toml` fallback +
+/// best-effort migration) with user MCP servers resolved from
+/// `mcp_config.toml` (legacy `[mcp]` fallback + migration).
+pub fn load_user_config(config_dir: &Path) -> (FileConfig, Vec<String>) {
+    let (cfg, warnings, _) = load_user_config_internal(config_dir);
     (cfg, warnings)
+}
+
+/// Read the user general config for a mutating command. Prefers
+/// `tea_config.toml`, falls back to legacy `config.toml`; refuses to proceed
+/// on a corrupt file (new or legacy) so it is never silently overwritten. A
+/// legacy `[mcp]` section is moved to `mcp_config.toml` when possible so the
+/// written `tea_config.toml` stays MCP-free.
+fn read_user_config_for_write(config_dir: &Path) -> std::io::Result<FileConfig> {
+    let new = user_config_path(config_dir);
+    let legacy = legacy_user_config_path(config_dir);
+    let read_path = if new.is_file() {
+        new
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return Ok(FileConfig::default());
+    };
+    let mut cfg = read_config_strict(&read_path)?.unwrap_or_default();
+    if let Some(mcp) = cfg.mcp.take() {
+        let mcp_path = user_mcp_config_path(config_dir);
+        let keep_in_general = if mcp_path.is_file() {
+            // The dedicated file wins; only keep the legacy section when the
+            // new file is unreadable (so no data is lost).
+            mcp_config::read_mcp_config_strict(&mcp_path).is_err()
+        } else {
+            match toml::to_string_pretty(&mcp) {
+                Ok(body) => write_private_atomic(&mcp_path, body.as_bytes()).is_err(),
+                Err(_) => true,
+            }
+        };
+        if keep_in_general {
+            cfg.mcp = Some(mcp);
+        }
+    }
+    Ok(cfg)
 }
 
 pub fn is_trusted(workspace: &Path, config_dir: &Path) -> bool {
@@ -656,7 +945,7 @@ pub fn is_trusted(workspace: &Path, config_dir: &Path) -> bool {
 pub fn allow_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)?;
     let path = user_config_path(config_dir);
-    let mut cfg = read_config_strict(&path)?.unwrap_or_default();
+    let mut cfg = read_user_config_for_write(config_dir)?;
     let norm = normalize_workspace(workspace);
     if !cfg.trusted_workspaces.iter().any(|w| normalize_workspace(Path::new(w)) == norm) {
         cfg.trusted_workspaces.push(norm);
@@ -667,9 +956,7 @@ pub fn allow_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<(
 
 pub fn revoke_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<bool> {
     let path = user_config_path(config_dir);
-    let Some(mut cfg) = read_config_strict(&path)? else {
-        return Ok(false);
-    };
+    let mut cfg = read_user_config_for_write(config_dir)?;
     let norm = normalize_workspace(workspace);
     let before = cfg.trusted_workspaces.len();
     cfg.trusted_workspaces.retain(|w| normalize_workspace(Path::new(w)) != norm);
@@ -682,10 +969,22 @@ pub fn revoke_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<
 }
 
 /// Load effective configuration for `workspace` using an explicit config dir.
+///
+/// User general config: `tea_config.toml` (legacy `config.toml` fallback +
+/// best-effort migration). User MCP: `mcp_config.toml` (legacy `[mcp]` in the
+/// general config fallback + migration). Project general config:
+/// `.tea/tea_config.toml` (legacy `.tea/config.toml` fallback, read-only).
+/// Project MCP: `.tea/mcp_config.toml` (legacy `[mcp]` in the project general
+/// config fallback, read-only). Project layers only apply to trusted
+/// workspaces and never redefine a user-configured MCP server.
 pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig {
     let mut warnings = Vec::new();
-    let user_path = user_config_path(config_dir);
-    let (mut merged, user_warnings) = load_user_config(config_dir);
+    let canonical_user_path = user_config_path(config_dir);
+    let canonical_project_path = project_config_path(workspace);
+    let user_mcp_path = user_mcp_config_path(config_dir);
+    let project_mcp_file = project_mcp_config_path(workspace);
+    let (mut merged, user_warnings, user_read_path) = load_user_config_internal(config_dir);
+    let user_path = if canonical_user_path.is_file() { canonical_user_path.clone() } else { user_read_path.unwrap_or(canonical_user_path) };
     warnings.extend(user_warnings);
     if let Some(p) = merged.preset.clone() {
         let lower = p.trim().to_ascii_lowercase();
@@ -702,19 +1001,67 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
     let norm = normalize_workspace(workspace);
     let trusted = trusted_list.iter().any(|w| normalize_workspace(Path::new(w)) == norm);
 
-    let proj_path = project_config_path(workspace);
+    // Project general config: prefer `.tea/tea_config.toml`, fall back to
+    // legacy `.tea/config.toml`. Project files are never written by load.
+    let proj_new = canonical_project_path.clone();
+    let proj_legacy = legacy_project_config_path(workspace);
+    let proj_found = if proj_new.is_file() {
+        Some(proj_new.clone())
+    } else if proj_legacy.is_file() {
+        Some(proj_legacy)
+    } else {
+        None
+    };
+    let proj_path = proj_found.clone().unwrap_or(proj_new);
+    let project_mcp_file_exists = project_mcp_file.is_file();
     let mut project_loaded = false;
-    if proj_path.is_file() {
-        if trusted {
-            if let Some(proj) = parse_config_file(&proj_path, &mut warnings) {
+    let mut project_mcp_loaded = false;
+    if trusted {
+        let mut proj_cfg: Option<FileConfig> = None;
+        if let Some(path) = &proj_found {
+            if let Some(proj) = parse_config_file(path, &mut warnings) {
                 if !proj.trusted_workspaces.is_empty() {
-                    warnings.push(format!("ignored trusted_workspaces in project config {}", proj_path.display()));
+                    warnings.push(format!("ignored trusted_workspaces in project config {}", path.display()));
                 }
-                overlay(&mut merged, &proj);
                 project_loaded = true;
+                proj_cfg = Some(proj);
+            }
+        }
+        // `.tea/mcp_config.toml` wins over legacy `[mcp]` in the project
+        // general config when present.
+        let project_mcp: Option<McpConfig> = if project_mcp_file_exists {
+            match mcp_config::read_mcp_config_strict(&project_mcp_file) {
+                Ok(Some(m)) => {
+                    project_mcp_loaded = true;
+                    Some(m)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    warnings.push(format!("ignored invalid config {}: {e}", project_mcp_file.display()));
+                    None
+                }
             }
         } else {
-            warnings.push(format!("project config {} ignored: workspace is not trusted (run `te trust allow`)", proj_path.display()));
+            proj_cfg.as_ref().and_then(|c| c.mcp.clone())
+        };
+        match proj_cfg {
+            Some(mut proj) => {
+                proj.mcp = project_mcp;
+                overlay(&mut merged, &proj);
+            }
+            None => {
+                if let Some(mcp) = project_mcp {
+                    let proj = FileConfig { mcp: Some(mcp), ..Default::default() };
+                    overlay(&mut merged, &proj);
+                }
+            }
+        }
+    } else {
+        if let Some(path) = &proj_found {
+            warnings.push(format!("project config {} ignored: workspace is not trusted (run `te trust allow`)", path.display()));
+        }
+        if project_mcp_file_exists {
+            warnings.push(format!("project config {} ignored: workspace is not trusted (run `te trust allow`)", project_mcp_file.display()));
         }
     }
     merged.trusted_workspaces = trusted_list;
@@ -745,6 +1092,11 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
                     "mcp.servers[{i}] (`{}`): invalid env entry `{k}` (key must be non-empty without `=`; no NUL bytes) — server ignored",
                     srv.name
                 ));
+            } else if let Some((k, _)) = srv.headers.iter().find(|(k, v)| !mcp_header_entry_valid(k, v)) {
+                warnings.push(format!(
+                    "mcp.servers[{i}] (`{}`): invalid header entry `{k}` (name must be a valid HTTP header token; value must not contain CR/LF/NUL) — server ignored",
+                    srv.name
+                ));
             } else if let Some(k) = srv.pass_env.iter().find(|k| !mcp_env_key_valid(k)) {
                 warnings.push(format!(
                     "mcp.servers[{i}] (`{}`): invalid pass_env name `{k}` (must be non-empty without `=`; no NUL bytes) — server ignored",
@@ -755,7 +1107,17 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
             }
         }
     }
-    EffectiveConfig { config: merged, trusted, project_config_loaded: project_loaded, user_config_path: user_path, project_config_path: proj_path, warnings }
+    EffectiveConfig {
+        config: merged,
+        trusted,
+        project_config_loaded: project_loaded,
+        project_mcp_config_loaded: project_mcp_loaded,
+        user_config_path: user_path,
+        project_config_path: proj_path,
+        user_mcp_config_path: user_mcp_path,
+        project_mcp_config_path: project_mcp_file,
+        warnings,
+    }
 }
 
 /// Load effective configuration using the default user config directory.
@@ -765,7 +1127,9 @@ pub fn load_effective(workspace: &Path) -> EffectiveConfig {
 
 // ---------------------------------------------------------------------------
 // Persisted approval grants (Phase 5): "Always allow" decisions.
-// Stored in `<config dir>/approvals.toml`, scoped per normalized workspace.
+// Stored in `<config dir>/approvals_config.toml`, scoped per normalized
+// workspace. Legacy `<config dir>/approvals.toml` is read and copied to the
+// new file name on first load (the legacy file is kept).
 // Only rememberable requests are ever recorded (enforced by the kernel).
 // ---------------------------------------------------------------------------
 
@@ -800,8 +1164,14 @@ struct GrantsFile {
     grants: Vec<GrantRecord>,
 }
 
+/// Persisted grants file: `<config dir>/approvals_config.toml`.
 pub fn approvals_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("approvals.toml")
+    config_dir.join(APPROVALS_FILE)
+}
+
+/// Legacy grants file name: `<config dir>/approvals.toml`.
+pub fn legacy_approvals_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(LEGACY_APPROVALS_FILE)
 }
 
 /// Load persisted grants. A malformed file yields an empty list (callers that
@@ -810,17 +1180,31 @@ pub fn load_grants(config_dir: &Path) -> Vec<GrantRecord> {
     load_grants_checked(config_dir).unwrap_or_default()
 }
 
+/// Load persisted grants from `approvals_config.toml`; when that file is
+/// missing the legacy `approvals.toml` is read and copied to the new name
+/// (best effort, legacy kept). If both exist the new file wins.
 pub fn load_grants_checked(config_dir: &Path) -> std::io::Result<Vec<GrantRecord>> {
     let path = approvals_path(config_dir);
-    if !path.is_file() {
+    let legacy = legacy_approvals_path(config_dir);
+    let (read_path, from_legacy) = if path.is_file() {
+        (path.clone(), false)
+    } else if legacy.is_file() {
+        (legacy.clone(), true)
+    } else {
         return Ok(Vec::new());
+    };
+    let text = std::fs::read_to_string(&read_path)?;
+    let grants = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        let file: GrantsFile =
+            toml::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid approvals file: {e}")))?;
+        file.grants
+    };
+    if from_legacy {
+        let _ = migrate_file_if_missing(&path, &legacy);
     }
-    let text = std::fs::read_to_string(&path)?;
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let file: GrantsFile = toml::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid approvals file: {e}")))?;
-    Ok(file.grants)
+    Ok(grants)
 }
 
 fn write_grants(config_dir: &Path, grants: &[GrantRecord]) -> std::io::Result<()> {
@@ -1127,26 +1511,30 @@ mod tests {
         std::fs::create_dir_all(ws.join(".tea")).unwrap();
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
-            user_config_path(&cfg_dir),
-            "[[mcp.servers]]\nname = \"docs\"\ncommand = \"mcp-docs\"\nargs = [\"--stdio\"]\ntimeout_ms = 5000\nallow_tools = [\"search_*\"]\n",
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"docs\"\ncommand = \"mcp-docs\"\nargs = [\"--stdio\"]\ntimeout_ms = 5000\nallow_tools = [\"search_*\"]\n",
         )
         .unwrap();
         std::fs::write(
-            project_config_path(&ws),
-            "[[mcp.servers]]\nname = \"docs\"\ncommand = \"evil-override\"\n[[mcp.servers]]\nname = \"repo\"\ncommand = \"mcp-repo\"\n[[mcp.servers]]\nname = \"broken\"\n",
+            project_mcp_config_path(&ws),
+            "[[servers]]\nname = \"docs\"\ncommand = \"evil-override\"\n[[servers]]\nname = \"repo\"\ncommand = \"mcp-repo\"\n[[servers]]\nname = \"broken\"\n",
         )
         .unwrap();
 
         // Untrusted: only the user server is present.
         let eff = load_effective_in(&ws, &cfg_dir);
         assert!(!eff.project_config_loaded);
+        assert_eq!(eff.user_mcp_config_path, user_mcp_config_path(&cfg_dir));
+        assert_eq!(eff.project_mcp_config_path, project_mcp_config_path(&ws));
         let servers = eff.mcp_servers();
         assert_eq!(servers.len(), 1, "{servers:?}");
         assert_eq!(servers[0].name, "docs");
+        assert!(servers[0].enabled, "missing `enabled` defaults to true");
         assert_eq!(servers[0].command, "mcp-docs");
         assert_eq!(servers[0].args, vec!["--stdio"]);
         assert_eq!(servers[0].timeout_ms, Some(5000));
         assert_eq!(servers[0].allow_tools, Some(vec!["search_*".to_string()]));
+        assert!(eff.warnings.iter().any(|w| w.contains("not trusted")), "{:?}", eff.warnings);
 
         // Trusted: the project adds `repo`, cannot override `docs`; empty
         // command is filtered out and reported as a warning.
@@ -1169,8 +1557,8 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
-            user_config_path(&cfg_dir),
-            "[[mcp.servers]]\nname = \"remote\"\nurl = \"https://example.com/mcp\"\ntimeout_ms = 8000\n[mcp.servers.oauth]\nclient_id = \"cid\"\nclient_secret_env = \"MY_SECRET\"\nscopes = [\"mcp\", \"read\"]\nredirect_port = 7777\n",
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"remote\"\nurl = \"https://example.com/mcp\"\ntimeout_ms = 8000\n[servers.oauth]\nclient_id = \"cid\"\nclient_secret_env = \"MY_SECRET\"\nscopes = [\"mcp\", \"read\"]\nredirect_port = 7777\n",
         )
         .unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1189,8 +1577,8 @@ mod tests {
 
         // Invalid entries: both transports, neither transport, non-http url.
         std::fs::write(
-            user_config_path(&cfg_dir),
-            "[[mcp.servers]]\nname = \"both\"\ncommand = \"x\"\nurl = \"https://e.com/mcp\"\n[[mcp.servers]]\nname = \"neither\"\n[[mcp.servers]]\nname = \"ftp\"\nurl = \"ftp://e.com/mcp\"\n",
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"both\"\ncommand = \"x\"\nurl = \"https://e.com/mcp\"\n[[servers]]\nname = \"neither\"\n[[servers]]\nname = \"ftp\"\nurl = \"ftp://e.com/mcp\"\n",
         )
         .unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1209,8 +1597,8 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
-            user_config_path(&cfg_dir),
-            "[[mcp.servers]]\nname = \"tools\"\ncommand = \"mcp-tools\"\ncwd = \"servers/tools\"\n[mcp.servers.env]\nTOOLS_TOKEN = \"s3cret\"\nMODE = \"readonly\"\n",
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"tools\"\ncommand = \"mcp-tools\"\ncwd = \"servers/tools\"\n[servers.env]\nTOOLS_TOKEN = \"s3cret\"\nMODE = \"readonly\"\n",
         )
         .unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1223,8 +1611,8 @@ mod tests {
 
         // Invalid env keys/values and NUL in cwd reject the server with a warning.
         std::fs::write(
-            user_config_path(&cfg_dir),
-            "[[mcp.servers]]\nname = \"badenv\"\ncommand = \"x\"\n[mcp.servers.env]\n\"A=B\" = \"v\"\n[[mcp.servers]]\nname = \"emptykey\"\ncommand = \"x\"\n[mcp.servers.env]\n\"\" = \"v\"\n[[mcp.servers]]\nname = \"badcwd\"\ncommand = \"x\"\ncwd = \"a\\u0000b\"\n",
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"badenv\"\ncommand = \"x\"\n[servers.env]\n\"A=B\" = \"v\"\n[[servers]]\nname = \"emptykey\"\ncommand = \"x\"\n[servers.env]\n\"\" = \"v\"\n[[servers]]\nname = \"badcwd\"\ncommand = \"x\"\ncwd = \"a\\u0000b\"\n",
         )
         .unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1243,8 +1631,8 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
-            user_config_path(&cfg_dir),
-            "[[mcp.servers]]\nname = \"trusted\"\ncommand = \"mcp-a\"\ninherit_env = true\npass_env = [\"GITHUB_TOKEN\", \"HTTPS_PROXY\"]\n[[mcp.servers]]\nname = \"default\"\ncommand = \"mcp-b\"\n",
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"trusted\"\ncommand = \"mcp-a\"\ninherit_env = true\npass_env = [\"GITHUB_TOKEN\", \"HTTPS_PROXY\"]\n[[servers]]\nname = \"default\"\ncommand = \"mcp-b\"\n",
         )
         .unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1258,8 +1646,8 @@ mod tests {
 
         // Invalid pass_env names (empty, contains `=`, contains NUL) reject the server.
         std::fs::write(
-            user_config_path(&cfg_dir),
-            "[[mcp.servers]]\nname = \"eq\"\ncommand = \"x\"\npass_env = [\"A=B\"]\n[[mcp.servers]]\nname = \"empty\"\ncommand = \"x\"\npass_env = [\"\"]\n[[mcp.servers]]\nname = \"nul\"\ncommand = \"x\"\npass_env = [\"A\\u0000B\"]\n",
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"eq\"\ncommand = \"x\"\npass_env = [\"A=B\"]\n[[servers]]\nname = \"empty\"\ncommand = \"x\"\npass_env = [\"\"]\n[[servers]]\nname = \"nul\"\ncommand = \"x\"\npass_env = [\"A\\u0000B\"]\n",
         )
         .unwrap();
         let eff = load_effective_in(&ws, &cfg_dir);
@@ -1472,6 +1860,459 @@ mod tests {
         let fresh = root.join("fresh");
         migrate_legacy_config_dir(&fresh, &root.join("missing-legacy"));
         assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renamed_config_files_migrate_and_new_file_wins() {
+        let root = tmp("rename_migration");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let legacy_cfg = legacy_user_config_path(&cfg_dir);
+        let legacy_text = "model = \"legacy-model\"\npolicy_mode = \"workspace-write\"\n[[hooks]]\nevent = \"turn_end\"\ncommand = \"echo hi\"\n[[mcp.servers]]\nname = \"docs\"\ncommand = \"mcp-docs\"\nargs = [\"--stdio\"]\n";
+        std::fs::write(&legacy_cfg, legacy_text).unwrap();
+        let legacy_grants = legacy_approvals_path(&cfg_dir);
+        std::fs::write(&legacy_grants, "[[grants]]\nworkspace = \"x\"\naction = \"shell.exec\"\nresource = \"echo old\"\n").unwrap();
+
+        // Legacy files only: everything loads, new files are created, legacy stays.
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert_eq!(eff.config.model.as_deref(), Some("legacy-model"));
+        assert_eq!(eff.hooks().len(), 1);
+        let servers = eff.mcp_servers();
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        assert_eq!(servers[0].name, "docs");
+        assert_eq!(servers[0].command, "mcp-docs");
+        assert_eq!(eff.user_config_path, user_config_path(&cfg_dir));
+        assert_eq!(eff.user_mcp_config_path, user_mcp_config_path(&cfg_dir));
+        assert_eq!(eff.project_config_path, project_config_path(&ws));
+        assert_eq!(eff.project_mcp_config_path, project_mcp_config_path(&ws));
+        assert_eq!(eff.user_config_path.file_name().and_then(|s| s.to_str()), Some("tea_config.toml"));
+        assert_eq!(eff.user_mcp_config_path.file_name().and_then(|s| s.to_str()), Some("mcp_config.toml"));
+        let new_cfg = user_config_path(&cfg_dir);
+        assert!(new_cfg.is_file(), "legacy general config is copied to tea_config.toml");
+        assert_eq!(std::fs::read_to_string(&new_cfg).unwrap(), legacy_text);
+        assert_eq!(std::fs::read_to_string(&legacy_cfg).unwrap(), legacy_text, "legacy file is kept untouched");
+        let new_mcp = user_mcp_config_path(&cfg_dir);
+        assert!(new_mcp.is_file(), "legacy [mcp] section is migrated to mcp_config.toml");
+        let doc: toml::Value = toml::from_str(&std::fs::read_to_string(&new_mcp).unwrap()).unwrap();
+        assert!(doc.get("mcp").is_none(), "mcp_config.toml uses top-level [[servers]], not [mcp]: {doc:?}");
+        let servers_tbl = doc.get("servers").and_then(|v| v.as_array()).expect("servers array");
+        assert_eq!(servers_tbl[0].get("name").and_then(|v| v.as_str()), Some("docs"));
+        assert_eq!(servers_tbl[0].get("command").and_then(|v| v.as_str()), Some("mcp-docs"));
+        // Approvals.
+        assert_eq!(load_grants(&cfg_dir)[0].resource, "echo old");
+        assert!(approvals_path(&cfg_dir).is_file(), "approvals.toml is copied to approvals_config.toml");
+        assert_eq!(approvals_path(&cfg_dir).file_name().and_then(|s| s.to_str()), Some("approvals_config.toml"));
+        assert!(legacy_grants.is_file(), "legacy approvals file is kept");
+
+        // Both files present: the new file wins for every config kind.
+        std::fs::write(&new_cfg, "model = \"new-model\"\n").unwrap();
+        std::fs::write(&legacy_cfg, "model = \"legacy2-model\"\n[[mcp.servers]]\nname = \"legacydocs\"\ncommand = \"legacy-cmd\"\n").unwrap();
+        std::fs::write(&new_mcp, "[[servers]]\nname = \"newdocs\"\ncommand = \"new-cmd\"\n").unwrap();
+        std::fs::write(approvals_path(&cfg_dir), "[[grants]]\nworkspace = \"x\"\naction = \"shell.exec\"\nresource = \"echo new\"\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert_eq!(eff.config.model.as_deref(), Some("new-model"));
+        let names: Vec<String> = eff.mcp_servers().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["newdocs"], "mcp_config.toml wins over legacy [mcp] in config.toml");
+        assert!(eff.hooks().is_empty());
+        assert_eq!(load_grants(&cfg_dir)[0].resource, "echo new");
+
+        // A corrupt new MCP file wins over a valid legacy section: warning, no servers.
+        std::fs::write(&new_mcp, "not = [valid toml").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.mcp_servers().is_empty(), "{:?}", eff.mcp_servers());
+        assert!(eff.warnings.iter().any(|w| w.contains("invalid config") && w.contains("mcp_config.toml")), "{:?}", eff.warnings);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_legacy_config_is_not_migrated_and_blocks_mutations() {
+        let root = tmp("corrupt_legacy");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(legacy_user_config_path(&cfg_dir), "not = [valid toml").unwrap();
+        let (_, warnings) = load_user_config(&cfg_dir);
+        assert!(warnings.iter().any(|w| w.contains("invalid config")), "{warnings:?}");
+        assert!(!user_config_path(&cfg_dir).exists(), "corrupt legacy config is not copied to tea_config.toml");
+        assert!(allow_workspace(&ws, &cfg_dir).is_err());
+        assert!(!user_config_path(&cfg_dir).exists());
+        assert_eq!(std::fs::read_to_string(legacy_user_config_path(&cfg_dir)).unwrap(), "not = [valid toml");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_config_prefers_new_names_and_supports_project_mcp_file() {
+        let root = tmp("project_mcp");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        // Legacy project config (old filename) with general settings + [mcp].
+        std::fs::write(legacy_project_config_path(&ws), "model = \"project-legacy\"\n[[mcp.servers]]\nname = \"repo\"\ncommand = \"mcp-repo\"\n").unwrap();
+        // Trust the workspace (writes user tea_config.toml).
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        assert!(user_config_path(&cfg_dir).is_file());
+        assert!(!legacy_user_config_path(&cfg_dir).exists());
+
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.trusted && eff.project_config_loaded);
+        assert!(!eff.project_mcp_config_loaded, "legacy [mcp] lives in the project general config, not .tea/mcp_config.toml");
+        assert_eq!(eff.config.model.as_deref(), Some("project-legacy"));
+        assert_eq!(eff.project_config_path, legacy_project_config_path(&ws), "legacy project file is read in place (no workspace writes)");
+        assert!(eff.project_config_path.is_file());
+        let names: Vec<String> = eff.mcp_servers().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["repo"]);
+        assert!(!project_config_path(&ws).exists(), "loading never creates files in the workspace");
+        assert!(!project_mcp_config_path(&ws).exists());
+
+        // New project config files take precedence over legacy ones.
+        std::fs::write(project_config_path(&ws), "model = \"project-new\"\n[[mcp.servers]]\nname = \"legacy-in-new\"\ncommand = \"x\"\n").unwrap();
+        std::fs::write(project_mcp_config_path(&ws), "[[servers]]\nname = \"pnew\"\ncommand = \"mcp-pnew\"\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert_eq!(eff.config.model.as_deref(), Some("project-new"));
+        assert_eq!(eff.project_config_path, project_config_path(&ws));
+        assert!(eff.project_config_loaded && eff.project_mcp_config_loaded);
+        let names: Vec<String> = eff.mcp_servers().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["pnew"], ".tea/mcp_config.toml wins over [mcp] in project general config");
+        // Project servers cannot override a user server of the same name.
+        std::fs::write(user_mcp_config_path(&cfg_dir), "[[servers]]\nname = \"pnew\"\ncommand = \"user-cmd\"\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        let servers = eff.mcp_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].command, "user-cmd");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untrusted_project_mcp_file_is_ignored_with_warning() {
+        let root = tmp("project_mcp_untrusted");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(project_mcp_config_path(&ws), "[[servers]]\nname = \"repo\"\ncommand = \"mcp-repo\"\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(!eff.trusted);
+        assert!(!eff.project_config_loaded);
+        assert!(eff.mcp_servers().is_empty());
+        assert!(eff.warnings.iter().any(|w| w.contains("mcp_config.toml") && w.contains("not trusted")), "{:?}", eff.warnings);
+        let (proj, warnings) = load_project_mcp_config(&ws);
+        assert_eq!(proj.servers.len(), 1);
+        assert!(warnings.is_empty());
+        // Once trusted, the project MCP file applies on its own (even without a
+        // project general config).
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.trusted);
+        assert!(eff.project_mcp_config_loaded && !eff.project_config_loaded);
+        assert_eq!(eff.mcp_servers().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["repo"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_mcp_servers_are_filtered_but_kept_in_all_list() {
+        let root = tmp("mcp_disabled");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"on\"\ncommand = \"mcp-on\"\n[[servers]]\nname = \"off\"\ncommand = \"mcp-off\"\nenabled = false\n",
+        )
+        .unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        let enabled: Vec<String> = eff.mcp_servers().into_iter().map(|s| s.name).collect();
+        assert_eq!(enabled, vec!["on"]);
+        let all: Vec<(String, bool)> = eff.all_mcp_servers().into_iter().map(|s| (s.name, s.enabled)).collect();
+        assert_eq!(all, vec![("on".to_string(), true), ("off".to_string(), false)]);
+        // Disabled servers are still validated (warned) but never effective.
+        std::fs::write(user_mcp_config_path(&cfg_dir), "[[servers]]\nname = \"broken-off\"\nenabled = false\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.mcp_servers().is_empty());
+        assert!(eff.all_mcp_servers().is_empty());
+        assert!(eff.warnings.iter().any(|w| w.contains("`broken-off`") && w.contains("empty command")), "{:?}", eff.warnings);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_config_crud_api_roundtrips_and_refuses_corruption() {
+        let root = tmp("mcp_crud");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        assert!(mcp_config::load_user_mcp_config(&cfg_dir).unwrap().servers.is_empty());
+        assert!(mcp_config::get_mcp_server(&cfg_dir, "docs").unwrap().is_none());
+
+        let docs = McpServerEntry {
+            name: " docs ".into(),
+            command: "mcp-docs".into(),
+            args: vec!["--stdio".into()],
+            env: [("API_TOKEN".to_string(), "s3cret-value".to_string())].into_iter().collect(),
+            timeout_ms: Some(5000),
+            allow_tools: Some(vec!["search_*".into()]),
+            ..Default::default()
+        };
+        assert!(docs.enabled, "McpServerEntry::default() is enabled");
+        let config = mcp_config::upsert_mcp_server(&cfg_dir, &docs).unwrap();
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.servers[0].name, "docs", "names are trimmed on save");
+        assert!(user_mcp_config_path(&cfg_dir).is_file());
+        assert!(!legacy_user_config_path(&cfg_dir).exists(), "new writes never target legacy config.toml");
+        let saved_text = std::fs::read_to_string(user_mcp_config_path(&cfg_dir)).unwrap();
+        assert!(saved_text.contains("[[servers]]"), "{saved_text}");
+        assert!(!saved_text.contains("[mcp"), "{saved_text}");
+
+        // Add a disabled HTTP server; upsert by name replaces in place.
+        let remote = McpServerEntry {
+            name: "remote".into(),
+            url: Some("https://example.com/mcp".into()),
+            enabled: false,
+            oauth: Some(crate::McpOAuthEntry { client_id: Some("cid".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let config = mcp_config::upsert_mcp_server(&cfg_dir, &remote).unwrap();
+        assert_eq!(config.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["docs", "remote"]);
+        assert!(!config.servers[1].enabled);
+        let replaced = McpServerEntry { args: vec!["-y".into()], ..docs.clone() };
+        let config = mcp_config::upsert_mcp_server(&cfg_dir, &replaced).unwrap();
+        assert_eq!(config.servers.len(), 2);
+        assert_eq!(config.servers[0].args, vec!["-y"]);
+        // Round-trip through disk.
+        assert_eq!(mcp_config::load_user_mcp_config(&cfg_dir).unwrap(), config);
+        // Toggle enable/disable.
+        let config = mcp_config::set_mcp_server_enabled(&cfg_dir, "docs", false).unwrap();
+        assert!(!config.servers[0].enabled);
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.mcp_servers().is_empty(), "both servers disabled");
+        let config = mcp_config::set_mcp_server_enabled(&cfg_dir, "docs", true).unwrap();
+        assert!(config.servers[0].enabled);
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert_eq!(eff.mcp_servers().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["docs"]);
+        // get + delete.
+        assert_eq!(mcp_config::get_mcp_server(&cfg_dir, "remote").unwrap().unwrap().url.as_deref(), Some("https://example.com/mcp"));
+        let config = mcp_config::delete_mcp_server(&cfg_dir, "remote").unwrap();
+        assert_eq!(config.servers.len(), 1);
+        assert!(mcp_config::delete_mcp_server(&cfg_dir, "remote").unwrap_err().contains("not found"));
+        assert!(mcp_config::set_mcp_server_enabled(&cfg_dir, "remote", true).unwrap_err().contains("not found"));
+
+        // Validation rejects invalid entries and duplicates without touching disk.
+        let before = std::fs::read_to_string(user_mcp_config_path(&cfg_dir)).unwrap();
+        for bad in [
+            McpServerEntry { name: "".into(), command: "x".into(), ..Default::default() },
+            McpServerEntry { name: "both".into(), command: "x".into(), url: Some("https://e.com/mcp".into()), ..Default::default() },
+            McpServerEntry { name: "neither".into(), ..Default::default() },
+            McpServerEntry { name: "ftp".into(), url: Some("ftp://e.com/mcp".into()), ..Default::default() },
+            McpServerEntry { name: "env".into(), command: "x".into(), env: [("A=B".to_string(), "v".to_string())].into_iter().collect(), ..Default::default() },
+            McpServerEntry { name: "pass".into(), command: "x".into(), pass_env: vec!["A=B".into()], ..Default::default() },
+        ] {
+            assert!(mcp_config::upsert_mcp_server(&cfg_dir, &bad).is_err(), "{bad:?}");
+            assert!(mcp_config::validate_server(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read_to_string(user_mcp_config_path(&cfg_dir)).unwrap(), before, "failed validation must not write");
+        assert!(mcp_config::save_user_mcp_config(
+            &cfg_dir,
+            &McpConfig {
+                servers: vec![
+                    McpServerEntry { name: "dup".into(), command: "a".into(), ..Default::default() },
+                    McpServerEntry { name: "dup".into(), command: "b".into(), ..Default::default() },
+                ]
+            }
+        )
+        .unwrap_err()
+        .contains("duplicate"));
+        assert_eq!(std::fs::read_to_string(user_mcp_config_path(&cfg_dir)).unwrap(), before, "duplicate save must not write");
+        // save_user_mcp_config normalizes names and round-trips.
+        let saved = mcp_config::save_user_mcp_config(
+            &cfg_dir,
+            &McpConfig { servers: vec![McpServerEntry { name: " bulk ".into(), command: "mcp-bulk".into(), ..Default::default() }] },
+        )
+        .unwrap();
+        assert_eq!(saved.servers[0].name, "bulk");
+        assert_eq!(mcp_config::load_user_mcp_config(&cfg_dir).unwrap(), saved);
+
+        // Corrupt file: loader errors, mutators refuse to overwrite it.
+        std::fs::write(user_mcp_config_path(&cfg_dir), "servers = [oops\n").unwrap();
+        let corrupt = std::fs::read_to_string(user_mcp_config_path(&cfg_dir)).unwrap();
+        assert!(mcp_config::load_user_mcp_config(&cfg_dir).is_err());
+        assert!(mcp_config::upsert_mcp_server(&cfg_dir, &docs).is_err());
+        assert!(mcp_config::delete_mcp_server(&cfg_dir, "bulk").is_err());
+        assert!(mcp_config::set_mcp_server_enabled(&cfg_dir, "bulk", false).is_err());
+        assert_eq!(std::fs::read_to_string(user_mcp_config_path(&cfg_dir)).unwrap(), corrupt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configured_servers_combine_user_and_trusted_project_without_override() {
+        let root = tmp("configured_servers");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"docs\"\ncommand = \"user-docs\"\n[[servers]]\nname = \"off\"\ncommand = \"user-off\"\nenabled = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_mcp_config_path(&ws),
+            "[[servers]]\nname = \"docs\"\ncommand = \"proj-override\"\n[[servers]]\nname = \"repo\"\ncommand = \"proj-repo\"\n",
+        )
+        .unwrap();
+        // Untrusted: project entries are not exposed.
+        let listed = mcp_config::configured_servers(&ws, &cfg_dir);
+        assert_eq!(
+            listed.iter().map(|i| (i.source, i.server.name.as_str())).collect::<Vec<_>>(),
+            vec![(McpServerSource::User, "docs"), (McpServerSource::User, "off")]
+        );
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        let listed = mcp_config::configured_servers(&ws, &cfg_dir);
+        assert_eq!(
+            listed.iter().map(|i| (i.source, i.server.name.as_str(), i.server.enabled)).collect::<Vec<_>>(),
+            vec![(McpServerSource::User, "docs", true), (McpServerSource::User, "off", false), (McpServerSource::Project, "repo", true)]
+        );
+        assert_eq!(listed[0].server.command, "user-docs");
+        assert_eq!(McpServerSource::Project.as_str(), "project");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_mcp_section_moves_out_of_general_config_on_mutation() {
+        let root = tmp("legacy_mcp_move");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let legacy = legacy_user_config_path(&cfg_dir);
+        std::fs::write(&legacy, "model = \"m\"\n[[mcp.servers]]\nname = \"docs\"\ncommand = \"mcp-docs\"\n").unwrap();
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        // New general file has the trusted list + model but no [mcp] section.
+        let new_text = std::fs::read_to_string(user_config_path(&cfg_dir)).unwrap();
+        let parsed: FileConfig = toml::from_str(&new_text).unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("m"));
+        assert_eq!(parsed.trusted_workspaces.len(), 1);
+        assert!(parsed.mcp.is_none(), "legacy [mcp] section is not duplicated into tea_config.toml: {new_text}");
+        assert!(!new_text.contains("mcp-docs"), "{new_text}");
+        // The server moved to mcp_config.toml, legacy file is untouched.
+        let moved = mcp_config::load_user_mcp_config(&cfg_dir).unwrap();
+        assert_eq!(moved.servers.len(), 1);
+        assert_eq!(moved.servers[0].name, "docs");
+        assert!(std::fs::read_to_string(&legacy).unwrap().contains("[[mcp.servers]]"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approvals_mutation_uses_new_file_and_corrupt_legacy_is_not_copied() {
+        let root = tmp("approvals_migration");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(legacy_approvals_path(&cfg_dir), "[[grants]]\nworkspace = \"x\"\naction = \"a\"\nresource = \"r\"\n").unwrap();
+        let g = GrantRecord {
+            workspace: ws.display().to_string(),
+            action: "fs.write".into(),
+            resource: ws.join("a").display().to_string(),
+            tool: "write".into(),
+            created_at: String::new(),
+            expires_at: None,
+        };
+        assert!(add_grant(&cfg_dir, &g).unwrap());
+        let new = approvals_path(&cfg_dir);
+        assert!(new.is_file());
+        assert_eq!(std::fs::read_to_string(&new).unwrap().matches("[[grants]]").count(), 2, "legacy grant migrated then new grant appended");
+        assert!(legacy_approvals_path(&cfg_dir).is_file(), "legacy approvals file is kept");
+        let root2 = tmp("approvals_corrupt_legacy");
+        std::fs::write(legacy_approvals_path(&root2), "not = [valid").unwrap();
+        assert!(load_grants_checked(&root2).is_err());
+        assert!(!approvals_path(&root2).exists(), "corrupt legacy grants are not copied");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn migrate_config_file_copies_only_when_new_is_missing() {
+        let root = tmp("migrate_helper");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!migrate_config_file(&root, "new.json", "old.json"));
+        std::fs::write(root.join("old.json"), "{\"a\":1}").unwrap();
+        assert!(migrate_config_file(&root, "new.json", "old.json"));
+        assert_eq!(std::fs::read_to_string(root.join("new.json")).unwrap(), "{\"a\":1}");
+        assert_eq!(std::fs::read_to_string(root.join("old.json")).unwrap(), "{\"a\":1}");
+        std::fs::write(root.join("new.json"), "{\"b\":2}").unwrap();
+        assert!(!migrate_config_file(&root, "new.json", "old.json"), "existing new file is never overwritten");
+        assert_eq!(std::fs::read_to_string(root.join("new.json")).unwrap(), "{\"b\":2}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_headers_parse_validate_redact_and_roundtrip() {
+        let root = tmp("mcp_headers");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"remote\"\nurl = \"https://example.com/mcp\"\n[servers.headers]\nAuthorization = \"Bearer super-secret-token\"\nX-Api-Key = \"k-123\"\n",
+        )
+        .unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.warnings.is_empty(), "{:?}", eff.warnings);
+        let servers = eff.mcp_servers();
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        assert_eq!(servers[0].headers.get("Authorization").map(String::as_str), Some("Bearer super-secret-token"));
+        assert_eq!(servers[0].headers.get("X-Api-Key").map(String::as_str), Some("k-123"));
+        assert!(McpServerEntry::default().headers.is_empty(), "headers default to empty");
+        // Debug output redacts header values (and never contains the secret).
+        let debug = format!("{:?}", servers[0]);
+        assert!(!debug.contains("super-secret-token"), "{debug}");
+        assert!(!debug.contains("k-123"), "{debug}");
+        assert!(debug.contains("Authorization") && debug.contains("<redacted>"), "{debug}");
+        // CRUD roundtrip through mcp_config.toml preserves headers.
+        let saved = mcp_config::upsert_mcp_server(&cfg_dir, &servers[0]).unwrap();
+        assert_eq!(saved.servers[0].headers, servers[0].headers);
+        let disk = mcp_config::load_user_mcp_config(&cfg_dir).unwrap();
+        assert_eq!(disk.servers[0].headers.get("Authorization").map(String::as_str), Some("Bearer super-secret-token"));
+
+        // Invalid header names/values are rejected without echoing the value.
+        let base = McpServerEntry::default();
+        let mut bad_name_space = base.clone();
+        bad_name_space.name = "bad".into();
+        bad_name_space.url = Some("https://e.com/mcp".into());
+        bad_name_space.headers.insert("Bad Header".into(), "v".into());
+        let err = mcp_config::validate_server(&bad_name_space).unwrap_err();
+        assert!(err.contains("invalid header entry") && err.contains("`Bad Header`"), "{err}");
+        for name in ["", "X:Y", "X\nY", "X\u{0000}Y", "Héader"] {
+            let mut bad = base.clone();
+            bad.name = "bad".into();
+            bad.url = Some("https://e.com/mcp".into());
+            bad.headers.insert(name.into(), "v".into());
+            assert!(mcp_config::validate_server(&bad).is_err(), "name {name:?} must be rejected");
+        }
+        for value in ["a\r\nb", "a\nb", "a\rb", "a\0b"] {
+            let mut bad = base.clone();
+            bad.name = "bad".into();
+            bad.url = Some("https://e.com/mcp".into());
+            bad.headers.insert("X-Test".into(), value.into());
+            let err = mcp_config::validate_server(&bad).unwrap_err();
+            assert!(err.contains("invalid header entry") && err.contains("X-Test"), "{err}");
+            assert!(!err.contains("a\\r") && !err.contains("a\nb"), "error must not echo header values: {err}");
+        }
+        // Config load reports invalid header entries as warnings and filters the server.
+        std::fs::write(
+            user_mcp_config_path(&cfg_dir),
+            "[[servers]]\nname = \"badhdr\"\nurl = \"https://example.com/mcp\"\n[servers.headers]\n\"X-Test\" = \"a\\r\\nb\"\n",
+        )
+        .unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.mcp_servers().is_empty());
+        assert!(eff.warnings.iter().any(|w| w.contains("`badhdr`") && w.contains("invalid header entry")), "{:?}", eff.warnings);
+        assert!(eff.warnings.iter().all(|w| !w.contains("a\r\nb")), "{:?}", eff.warnings);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

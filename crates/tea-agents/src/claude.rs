@@ -22,7 +22,7 @@ use crate::paths::AgentPaths;
 use crate::types::{AgentEvent, AgentEventKind, AgentTimeline};
 use crate::util::{collapse_ws, parse_epoch_value, parse_jsonl_tail, read_head_text, strip_ansi, strip_system_reminders, title_from_text, truncate_chars};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -99,6 +99,27 @@ pub struct SpawnResult {
     pub note: String,
 }
 
+/// Session-scoped capability injection for one Claude Code background launch.
+/// Every path lives inside the hub's `~/.tea/agent-sessions/<key>/` temp dir and
+/// is removed when the managed session stops or the hub exits; nothing is ever
+/// written to `~/.claude` or the workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeInjection {
+    /// Temp `{"mcpServers": {...}}` JSON passed as `--mcp-config=<path>`
+    /// (single token: the CLI flag is variadic and would swallow the next arg).
+    pub mcp_config: Option<PathBuf>,
+    /// Temp settings JSON carrying effective Tea/plugin hooks, passed as `--settings=<path>`.
+    pub settings: Option<PathBuf>,
+    /// Ephemeral plugin dir(s) with Tea skills/commands, passed as `--plugin-dir=<dir>`.
+    pub plugin_dirs: Vec<PathBuf>,
+}
+
+impl ClaudeInjection {
+    pub fn is_empty(&self) -> bool {
+        self.mcp_config.is_none() && self.settings.is_none() && self.plugin_dirs.is_empty()
+    }
+}
+
 pub struct ClaudeAdapter {
     paths: AgentPaths,
 }
@@ -131,7 +152,20 @@ impl ClaudeAdapter {
 
     /// Start a brand-new background session in `cwd`.
     pub fn start_new(&self, prompt: &str, cwd: &Path, model: Option<&str>, permission: Option<&str>) -> Result<SpawnResult, String> {
-        let mut args = build_bg_args(None, false, model, permission);
+        self.start_new_with_injection(prompt, cwd, model, permission, None)
+    }
+
+    /// Start a new background session with session-scoped harness injection
+    /// (`--mcp-config`, `--settings`, `--plugin-dir` before `--`).
+    pub fn start_new_with_injection(
+        &self,
+        prompt: &str,
+        cwd: &Path,
+        model: Option<&str>,
+        permission: Option<&str>,
+        injection: Option<&ClaudeInjection>,
+    ) -> Result<SpawnResult, String> {
+        let mut args = build_bg_args_with_injection(None, false, model, permission, injection);
         args.push(prompt.to_string());
         self.run_bg(args, cwd)
     }
@@ -139,7 +173,20 @@ impl ClaudeAdapter {
     /// Continue an idle/stopped background session in place. No flags are passed so
     /// Claude wakes the same conversation (verified; flags would create a copy).
     pub fn wake_existing(&self, session_id: &str, prompt: &str, cwd: Option<&Path>) -> Result<SpawnResult, String> {
-        let mut args = build_bg_args(Some(session_id), false, None, None);
+        self.wake_existing_with_injection(session_id, prompt, cwd, None)
+    }
+
+    /// Wake a background session. `injection` is `None` when the session already
+    /// carries saved injection flags (its temp files stay alive while managed);
+    /// passing flags to a wake makes Claude start a copy, which the hub handles.
+    pub fn wake_existing_with_injection(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        cwd: Option<&Path>,
+        injection: Option<&ClaudeInjection>,
+    ) -> Result<SpawnResult, String> {
+        let mut args = build_bg_args_with_injection(Some(session_id), false, None, None, injection);
         args.push(prompt.to_string());
         self.run_bg(args, cwd.unwrap_or(&self.paths.claude_home))
     }
@@ -156,7 +203,23 @@ impl ClaudeAdapter {
         permission: Option<&str>,
         fork: bool,
     ) -> Result<SpawnResult, String> {
-        let mut args = build_bg_args(Some(session_id), fork, model, permission);
+        self.adopt_with_injection(session_id, prompt, cwd, model, permission, fork, None)
+    }
+
+    /// Adopt / fork an external session with session-scoped harness injection.
+    /// A running interactive session is copied by Claude (original untouched);
+    /// the injected config only applies to the Tea-controlled copy.
+    pub fn adopt_with_injection(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        cwd: Option<&Path>,
+        model: Option<&str>,
+        permission: Option<&str>,
+        fork: bool,
+        injection: Option<&ClaudeInjection>,
+    ) -> Result<SpawnResult, String> {
+        let mut args = build_bg_args_with_injection(Some(session_id), fork, model, permission, injection);
         args.push(prompt.to_string());
         let fallback = cwd.filter(|p| p.is_dir()).unwrap_or(&self.paths.claude_home);
         self.run_bg(args, fallback)
@@ -240,9 +303,122 @@ impl ClaudeAdapter {
     }
 }
 
+/// Normalized key Claude Code uses in `~/.claude.json` (`projects.<key>`): canonical
+/// path with forward slashes (Claude 2.1.63+ keys linked worktrees on the main checkout).
+fn claude_trust_key(path: &Path) -> String {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canon.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/').to_string();
+    s
+}
+
+fn claude_global_config_file(paths: &AgentPaths) -> PathBuf {
+    let home = paths.claude_home.parent().map(Path::to_path_buf).unwrap_or_else(|| crate::paths::home_dir().unwrap_or_default());
+    let env_dir = std::env::var("CLAUDE_CONFIG_DIR").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let legacy_dir = env_dir.clone().unwrap_or_else(|| paths.claude_home.clone());
+    let legacy = legacy_dir.join(".config.json");
+    if legacy.is_file() && std::fs::metadata(&legacy).map(|m| m.len() > 0).unwrap_or(false) {
+        return legacy;
+    }
+    env_dir.unwrap_or(home).join(".claude.json")
+}
+
+struct ConfigLockGuard(PathBuf);
+impl Drop for ConfigLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// Record workspace trust for `workspace_root` (the main git checkout for linked worktrees)
+/// in Claude Code's global config, using the same `${config}.lock` directory convention
+/// Claude uses, so a freshly created Tea worktree can start a Claude session without an
+/// interactive trust prompt (Orca does the same before launching Claude in a worktree).
+/// Returns `Ok(true)` when an entry was added, `Ok(false)` when already trusted.
+pub fn grant_claude_workspace_trust(paths: &AgentPaths, workspace_root: &Path) -> Result<bool, String> {
+    if std::env::var("TEA_CLAUDE_AUTO_TRUST").map(|v| v.trim() == "0").unwrap_or(false) {
+        return Ok(false);
+    }
+    if !workspace_root.is_dir() {
+        return Err(format!("workspace is not a directory: {}", workspace_root.display()));
+    }
+    let config_file = claude_global_config_file(paths);
+    let mut lock_os = config_file.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_dir = PathBuf::from(lock_os);
+    if let Some(parent) = config_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        match std::fs::create_dir(&lock_dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("Claude config is locked ({}); leave it unlocked or run `claude` there manually", lock_dir.display()));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(format!("cannot lock Claude config ({}): {e}", lock_dir.display())),
+        }
+    }
+    let _lock = ConfigLockGuard(lock_dir);
+    let mut config: Value = if config_file.is_file() {
+        let bytes = std::fs::read(&config_file).map_err(|e| format!("read {}: {e}", config_file.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", config_file.display()))?
+    } else {
+        json!({})
+    };
+    if !config.is_object() {
+        return Err(format!("{} is not a JSON object; not modifying it", config_file.display()));
+    }
+    let key = claude_trust_key(workspace_root);
+    if config.get("projects").is_some_and(|p| !p.is_object()) {
+        return Err(format!("`projects` in {} is not an object; not modifying it", config_file.display()));
+    }
+    let already =
+        config.pointer("/projects").and_then(|p| p.get(&key)).and_then(|e| e.get("hasTrustDialogAccepted")).and_then(|v| v.as_bool()).unwrap_or(false);
+    if already {
+        return Ok(false);
+    }
+    if config.get("projects").is_none() {
+        config["projects"] = json!({});
+    }
+    let projects = config["projects"].as_object_mut().ok_or_else(|| "`projects` is not an object".to_string())?;
+    match projects.get_mut(&key) {
+        Some(Value::Object(entry)) => {
+            entry.insert("hasTrustDialogAccepted".into(), Value::Bool(true));
+        }
+        Some(_) => {
+            projects.insert(key, json!({"hasTrustDialogAccepted": true}));
+        }
+        None => {
+            projects.insert(key, json!({"hasTrustDialogAccepted": true}));
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&config).map_err(|e| format!("encode Claude config: {e}"))?;
+    bytes.push(b'\n');
+    tea_config::write_private_atomic(&config_file, &bytes).map_err(|e| format!("write {}: {e}", config_file.display()))?;
+    Ok(true)
+}
+
 /// Build the argv for a background Claude invocation. The prompt is appended by the
 /// caller as the final positional argument after `--`.
 pub fn build_bg_args(resume: Option<&str>, fork: bool, model: Option<&str>, permission: Option<&str>) -> Vec<String> {
+    build_bg_args_with_injection(resume, fork, model, permission, None)
+}
+
+/// Like [`build_bg_args`], plus session-scoped harness injection flags placed
+/// before `--`: `--mcp-config=<file>`, `--settings=<file>`, `--plugin-dir=<dir>`.
+/// All three use the single-token `=` form so a variadic flag such as
+/// `--mcp-config <configs...>` can never swallow the following argument.
+pub fn build_bg_args_with_injection(
+    resume: Option<&str>,
+    fork: bool,
+    model: Option<&str>,
+    permission: Option<&str>,
+    injection: Option<&ClaudeInjection>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["--bg".into()];
     if let Some(id) = resume {
         args.push("--resume".into());
@@ -258,6 +434,17 @@ pub fn build_bg_args(resume: Option<&str>, fork: bool, model: Option<&str>, perm
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--model".into());
         args.push(m.to_string());
+    }
+    if let Some(inj) = injection {
+        if let Some(path) = &inj.mcp_config {
+            args.push(format!("--mcp-config={}", path.display()));
+        }
+        if let Some(path) = &inj.settings {
+            args.push(format!("--settings={}", path.display()));
+        }
+        for dir in &inj.plugin_dirs {
+            args.push(format!("--plugin-dir={}", dir.display()));
+        }
     }
     args.push("--".into());
     args
@@ -702,6 +889,38 @@ mod tests {
     }
 
     #[test]
+    fn bg_args_with_injection_use_single_token_flags_before_double_dash() {
+        let inj = ClaudeInjection {
+            mcp_config: Some(PathBuf::from("/tmp/tea sessions/claude-mcp.json")),
+            settings: Some(PathBuf::from("/tmp/tea sessions/claude-settings.json")),
+            plugin_dirs: vec![PathBuf::from("/tmp/tea sessions/claude-plugin")],
+        };
+        let a = build_bg_args_with_injection(None, false, None, None, Some(&inj));
+        assert_eq!(
+            a,
+            vec![
+                "--bg",
+                "--mcp-config=/tmp/tea sessions/claude-mcp.json",
+                "--settings=/tmp/tea sessions/claude-settings.json",
+                "--plugin-dir=/tmp/tea sessions/claude-plugin",
+                "--",
+            ]
+        );
+        // `--mcp-config` is variadic in the real CLI: never emit it as two tokens.
+        assert!(!a.iter().any(|x| x == "--mcp-config"));
+        assert_eq!(a.last().map(String::as_str), Some("--"));
+        let empty = ClaudeInjection::default();
+        assert!(empty.is_empty());
+        assert_eq!(build_bg_args_with_injection(Some("sid"), false, None, None, Some(&empty)), build_bg_args(Some("sid"), false, None, None));
+        let adopt = build_bg_args_with_injection(Some("sid"), true, Some("m"), Some("plan"), Some(&inj));
+        let dash = adopt.iter().position(|x| x == "--").unwrap();
+        for flag in ["--mcp-config=", "--settings=", "--plugin-dir="] {
+            let idx = adopt.iter().position(|x| x.starts_with(flag)).unwrap();
+            assert!(idx < dash, "{flag} must be before --: {adopt:?}");
+        }
+    }
+
+    #[test]
     fn transcript_timeline_normalizes_blocks_and_skips_subagents() {
         let root = tmp("timeline");
         let path = write_lines(
@@ -737,6 +956,46 @@ mod tests {
         assert_eq!(tl.events[4].text, "fn main() {}");
         assert!(!tl.events.iter().any(|e| e.text.contains("subagent secret")));
         assert!(tl.updated_at >= parse_iso_ts("2026-12-29T03:00:03Z").unwrap());
+    }
+
+    #[test]
+    fn workspace_trust_is_recorded_in_claude_global_config_without_clobbering() {
+        let root = tmp("trust");
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = root.join(".claude.json");
+        std::fs::write(
+            &cfg,
+            serde_json::to_vec(&json!({"numStartups": 7, "projects": {"C:/other": {"hasTrustDialogAccepted": true, "lastCost": 1.5}}})).unwrap(),
+        )
+        .unwrap();
+        let paths = AgentPaths::for_root(&root);
+        // Isolate from a developer's CLAUDE_CONFIG_DIR / auto-trust env.
+        let old_cfg = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let old_auto = std::env::var_os("TEA_CLAUDE_AUTO_TRUST");
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        std::env::remove_var("TEA_CLAUDE_AUTO_TRUST");
+        assert!(grant_claude_workspace_trust(&paths, &ws).unwrap(), "first grant records trust");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+        let key = claude_trust_key(&ws);
+        assert_eq!(
+            saved.pointer("/projects").and_then(|p| p.get(&key)).and_then(|e| e.get("hasTrustDialogAccepted")).and_then(|v| v.as_bool()),
+            Some(true),
+            "{saved}"
+        );
+        assert_eq!(saved.get("numStartups").and_then(|v| v.as_i64()), Some(7));
+        assert_eq!(saved["projects"]["C:/other"]["lastCost"].as_f64(), Some(1.5));
+        assert!(!grant_claude_workspace_trust(&paths, &ws).unwrap(), "second grant is a no-op");
+        assert!(!root.join(".claude.json.lock").exists(), "config lock directory is released");
+        match old_cfg {
+            Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
+        match old_auto {
+            Some(v) => std::env::set_var("TEA_CLAUDE_AUTO_TRUST", v),
+            None => std::env::remove_var("TEA_CLAUDE_AUTO_TRUST"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

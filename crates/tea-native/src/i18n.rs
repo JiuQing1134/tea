@@ -203,6 +203,21 @@ mod tests {
         assert!(t("Saved {path}").contains("{path}"));
     }
 
+    /// The playful "working" phrases are hard-coded English keys in `ui::working`; every
+    /// non-English dictionary must carry a real translation for each (English falls back to
+    /// the key itself).
+    #[test]
+    fn every_working_phrase_is_translated() {
+        for l in Lang::ALL {
+            let Some(d) = l.dict() else { continue };
+            for key in crate::ui::working::PHRASES {
+                let value = d.get(key).unwrap_or_else(|| panic!("{l:?} is missing the working phrase {key:?}"));
+                assert!(!value.trim().is_empty(), "{l:?} has an empty translation for {key:?}");
+                assert_ne!(value.trim(), key, "{l:?} left the working phrase {key:?} untranslated");
+            }
+        }
+    }
+
     #[test]
     fn detects_language_codes() {
         assert_eq!(Lang::from_code("zh-CN"), Some(Lang::Zh));

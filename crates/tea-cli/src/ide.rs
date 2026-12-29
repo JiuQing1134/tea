@@ -654,7 +654,7 @@ mod tests {
         let code = skills_cmd(SkillsCli { cmd: SkillsCmd::Remove { name: "ext-cli".into() }, cwd: Some(ws.clone()), json: true }).unwrap();
         assert_eq!(code, 0);
         assert!(ext_dir.join("SKILL.md").is_file(), "external source file must survive");
-        assert!(cfg.join("hidden.json").is_file(), "hidden registry written into the isolated TEA_CONFIG_DIR");
+        assert!(cfg.join("hidden_config.json").is_file(), "hidden registry written into the isolated TEA_CONFIG_DIR");
         assert!(tea_workspace::skills::search_all(&ws, &cfg, "", Some(&home)).iter().all(|e| e.name != "ext-cli"));
         assert!(tea_workspace::skills::list_installed(&ws, &cfg).iter().all(|s| s.name != "ext-cli"));
 
@@ -696,7 +696,7 @@ mod tests {
         let code = plugins_cmd(PluginsCli { cmd: PluginsCmd::Remove { name: "demo-plug".into() }, cwd: Some(ws.clone()), json: true }).unwrap();
         assert_eq!(code, 0);
         assert!(plug.join(".claude-plugin/plugin.json").is_file(), "external plugin source must survive");
-        assert!(cfg.join("hidden.json").is_file());
+        assert!(cfg.join("hidden_config.json").is_file());
         assert!(tea_workspace::plugins::search_all(&ws, &cfg, "", Some(&home)).iter().all(|p| p.name != "demo-plug"));
 
         // Tea-installed bundled plugin: directory is deleted on disk as before.

@@ -6,6 +6,8 @@
 
 pub mod acp;
 pub mod acp_sessions;
+pub mod bridge;
+pub mod capability;
 pub mod catalog;
 pub mod claude;
 pub mod cli;
@@ -18,6 +20,7 @@ pub mod types;
 pub mod util;
 pub mod worktree;
 
+pub use capability::{CapabilityBundle, CapabilityInfo};
 pub use hub::Hub;
 pub use paths::AgentPaths;
 pub use types::*;

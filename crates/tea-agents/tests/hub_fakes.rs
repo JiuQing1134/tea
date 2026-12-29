@@ -158,6 +158,7 @@ fn codex_fake_spawn_steer_and_approval() {
             prompt: "build the feature".into(),
             model: Some("fake-model".into()),
             permission: None,
+            isolate: None,
         })
         .unwrap();
     assert!(!spawned.forked);
@@ -276,6 +277,7 @@ fn acp_fake_spawn_permission_and_follow_up() {
             prompt: "hello acp".into(),
             model: None,
             permission: None,
+            isolate: None,
         })
         .expect("fake ACP session starts via the gemini catalog entry");
     assert!(out.key.starts_with("acp:gemini:"), "{}", out.key);
@@ -346,4 +348,644 @@ fn acp_fake_spawn_permission_and_follow_up() {
     drop(hub);
     std::env::remove_var("TEA_FAKE_ACP_PERMISSION");
     std::env::remove_var("TEA_ACP_BIN_GEMINI");
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    assert!(git_ok(dir, &["init"]));
+    assert!(git_ok(dir, &["config", "user.name", "Tea Test"]));
+    assert!(git_ok(dir, &["config", "user.email", "tea-test@example.invalid"]));
+    std::fs::write(dir.join("README.md"), "base\n").unwrap();
+    assert!(git_ok(dir, &["add", "-A"]));
+    assert!(git_ok(dir, &["commit", "-m", "init"]));
+}
+
+#[test]
+fn hub_isolates_agents_in_worktrees_and_merges_with_ci() {
+    let _guard = lock();
+    let (root, ws) = tmp("wt-isolation");
+    init_git_repo(&ws);
+    let paths = AgentPaths::for_root(&root).with_bins(Some(fake_claude()), None);
+    let claude_dir = paths.claude_home.clone();
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::env::set_var("TEA_FAKE_CLAUDE_DIR", &claude_dir);
+    std::env::set_var("TEA_FAKE_CLAUDE_TURN_MS", "150");
+    std::env::remove_var("TEA_FAKE_CLAUDE_TOOL_PATH");
+    std::env::remove_var("TEA_AGENT_ISOLATE");
+
+    let mut hub = Hub::new(paths.clone());
+    let ws_str = ws.to_string_lossy().to_string();
+    let a = hub
+        .spawn(SpawnRequest {
+            provider: Provider::Claude,
+            agent_id: None,
+            cwd: ws_str.clone(),
+            prompt: "edit the readme".into(),
+            model: None,
+            permission: Some("plan".into()),
+            isolate: None,
+        })
+        .expect("agent A spawns in an auto-created worktree");
+    let wt_a = a.worktree.clone().expect("a git repo spawn gets an isolated worktree");
+    assert!(wt_a.branch.starts_with("tea/agent-"), "{}", wt_a.branch);
+    assert!(Path::new(&wt_a.path).is_dir());
+    assert!(Path::new(&wt_a.path).join("README.md").is_file());
+    assert_ne!(Path::new(&wt_a.path), ws.as_path());
+    std::thread::sleep(Duration::from_millis(260));
+    let snap = hub.refresh();
+    let agent_a = snap.agents.iter().find(|x| x.key == a.key).expect("agent A listed");
+    assert_eq!(agent_a.worktree.as_ref().map(|w| w.id.as_str()), Some(wt_a.id.as_str()));
+    assert_eq!(
+        Path::new(agent_a.workspace.as_deref().unwrap()).canonicalize().unwrap(),
+        Path::new(&wt_a.path).canonicalize().unwrap(),
+        "agent runs in the worktree directory"
+    );
+
+    // Agent A edits README + adds a file inside its own worktree (main stays clean).
+    std::fs::write(Path::new(&wt_a.path).join("README.md"), "base\nagent A\n").unwrap();
+    std::fs::write(Path::new(&wt_a.path).join("agent_a.txt"), "a\n").unwrap();
+    let diff_a = hub.agent_diff(&a.key).unwrap();
+    assert!(diff_a.contains("agent A") && diff_a.contains("agent_a.txt"), "{diff_a}");
+    assert_eq!(std::fs::read_to_string(ws.join("README.md")).unwrap().replace("\r\n", "\n"), "base\n");
+
+    // Agent B (same repo) edits the same repo-relative path → merge-risk conflict (not paused).
+    let b = hub
+        .spawn(SpawnRequest {
+            provider: Provider::Claude,
+            agent_id: None,
+            cwd: ws_str.clone(),
+            prompt: "edit the readme differently".into(),
+            model: None,
+            permission: Some("plan".into()),
+            isolate: None,
+        })
+        .expect("agent B spawns in its own worktree");
+    let wt_b = b.worktree.clone().expect("agent B has a worktree");
+    assert_ne!(wt_a.id, wt_b.id);
+    std::thread::sleep(Duration::from_millis(260));
+    hub.refresh();
+    std::fs::write(Path::new(&wt_b.path).join("README.md"), "base\nagent B\n").unwrap();
+    let snap = hub.refresh();
+    let risk = snap.conflicts.iter().find(|c| c.kind == "merge_risk" && c.path == "README.md").expect("merge conflict risk reported");
+    assert!(risk.agents.contains(&a.key) && risk.agents.contains(&b.key), "{risk:?}");
+    assert!(!risk.paused && risk.later.is_none());
+
+    // A dirty main workspace refuses `apply`.
+    std::fs::write(ws.join("README.md"), "dirty main\n").unwrap();
+    let err = hub.agent_apply(&a.key).unwrap_err();
+    assert!(err.contains("main workspace has tracked"), "{err}");
+    std::fs::write(ws.join("README.md"), "base\n").unwrap();
+
+    // CI-verified merge of A: an integration worktree runs the check, then commits to main.
+    let merged = hub.agent_merge(&a.key, &["git rev-parse --verify HEAD".to_string()], true, 30).unwrap();
+    assert!(merged.committed && merged.checks.len() == 1 && merged.checks[0].success);
+    assert_eq!(std::fs::read_to_string(ws.join("README.md")).unwrap().replace("\r\n", "\n"), "base\nagent A\n");
+    assert_eq!(std::fs::read_to_string(ws.join("agent_a.txt")).unwrap().replace("\r\n", "\n"), "a\n");
+    assert!(git_ok(&ws, &["status", "--porcelain"]));
+
+    // Merging B now fails cleanly on the integration worktree; main keeps A's result.
+    let err = hub.agent_merge(&b.key, &["git rev-parse --verify HEAD".to_string()], true, 30).unwrap_err();
+    assert!(err.contains("merge conflict") || err.contains("does not apply cleanly") || err.contains("CI check failed"), "{err}");
+    assert_eq!(std::fs::read_to_string(ws.join("README.md")).unwrap().replace("\r\n", "\n"), "base\nagent A\n");
+
+    // Cleanup removes the worktrees; the main workspace wasn't touched by cleanup.
+    hub.agent_cleanup(&a.key, true).unwrap();
+    hub.agent_cleanup(&b.key, true).unwrap();
+    assert!(!Path::new(&wt_a.path).exists());
+    assert!(!Path::new(&wt_b.path).exists());
+    assert_eq!(std::fs::read_to_string(ws.join("README.md")).unwrap().replace("\r\n", "\n"), "base\nagent A\n");
+
+    std::env::remove_var("TEA_FAKE_CLAUDE_DIR");
+    std::env::remove_var("TEA_FAKE_CLAUDE_TURN_MS");
+}
+
+#[test]
+fn hub_warns_by_default_on_shared_workspace_conflict_and_pauses_when_opted_in() {
+    let _guard = lock();
+    std::env::set_var("TEA_FAKE_CLAUDE_TURN_MS", "100");
+    std::env::set_var("TEA_FAKE_CLAUDE_TOOL_PATH", "src/shared.rs");
+    std::env::remove_var("TEA_AGENT_ISOLATE");
+
+    // ---- default policy: warn only; BOTH agents keep working (both features may be needed) ----
+    std::env::remove_var("TEA_AGENT_CONFLICT_POLICY");
+    {
+        let (root, ws) = tmp("shared-warn");
+        let paths = AgentPaths::for_root(&root).with_bins(Some(fake_claude()), None);
+        let claude_dir = paths.claude_home.clone();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::env::set_var("TEA_FAKE_CLAUDE_DIR", &claude_dir);
+        let mut hub = Hub::new(paths.clone());
+        let ws_str = ws.to_string_lossy().to_string();
+        let a = hub
+            .spawn(SpawnRequest {
+                provider: Provider::Claude,
+                agent_id: None,
+                cwd: ws_str.clone(),
+                prompt: "agent A work".into(),
+                model: None,
+                permission: Some("plan".into()),
+                isolate: Some(false),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(220));
+        hub.refresh();
+        std::thread::sleep(Duration::from_millis(1100));
+        let b = hub
+            .spawn(SpawnRequest {
+                provider: Provider::Claude,
+                agent_id: None,
+                cwd: ws_str.clone(),
+                prompt: "agent B work".into(),
+                model: None,
+                permission: Some("plan".into()),
+                isolate: Some(false),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(240));
+        let snap = hub.refresh();
+        let conflict = snap.conflicts.iter().find(|c| c.kind == "shared_write" && c.path == "src/shared.rs").expect("shared-write overlap reported");
+        assert_eq!(conflict.agents.len(), 2, "{conflict:?}");
+        assert_eq!(conflict.later.as_deref(), Some(b.key.as_str()), "{conflict:?}");
+        assert!(!conflict.paused, "default policy must not pause anyone: {conflict:?}");
+        assert!(conflict.message.contains("Both continue"), "{}", conflict.message);
+        let a_agent = snap.agents.iter().find(|x| x.key == a.key).unwrap();
+        let b_agent = snap.agents.iter().find(|x| x.key == b.key).unwrap();
+        assert!(!a_agent.paused && !b_agent.paused, "neither agent is paused by default");
+        // Neither agent is blocked: both can receive follow-ups so parallel features progress.
+        let sent_b = hub.send(&b.key, "continue feature B", false).expect("later writer is not blocked in warn mode");
+        assert_eq!(sent_b.key, b.key);
+        let sent_a = hub.send(&a.key, "continue feature A", false).expect("earlier writer is not blocked");
+        assert_eq!(sent_a.key, a.key);
+    }
+
+    // ---- opt-in strict policy: pause the later writer and interrupt it if busy ----
+    std::env::set_var("TEA_AGENT_CONFLICT_POLICY", "pause");
+    {
+        let (root, ws) = tmp("shared-pause");
+        let paths = AgentPaths::for_root(&root).with_bins(Some(fake_claude()), None);
+        let claude_dir = paths.claude_home.clone();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::env::set_var("TEA_FAKE_CLAUDE_DIR", &claude_dir);
+        let mut hub = Hub::new(paths.clone());
+        let ws_str = ws.to_string_lossy().to_string();
+        let a = hub
+            .spawn(SpawnRequest {
+                provider: Provider::Claude,
+                agent_id: None,
+                cwd: ws_str.clone(),
+                prompt: "agent A work".into(),
+                model: None,
+                permission: Some("plan".into()),
+                isolate: Some(false),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(220));
+        hub.refresh();
+        std::thread::sleep(Duration::from_millis(1100));
+        let b = hub
+            .spawn(SpawnRequest {
+                provider: Provider::Claude,
+                agent_id: None,
+                cwd: ws_str.clone(),
+                prompt: "agent B work".into(),
+                model: None,
+                permission: Some("plan".into()),
+                isolate: Some(false),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(240));
+        let snap = hub.refresh();
+        let conflict =
+            snap.conflicts.iter().find(|c| c.kind == "shared_write" && c.path == "src/shared.rs").expect("shared-write conflict detected in pause mode");
+        assert!(conflict.paused);
+        assert_eq!(conflict.later.as_deref(), Some(b.key.as_str()), "{conflict:?}");
+        let b_agent = snap.agents.iter().find(|x| x.key == b.key).unwrap();
+        assert!(b_agent.paused, "{b_agent:?}");
+        assert!(b_agent.conflict_note.as_deref().unwrap_or("").contains("src/shared.rs"));
+        let err = hub.send(&b.key, "continue", false).unwrap_err();
+        assert!(err.contains("paused") && err.contains("src/shared.rs"), "{err}");
+        let ok = hub.send(&a.key, "second step", false).unwrap();
+        assert_eq!(ok.key, a.key);
+        let msg = hub.resume_agent(&b.key).unwrap();
+        assert!(msg.contains("Resumed"), "{msg}");
+        let snap2 = hub.refresh();
+        assert!(!snap2.agents.iter().find(|x| x.key == b.key).unwrap().paused);
+        assert_eq!(hub.send(&b.key, "guided step", false).unwrap().key, b.key);
+
+        // A new later writer C takes over the pause; B is resumed automatically.
+        std::thread::sleep(Duration::from_millis(1100));
+        let c = hub
+            .spawn(SpawnRequest {
+                provider: Provider::Claude,
+                agent_id: None,
+                cwd: ws_str.clone(),
+                prompt: "agent C work".into(),
+                model: None,
+                permission: Some("plan".into()),
+                isolate: Some(false),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(240));
+        let snap3 = hub.refresh();
+        let conflict3 = snap3.conflicts.iter().find(|c| c.kind == "shared_write" && c.path == "src/shared.rs").expect("conflict still reported");
+        assert_eq!(conflict3.later.as_deref(), Some(c.key.as_str()), "latest writer becomes the paused one: {conflict3:?}");
+        assert!(conflict3.paused);
+        assert!(conflict3.agents.contains(&b.key) && conflict3.agents.contains(&c.key), "{conflict3:?}");
+        assert!(snap3.agents.iter().find(|x| x.key == c.key).unwrap().paused, "C paused");
+        assert!(!snap3.agents.iter().find(|x| x.key == b.key).unwrap().paused, "B resumed when no longer the later writer");
+    }
+
+    std::env::remove_var("TEA_AGENT_CONFLICT_POLICY");
+    std::env::remove_var("TEA_FAKE_CLAUDE_TOOL_PATH");
+    std::env::remove_var("TEA_FAKE_CLAUDE_DIR");
+    std::env::remove_var("TEA_FAKE_CLAUDE_TURN_MS");
+}
+
+// ---------------------------------------------------------------------------
+// Session-scoped harness capability injection (MCP + bridge + hooks + skills)
+// ---------------------------------------------------------------------------
+
+fn fake_bridge() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tea-mcp-bridge"))
+}
+
+fn same_path(raw: &str, expected: &Path) -> bool {
+    let p = Path::new(raw);
+    match (p.canonicalize(), expected.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => p == expected,
+    }
+}
+
+/// Install one enabled Tea plugin (skill + command + hook + stdio MCP server) under
+/// `tea_home`, plus a Tea project skill in the workspace.
+fn write_caps_plugin(tea_home: &Path, ws: &Path) {
+    let dir = tea_home.join("plugins").join("caps-plugin");
+    std::fs::create_dir_all(dir.join("skills").join("plugin-skill")).unwrap();
+    std::fs::create_dir_all(dir.join("commands")).unwrap();
+    let manifest = json!({
+        "name": "caps-plugin",
+        "version": "1.0.0",
+        "description": "Harness capability injection test plugin",
+        "author": "Tea Test",
+        "hooks": [{"event": "pre_tool", "command": "echo tea-hook", "matcher": "mcp__*"}],
+        "mcp": [{
+            "name": "plugin_mcp",
+            "command": "plugin-mcp-bin",
+            "args": ["--stdio"],
+            "env": {"PLUGIN_MCP_ENV": "1"}
+        }]
+    });
+    std::fs::write(dir.join("plugin.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    std::fs::write(dir.join("skills/plugin-skill/SKILL.md"), "---\nname: plugin-skill\ndescription: Skill from the test plugin\n---\n\nPLUGIN SKILL BODY\n")
+        .unwrap();
+    std::fs::write(dir.join("commands/hello.md"), "# Hello\nSay hello to the plugin command.\n").unwrap();
+    std::fs::create_dir_all(tea_home.join("plugins")).unwrap();
+    std::fs::write(tea_home.join("plugins/state.json"), serde_json::to_vec(&json!({"caps-plugin": true})).unwrap()).unwrap();
+    let proj_skill = ws.join(".tea/skills/tea-proj-skill/SKILL.md");
+    std::fs::create_dir_all(proj_skill.parent().unwrap()).unwrap();
+    std::fs::write(&proj_skill, "---\nname: tea-proj-skill\ndescription: Tea project skill\n---\n\nTEA PROJ BODY\n").unwrap();
+}
+
+fn opt_value<'a>(opts: &'a [String], prefix: &str) -> Option<&'a str> {
+    opts.iter().find_map(|o| o.strip_prefix(prefix))
+}
+
+fn str_vec(value: &serde_json::Value) -> Vec<String> {
+    value.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+#[test]
+fn claude_fake_injects_session_scoped_harness_capabilities_and_cleans_up() {
+    let _guard = lock();
+    let (root, ws) = tmp("claude-inject");
+    let paths = AgentPaths::for_root(&root).with_bins(Some(fake_claude()), None);
+    let claude_dir = paths.claude_home.clone();
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let tea_home = paths.tea_home.clone();
+    write_caps_plugin(&tea_home, &ws);
+    let bridge = fake_bridge();
+    std::env::set_var("TEA_FAKE_CLAUDE_DIR", &claude_dir);
+    std::env::set_var("TEA_FAKE_CLAUDE_TURN_MS", "100");
+    std::env::set_var("TEA_BRIDGE_BIN", &bridge);
+    std::env::remove_var("TEA_FAKE_CLAUDE_TOOL_PATH");
+    std::env::remove_var("TEA_FAKE_CLAUDE_REPLY_SUFFIX");
+    std::env::remove_var("TEA_AGENT_ISOLATE");
+    std::env::remove_var("TEA_AGENT_CONFLICT_POLICY");
+
+    let mut hub = Hub::new(paths.clone());
+    let ws_str = ws.to_string_lossy().to_string();
+    let spawned = hub
+        .spawn(SpawnRequest {
+            provider: Provider::Claude,
+            agent_id: None,
+            cwd: ws_str.clone(),
+            prompt: "inject check".into(),
+            model: None,
+            permission: Some("plan".into()),
+            isolate: Some(false),
+        })
+        .expect("claude spawn with injection");
+    let key = spawned.key.clone();
+    assert!(key.starts_with("claude:"), "{key}");
+
+    // 1. The fake Claude CLI captured the session-scoped flags and injected files at launch.
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(claude_dir.join("state.json")).unwrap()).unwrap();
+    let sid = key.strip_prefix("claude:").unwrap();
+    let rec = state["agents"].as_array().unwrap().iter().find(|a| a["sessionId"] == sid).expect("background session recorded by fake claude");
+    let opts = str_vec(&rec["saved_opts"]);
+    assert!(opts.iter().any(|o| o.starts_with("--mcp-config=")), "missing --mcp-config: {opts:?}");
+    assert!(opts.iter().any(|o| o.starts_with("--settings=")), "missing --settings: {opts:?}");
+    assert!(opts.iter().any(|o| o.starts_with("--plugin-dir=")), "missing --plugin-dir: {opts:?}");
+    assert!(!opts.iter().any(|o| o == "--strict-mcp-config"), "native MCP configs must stay enabled: {opts:?}");
+
+    let mcp: serde_json::Value = serde_json::from_str(rec["mcp_config_json"].as_str().expect("mcp config file was captured")).unwrap();
+    let servers = mcp["mcpServers"].as_object().expect("mcpServers map");
+    assert_eq!(servers["plugin_mcp"]["type"], "stdio");
+    assert_eq!(servers["plugin_mcp"]["command"], "plugin-mcp-bin");
+    assert_eq!(servers["plugin_mcp"]["args"], json!(["--stdio"]));
+    assert_eq!(servers["plugin_mcp"]["env"], json!({"PLUGIN_MCP_ENV": "1"}));
+    let bridge_entry = &servers["tea_harness"];
+    assert_eq!(bridge_entry["type"], "stdio");
+    assert_eq!(bridge_entry["command"], bridge.to_string_lossy().as_ref());
+    let bridge_args = str_vec(&bridge_entry["args"]);
+    let arg_of = |flag: &str| bridge_args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    assert!(arg_of("--cwd").map(|v| same_path(&v, &ws)).unwrap_or(false), "{bridge_args:?}");
+    assert!(arg_of("--config-dir").map(|v| same_path(&v, &tea_home)).unwrap_or(false), "{bridge_args:?}");
+    assert!(arg_of("--home").map(|v| same_path(&v, &root)).unwrap_or(false), "{bridge_args:?}");
+    assert!(arg_of("--session").is_some(), "bridge must receive --session: {bridge_args:?}");
+
+    let settings: serde_json::Value = serde_json::from_str(rec["settings_json"].as_str().expect("settings file was captured")).unwrap();
+    assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "^mcp__.*$", "{settings}");
+    assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["type"], "command");
+    assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "echo tea-hook");
+
+    // 2. Ephemeral Claude plugin overlay lives under the session temp dir (skills + commands).
+    let plugin_dir = PathBuf::from(opt_value(&opts, "--plugin-dir=").expect("plugin dir flag"));
+    assert!(plugin_dir.starts_with(tea_home.join("agent-sessions")), "{}", plugin_dir.display());
+    assert!(plugin_dir.join("plugin.json").is_file());
+    assert!(plugin_dir.join("skills/plugin-skill/SKILL.md").is_file());
+    assert!(plugin_dir.join("skills/tea-proj-skill/SKILL.md").is_file());
+    assert!(plugin_dir.join("commands/caps-plugin-hello.md").is_file());
+    let mcp_path = Path::new(opt_value(&opts, "--mcp-config=").expect("mcp config flag"));
+    assert!(mcp_path.starts_with(tea_home.join("agent-sessions")));
+    // After the native session id is resolved the hub rewrites the file with the final
+    // session key (`claude:<sid>`) while keeping the same path Claude saved.
+    let refreshed: serde_json::Value = serde_json::from_slice(&std::fs::read(mcp_path).unwrap()).unwrap();
+    let refreshed_args = str_vec(&refreshed["mcpServers"]["tea_harness"]["args"]);
+    assert!(
+        refreshed_args.windows(2).any(|w| w[0] == "--session" && w[1] == key),
+        "rewritten bridge args must carry the resolved session key: {refreshed_args:?}"
+    );
+
+    // 3. Zero pollution: nothing Tea-owned is written into ~/.claude, ~/.codex or workspace agent dirs.
+    assert!(!claude_dir.join("settings.json").exists() && !claude_dir.join("claude-mcp.json").exists() && !claude_dir.join("skills").exists());
+    assert!(!root.join(".codex").exists());
+    assert!(!ws.join(".claude").exists() && !ws.join(".agents").exists() && !ws.join(".dsh").exists());
+
+    // 4. Hub reports the injected capabilities for the managed session.
+    let caps = hub.capability_info(&key).expect("capability info for claude session");
+    assert!(caps.bridge && caps.bridge_server.as_deref() == Some("tea_harness"), "{caps:?}");
+    assert!(caps.servers.iter().any(|s| s == "plugin_mcp"));
+    assert!(caps.hooks >= 1);
+    assert!(caps.plugins.iter().any(|p| p == "caps-plugin"));
+    assert!(Path::new(&caps.dir).is_dir());
+    assert!(mcp_path.is_file() && plugin_dir.is_dir());
+
+    // 5. The injected bridge entry is a working stdio MCP server using the captured args.
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(bridge_entry["command"].as_str().unwrap())
+            .args(bridge_args.iter().map(|s| s.as_str()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn injected bridge command");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let send = |stdin: &mut std::process::ChildStdin, v: serde_json::Value| {
+            writeln!(stdin, "{v}").unwrap();
+            stdin.flush().unwrap();
+        };
+        send(&mut stdin, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+        send(&mut stdin, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tea_skill_load","arguments":{"name":"plugin-skill"}}}));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let init: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "tea-mcp-bridge", "{init}");
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let call: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert!(call["result"]["content"][0]["text"].as_str().unwrap_or("").contains("PLUGIN SKILL BODY"), "{call}");
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "bridge must exit cleanly on stdin EOF: {status:?}");
+    }
+
+    // 6. Explicit stop releases the session temp dir and leaves native roots untouched.
+    let sessions_root = tea_home.join("agent-sessions");
+    let stopped = hub.stop(&key).expect("stop claude session");
+    assert!(stopped.to_lowercase().contains("stopped"), "{stopped}");
+    assert!(!plugin_dir.exists(), "plugin overlay removed on stop");
+    assert!(!mcp_path.exists(), "mcp config removed on stop");
+    assert!(hub.capability_info(&key).is_none(), "capability entry released on stop");
+    assert!(!sessions_root.exists() || sessions_root.read_dir().unwrap().next().is_none(), "no capability temp dirs left after stop");
+
+    // 7. Dropping the hub cleans any remaining bundles as well.
+    drop(hub);
+    std::env::remove_var("TEA_FAKE_CLAUDE_DIR");
+    std::env::remove_var("TEA_FAKE_CLAUDE_TURN_MS");
+    std::env::remove_var("TEA_BRIDGE_BIN");
+}
+
+#[test]
+fn codex_fake_injects_thread_scoped_mcp_config_on_start_and_fork() {
+    let _guard = lock();
+    let (root, ws) = tmp("codex-inject");
+    let paths = AgentPaths::for_root(&root).with_bins(None, Some(fake_codex()));
+    let codex_dir = paths.codex_home.clone();
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let tea_home = paths.tea_home.clone();
+    write_caps_plugin(&tea_home, &ws);
+    let bridge = fake_bridge();
+    std::env::set_var("TEA_FAKE_CODEX_DIR", &codex_dir);
+    std::env::set_var("TEA_BRIDGE_BIN", &bridge);
+    std::env::remove_var("TEA_FAKE_CODEX_APPROVAL");
+    std::env::remove_var("TEA_AGENT_ISOLATE");
+    std::env::remove_var("TEA_AGENT_CONFLICT_POLICY");
+
+    // Seed an external thread BEFORE the app-server starts (the fake loads threads.json at startup).
+    let ws_str = ws.to_string_lossy().to_string();
+    let ext_id = "bbbbbbbb-1111-7000-8000-000000000002";
+    let rollout = codex_dir.join("sessions").join("2026").join("12").join("29").join(format!("rollout-2026-12-29T00-00-00-{ext_id}.jsonl"));
+    let now = (now_ms() / 1000) as i64;
+    write_lines(
+        &rollout,
+        &[
+            json!({"timestamp":now,"type":"session_meta","payload":{"id":ext_id,"cwd":ws_str,"timestamp":now,"source":"vscode","originator":"codex-tui","model":"fake-model"}}),
+            json!({"timestamp":now,"type":"event_msg","payload":{"type":"task_started","turn_id":"t-ext"}}),
+            json!({"timestamp":now,"type":"event_msg","payload":{"type":"item_completed","thread_id":ext_id,"turn_id":"t-ext","item":{"type":"UserMessage","id":"u-ext","content":[{"type":"text","text":"external question"}]}}}),
+            json!({"timestamp":now,"type":"event_msg","payload":{"type":"item_completed","thread_id":ext_id,"turn_id":"t-ext","item":{"type":"AgentMessage","id":"a-ext","content":[{"type":"text","text":"external answer"}],"phase":"final"}}}),
+            json!({"timestamp":now,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t-ext"}}),
+        ],
+    );
+    let threads = json!([{"id":ext_id,"cwd":ws_str,"name":"External task","preview":"external question","model":"fake-model","created_at":now,"updated_at":now,"path":rollout.to_string_lossy()}]);
+    std::fs::write(codex_dir.join("threads.json"), serde_json::to_vec_pretty(&threads).unwrap()).unwrap();
+
+    let mut hub = Hub::new(paths.clone());
+    let spawned = hub
+        .spawn(SpawnRequest {
+            provider: Provider::Codex,
+            agent_id: None,
+            cwd: ws_str.clone(),
+            prompt: "build the feature".into(),
+            model: None,
+            permission: None,
+            isolate: Some(false),
+        })
+        .expect("codex spawn with injection");
+    let tid = spawned.key.strip_prefix("codex:").unwrap().to_string();
+    std::thread::sleep(Duration::from_millis(120));
+
+    // 1. thread/start received per-thread config overrides with plugin MCP + bridge (dotted keys).
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(codex_dir.join("fake-threads.json")).unwrap()).unwrap();
+    let thread = saved.as_array().unwrap().iter().find(|t| t["id"] == tid.as_str()).expect("spawned thread saved by fake app-server");
+    let cfg = thread["injected_config"].as_object().expect("thread/start config overrides captured");
+    assert_eq!(cfg.get("mcp_servers.plugin_mcp.command").and_then(|v| v.as_str()), Some("plugin-mcp-bin"), "{cfg:?}");
+    assert_eq!(cfg.get("mcp_servers.plugin_mcp.args"), Some(&json!(["--stdio"])));
+    assert_eq!(cfg.get("mcp_servers.plugin_mcp.env"), Some(&json!({"PLUGIN_MCP_ENV": "1"})));
+    assert_eq!(cfg.get("mcp_servers.tea_harness.command").and_then(|v| v.as_str()), Some(bridge.to_string_lossy().as_ref()), "{cfg:?}");
+    let bargs = str_vec(cfg.get("mcp_servers.tea_harness.args").expect("bridge args override"));
+    assert!(bargs.windows(2).any(|w| w[0] == "--cwd" && same_path(&w[1], &ws)), "{bargs:?}");
+    assert!(bargs.windows(2).any(|w| w[0] == "--config-dir" && same_path(&w[1], &tea_home)), "{bargs:?}");
+    assert!(bargs.windows(2).any(|w| w[0] == "--session" && !w[1].is_empty()), "bridge must receive --session: {bargs:?}");
+    assert!(!cfg.keys().any(|k| k.starts_with("hooks")), "Codex hooks are trust-gated and not injected: {cfg:?}");
+    // Native Codex home is never written by Tea.
+    assert!(!codex_dir.join("config.toml").exists());
+
+    // 2. Follow-up on the loaded managed thread reuses the same thread (no re-fork/resume).
+    let follow = hub.send(&spawned.key, "next step", false).expect("follow-up on managed codex thread");
+    assert_eq!(follow.key, spawned.key);
+    assert!(!follow.forked);
+
+    // 3. External thread takeover: thread/fork carries the config overrides into the copy;
+    //    the external original rollout is untouched (non-interrupting takeover).
+    let snap = hub.refresh();
+    let ext_key = format!("codex:{ext_id}");
+    assert!(snap.agents.iter().any(|a| a.key == ext_key), "external thread listed");
+    let taken = hub.send(&ext_key, "take over please", false).expect("external codex fork takeover");
+    assert!(taken.forked && taken.key != ext_key, "{taken:?}");
+    assert!(taken.key.starts_with("codex:"));
+    let forked_id = taken.key.strip_prefix("codex:").unwrap().to_string();
+    std::thread::sleep(Duration::from_millis(120));
+    let saved2: serde_json::Value = serde_json::from_slice(&std::fs::read(codex_dir.join("fake-threads.json")).unwrap()).unwrap();
+    let forked = saved2.as_array().unwrap().iter().find(|t| t["id"] == forked_id.as_str()).expect("forked thread saved");
+    let fcfg = forked["injected_config"].as_object().expect("thread/fork config overrides captured");
+    assert_eq!(fcfg.get("mcp_servers.plugin_mcp.command").and_then(|v| v.as_str()), Some("plugin-mcp-bin"), "{fcfg:?}");
+    assert_eq!(fcfg.get("mcp_servers.tea_harness.command").and_then(|v| v.as_str()), Some(bridge.to_string_lossy().as_ref()), "{fcfg:?}");
+    let original_lines = std::fs::read_to_string(&rollout).unwrap().lines().count();
+    assert_eq!(original_lines, 5, "external original rollout must stay untouched");
+    // The external thread itself still exists unmanaged.
+    let snap2 = hub.refresh();
+    let orig = snap2.agents.iter().find(|a| a.key == ext_key).unwrap();
+    assert!(!orig.managed);
+    // Capability info exists for forked thread only.
+    let caps = hub.capability_info(&taken.key).expect("capability info for forked codex thread");
+    assert!(caps.bridge && caps.servers.iter().any(|s| s == "plugin_mcp"));
+    let dir = PathBuf::from(&caps.dir);
+    assert!(dir.is_dir());
+    assert!(hub.capability_info(&ext_key).is_none(), "external original gets no injection bundle");
+
+    // 4. Hub shutdown/drop terminates the app-server and removes every capability temp dir.
+    drop(hub);
+    assert!(!dir.exists(), "codex capability dir removed on hub drop");
+    let sessions_root = tea_home.join("agent-sessions");
+    assert!(!sessions_root.exists() || sessions_root.read_dir().unwrap().next().is_none(), "no capability temp dirs remain");
+
+    std::env::remove_var("TEA_FAKE_CODEX_DIR");
+    std::env::remove_var("TEA_BRIDGE_BIN");
+}
+
+#[test]
+fn acp_fake_receives_injected_mcp_servers_in_session_new() {
+    let _guard = lock();
+    let (root, ws) = tmp("acp-inject");
+    let paths = AgentPaths::for_root(&root);
+    let tea_home = paths.tea_home.clone();
+    write_caps_plugin(&tea_home, &ws);
+    let fake = PathBuf::from(env!("CARGO_BIN_EXE_tea-fake-acp"));
+    let capture = root.join("acp-mcp-capture.jsonl");
+    let bridge = fake_bridge();
+    std::env::set_var("TEA_ACP_BIN_GEMINI", &fake);
+    std::env::set_var("TEA_FAKE_ACP_MCP_CAPTURE", &capture);
+    std::env::set_var("TEA_BRIDGE_BIN", &bridge);
+    std::env::remove_var("TEA_FAKE_ACP_PERMISSION");
+    std::env::remove_var("TEA_AGENT_CONFLICT_POLICY");
+
+    let mut hub = Hub::new(paths.clone());
+    let out = hub
+        .spawn(SpawnRequest {
+            provider: Provider::Acp,
+            agent_id: Some("gemini".into()),
+            cwd: ws.to_string_lossy().to_string(),
+            prompt: "hello acp".into(),
+            model: None,
+            permission: None,
+            isolate: Some(false),
+        })
+        .expect("fake ACP session starts with injected mcpServers");
+    let key = out.key.clone();
+
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&capture).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let rec = records.iter().find(|r| r["method"] == "session/new").expect("session/new captured from fake ACP");
+    let servers = rec["mcpServers"].as_array().expect("mcpServers array in session/new");
+    let plugin_srv = servers.iter().find(|s| s["name"] == "plugin_mcp").expect("plugin MCP server injected into ACP session/new");
+    assert!(plugin_srv.get("type").is_none(), "ACP stdio entries are untyped: {plugin_srv}");
+    assert_eq!(plugin_srv["command"], "plugin-mcp-bin");
+    assert_eq!(plugin_srv["args"], json!(["--stdio"]));
+    assert!(
+        plugin_srv["env"].as_array().unwrap().iter().any(|e| e["name"] == "PLUGIN_MCP_ENV" && e["value"] == "1"),
+        "env must use the ACP [{{name,value}}] shape: {plugin_srv}"
+    );
+    let bridge_srv = servers.iter().find(|s| s["name"] == "tea_harness").expect("bridge injected into ACP session/new");
+    assert_eq!(bridge_srv["command"], bridge.to_string_lossy().as_ref());
+    let bargs = str_vec(&bridge_srv["args"]);
+    assert!(bargs.windows(2).any(|w| w[0] == "--cwd" && same_path(&w[1], &ws)), "{bargs:?}");
+    assert!(bargs.windows(2).any(|w| w[0] == "--config-dir" && same_path(&w[1], &tea_home)), "{bargs:?}");
+    assert!(bargs.windows(2).any(|w| w[0] == "--home" && same_path(&w[1], &root)), "{bargs:?}");
+    assert!(bridge_srv["env"].as_array().map(|a| a.is_empty()).unwrap_or(false), "bridge env must be an array: {bridge_srv}");
+
+    // Session-scoped capability dir exists while the ACP session lives; hub reports it.
+    let caps = hub.capability_info(&key).expect("capability info for acp session");
+    assert!(caps.bridge && caps.servers.iter().any(|s| s == "plugin_mcp"), "{caps:?}");
+    let dir = PathBuf::from(&caps.dir);
+    assert!(dir.is_dir());
+    // Native roots untouched.
+    assert!(!root.join(".claude").exists() && !root.join(".codex").exists());
+    assert!(!ws.join(".claude").exists() && !ws.join(".agents").exists() && !ws.join(".dsh").exists());
+
+    // Exiting/dropping the hub ends the ACP session and removes its capability temp dir.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(hub);
+    assert!(!dir.exists(), "ACP capability dir removed when the hub exits");
+    let sessions_root = tea_home.join("agent-sessions");
+    assert!(!sessions_root.exists() || sessions_root.read_dir().unwrap().next().is_none(), "no capability temp dirs remain");
+
+    std::env::remove_var("TEA_ACP_BIN_GEMINI");
+    std::env::remove_var("TEA_FAKE_ACP_MCP_CAPTURE");
+    std::env::remove_var("TEA_BRIDGE_BIN");
 }

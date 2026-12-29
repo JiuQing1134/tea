@@ -342,11 +342,110 @@ struct McpCli {
     cwd: Option<PathBuf>,
 }
 
+/// Fields shared by `te mcp add` and `te mcp update`.
+#[derive(clap::Args, Default)]
+struct McpServerFlags {
+    /// Complete server definition as JSON (or @path to a JSON file with one server object)
+    #[arg(long = "json-config", value_name = "JSON|@FILE", allow_hyphen_values = true)]
+    json_config: Option<String>,
+    /// Stdio transport: executable to spawn
+    #[arg(long, allow_hyphen_values = true)]
+    command: Option<String>,
+    /// Stdio argument (repeatable; replaces args on update)
+    #[arg(long = "arg", allow_hyphen_values = true)]
+    args: Vec<String>,
+    /// Streamable HTTP transport endpoint URL
+    #[arg(long, allow_hyphen_values = true)]
+    url: Option<String>,
+    /// Extra env variable KEY=VALUE for stdio (repeatable; replaces all env on update)
+    #[arg(long = "env", allow_hyphen_values = true)]
+    env: Vec<String>,
+    /// Parent env variable name to forward (repeatable; replaces pass_env on update)
+    #[arg(long = "pass-env", allow_hyphen_values = true)]
+    pass_env: Vec<String>,
+    /// Inherit the full parent environment (stdio)
+    #[arg(long, conflicts_with = "no_inherit_env")]
+    inherit_env: bool,
+    /// Do not inherit the full parent environment (stdio)
+    #[arg(long = "no-inherit-env", conflicts_with = "inherit_env")]
+    no_inherit_env: bool,
+    /// Working directory for the stdio server (config field `cwd`; `--cwd` is the global workspace flag)
+    #[arg(long = "server-cwd", allow_hyphen_values = true)]
+    cwd: Option<String>,
+    /// Per-request timeout in milliseconds
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Tool name allowlist entry, may use `*` suffix globs (repeatable; replaces allow_tools on update)
+    #[arg(long = "allow-tool", allow_hyphen_values = true)]
+    allow_tools: Vec<String>,
+}
+
 #[derive(clap::Subcommand)]
 enum McpCmd {
-    /// Connect to configured MCP servers and list their tools.
+    /// Connect to configured enabled MCP servers and list their tools.
     List {
         /// Print a JSON array
+        #[arg(long)]
+        json: bool,
+    },
+    /// List configured MCP servers (user, trusted project, enabled plugins) without secrets.
+    Servers {
+        /// Print a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a user MCP server to ~/.tea/mcp_config.toml.
+    Add {
+        /// Server name (optional when --json-config carries it)
+        name: Option<String>,
+        #[command(flatten)]
+        flags: McpServerFlags,
+        /// Save the server disabled (`enabled = false`)
+        #[arg(long)]
+        disabled: bool,
+        /// Print a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing user MCP server in ~/.tea/mcp_config.toml.
+    Update {
+        /// Server name
+        name: String,
+        #[command(flatten)]
+        flags: McpServerFlags,
+        /// Print a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a user MCP server from ~/.tea/mcp_config.toml.
+    Remove {
+        /// Server name
+        name: String,
+        /// Print a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a user MCP server (it is connected again on the next start/list).
+    Enable {
+        /// Server name
+        name: String,
+        /// Print a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a user MCP server (kept in the config, never connected while disabled).
+    Disable {
+        /// Server name
+        name: String,
+        /// Print a JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect to one configured MCP server and list its tools.
+    Test {
+        /// Server name
+        name: String,
+        /// Print a JSON object
         #[arg(long)]
         json: bool,
     },
@@ -720,8 +819,28 @@ async fn main() {
             run::taint(run::TaintArgs { cmd, cwd: a.cwd })
         }
         Cmd::Mcp(a) => {
+            let fields = |f: McpServerFlags| run::McpServerFields {
+                json_config: f.json_config,
+                command: f.command,
+                args: f.args,
+                url: f.url,
+                env: f.env,
+                pass_env: f.pass_env,
+                inherit_env: f.inherit_env,
+                no_inherit_env: f.no_inherit_env,
+                cwd: f.cwd,
+                timeout_ms: f.timeout_ms,
+                allow_tools: f.allow_tools,
+            };
             let cmd = match a.cmd {
                 McpCmd::List { json } => run::McpAction::List { json },
+                McpCmd::Servers { json } => run::McpAction::Servers { json },
+                McpCmd::Add { name, flags, disabled, json } => run::McpAction::Add { name, fields: fields(flags), disabled, json },
+                McpCmd::Update { name, flags, json } => run::McpAction::Update { name, fields: fields(flags), json },
+                McpCmd::Remove { name, json } => run::McpAction::Remove { name, json },
+                McpCmd::Enable { name, json } => run::McpAction::Enable { name, json },
+                McpCmd::Disable { name, json } => run::McpAction::Disable { name, json },
+                McpCmd::Test { name, json } => run::McpAction::Test { name, json },
             };
             run::mcp(run::McpArgs { cmd, cwd: a.cwd }).await
         }

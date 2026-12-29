@@ -34,6 +34,7 @@ Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL
 | `src/ui/debug.rs` | 独立 Debug（DAP）窗口：Program / Args / Adapter、启动 / 停止、传输控制、断点（条件编辑 / 添加 / 删除）、调用栈、Variables、Evaluate、Watch；输入框与按钮统一为 28px 高 |
 | `src/ui/chat.rs` | 顶栏、时间线、Markdown 助手回复（推理折叠在气泡内）、工具卡、回答用量脚注、Composer（左对齐输入、Enter 直接发送、权限/工作区/模型 chip、队列条、可拖拽输入区边界、按模型挡位的推理强度下拉、PasteTracker 图片粘贴）与底边弹层 |
 | `src/ui/markdown.rs` | 无 HTML/JS 执行的助手 Markdown：标题、段落、列表、引用、表格、行内代码、横向滚动且语法高亮的 fenced code；解析与安全文本单测 |
+| `src/ui/working.rs` | 工作中指示器：紧凑三点脉冲（3 个 2.5 px 圆点、间距 6.8 px、约 18.6×14 px、亮度波左→右、~30 fps 自请求重绘、无障碍名 `Working…`）+ 12 条趣味状态短语（`PHRASES`，每 5 秒轮换，FNV-1a 偏移按 Agent / 会话错开，`busy_elapsed` 锚定每段忙碌起点，7 种语言齐全）；用于 Agents 时间线忙碌行、Chats 忙碌行以及「只有推理、尚无正文」的流式助手气泡（Reasoning 标题下方） |
 | `src/ui/editor.rs` | 文本编辑器（行号、语法高亮、断点 gutter 点击切换、跳转 / 保存）与 Office 结构预览（docx / pptx / xlsx） |
 | `src/ui/settings.rs` | 设置中心 8 页（外观与语言 / 模型与 API / 提示词 / Skills / Plugins / Agent & session / Workspace trust / Host, balance & session）及可复用的安全区（taint 清除、持久授权撤销与两步清空）；卡片折叠持久化 |
 | `src/ui/overlays.rs` | Toast（Tooltip）、审批模态框（每帧置顶 fail-closed）、全部浮窗（`Order::Middle`，与主界面同层点击置前，`raise_window` / `window_is_front`；拖动条覆盖卡片顶部 20px 内边距）：会话菜单、Fork/Rewind、Item/Prompt 编辑、Task Diff/Steer、未保存关闭确认，以及新会话设置 / 工作区信任与安全区 / Host / Problems / Events & Output 小对话框 |
@@ -122,3 +123,20 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - `ui/settings.rs`：`SettingsPage::Agents` 标题/副标题/导航第 9 项；`section` 改为 `pub(crate)` 供 Provider library 复用；Providers 页在 quick setup 后插入 Provider library。
 - `ui/sidebar.rs` / `ui/mod.rs` / `icons.rs`：第 8 个活动栏图标、Agents 全高侧栏视图、主列详情接管、`draw_main` 提前分支；i18n `remediation.json` 6 语言各 241 键（+81）。
 - 测试：`agents_view_lists_agents_detail_and_new_form_keep_chat_state_isolated`（列表/详情/发送/Steer/Stop/Back/New agent/ACP 表单 + Chat 草稿与队列不受影响）、`settings_agents_catalog_and_provider_library_render_embedded_brand_icons`（Agent/Provider 图标纹理解码）；native 共 140 测试全过。
+
+## 第四十三轮（2026-12-29）：冲突暂停 UI（配合 worktree 隔离 / 文件锁 / CI 合并）
+
+- `src/agents.rs`：`AgentsState.conflicts`（来自 `HubSnapshot.conflicts`）、`resume_rect`、`NativeApp::resume_selected_agent`（发送 `HubCommand::ResumeAgent`）。
+- `src/ui/agents.rs`：侧栏会话元信息在 `AgentSummary.paused` 时追加 `Paused`；详情顶部冲突横幅显示 `conflict_note` 与 `Resume` 按钮；`Action::ResumeAgent`。复用现有 i18n 键 `Paused` / `Resume`。
+- 后端（`tea-agents`）：git 仓库中 New agent 默认自动创建独立 worktree；共享工作区同文件冲突会暂停后写者并显示横幅；worktree 合并/清理由 `te agents diff/apply/merge/cleanup` 完成（桌面暂未加对应按钮）。无头 UI 测试保持通过。
+
+## 第四十五轮（2026-12-29）：工作中指示器 — 三点脉冲 + 趣味轮换短语
+
+- **新模块 `src/ui/working.rs`**：用紧凑的三点脉冲替代原来 28 px 的 `egui::Spinner` 大圆弧——3 个半径 2.5 px 的圆点（中心间距 6.8 px，槽位约 18.6×14 px），亮度用锐化余弦脉冲（`PULSE_SECS = 1.25 s`，`PULSE_STAGGER = 0.18`，`DIM_ALPHA = 0.38`，`PULSE_SHARPEN = 1.25`，α 0.38 → 1.0）描出**从左到右**移动的亮点，任意时刻最亮圆点 α ≥ 0.51（浅色主题也不会整组熄灭）；仅可见时自请求 ~30 fps 重绘：`request_repaint_after(1/30 s + predicted_dt)`（egui 从延迟里减去 `predicted_dt` ≈ 16.7 ms，加回后后端实际等待 ≈ 33 ms，比 Spinner 的逐帧重绘更省）；无障碍角色 `ProgressIndicator`、名称 `Working…`。
+- **趣味状态短语**：`PHRASES` 12 条英文源键（如 `Cooking up something big…`、`Don't rush me — sprinting…`、`Running on caffeine…`），每 5 秒轮换（`phrase_index(time, offset)`）；Agents 行用 `offset_for(Agent key)`，Chats 行用 `offset_for(会话 id 或 "tea") ^ turn_seq`（FNV-1a 只哈希 key，回合号随后 XOR 进来）错开起始短语；`busy_elapsed(ctx, key, now)` / `reset_busy(ctx, key)` 用 egui temp data 把旋转锚定到每段忙碌的第一帧（第一条短语完整显示 5 秒，离开忙碌态即清理）。中文为「正在憋大招…」「别催，正在飞奔…」「正在和 bug 斗智斗勇…」「处理器有点烫…」「正在等灵光一闪…」等，另有 ja / ko / ru / fr / de 译文（法语用弯引号 ’），全部经 `t()` 走 i18n。
+- **调用点**：
+  - `ui/agents.rs`：时间线尾部的 `Working` 行（原 `ui.spinner()` + 静态「处理中…」）改为 `working::dots`（`pal.text_2`）+ 轮换短语（11.5 px `pal.muted`，按可用宽度截断，截断时悬停显示全文）；非忙碌时 `reset_busy`。
+  - `ui/chat.rs`：`draw_timeline_tail` 的忙碌行改为同一三点（`pal.text_2`）+ 轮换短语，并保留 ` · 第 N 步`（`step {n}`）后缀——截断时为后缀预留宽度、只截短语（悬停显示全文），窄窗格不再挤掉步骤计数；`draw_assistant` 的 `else if streaming` 分支（流式中尚无正文时——正常可达的情况是只有推理在流式到达）在气泡内、推理折叠标题下方显示三点脉冲（原 `streaming && !has_reasoning` 分支几乎不可达）。
+  - 其他 `ui.spinner()`（Agents 的 `Loading conversation…`、Debug 状态、设置页刷新/拉取 ×3、标题栏搜索）属通用加载态，保持不变；Sources 的 `Working… (n)` 本来就是文字徽标，不是 spinner。
+- **i18n**：`i18n/remediation.json` 每个语言 +12 键（248 → 260）。
+- **测试**：`working.rs` 单测 4 项（圆点脉冲范围与左→右峰值顺序、短语轮换与偏移、短语唯一且短、`busy_elapsed` 锚定与重置）、`i18n::tests::every_working_phrase_is_translated`（6 份词典覆盖全部短语键且译文不同于英文源键）、无头 UI 测试 `working_indicator_paints_three_pulsing_dots_left_to_right`（仅按半径 < 2.8 px 过滤出 3 个圆、t=0 左点最亮→中点→右点、预热后 repaint 延迟 25–40 ms）与 `working_indicator_paints_in_agents_timeline_and_chat_busy_row`（真实 `ui::draw`：Agents 详情空闲无圆点 / Working 在 detail 内 3 个间距 6.8 px 的圆点；Chats 忙碌行 +3 圆点；仅推理流式气泡在 Reasoning 标题下方 +3 圆点）；`cargo test -p tea-native` **148 passed**；`cargo clippy -p tea-native --all-targets --no-deps -- -D warnings` 通过；rustfmt 检查通过。

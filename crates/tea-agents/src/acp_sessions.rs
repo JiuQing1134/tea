@@ -161,6 +161,13 @@ pub fn acp_launch(entry: &AgentCatalogEntry, cwd: &Path) -> Result<AcpLaunch, St
 /// Spawn an ACP agent, perform the handshake + `session/new`, and optionally send the
 /// first prompt. Blocks until the handshake finishes (or fails).
 pub fn spawn_acp_session(agent_id: &str, cwd: &Path, initial_prompt: Option<String>) -> Result<AcpSessionHandle, String> {
+    spawn_acp_session_with_servers(agent_id, cwd, initial_prompt, Vec::new())
+}
+
+/// Like [`spawn_acp_session`], but passes session-scoped `mcp_servers` (ACP
+/// `McpServer` JSON entries: Tea MCP servers + the ephemeral `tea_harness` bridge)
+/// in `session/new`. The ACP agent owns those stdio children for the session.
+pub fn spawn_acp_session_with_servers(agent_id: &str, cwd: &Path, initial_prompt: Option<String>, mcp_servers: Vec<Value>) -> Result<AcpSessionHandle, String> {
     let entry = find_agent(agent_id).ok_or_else(|| format!("unknown agent `{agent_id}` (not in the catalog)"))?;
     if !entry.supports_acp {
         return Err(format!("{} is in the catalog but has no ACP launch mode.", entry.name));
@@ -176,7 +183,7 @@ pub fn spawn_acp_session(agent_id: &str, cwd: &Path, initial_prompt: Option<Stri
     {
         let state = state.clone();
         let agent_id = agent_id.to_string();
-        std::thread::spawn(move || run_session(launch, agent_id, state, rx, ready_tx, initial_prompt));
+        std::thread::spawn(move || run_session(launch, agent_id, state, rx, ready_tx, initial_prompt, mcp_servers));
     }
     match ready_rx.recv_timeout(HANDSHAKE_WAIT) {
         Ok(Ok(session_id)) => {
@@ -209,6 +216,7 @@ fn run_session(
     rx: mpsc::Receiver<AcpCmd>,
     ready_tx: Sender<Result<String, String>>,
     initial_prompt: Option<String>,
+    mcp_servers: Vec<Value>,
 ) {
     let mut ready = Some(ready_tx);
     let mut client = match AcpClient::spawn(&launch) {
@@ -224,7 +232,7 @@ fn run_session(
         client.shutdown();
         return;
     }
-    let session_id = match client.new_session(&launch.cwd) {
+    let session_id = match client.new_session_with_servers(&launch.cwd, &mcp_servers) {
         Ok(s) => s,
         Err(e) => {
             let _ = fail_startup(&state, &mut ready, e);

@@ -231,7 +231,16 @@ impl AcpClient {
 
     /// `session/new {cwd, mcpServers: []}` → `sessionId`.
     pub fn new_session(&mut self, cwd: &Path) -> Result<String, String> {
-        let params = json!({"cwd": cwd_string(cwd), "mcpServers": []});
+        self.new_session_with_servers(cwd, &[])
+    }
+
+    /// `session/new {cwd, mcpServers}` → `sessionId`. `mcp_servers` follows the ACP
+    /// `McpServer` schema: stdio `{name, command, args, env: [{name, value}]}` and
+    /// HTTP `{type: "http", name, url, headers: [{name, value}]}`. Tea passes the
+    /// session-scoped Tea MCP servers plus the ephemeral harness bridge here; the
+    /// agent starts/stops them as children of its own session.
+    pub fn new_session_with_servers(&mut self, cwd: &Path, mcp_servers: &[Value]) -> Result<String, String> {
+        let params = json!({"cwd": cwd_string(cwd), "mcpServers": mcp_servers});
         let result = self.rpc("session/new", params, CONTROL_TIMEOUT, None, &mut cancel_permission)?;
         result
             .get("sessionId")
@@ -243,10 +252,16 @@ impl AcpClient {
     /// `session/load {sessionId, cwd, mcpServers: []}` for resuming an existing session.
     /// Any conversation replay notifications the agent emits before answering are ignored.
     pub fn load_session(&mut self, session_id: &str, cwd: &Path) -> Result<(), String> {
+        self.load_session_with_servers(session_id, cwd, &[])
+    }
+
+    /// `session/load {sessionId, cwd, mcpServers}`: resume an existing session and
+    /// re-inject the session-scoped MCP servers (Tea MCP + bridge) for the loaded session.
+    pub fn load_session_with_servers(&mut self, session_id: &str, cwd: &Path, mcp_servers: &[Value]) -> Result<(), String> {
         let params = json!({
             "sessionId": session_id,
             "cwd": cwd_string(cwd),
-            "mcpServers": []
+            "mcpServers": mcp_servers
         });
         self.rpc("session/load", params, CONTROL_TIMEOUT, None, &mut cancel_permission)?;
         Ok(())

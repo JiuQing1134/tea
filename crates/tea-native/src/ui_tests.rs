@@ -25,6 +25,8 @@ struct Headless {
     /// Cursor icon requested by the most recent frame (platform output is moved into the
     /// `FullOutput` returned by `Context::run`, so it is captured here).
     cursor_icon: egui::CursorIcon,
+    /// Shapes painted by the most recent frame (for indicator / geometry assertions).
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl Headless {
@@ -32,8 +34,15 @@ impl Headless {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
         let app = NativeApp::with_ctx(&ctx);
-        let mut h =
-            Self { ctx, app, time: 0.0, screen: Rect::from_min_size(Pos2::ZERO, vec2(w, h)), commands: Vec::new(), cursor_icon: egui::CursorIcon::Default };
+        let mut h = Self {
+            ctx,
+            app,
+            time: 0.0,
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(w, h)),
+            commands: Vec::new(),
+            cursor_icon: egui::CursorIcon::Default,
+            shapes: Vec::new(),
+        };
         h.step(vec![]);
         h.step(vec![]);
         h
@@ -47,6 +56,18 @@ impl Headless {
         for viewport in output.viewport_output.values() {
             self.commands.extend(viewport.commands.iter().cloned());
         }
+        self.shapes = output.shapes;
+    }
+    /// Small filled circles painted by the most recent frame — the working-indicator pulse
+    /// dots (radius 2.5 px; other status dots in the UI are ≥ 3 px or stroked rings).
+    fn pulse_dots(&self) -> Vec<(Pos2, f32, eframe::egui::Color32)> {
+        self.shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(c) if c.fill.a() > 0 && c.radius < 2.8 => Some((c.center, c.radius, c.fill)),
+                _ => None,
+            })
+            .collect()
     }
     fn click(&mut self, x: f32, y: f32) {
         let p = pos2(x, y);
@@ -2455,7 +2476,13 @@ fn agents_view_lists_agents_detail_and_new_form_keep_chat_state_isolated() {
         ..Default::default()
     };
     h.step(vec![]);
-    h.app.handle_agents_msg(AgentMsg::Snapshot(HubSnapshot { agents: vec![claude, codex], approvals: vec![], directives: vec![], warnings: vec![] }));
+    h.app.handle_agents_msg(AgentMsg::Snapshot(HubSnapshot {
+        agents: vec![claude, codex],
+        approvals: vec![],
+        directives: vec![],
+        warnings: vec![],
+        conflicts: vec![],
+    }));
     crate::ui::sidebar::select_view(&mut h.app, LeftView::Agents, &h.ctx);
     h.step(vec![]);
     h.step(vec![]);
@@ -2595,4 +2622,153 @@ fn settings_agents_catalog_and_provider_library_render_embedded_brand_icons() {
     assert!(provider_icons.len() >= 10, "Models & API → Provider library decodes embedded provider icons: {:?}", provider_icons);
     // Existing provider presets and custom editor still render in the same page.
     assert!(h.app.profile_draft.is_none());
+}
+
+/// The "working / thinking" indicator (Agents timeline busy row, chat busy row and the
+/// streaming bubble before answer text arrives) is a compact three-dot pulse — smaller
+/// than the old 28 px `egui::Spinner` arc — whose brightness wave travels left → right and
+/// schedules its own follow-up frames (~30 fps) so the animation runs without external
+/// repaint plumbing. This test drives the widget helper directly; the real Agents/chat
+/// paths are covered by `working_indicator_paints_in_agents_timeline_and_chat_busy_row`.
+#[test]
+fn working_indicator_paints_three_pulsing_dots_left_to_right() {
+    use eframe::egui::{Color32, Shape, ViewportId};
+    let ctx = egui::Context::default();
+    let paint = |time: f64| {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240.0, 80.0))), time: Some(time), ..Default::default() };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui::working::dots(ui, Color32::WHITE);
+            });
+        });
+        // Filter to small filled circles so unrelated shapes from the panel can never be
+        // mistaken for pulse dots (and future egui panel chrome is ignored).
+        let dots: Vec<(Pos2, f32, Color32)> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Circle(c) if c.fill.a() > 0 && c.radius < 2.8 => Some((c.center, c.radius, c.fill)),
+                _ => None,
+            })
+            .collect();
+        let delay = out.viewport_output.get(&ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
+        (dots, delay)
+    };
+
+    // Warm-up frame: the very first frame on a fresh context always requests an immediate
+    // repaint (font atlas / texture upload), which would mask the widget's own request.
+    let _ = paint(0.0);
+    let (dots, delay) = paint(0.0);
+    assert_eq!(dots.len(), 3, "the busy indicator is exactly three dots: {dots:?}");
+    assert!(dots.windows(2).all(|w| w[0].0.x < w[1].0.x), "dots sit left to right: {dots:?}");
+    assert!(dots.iter().all(|(_, r, _)| *r <= 3.0), "dots stay far smaller than the old 28 px spinner arc: {dots:?}");
+    assert!(dots[0].2.a() > dots[1].2.a() && dots[1].2.a() > dots[2].2.a(), "at t=0 the bright end of the wave is the left dot: {dots:?}");
+    // ~30 fps: egui subtracts the predicted frame time (~16.7 ms) from the requested delay,
+    // so the backend must still see ~33 ms — non-zero (not the old every-frame request) and
+    // bounded (not a sluggish once-a-second tick).
+    assert!((Duration::from_millis(25)..=Duration::from_millis(40)).contains(&delay), "the pulse asks for a ~30 fps follow-up frame: {delay:?}");
+
+    let (middle, _) = paint(crate::ui::working::dot_peak_time(1));
+    assert!(middle[1].2.a() > middle[0].2.a() && middle[1].2.a() > middle[2].2.a(), "the wave reaches the middle dot next: {middle:?}");
+    let (right, _) = paint(crate::ui::working::dot_peak_time(2));
+    assert!(right[2].2.a() > right[0].2.a() && right[2].2.a() > right[1].2.a(), "the wave finishes on the right dot: {right:?}");
+}
+
+/// Real UI paths: the Agents detail timeline paints the three-dot pulse in its working row
+/// (only while the agent is Working), the chat timeline busy row adds the same three dots,
+/// and a reasoning-only streaming bubble shows the pulse below its Reasoning header.
+#[test]
+fn working_indicator_paints_in_agents_timeline_and_chat_busy_row() {
+    use crate::agents::AgentMsg;
+    use crate::state::{Item, StreamBuf};
+    use tea_agents::types::*;
+
+    // --- Agents detail: idle shows no pulse, Working shows three dots inside the detail ---
+    let mut h = Headless::new(1280.0, 800.0);
+    let ws = temp_dir("working-agents");
+    h.app.root_path = Some(ws.clone());
+    let agent = AgentSummary {
+        key: "claude:work1".into(),
+        provider: Provider::Claude,
+        native_id: "work1".into(),
+        title: "Busy worker".into(),
+        workspace: Some(ws.to_string_lossy().to_string()),
+        status: AgentStatus::Idle,
+        live: true,
+        managed: true,
+        source: "background".into(),
+        capabilities: Capabilities { follow_up: true, interrupt: true, stop: true, ..Default::default() },
+        updated_at: Some(tea_agents::util::now_secs()),
+        ..Default::default()
+    };
+    let snapshot = |status: AgentStatus| HubSnapshot {
+        agents: vec![AgentSummary { status, ..agent.clone() }],
+        approvals: vec![],
+        directives: vec![],
+        warnings: vec![],
+        conflicts: vec![],
+    };
+    h.app.handle_agents_msg(AgentMsg::Snapshot(snapshot(AgentStatus::Idle)));
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Agents, &h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+    let row = h.app.agents.row_rects.iter().find(|(k, _)| k == &agent.key).expect("agent row rect").1;
+    h.click(row.center().x, row.center().y);
+    h.app.handle_agents_msg(AgentMsg::Timeline(AgentTimeline {
+        key: agent.key.clone(),
+        events: vec![AgentEvent::new("e1", AgentEventKind::User, "Do the thing")],
+        total_events: 1,
+        truncated: false,
+        updated_at: tea_agents::util::now_secs(),
+        turn_open: false,
+    }));
+    h.step(vec![]);
+    h.step(vec![]);
+    let detail = h.app.agents.detail_rect.expect("agent detail rect");
+    let inside = |dots: Vec<(Pos2, f32, eframe::egui::Color32)>| -> Vec<(Pos2, f32, eframe::egui::Color32)> {
+        dots.into_iter().filter(|(p, _, _)| detail.contains(*p)).collect()
+    };
+    assert!(inside(h.pulse_dots()).is_empty(), "an idle agent's timeline shows no working pulse");
+
+    h.app.handle_agents_msg(AgentMsg::Snapshot(snapshot(AgentStatus::Working)));
+    h.step(vec![]);
+    h.step(vec![]);
+    let detail = h.app.agents.detail_rect.expect("agent detail rect");
+    let busy_dots: Vec<(Pos2, f32, eframe::egui::Color32)> = h.pulse_dots().into_iter().filter(|(p, _, _)| detail.contains(*p)).collect();
+    assert_eq!(busy_dots.len(), 3, "the Agents timeline working row paints three pulse dots inside the detail: {busy_dots:?}");
+    let mut xs: Vec<(f32, f32)> = busy_dots.iter().map(|(p, _, _)| (p.x, p.y)).collect();
+    xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(xs.windows(2).all(|w| (w[1].0 - w[0].0 - 6.8).abs() < 0.01 && (w[1].1 - w[0].1).abs() < 0.01), "dots sit in one row, left to right: {xs:?}");
+    let _ = ws;
+
+    // --- Chat busy row: a non-empty timeline paints three additional pulse dots ---
+    let mut c = Headless::new(1280.0, 800.0);
+    c.app.set_active_tab("agent");
+    c.app.state.items.push(Item::User { seq: 1, text: "hello".into(), ts: None, images: vec![] });
+    c.step(vec![]);
+    let before = c.pulse_dots();
+    c.app.state.busy = true;
+    c.app.state.step = 2;
+    c.step(vec![]);
+    c.step(vec![]);
+    let after = c.pulse_dots();
+    let added: Vec<_> = after.iter().filter(|d| !before.iter().any(|b| (b.0 - d.0).length() < 0.5)).copied().collect();
+    assert_eq!(added.len(), 3, "the chat busy row adds exactly three pulse dots: after={after:?} before={before:?}");
+    let mut xs: Vec<(f32, f32)> = added.iter().map(|(p, _, _)| (p.x, p.y)).collect();
+    xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(xs.windows(2).all(|w| (w[1].0 - w[0].0 - 6.8).abs() < 0.01 && (w[1].1 - w[0].1).abs() < 0.01), "busy-row dots sit in one row: {xs:?}");
+
+    // --- Reasoning-only stream: the bubble shows the pulse below its Reasoning header ---
+    c.app.state.busy = false;
+    c.app.state.step = 0;
+    c.step(vec![]);
+    let idle = c.pulse_dots();
+    c.app.state.stream.insert("s1".into(), StreamBuf { text: String::new(), reasoning: "still thinking".into() });
+    c.step(vec![]);
+    c.step(vec![]);
+    let streamed = c.pulse_dots();
+    let bubble: Vec<_> = streamed.iter().filter(|d| !idle.iter().any(|b| (b.0 - d.0).length() < 0.5)).copied().collect();
+    assert_eq!(bubble.len(), 3, "a reasoning-only streaming bubble shows three pulse dots: streamed={streamed:?} idle={idle:?}");
+
+    let _ = std::fs::remove_dir_all(&ws);
 }
