@@ -13,6 +13,7 @@ tea-bus = { path = "../tea-bus" }
 tea-context = { path = "../tea-context" }
 tea-policy = { path = "../tea-policy" }
 tea-ptc = { path = "../tea-ptc" }
+tea-layout = { path = "../tea-layout" }
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true

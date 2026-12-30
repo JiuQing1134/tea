@@ -4872,6 +4872,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tea-layout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tea-config",
+ "toml",
+]
+
+[[package]]
 name = "tea-llm"
 version = "0.1.0"
 dependencies = [

@@ -418,6 +418,21 @@ pub struct PtcSettings {
     pub max_output_chars: Option<u32>,
 }
 
+/// Workspace layout & naming convention (`[layout]`). The built-in default is
+/// `enforce` (see `tea-layout`); project-level rules live in
+/// `<workspace>/.tea/layout.toml` and are read only for trusted workspaces.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutSettings {
+    /// Default enforcement mode: `off | warn | enforce | fix` (unset → `enforce`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Remove the workspace scratch directory (`.tea/scratch`) after a
+    /// one-shot CLI run finishes (best effort; default false).
+    #[serde(default)]
+    pub auto_clean_scratch: Option<bool>,
+}
+
 /// Team board integration (`[team]`). Both switches default to `true`, which
 /// preserves the historical behavior when no `[team]` section is present.
 ///
@@ -510,6 +525,9 @@ pub struct FileConfig {
     /// PTC (Programmatic Tool Calling) mode settings (`[ptc]`).
     #[serde(default)]
     pub ptc: PtcSettings,
+    /// Workspace layout & naming convention settings (`[layout]`).
+    #[serde(default)]
+    pub layout: LayoutSettings,
     /// Lifetime in days for persisted "always allow" grants created from now
     /// on (`None` = never expire). Existing grants keep their `expires_at`.
     #[serde(default)]
@@ -676,6 +694,12 @@ fn overlay(base: &mut FileConfig, top: &FileConfig, top_team_presence: TeamKeyPr
     }
     if top.ptc.max_output_chars.is_some() {
         base.ptc.max_output_chars = top.ptc.max_output_chars;
+    }
+    if top.layout.mode.is_some() {
+        base.layout.mode = top.layout.mode.clone();
+    }
+    if top.layout.auto_clean_scratch.is_some() {
+        base.layout.auto_clean_scratch = top.layout.auto_clean_scratch;
     }
     if top_team_presence.enabled {
         base.team.enabled = top.team.enabled;
@@ -2601,6 +2625,39 @@ mod tests {
         assert_eq!(eff.config.ptc.timeout_ms, Some(20_000), "project timeout overrides user");
         assert_eq!(eff.config.ptc.max_subcalls, Some(80), "project omits max_subcalls → user value kept");
         assert_eq!(eff.config.ptc.max_parallel, Some(3), "project fills unset max_parallel");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn layout_settings_parse_default_and_overlay() {
+        let bare: FileConfig = toml::from_str("model = \"m\"\n").unwrap();
+        assert_eq!(bare.layout, LayoutSettings::default());
+        assert_eq!(bare.layout.mode, None);
+        assert_eq!(bare.layout.auto_clean_scratch, None);
+
+        let explicit: FileConfig = toml::from_str("[layout]\nmode = \"fix\"\nauto_clean_scratch = true\n").unwrap();
+        assert_eq!(explicit.layout.mode.as_deref(), Some("fix"));
+        assert_eq!(explicit.layout.auto_clean_scratch, Some(true));
+        let back: FileConfig = toml::from_str(&toml::to_string_pretty(&explicit).unwrap()).unwrap();
+        assert_eq!(back, explicit);
+        // Strict parsing: unknown keys inside [layout] are rejected.
+        assert!(toml::from_str::<FileConfig>("[layout]\nmodee = \"fix\"\n").is_err());
+
+        // Layer merge: project overrides only the keys it sets.
+        let root = tmp("layout_overlay");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(user_config_path(&cfg_dir), "[layout]\nmode = \"enforce\"\nauto_clean_scratch = true\n").unwrap();
+        std::fs::write(project_config_path(&ws), "[layout]\nmode = \"warn\"\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert_eq!(eff.config.layout.mode.as_deref(), Some("enforce"), "untrusted project layer is ignored");
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.project_config_loaded);
+        assert_eq!(eff.config.layout.mode.as_deref(), Some("warn"), "project overrides mode");
+        assert_eq!(eff.config.layout.auto_clean_scratch, Some(true), "project omits auto_clean_scratch → user value kept");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
