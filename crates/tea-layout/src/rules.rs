@@ -380,7 +380,7 @@ pub struct LayoutFile {
 }
 
 /// Normalize a relative path: forward slashes, no leading `./`, no trailing `/`.
-pub(crate) fn normalize_rel(path: &str) -> String {
+pub fn normalize_rel(path: &str) -> String {
     let mut s = path.trim().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
         s = rest.to_string();

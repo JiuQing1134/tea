@@ -29,4 +29,4 @@ pub use ledger::{
 };
 pub use naming::{is_case, normalize_case, Case};
 pub use prompt::render_prompt;
-pub use rules::{parse_mode, DirMap, LayoutFile, LayoutMode, LayoutRules, ProfileKind};
+pub use rules::{normalize_rel, parse_mode, DirMap, LayoutFile, LayoutMode, LayoutRules, ProfileKind};

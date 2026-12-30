@@ -57,7 +57,7 @@ impl Violation {
 }
 
 const TEMP_EXTS: &[&str] = &["tmp", "temp", "bak", "log", "orig", "swp", "swo", "old", "cache", "part", "crdownload"];
-const DOC_EXTS: &[&str] = &["md", "markdown", "rst", "txt", "adoc", "tex", "typ"];
+const DOC_EXTS: &[&str] = &["md", "markdown", "rst", "txt", "adoc", "tex", "typ", "docx", "pptx", "xlsx", "odt", "ods", "odp"];
 const SCRIPT_EXTS: &[&str] = &["sh", "bash", "zsh", "ps1", "bat", "cmd", "fish"];
 const CONFIG_EXTS: &[&str] = &["json", "jsonc", "toml", "yaml", "yml", "ini", "cfg", "conf", "xml", "properties", "env"];
 const DATA_EXTS: &[&str] = &["csv", "tsv", "jsonl", "ndjson", "parquet", "sqlite", "sqlite3", "db", "dat"];
