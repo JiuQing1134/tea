@@ -724,7 +724,7 @@ pub fn truncate_width(painter: &egui::Painter, s: &str, font: FontId, max_w: f32
     };
     let result_cache = truncate_cache(painter.ctx());
     if let Some(key) = &key {
-        let mut cache = result_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = result_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = cache.entries.get(key) {
             if hit.normalized.as_bytes() == flat.as_bytes() {
                 return if hit.overflow { hit.shown.clone() } else { flat.into_owned() };
