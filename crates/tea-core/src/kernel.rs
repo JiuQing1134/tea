@@ -10238,4 +10238,84 @@ mod tests {
         assert_eq!(actual_prefix, expected, "derive_messages must reproduce the exact conversation the model saw");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prop_inv_r_18_compaction_threshold_leaves_room_for_output_and_safety() {
+        // Exhaustive small-domain sweep plus boundary windows: whenever the
+        // proactive threshold is defined, a request at the threshold plus the
+        // reserved output and safety margin fits inside the context window.
+        let ratios = [0.5, 0.8, 0.9, 0.95, 1.0];
+        let headrooms = [0u64, 1024, 8_192, 32_768, 100_000];
+        let mut windows: Vec<u64> = (1..=600).collect();
+        windows.extend([1_000, 4_096, 8_192, 32_000, 32_768, 64_000, 128_000, 128_001, 200_000, 1_000_000]);
+        for &window in &windows {
+            let reserve_max = window / 2; // `output_reserve_tokens` caps at W/2
+            let safety = (window / 10).min(2048);
+            for &requested in &[0u64, 1, 512, 4096, 8192, 16384, 53248, 200_000, u32::MAX as u64] {
+                let reserve = requested.min(reserve_max);
+                for &ratio in &ratios {
+                    for &headroom in &headrooms {
+                        let threshold = compaction_threshold(window, reserve, safety, ratio, headroom);
+                        let total = threshold.saturating_add(reserve).saturating_add(safety);
+                        assert!(
+                            total <= window,
+                            "window={window} reserve={reserve} safety={safety} ratio={ratio} headroom={headroom} threshold={threshold} total={total}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inv_r_28_policy_action_resource_matches_policy_check() {
+        let dir = temp_dir("inv_r_28");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let calls: Vec<ToolCall> = vec![
+            ToolCall { id: "1".into(), name: "memory".into(), arguments: serde_json::json!({"action": "write", "content": "x"}) },
+            ToolCall { id: "2".into(), name: "mcp__demo__search".into(), arguments: serde_json::json!({"q": "x"}) },
+            ToolCall { id: "3".into(), name: "shell".into(), arguments: serde_json::json!({"command": "some_custom_tool --flag"}) },
+            ToolCall { id: "4".into(), name: "shell".into(), arguments: serde_json::json!({"command": "some_custom_tool --flag", "cwd": "sub"}) },
+            ToolCall {
+                id: "5".into(),
+                name: "apply_patch".into(),
+                arguments: serde_json::json!({"patch": "*** Begin Patch\n*** Add File: tests/demo.rs\n+fn t() {}\n*** End Patch"}),
+            },
+        ];
+        for call in &calls {
+            let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
+            let before = evaluate_call_base(&policy, call);
+            assert_eq!(before.effect, Effect::Ask, "call {} must default to Ask in WorkspaceWrite: {before:?}", call.name);
+            let (action, resource) = policy_action_resource(call, &policy);
+            let rule = tea_policy::Rule {
+                action: action.clone(),
+                resource: resource.clone(),
+                effect: Effect::Allow,
+                scope: tea_policy::Scope::User,
+                reason: None,
+                exact: true,
+            };
+            let granted = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![rule]);
+            let after = evaluate_call_base(&granted, call);
+            assert_eq!(after.effect, Effect::Allow, "exact grant ({action}, {resource}) must satisfy the policy check for {call:?}: {after:?}");
+        }
+
+        // Known limitation: a multi-file apply_patch joins all paths into one
+        // resource ("a, b"), while the policy checks each path separately, so
+        // a persisted exact grant for the joined resource never matches.
+        let multi = ToolCall {
+            id: "m".into(),
+            name: "apply_patch".into(),
+            arguments: serde_json::json!({"patch": "*** Begin Patch\n*** Add File: tests/a.rs\n+fn a() {}\n*** Add File: tests/b.rs\n+fn b() {}\n*** End Patch"}),
+        };
+        let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
+        let (action, resource) = policy_action_resource(&multi, &policy);
+        assert!(resource.contains(", "), "joined resource expected: {resource}");
+        let rule =
+            tea_policy::Rule { action, resource, effect: Effect::Allow, scope: tea_policy::Scope::User, reason: None, exact: true };
+        let granted = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![rule]);
+        let after = evaluate_call_base(&granted, &multi);
+        assert_eq!(after.effect, Effect::Ask, "multi-file apply_patch persisted grant does not match per-path checks: {after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
