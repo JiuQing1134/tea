@@ -16,9 +16,11 @@ use eframe::egui;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Galley, Grid, Label, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::i18n::t;
 use crate::theme::Palette;
@@ -75,6 +77,38 @@ pub struct FileLinkResolver {
     root: Option<PathBuf>,
 }
 
+/// Per-context memo of `FileLinkResolver` lookups (raw token → resolved link or `None`),
+/// so unchanged chat messages do not re-run `canonicalize` + `is_file` syscalls every
+/// frame. Bounded; cleared on workspace change, file creation/deletion hooks and explicit
+/// refresh via [`invalidate_link_cache`].
+#[derive(Default)]
+struct LinkCacheState {
+    generation: u64,
+    root_key: u64,
+    map: HashMap<String, Option<FileLink>>,
+}
+
+type LinkCache = Arc<Mutex<LinkCacheState>>;
+
+const LINK_CACHE_MAX: usize = 4096;
+
+fn link_cache_arc(ctx: &egui::Context) -> LinkCache {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<LinkCache>(egui::Id::new("tea-markdown-link-cache")).clone())
+}
+
+fn root_cache_key(root: Option<&Path>) -> u64 {
+    match root {
+        None => 0,
+        Some(r) => {
+            let s = r.to_string_lossy();
+            let mut bytes = Vec::with_capacity(s.len() + 1);
+            bytes.push(1u8);
+            bytes.extend_from_slice(s.as_bytes());
+            crate::ui::hash_bytes(&bytes) | 1
+        }
+    }
+}
+
 impl FileLinkResolver {
     pub fn new(root: Option<&Path>) -> Self {
         let root = root.and_then(|r| r.canonicalize().ok()).filter(|r| r.is_dir());
@@ -85,6 +119,53 @@ impl FileLinkResolver {
     /// `None` for anything that is not an existing file inside the workspace.
     pub fn resolve(&self, raw: &str) -> Option<FileLink> {
         resolve_in_canonical_root(self.root.as_deref()?, raw)
+    }
+
+    /// Identity of the canonical workspace root for render-cache keys.
+    fn cache_key(&self) -> u64 {
+        root_cache_key(self.root.as_deref())
+    }
+
+    /// Memoized [`FileLinkResolver::resolve`] against the context-wide [`LinkCache`].
+    fn resolve_cached(&self, raw: &str, cache: &LinkCache) -> Option<FileLink> {
+        let root = self.root.as_deref()?;
+        let root_key = self.cache_key();
+        if let Ok(mut guard) = cache.lock() {
+            if guard.root_key != root_key {
+                guard.root_key = root_key;
+                guard.map.clear();
+            }
+            if let Some(hit) = guard.map.get(raw) {
+                return hit.clone();
+            }
+            let value = resolve_in_canonical_root(root, raw);
+            if guard.map.len() >= LINK_CACHE_MAX {
+                guard.map.clear();
+            }
+            guard.map.insert(raw.to_string(), value.clone());
+            return value;
+        }
+        resolve_in_canonical_root(root, raw)
+    }
+}
+
+/// Invalidate every cached markdown block and file-link resolution: bump the link
+/// generation (part of the block-cache key), clear both maps. Call on workspace switch,
+/// file create/delete events (accept/revert), explorer/changes refresh and explicit
+/// settings refresh; newly created files become clickable after the next such refresh.
+pub(crate) fn invalidate_link_cache(ctx: &egui::Context) {
+    {
+        let links = link_cache_arc(ctx);
+        if let Ok(mut guard) = links.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.map.clear();
+        };
+    }
+    {
+        let md = markdown_cache_arc(ctx);
+        if let Ok(mut guard) = md.lock() {
+            guard.entries.clear();
+        };
     }
 }
 
@@ -212,6 +293,17 @@ fn inline_job_links(text: &str, font: FontId, pal: &Palette, resolver: Option<&F
 }
 
 fn inline_job_links_sized(text: &str, font: FontId, pal: &Palette, resolver: Option<&FileLinkResolver>, code_size: f32) -> (LayoutJob, Vec<LinkSpan>) {
+    inline_job_links_sized_cached(text, font, pal, resolver, code_size, None)
+}
+
+fn inline_job_links_sized_cached(
+    text: &str,
+    font: FontId,
+    pal: &Palette,
+    resolver: Option<&FileLinkResolver>,
+    code_size: f32,
+    link_cache: Option<&LinkCache>,
+) -> (LayoutJob, Vec<LinkSpan>) {
     let mut job = LayoutJob::default();
     let mut links: Vec<LinkSpan> = Vec::new();
     let mut rest = text;
@@ -229,7 +321,10 @@ fn inline_job_links_sized(text: &str, font: FontId, pal: &Palette, resolver: Opt
                 let code = &after[..end];
                 let mut format = plain_format(FontId::monospace(code_size), pal.primary_ink);
                 format.background = pal.code_bg;
-                let link = resolver.and_then(|r| r.resolve(code));
+                let link = resolver.and_then(|r| match link_cache {
+                    Some(cache) => r.resolve_cached(code, cache),
+                    None => r.resolve(code),
+                });
                 if link.is_some() {
                     // File references keep the inline-code background and gain a link underline.
                     format.underline = Stroke::new(1.0_f32, pal.primary_ink);
@@ -263,7 +358,10 @@ fn inline_job_links_sized(text: &str, font: FontId, pal: &Palette, resolver: Opt
                         format.underline = Stroke::new(1.0_f32, pal.primary_ink);
                         // External links stay inert like before; a Markdown link that points at a
                         // workspace file becomes clickable across its label.
-                        let link = resolver.and_then(|r| r.resolve(url));
+                        let link = resolver.and_then(|r| match link_cache {
+                            Some(cache) => r.resolve_cached(url, cache),
+                            None => r.resolve(url),
+                        });
                         let start = job.text.chars().count();
                         job.append(label, 0.0, format);
                         if let Some(link) = link {
@@ -323,6 +421,7 @@ fn hit_link<'a>(galley: &Galley, links: &'a [LinkSpan], pos: egui::Vec2) -> Opti
 }
 
 /// Screen rect covering `range` (char indices) of an already laid-out galley.
+#[cfg(test)]
 fn span_screen_rect(galley: &Galley, galley_pos: Pos2, range: &Range<usize>) -> Option<Rect> {
     let offset = galley_pos.to_vec2();
     let mut base = 0usize;
@@ -346,6 +445,49 @@ fn span_screen_rect(galley: &Galley, galley_pos: Pos2, range: &Range<usize>) -> 
     out
 }
 
+/// Screen rect of every link span in one pass over the galley rows/glyphs, appended in
+/// span order (same rects the per-span `span_screen_rect` loop produces, without re-scanning
+/// the galley prefix for each link). Spans come from the inline parser in ascending,
+/// non-overlapping char-range order.
+fn append_span_screen_rects(galley: &Galley, galley_pos: Pos2, links: &[LinkSpan], out: &mut Vec<(FileLink, Rect)>) {
+    if links.is_empty() {
+        return;
+    }
+    let offset = galley_pos.to_vec2();
+    let mut rects: Vec<Option<Rect>> = vec![None; links.len()];
+    let mut next_span = 0usize;
+    let mut base = 0usize;
+    for placed in &galley.rows {
+        let row_len = placed.char_count_including_newline();
+        for (i, glyph) in placed.glyphs.iter().enumerate() {
+            let index = base + i;
+            while next_span < links.len() && links[next_span].range.end <= index {
+                next_span += 1;
+            }
+            let mut s = next_span;
+            while s < links.len() && links[s].range.start <= index {
+                if index < links[s].range.end {
+                    let r = glyph.logical_rect().translate(placed.pos.to_vec2() + offset);
+                    rects[s] = Some(match rects[s] {
+                        Some(prev) => prev.union(r),
+                        None => r,
+                    });
+                }
+                s += 1;
+            }
+        }
+        base += row_len;
+        if next_span >= links.len() || links.last().is_some_and(|l| l.range.end <= base) {
+            break;
+        }
+    }
+    for (span, rect) in links.iter().zip(rects) {
+        if let Some(rect) = rect {
+            out.push((span.link.clone(), rect));
+        }
+    }
+}
+
 /// Draw a wrapped label like `Label::new(job).wrap()` (same layout and painting), while
 /// keeping the laid-out galley for link hover/click hit testing. The label senses clicks
 /// so a plain click opens a link; drag selection is handled globally by `crate::selection`
@@ -365,11 +507,7 @@ fn link_label(ui: &mut Ui, job: LayoutJob, links: &[LinkSpan], ctx: &mut LinkCtx
         return;
     }
     if let Some(rects) = ctx.rects.as_deref_mut() {
-        for span in links {
-            if let Some(rect) = span_screen_rect(&galley, galley_pos, &span.range) {
-                rects.push((span.link.clone(), rect));
-            }
-        }
+        append_span_screen_rects(&galley, galley_pos, links, rects);
     }
 
     // Hover feedback only while not drag-selecting text over the link.
@@ -391,15 +529,214 @@ fn link_label(ui: &mut Ui, job: LayoutJob, links: &[LinkSpan], ctx: &mut LinkCtx
 
 // ------------------------------------------------------------------ block renderer
 
-fn paragraph(ui: &mut Ui, pal: &Palette, lines: &[String], size: f32, ctx: &mut LinkCtx<'_>) {
-    if lines.is_empty() {
-        return;
+/// One table cell of a parsed Markdown table: the header row keeps plain strings (drawn as
+/// strong labels), body cells carry their pre-built inline job + link spans.
+enum MdCell {
+    Header(String),
+    Body { job: LayoutJob, spans: Vec<LinkSpan> },
+}
+
+/// A parsed Markdown block with its inline `LayoutJob`s and resolved link spans already
+/// built. `wrap.max_width` is left for draw time (it depends on the available width), so
+/// cached jobs are palette/size-specific but width-independent.
+enum MdBlock {
+    Paragraph { job: LayoutJob, spans: Vec<LinkSpan> },
+    Heading { level: usize, text: String },
+    ListItem { indent: usize, marker: String, job: LayoutJob, spans: Vec<LinkSpan> },
+    Quote { job: LayoutJob, spans: Vec<LinkSpan> },
+    Code { lang: String, job: LayoutJob, id: String },
+    Table { id: String, rows: Vec<Vec<MdCell>> },
+    Rule,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MdCacheKey {
+    text_len: usize,
+    text_hash: u64,
+    pal_hash: u64,
+    body_size_bits: u32,
+    resolver_key: u64,
+    link_gen: u64,
+}
+
+#[derive(Default)]
+struct MarkdownCache {
+    entries: HashMap<MdCacheKey, Arc<Vec<MdBlock>>>,
+}
+
+/// Bound on cached messages/documents (code-block jobs dominate the size).
+const MARKDOWN_CACHE_MAX: usize = 64;
+
+fn markdown_cache_arc(ctx: &egui::Context) -> Arc<Mutex<MarkdownCache>> {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<MarkdownCache>>>(egui::Id::new("tea-markdown-block-cache")).clone())
+}
+
+/// Parse `text` into cached blocks. Every input that affects the produced jobs/spans is in
+/// the key: text content, palette, body size, workspace root (resolver identity) and the
+/// link-cache generation (bumped when files may have appeared/disappeared).
+fn cached_markdown(ui_ctx: &egui::Context, pal: &Palette, text: &str, resolver: Option<&FileLinkResolver>, body_size: f32) -> Arc<Vec<MdBlock>> {
+    let link_cache = link_cache_arc(ui_ctx);
+    let link_gen = link_cache.lock().map(|g| g.generation).unwrap_or(0);
+    let key = MdCacheKey {
+        text_len: text.len(),
+        text_hash: crate::ui::hash_bytes(text.as_bytes()),
+        pal_hash: crate::ui::palette_hash(pal),
+        body_size_bits: body_size.to_bits(),
+        resolver_key: resolver.map(|r| r.cache_key()).unwrap_or(0),
+        link_gen,
+    };
+    let cache = markdown_cache_arc(ui_ctx);
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.entries.get(&key) {
+            return Arc::clone(hit);
+        }
     }
-    let joined = lines.join("\n");
-    let (mut job, spans) = inline_job_links_sized(&joined, FontId::proportional(size), pal, ctx.resolver, size * INLINE_CODE_RATIO);
-    job.wrap.max_width = ui.available_width().max(80.0);
-    link_label(ui, job, &spans, ctx);
-    ui.add_space(7.0 * (size / BODY_SIZE).clamp(0.8, 1.2));
+    let blocks = Arc::new(build_markdown_blocks(text, pal, resolver, &link_cache, body_size));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.entries.len() >= MARKDOWN_CACHE_MAX {
+            guard.entries.clear();
+        }
+        guard.entries.insert(key, Arc::clone(&blocks));
+    }
+    blocks
+}
+
+fn build_markdown_blocks(text: &str, pal: &Palette, resolver: Option<&FileLinkResolver>, link_cache: &LinkCache, body_size: f32) -> Vec<MdBlock> {
+    let stable = stable_id(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut blocks: Vec<MdBlock> = Vec::new();
+    let mut index = 0usize;
+    let mut paragraph_lines: Vec<String> = Vec::new();
+    let code_size = body_size * INLINE_CODE_RATIO;
+
+    fn flush_paragraph(
+        blocks: &mut Vec<MdBlock>,
+        paragraph_lines: &mut Vec<String>,
+        pal: &Palette,
+        resolver: Option<&FileLinkResolver>,
+        link_cache: &LinkCache,
+        body_size: f32,
+        code_size: f32,
+    ) {
+        if paragraph_lines.is_empty() {
+            return;
+        }
+        let joined = paragraph_lines.join("\n");
+        let (job, spans) = inline_job_links_sized_cached(&joined, FontId::proportional(body_size), pal, resolver, code_size, Some(link_cache));
+        blocks.push(MdBlock::Paragraph { job, spans });
+        paragraph_lines.clear();
+    }
+
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("```") {
+            flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+            let language = trimmed.trim_start_matches('`').trim().to_string();
+            index += 1;
+            let mut code_lines = Vec::new();
+            while index < lines.len() && !lines[index].trim_start().starts_with("```") {
+                code_lines.push(lines[index]);
+                index += 1;
+            }
+            if index < lines.len() {
+                index += 1;
+            }
+            let code = code_lines.join("\n");
+            let scale = (body_size / BODY_SIZE).clamp(0.8, 1.2);
+            let job = crate::syntax::highlight(code_language_path(&language), code.trim_end_matches('\n'), &code_font(12.2 * scale), pal);
+            blocks.push(MdBlock::Code { lang: language, job, id: format!("{stable}-{index}") });
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+            index += 1;
+            continue;
+        }
+
+        let heading_level = trimmed.chars().take_while(|ch| *ch == '#').count();
+        if (1..=6).contains(&heading_level) && trimmed.chars().nth(heading_level) == Some(' ') {
+            flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+            let text = trimmed.trim_start_matches('#').trim().to_string();
+            blocks.push(MdBlock::Heading { level: heading_level, text });
+            index += 1;
+            continue;
+        }
+
+        if let Some((indent, marker, item_text)) = list_parts(line) {
+            flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+            let (job, spans) = inline_job_links_sized_cached(&item_text, FontId::proportional(body_size), pal, resolver, code_size, Some(link_cache));
+            blocks.push(MdBlock::ListItem { indent, marker, job, spans });
+            index += 1;
+            continue;
+        }
+
+        if trimmed.starts_with('>') {
+            flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+            let mut quoted = Vec::new();
+            while index < lines.len() && lines[index].trim_start().starts_with('>') {
+                quoted.push(lines[index].trim_start().trim_start_matches('>').trim_start().to_string());
+                index += 1;
+            }
+            let size = 12.8 * (body_size / BODY_SIZE).clamp(0.85, 1.1);
+            let (job, spans) =
+                inline_job_links_sized_cached(&quoted.join("\n"), FontId::proportional(size), pal, resolver, size * INLINE_CODE_RATIO, Some(link_cache));
+            blocks.push(MdBlock::Quote { job, spans });
+            continue;
+        }
+
+        if index + 1 < lines.len() && line.contains('|') && is_table_separator(lines[index + 1]) {
+            flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+            let mut rows = vec![split_table_row(line)];
+            index += 2;
+            while index < lines.len() && lines[index].contains('|') && !lines[index].trim().is_empty() {
+                rows.push(split_table_row(lines[index]));
+                index += 1;
+            }
+            let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let mut cells: Vec<Vec<MdCell>> = Vec::with_capacity(rows.len());
+            if columns > 0 {
+                let scale = (body_size / BODY_SIZE).clamp(0.8, 1.2);
+                let cell_size = 12.2 * scale;
+                for (row_index, row) in rows.iter().enumerate() {
+                    let mut out_row = Vec::with_capacity(columns);
+                    for column in 0..columns {
+                        let value = row.get(column).map(String::as_str).unwrap_or("");
+                        if row_index == 0 {
+                            out_row.push(MdCell::Header(value.to_string()));
+                        } else {
+                            let (job, spans) = inline_job_links_sized_cached(
+                                value,
+                                FontId::proportional(cell_size),
+                                pal,
+                                resolver,
+                                cell_size * INLINE_CODE_RATIO,
+                                Some(link_cache),
+                            );
+                            out_row.push(MdCell::Body { job, spans });
+                        }
+                    }
+                    cells.push(out_row);
+                }
+            }
+            blocks.push(MdBlock::Table { id: format!("{stable}-{index}"), rows: cells });
+            continue;
+        }
+
+        if matches!(trimmed, "---" | "***" | "___") {
+            flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+            blocks.push(MdBlock::Rule);
+            index += 1;
+            continue;
+        }
+
+        paragraph_lines.push(line.to_string());
+        index += 1;
+    }
+    flush_paragraph(&mut blocks, &mut paragraph_lines, pal, resolver, link_cache, body_size, code_size);
+    blocks
 }
 
 fn heading(ui: &mut Ui, pal: &Palette, level: usize, text: &str, body_size: f32) {
@@ -419,30 +756,29 @@ fn heading(ui: &mut Ui, pal: &Palette, level: usize, text: &str, body_size: f32)
     }
 }
 
-fn list_item(ui: &mut Ui, pal: &Palette, marker: &str, text: &str, indent: usize, ctx: &mut LinkCtx<'_>, body_size: f32) {
+fn list_item_cached(ui: &mut Ui, pal: &Palette, marker: &str, job: &LayoutJob, spans: &[LinkSpan], indent: usize, ctx: &mut LinkCtx<'_>, body_size: f32) {
     let scale = body_size / BODY_SIZE;
     ui.horizontal(|ui| {
         ui.add_space((indent.min(4) * 14) as f32 + 4.0);
         ui.add_sized([22.0, 18.0], Label::new(RichText::new(marker).size(12.5 * scale).color(pal.primary_ink)).halign(Align::Min));
         let width = (ui.available_width() - 4.0).max(80.0);
-        let (mut job, spans) = inline_job_links_sized(text, FontId::proportional(body_size), pal, ctx.resolver, body_size * INLINE_CODE_RATIO);
+        let mut job = job.clone();
         job.wrap.max_width = width;
-        link_label(ui, job, &spans, ctx);
+        link_label(ui, job, spans, ctx);
     });
     ui.add_space(3.0);
 }
 
-fn quote(ui: &mut Ui, pal: &Palette, lines: &[String], ctx: &mut LinkCtx<'_>, body_size: f32) {
-    let size = 12.8 * (body_size / BODY_SIZE).clamp(0.85, 1.1);
+fn quote_cached(ui: &mut Ui, pal: &Palette, job: &LayoutJob, spans: &[LinkSpan], ctx: &mut LinkCtx<'_>, body_size: f32) {
     egui::Frame::new()
         .fill(pal.surface_2)
         .stroke(Stroke::new(1.0_f32, pal.border))
         .corner_radius(CornerRadius::same(crate::ui::R_MD))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            let (mut job, spans) = inline_job_links_sized(&lines.join("\n"), FontId::proportional(size), pal, ctx.resolver, size * INLINE_CODE_RATIO);
+            let mut job = job.clone();
             job.wrap.max_width = ui.available_width().max(80.0);
-            link_label(ui, job, &spans, ctx);
+            link_label(ui, job, spans, ctx);
         });
     ui.add_space(7.0 * (body_size / BODY_SIZE).clamp(0.8, 1.2));
 }
@@ -459,7 +795,7 @@ fn code_language_path(lang: &str) -> &'static str {
     }
 }
 
-fn code_block(ui: &mut Ui, pal: &Palette, lang: &str, code: &str, id: &str, body_size: f32) {
+fn code_block_cached(ui: &mut Ui, pal: &Palette, lang: &str, job: &LayoutJob, id: &str, body_size: f32) {
     let scale = (body_size / BODY_SIZE).clamp(0.8, 1.2);
     egui::Frame::new()
         .fill(pal.code_bg)
@@ -473,8 +809,7 @@ fn code_block(ui: &mut Ui, pal: &Palette, lang: &str, code: &str, id: &str, body
                 ui.add_space(3.0);
             }
             ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("markdown-code", id)).auto_shrink([false, true]).show(ui, |ui| {
-                let job = crate::syntax::highlight(code_language_path(lang), code.trim_end_matches('\n'), &code_font(12.2 * scale), pal);
-                ui.add(Label::new(job).selectable(false));
+                ui.add(Label::new(job.clone()).selectable(false));
             });
         });
     ui.add_space(8.0);
@@ -493,7 +828,7 @@ fn is_table_separator(line: &str) -> bool {
         })
 }
 
-fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str, ctx: &mut LinkCtx<'_>, body_size: f32) {
+fn table_cached(ui: &mut Ui, pal: &Palette, rows: &[Vec<MdCell>], id: &str, ctx: &mut LinkCtx<'_>, body_size: f32) {
     if rows.is_empty() {
         return;
     }
@@ -505,15 +840,17 @@ fn table(ui: &mut Ui, pal: &Palette, rows: &[Vec<String>], id: &str, ctx: &mut L
     let cell_size = 12.2 * scale;
     ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("markdown-table", id)).auto_shrink([false, true]).show(ui, |ui| {
         Grid::new(("markdown-grid", id)).striped(true).spacing([18.0, 7.0]).show(ui, |ui| {
-            for (row_index, row) in rows.iter().enumerate() {
-                for column in 0..columns {
-                    let value = row.get(column).map(String::as_str).unwrap_or("");
-                    if row_index == 0 {
-                        ui.add(Label::new(RichText::new(value).size(cell_size).color(pal.text).strong()).selectable(false));
-                    } else {
-                        let (mut job, spans) = inline_job_links_sized(value, FontId::proportional(cell_size), pal, ctx.resolver, cell_size * INLINE_CODE_RATIO);
-                        job.wrap.max_width = 230.0;
-                        link_label(ui, job, &spans, ctx);
+            for row in rows {
+                for cell in row {
+                    match cell {
+                        MdCell::Header(value) => {
+                            ui.add(Label::new(RichText::new(value.as_str()).size(cell_size).color(pal.text).strong()).selectable(false));
+                        }
+                        MdCell::Body { job, spans } => {
+                            let mut job = job.clone();
+                            job.wrap.max_width = 230.0;
+                            link_label(ui, job, spans, ctx);
+                        }
                     }
                 }
                 ui.end_row();
@@ -590,95 +927,26 @@ pub fn draw_with_links_sized(
 }
 
 fn draw_markdown(ui: &mut Ui, pal: &Palette, text: &str, ctx: &mut LinkCtx<'_>, body_size: f32) {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let id = stable_id(text);
-    let mut index = 0usize;
-    let mut paragraph_lines: Vec<String> = Vec::new();
-
-    while index < lines.len() {
-        let line = lines[index];
-        let trimmed = line.trim();
-
-        if trimmed.starts_with("```") {
-            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
-            paragraph_lines.clear();
-            let language = trimmed.trim_start_matches('`').trim().to_string();
-            index += 1;
-            let mut code_lines = Vec::new();
-            while index < lines.len() && !lines[index].trim_start().starts_with("```") {
-                code_lines.push(lines[index]);
-                index += 1;
+    let blocks = cached_markdown(ui.ctx(), pal, text, ctx.resolver, body_size);
+    for block in blocks.iter() {
+        match block {
+            MdBlock::Paragraph { job, spans } => {
+                let mut job = job.clone();
+                job.wrap.max_width = ui.available_width().max(80.0);
+                link_label(ui, job, spans, ctx);
+                ui.add_space(7.0 * (body_size / BODY_SIZE).clamp(0.8, 1.2));
             }
-            if index < lines.len() {
-                index += 1;
+            MdBlock::Heading { level, text } => heading(ui, pal, *level, text, body_size),
+            MdBlock::ListItem { indent, marker, job, spans } => list_item_cached(ui, pal, marker, job, spans, *indent, ctx, body_size),
+            MdBlock::Quote { job, spans } => quote_cached(ui, pal, job, spans, ctx, body_size),
+            MdBlock::Code { lang, job, id } => code_block_cached(ui, pal, lang, job, id, body_size),
+            MdBlock::Table { id, rows } => table_cached(ui, pal, rows, id, ctx, body_size),
+            MdBlock::Rule => {
+                ui.separator();
+                ui.add_space(5.0);
             }
-            code_block(ui, pal, &language, &code_lines.join("\n"), &format!("{id}-{index}"), body_size);
-            continue;
         }
-
-        if trimmed.is_empty() {
-            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
-            paragraph_lines.clear();
-            index += 1;
-            continue;
-        }
-
-        let heading_level = trimmed.chars().take_while(|ch| *ch == '#').count();
-        if (1..=6).contains(&heading_level) && trimmed.chars().nth(heading_level) == Some(' ') {
-            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
-            paragraph_lines.clear();
-            heading(ui, pal, heading_level, trimmed.trim_start_matches('#').trim(), body_size);
-            index += 1;
-            continue;
-        }
-
-        if let Some(item) = list_parts(line) {
-            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
-            paragraph_lines.clear();
-            let (indent, marker, item_text) = item;
-            list_item(ui, pal, &marker, &item_text, indent, ctx, body_size);
-            index += 1;
-            continue;
-        }
-
-        if trimmed.starts_with('>') {
-            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
-            paragraph_lines.clear();
-            let mut quoted = Vec::new();
-            while index < lines.len() && lines[index].trim_start().starts_with('>') {
-                quoted.push(lines[index].trim_start().trim_start_matches('>').trim_start().to_string());
-                index += 1;
-            }
-            quote(ui, pal, &quoted, ctx, body_size);
-            continue;
-        }
-
-        if index + 1 < lines.len() && line.contains('|') && is_table_separator(lines[index + 1]) {
-            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
-            paragraph_lines.clear();
-            let mut rows = vec![split_table_row(line)];
-            index += 2;
-            while index < lines.len() && lines[index].contains('|') && !lines[index].trim().is_empty() {
-                rows.push(split_table_row(lines[index]));
-                index += 1;
-            }
-            table(ui, pal, &rows, &format!("{id}-{index}"), ctx, body_size);
-            continue;
-        }
-
-        if matches!(trimmed, "---" | "***" | "___") {
-            paragraph(ui, pal, &paragraph_lines, body_size, ctx);
-            paragraph_lines.clear();
-            ui.separator();
-            ui.add_space(5.0);
-            index += 1;
-            continue;
-        }
-
-        paragraph_lines.push(line.to_string());
-        index += 1;
     }
-    paragraph(ui, pal, &paragraph_lines, body_size, ctx);
 }
 
 #[cfg(test)]
@@ -866,5 +1134,37 @@ mod tests {
             });
         });
         assert!(rendered_h > 40.0, "compact Markdown rendered content (height {rendered_h})");
+    }
+    #[test]
+    fn markdown_block_and_link_caches_invalidate_on_explicit_refresh() {
+        let ws = temp_ws("cache");
+        let pal = ThemeId::Light.palette();
+        let ctx = egui::Context::default();
+        let render = |ctx: &egui::Context, text: &str| -> Vec<(FileLink, Rect)> {
+            let resolver = FileLinkResolver::new(Some(&ws));
+            let mut rects: Vec<(FileLink, Rect)> = Vec::new();
+            let mut on_open = |_: FileLink| {};
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut link_ctx = LinkCtx { resolver: Some(&resolver), on_open: &mut on_open, rects: Some(&mut rects) };
+                    draw_markdown(ui, pal, text, &mut link_ctx, BODY_SIZE);
+                });
+            });
+            rects
+        };
+        let text = "See `README.md` and `docs/new_file.md`.";
+        let first = render(&ctx, text);
+        assert_eq!(first.iter().map(|(l, _)| l.path.as_str()).collect::<Vec<_>>(), vec!["README.md"]);
+        // A file created after the first render stays unresolved while the cache is warm...
+        std::fs::write(ws.join("docs/new_file.md"), "# new\n").unwrap();
+        let cached = render(&ctx, text);
+        assert_eq!(cached.iter().map(|(l, _)| l.path.as_str()).collect::<Vec<_>>(), vec!["README.md"]);
+        // ...until the explicit invalidation hook bumps the link generation and clears both caches.
+        invalidate_link_cache(&ctx);
+        let refreshed = render(&ctx, text);
+        let names: Vec<&str> = refreshed.iter().map(|(l, _)| l.path.as_str()).collect();
+        assert!(names.contains(&"README.md") && names.contains(&"docs/new_file.md"), "invalidation re-resolves links: {names:?}");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

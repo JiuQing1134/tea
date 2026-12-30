@@ -2446,6 +2446,9 @@ impl NativeApp {
         let _ = self.settings.save(&self.cfg_dir);
         self.ws_path_input = root.clone();
         self.root_path = Path::new(&root).canonicalize().ok();
+        // Chat file links resolve against the workspace root: drop cached markdown blocks
+        // and link resolutions from the previous workspace.
+        crate::ui::markdown::invalidate_link_cache(ctx);
         self.load_persisted_approvals_local();
         self.tabs.retain(|t| t.kind == TabKind::Agent);
         self.active_tab = "agent".into();
@@ -5162,6 +5165,8 @@ impl NativeApp {
                 if ok {
                     let p = data.get("path").and_then(|v| v.as_str()).map(normalize_change_path).unwrap_or_else(|| normalize_change_path(&path));
                     self.diff_decisions.insert(p, "accepted".to_string());
+                    // Accepting may create/modify files that chat links point at.
+                    crate::ui::markdown::invalidate_link_cache(ctx);
                     self.state.toast("success", t("Change accepted"));
                 } else {
                     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
@@ -5177,6 +5182,8 @@ impl NativeApp {
                     self.read_diff_after(&p);
                     self.reload_open_file_from_disk(&p);
                     self.diff_after_error.remove(&p);
+                    // Reverting may delete a file a chat link referenced.
+                    crate::ui::markdown::invalidate_link_cache(ctx);
                     self.changes.pending = true;
                     self.changes.last_change = Some(Instant::now());
                     self.state.toast("success", t("Change reverted"));
@@ -5776,6 +5783,9 @@ impl NativeApp {
     }
 
     pub fn refresh_changes(&mut self, ctx: &egui::Context) {
+        // A refresh may surface files that chat file links now resolve to: drop cached
+        // markdown blocks / link resolutions once.
+        crate::ui::markdown::invalidate_link_cache(ctx);
         // The "ai" scope lists pending AI changes derived from the event log, never git.
         if self.changes.scope == "ai" {
             self.changes.pending = false;

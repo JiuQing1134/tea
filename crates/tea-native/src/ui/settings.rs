@@ -374,6 +374,8 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                     close_settings(app, ctx);
                 }
                 if crate::ui::icon_button(ui, pal, Icon::Refresh, 26.0, false, t("Refresh")).clicked() {
+                    // Refresh re-validates external state: let chat file links re-resolve.
+                    crate::ui::markdown::invalidate_link_cache(ctx);
                     match page {
                         SettingsPage::Skills => app.load_skills(ctx),
                         SettingsPage::Plugins => app.load_plugins(ctx),
