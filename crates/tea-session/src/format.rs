@@ -262,6 +262,10 @@ pub fn open_for_append_at(dir: &Path, session_id: &str, target_version: u32, cha
 
     if version == target_version {
         let log = EventLog::replay(&path).map_err(|error| FormatError::Io(format!("replay {}: {error}", path.display())))?;
+        // Same structural invariant as the read path: never append to a log
+        // whose seq numbers duplicate or regress (that would make
+        // `read_generation` reject the session forever).
+        validate_migrated(log.events())?;
         return Ok((log, version));
     }
     if version > target_version {
@@ -431,6 +435,48 @@ mod tests {
             write_jsonl(&dir.join("session.v2.jsonl"), &winner);
         }
         v1_to_v2(events)
+    }
+
+    #[test]
+    fn open_for_append_tolerates_torn_multibyte_tail_and_rejects_duplicate_seqs() {
+        let dir = tmp_dir("torn_utf8");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let e1 = event("ses_t", 1, "message/user", serde_json::json!({"content": "你好世界"}));
+        let e2 = event("ses_t", 2, "message/assistant", serde_json::json!({"blocks": [{"type": "text", "text": "🚀 done"}]}));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(serde_json::to_string(&e1).unwrap().as_bytes());
+        bytes.push(b'\n');
+        let line2 = serde_json::to_string(&e2).unwrap();
+        let cut_in_line2 = line2.find('🚀').unwrap() + 2; // mid 4-byte UTF-8 sequence
+        bytes.extend_from_slice(&line2.as_bytes()[..cut_in_line2]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        // Tolerant read and append-on-open agree on the complete prefix.
+        let opened = read_generation(&dir).unwrap().expect("events.jsonl generation");
+        assert_eq!(opened.events.len(), 1);
+        assert_eq!(opened.events[0].seq, 1);
+        let (mut log, version) = open_for_append(&dir, "ses_t").expect("torn multibyte tail must be tolerated on append");
+        assert_eq!(version, CURRENT_FORMAT);
+        assert_eq!(log.events().len(), 1);
+        assert_eq!(log.events()[0].data["content"], "你好世界");
+        let ev = log.emit("turn/ended", serde_json::json!({"outcome": "interrupted"}));
+        assert_eq!(ev.seq, 2, "seq continues after the last complete event");
+        drop(log);
+        let reopened = read_generation(&dir).unwrap().expect("generation readable");
+        assert_eq!(reopened.events.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Duplicate seqs are rejected by both the read path and the append path.
+        let dir = tmp_dir("dup_seq");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_jsonl(
+            &dir.join("events.jsonl"),
+            &[event("ses_d", 1, "message/user", serde_json::json!({"content": "a"})), event("ses_d", 1, "message/user", serde_json::json!({"content": "b"}))],
+        );
+        assert!(matches!(read_generation(&dir), Err(FormatError::Invalid(_))));
+        assert!(matches!(open_for_append(&dir, "ses_d"), Err(FormatError::Invalid(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
