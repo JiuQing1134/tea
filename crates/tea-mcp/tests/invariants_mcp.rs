@@ -1,0 +1,76 @@
+//! Property tests for MCP tool-name sanitization (INV-R-34) and OAuth/PKCE
+//! helpers. No proptest-regressions files persisted.
+
+use proptest::prelude::*;
+use tea_mcp::oauth::{base64url, pkce_challenge};
+use tea_mcp::full_tool_name;
+
+fn prop_cfg() -> ProptestConfig {
+    ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+}
+
+fn is_tool_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+proptest! {
+    #![proptest_config(prop_cfg())]
+
+    // INV-R-34: the model-facing name is always of the shape
+    // `mcp__<safe>__<safe>` with only provider-safe characters.
+    #[test]
+    fn prop_full_tool_name_is_always_well_formed(server in any::<String>(), tool in any::<String>()) {
+        let name = full_tool_name(&server, &tool);
+        prop_assert!(name.starts_with("mcp__"), "{name:?}");
+        prop_assert!(name.chars().all(is_tool_name_char), "only [A-Za-z0-9_-] allowed: {name:?}");
+        let rest = &name["mcp__".len()..];
+        let sep = rest.find("__");
+        prop_assert!(sep.is_some(), "server/tool separator present: {name:?}");
+        // Both components are non-empty (empty input sanitizes to `x`).
+        prop_assert!(!rest.is_empty());
+        prop_assert!(name.len() <= 4 + server.chars().count() + 2 + tool.chars().count() * 4 + 8);
+    }
+
+    #[test]
+    fn prop_base64url_is_unpadded_url_safe(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+        let enc = base64url(&bytes);
+        prop_assert!(!enc.contains('=') && !enc.contains('+') && !enc.contains('/'), "url-safe, unpadded: {enc}");
+        prop_assert!(enc.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        prop_assert_eq!(enc.len(), (bytes.len() * 4).div_ceil(3), "unpadded base64 length");
+        if bytes.is_empty() {
+            prop_assert!(enc.is_empty());
+        }
+    }
+}
+
+/// Documented INV-R-34 counterexample (non-injective sanitization): different
+/// (server, tool) pairs collide to one model-facing name. `sync_tools` skips a
+/// duplicate name, so the second tool becomes unreachable and is dropped
+/// without a warning.
+#[test]
+fn inv_r_34_sanitization_collides_for_dotted_vs_underscored_names() {
+    assert_eq!(full_tool_name("a.b", "search"), full_tool_name("a_b", "search"));
+    assert_eq!(full_tool_name("github", "issues.list"), full_tool_name("github", "issues_list"));
+    assert_eq!(full_tool_name("my server", "x"), full_tool_name("my/server", "x"));
+}
+
+/// TRUE invariant asserted by the counterexample: distinct (server, tool)
+/// pairs should map to distinct model-facing tool names. Fails today.
+#[test]
+#[ignore = "counterexample INV-R-34: MCP name sanitisation maps distinct (server, tool) pairs to the same name (a.b/a_b)"]
+fn inv_r_34_full_tool_name_is_injective() {
+    assert_ne!(full_tool_name("a.b", "search"), full_tool_name("a_b", "search"));
+    assert_ne!(full_tool_name("github", "issues.list"), full_tool_name("github", "issues_list"));
+    assert_ne!(full_tool_name("my server", "x"), full_tool_name("my/server", "x"));
+}
+
+#[test]
+fn pkce_challenge_is_deterministic_and_sha256_sized() {
+    let v = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"; // RFC 7636 Appendix B verifier
+    let c = pkce_challenge(v);
+    assert_eq!(c.len(), 43, "base64url(SHA-256) without padding is 43 chars");
+    assert_eq!(c, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "RFC 7636 test vector");
+    assert_eq!(pkce_challenge(v), c);
+    assert!(!c.contains('=') && !c.contains('+') && !c.contains('/'));
+    assert_ne!(pkce_challenge("another-verifier"), c);
+}
