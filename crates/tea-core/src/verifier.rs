@@ -5,12 +5,13 @@
 //! the harness-generated verify summaries, and returns a structured verdict.
 //! The kernel refuses to finish while the verifier rejects.
 
+use crate::trace::{CallRole, TraceResponse, TraceSource, TraceTarget};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
-use tea_protocol::Message;
+use tea_protocol::{FinishReason, Message, Usage};
 use tokio_util::sync::CancellationToken;
 
 pub const VERIFIER_SYSTEM_PROMPT: &str = "You are an independent verifier. You did not write the code and you must not trust the author's claims. \
@@ -60,11 +61,19 @@ pub fn parse_verdict(text: &str) -> Result<VerifyVerdict, String> {
 pub struct ProviderVerifier {
     provider: Arc<dyn Provider>,
     model: String,
+    trace: Option<TraceTarget>,
 }
 
 impl ProviderVerifier {
     pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
-        Self { provider, model: model.into() }
+        Self { provider, model: model.into(), trace: None }
+    }
+
+    /// Record every verifier model call into `target` with role
+    /// [`CallRole::Verifier`].
+    pub fn with_trace(mut self, target: TraceTarget) -> Self {
+        self.trace = Some(target);
+        self
     }
 }
 
@@ -85,21 +94,44 @@ impl Verifier for ProviderVerifier {
             temperature: Some(0.0),
             reasoning_effort: None,
         };
-        let mut stream = match self.provider.stream(req, CancellationToken::new()).await {
+        let mut stream = match self.provider.stream(req.clone(), CancellationToken::new()).await {
             Ok(s) => s,
             Err(e) => {
                 return VerifyVerdict::rejected(vec![format!("verifier model call failed: {e}")]);
             }
         };
         let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut reasoning_signature: Option<String> = None;
+        let mut usage: Option<Usage> = None;
+        let mut finish_reason: Option<FinishReason> = None;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
+                Ok(StreamEvent::ReasoningDelta { text: t }) => reasoning.push_str(&t),
+                Ok(StreamEvent::ReasoningSignature { signature }) => match &mut reasoning_signature {
+                    Some(sig) => sig.push_str(&signature),
+                    None => reasoning_signature = Some(signature),
+                },
+                Ok(StreamEvent::Usage { usage: u }) => usage = Some(u),
+                Ok(StreamEvent::Finish { reason, .. }) => finish_reason = Some(reason),
                 Ok(_) => {}
                 Err(e) => {
                     return VerifyVerdict::rejected(vec![format!("verifier stream failed: {e}")]);
                 }
             }
+        }
+        if let Some(target) = &self.trace {
+            let response = TraceResponse {
+                text: text.clone(),
+                reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+                reasoning_signature,
+                tool_calls: Vec::new(),
+                finish_reason: finish_reason.map(crate::trace::finish_reason_key),
+                usage: usage.as_ref().map(crate::trace::usage_view),
+                tool_results: Vec::new(),
+            };
+            crate::trace::record_if_enabled(Some(target), TraceSource::Tea, CallRole::Verifier, None, Some(task), &req, &response);
         }
         match parse_verdict(&text) {
             Ok(v) => v,

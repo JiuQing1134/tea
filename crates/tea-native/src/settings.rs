@@ -219,6 +219,15 @@ pub struct UiSettings {
     pub debug_stop_on_entry: bool,
     pub debug_bps: Vec<DebugBp>,
     pub debug_watch: Vec<String>,
+    /// Capture Claude Code / Codex model traffic through Tea's loopback proxy for
+    /// Agent Trace (default on; old settings files without the key load as `true`).
+    /// Toggled through `NativeApp::set_agent_trace_capture`.
+    #[serde(default = "default_agent_trace_capture")]
+    pub agent_trace_capture: bool,
+}
+
+fn default_agent_trace_capture() -> bool {
+    true
 }
 
 impl Default for UiSettings {
@@ -264,6 +273,7 @@ impl Default for UiSettings {
             debug_stop_on_entry: false,
             debug_bps: Vec::new(),
             debug_watch: Vec::new(),
+            agent_trace_capture: true,
         }
     }
 }
@@ -516,6 +526,24 @@ mod tests {
         assert_eq!(UiSettings::load(&d), s);
         std::fs::write(settings_path(&d), "{broken").unwrap();
         assert_eq!(UiSettings::load(&d), UiSettings::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn agent_trace_capture_defaults_to_true_and_round_trips_false() {
+        assert!(UiSettings::default().agent_trace_capture, "capture is on by default");
+        let d = tmp("agent_trace_capture");
+        std::fs::create_dir_all(&d).unwrap();
+        // Old settings files without the key load as enabled.
+        std::fs::write(settings_path(&d), r#"{"theme":"light"}"#).unwrap();
+        let s = UiSettings::load(&d);
+        assert!(s.agent_trace_capture);
+        // The user can disable it; the choice round-trips through ui_config.json.
+        let mut s = s;
+        s.agent_trace_capture = false;
+        s.save(&d).unwrap();
+        assert!(std::fs::read_to_string(settings_path(&d)).unwrap().contains("\"agent_trace_capture\": false"));
+        assert!(!UiSettings::load(&d).agent_trace_capture);
         let _ = std::fs::remove_dir_all(&d);
     }
 

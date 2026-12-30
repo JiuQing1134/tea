@@ -26,6 +26,7 @@ mod sound;
 mod state;
 mod syntax;
 mod theme;
+mod trace_service;
 mod ui;
 #[cfg(test)]
 mod ui_tests;

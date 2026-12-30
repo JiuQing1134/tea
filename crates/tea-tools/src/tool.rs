@@ -70,6 +70,13 @@ pub struct ToolCtx {
     /// Optional Tea home directory override used to locate the Team board
     /// (`None` uses the user's Tea config dir at call time).
     pub team_home: Option<PathBuf>,
+    /// Owning session's trace directory (`<session dir>`, where `trace.jsonl`
+    /// lives). Filled by the kernel on the per-step `ToolCtx` from the
+    /// runner's event log file; `None` when the session log is in-memory.
+    pub trace_dir: Option<PathBuf>,
+    /// Owning session's id, used with `trace_dir` so delegated subagents
+    /// record their model calls into the parent session's trace.
+    pub session_id: String,
 }
 
 impl ToolCtx {
@@ -94,6 +101,8 @@ impl ToolCtx {
             cua_config_dir: None,
             team_member: None,
             team_home: None,
+            trace_dir: None,
+            session_id: String::new(),
         }
     }
 

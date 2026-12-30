@@ -1,0 +1,12 @@
+[package]
+name = "tea-trace"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# Content-addressed hash verification used to reconstruct Claude Code
+# `api-request-blob` messages that the transcript only references by hash.
+sha2.workspace = true

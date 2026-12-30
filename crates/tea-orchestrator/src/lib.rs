@@ -34,7 +34,7 @@ use tea_llm::provider::Provider;
 use tea_policy::{PolicyEngine, PolicyMode, Rule};
 use tea_protocol::{Event, EventLog};
 use tea_tools::tool::{ToolCtx, ToolRegistry};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 /// Default number of tasks allowed to execute concurrently.
@@ -90,6 +90,47 @@ impl TaskStatus {
     }
     pub fn is_terminal(self) -> bool {
         matches!(self, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled)
+    }
+
+    /// Single transition table for the task lifecycle. Control operations
+    /// validate against it before acting: `pause` needs `-> Paused`, `resume`
+    /// needs `-> Queued` (from `Paused`), `cancel` needs `-> Cancelled`
+    /// (any non-terminal state), and a worker claim needs `Queued -> Running`.
+    /// `Cancelled` never moves again. `Done` and `Failed` only move via the
+    /// explicit user-initiated follow-up re-open (`-> Queued`, see
+    /// [`Orchestrator::follow_up`]); `steer`/`pause`/`resume`/`cancel` still
+    /// reject them.
+    ///
+    /// `Paused -> Done/Failed` and `Queued -> Done/Failed` cover a pause or
+    /// resume that raced with a turn which had already finished on its own:
+    /// the worker still settles the real outcome instead of leaving a paused
+    /// shell with nothing left to run.
+    pub fn can_transition(self, to: TaskStatus) -> bool {
+        use TaskStatus::*;
+        matches!(
+            (self, to),
+            (Queued, Running)
+                | (Queued, Paused)
+                | (Queued, Done)
+                | (Queued, Failed)
+                | (Queued, Cancelled)
+                | (Running, WaitingApproval)
+                | (Running, Paused)
+                | (Running, Done)
+                | (Running, Failed)
+                | (Running, Cancelled)
+                | (WaitingApproval, Running)
+                | (WaitingApproval, Paused)
+                | (WaitingApproval, Done)
+                | (WaitingApproval, Failed)
+                | (WaitingApproval, Cancelled)
+                | (Paused, Queued)
+                | (Paused, Done)
+                | (Paused, Failed)
+                | (Paused, Cancelled)
+                | (Done, Queued)
+                | (Failed, Queued)
+        )
     }
 }
 
@@ -163,6 +204,12 @@ pub struct Task {
     /// task finishes; removed by `cleanup`).
     #[serde(default)]
     pub worktree: Option<TaskWorktree>,
+    /// Inputs accepted for the task that have not completed yet: the
+    /// interrupted turn's input plus any queued steers preserved when the task
+    /// was paused. The next worker claim after [`Orchestrator::resume`] drains
+    /// these and runs them in order on the same session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -320,7 +367,17 @@ struct Inner {
     events: broadcast::Sender<OrchestratorEvent>,
     sem: Arc<Semaphore>,
     max_concurrent: usize,
+    /// Serializes task lifecycle transitions (claim/spawn, steer, pause,
+    /// resume, cancel, shutdown and worker finalization) so the persisted
+    /// status, the handle map and queued steer text never disagree.
+    control: Mutex<()>,
     handles: Mutex<HashMap<String, Arc<TaskHandle>>>,
+    /// Signalled when a worker releases its handle; `resume` waits on it when
+    /// a paused task's worker is still unwinding before claiming a new one.
+    handle_exit: Notify,
+    /// Runtime captured at construction so sync callers on non-runtime threads
+    /// can still spawn workers.
+    rt: Option<tokio::runtime::Handle>,
     /// Workspace layout convention (resolved once from the workspace; tasks in
     /// isolated worktrees build their own rules per worktree path).
     layout: Arc<tea_layout::LayoutRules>,
@@ -351,7 +408,10 @@ impl Orchestrator {
                 events,
                 sem: Arc::new(Semaphore::new(max_concurrent)),
                 max_concurrent,
+                control: Mutex::new(()),
                 handles: Mutex::new(HashMap::new()),
+                handle_exit: Notify::new(),
+                rt: tokio::runtime::Handle::try_current().ok(),
                 layout,
             }),
         }
@@ -467,8 +527,9 @@ impl Orchestrator {
 
     /// Dispatch a new task. Without `item_id`, uses the existing item titled
     /// `item_title` (created if missing) or the `"Inbox"` item (created on
-    /// demand). Runs asynchronously; the task starts `queued` and becomes
-    /// `running` once a concurrency slot is free.
+    /// demand). Runs asynchronously: the new record is created `queued`, then
+    /// atomically claimed (`queued -> running`) for its worker before this
+    /// returns. The returned snapshot is the pre-claim record (`queued`).
     pub fn dispatch(&self, item_id: Option<&str>, item_title: Option<&str>, prompt: &str, title: Option<&str>) -> Result<Task, String> {
         self.dispatch_with_isolation(item_id, item_title, prompt, title, None)
     }
@@ -486,7 +547,9 @@ impl Orchestrator {
         isolate: Option<bool>,
     ) -> Result<Task, String> {
         let task = self.create_task_record(item_id, item_title, prompt, title, isolate)?;
-        self.inner.spawn_worker(task.id.clone(), task.prompt.clone(), false);
+        // Atomically claim the queued record and start exactly one worker; a
+        // concurrent claim (double dispatch / resume_queued race) is refused.
+        self.inner.claim_and_spawn(&task.id, false)?;
         Ok(task)
     }
 
@@ -581,6 +644,7 @@ impl Orchestrator {
             report: None,
             isolate: do_isolate,
             worktree: worktree.clone(),
+            pending_inputs: Vec::new(),
         };
         store.data.tasks.push(task.clone());
         store.save()?;
@@ -608,73 +672,84 @@ impl Orchestrator {
     /// Pick up tasks that were left `queued` (e.g. created by the CLI without
     /// `--wait`) and start their workers; tasks left `running` /
     /// `waiting_approval` by a previous process (no live worker) are marked
-    /// `paused` so they can be resumed with `steer`. Returns the number of
-    /// tasks whose work was started. Call once at RPC/desktop startup.
+    /// `paused` so they can be resumed with [`Orchestrator::resume`]. Each
+    /// queued task is claimed (`queued -> running`) atomically before its
+    /// worker is spawned, so concurrent callers never start two workers.
+    /// Returns the number of tasks whose work was started. Call once at
+    /// RPC/desktop startup.
     pub fn resume_queued(&self) -> usize {
-        let Ok(mut store) = Store::open(&self.inner.workspace) else { return 0 };
-        let mut to_start: Vec<(String, String)> = Vec::new();
-        let mut stale: Vec<Task> = Vec::new();
-        let now = now_unix();
-        for t in store.data.tasks.iter_mut() {
-            match t.status {
-                TaskStatus::Queued => to_start.push((t.id.clone(), t.prompt.clone())),
-                TaskStatus::Running | TaskStatus::WaitingApproval => {
-                    t.status = TaskStatus::Paused;
-                    t.updated_at = now;
-                    stale.push(t.clone());
+        let _control = self.inner.control.lock().unwrap();
+        let live: Vec<String> = self.inner.handles.lock().unwrap().keys().cloned().collect();
+        let (to_start, stale) = {
+            let Ok(mut store) = Store::open(&self.inner.workspace) else { return 0 };
+            let mut to_start: Vec<String> = Vec::new();
+            let mut stale: Vec<Task> = Vec::new();
+            let now = now_unix();
+            for t in store.data.tasks.iter_mut() {
+                let has_live = live.iter().any(|id| id == &t.id);
+                match t.status {
+                    TaskStatus::Queued if !has_live => to_start.push(t.id.clone()),
+                    TaskStatus::Running | TaskStatus::WaitingApproval if !has_live => {
+                        t.status = TaskStatus::Paused;
+                        t.updated_at = now;
+                        stale.push(t.clone());
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        if to_start.is_empty() && stale.is_empty() {
-            return 0;
-        }
-        if let Err(e) = store.save() {
-            eprintln!("orchestrator: {e}");
-            return 0;
-        }
+            if to_start.is_empty() && stale.is_empty() {
+                return 0;
+            }
+            if let Err(e) = store.save() {
+                eprintln!("orchestrator: {e}");
+                return 0;
+            }
+            (to_start, stale)
+        };
         for t in stale {
             self.inner.emit_task(&t);
         }
-        let n = to_start.len();
-        for (task_id, prompt) in to_start {
-            // Avoid double-starting a task this process already has a handle for.
-            if self.inner.handles.lock().unwrap().contains_key(&task_id) {
-                continue;
+        let mut started = 0;
+        for task_id in to_start {
+            if self.inner.claim_and_spawn_locked(&task_id, false).is_ok() {
+                started += 1;
             }
-            self.inner.spawn_worker(task_id, prompt, false);
         }
-        n
+        started
     }
 
-    /// Cancel a task (token + persisted `cancelled`). Terminal tasks are
-    /// returned unchanged.
+    /// Cancel a task (token + persisted `cancelled`). Terminal tasks
+    /// (`done`/`failed`/`cancelled`) reject the transition with an error.
     pub fn cancel(&self, task_id: &str) -> Result<Task, String> {
+        let _control = self.inner.control.lock().unwrap();
         let task = self.get_task(task_id)?;
-        let handle = self.inner.handles.lock().unwrap().get(task_id).cloned();
-        if task.status.is_terminal() && handle.is_none() {
-            return Ok(task);
+        if !task.status.can_transition(TaskStatus::Cancelled) {
+            return Err(format!("task {} is {} and cannot be cancelled", task.id, task.status.as_str()));
         }
+        let handle = self.inner.handles.lock().unwrap().get(task_id).cloned();
         if let Some(h) = &handle {
             h.paused.store(false, Ordering::SeqCst);
             h.cancel.cancel();
         }
         let now = now_unix();
         let updated = self.inner.update_task(task_id, |t| {
-            if !t.status.is_terminal() {
+            if t.status.can_transition(TaskStatus::Cancelled) {
                 t.status = TaskStatus::Cancelled;
                 t.finished_at = Some(now);
                 t.error = None;
+                t.pending_inputs.clear();
             }
         });
         updated.ok_or_else(|| format!("task not found: {task_id}"))
     }
 
-    /// Pause a task: interrupts the current turn and keeps the task
-    /// resumable via [`Orchestrator::steer`].
+    /// Pause a task: only `queued`/`running`/`waiting_approval` tasks can be
+    /// paused. Interrupts the current turn (if any) and keeps the task
+    /// resumable via [`Orchestrator::resume`], preserving queued steers.
     pub fn pause(&self, task_id: &str) -> Result<Task, String> {
+        let _control = self.inner.control.lock().unwrap();
         let task = self.get_task(task_id)?;
-        if task.status.is_terminal() {
+        if !task.status.can_transition(TaskStatus::Paused) {
             return Err(format!("task {} is {} and cannot be paused", task.id, task.status.as_str()));
         }
         let handle = self.inner.handles.lock().unwrap().get(task_id).cloned();
@@ -683,7 +758,7 @@ impl Orchestrator {
             h.cancel.cancel();
         }
         let updated = self.inner.update_task(task_id, |t| {
-            if !t.status.is_terminal() {
+            if t.status.can_transition(TaskStatus::Paused) {
                 t.status = TaskStatus::Paused;
                 t.finished_at = None;
                 t.error = None;
@@ -692,9 +767,87 @@ impl Orchestrator {
         updated.ok_or_else(|| format!("task not found: {task_id}"))
     }
 
+    /// Resume a paused task (`paused -> queued` only). The next worker claim
+    /// (`queued -> running`) drains the inputs preserved at pause time — the
+    /// interrupted turn's input first, then any queued steers — and runs them
+    /// on the same session. If the paused task's previous worker is still
+    /// unwinding, the claim waits for it to release its handle before spawning,
+    /// so a resume never runs two workers for one task.
+    pub fn resume(&self, task_id: &str) -> Result<Task, String> {
+        let _control = self.inner.control.lock().unwrap();
+        self.resume_locked(task_id)
+    }
+
+    /// [`Orchestrator::resume`] with the control lock already held.
+    fn resume_locked(&self, task_id: &str) -> Result<Task, String> {
+        let task = self.get_task(task_id)?;
+        // `resume` is only legal from `Paused`; `Done`/`Failed` may move to
+        // `Queued` only through the explicit follow-up re-open
+        // (`Orchestrator::follow_up`), never through resume.
+        if task.status != TaskStatus::Paused {
+            return Err(match task.status {
+                TaskStatus::Queued => format!("task {} is already queued", task.id),
+                TaskStatus::Running | TaskStatus::WaitingApproval => format!("task {} is already {}", task.id, task.status.as_str()),
+                TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled => {
+                    format!("task {} already finished ({}) and cannot be resumed", task.id, task.status.as_str())
+                }
+                TaskStatus::Paused => format!("task {} cannot be resumed", task.id),
+            });
+        }
+        let queued = self
+            .inner
+            .update_task(task_id, |t| {
+                if t.status == TaskStatus::Paused {
+                    t.status = TaskStatus::Queued;
+                    t.finished_at = None;
+                    t.error = None;
+                }
+            })
+            .ok_or_else(|| format!("task not found: {task_id}"))?;
+        self.start_queued_locked(task_id, queued).inspect_err(|_| {
+            self.inner.update_task(task_id, |t| {
+                if t.status == TaskStatus::Queued {
+                    t.status = TaskStatus::Paused;
+                }
+            });
+        })
+    }
+
+    /// Claim and spawn a task whose persisted status is already `Queued`
+    /// (with its `pending_inputs` set), or — when the previous worker is
+    /// still unwinding — wait for it to release its handle and then claim.
+    /// The control lock must be held.
+    fn start_queued_locked(&self, task_id: &str, queued: Task) -> Result<Task, String> {
+        let spawning = self.inner.handles.lock().unwrap().contains_key(task_id);
+        if !spawning {
+            // No old worker: claim and spawn right away under this lock.
+            return self.inner.claim_and_spawn_locked(task_id, true);
+        }
+        // The old worker is still unwinding. Wait until it has handed over
+        // its pending inputs and released the handle, then claim.
+        let inner = self.inner.clone();
+        let tid = task_id.to_string();
+        self.inner.spawn_task(async move {
+            loop {
+                let notified = inner.handle_exit.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !inner.handles.lock().unwrap().contains_key(&tid) {
+                    break;
+                }
+                notified.await;
+            }
+            if let Err(e) = inner.claim_and_spawn(&tid, true) {
+                eprintln!("orchestrator: resume {tid}: {e}");
+            }
+        });
+        Ok(queued)
+    }
+
     /// Best-effort cleanup for process shutdown: cancel live workers and mark
-    /// their tasks `paused` (resumable later via `steer`).
+    /// their tasks `paused` (resumable later via [`Orchestrator::resume`]).
     pub fn shutdown(&self) {
+        let _control = self.inner.control.lock().unwrap();
         let handles: Vec<(String, Arc<TaskHandle>)> = self.inner.handles.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (_, h) in &handles {
             h.paused.store(true, Ordering::SeqCst);
@@ -704,7 +857,10 @@ impl Orchestrator {
         let mut changed = Vec::new();
         let now = now_unix();
         for t in store.data.tasks.iter_mut() {
-            if matches!(t.status, TaskStatus::Running | TaskStatus::WaitingApproval | TaskStatus::Queued) && handles.iter().any(|(id, _)| id == &t.id) {
+            if matches!(t.status, TaskStatus::Running | TaskStatus::WaitingApproval | TaskStatus::Queued)
+                && t.status.can_transition(TaskStatus::Paused)
+                && handles.iter().any(|(id, _)| id == &t.id)
+            {
                 t.status = TaskStatus::Paused;
                 t.updated_at = now;
                 changed.push(t.clone());
@@ -720,41 +876,106 @@ impl Orchestrator {
         }
     }
 
-    /// Steer a task with follow-up text:
-    /// - queued/running/waiting approval in this process → queued and run as
-    ///   the next turn of the same session once the current turn ends;
-    /// - paused/done/failed (or queued from another process) → a new turn is
-    ///   started on the same session (history projected from its event log);
-    /// - cancelled → error (cancelled tasks cannot be resumed);
-    /// - running in another process → error.
+    /// Steer a task with follow-up text.
+    ///
+    /// Accepted only while the task is actively `running` or `waiting_approval`
+    /// in this process (a live worker handle whose `active` flag is set). The
+    /// text is appended to the worker's follow-up queue and runs as the next
+    /// turn of the same session once the current turn ends (queued steers are
+    /// preserved across pause/resume).
+    ///
+    /// Errors instead of silently dropping text: `queued` ("not started"),
+    /// `paused` ("resume it before steering"), `done`/`failed`/`cancelled`
+    /// ("already finished"), a task running in another process, or a worker
+    /// that is stopping.
     pub fn steer(&self, task_id: &str, text: &str) -> Result<Task, String> {
+        let _control = self.inner.control.lock().unwrap();
+        self.steer_locked(task_id, text)
+    }
+
+    /// [`Orchestrator::steer`] with the control lock already held.
+    fn steer_locked(&self, task_id: &str, text: &str) -> Result<Task, String> {
         let text = text.trim().to_string();
         if text.is_empty() {
             return Err("steer text must not be empty".into());
         }
         let task = self.get_task(task_id)?;
-        let handle = self.inner.handles.lock().unwrap().get(task_id).cloned();
-        if let Some(h) = handle {
-            if h.active.load(Ordering::SeqCst) || matches!(task.status, TaskStatus::Queued | TaskStatus::Running | TaskStatus::WaitingApproval) {
-                h.steers.lock().unwrap().push_back(text);
-                return Ok(self.get_task(task_id).unwrap_or(task));
+        match task.status {
+            TaskStatus::Queued => return Err("task has not started yet; wait until it is running before steering".into()),
+            TaskStatus::Paused => return Err("task is paused; resume it before steering".into()),
+            TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled => {
+                return Err(format!("task already finished ({}); it cannot be steered", task.status.as_str()));
             }
+            TaskStatus::Running | TaskStatus::WaitingApproval => {}
         }
+        let handle = self.inner.handles.lock().unwrap().get(task_id).cloned();
+        let Some(handle) = handle else {
+            return Err("task is running in another process; use desktop/RPC to steer it".into());
+        };
+        if handle.cancel.is_cancelled() || handle.paused.load(Ordering::SeqCst) {
+            return Err("task is stopping; wait for it to pause or finish before steering".into());
+        }
+        if !handle.active.load(Ordering::SeqCst) {
+            return Err("task has not started yet; wait until it is running before steering".into());
+        }
+        handle.steers.lock().unwrap().push_back(text);
+        Ok(self.get_task(task_id).unwrap_or(task))
+    }
+
+    /// Give a task follow-up input when it is not actively running.
+    ///
+    /// [`Orchestrator::steer`] is strict: it only accepts text while a live
+    /// worker is running the task and errors otherwise. `follow_up` is the
+    /// explicit "run another turn on this task's session" operation for a
+    /// stopped task:
+    /// - `paused`: the text is queued behind any inputs preserved by the pause
+    ///   and the task is resumed (`paused -> queued`), like
+    ///   [`Orchestrator::resume`];
+    /// - `done` / `failed`: the task is re-opened (`-> queued`, the only way a
+    ///   terminal task moves again) with the text as its next input. `steps`
+    ///   and the session id carry over, so the follow-up runs as a new turn on
+    ///   the same session;
+    /// - `running` / `waiting_approval`: same as [`Orchestrator::steer`]
+    ///   (accepted only with a live worker in this process);
+    /// - `queued`, `cancelled`, or a task running in another process: `Err`.
+    pub fn follow_up(&self, task_id: &str, text: &str) -> Result<Task, String> {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err("follow-up text must not be empty".into());
+        }
+        let _control = self.inner.control.lock().unwrap();
+        let task = self.get_task(task_id)?;
         match task.status {
             TaskStatus::Cancelled => return Err("cancelled task cannot be resumed".into()),
-            TaskStatus::Running | TaskStatus::WaitingApproval => {
-                return Err("task is running in another process; use desktop/RPC to steer it".into());
-            }
-            _ => {}
+            TaskStatus::Queued => return Err("task has not started yet; wait until it is running before steering".into()),
+            TaskStatus::Running | TaskStatus::WaitingApproval => return self.steer_locked(task_id, &text),
+            TaskStatus::Paused | TaskStatus::Done | TaskStatus::Failed => {}
         }
-        // Resume on the same session (new turn).
-        let _ = self.inner.update_task(task_id, |t| {
-            t.status = TaskStatus::Queued;
-            t.error = None;
-            t.finished_at = None;
-        });
-        self.inner.spawn_worker(task_id.to_string(), text, true);
-        self.get_task(task_id)
+        let previous = task.status;
+        let queued = self
+            .inner
+            .update_task(task_id, |t| {
+                if t.status == previous && t.status.can_transition(TaskStatus::Queued) {
+                    t.status = TaskStatus::Queued;
+                    t.finished_at = None;
+                    t.error = None;
+                    t.pending_inputs.push(text.clone());
+                }
+            })
+            .ok_or_else(|| format!("task not found: {task_id}"))?;
+        if queued.status != TaskStatus::Queued || queued.pending_inputs.last().map(String::as_str) != Some(text.as_str()) {
+            return Err(format!("task {} changed state; follow-up was not queued", queued.id));
+        }
+        self.start_queued_locked(task_id, queued).inspect_err(|_| {
+            self.inner.update_task(task_id, |t| {
+                if t.status == TaskStatus::Queued {
+                    t.status = previous;
+                    if t.pending_inputs.last().map(String::as_str) == Some(text.as_str()) {
+                        t.pending_inputs.pop();
+                    }
+                }
+            });
+        })
     }
 
     /// Remove the git worktree created for an isolated task and optionally
@@ -1072,20 +1293,18 @@ struct TaskApprover {
 #[async_trait]
 impl ApprovalHandler for TaskApprover {
     async fn approve(&self, req: ApprovalRequest) -> ApprovalDecision {
-        if !self.handle.cancel.is_cancelled() {
-            self.inner.update_task(&self.task_id, |t| {
-                if t.status == TaskStatus::Running {
-                    t.status = TaskStatus::WaitingApproval;
-                }
-            });
-        }
-        let dec = self.inner.approver.approve_task(&self.task_id, req).await;
         if !self.handle.cancel.is_cancelled() && !self.handle.paused.load(Ordering::SeqCst) {
-            self.inner.update_task(&self.task_id, |t| {
-                if t.status == TaskStatus::WaitingApproval {
-                    t.status = TaskStatus::Running;
-                }
-            });
+            self.inner.set_status(&self.task_id, TaskStatus::WaitingApproval);
+        }
+        // Stop waiting promptly when the task is paused or cancelled; dropping
+        // the approver future also clears its pending request (RAII guard).
+        let dec = tokio::select! {
+            biased;
+            _ = self.handle.cancel.cancelled() => ApprovalDecision::Deny { feedback: Some("task was paused or cancelled while waiting for approval".into()) },
+            dec = self.inner.approver.approve_task(&self.task_id, req) => dec,
+        };
+        if !self.handle.cancel.is_cancelled() && !self.handle.paused.load(Ordering::SeqCst) {
+            self.inner.set_status(&self.task_id, TaskStatus::Running);
         }
         dec
     }
@@ -1098,6 +1317,27 @@ impl Inner {
 
     fn emit_task(&self, task: &Task) {
         let _ = self.events.send(OrchestratorEvent::TaskUpdate { task: Box::new(task.clone()) });
+    }
+
+    /// Spawn a background task on the runtime captured at construction (or the
+    /// ambient one when the orchestrator was created outside a runtime).
+    fn spawn_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        match &self.rt {
+            Some(rt) => {
+                rt.spawn(fut);
+            }
+            None => {
+                tokio::spawn(fut);
+            }
+        }
+    }
+
+    /// Current persisted snapshot of one task.
+    fn task_snapshot(&self, task_id: &str) -> Option<Task> {
+        Store::open(&self.workspace).ok()?.data.tasks.into_iter().find(|t| t.id == task_id)
     }
 
     /// Re-read the store, mutate one task in place, persist and emit
@@ -1121,72 +1361,261 @@ impl Inner {
         Some(out)
     }
 
-    fn spawn_worker(self: &Arc<Self>, task_id: String, text: String, resume: bool) {
-        let handle = Arc::new(TaskHandle::new());
-        self.handles.lock().unwrap().insert(task_id.clone(), handle.clone());
-        let inner = self.clone();
-        tokio::spawn(async move {
-            inner.worker_loop(task_id, text, resume, handle).await;
-        });
+    /// Apply one FSM-checked status transition (`to` must be legal from the
+    /// current state, see [`TaskStatus::can_transition`]); refused transitions
+    /// leave the task untouched.
+    fn set_status(&self, task_id: &str, to: TaskStatus) -> Option<Task> {
+        let _control = self.control.lock().unwrap();
+        self.update_task(task_id, |t| {
+            if t.status.can_transition(to) {
+                t.status = to;
+            }
+        })
     }
 
-    fn cleanup_handle(&self, task_id: &str, handle: &Arc<TaskHandle>) {
+    /// Atomically claim a `queued` task and spawn its worker (`queued ->
+    /// running`). Refuses when the task already has a live handle or is not
+    /// queued, so two callers can never start two workers for one task.
+    fn claim_and_spawn(self: &Arc<Self>, task_id: &str, resume: bool) -> Result<Task, String> {
+        let _control = self.control.lock().unwrap();
+        self.claim_and_spawn_locked(task_id, resume)
+    }
+
+    /// [`Inner::claim_and_spawn`] with the control lock already held.
+    fn claim_and_spawn_locked(self: &Arc<Self>, task_id: &str, resume: bool) -> Result<Task, String> {
+        if self.handles.lock().unwrap().contains_key(task_id) {
+            return Err(format!("task {task_id} already has a live worker"));
+        }
+        let mut store = Store::open(&self.workspace)?;
+        let idx = store.data.tasks.iter().position(|t| t.id == task_id).ok_or_else(|| format!("task not found: {task_id}"))?;
+        let task = &mut store.data.tasks[idx];
+        if task.status != TaskStatus::Queued || !task.status.can_transition(TaskStatus::Running) {
+            return Err(format!("task {task_id} is {} and cannot be started", task.status.as_str()));
+        }
+        task.status = TaskStatus::Running;
+        task.error = None;
+        task.finished_at = None;
+        task.updated_at = now_unix();
+        let pending: Vec<String> = std::mem::take(&mut task.pending_inputs);
+        let resumed = resume || !pending.is_empty();
+        let inputs: VecDeque<String> = if pending.is_empty() { VecDeque::from([task.prompt.clone()]) } else { pending.into() };
+        let snapshot = task.clone();
+        let handle = Arc::new(TaskHandle::new());
+        store.save()?;
+        drop(store);
+        self.handles.lock().unwrap().insert(task_id.to_string(), handle.clone());
+        self.emit_task(&snapshot);
+        let inner = self.clone();
+        let tid = task_id.to_string();
+        self.spawn_task(async move {
+            inner.worker_loop(tid, inputs, resumed, handle).await;
+        });
+        Ok(snapshot)
+    }
+
+    /// Release a worker's handle (clear `active`, remove the map entry) and
+    /// wake any `resume` waiter. Callers must hold the control lock.
+    fn cleanup_handle_locked(&self, task_id: &str, handle: &Arc<TaskHandle>) {
         handle.active.store(false, Ordering::SeqCst);
-        let mut g = self.handles.lock().unwrap();
-        if let Some(existing) = g.get(task_id) {
-            if Arc::ptr_eq(existing, handle) {
-                g.remove(task_id);
+        {
+            let mut g = self.handles.lock().unwrap();
+            if let Some(existing) = g.get(task_id) {
+                if Arc::ptr_eq(existing, handle) {
+                    g.remove(task_id);
+                }
+            }
+        }
+        self.handle_exit.notify_waiters();
+    }
+
+    /// Worker exit for the semaphore-closed / vanished-task paths: just release
+    /// the handle.
+    fn release_worker(&self, task_id: &str, handle: &Arc<TaskHandle>) {
+        let _control = self.control.lock().unwrap();
+        self.cleanup_handle_locked(task_id, handle);
+    }
+
+    /// Stop a worker whose turn was interrupted (`Cancelled` outcome or a
+    /// cancel observed before starting). Under the control lock:
+    /// - paused: keep/restore `Paused` (or leave `Queued` when `resume` already
+    ///   raced in) and preserve the interrupted input plus remaining queued
+    ///   steers in `Task.pending_inputs` so nothing is lost;
+    /// - cancelled: clear pending inputs and settle `Cancelled`.
+    ///
+    /// Always releases the handle so a pending resume can claim the task.
+    fn stop_worker(&self, task_id: &str, handle: &Arc<TaskHandle>, interrupted: Option<String>, pending: &mut VecDeque<String>) {
+        let _control = self.control.lock().unwrap();
+        let paused = handle.paused.load(Ordering::SeqCst);
+        let mut replay: Vec<String> = Vec::new();
+        if let Some(text) = interrupted {
+            replay.push(text);
+        }
+        replay.extend(pending.drain(..));
+        replay.extend(handle.steers.lock().unwrap().drain(..));
+        if paused {
+            self.update_task(task_id, |t| {
+                // `resume` may have already flipped Paused -> Queued while this
+                // worker was stopping: keep Queued so its pending claim starts
+                // the replacement worker with the inputs handed over below.
+                if t.status != TaskStatus::Queued && t.status.can_transition(TaskStatus::Paused) {
+                    t.status = TaskStatus::Paused;
+                    t.finished_at = None;
+                    t.error = None;
+                }
+                if !t.status.is_terminal() && !replay.is_empty() {
+                    let mut merged = replay;
+                    merged.extend(std::mem::take(&mut t.pending_inputs));
+                    t.pending_inputs = merged;
+                }
+            });
+        } else {
+            self.update_task(task_id, |t| {
+                t.pending_inputs.clear();
+                if t.status.can_transition(TaskStatus::Cancelled) {
+                    t.status = TaskStatus::Cancelled;
+                    t.finished_at = Some(now_unix());
+                    t.error = None;
+                }
+            });
+        }
+        self.cleanup_handle_locked(task_id, handle);
+    }
+
+    /// Settle a cleanly `Finished` turn. Returns the next input to run (queued
+    /// steers on the live handle or preserved pending inputs) or `None` when
+    /// the task settled (done / paused / cancelled) and the worker should exit.
+    fn finish_turn(&self, task_id: &str, handle: &Arc<TaskHandle>, pending: &mut VecDeque<String>) -> Option<String> {
+        let _control = self.control.lock().unwrap();
+        let now = now_unix();
+        if handle.paused.load(Ordering::SeqCst) {
+            let mut rest: Vec<String> = pending.drain(..).collect();
+            rest.extend(handle.steers.lock().unwrap().drain(..));
+            self.update_task(task_id, |t| {
+                if t.status.is_terminal() {
+                    return;
+                }
+                if rest.is_empty() {
+                    // The turn finished before the pause took effect (or resume
+                    // raced in while finishing) and nothing else is queued:
+                    // settle to Done instead of leaving an unresumable shell.
+                    if t.status == TaskStatus::Queued || t.status.can_transition(TaskStatus::Done) {
+                        t.status = TaskStatus::Done;
+                        t.error = None;
+                        t.finished_at = Some(now);
+                        if let Some(st) = t.started_at {
+                            t.duration_ms = Some(now.saturating_sub(st).saturating_mul(1000));
+                        }
+                    }
+                    t.pending_inputs.clear();
+                    return;
+                }
+                if t.status != TaskStatus::Queued && t.status.can_transition(TaskStatus::Paused) {
+                    t.status = TaskStatus::Paused;
+                    t.finished_at = None;
+                    t.error = None;
+                }
+                let mut merged = rest;
+                merged.extend(std::mem::take(&mut t.pending_inputs));
+                t.pending_inputs = merged;
+            });
+            return None;
+        }
+        // Not paused: a cancel that raced with the finish wins; don't run more.
+        match self.task_snapshot(task_id).map(|t| t.status) {
+            Some(TaskStatus::Running) | Some(TaskStatus::WaitingApproval) => {}
+            _ => return None,
+        }
+        let next = pending.pop_front().or_else(|| handle.steers.lock().unwrap().pop_front());
+        match next {
+            Some(text) => {
+                self.update_task(task_id, |t| {
+                    if t.status == TaskStatus::Running || t.status == TaskStatus::WaitingApproval {
+                        t.status = TaskStatus::Running;
+                        t.finished_at = None;
+                        t.error = None;
+                    }
+                });
+                Some(text)
+            }
+            None => {
+                self.update_task(task_id, |t| {
+                    if t.status.can_transition(TaskStatus::Done) {
+                        t.status = TaskStatus::Done;
+                        t.error = None;
+                        t.finished_at = Some(now);
+                        if let Some(st) = t.started_at {
+                            t.duration_ms = Some(now.saturating_sub(st).saturating_mul(1000));
+                        }
+                    }
+                    t.pending_inputs.clear();
+                });
+                None
             }
         }
     }
 
-    fn finish_cancelled(&self, task_id: &str, handle: &Arc<TaskHandle>) {
-        let paused = handle.paused.load(Ordering::SeqCst);
+    /// Settle a turn that did not finish cleanly (`Error`/`MaxSteps`). A
+    /// cancelled task stays cancelled; otherwise the failure is terminal.
+    fn finish_failed_turn(&self, task_id: &str, error_msg: Option<String>) {
+        let _control = self.control.lock().unwrap();
+        let now = now_unix();
         self.update_task(task_id, |t| {
-            if t.status.is_terminal() || t.status == TaskStatus::Paused {
-                return;
+            t.pending_inputs.clear();
+            if t.status.can_transition(TaskStatus::Failed) {
+                t.status = TaskStatus::Failed;
+                t.error = error_msg.clone();
+                t.finished_at = Some(now);
+                if let Some(st) = t.started_at {
+                    t.duration_ms = Some(now.saturating_sub(st).saturating_mul(1000));
+                }
             }
-            if paused {
-                t.status = TaskStatus::Paused;
-                t.finished_at = None;
-            } else {
-                t.status = TaskStatus::Cancelled;
-                t.finished_at = Some(now_unix());
-            }
-            t.error = None;
         });
     }
 
-    async fn worker_loop(self: Arc<Self>, task_id: String, text: String, resume: bool, handle: Arc<TaskHandle>) {
-        // Wait for a concurrency slot, unless cancelled/paused while queued.
+    async fn worker_loop(self: Arc<Self>, task_id: String, mut pending: VecDeque<String>, resume: bool, handle: Arc<TaskHandle>) {
+        // Wait for a concurrency slot, unless cancelled/paused before starting.
         let permit = tokio::select! {
             biased;
             _ = handle.cancel.cancelled() => {
-                self.finish_cancelled(&task_id, &handle);
-                self.cleanup_handle(&task_id, &handle);
+                self.stop_worker(&task_id, &handle, None, &mut pending);
                 return;
             }
             p = self.sem.clone().acquire_owned() => match p {
                 Ok(p) => p,
                 Err(_) => {
-                    self.cleanup_handle(&task_id, &handle);
+                    self.release_worker(&task_id, &handle);
                     return;
                 }
             },
         };
         handle.active.store(true, Ordering::SeqCst);
-        let task_snapshot = match Store::open(&self.workspace).ok().and_then(|s| s.data.tasks.into_iter().find(|t| t.id == task_id)) {
-            Some(t) => t,
-            None => {
-                self.cleanup_handle(&task_id, &handle);
-                return;
+        // Re-check under the control lock: the task may have been paused or
+        // cancelled between the claim and acquiring a slot.
+        let ready = {
+            let _control = self.control.lock().unwrap();
+            match self.task_snapshot(&task_id) {
+                Some(t) if t.status == TaskStatus::Running && !handle.cancel.is_cancelled() => {
+                    if t.started_at.is_none() {
+                        let started = now_unix();
+                        self.update_task(&task_id, |t| {
+                            if t.status == TaskStatus::Running && t.started_at.is_none() {
+                                t.started_at = Some(started);
+                            }
+                        });
+                    }
+                    true
+                }
+                _ => false,
             }
         };
-        // Cancelled while acquiring the slot (cancel already marked it).
-        if handle.cancel.is_cancelled() && task_snapshot.status == TaskStatus::Cancelled {
-            self.cleanup_handle(&task_id, &handle);
+        if !ready {
+            self.stop_worker(&task_id, &handle, None, &mut pending);
             return;
         }
+        let Some(task_snapshot) = self.task_snapshot(&task_id) else {
+            self.stop_worker(&task_id, &handle, None, &mut pending);
+            return;
+        };
         // Isolated tasks run with their worktree as the working directory and
         // a policy engine rooted there; everything else uses the main workspace.
         let task_cwd = task_snapshot.worktree.as_ref().map(|w| PathBuf::from(&w.path)).unwrap_or_else(|| self.workspace.clone());
@@ -1220,25 +1649,12 @@ impl Inner {
             l
         };
         let log = Arc::new(Mutex::new(log));
-        let started = now_unix();
         let model = task_snapshot.model.clone();
-        self.update_task(&task_id, |t| {
-            if !t.status.is_terminal() && t.status != TaskStatus::Paused {
-                t.status = TaskStatus::Running;
-            }
-            if t.started_at.is_none() {
-                t.started_at = Some(started);
-            }
-            t.finished_at = None;
-        });
-
-        let mut pending_text = Some(text);
         let mut first_turn = true;
-        while let Some(input) = pending_text.take() {
+        let mut current = pending.pop_front();
+        while let Some(input) = current.take() {
             if handle.cancel.is_cancelled() {
-                self.finish_cancelled(&task_id, &handle);
-                self.cleanup_handle(&task_id, &handle);
-                drop(permit);
+                self.stop_worker(&task_id, &handle, Some(input), &mut pending);
                 return;
             }
             let mut ctx = ToolCtx::new(&task_cwd, self.workspace.join(".tea/artifacts"));
@@ -1263,7 +1679,11 @@ impl Inner {
                 runner = runner.with_hooks(h.clone());
             }
             if let Some(vm) = &self.verifier_model {
-                runner = runner.with_verifier(Arc::new(ProviderVerifier::new(self.provider.clone(), vm.clone())));
+                let mut verifier = ProviderVerifier::new(self.provider.clone(), vm.clone());
+                if let Some(target) = tea_core::trace::TraceTarget::from_event_log(&log.lock().unwrap()) {
+                    verifier = verifier.with_trace(target);
+                }
+                runner = runner.with_verifier(Arc::new(verifier));
             }
             let history = if first_turn && !resume {
                 Vec::new()
@@ -1281,8 +1701,8 @@ impl Inner {
             let totals = totals_from(&events_snapshot);
             if matches!(outcome, RunOutcome::Cancelled) {
                 self.update_task(&task_id, |t| apply_totals(t, &totals));
-                self.finish_cancelled(&task_id, &handle);
-                break;
+                self.stop_worker(&task_id, &handle, Some(input), &mut pending);
+                return;
             }
             let report = build_report(&events_snapshot, &outcome);
             let finished = matches!(outcome, RunOutcome::Finished { .. });
@@ -1300,43 +1720,15 @@ impl Inner {
                 t.report = Some(report.clone());
             });
             if !finished {
-                let now = now_unix();
-                self.update_task(&task_id, |t| {
-                    t.status = TaskStatus::Failed;
-                    t.error = error_msg.clone();
-                    t.finished_at = Some(now);
-                    if let Some(st) = t.started_at {
-                        t.duration_ms = Some(now.saturating_sub(st).saturating_mul(1000));
-                    }
-                });
+                self.finish_failed_turn(&task_id, error_msg);
                 break;
             }
             // Turn finished cleanly: run queued steers as follow-up turns on
-            // the same session, otherwise mark done.
-            let next = { handle.steers.lock().unwrap().pop_front() };
-            match next {
-                Some(next_text) => {
-                    self.update_task(&task_id, |t| {
-                        t.status = TaskStatus::Running;
-                        t.finished_at = None;
-                        t.error = None;
-                    });
-                    pending_text = Some(next_text);
-                }
-                None => {
-                    let now = now_unix();
-                    self.update_task(&task_id, |t| {
-                        t.status = TaskStatus::Done;
-                        t.error = None;
-                        t.finished_at = Some(now);
-                        if let Some(st) = t.started_at {
-                            t.duration_ms = Some(now.saturating_sub(st).saturating_mul(1000));
-                        }
-                    });
-                }
-            }
+            // the same session, otherwise mark done (pause/cancel races are
+            // settled under the control lock).
+            current = self.finish_turn(&task_id, &handle, &mut pending);
         }
-        self.cleanup_handle(&task_id, &handle);
+        self.release_worker(&task_id, &handle);
         drop(permit);
     }
 }
@@ -1346,6 +1738,7 @@ mod tests {
     use super::*;
     use futures_util::stream;
     use serde_json::Value;
+    use std::sync::atomic::AtomicU32;
     use std::time::Duration;
     use tea_llm::mock::MockProvider;
     use tea_llm::provider::{EventStream, LlmError, ModelRequest, StreamEvent};
@@ -1618,6 +2011,28 @@ mod tests {
         }
     }
 
+    /// Provider whose first call blocks until `release`, returning `first` and
+    /// then `second` on subsequent calls; records how many calls it received.
+    struct GatedTextProvider {
+        release: Arc<tokio::sync::Notify>,
+        started: Arc<tokio::sync::Notify>,
+        calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl Provider for GatedTextProvider {
+        async fn stream(&self, _req: ModelRequest, _cancel: CancellationToken) -> Result<EventStream, LlmError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            let text = if n == 0 { "first answer" } else { "second answer" };
+            let events: Vec<Result<StreamEvent, LlmError>> = vec![Ok(StreamEvent::TextDelta { text: text.into() })];
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
     #[tokio::test]
     async fn queued_task_can_be_cancelled_before_it_acquires_a_slot() {
         let dir = temp_dir("queued_cancel");
@@ -1627,10 +2042,14 @@ mod tests {
         let orch = build(&dir, provider, PolicyMode::FullAccess, 1, Arc::new(DenyAllApprover));
         let t1 = orch.dispatch(None, Some("Queue"), "first task", None).unwrap();
         started.notified().await;
-        // t1 holds the only slot (running); t2 stays queued.
+        // t1 holds the only slot; t2 is already claimed (queued -> running) by
+        // its worker but has not started a turn because the slot is busy.
         let t2 = orch.dispatch(None, Some("Queue"), "second task", None).unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(orch.get_task(&t2.id).unwrap().status, TaskStatus::Queued);
+        assert_eq!(orch.get_task(&t2.id).unwrap().status, TaskStatus::Running, "claimed before spawning; waiting for a slot");
+        // Steering a claimed-but-not-started task is refused: the handle is not active yet.
+        let err = orch.steer(&t2.id, "too early").unwrap_err();
+        assert!(err.contains("not started"), "{err}");
         let cancelled = orch.cancel(&t2.id).unwrap();
         assert_eq!(cancelled.status, TaskStatus::Cancelled);
         // Let t1 finish; t2 must stay cancelled and never run.
@@ -1641,42 +2060,65 @@ mod tests {
         let t2_now = orch.get_task(&t2.id).unwrap();
         assert_eq!(t2_now.status, TaskStatus::Cancelled);
         assert_eq!(t2_now.steps, 0);
-        // A cancelled task cannot be resumed by steering.
-        assert!(orch.steer(&t2.id, "try again").is_err());
+        // A cancelled task rejects steering and every other transition.
+        let err = orch.steer(&t2.id, "try again").unwrap_err();
+        assert!(err.contains("already finished") && err.contains("cancelled"), "{err}");
+        assert!(orch.cancel(&t2.id).is_err());
+        assert!(orch.pause(&t2.id).is_err());
+        assert!(orch.resume(&t2.id).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn steered_text_runs_as_follow_up_turn_on_same_session() {
         let dir = temp_dir("steer_followup");
-        let script = vec![MockProvider::text("first answer"), MockProvider::text("second answer")];
-        let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(GatedTextProvider { release: release.clone(), started: started.clone(), calls: calls.clone() });
+        let orch = build(&dir, provider, PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
         let task = orch.dispatch(None, Some("Steer"), "start work", None).unwrap();
-        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
-        assert_eq!(done.summary.as_deref(), Some("first answer"));
-        // Steer a done task → new turn on the same session.
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("provider did not start");
+        let running = wait_for(&orch, &task.id, "running", |t| t.status == TaskStatus::Running).await;
+        // Steer while actively running: appended to the live handle's follow-up queue.
         let steered = orch.steer(&task.id, "now refine it").unwrap();
-        assert_eq!(steered.status, TaskStatus::Queued);
-        let done2 = wait_for(&orch, &task.id, "done again", |t| t.status == TaskStatus::Done && t.steps == 2).await;
-        assert_eq!(done2.summary.as_deref(), Some("second answer"));
-        assert_eq!(done2.session_id, done.session_id);
+        assert_eq!(steered.status, TaskStatus::Running);
+        release.notify_one();
+        let done = wait_for(&orch, &task.id, "done after follow-up", |t| t.status == TaskStatus::Done && t.steps == 2).await;
+        assert_eq!(done.summary.as_deref(), Some("second answer"));
+        assert_eq!(done.session_id, running.session_id);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "first turn + steered follow-up");
         let events = EventLog::replay(tea_workspace::sessions::session_events_path(&dir, &done.session_id)).unwrap();
         // Two turns were started in one session log.
         assert_eq!(events.events().iter().filter(|e| e.kind == "turn/started").count(), 2);
+        // A finished task rejects further steering and does not enqueue it.
+        let err = orch.steer(&task.id, "too late").unwrap_err();
+        assert!(err.contains("already finished"), "{err}");
+        let after = orch.get_task(&task.id).unwrap();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert!(after.pending_inputs.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "rejected steer must not start a turn");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Approver that announces when it is called and waits for a permit.
+    /// Approver that announces its first request and waits for a permit, then
+    /// allows it; later requests (e.g. the harness auto-verify gate, which also
+    /// asks in WorkspaceWrite) are allowed immediately so the test never blocks
+    /// on an unrelated approval.
     struct GatedApprover {
         entered: Arc<tokio::sync::Notify>,
         proceed: Arc<tokio::sync::Notify>,
         calls: Mutex<Vec<String>>,
+        gated: AtomicBool,
     }
 
     #[async_trait]
     impl TaskApprovalHandler for GatedApprover {
         async fn approve_task(&self, task_id: &str, _req: ApprovalRequest) -> ApprovalDecision {
             self.calls.lock().unwrap().push(task_id.to_string());
+            if self.gated.swap(true, Ordering::SeqCst) {
+                return ApprovalDecision::AllowOnce;
+            }
             self.entered.notify_one();
             self.proceed.notified().await;
             ApprovalDecision::AllowOnce
@@ -1692,10 +2134,11 @@ mod tests {
             MockProvider::tool_call("c1", "read", json!({"path": "tests/demo.rs"})),
             MockProvider::tool_call("c2", "edit", json!({"path": "tests/demo.rs", "old_string": "fn a() {}", "new_string": "fn a() { let _ = 1; }"})),
             MockProvider::text("done"),
+            MockProvider::text("after approval answer"),
         ];
         let entered = Arc::new(tokio::sync::Notify::new());
         let proceed = Arc::new(tokio::sync::Notify::new());
-        let approver = Arc::new(GatedApprover { entered: entered.clone(), proceed: proceed.clone(), calls: Mutex::new(vec![]) });
+        let approver = Arc::new(GatedApprover { entered: entered.clone(), proceed: proceed.clone(), calls: Mutex::new(vec![]), gated: AtomicBool::new(false) });
         // WorkspaceWrite escalates test-file edits to Ask → TaskApprover.
         let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::WorkspaceWrite, 2, approver.clone());
         let mut sub = orch.subscribe();
@@ -1703,9 +2146,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("approver was not called");
         let waiting = wait_for(&orch, &task.id, "waiting_approval", |t| t.status == TaskStatus::WaitingApproval).await;
         assert_eq!(waiting.status, TaskStatus::WaitingApproval);
+        // Steering is accepted while waiting for approval: queued as the next
+        // turn after the approved turn finishes.
+        let steered = orch.steer(&task.id, "after approval").unwrap();
+        assert_eq!(steered.status, TaskStatus::WaitingApproval);
         proceed.notify_one();
-        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
-        assert_eq!(approver.calls.lock().unwrap().as_slice(), std::slice::from_ref(&task.id));
+        let done = wait_for(&orch, &task.id, "done with follow-up", |t| t.status == TaskStatus::Done && t.steps == 4).await;
+        assert_eq!(done.summary.as_deref(), Some("after approval answer"));
+        // First approval gated the edit; any later request (the harness
+        // auto-verify gate) was auto-allowed by GatedApprover for this task.
+        let calls = approver.calls.lock().unwrap().clone();
+        assert!(!calls.is_empty() && calls.iter().all(|c| c == &task.id), "{calls:?}");
         // Observed WaitingApproval then Running then Done updates on the bus.
         let mut seen: Vec<TaskStatus> = Vec::new();
         while let Ok(ev) = sub.try_recv() {
@@ -1722,23 +2173,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_interrupts_turn_and_steer_resumes_same_session() {
-        // Provider: first call blocks until released (so pause cancels mid-turn
-        // won't wait on tool; pause cancels token and kernel checks after first
-        // stream). Simpler: blocking provider respects cancellation in select.
+    async fn pause_interrupts_turn_and_resume_continues_same_session() {
+        // First call announces itself and waits for cancellation (models
+        // "thinking"); the resumed turn answers normally.
         struct CancelAwareProvider {
-            calls: Mutex<u32>,
+            calls: Arc<AtomicU32>,
+            started: Arc<tokio::sync::Notify>,
         }
         #[async_trait]
         impl Provider for CancelAwareProvider {
             async fn stream(&self, _req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
-                let n = {
-                    let mut c = self.calls.lock().unwrap();
-                    *c += 1;
-                    *c
-                };
-                if n == 1 {
-                    // Wait for cancellation before answering (models "thinking").
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.started.notify_one();
                     cancel.cancelled().await;
                     let events: Vec<Result<StreamEvent, LlmError>> = vec![Ok(StreamEvent::TextDelta { text: "partial".into() })];
                     return Ok(Box::pin(stream::iter(events)));
@@ -1748,22 +2195,403 @@ mod tests {
             }
         }
         let dir = temp_dir("pause_resume");
-        let provider: Arc<dyn Provider> = Arc::new(CancelAwareProvider { calls: Mutex::new(0) });
+        let calls = Arc::new(AtomicU32::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider: Arc<dyn Provider> = Arc::new(CancelAwareProvider { calls: calls.clone(), started: started.clone() });
         let orch = build(&dir, provider, PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
         let task = orch.dispatch(None, Some("Pause"), "long running work", None).unwrap();
-        let _ = wait_for(&orch, &task.id, "running", |t| t.status == TaskStatus::Running).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("provider did not start");
         let paused = orch.pause(&task.id).unwrap();
         assert_eq!(paused.status, TaskStatus::Paused);
-        // Wait for the worker to observe cancellation and clean up.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(orch.get_task(&task.id).unwrap().status, TaskStatus::Paused);
-        // Terminal tasks cannot be paused; paused tasks can be steered (resumed).
-        let steered = orch.steer(&task.id, "continue please").unwrap();
-        assert!(matches!(steered.status, TaskStatus::Queued | TaskStatus::Running), "{:?}", steered.status);
+        // The worker preserves the interrupted turn's input for resume.
+        let paused_task =
+            wait_for(&orch, &task.id, "paused inputs saved", |t| t.status == TaskStatus::Paused && t.pending_inputs == vec!["long running work".to_string()])
+                .await;
+        // Pausing again is an illegal transition; steering a paused task is
+        // refused (resume it first) and enqueues nothing.
+        let err = orch.pause(&task.id).unwrap_err();
+        assert!(err.contains("paused") && err.contains("cannot be paused"), "{err}");
+        let err = orch.steer(&task.id, "continue please").unwrap_err();
+        assert!(err.contains("paused") && err.contains("resume"), "{err}");
+        assert_eq!(orch.get_task(&task.id).unwrap().pending_inputs, paused_task.pending_inputs);
+        // resume() continues the same session; no second worker is spawned.
+        let resumed = orch.resume(&task.id).unwrap();
+        assert!(matches!(resumed.status, TaskStatus::Queued | TaskStatus::Running), "{:?}", resumed.status);
+        assert!(orch.resume(&task.id).is_err(), "a second resume must be refused");
         let done = wait_for(&orch, &task.id, "done after resume", |t| t.status == TaskStatus::Done).await;
         assert_eq!(done.summary.as_deref(), Some("resumed done"));
+        assert_eq!(done.session_id, paused_task.session_id);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "paused turn + resumed turn (no duplicate worker)");
+        // Terminal tasks reject every control transition.
         assert!(orch.pause(&task.id).is_err(), "done task must not be pausable");
+        assert!(orch.resume(&task.id).is_err());
+        assert!(orch.cancel(&task.id).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Provider for pause/resume: call 0 announces itself and waits for
+    /// cancellation, later calls record their input and answer with that call's
+    /// text.
+    struct ResumeScriptProvider {
+        calls: Arc<AtomicU32>,
+        inputs: Arc<Mutex<Vec<String>>>,
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Provider for ResumeScriptProvider {
+        async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(last) = req.messages.last() {
+                self.inputs.lock().unwrap().push(last.text());
+            }
+            if n == 0 {
+                self.started.notify_one();
+                cancel.cancelled().await;
+            }
+            let text = match n {
+                0 => "partial".to_string(),
+                1 => "resumed prompt".to_string(),
+                2 => "resumed steer 1".to_string(),
+                3 => "resumed steer 2".to_string(),
+                other => format!("unexpected call {other}"),
+            };
+            let events: Vec<Result<StreamEvent, LlmError>> = vec![Ok(StreamEvent::TextDelta { text })];
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_after_pause_preserves_queued_steers_and_runs_once() {
+        let dir = temp_dir("pause_steers");
+        let calls = Arc::new(AtomicU32::new(0));
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider: Arc<dyn Provider> = Arc::new(ResumeScriptProvider { calls: calls.clone(), inputs: inputs.clone(), started: started.clone() });
+        let orch = build(&dir, provider, PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.dispatch(None, Some("PauseSteer"), "work A", None).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("provider did not start");
+        // Two steers accepted while running, still queued when pause hits.
+        orch.steer(&task.id, "steer S1").unwrap();
+        orch.steer(&task.id, "steer S2").unwrap();
+        let paused = orch.pause(&task.id).unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        let preserved = vec!["work A".to_string(), "steer S1".to_string(), "steer S2".to_string()];
+        wait_for(&orch, &task.id, "paused with preserved inputs", |t| t.status == TaskStatus::Paused && t.pending_inputs == preserved).await;
+        // Steering a paused task is an error and enqueues nothing.
+        let err = orch.steer(&task.id, "rejected while paused").unwrap_err();
+        assert!(err.contains("paused"), "{err}");
+        assert_eq!(orch.get_task(&task.id).unwrap().pending_inputs, preserved);
+        // Resume immediately, possibly before the old worker finishes
+        // unwinding: exactly one replacement worker claims the task and runs
+        // the interrupted input followed by both queued steers.
+        let resumed = orch.resume(&task.id).unwrap();
+        assert!(matches!(resumed.status, TaskStatus::Queued | TaskStatus::Running), "{:?}", resumed.status);
+        assert!(orch.resume(&task.id).is_err(), "a second resume must be refused");
+        let done = wait_for(&orch, &task.id, "done after resumed steers", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("resumed steer 2"));
+        assert!(done.pending_inputs.is_empty(), "pending inputs are drained on resume");
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "1 cancelled turn + 3 resumed turns, no duplicate worker");
+        let seen = inputs.lock().unwrap().clone();
+        assert_eq!(seen, vec!["work A", "work A", "steer S1", "steer S2"], "interrupted input first, then queued steers in order");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "no duplicate worker may start after resume");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_before_the_paused_worker_unwinds_waits_and_spawns_one_worker() {
+        // On a single-threaded runtime the paused worker cannot run between the
+        // two synchronous calls, so `resume` deterministically sees the old
+        // handle still present and must wait for it before claiming.
+        let dir = temp_dir("pause_resume_race");
+        let calls = Arc::new(AtomicU32::new(0));
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider: Arc<dyn Provider> = Arc::new(ResumeScriptProvider { calls: calls.clone(), inputs: inputs.clone(), started: started.clone() });
+        let orch = build(&dir, provider, PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.dispatch(None, Some("PauseRace"), "work A", None).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("provider did not start");
+        orch.steer(&task.id, "steer S1").unwrap();
+        // Pause and resume back-to-back: the old worker has not unwound yet.
+        let paused = orch.pause(&task.id).unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        let resumed = orch.resume(&task.id).unwrap();
+        assert_eq!(resumed.status, TaskStatus::Queued, "old worker still holds the handle: the claim waits for it");
+        assert!(orch.resume(&task.id).is_err(), "a second resume while queued must be refused");
+        let done = wait_for(&orch, &task.id, "done after waited resume", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("resumed steer 1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "cancelled turn + interrupted input + preserved steer, one worker");
+        assert_eq!(inputs.lock().unwrap().clone(), vec!["work A", "work A", "steer S1"]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "no duplicate worker may start");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pause_from_waiting_approval_is_supported_and_resume_continues() {
+        let dir = temp_dir("pause_approval");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/demo.rs"), "fn a() {}\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("c1", "read", json!({"path": "tests/demo.rs"})),
+            MockProvider::tool_call("c2", "edit", json!({"path": "tests/demo.rs", "old_string": "fn a() {}", "new_string": "fn a() { let _ = 1; }"})),
+            MockProvider::text("done after approval"),
+        ];
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let approver = Arc::new(GatedApprover { entered: entered.clone(), proceed: proceed.clone(), calls: Mutex::new(vec![]), gated: AtomicBool::new(false) });
+        let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::WorkspaceWrite, 2, approver.clone());
+        let task = orch.dispatch(None, Some("Tests"), "Tweak the test fixture", None).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("approver was not called");
+        let _ = wait_for(&orch, &task.id, "waiting_approval", |t| t.status == TaskStatus::WaitingApproval).await;
+        let paused = orch.pause(&task.id).unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        // Pause interrupts the approval wait and preserves the turn's input.
+        wait_for(&orch, &task.id, "paused with input", |t| t.status == TaskStatus::Paused && t.pending_inputs == vec!["Tweak the test fixture".to_string()])
+            .await;
+        let resumed = orch.resume(&task.id).unwrap();
+        assert!(matches!(resumed.status, TaskStatus::Queued | TaskStatus::Running), "{:?}", resumed.status);
+        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("done after approval"));
+        assert_eq!(approver.calls.lock().unwrap().len(), 1, "resume continues from projected history without re-asking");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn steer_rejects_queued_done_failed_and_cancelled_tasks() {
+        // Queued (deferred, not started).
+        let dir = temp_dir("steer_queued");
+        let orch = build(&dir, Arc::new(MockProvider::new(vec![MockProvider::text("unused")])), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let deferred = orch.enqueue_deferred(None, Some("Inbox"), "deferred work", None).unwrap();
+        let err = orch.steer(&deferred.id, "too early").unwrap_err();
+        assert!(err.contains("not started"), "{err}");
+        assert!(orch.get_task(&deferred.id).unwrap().pending_inputs.is_empty());
+        // Cancelled (terminal).
+        let cancelled = orch.cancel(&deferred.id).unwrap();
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        let err = orch.steer(&deferred.id, "again").unwrap_err();
+        assert!(err.contains("already finished") && err.contains("cancelled"), "{err}");
+        assert!(orch.get_task(&deferred.id).unwrap().pending_inputs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Done (terminal).
+        let dir = temp_dir("steer_done");
+        let orch = build(&dir, Arc::new(MockProvider::new(vec![MockProvider::text("only answer")])), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.dispatch(None, Some("Done"), "do it", None).unwrap();
+        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
+        let err = orch.steer(&task.id, "late text").unwrap_err();
+        assert!(err.contains("already finished") && err.contains("done"), "{err}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let after = orch.get_task(&task.id).unwrap();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert!(after.pending_inputs.is_empty());
+        assert_eq!(after.steps, done.steps, "rejected steer must not start a turn");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Failed (terminal).
+        let dir = temp_dir("steer_failed");
+        std::fs::write(dir.join("note.txt"), "x\n").unwrap();
+        let script = vec![MockProvider::tool_call("c1", "read", json!({"path": "note.txt"}))];
+        let registry = Arc::new(tea_tools::default_registry(dir.join(".tea/artifacts")));
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let mut run_cfg = RunConfig::new("mock");
+        run_cfg.verify_gate = false;
+        run_cfg.plan_first = false;
+        run_cfg.budget.max_steps = 1;
+        let orch = Orchestrator::new(OrchestratorConfig {
+            workspace: dir.clone(),
+            provider: Arc::new(MockProvider::new(script)),
+            registry,
+            policy,
+            policy_mode: PolicyMode::FullAccess,
+            policy_rules: vec![],
+            grant_sink: None,
+            hooks: None,
+            verifier_model: None,
+            verify_commands: vec![],
+            run_cfg,
+            max_concurrent: 1,
+            approver: Arc::new(DenyAllApprover),
+        });
+        let task = orch.dispatch(None, Some("Fail"), "read the file", None).unwrap();
+        let failed = wait_for(&orch, &task.id, "failed", |t| t.status == TaskStatus::Failed).await;
+        let err = orch.steer(&task.id, "retry").unwrap_err();
+        assert!(err.contains("already finished") && err.contains("failed"), "{err}");
+        let after = orch.get_task(&task.id).unwrap();
+        assert!(after.pending_inputs.is_empty());
+        assert_eq!(after.steps, failed.steps, "rejected steer must not start a turn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn follow_up_reopens_done_and_resumes_paused_tasks() {
+        // Done task: follow_up re-opens and runs a second turn on the same session.
+        let dir = temp_dir("follow_up_done");
+        let script = vec![MockProvider::text("first answer"), MockProvider::text("second answer")];
+        let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.dispatch(None, Some("Follow"), "do it", None).unwrap();
+        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.steps, 1);
+        let queued = orch.follow_up(&task.id, "one more thing").unwrap();
+        assert!(matches!(queued.status, TaskStatus::Queued | TaskStatus::Running), "{:?}", queued.status);
+        let again = wait_for(&orch, &task.id, "done after follow-up", |t| t.status == TaskStatus::Done && t.steps == 2).await;
+        assert_eq!(again.summary.as_deref(), Some("second answer"));
+        assert_eq!(again.session_id, done.session_id);
+        assert!(again.pending_inputs.is_empty());
+        let events = EventLog::replay(tea_workspace::sessions::session_events_path(&dir, &again.session_id)).unwrap();
+        assert_eq!(events.events().iter().filter(|e| e.kind == "turn/started").count(), 2);
+        // Cancelled stays final; queued tasks have not started yet.
+        let cancelled = orch.enqueue_deferred(None, Some("Inbox"), "later", None).unwrap();
+        let _ = orch.cancel(&cancelled.id).unwrap();
+        let err = orch.follow_up(&cancelled.id, "again").unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        let waiting = orch.enqueue_deferred(None, Some("Inbox"), "waiting", None).unwrap();
+        let err = orch.follow_up(&waiting.id, "too early").unwrap_err();
+        assert!(err.contains("not started"), "{err}");
+        assert!(orch.get_task(&waiting.id).unwrap().pending_inputs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Paused task: follow_up resumes it with the text as the next input.
+        let dir = temp_dir("follow_up_paused");
+        let orch =
+            build(&dir, Arc::new(MockProvider::new(vec![MockProvider::text("paused follow-up answer")])), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.enqueue_deferred(None, Some("Paused"), "original", None).unwrap();
+        assert_eq!(orch.pause(&task.id).unwrap().status, TaskStatus::Paused);
+        let resumed = orch.follow_up(&task.id, "extra instruction").unwrap();
+        assert!(matches!(resumed.status, TaskStatus::Queued | TaskStatus::Running), "{:?}", resumed.status);
+        let done = wait_for(&orch, &task.id, "done after paused follow-up", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("paused follow-up answer"));
+        assert!(done.pending_inputs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_status_transition_table_rejects_invalid_and_terminal_moves() {
+        use TaskStatus::*;
+        for from in [Queued, Running, WaitingApproval, Paused, Done, Failed, Cancelled] {
+            assert!(!from.can_transition(from), "{from:?} -> {from:?} must be illegal");
+        }
+        // Cancelled is final for every move.
+        for to in [Queued, Running, WaitingApproval, Paused, Done, Failed, Cancelled] {
+            assert!(!Cancelled.can_transition(to), "cancelled -> {to:?} must be illegal");
+        }
+        // Done/Failed only move via the explicit follow-up re-open to Queued.
+        for settled in [Done, Failed] {
+            assert!(settled.can_transition(Queued), "re-open {settled:?} -> Queued");
+            for to in [Running, WaitingApproval, Paused, Done, Failed, Cancelled] {
+                assert!(!settled.can_transition(to), "{settled:?} -> {to:?} must be illegal");
+            }
+        }
+        for from in [Queued, Running, WaitingApproval] {
+            assert!(from.can_transition(Paused), "pause {from:?}");
+            assert!(from.can_transition(Cancelled), "cancel {from:?}");
+        }
+        assert!(Paused.can_transition(Queued), "resume Paused -> Queued");
+        assert!(Paused.can_transition(Cancelled), "cancel Paused");
+        assert!(Paused.can_transition(Done), "pause raced with a finished turn");
+        assert!(Paused.can_transition(Failed), "pause raced with a failed turn");
+        assert!(!Paused.can_transition(Running), "resume must go through Queued");
+        assert!(!Paused.can_transition(WaitingApproval));
+        assert!(Queued.can_transition(Running), "claim Queued -> Running");
+        assert!(!Running.can_transition(Queued), "running cannot be re-claimed");
+        assert!(Running.can_transition(WaitingApproval));
+        assert!(WaitingApproval.can_transition(Running));
+    }
+
+    #[tokio::test]
+    async fn illegal_control_transitions_are_rejected() {
+        // Queued deferred task: resume is only legal from paused.
+        let dir = temp_dir("illegal_queued");
+        let orch = build(&dir, Arc::new(MockProvider::new(vec![MockProvider::text("resumed queued")])), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.enqueue_deferred(None, Some("Inbox"), "deferred", None).unwrap();
+        let err = orch.resume(&task.id).unwrap_err();
+        assert!(err.contains("already queued"), "{err}");
+        assert!(orch.steer(&task.id, "x").is_err());
+        let paused = orch.pause(&task.id).unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        let err = orch.pause(&task.id).unwrap_err();
+        assert!(err.contains("cannot be paused"), "{err}");
+        assert!(orch.resume(&task.id).is_ok());
+        let err = orch.resume(&task.id).unwrap_err();
+        assert!(err.contains("already") || err.contains("finished"), "{err}");
+        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("resumed queued"));
+        let err = orch.resume(&task.id).unwrap_err();
+        assert!(err.contains("finished"), "{err}");
+        let err = orch.pause(&task.id).unwrap_err();
+        assert!(err.contains("done") && err.contains("cannot be paused"), "{err}");
+        let err = orch.cancel(&task.id).unwrap_err();
+        assert!(err.contains("done") && err.contains("cannot be cancelled"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Running task: resume is refused; cancel is allowed once, then refused.
+        let dir = temp_dir("illegal_running");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider: Arc<dyn Provider> = Arc::new(GatedProvider { release: release.clone(), started: started.clone(), calls: AtomicBool::new(false) });
+        let orch = build(&dir, provider, PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.dispatch(None, Some("Run"), "running task", None).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("provider did not start");
+        let err = orch.resume(&task.id).unwrap_err();
+        assert!(err.contains("already running"), "{err}");
+        let cancelled = orch.cancel(&task.id).unwrap();
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        let err = orch.cancel(&task.id).unwrap_err();
+        assert!(err.contains("cancelled") && err.contains("cannot be cancelled"), "{err}");
+        assert!(orch.pause(&task.id).is_err());
+        assert!(orch.resume(&task.id).is_err());
+        // Let the cancelled worker unwind cleanly.
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(orch.get_task(&task.id).unwrap().status, TaskStatus::Cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CountingTextProvider {
+        calls: Arc<AtomicU32>,
+        text: &'static str,
+    }
+
+    #[async_trait]
+    impl Provider for CountingTextProvider {
+        async fn stream(&self, _req: ModelRequest, _cancel: CancellationToken) -> Result<EventStream, LlmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let events: Vec<Result<StreamEvent, LlmError>> = vec![Ok(StreamEvent::TextDelta { text: self.text.into() })];
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_claims_never_spawn_two_workers_for_one_task() {
+        let dir = temp_dir("double_claim");
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(CountingTextProvider { calls: calls.clone(), text: "once" });
+        let orch = build(&dir, provider, PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.enqueue_deferred(None, Some("Inbox"), "only once", None).unwrap();
+        assert_eq!(task.status, TaskStatus::Queued);
+        // Two concurrent callers race to start the same queued task.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let o = orch.clone();
+            let b = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                o.resume_queued()
+            }));
+        }
+        let started: usize = threads.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(started, 1, "exactly one caller may claim the queued task");
+        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("once"));
+        assert_eq!(orch.resume_queued(), 0, "a terminal task is never re-claimed");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the worker must run exactly once");
+        // An explicit second claim for the same task is refused as well.
+        let err = orch.inner.claim_and_spawn(&task.id, false).unwrap_err();
+        assert!(err.contains("cannot be started") || err.contains("live worker"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1806,6 +2634,7 @@ mod tests {
             report: None,
             isolate: false,
             worktree: None,
+            pending_inputs: Vec::new(),
         });
         store.save().unwrap();
         drop(store); // release the transaction lock before another API call opens it

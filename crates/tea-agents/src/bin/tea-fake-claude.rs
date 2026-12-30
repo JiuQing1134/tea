@@ -238,6 +238,14 @@ fn find_existing(st: &State, dir: &Path, sid: &str) -> Option<(Option<usize>, Re
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Ok(path) = std::env::var("TEA_FAKE_CLAUDE_ENV_FILE") {
+        let record = json!({
+            "args": &args,
+            "anthropic_base_url": std::env::var("ANTHROPIC_BASE_URL").ok(),
+            "disable_autoupdater": std::env::var("DISABLE_AUTOUPDATER").ok(),
+        });
+        let _ = std::fs::write(path, serde_json::to_vec(&record).unwrap_or_default());
+    }
     let dir = fake_dir();
     let _ = std::fs::create_dir_all(&dir);
     let mut st = load_state(&dir);

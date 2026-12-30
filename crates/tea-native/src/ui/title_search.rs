@@ -65,6 +65,11 @@ pub fn hits(app: &NativeApp) -> Vec<Hit> {
 
 /// Open a hit and dismiss the dropdown.
 pub fn open(app: &mut NativeApp, hit: &Hit, ctx: &egui::Context) {
+    // A blocking modal (fail-closed prompt / confirmation) sits above the search results:
+    // Enter or a click must not navigate underneath it.
+    if app.blocking_modal_active() {
+        return;
+    }
     app.search.hide_dropdown = true;
     app.search.focused = false;
     if let Some(id) = app.search.box_id {
@@ -100,6 +105,11 @@ fn header(ui: &mut Ui, pal: &Palette, label: &str, count: usize) {
 
 /// Draw the results dropdown directly below the title-bar search box.
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context, anchor: Rect, bar_bottom: f32) {
+    // Hidden while a blocking modal is active (the modal sits above it and owns the UI).
+    if app.blocking_modal_active() {
+        app.search.dropdown = None;
+        return;
+    }
     let query_empty = app.search.query.trim().is_empty();
     if app.search.hide_dropdown || query_empty {
         app.search.dropdown = None;

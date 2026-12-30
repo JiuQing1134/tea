@@ -17,6 +17,7 @@ tea-config = { path = "../tea-config" }
 tea-workspace = { path = "../tea-workspace" }
 tea-search = { path = "../tea-search" }
 tea-team = { path = "../tea-team" }
+tea-trace = { path = "../tea-trace" }
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true

@@ -284,7 +284,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                 app.search.scroll_active = true;
                 app.search.hide_dropdown = false;
             }
-            if enter && n > 0 && !app.search.hide_dropdown {
+            if enter && n > 0 && !app.search.hide_dropdown && !app.blocking_modal_active() {
                 if let Some(h) = rows.get(app.search.active.min(n - 1)).cloned() {
                     crate::ui::title_search::open(app, &h, ctx);
                 }

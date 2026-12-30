@@ -272,9 +272,7 @@ pub fn allow_once_env() -> bool {
 fn next_steps_for(kind: &str, id: &str) -> String {
     let mut out = format!("To allow this version: te audit trust {kind} {id}\nTo inspect: te audit list");
     match kind {
-        "skill" => {
-            out.push_str(&format!("\nSkill `{id}` is not yet trusted for first use (it stays gated at use time until you trust this version)."))
-        }
+        "skill" => out.push_str(&format!("\nSkill `{id}` is not yet trusted for first use (it stays gated at use time until you trust this version).")),
         "plugin" => out.push_str(&format!("\nPlugin `{id}` remains disabled until you review and enable it.")),
         "mcp" => out.push_str(&format!("\nMCP server `{id}` stays in the config; remove it with `te mcp remove {id}` if you do not want it.")),
         _ => {}
@@ -551,7 +549,10 @@ mod tests {
         assert!(matches!(outcome, InstallGateOutcome::SkippedDisabled), "expected SkippedDisabled, got {outcome:?}");
 
         // Compiled engine stub returning a blocked decision → fail closed with exit 2.
-        seed_engine_stub(&cfg, r#"{"blocked":true,"from_cache":false,"verdict":"suspicious","summary":"bad","message":"audit failed by stub","kind":"skill","id":"demo"}"#);
+        seed_engine_stub(
+            &cfg,
+            r#"{"blocked":true,"from_cache":false,"verdict":"suspicious","summary":"bad","message":"audit failed by stub","kind":"skill","id":"demo"}"#,
+        );
         let outcome = gate_install("skill", "demo", Some("bundled"), &skill);
         match &outcome {
             InstallGateOutcome::Blocked { message, next_steps } => {

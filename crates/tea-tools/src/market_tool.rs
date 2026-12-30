@@ -232,9 +232,7 @@ impl Tool for PluginMarketTool {
                 "plugin" => {
                     let plugins = tea_workspace::plugins::list(cwd, &home);
                     match plugins.into_iter().find(|p| p.name == name) {
-                        Some(p) if !p.path.trim().is_empty() => {
-                            audit_request("plugin", &name, Some("installed"), Some(&p.path), None, allow_once, &home)
-                        }
+                        Some(p) if !p.path.trim().is_empty() => audit_request("plugin", &name, Some("installed"), Some(&p.path), None, allow_once, &home),
                         _ => return ToolResult::error(&call.id, format!("plugin_market: plugin not found: {name}")),
                     }
                 }
@@ -346,11 +344,7 @@ mod tests {
         let tool = PluginMarketTool;
 
         // No audit plugin: install succeeds unaudited, no ledger.
-        let call = ToolCall {
-            id: "c1".into(),
-            name: "plugin_market".into(),
-            arguments: json!({"action": "install", "kind": "skill", "id": "commit-message"}),
-        };
+        let call = ToolCall { id: "c1".into(), name: "plugin_market".into(), arguments: json!({"action": "install", "kind": "skill", "id": "commit-message"}) };
         let r = tool.execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         let v: Value = serde_json::from_str(&r.preview).unwrap();
@@ -364,23 +358,20 @@ mod tests {
         std::fs::create_dir_all(&plug).unwrap();
         std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
         std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
-        let call2 = ToolCall {
-            id: "c2".into(),
-            name: "plugin_market".into(),
-            arguments: json!({"action": "install", "kind": "skill", "id": "code-review-checklist"}),
-        };
+        let call2 =
+            ToolCall { id: "c2".into(), name: "plugin_market".into(), arguments: json!({"action": "install", "kind": "skill", "id": "code-review-checklist"}) };
         let r = tool.execute(&call2, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         let v: Value = serde_json::from_str(&r.preview).unwrap();
         assert_eq!(v["audit"]["enabled"], false, "enabled without a compiled engine stays dormant: {v}");
 
         // Compiled engine stub returning a blocked decision.
-        seed_engine_stub(&home, r#"{"blocked":true,"from_cache":false,"verdict":"malicious","summary":"bad","message":"blocked by stub","kind":"skill","id":"x"}"#);
-        let call3 = ToolCall {
-            id: "c3".into(),
-            name: "plugin_market".into(),
-            arguments: json!({"action": "install", "kind": "skill", "id": "systematic-debugging"}),
-        };
+        seed_engine_stub(
+            &home,
+            r#"{"blocked":true,"from_cache":false,"verdict":"malicious","summary":"bad","message":"blocked by stub","kind":"skill","id":"x"}"#,
+        );
+        let call3 =
+            ToolCall { id: "c3".into(), name: "plugin_market".into(), arguments: json!({"action": "install", "kind": "skill", "id": "systematic-debugging"}) };
         let r = tool.execute(&call3, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         let v: Value = serde_json::from_str(&r.preview).unwrap();
@@ -390,11 +381,7 @@ mod tests {
 
         // Engine stub returning an allowed decision.
         seed_engine_stub(&home, r#"{"blocked":false,"from_cache":false,"verdict":"safe","summary":"ok","model":"stub","kind":"skill","id":"x"}"#);
-        let call4 = ToolCall {
-            id: "c4".into(),
-            name: "plugin_market".into(),
-            arguments: json!({"action": "install", "kind": "skill", "id": "docx-report"}),
-        };
+        let call4 = ToolCall { id: "c4".into(), name: "plugin_market".into(), arguments: json!({"action": "install", "kind": "skill", "id": "docx-report"}) };
         let r = tool.execute(&call4, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         let v: Value = serde_json::from_str(&r.preview).unwrap();

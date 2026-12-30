@@ -123,6 +123,10 @@ impl AcpClient {
     /// Spawn the ACP agent process (no console window on Windows, piped stdio,
     /// cwd = `launch.cwd`). Bare command names are resolved on `PATH`; `.cmd`/`.bat`
     /// shims are handled by `crate::cli::spawn_long_lived`.
+    ///
+    /// ACP agents are not routed through Tea's loopback capture proxy: only Claude Code
+    /// (via `ANTHROPIC_BASE_URL`) and Codex (via `-c model_providers.*.base_url`) get
+    /// capture overrides; `launch.env` is passed through unchanged.
     pub fn spawn(launch: &AcpLaunch) -> Result<Self, String> {
         let program = resolve_program(&launch.command);
         let envs: Vec<(&str, &str)> = launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();

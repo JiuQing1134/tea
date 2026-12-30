@@ -101,9 +101,11 @@ fn cmd_payload(a: &AuditCli) -> anyhow::Result<serde_json::Value> {
                 let cfg_dir = tea_config::default_config_dir();
                 let cfg = tea_config::mcp_config::load_user_mcp_config(&cfg_dir).map_err(anyhow::Error::msg)?;
                 let id_trim = id.trim();
-                let entry = cfg.servers.into_iter().find(|s| s.name.trim() == id_trim).ok_or_else(|| {
-                    anyhow::anyhow!("MCP server `{id_trim}` not found in {}", tea_config::user_mcp_config_path(&cfg_dir).display())
-                })?;
+                let entry = cfg
+                    .servers
+                    .into_iter()
+                    .find(|s| s.name.trim() == id_trim)
+                    .ok_or_else(|| anyhow::anyhow!("MCP server `{id_trim}` not found in {}", tea_config::user_mcp_config_path(&cfg_dir).display()))?;
                 cmd["mcp"] = crate::audit_gate::mcp_payload(&entry);
             }
             cmd

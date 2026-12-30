@@ -125,13 +125,13 @@ pub fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "team_task_create",
-            "description": "Create a team task (status todo, owner unset). Returns the new task with its id and rev.",
+            "description": "Create a team task (status todo, owner unset). `deps` must reference existing task ids. Returns the new task with its id and rev.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Short task title (required, <= 200 characters)."},
                     "description": {"type": "string", "description": "Longer task description (required, may be empty)."},
-                    "deps": {"type": "array", "items": {"type": "string"}, "description": "Dependency task ids."},
+                    "deps": {"type": "array", "items": {"type": "string"}, "description": "Dependency task ids (must already exist on the board)."},
                     "priority": {"type": "string", "enum": ["normal", "high", "low"], "description": "Task priority (default normal)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Free-form tags."},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Related workspace file paths."}
@@ -141,16 +141,16 @@ pub fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "team_task_update",
-            "description": "Update a team task using optimistic concurrency: pass the task's current `rev`. `claim` sets owner to you, `release` clears the owner, `note` is appended as a comment, and `result` sets the completion summary. On a rev mismatch, call team_task_get first and retry with the current rev.",
+            "description": "Update a team task using optimistic concurrency: pass the task's current `rev`. `claim` sets owner to you (only for unowned or already-yours tasks), `release` clears the owner (current owner or `user` only), `note` is appended as a comment, and `result` sets the completion summary. Marking `done` requires an owner and every dependency to be done. Done/cancelled tasks are locked: only `user` can reopen them (to todo or in_progress). On a rev mismatch, call team_task_get first and retry with the current rev.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Task id, e.g. T-1."},
                     "rev": {"type": "integer", "minimum": 1, "description": "Expected current revision of the task."},
                     "status": {"type": "string", "enum": ["todo", "in_progress", "blocked", "review", "done", "cancelled"]},
-                    "claim": {"type": "boolean", "description": "Set owner to you."},
-                    "release": {"type": "boolean", "description": "Clear the owner."},
-                    "owner": {"type": ["string", "null"], "description": "Explicit owner member id; null clears the owner."},
+                    "claim": {"type": "boolean", "description": "Set owner to you; fails if another member already owns the task."},
+                    "release": {"type": "boolean", "description": "Clear the owner; only the current owner or `user` may release."},
+                    "owner": {"type": ["string", "null"], "description": "Explicit owner member id; null clears the owner. Only `user` may assign ownership to another member."},
                     "note": {"type": "string", "description": "Progress note appended as a comment atomically with the update."},
                     "result": {"type": ["string", "null"], "description": "Completion summary; null clears it."}
                 },
@@ -886,9 +886,16 @@ mod tests {
         assert_eq!(commented["task"]["rev"], 4);
         assert_eq!(commented["task"]["comments"].as_array().unwrap().len(), 2);
 
-        // result + done at rev 4 -> rev 5
-        let done = call(&board, actor, "team_task_update", json!({"id": "T-1", "rev": 4, "status": "done", "result": "fixed"}));
-        assert_eq!(done["task"]["rev"], 5);
+        // completing an unowned task is rejected (an owner is required)
+        let err = call_tool(&board, actor, "team_task_update", &json!({"id": "T-1", "rev": 4, "status": "done", "result": "fixed"})).unwrap_err();
+        assert!(err.contains("owner"), "{err}");
+
+        // claim again at rev 4 -> rev 5, then result + done at rev 5 -> rev 6
+        let reclaimed = call(&board, actor, "team_task_update", json!({"id": "T-1", "rev": 4, "claim": true}));
+        assert_eq!(reclaimed["task"]["rev"], 5);
+        assert_eq!(reclaimed["task"]["owner"], actor);
+        let done = call(&board, actor, "team_task_update", json!({"id": "T-1", "rev": 5, "status": "done", "result": "fixed"}));
+        assert_eq!(done["task"]["rev"], 6);
         assert_eq!(done["task"]["status"], "done");
         assert_eq!(done["task"]["result"], "fixed");
 
@@ -1062,6 +1069,50 @@ mod tests {
         // Null arguments are treated as an empty object for zero-arg tools.
         let status = call_tool(&board, actor, "team_status", &Value::Null).unwrap();
         assert_eq!(status["you"], actor);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_transition_rules_surface_through_tools() {
+        let (dir, board) = temp_board("transitions");
+        let alice = "claude:alice";
+        let bob = "codex:bob";
+
+        // bob creates and claims T-1; alice cannot steal it through team_task_update.
+        let created = call(&board, bob, "team_task_create", json!({"title": "Owned", "description": ""}));
+        assert_eq!(created["task"]["id"], "T-1");
+        call(&board, bob, "team_task_update", json!({"id": "T-1", "rev": 1, "claim": true}));
+        let err = call_tool(&board, alice, "team_task_update", &json!({"id": "T-1", "rev": 2, "claim": true})).unwrap_err();
+        assert!(err.contains("already owned by"), "{err}");
+        let err = call_tool(&board, alice, "team_task_update", &json!({"id": "T-1", "rev": 2, "release": true})).unwrap_err();
+        assert!(err.contains("only the owner"), "{err}");
+
+        // Creating with a nonexistent dependency is rejected.
+        let err = call_tool(&board, alice, "team_task_create", &json!({"title": "Dep", "description": "", "deps": ["T-42"]})).unwrap_err();
+        assert!(err.contains("T-42"), "{err}");
+
+        // A dependent task cannot be completed before its dependency is done.
+        let created = call(&board, alice, "team_task_create", json!({"title": "Dependent", "description": "", "deps": ["T-1"]}));
+        assert_eq!(created["task"]["id"], "T-2");
+        call(&board, alice, "team_task_update", json!({"id": "T-2", "rev": 1, "claim": true, "status": "in_progress"}));
+        let err = call_tool(&board, alice, "team_task_update", &json!({"id": "T-2", "rev": 2, "status": "done"})).unwrap_err();
+        assert!(err.contains("dependency T-1"), "{err}");
+
+        // Finish T-1, then T-2 can be completed.
+        let done = call(&board, bob, "team_task_update", json!({"id": "T-1", "rev": 2, "status": "done"}));
+        assert_eq!(done["task"]["status"], "done");
+        let done = call(&board, alice, "team_task_update", json!({"id": "T-2", "rev": 2, "status": "done"}));
+        assert_eq!(done["task"]["status"], "done");
+        assert_eq!(done["task"]["rev"], 3);
+
+        // Terminal tasks are locked for agents...
+        let err = call_tool(&board, alice, "team_task_update", &json!({"id": "T-2", "rev": 3, "status": "todo"})).unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+        // ...but the human `user` may reopen.
+        let reopened = call(&board, "user", "team_task_update", json!({"id": "T-2", "rev": 3, "status": "in_progress"}));
+        assert_eq!(reopened["task"]["status"], "in_progress");
+        assert_eq!(reopened["task"]["rev"], 4);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -145,6 +145,7 @@ pub fn scan_session_file(events_path: &Path, workspace_hint: Option<&str>, now: 
         worktree: None,
         paused: false,
         conflict_note: None,
+        pause_reason: None,
         transcript_path: Some(events_path.to_path_buf()),
     })
 }

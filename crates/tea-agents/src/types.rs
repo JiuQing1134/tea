@@ -4,6 +4,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Canonical agent lifecycle state shared with the interop bus and team board
+/// (defined in `tea-bus`, re-exported here for hub consumers).
+pub use tea_bus::{AgentState, PauseReason};
+
 /// Which agent runtime owns a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +122,25 @@ impl AgentStatus {
     }
 }
 
+impl From<AgentStatus> for AgentState {
+    /// Exhaustive hub status -> canonical state mapping. Every existing hub
+    /// status maps faithfully: `WaitingInput` is preserved (not folded into
+    /// `WaitingApproval`), and `Unknown` stays `Unknown` (which the bus
+    /// adapter projects to `Offline`, never an online `Idle`).
+    fn from(status: AgentStatus) -> Self {
+        match status {
+            AgentStatus::Working => AgentState::Working,
+            AgentStatus::Idle => AgentState::Idle,
+            AgentStatus::WaitingApproval => AgentState::WaitingApproval,
+            AgentStatus::WaitingInput => AgentState::WaitingInput,
+            AgentStatus::Stopped => AgentState::Stopped,
+            AgentStatus::Failed => AgentState::Failed,
+            AgentStatus::Offline => AgentState::Offline,
+            AgentStatus::Unknown => AgentState::Unknown,
+        }
+    }
+}
+
 /// What the hub is allowed to do with a discovered agent. Derived from live discovery
 /// and the adapter's safety rules, never guessed by the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -228,6 +251,8 @@ pub struct AgentSummary {
     pub paused: bool,
     /// Human-readable pause/conflict reason.
     pub conflict_note: Option<String>,
+    /// Structured pause reason when the conflict coordinator paused this agent.
+    pub pause_reason: Option<PauseReason>,
     #[serde(skip)]
     pub transcript_path: Option<PathBuf>,
 }
@@ -256,6 +281,16 @@ impl AgentSummary {
     pub fn snippet(&self) -> String {
         let candidate = if !self.last_assistant.trim().is_empty() { &self.last_assistant } else { &self.preview };
         crate::util::truncate_chars(&crate::util::collapse_ws(candidate), 120)
+    }
+    /// Canonical lifecycle state: a conflict-paused agent is [`AgentState::Paused`]
+    /// regardless of its coarse [`AgentStatus`]; otherwise the status maps
+    /// one-to-one.
+    pub fn canonical_state(&self) -> AgentState {
+        if self.paused {
+            AgentState::Paused
+        } else {
+            AgentState::from(self.status)
+        }
     }
 }
 
@@ -539,4 +574,72 @@ pub struct SpawnRequest {
     pub permission: Option<String>,
     /// Git worktree isolation: None = auto (git repos with a commit), Some(false) = off.
     pub isolate: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_STATUSES: [AgentStatus; 8] = [
+        AgentStatus::Working,
+        AgentStatus::Idle,
+        AgentStatus::WaitingApproval,
+        AgentStatus::WaitingInput,
+        AgentStatus::Stopped,
+        AgentStatus::Failed,
+        AgentStatus::Offline,
+        AgentStatus::Unknown,
+    ];
+
+    #[test]
+    fn agent_status_to_agent_state_is_exhaustive_and_faithful() {
+        let cases = [
+            (AgentStatus::Working, AgentState::Working),
+            (AgentStatus::Idle, AgentState::Idle),
+            (AgentStatus::WaitingApproval, AgentState::WaitingApproval),
+            (AgentStatus::WaitingInput, AgentState::WaitingInput),
+            (AgentStatus::Stopped, AgentState::Stopped),
+            (AgentStatus::Failed, AgentState::Failed),
+            (AgentStatus::Offline, AgentState::Offline),
+            (AgentStatus::Unknown, AgentState::Unknown),
+        ];
+        assert_eq!(cases.len(), ALL_STATUSES.len());
+        for (status, state) in cases {
+            assert_eq!(AgentState::from(status), state, "{status:?}");
+        }
+        // No folding: WaitingInput keeps its own state, Unknown stays Unknown.
+        assert_eq!(AgentState::from(AgentStatus::WaitingInput), AgentState::WaitingInput);
+        assert_eq!(AgentState::from(AgentStatus::Unknown), AgentState::Unknown);
+        assert_ne!(AgentState::from(AgentStatus::Unknown), AgentState::Idle);
+    }
+
+    #[test]
+    fn agent_summary_canonical_state_reports_paused_and_structured_reason() {
+        let mut summary = AgentSummary { status: AgentStatus::Working, ..Default::default() };
+        assert_eq!(summary.canonical_state(), AgentState::Working);
+
+        summary.paused = true;
+        summary.pause_reason = Some(PauseReason::Conflict { path: "src/lib.rs".into(), other: "codex:xyz".into() });
+        summary.conflict_note = Some("Paused: file conflict".into());
+        assert_eq!(summary.canonical_state(), AgentState::Paused, "paused overrides the coarse status");
+
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["pause_reason"]["kind"], "conflict");
+        assert_eq!(json["pause_reason"]["path"], "src/lib.rs");
+        assert_eq!(json["pause_reason"]["other"], "codex:xyz");
+        let back: AgentSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(back.pause_reason, summary.pause_reason);
+        assert!(back.paused);
+
+        // Old snapshots without `pause_reason` still deserialize.
+        let legacy: AgentSummary = serde_json::from_str(r#"{"key":"claude:abc","status":"idle","paused":true}"#).unwrap();
+        assert_eq!(legacy.pause_reason, None);
+        assert_eq!(legacy.canonical_state(), AgentState::Paused);
+
+        // Every unpaused status maps through the canonical adapter.
+        for status in ALL_STATUSES {
+            let summary = AgentSummary { status, paused: false, ..Default::default() };
+            assert_eq!(summary.canonical_state(), AgentState::from(status));
+        }
+    }
 }

@@ -23,6 +23,7 @@
 
 use crate::budget::Budget;
 use crate::kernel::{RunConfig, RunOutcome, Runner};
+use crate::trace::{CallRole, TraceTarget};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -278,6 +279,8 @@ impl Tool for SubagentTool {
         child_ctx.cancel = child_cancel.clone();
         child_ctx.verify_commands = ctx.verify_commands.clone();
         child_ctx.subagent_depth = child_depth;
+        child_ctx.trace_dir = ctx.trace_dir.clone();
+        child_ctx.session_id = ctx.session_id.clone();
         // Children share the parent's effective policy (read-only children are
         // always contained); FullAccess disables tool-layer containment too.
         child_ctx.workspace_contained = policy.active_mode() != PolicyMode::FullAccess;
@@ -308,6 +311,13 @@ impl Tool for SubagentTool {
                 );
             }));
         }
+        // Child model calls are traced into the PARENT session's trace with
+        // role `Subagent` when the parent session has a trace directory; the
+        // child's own event log stays in `artifact_dir`.
+        let (trace_role, trace_target) = match ctx.trace_dir.as_ref() {
+            Some(dir) => (CallRole::Subagent, Some(TraceTarget::new(dir.clone(), ctx.session_id.clone()))),
+            None => (CallRole::Main, None),
+        };
         let cfg = RunConfig {
             model: self.model.clone(),
             max_output_tokens: None,
@@ -332,6 +342,8 @@ impl Tool for SubagentTool {
             ptc: false,
             ptc_limits: tea_ptc::PtcLimits::default(),
             layout_mode: None,
+            trace_role,
+            trace_target,
         };
         if let Some(emit) = &ctx.events {
             emit(

@@ -114,6 +114,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 - **数据（Data）**
   - **用量与运行（Usage & runtime）**：服务商余额/用量与当前会话运行状态。
   - **工作区信任**：信任状态与生效配置，以及会话安全区（taint 来源与清除、持久授权列表与撤销）。
+  - **调用追踪（Agent Trace）**：Tea 每次模型调用（主对话 / planner / verifier / 压缩摘要 / 子代理 / 旁问 / 其他）都记录在会话目录的 `trace.jsonl`（无大小上限；删除会话时一并删除）；此外可选本地回环捕获代理（默认开启）把 Tea 启动的 Claude Code 与 Codex 请求经 `127.0.0.1:<port>` 转发并记录。本页含捕获代理开关、运行状态（端口 / 路由 URL / 错误）和 **Open Agent Trace window** 按钮：打开独立的「调用追踪」窗口（非调试窗口），可按来源（Tea 会话 / Claude Code / Codex / 捕获记录）筛选会话、按角色和关键字搜索，并查看每条记录的完整内容（用户输入、实际请求的 system prompt / 消息列表 / 工具定义 / 参数、思考与 signature、回答、工具调用、工具结果、finish_reason、usage），只读、可选中复制。
 - **Tea**
   - **关于 Tea（About Tea）**：应用版本、平台、配置目录 `~/.tea`（`Config dir`）与 sidecar 二进制路径。
 
@@ -437,6 +438,7 @@ Open with `Ctrl+,` / `Ctrl+Alt+S` or `File → Settings…`. Settings is an inde
 - **Data**
   - **Usage & runtime** — provider balance/usage and current session runtime state.
   - **Workspace trust** — trust status and effective config, plus the session safety area (taint source and clearing, persisted grants list and revocation).
+  - **Agent Trace** — every Tea model call (main / planner / verifier / compaction / subagent / side question / other) is recorded in the session directory's `trace.jsonl` (no size cap; deleted together with the session). An optional loopback capture proxy (on by default) also routes Claude Code and Codex launched by Tea through `127.0.0.1:<port>` and records their requests/responses. The page has the capture-proxy toggle, its status (port / route URLs / error) and **Open Agent Trace window**, which opens a separate Agent Trace window (not the debug window) to filter sessions by source (Tea sessions / Claude Code / Codex / captured), search by role and keyword, and inspect each record in full (user input, the actual request's system prompt / message list / tool definitions / params, thinking + signature, answer, tool calls, tool results, finish reason, usage) — read-only and copyable.
 - **Tea**
   - **About Tea** — app version, platform, configuration directory `~/.tea` (`Config dir`) and the sidecar binary path.
 

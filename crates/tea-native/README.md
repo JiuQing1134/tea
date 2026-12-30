@@ -174,3 +174,20 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - `app.rs`：`session_phase()`（starting / failed / exited / idle / waiting_approval / waiting_input / turn_pending / running / ready）与 `ui_snapshot()`（JSON：session_phase、connection、awaiting_turn_start、busy、queued_prompts、pending_*、start_error、sidebar_open、chat_dock、left_view、active_tab、dialog、settings_open、cmd_palette、search_open、agents_selected）——DX 测试与 AX 的单一状态快照。
 - 修复：`send_prompt` 在 `rpc_request` 失败（无 RPC/写失败）时恢复输入并返回 false，不丢消息；`awaiting_turn_start` 增加 `awaiting_since` + 30 s 超时（pump 检查并 `request_repaint_after`，超时后提示并释放输入/队列），Esc 可取消等待中的启动；`approval_busy/approval_feedback` 在 Exit / spawn / promote 复位；启动失败分支清理 `pending_prompt/pending_dispatch`；`set_sidebar_open(false)` 且 `chat_dock == Sidebar` 时自动把聊天停靠回主区域（Ctrl+B 与标题栏开关均经此助手）。
 - 测试：`ui_tests.rs` 新增 5 项（session_phase 各态、ui_snapshot、send_prompt 恢复、awaiting 超时/Esc、dock 自动回主区），共 210 passed。
+
+
+## 第五十三轮（2026-12-30）：overlay 栈 / 单一 Esc 分发 / MainSurface 解析
+
+- `app.rs`：`enum MainSurface { Chat, File{path}, Diff{path}, AgentDetail{key}, NewAgentForm, Team }` + `NativeApp::resolve_surface()`（按 left_view / team 放置 / agents.selected / active_tab / split_file 单函数解析）与 `blocking_modal_active()`（待审批 / 提问 / consent、未保存关闭确认、删除会话确认）。
+- `ui/mod.rs`：`dispatch_escape` 单一 Esc 分发（审批/提问/consent → 删除会话确认 → 未保存确认 → 命令面板 → 拖拽（chat_drag 再 rail_drag）→ 临时菜单/弹层 → 非阻塞浮窗 → 设置窗口（仅前台/窗口存活时）→ 主窗口（取消等待启动 / 中止回合 / 清空队列））；`draw_main` / `draw_chat_column` / `draw_docked_main` 统一按 `MainSurface` 分发。
+- `ui/overlays.rs`：`window_order()` 显式窗口栈（阻塞模态在最上层且每帧置顶，由 `draw_blocking_modals` 最后绘制）；删除会话确认的重复 Esc 处理移除。
+- `ui/palette.rs`：`blocking_modal_active()` 时命令面板拒绝打开/绘制，移除本地 Esc 兜底；`ui/sidebar.rs`：`select_view` 清空 `agents.selected`，rail 拖拽仅当 `rail_drag` 仍活跃时才提交落位（Esc 取消后松手无效）；`ui/settings.rs`：`close_settings` 供分发器复用；`ui/title_search.rs` / `ui/titlebar.rs` 搜索 Enter/点击/下拉在阻塞模态期间禁用；`ui/help.rs` 移除重复 Esc 兜底。
+- 测试：`ui_tests.rs` 新增 5 项（删除确认 Esc 只关确认不取消回合；审批模态下命令面板不可打开/不绘制；主窗口 Esc 不关闭被埋藏的设置；Esc 清除 rail_drag 且松手不提交；resolve_surface 覆盖 agents 选中与各 rail 视图），共 216 passed。
+
+## 第五十四轮（2026-12-30）：调用追踪（Agent Trace）窗口 + 捕获代理
+
+- 新 `src/trace_service.rs`：本地回环捕获代理生命周期 `TraceCapture`（`start_with(config_dir, 127.0.0.1:0)` / `stopped` / `stop` / `status()` → `TraceCaptureStatus{running, addr, claude_url, codex_url, capture_dir, error}`；路由 `/a/claude` 与 `/a/codex`，上游解析 `resolve_claude_upstream`（`ANTHROPIC_BASE_URL` > `~/.claude/settings.json` 的 `env.ANTHROPIC_BASE_URL` > `https://api.anthropic.com`）与 `resolve_codex_upstream`（`~/.codex/config.toml` 的 `model_provider` + `[model_providers.<name>] base_url` > `https://api.openai.com/v1`）；启动时设置 `TEA_CAPTURE_CLAUDE_BASE_URL` / `TEA_CAPTURE_CODEX_BASE_URL`（供 `tea-agents` 给 Claude Code 注入 `ANTHROPIC_BASE_URL`、给 Codex 传 `-c model_providers.<name>.base_url=…`），停止或失败时移除）；`JsonlSink` 写到 `<config dir>/agent-trace/captured-claude.jsonl` / `captured-codex.jsonl`；`record_from_exchange` 把捕获交换转为 `tea_trace::TraceRecord`（Anthropic / OpenAI Responses / chat 请求字段与摘要）；查看器数据 API `list_trace_sessions_in(_with_homes)`（Tea 会话 + Claude Code 转录 + Codex rollout + 捕获文件，按更新时间倒序）与 `load_trace_records`（按需加载）。
+- `src/settings.rs`：`UiSettings::agent_trace_capture: bool`（serde 默认 **true**，旧 `ui_config.json` 缺省即开启）；`app.rs`：`NativeApp.trace_capture` 启动时按设置启动/停止（测试构建不启动），`set_agent_trace_capture(enabled)` 持久化并启动/停止代理。
+- 新 `src/ui/trace.rs`：独立 viewport 窗口 `tea-trace-window`（1040×700、最小 720×480、可缩放、非 DAP 调试窗口；`TEA_UI_STATE=trace=1` 启动即打开）；左侧会话列表（Tea / Claude Code / Codex / Captured 来源徽标 + 记录数），右侧记录列表（角色 chips：main / planner / verifier / compaction / subagent / side_query / other；关键字搜索经 `tea_trace::search` 显示命中片段）与完整详情（用户输入、请求的 model / params / system / messages / tools、思考 + signature、回答、工具调用名称 + 参数、工具结果、finish_reason、usage、note），全部只读可选中并带 Copy 按钮。
+- `src/ui/settings.rs`：Data 组新增 **Agent Trace / 调用追踪** 页（捕获代理开关、运行状态/路由 URL/错误、**Open Agent Trace window** 按钮）；i18n `remediation.json` 6 语言各 +34 键（共 531，键集一致）。
+- 测试：`trace_service` 13 项（上游解析、代理启动与环境变量、回环假上游捕获、交换→记录转换、会话列表/加载）+ `ui_tests.rs` 4 项（设置页开关与打开窗口、列表/加载/搜索/角色筛选/详情、TEA_UI_STATE、原生 viewport 关闭重开）；`cargo test -p tea-native` **234 passed**。

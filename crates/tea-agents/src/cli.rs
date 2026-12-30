@@ -181,19 +181,103 @@ pub fn spawn_long_lived(program: &Path, args: &[String], cwd: Option<&Path>, env
     cmd.spawn().map_err(|e| format!("failed to start {}: {e}", program.display()))
 }
 
-/// Environment overlay passed to Claude Code subprocesses so Tea never triggers the
-/// CLI's self-updater while a session is being controlled.
-pub fn claude_env_without_autoupdate() -> [(&'static str, &'static str); 1] {
-    [("DISABLE_AUTOUPDATER", "1")]
+/// Process env var set by the native app while Tea's loopback capture proxy is running:
+/// `http://127.0.0.1:<port>/a/claude`. Spawned Claude Code children are pointed at it
+/// through `ANTHROPIC_BASE_URL`.
+pub const CAPTURE_CLAUDE_BASE_URL_ENV: &str = "TEA_CAPTURE_CLAUDE_BASE_URL";
+
+/// Process env var set by the native app while Tea's loopback capture proxy is running:
+/// `http://127.0.0.1:<port>/a/codex`. The spawned Codex app-server gets a
+/// `-c model_providers.<name>.base_url=...` override (see [`crate::codex::codex_capture_args`]).
+pub const CAPTURE_CODEX_BASE_URL_ENV: &str = "TEA_CAPTURE_CODEX_BASE_URL";
+
+/// Trimmed value of a process env var, or `None` when unset / empty / whitespace-only.
+pub fn env_non_empty(var: &str) -> Option<String> {
+    std::env::var(var).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Claude Code environment overlay for the loopback capture proxy:
+/// `[("ANTHROPIC_BASE_URL", url)]` when `TEA_CAPTURE_CLAUDE_BASE_URL` is set and
+/// non-empty, otherwise empty. Only Claude Code and Codex are captured — ACP agents
+/// keep their plain launch env (see `acp.rs`).
+pub fn env_capture_overrides() -> Vec<(&'static str, String)> {
+    env_non_empty(CAPTURE_CLAUDE_BASE_URL_ENV).map(|url| vec![("ANTHROPIC_BASE_URL", url)]).unwrap_or_default()
+}
+
+/// Environment overlay passed to every Claude Code subprocess: disables the CLI's
+/// self-updater so Tea never triggers it while controlling a session, and — when the
+/// native app has enabled capture — sets `ANTHROPIC_BASE_URL` to the loopback capture
+/// proxy (overriding any inherited value).
+pub fn claude_env() -> Vec<(String, String)> {
+    claude_env_for(env_non_empty(CAPTURE_CLAUDE_BASE_URL_ENV).as_deref())
+}
+
+/// Pure core of [`claude_env`], parameterized on the capture URL for tests.
+pub fn claude_env_for(capture_base_url: Option<&str>) -> Vec<(String, String)> {
+    let mut env = vec![("DISABLE_AUTOUPDATER".to_string(), "1".to_string())];
+    if let Some(url) = capture_base_url.map(str::trim).filter(|u| !u.is_empty()) {
+        env.push(("ANTHROPIC_BASE_URL".to_string(), url.to_string()));
+    }
+    env
+}
+
+/// Borrow owned `(key, value)` env pairs as the `(&str, &str)` slice shape expected by
+/// [`run_command`] / [`spawn_long_lived`].
+pub fn env_pairs(env: &[(String, String)]) -> Vec<(&str, &str)> {
+    env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Serializes the one test that mutates process env in this binary.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn explicit_missing_binary_is_reported() {
         let err = resolve_bin(Some(Path::new("C:/definitely/missing/agent-cli.exe")), "claude").unwrap_err();
         assert!(err.contains("configured binary not found"));
+    }
+
+    #[test]
+    fn claude_env_disables_autoupdate_and_adds_capture_only_when_set() {
+        let base = claude_env_for(None);
+        assert_eq!(base, vec![("DISABLE_AUTOUPDATER".to_string(), "1".to_string())]);
+        assert_eq!(claude_env_for(Some("")), base);
+        assert_eq!(claude_env_for(Some("   ")), base);
+
+        let captured = claude_env_for(Some(" http://127.0.0.1:9999/a/claude "));
+        assert_eq!(
+            captured,
+            vec![("DISABLE_AUTOUPDATER".to_string(), "1".to_string()), ("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:9999/a/claude".to_string()),]
+        );
+        let pairs = env_pairs(&captured);
+        assert_eq!(pairs[0], ("DISABLE_AUTOUPDATER", "1"));
+        assert_eq!(pairs[1], ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9999/a/claude"));
+    }
+
+    #[test]
+    fn claude_env_reads_capture_env_var() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os(CAPTURE_CLAUDE_BASE_URL_ENV);
+        std::env::remove_var(CAPTURE_CLAUDE_BASE_URL_ENV);
+        assert_eq!(claude_env(), vec![("DISABLE_AUTOUPDATER".to_string(), "1".to_string())]);
+        assert!(env_capture_overrides().is_empty());
+
+        std::env::set_var(CAPTURE_CLAUDE_BASE_URL_ENV, "http://127.0.0.1:4200/a/claude");
+        let env = claude_env();
+        assert_eq!(env[0].0, "DISABLE_AUTOUPDATER");
+        assert_eq!(env.iter().find(|(k, _)| k == "ANTHROPIC_BASE_URL").map(|(_, v)| v.as_str()), Some("http://127.0.0.1:4200/a/claude"));
+        assert_eq!(env_capture_overrides(), vec![("ANTHROPIC_BASE_URL", "http://127.0.0.1:4200/a/claude".to_string())]);
+
+        std::env::set_var(CAPTURE_CLAUDE_BASE_URL_ENV, "   ");
+        assert_eq!(claude_env(), vec![("DISABLE_AUTOUPDATER".to_string(), "1".to_string())]);
+
+        match saved {
+            Some(v) => std::env::set_var(CAPTURE_CLAUDE_BASE_URL_ENV, v),
+            None => std::env::remove_var(CAPTURE_CLAUDE_BASE_URL_ENV),
+        }
     }
 }

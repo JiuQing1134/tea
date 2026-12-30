@@ -250,6 +250,8 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         ptc: opts.ptc,
         ptc_limits: Default::default(),
         layout_mode: crate::run::parse_layout_mode_arg(opts.layout_mode.as_deref())?,
+        trace_role: tea_core::trace::CallRole::Main,
+        trace_target: None,
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let hooks = hook_specs(&eff);
@@ -587,7 +589,10 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
             }
             let (orch, mcp_sessions) = build_exec(&cwd, &exec).await?;
             let rx = orch.subscribe();
-            let steered = match orch.steer(&task_id, &text) {
+            // `task steer` on a stopped (paused/done/failed) task starts a
+            // follow-up turn on the same session; while a live worker runs it
+            // behaves as a live steer (Orchestrator::follow_up).
+            let steered = match orch.follow_up(&task_id, &text) {
                 Ok(t) => t,
                 Err(e) => {
                     shutdown_mcp(&mcp_sessions).await;

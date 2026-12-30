@@ -4,9 +4,11 @@ use crate::budget::{Budget, BudgetState};
 use crate::dispatch::dispatch_calls;
 use crate::hooks::{HookEvent, HookOutcome, HookRunner};
 use crate::injection::detect_prompt_injection;
+use crate::trace::{CallRole, TraceResponse, TraceSource, TraceTarget};
 use crate::verifier::Verifier;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +19,7 @@ use tea_context::{
 use tea_llm::provider::{LlmError, ModelRequest, Provider, StreamEvent};
 use tea_policy::{Decision, Effect, PolicyEngine, PolicyMode};
 use tea_protocol::{
-    count_diagnostics, Block, DiagnosticsProvider, DiagnosticsReport, EventLog, FinishReason, ImageRef, Message, PreImage, Role, ToolCall, ToolResult,
+    count_diagnostics, Block, DiagnosticsProvider, DiagnosticsReport, Event, EventLog, FinishReason, ImageRef, Message, PreImage, Role, ToolCall, ToolResult,
     ToolStatus, Usage,
 };
 use tea_tools::context::{validate_context_edit, ContextOp, ContextView};
@@ -217,6 +219,86 @@ fn is_no_verify_plan(preview: &str) -> bool {
     preview.contains("no verify plan")
 }
 
+/// Verification state for the current turn (evidence from the `verify` tool
+/// and `office_check`). The string keys are the `status` values written to
+/// `verify/result` events; legacy ToolStatus spellings (`ok`, `error`,
+/// `timeout`, ...) still deserialize as aliases so older logs stay readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStatus {
+    /// No verification evidence has been produced in this turn yet.
+    NotRun,
+    /// The latest verification succeeded.
+    #[serde(alias = "ok")]
+    Passed,
+    /// The latest verification failed (tool error, non-zero exit, timeout, ...).
+    #[serde(alias = "error", alias = "timeout", alias = "truncated", alias = "unknown")]
+    Failed,
+    /// The verification call was refused by policy/approval/hooks before it ran.
+    Denied,
+    /// Verification does not apply to this project (`no verify plan`).
+    #[serde(alias = "not_applicable", alias = "no_verify_plan")]
+    Skipped,
+}
+
+impl VerificationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Denied => "denied",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// Map a `verify` / `office_check` tool result to a verification status.
+    /// `not_applicable` is the tool's explicit "no verify plan" signal, a
+    /// terminal skip rather than a failure.
+    pub fn from_tool_result(result: &ToolResult, not_applicable: bool) -> Self {
+        if not_applicable {
+            Self::Skipped
+        } else {
+            match result.status {
+                ToolStatus::Ok => Self::Passed,
+                ToolStatus::Denied => Self::Denied,
+                _ => Self::Failed,
+            }
+        }
+    }
+
+    /// Whether this status counts as a passing verification.
+    pub fn passed(self) -> bool {
+        self == Self::Passed
+    }
+}
+
+impl std::fmt::Display for VerificationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `verified` label reported on the `turn/ended` event of a finished turn.
+/// Byte-compatible with the pre-enum vocabulary
+/// (`gate_disabled` / `not_required` / `failed` / `passed` / `not_applicable` /
+/// `missing`).
+fn verified_label(verify_gate: bool, files_changed: bool, lsp_errors: usize, status: VerificationStatus) -> &'static str {
+    if !verify_gate {
+        "gate_disabled"
+    } else if !files_changed {
+        "not_required"
+    } else if lsp_errors > 0 || matches!(status, VerificationStatus::Failed | VerificationStatus::Denied) {
+        "failed"
+    } else if status == VerificationStatus::Passed {
+        "passed"
+    } else if status == VerificationStatus::Skipped {
+        "not_applicable"
+    } else {
+        "missing"
+    }
+}
+
 /// Tools whose output is untrusted external content (web/MCP). Their results
 /// are wrapped in an envelope and raise the turn's taint flag.
 fn is_external_content_tool(name: &str) -> bool {
@@ -229,44 +311,208 @@ fn is_file_content_tool(name: &str) -> bool {
     matches!(name, "read" | "read_handle" | "grep" | "office_read")
 }
 
+/// Marker that opens an external-content envelope (`wrap_untrusted_content`).
+const EXTERNAL_CONTENT_MARKER: &str = "<<<EXTERNAL_CONTENT";
+
 /// Wrap untrusted content in the external-content envelope, neutralizing any
 /// forged delimiter inside it so the model can tell data from fences.
 fn wrap_untrusted_content(text: &str, header: &str) -> String {
-    let safe = text.replace("<<<EXTERNAL_CONTENT", "<<< EXTERNAL_CONTENT").replace("EXTERNAL_CONTENT>>>", "EXTERNAL_CONTENT >>>");
+    let safe = text.replace(EXTERNAL_CONTENT_MARKER, "<<< EXTERNAL_CONTENT").replace("EXTERNAL_CONTENT>>>", "EXTERNAL_CONTENT >>>");
     format!("{header}\n<<<EXTERNAL_CONTENT\n{safe}\nEXTERNAL_CONTENT>>>")
 }
 
-/// Inspect one tool result for a taint source. Returns `(taint reason, event
-/// data)` when this result raises the turn's taint flag: any external-content
-/// tool result, or a successful file-content tool result carrying a
-/// prompt-injection payload. Mirrors the result-processing scan below; used by
-/// the sequential mixed-batch path so a sibling side-effect call in the same
-/// model step cannot outrun the taint check.
-fn taint_from_result(tool_name: &str, args: &serde_json::Value, r: &ToolResult) -> Option<(String, serde_json::Value)> {
+/// Provenance of a session's taint (the `source` field of `taint/raised`).
+/// Serialized names match the existing event vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaintSource {
+    ExternalToolResult,
+    InjectedFileContent,
+    ConversationHistory,
+    EventLog,
+    Unknown,
+}
+
+impl TaintSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExternalToolResult => "external_tool_result",
+            Self::InjectedFileContent => "injected_file_content",
+            Self::ConversationHistory => "conversation_history",
+            Self::EventLog => "event_log",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse the `source` field of a `taint/raised` event; unknown values map
+    /// to `Unknown` instead of failing.
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "external_tool_result" => Self::ExternalToolResult,
+            "injected_file_content" => Self::InjectedFileContent,
+            "conversation_history" => Self::ConversationHistory,
+            "event_log" => Self::EventLog,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl std::fmt::Display for TaintSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for TaintSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TaintSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw))
+    }
+}
+
+/// Session taint derived purely from the event log. `Clean` means no
+/// untrusted external content is considered to be in context; `Tainted`
+/// carries the provenance of the latest `taint/raised` event and stays in
+/// effect until a later `taint/cleared` event.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TaintState {
+    #[default]
+    Clean,
+    Tainted {
+        /// Human-readable reason, e.g. `web_fetch (call c1)`.
+        reason: String,
+        /// Provenance of the raise (`source` of the `taint/raised` event).
+        source: TaintSource,
+        /// Tool that produced the untrusted content, when known.
+        tool: Option<String>,
+        /// Tool-call id that produced the untrusted content, when known.
+        call_id: Option<String>,
+        /// `seq` of the `taint/raised` event that established this state.
+        since_seq: u64,
+    },
+}
+
+impl TaintState {
+    /// Whether the session is currently tainted.
+    pub fn is_tainted(&self) -> bool {
+        matches!(self, Self::Tainted { .. })
+    }
+
+    pub fn source(&self) -> Option<TaintSource> {
+        match self {
+            Self::Clean => None,
+            Self::Tainted { source, .. } => Some(*source),
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Clean => None,
+            Self::Tainted { reason, .. } => Some(reason),
+        }
+    }
+
+    pub fn tool(&self) -> Option<&str> {
+        match self {
+            Self::Clean => None,
+            Self::Tainted { tool, .. } => tool.as_deref(),
+        }
+    }
+
+    pub fn call_id(&self) -> Option<&str> {
+        match self {
+            Self::Clean => None,
+            Self::Tainted { call_id, .. } => call_id.as_deref(),
+        }
+    }
+
+    pub fn since_seq(&self) -> Option<u64> {
+        match self {
+            Self::Clean => None,
+            Self::Tainted { since_seq, .. } => Some(*since_seq),
+        }
+    }
+
+    /// Build the `Tainted` state described by one `taint/raised` payload.
+    fn from_raise_data(data: &serde_json::Value, seq: u64) -> Self {
+        let source = TaintSource::parse(data.get("source").and_then(|v| v.as_str()).unwrap_or(""));
+        let tool = data.get("tool").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        let call_id = data.get("call_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        let explicit_reason = data.get("reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let detail = data.get("detail").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let reason = if let Some(r) = explicit_reason {
+            r.to_string()
+        } else if matches!(source, TaintSource::ConversationHistory | TaintSource::EventLog) {
+            detail
+                .unwrap_or(match source {
+                    TaintSource::ConversationHistory => "conversation history",
+                    _ => "prior turn in this session",
+                })
+                .to_string()
+        } else {
+            match (&tool, &call_id) {
+                (Some(tool), Some(call)) if source == TaintSource::InjectedFileContent => format!("{tool} (call {call}, injected content)"),
+                (Some(tool), Some(call)) => format!("{tool} (call {call})"),
+                (Some(tool), None) => tool.clone(),
+                _ => source.as_str().to_string(),
+            }
+        };
+        Self::Tainted { reason, source, tool, call_id, since_seq: seq }
+    }
+}
+
+/// The single pure taint reducer: fold `taint/raised` / `taint/cleared`
+/// events in log order into the current [`TaintState`]. Every `taint/raised`
+/// replaces the state (its `source` is the provenance and the event `seq` is
+/// `since_seq`); `taint/cleared` resets to `Clean`; all other events are inert.
+pub fn reduce_taint(events: &[Event]) -> TaintState {
+    let mut state = TaintState::Clean;
+    for event in events {
+        state = match event.kind.as_str() {
+            "taint/raised" => TaintState::from_raise_data(&event.data, event.seq),
+            "taint/cleared" => TaintState::Clean,
+            _ => state,
+        };
+    }
+    state
+}
+
+/// Best-effort detection of an external-content envelope in resumed history
+/// (covers sessions whose event log has no `taint/raised` event for it).
+fn messages_have_external_envelope(messages: &[Message]) -> bool {
+    messages.iter().any(|m| serde_json::to_string(&m.content).map(|s| s.contains(EXTERNAL_CONTENT_MARKER)).unwrap_or(false))
+}
+
+/// Inspect one tool result for a taint source. Returns the `taint/raised`
+/// event payload when this result raises the turn's taint flag: any
+/// external-content tool result, or a successful file-content tool result
+/// carrying a prompt-injection payload. Mirrors the result-processing scan
+/// below; used by the sequential mixed-batch path so a sibling side-effect
+/// call in the same model step cannot outrun the taint check.
+fn taint_from_result(tool_name: &str, args: &serde_json::Value, r: &ToolResult) -> Option<serde_json::Value> {
     if is_external_content_tool(tool_name) {
-        return Some((
-            format!("{tool_name} (call {})", r.call_id),
-            serde_json::json!({
-                "tool": tool_name,
-                "call_id": r.call_id,
-                "source": "external_tool_result",
-            }),
-        ));
+        return Some(serde_json::json!({
+            "tool": tool_name,
+            "call_id": r.call_id,
+            "source": "external_tool_result",
+        }));
     }
     if is_file_content_tool(tool_name) && r.status == ToolStatus::Ok {
         let content_text = r.content_text(tool_name);
         if let Some(pattern) = detect_prompt_injection(&content_text) {
             let path = args.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
-            return Some((
-                format!("{tool_name} (call {}, injected content)", r.call_id),
-                serde_json::json!({
-                    "tool": tool_name,
-                    "call_id": r.call_id,
-                    "source": "injected_file_content",
-                    "pattern": pattern,
-                    "path": path,
-                }),
-            ));
+            return Some(serde_json::json!({
+                "tool": tool_name,
+                "call_id": r.call_id,
+                "source": "injected_file_content",
+                "pattern": pattern,
+                "path": path,
+            }));
         }
     }
     None
@@ -1100,6 +1346,13 @@ pub struct RunConfig {
     /// `set_layout_mode`). `None` uses the rules' resolved default (project
     /// `.tea/layout.toml` > user `[layout] mode` > `enforce`).
     pub layout_mode: Option<tea_layout::LayoutMode>,
+    /// Call role stamped on trace records for model calls made by this run
+    /// (`Main` by default; `Subagent` for delegated child runs).
+    pub trace_role: CallRole,
+    /// Explicit trace destination override (e.g. a subagent writing into its
+    /// parent session's trace). `None` derives the target from this Runner's
+    /// event log file; an in-memory log records nothing.
+    pub trace_target: Option<TraceTarget>,
 }
 
 impl RunConfig {
@@ -1126,6 +1379,8 @@ impl RunConfig {
             ptc: false,
             ptc_limits: tea_ptc::PtcLimits::default(),
             layout_mode: None,
+            trace_role: CallRole::Main,
+            trace_target: None,
         }
     }
 }
@@ -1229,6 +1484,77 @@ pub enum RunOutcome {
     MaxSteps { text: String },
     Cancelled,
     Error { message: String },
+}
+
+/// Terminal outcome of a turn. The string key is the `outcome` field of
+/// `turn/ended` and matches the existing event JSON vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnTerminal {
+    Finished,
+    MaxSteps,
+    Cancelled,
+    Error,
+    Blocked,
+    Interrupted,
+}
+
+impl TurnTerminal {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::MaxSteps => "max_steps",
+            Self::Cancelled => "cancelled",
+            Self::Error => "error",
+            Self::Blocked => "blocked",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// Parse a `turn/ended` outcome string.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "finished" => Some(Self::Finished),
+            "max_steps" => Some(Self::MaxSteps),
+            "cancelled" => Some(Self::Cancelled),
+            "error" => Some(Self::Error),
+            "blocked" => Some(Self::Blocked),
+            "interrupted" => Some(Self::Interrupted),
+            _ => None,
+        }
+    }
+
+    /// Terminal state reported by a [`RunOutcome`] (which has no `Blocked` or
+    /// `Interrupted` variants).
+    pub fn from_run_outcome(outcome: &RunOutcome) -> Self {
+        match outcome {
+            RunOutcome::Finished { .. } => Self::Finished,
+            RunOutcome::MaxSteps { .. } => Self::MaxSteps,
+            RunOutcome::Cancelled => Self::Cancelled,
+            RunOutcome::Error { .. } => Self::Error,
+        }
+    }
+}
+
+impl std::fmt::Display for TurnTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Number of `turn/started` events in `events` not yet balanced by a
+/// `turn/ended` event. A non-zero count means an earlier run crashed or was
+/// killed mid-turn and the next run must synthesize an interrupted close.
+pub fn open_turn_count(events: &[Event]) -> usize {
+    let mut open = 0usize;
+    for event in events {
+        match event.kind.as_str() {
+            "turn/started" => open += 1,
+            "turn/ended" => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    open
 }
 
 impl RunOutcome {
@@ -1642,6 +1968,51 @@ impl CompactionRun<'_> {
     }
 }
 
+/// Open-turn guard for one `run_loop_inner` invocation. It owns the single
+/// matching `turn/ended` for its `turn/started`: [`TurnGuard::end`] routes
+/// every explicit terminal path through [`TurnTerminal`], and `Drop` closes a
+/// turn whose future was dropped before reaching a terminal state (aborted or
+/// panicked task) as [`TurnTerminal::Interrupted`], so the log never keeps an
+/// unmatched `turn/started` from an in-process failure.
+struct TurnGuard<'a> {
+    runner: &'a Runner,
+    closed: bool,
+}
+
+impl<'a> TurnGuard<'a> {
+    /// Emit `turn/started` and open the guard for this turn.
+    fn start(runner: &'a Runner, started: serde_json::Value) -> Self {
+        runner.emit("turn/started", started);
+        Self { runner, closed: false }
+    }
+
+    /// Emit the one matching `turn/ended` with `outcome` taken from `terminal`
+    /// (idempotent: a second call is a no-op).
+    fn end(&mut self, terminal: TurnTerminal, mut extra: serde_json::Value) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        match extra.as_object_mut() {
+            Some(obj) => {
+                obj.insert("outcome".to_string(), serde_json::Value::String(terminal.as_str().to_string()));
+            }
+            None => {
+                extra = serde_json::json!({ "outcome": terminal.as_str() });
+            }
+        }
+        self.runner.emit("turn/ended", extra);
+    }
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.end(TurnTerminal::Interrupted, serde_json::json!({ "reason": "turn was dropped before it reached a terminal state" }));
+        }
+    }
+}
+
 impl Runner {
     pub fn new(provider: Arc<dyn Provider>, registry: Arc<ToolRegistry>, events: Arc<Mutex<EventLog>>, ctx: ToolCtx) -> Self {
         Self {
@@ -1705,6 +2076,17 @@ impl Runner {
     pub fn with_policy(mut self, policy: Arc<PolicyEngine>) -> Self {
         self.policy = Some(policy);
         self
+    }
+
+    /// Effective trace destination for a run: the explicit `RunConfig`
+    /// override when set, otherwise derived from this Runner's event log file.
+    /// `None` for in-memory event logs (no recording).
+    fn trace_target(&self, cfg: &RunConfig) -> Option<TraceTarget> {
+        if let Some(target) = &cfg.trace_target {
+            return Some(target.clone());
+        }
+        let log = self.events.lock().ok()?;
+        TraceTarget::from_event_log(&log)
     }
 
     /// Whether the tool layer must enforce workspace containment this turn.
@@ -1879,6 +2261,27 @@ impl Runner {
         self.emit("context/compaction_recovered", serde_json::json!({"compaction_id": orphan}));
     }
 
+    /// Crash recovery for the turn envelope. If the event log holds more
+    /// `turn/started` than `turn/ended` events (a previous process died or was
+    /// killed mid-turn), synthesize one `turn/ended` with outcome
+    /// `interrupted` per unmatched start before a new turn can begin. Returns
+    /// the number of synthesized closes. Called at the start of every turn,
+    /// before the new `turn/started`.
+    fn recover_orphaned_turn(&self) -> usize {
+        let open = self.events.lock().map(|log| open_turn_count(log.events())).unwrap_or(0);
+        for _ in 0..open {
+            self.emit(
+                "turn/ended",
+                serde_json::json!({
+                    "outcome": TurnTerminal::Interrupted.as_str(),
+                    "reason": "turn was left open by an earlier run",
+                    "recovered": true,
+                }),
+            );
+        }
+        open
+    }
+
     fn event_storage_error(&self) -> Option<String> {
         match self.events.lock() {
             Ok(log) => log.write_error().map(str::to_string),
@@ -1889,7 +2292,7 @@ impl Runner {
     /// Stop the turn before another external side effect when the append-only
     /// log has lost durability. The two diagnostic events stay in memory (the
     /// log's write-error flag is sticky), so live clients can explain why.
-    fn storage_failure(&self) -> Option<RunOutcome> {
+    fn storage_failure(&self, turn: &mut TurnGuard<'_>) -> Option<RunOutcome> {
         let error = self.event_storage_error()?;
         let message = format!("refusing to continue because the event log is not durable: {error}");
         self.emit(
@@ -1900,7 +2303,7 @@ impl Runner {
                 "message": message,
             }),
         );
-        self.emit("turn/ended", serde_json::json!({"outcome": "error", "message": message}));
+        turn.end(TurnTerminal::Error, serde_json::json!({"message": message}));
         Some(RunOutcome::Error { message })
     }
 
@@ -2316,7 +2719,7 @@ impl Runner {
     /// the plain [`dispatch_calls`] batch (parallel-safe reads overlap). In
     /// PTC mode every allowed call is `run_code`; the kernel executes it
     /// itself so its sub-calls share the policy/approval/hook/taint pipeline.
-    async fn dispatch_allowed(&self, calls: Vec<ToolCall>, ctx: &ToolCtx, cfg: &RunConfig, taint: &mut Option<String>) -> Vec<ToolResult> {
+    async fn dispatch_allowed(&self, calls: Vec<ToolCall>, ctx: &ToolCtx, cfg: &RunConfig, taint: &mut TaintState) -> Vec<ToolResult> {
         if !cfg.ptc {
             return dispatch_calls(self.registry.clone(), calls, ctx).await;
         }
@@ -2338,7 +2741,7 @@ impl Runner {
     /// every binding call through `guard_call` → `run_pre_tool_hooks` →
     /// `dispatch_calls` (with policy/approval/hook events, taint updates,
     /// changed-path aggregation, screenshot forwarding and limits).
-    async fn execute_ptc_program(&self, call: &ToolCall, ctx: &ToolCtx, cfg: &RunConfig, taint: &mut Option<String>) -> ToolResult {
+    async fn execute_ptc_program(&self, call: &ToolCall, ctx: &ToolCtx, cfg: &RunConfig, taint: &mut TaintState) -> ToolResult {
         let started = std::time::Instant::now();
         let code = call.arguments.get("code").and_then(|v| v.as_str()).unwrap_or("");
         let description = call.arguments.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -2369,7 +2772,7 @@ impl Runner {
         let program_cancel = ctx.cancel.child_token();
         let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<tea_ptc::SubcallRequest>();
         let mut handle = tea_ptc::spawn_program(js, tool_names, limits.clone(), req_tx);
-        let taint_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(taint.clone()));
+        let taint_shared: Arc<Mutex<TaintState>> = Arc::new(Mutex::new(taint.clone()));
         let untrusted = Arc::new(AtomicBool::new(false));
         let changed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let pre_images: Arc<Mutex<Vec<PreImage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2465,9 +2868,9 @@ impl Runner {
         }
         // Propagate taint raised by any sub-call into the turn's local state
         // (the `taint/raised` event was already emitted by the sub-call).
-        if let Some(reason) = taint_shared.lock().ok().and_then(|t| t.clone()) {
-            if taint.is_none() {
-                *taint = Some(reason);
+        if let Ok(t) = taint_shared.lock() {
+            if t.is_tainted() {
+                *taint = t.clone();
             }
         }
         let changed_paths: Vec<String> = {
@@ -2548,7 +2951,7 @@ impl Runner {
         limits: &tea_ptc::PtcLimits,
         program_cancel: &CancellationToken,
         started: std::time::Instant,
-        taint_shared: Arc<Mutex<Option<String>>>,
+        taint_shared: Arc<Mutex<TaintState>>,
         untrusted: Arc<AtomicBool>,
         rw: Arc<tokio::sync::RwLock<()>>,
         sem: Arc<tokio::sync::Semaphore>,
@@ -2589,7 +2992,7 @@ impl Runner {
                 "args": req.args,
             }),
         );
-        let tainted_now = taint_shared.lock().map(|t| t.is_some()).unwrap_or(false);
+        let tainted_now = taint_shared.lock().map(|t| t.is_tainted()).unwrap_or(false);
         // Layout convention gate for new files created by this sub-call.
         let mut layout_notes: Vec<String> = Vec::new();
         let mut layout_new_files: Vec<String> = Vec::new();
@@ -2685,17 +3088,12 @@ impl Runner {
 
         // Taint scan: external-content tools and injected file content raise
         // the turn's taint flag (persisted via the `taint/raised` event).
-        if let Some((reason, data)) = taint_from_result(&req.tool, &req.args, &result) {
+        if let Some(data) = taint_from_result(&req.tool, &req.args, &result) {
             untrusted.store(true, Ordering::SeqCst);
-            let mut raised = false;
             if let Ok(mut t) = taint_shared.lock() {
-                if t.is_none() {
-                    *t = Some(reason);
-                    raised = true;
+                if !t.is_tainted() {
+                    *t = self.raise_taint_event(data);
                 }
-            }
-            if raised {
-                self.emit("taint/raised", data);
             }
         }
         // post_tool hooks: observational, same shape as the main loop.
@@ -3047,7 +3445,8 @@ impl Runner {
         if cfg.compaction_llm {
             let (model, effort) = summarizer_model_and_effort(cfg);
             let transcript = render_compaction_transcript(messages, COMPACT_TRANSCRIPT_MAX_CHARS);
-            match self.call_summarizer(&model, task, &transcript, cfg.compaction_summary_max_tokens, effort).await {
+            let trace_target = self.trace_target(cfg);
+            match self.call_summarizer(&model, task, &transcript, cfg.compaction_summary_max_tokens, effort, trace_target.as_ref()).await {
                 Ok(llm_text) if llm_text.trim().chars().count() >= 20 => {
                     let new_summary = llm_augmented_summary(&result.summary, &llm_text);
                     if replace_compacted_summary(&mut result.messages, &new_summary) {
@@ -3123,7 +3522,15 @@ impl Runner {
     /// Ask the summarizer model for a narrative compaction summary. `model`,
     /// `reasoning_effort` and `max_tokens` come from the RunConfig / role
     /// selection (see [`summarizer_model_and_effort`]).
-    async fn call_summarizer(&self, model: &str, task: &str, transcript: &str, max_tokens: u64, reasoning_effort: Option<String>) -> Result<String, String> {
+    async fn call_summarizer(
+        &self,
+        model: &str,
+        task: &str,
+        transcript: &str,
+        max_tokens: u64,
+        reasoning_effort: Option<String>,
+        trace_target: Option<&TraceTarget>,
+    ) -> Result<String, String> {
         let max_output_tokens = if max_tokens == 0 { None } else { Some(max_tokens.min(u64::from(u32::MAX)) as u32) };
         let req = ModelRequest {
             model: model.to_string(),
@@ -3140,14 +3547,37 @@ impl Runner {
             reasoning_effort,
         };
         let fut = async {
-            let mut stream = self.provider.stream(req, CancellationToken::new()).await.map_err(|e| format!("summarizer call failed: {e}"))?;
+            let mut stream = self.provider.stream(req.clone(), CancellationToken::new()).await.map_err(|e| format!("summarizer call failed: {e}"))?;
             let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut reasoning_signature: Option<String> = None;
+            let mut usage: Option<Usage> = None;
+            let mut finish_reason: Option<FinishReason> = None;
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
+                    Ok(StreamEvent::ReasoningDelta { text: t }) => reasoning.push_str(&t),
+                    Ok(StreamEvent::ReasoningSignature { signature }) => match &mut reasoning_signature {
+                        Some(sig) => sig.push_str(&signature),
+                        None => reasoning_signature = Some(signature),
+                    },
+                    Ok(StreamEvent::Usage { usage: u }) => usage = Some(u),
+                    Ok(StreamEvent::Finish { reason, .. }) => finish_reason = Some(reason),
                     Ok(_) => {}
                     Err(e) => return Err(format!("summarizer stream failed: {e}")),
                 }
+            }
+            if let Some(target) = trace_target {
+                let response = TraceResponse {
+                    text: text.clone(),
+                    reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+                    reasoning_signature,
+                    tool_calls: Vec::new(),
+                    finish_reason: finish_reason.map(crate::trace::finish_reason_key),
+                    usage: usage.as_ref().map(crate::trace::usage_view),
+                    tool_results: Vec::new(),
+                };
+                crate::trace::record_if_enabled(Some(target), TraceSource::Tea, CallRole::Compaction, None, Some(task), &req, &response);
             }
             Ok::<String, String>(text)
         };
@@ -3157,63 +3587,70 @@ impl Runner {
         }
     }
 
+    /// Current session taint, derived from the event log through the single
+    /// pure reducer [`reduce_taint`].
+    fn current_taint(&self) -> TaintState {
+        self.events.lock().map(|log| reduce_taint(log.events())).unwrap_or(TaintState::Clean)
+    }
+
+    /// Emit `taint/raised` and return the reducer-derived state now in effect.
+    fn raise_taint_event(&self, data: serde_json::Value) -> TaintState {
+        let fallback = TaintState::from_raise_data(&data, 0);
+        self.emit("taint/raised", data);
+        let state = self.current_taint();
+        if state.is_tainted() {
+            state
+        } else {
+            fallback
+        }
+    }
+
     /// Derive the turn-start taint state (Phase 5): untrusted external content
     /// in the conversation makes side-effect tools require explicit per-call
     /// confirmation. A resumed session whose projected history contains an
     /// external-content envelope starts tainted.
     ///
-    /// Taint persists across turns of a session: a prior `taint/raised`
-    /// event in the log keeps the session tainted even after the external
-    /// content itself was compacted out of the message history. A later
-    /// `taint/cleared` event (explicit user acknowledgement) wins over
-    /// both — the session starts untainted and history envelopes are
-    /// ignored for taint derivation.
-    fn initialize_turn_taint(&self, messages: &[Message]) -> Option<String> {
-        let (taint_cleared, prior_taint) = self
-            .events
-            .lock()
-            .ok()
-            .map(|l| match l.events().iter().rev().find(|e| e.kind == "taint/raised" || e.kind == "taint/cleared") {
-                Some(e) if e.kind == "taint/cleared" => (true, None),
-                Some(e) => (false, Some(e.data.clone())),
-                None => (false, None),
-            })
-            .unwrap_or((false, None));
-        let history_tainted =
-            !taint_cleared && messages.iter().any(|m| serde_json::to_string(&m.content).map(|s| s.contains("<<<EXTERNAL_CONTENT")).unwrap_or(false));
-        let taint: Option<String> = if taint_cleared {
-            None
-        } else if history_tainted {
-            Some("conversation history".to_string())
-        } else if prior_taint.is_some() {
-            Some("prior turn in this session".to_string())
-        } else {
-            None
+    /// The persisted state comes from [`reduce_taint`] over the event log:
+    /// taint persists across turns of a session (a prior `taint/raised` keeps
+    /// it after the external content was compacted out of the message
+    /// history), and a later `taint/cleared` event (explicit user
+    /// acknowledgement) wins over both — the session starts untainted and
+    /// history envelopes are ignored. A tainted turn start re-emits the
+    /// existing `taint/raised` event shape (`conversation_history` wins over
+    /// `event_log`, as before) and returns the reducer state.
+    fn initialize_turn_taint(&self, messages: &[Message]) -> TaintState {
+        let (mut state, cleared) = match self.events.lock() {
+            Ok(log) => {
+                let events = log.events();
+                let cleared = matches!(
+                    events.iter().rev().find(|e| e.kind == "taint/raised" || e.kind == "taint/cleared"),
+                    Some(e) if e.kind == "taint/cleared"
+                );
+                (reduce_taint(events), cleared)
+            }
+            Err(_) => return TaintState::Clean,
         };
-        if taint_cleared {
+        if cleared {
             // Explicitly cleared by the user: stay untainted at turn start.
-        } else if history_tainted {
-            self.emit(
-                "taint/raised",
-                serde_json::json!({
-                    "tool": "history",
-                    "call_id": null,
-                    "source": "conversation_history",
-                    "detail": "conversation history",
-                }),
-            );
-        } else if let Some(prev) = &prior_taint {
-            self.emit(
-                "taint/raised",
-                serde_json::json!({
-                    "tool": prev.get("tool").cloned().unwrap_or(serde_json::json!("event_log")),
-                    "call_id": prev.get("call_id").cloned().unwrap_or(serde_json::Value::Null),
-                    "source": "event_log",
-                    "detail": "prior turn in this session",
-                }),
-            );
+            return TaintState::Clean;
         }
-        taint
+        if messages_have_external_envelope(messages) {
+            state = self.raise_taint_event(serde_json::json!({
+                "tool": "history",
+                "call_id": null,
+                "source": "conversation_history",
+                "detail": "conversation history",
+            }));
+        } else if let TaintState::Tainted { tool, call_id, .. } = state.clone() {
+            let data = serde_json::json!({
+                "tool": tool.unwrap_or_else(|| "event_log".to_string()),
+                "call_id": call_id,
+                "source": "event_log",
+                "detail": "prior turn in this session",
+            });
+            state = self.raise_taint_event(data);
+        }
+        state
     }
 
     /// Planner pre-pass (Phase 0 / D4/D19): on-demand only. It runs on the
@@ -3223,7 +3660,14 @@ impl Runner {
     /// cancellation token and is bounded by `PLANNER_TIMEOUT_SECS` (or the
     /// Runner override): a timeout/error emits `plan/fallback` and the turn
     /// continues without a plan; cancellation ends the turn as cancelled.
-    async fn run_planner_prepass(&self, input: &str, cfg: &RunConfig, cancel: &CancellationToken, messages: &mut Vec<Message>) -> Option<RunOutcome> {
+    async fn run_planner_prepass(
+        &self,
+        input: &str,
+        cfg: &RunConfig,
+        cancel: &CancellationToken,
+        messages: &mut Vec<Message>,
+        turn: &mut TurnGuard<'_>,
+    ) -> Option<RunOutcome> {
         if !cfg.plan_first {
             return None;
         }
@@ -3234,6 +3678,10 @@ impl Runner {
                 self.emit("role/switched", serde_json::json!({"role": "planner", "model": planner_model, "main_model": cfg.model}));
             }
             let planner = crate::planner::Planner::new(self.provider.clone(), planner_model);
+            let planner = match self.trace_target(cfg) {
+                Some(target) => planner.with_trace(target, input),
+                None => planner,
+            };
             let timeout = self.planner_timeout.unwrap_or_else(|| std::time::Duration::from_secs(crate::planner::PLANNER_TIMEOUT_SECS));
             match planner.plan_with_timeout(input, cancel.clone(), timeout).await {
                 Ok(plan) => {
@@ -3243,7 +3691,7 @@ impl Runner {
                 Err(e) => {
                     if cancel.is_cancelled() {
                         // Caller cancelled while the planner was running.
-                        return Some(self.finish_cancelled("", "", None));
+                        return Some(self.finish_cancelled(turn, "", "", None));
                     }
                     self.emit("plan/fallback", serde_json::json!({"error": e}));
                 }
@@ -3377,7 +3825,7 @@ impl Runner {
     /// `message/assistant` event (plus `turn/ended` carrying the partial text).
     /// The UI drops its transient stream buffer on those events, so this is
     /// what preserves the partial answer in the transcript and resumed history.
-    fn finish_cancelled(&self, partial_text: &str, partial_reasoning: &str, partial_signature: Option<&str>) -> RunOutcome {
+    fn finish_cancelled(&self, turn: &mut TurnGuard<'_>, partial_text: &str, partial_reasoning: &str, partial_signature: Option<&str>) -> RunOutcome {
         let mut blocks: Vec<Block> = Vec::new();
         if !partial_reasoning.is_empty() {
             blocks.push(Block::Reasoning { text: partial_reasoning.to_string(), signature: partial_signature.map(str::to_string) });
@@ -3397,14 +3845,7 @@ impl Runner {
                 }),
             );
         }
-        self.emit(
-            "turn/ended",
-            serde_json::json!({
-                "outcome": "cancelled",
-                "text": partial_text,
-                "partial": partial,
-            }),
-        );
+        turn.end(TurnTerminal::Cancelled, serde_json::json!({"text": partial_text, "partial": partial}));
         RunOutcome::Cancelled
     }
 
@@ -3425,12 +3866,7 @@ impl Runner {
             return RunOutcome::Error { message: "refusing to run turn-end hooks because the event log is not durable".to_string() };
         }
         if let Some(hooks) = &self.hooks {
-            let label = match &outcome {
-                RunOutcome::Finished { .. } => "finished",
-                RunOutcome::MaxSteps { .. } => "max_steps",
-                RunOutcome::Cancelled => "cancelled",
-                RunOutcome::Error { .. } => "error",
-            };
+            let label = TurnTerminal::from_run_outcome(&outcome).as_str();
             let event = HookEvent::TurnEnd { outcome: label.to_string() };
             for o in hooks.run(&event).await {
                 self.emit_hook_outcome(&o, serde_json::json!({"outcome": label}));
@@ -3440,27 +3876,33 @@ impl Runner {
     }
 
     async fn run_loop_inner(&self, mut messages: Vec<Message>, input: &str, images: &[ImageRef], cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
-        // Surface a compaction that was interrupted (crash mid-bracket) before
-        // the new turn starts writing events.
+        // Crash recovery before the new turn writes events: close any turn left
+        // open by an earlier process (synthetic interrupted `turn/ended`), then
+        // surface a compaction that was interrupted mid-bracket.
+        self.recover_orphaned_turn();
         self.recover_orphaned_compaction();
+        let trace_target = self.trace_target(cfg);
+        let tool_trace_dir = trace_target.as_ref().map(|t| t.dir.clone());
+        let tool_trace_session_id =
+            trace_target.as_ref().map(|t| t.session_id.clone()).unwrap_or_else(|| self.events.lock().map(|log| log.session_id.clone()).unwrap_or_default());
         let mut started = serde_json::json!({"input": input});
         let mut user_evt = serde_json::json!({"content": input});
         if !images.is_empty() {
             started["images"] = serde_json::json!(images);
             user_evt["images"] = serde_json::json!(images);
         }
-        self.emit("turn/started", started);
+        let mut turn = TurnGuard::start(self, started);
         self.emit("message/user", user_evt);
-        if let Some(outcome) = self.storage_failure() {
+        if let Some(outcome) = self.storage_failure(&mut turn) {
             return outcome;
         }
         // Taint (Phase 5): see `initialize_turn_taint`.
-        let mut taint: Option<String> = self.initialize_turn_taint(&messages);
+        let mut taint: TaintState = self.initialize_turn_taint(&messages);
         // Planner pre-pass (Phase 0 / D4/D19): see `run_planner_prepass`.
-        if let Some(out) = self.run_planner_prepass(input, cfg, &cancel, &mut messages).await {
+        if let Some(out) = self.run_planner_prepass(input, cfg, &cancel, &mut messages, &mut turn).await {
             return out;
         }
-        if let Some(outcome) = self.storage_failure() {
+        if let Some(outcome) = self.storage_failure(&mut turn) {
             return outcome;
         }
         let mut budget = BudgetState::default();
@@ -3487,12 +3929,11 @@ impl Runner {
         let mut last_text = String::new();
         // Verify gate / progress / escalation state
         let mut files_changed = false;
-        let mut verified_ok = false;
-        let mut last_verify_failed = false;
-        // Terminal: project has no verify plan (`verify` tool: "no verify plan").
-        // Sticky for the turn: skips auto-verify retries and the verify gate,
-        // and ends the turn with `verified: "not_applicable"` (not "failed").
-        let mut verify_not_applicable = false;
+        // Verification state for this turn (`verify` and `office_check` evidence).
+        // A later file mutation invalidates `Passed`; `Skipped` (no verify plan)
+        // is sticky for the turn: it skips auto-verify retries and the verify
+        // gate, and ends the turn with `verified: "not_applicable"`.
+        let mut verification = VerificationStatus::NotRun;
         let mut verify_intercepts = 0u32;
         let mut auto_verify_attempts = 0u32;
         let mut steps_since_change = 0u32;
@@ -3520,16 +3961,16 @@ impl Runner {
         let mut length_continuations = 0u32;
 
         loop {
-            if let Some(outcome) = self.storage_failure() {
+            if let Some(outcome) = self.storage_failure(&mut turn) {
                 return outcome;
             }
             if cancel.is_cancelled() {
                 // Caller asked to stop: a cancelled turn is not an error.
-                return self.finish_cancelled("", "", None);
+                return self.finish_cancelled(&mut turn, "", "", None);
             }
             if !budget.check_step(&cfg.budget) {
                 self.emit("error", serde_json::json!({"scope": "budget", "code": "max_steps", "message": "max steps reached"}));
-                self.emit("turn/ended", serde_json::json!({"outcome": "max_steps", "text": last_text}));
+                turn.end(TurnTerminal::MaxSteps, serde_json::json!({"text": last_text}));
                 return RunOutcome::MaxSteps { text: last_text };
             }
             if cfg.no_progress_limit > 0 && steps_since_change >= cfg.no_progress_limit {
@@ -3549,10 +3990,9 @@ impl Runner {
                         "message": format!("no file changes for {} consecutive steps", steps_since_change),
                     }),
                 );
-                self.emit(
-                    "turn/ended",
+                turn.end(
+                    TurnTerminal::MaxSteps,
                     serde_json::json!({
-                        "outcome": "max_steps",
                         "reason": "no_progress",
                         "blockers": [format!("no file changes for {} consecutive steps", steps_since_change)],
                         "text": last_text,
@@ -3570,7 +4010,7 @@ impl Runner {
                 }
             }
             self.emit("step/started", serde_json::json!({"step": budget.steps, "model": cfg.model}));
-            if let Some(outcome) = self.storage_failure() {
+            if let Some(outcome) = self.storage_failure(&mut turn) {
                 return outcome;
             }
 
@@ -3632,13 +4072,13 @@ impl Runner {
             let (text, reasoning, reasoning_signature, calls, usage, finish_reason) = loop {
                 let mut stream = loop {
                     if cancel.is_cancelled() {
-                        return self.finish_cancelled("", "", None);
+                        return self.finish_cancelled(&mut turn, "", "", None);
                     }
                     // Race stream establishment with cancellation so Stop takes
                     // effect immediately even if the provider ignores its token.
                     let established = tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => return self.finish_cancelled("", "", None),
+                        _ = cancel.cancelled() => return self.finish_cancelled(&mut turn, "", "", None),
                         r = self.provider.stream(req.clone(), cancel.clone()) => r,
                     };
                     match established {
@@ -3646,7 +4086,7 @@ impl Runner {
                         Err(e) => {
                             // Cancellation is neither an error nor retryable.
                             if cancel.is_cancelled() || tea_llm::is_cancelled_error(&e) {
-                                return self.finish_cancelled("", "", None);
+                                return self.finish_cancelled(&mut turn, "", "", None);
                             }
                             if matches!(e, LlmError::ContextOverflow(_)) && !overflow_retried {
                                 overflow_retried = true;
@@ -3691,14 +4131,14 @@ impl Runner {
                                 );
                                 tokio::select! {
                                     biased;
-                                    _ = cancel.cancelled() => return self.finish_cancelled("", "", None),
+                                    _ = cancel.cancelled() => return self.finish_cancelled(&mut turn, "", "", None),
                                     _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
                                 }
                                 continue;
                             }
                             let msg = e.to_string();
                             self.emit("error", serde_json::json!({"scope": "model", "code": e.class_name(), "message": msg}));
-                            self.emit("turn/ended", serde_json::json!({"outcome": "error", "message": msg}));
+                            turn.end(TurnTerminal::Error, serde_json::json!({"message": msg}));
                             return RunOutcome::Error { message: msg };
                         }
                     }
@@ -3716,7 +4156,7 @@ impl Runner {
                         biased;
                         // Stop wins over a pending item: end the turn now and
                         // keep whatever was streamed so far.
-                        _ = cancel.cancelled() => return self.finish_cancelled(&text, &reasoning, reasoning_signature.as_deref()),
+                        _ = cancel.cancelled() => return self.finish_cancelled(&mut turn, &text, &reasoning, reasoning_signature.as_deref()),
                         item = stream.next() => match item {
                             None => break,
                             Some(Ok(StreamEvent::TextDelta { text: t })) => {
@@ -3755,7 +4195,7 @@ impl Runner {
                 if let Some(e) = stream_err {
                     // A provider-reported cancel is a cancelled turn, not an error.
                     if cancel.is_cancelled() || tea_llm::is_cancelled_error(&e) {
-                        return self.finish_cancelled(&text, &reasoning, reasoning_signature.as_deref());
+                        return self.finish_cancelled(&mut turn, &text, &reasoning, reasoning_signature.as_deref());
                     }
                     // Mid-stream break (e.g. a long DeepSeek stream disconnecting):
                     // retry the same request while no tool call has run yet in
@@ -3798,21 +4238,34 @@ impl Runner {
                         }
                         tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => return self.finish_cancelled("", "", None),
+                            _ = cancel.cancelled() => return self.finish_cancelled(&mut turn, "", "", None),
                             _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
                         }
                         continue;
                     }
                     let err = e.to_string();
                     self.emit("error", serde_json::json!({"scope": "model_stream", "code": "stream_error", "message": err}));
-                    self.emit("turn/ended", serde_json::json!({"outcome": "error", "message": err}));
+                    turn.end(TurnTerminal::Error, serde_json::json!({"message": err}));
                     return RunOutcome::Error { message: err };
                 }
                 if cancel.is_cancelled() {
-                    return self.finish_cancelled(&text, &reasoning, reasoning_signature.as_deref());
+                    return self.finish_cancelled(&mut turn, &text, &reasoning, reasoning_signature.as_deref());
                 }
                 break (text, reasoning, reasoning_signature, calls, usage, finish_reason);
             };
+            // Trace every completed model step (one record per request; tool
+            // rounds produce multiple records per turn). Best-effort: trace
+            // errors never fail the turn and in-memory logs record nothing.
+            let trace_response = TraceResponse {
+                text: text.clone(),
+                reasoning: if reasoning.is_empty() { None } else { Some(reasoning.clone()) },
+                reasoning_signature: reasoning_signature.clone(),
+                tool_calls: crate::trace::tool_call_views(&calls),
+                finish_reason: finish_reason.map(crate::trace::finish_reason_key),
+                usage: usage.as_ref().map(crate::trace::usage_view),
+                tool_results: Vec::new(),
+            };
+            crate::trace::record_if_enabled(trace_target.as_ref(), TraceSource::Tea, cfg.trace_role, None, Some(input), &req, &trace_response);
             last_text = text.clone();
             if let Some(sig) = pending_root_cause.clone() {
                 if !text.trim().is_empty() {
@@ -3875,7 +4328,7 @@ impl Runner {
                 );
             }
             messages.push(Message { role: Role::Assistant, content: blocks, usage });
-            if let Some(outcome) = self.storage_failure() {
+            if let Some(outcome) = self.storage_failure(&mut turn) {
                 return outcome;
             }
 
@@ -3886,13 +4339,13 @@ impl Runner {
                 Some(FinishReason::Error) => {
                     let msg = "provider terminated the model stream with an error".to_string();
                     self.emit("error", serde_json::json!({"scope": "model_stream", "code": "provider_error", "message": msg}));
-                    self.emit("turn/ended", serde_json::json!({"outcome": "error", "message": msg}));
+                    turn.end(TurnTerminal::Error, serde_json::json!({"message": msg}));
                     return RunOutcome::Error { message: msg };
                 }
                 Some(FinishReason::ContentFilter) => {
                     let msg = "model response was blocked by the provider content filter".to_string();
                     self.emit("error", serde_json::json!({"scope": "model_stream", "code": "content_filter", "message": msg}));
-                    self.emit("turn/ended", serde_json::json!({"outcome": "blocked", "reason": "content_filter"}));
+                    turn.end(TurnTerminal::Blocked, serde_json::json!({"reason": "content_filter"}));
                     return RunOutcome::Error { message: msg };
                 }
                 Some(FinishReason::Length) => {
@@ -3912,7 +4365,7 @@ impl Runner {
                     }
                     let msg = "model response exceeded the output limit three times; refusing to accept a truncated result".to_string();
                     self.emit("error", serde_json::json!({"scope": "model_stream", "code": "length_limit", "message": msg}));
-                    self.emit("turn/ended", serde_json::json!({"outcome": "error", "message": msg}));
+                    turn.end(TurnTerminal::Error, serde_json::json!({"message": msg}));
                     return RunOutcome::Error { message: msg };
                 }
                 _ => {}
@@ -3987,7 +4440,8 @@ impl Runner {
                 } else {
                     Vec::new()
                 };
-                let verify_failed_before = last_verify_failed || verify_summaries.iter().any(|s| s.contains("FAIL"));
+                let verify_failed_before =
+                    matches!(verification, VerificationStatus::Failed | VerificationStatus::Denied) || verify_summaries.iter().any(|s| s.contains("FAIL"));
                 let risk_tier = turn_risk_tier(files_changed, &changed_deliverables, verify_failed_before, suspicious_hits.len(), pending_todos.len());
                 let suspicious_count = suspicious_hits.len();
                 if !pending_todos.is_empty() && completion_intercepts == 0 {
@@ -4023,34 +4477,66 @@ impl Runner {
                 // model to call `verify`. A failure is fed back to the model
                 // as an `[auto-verify]` message (at most twice per turn); a
                 // pass satisfies the gate without an extra model call.
-                if cfg.verify_gate && files_changed && !verified_ok && !verify_not_applicable && auto_verify_attempts < AUTO_VERIFY_MAX_ATTEMPTS {
+                if cfg.verify_gate
+                    && files_changed
+                    && !matches!(verification, VerificationStatus::Passed | VerificationStatus::Skipped)
+                    && auto_verify_attempts < AUTO_VERIFY_MAX_ATTEMPTS
+                {
                     if let Some(tool) = self.registry.get("verify") {
-                        if let Some(outcome) = self.storage_failure() {
+                        if let Some(outcome) = self.storage_failure(&mut turn) {
                             return outcome;
                         }
                         let attempt_no = auto_verify_attempts + 1;
                         let call = ToolCall { id: format!("auto_verify_{attempt_no}"), name: "verify".to_string(), arguments: serde_json::json!({}) };
-                        let verify_ctx = ToolCtx {
-                            cancel: cancel.clone(),
-                            events: Some({
-                                let log = self.events.clone();
-                                Arc::new(move |kind: &str, data: serde_json::Value| {
-                                    if let Ok(mut l) = log.lock() {
-                                        l.emit(kind, data);
-                                    }
-                                })
-                            }),
-                            workspace_contained: self.workspace_contained(),
-                            step_timeout_ms: cfg.step_timeout_ms,
-                            team_member: self.team_member_id(),
-                            team_home: cfg.team_home.clone(),
-                            ..self.ctx.clone()
+                        // Security: auto-verify is a harness-initiated `verify`
+                        // call, so it must pass the exact same gate as a model-
+                        // issued tool call in the main dispatch loop: policy +
+                        // approval (`guard_call`) then `pre_tool` hooks
+                        // (`run_pre_tool_hooks`), evaluated with the turn's taint
+                        // flag. Otherwise `verify` (which runs shell commands)
+                        // would execute in WorkspaceWrite without the one-time
+                        // approval a manual `verify` call needs, and pre_tool
+                        // hooks could not block it.
+                        let gate: Result<(), Box<ToolResult>> = match self.guard_call(&call, taint.is_tainted()).await {
+                            Ok(()) => self.run_pre_tool_hooks(&call).await,
+                            Err(r) => Err(r),
                         };
-                        // Same per-step timeout as normal dispatch so a hung
-                        // verify cannot stall the turn; on timeout the model
-                        // receives the Timeout preview through the existing
-                        // auto-verify failure feedback path below.
-                        let mut r = crate::dispatch::execute_with_step_timeout(tool.as_ref(), &call, &verify_ctx).await;
+                        if let Some(outcome) = self.storage_failure(&mut turn) {
+                            return outcome;
+                        }
+                        let gate_blocked = gate.is_err();
+                        let mut r = match gate {
+                            // Denied or blocked: never execute. The denied result
+                            // flows through the auto-verify failure feedback path
+                            // below (counts toward the per-turn retry cap).
+                            Err(denied) => *denied,
+                            Ok(()) => {
+                                let verify_ctx = ToolCtx {
+                                    cancel: cancel.clone(),
+                                    events: Some({
+                                        let log = self.events.clone();
+                                        Arc::new(move |kind: &str, data: serde_json::Value| {
+                                            if let Ok(mut l) = log.lock() {
+                                                l.emit(kind, data);
+                                            }
+                                        })
+                                    }),
+                                    workspace_contained: self.workspace_contained(),
+                                    step_timeout_ms: cfg.step_timeout_ms,
+                                    team_member: self.team_member_id(),
+                                    team_home: cfg.team_home.clone(),
+                                    trace_dir: tool_trace_dir.clone(),
+                                    session_id: tool_trace_session_id.clone(),
+                                    ..self.ctx.clone()
+                                };
+                                // Same per-step timeout as normal dispatch so a
+                                // hung verify cannot stall the turn; on timeout
+                                // the model receives the Timeout preview through
+                                // the existing auto-verify failure feedback path
+                                // below.
+                                crate::dispatch::execute_with_step_timeout(tool.as_ref(), &call, &verify_ctx).await
+                            }
+                        };
                         // Same redaction as the normal tool-result path.
                         r.preview = tea_protocol::redact_secrets(&r.preview);
                         if let Some(s) = &mut r.stderr_head {
@@ -4059,22 +4545,24 @@ impl Runner {
                         // Environment triage: append a deterministic `[env hint]`
                         // when the auto-verify output shows a known environment
                         // breakage, so the failure feedback below carries it too.
-                        if let Some(hint) = crate::env_triage::triage_tool_failure("verify", &r.preview) {
-                            r.preview.push('\n');
-                            r.preview.push_str(&hint);
+                        // A call blocked before execution produced no tool output.
+                        if !gate_blocked {
+                            if let Some(hint) = crate::env_triage::triage_tool_failure("verify", &r.preview) {
+                                r.preview.push('\n');
+                                r.preview.push_str(&hint);
+                            }
                         }
                         let summary_text: String = r.preview.chars().take(300).collect();
                         let summary_600: String = r.preview.chars().take(600).collect();
                         if r.status == ToolStatus::Ok {
-                            verified_ok = true;
-                            last_verify_failed = false;
+                            verification = VerificationStatus::Passed;
                             verify_summaries.push(format!("AUTO-VERIFY PASS exit_code={:?}: {summary_text}", r.exit_code));
                             self.emit(
                                 "verify/result",
                                 serde_json::json!({
                                     "call_id": call.id,
                                     "passed": true,
-                                    "status": r.status,
+                                    "status": VerificationStatus::Passed.as_str(),
                                     "exit_code": r.exit_code,
                                     "summary": summary_600,
                                     "auto": true,
@@ -4093,9 +4581,9 @@ impl Runner {
                         } else if is_no_verify_plan(&r.preview) {
                             // No supported project to verify: terminal
                             // `not_applicable` state, not a failure. Do not
-                            // set `last_verify_failed`, do not fire the verify
+                            // mark the turn failed, do not fire the verify
                             // gate, and do not retry auto-verify this turn.
-                            verify_not_applicable = true;
+                            verification = VerificationStatus::Skipped;
                             self.emit(
                                 "verify/auto",
                                 serde_json::json!({
@@ -4108,15 +4596,15 @@ impl Runner {
                             // Fall through to the finish path.
                         } else {
                             auto_verify_attempts += 1;
-                            last_verify_failed = true;
-                            verified_ok = false;
+                            let status = VerificationStatus::from_tool_result(&r, false);
+                            verification = status;
                             verify_summaries.push(format!("AUTO-VERIFY FAIL exit_code={:?}: {summary_text}", r.exit_code));
                             self.emit(
                                 "verify/result",
                                 serde_json::json!({
                                     "call_id": call.id,
-                                    "passed": false,
-                                    "status": r.status,
+                                    "passed": status.passed(),
+                                    "status": status.as_str(),
                                     "exit_code": r.exit_code,
                                     "summary": summary_600,
                                     "auto": true,
@@ -4132,10 +4620,20 @@ impl Runner {
                                 }),
                             );
                             let detail: String = r.preview.chars().take(2000).collect();
-                            messages.push(Message::user(format!(
-                                "[auto-verify] The harness ran `verify` after your changes and it FAILED (exit code {:?}):\n{detail}\nFix the failure(s), then finish again.",
-                                r.exit_code
-                            )));
+                            if gate_blocked {
+                                // The verify call was denied by policy/approval
+                                // or blocked by a pre_tool hook, so it never
+                                // ran: tell the model why instead of reporting a
+                                // fabricated exit code.
+                                messages.push(Message::user(format!(
+                                    "[auto-verify] The harness tried to run `verify` after your changes but the call was blocked before execution:\n{detail}\nVerification did not run; do not claim the changes are verified. Explain what was blocked and what the user needs to approve or unblock, then finish."
+                                )));
+                            } else {
+                                messages.push(Message::user(format!(
+                                    "[auto-verify] The harness ran `verify` after your changes and it FAILED (exit code {:?}):\n{detail}\nFix the failure(s), then finish again.",
+                                    r.exit_code
+                                )));
+                            }
                             continue;
                         }
                     }
@@ -4145,7 +4643,7 @@ impl Runner {
                 // Intercept at most once so a model that refuses to verify
                 // still terminates with an explicit unverified marker. A
                 // project with no verify plan is `not_applicable` — never gate.
-                let needs_verify = cfg.verify_gate && files_changed && !verified_ok && !verify_not_applicable;
+                let needs_verify = cfg.verify_gate && files_changed && !matches!(verification, VerificationStatus::Passed | VerificationStatus::Skipped);
                 if needs_verify && verify_intercepts == 0 {
                     verify_intercepts += 1;
                     self.emit(
@@ -4213,10 +4711,9 @@ impl Runner {
                                     if verdict.failures.is_empty() { "no specific failures provided".to_string() } else { verdict.failures.join("; ") }
                                 );
                                 self.emit("error", serde_json::json!({"scope": "verifier", "code": "verifier_rejected", "message": msg}));
-                                self.emit(
-                                    "turn/ended",
+                                turn.end(
+                                    TurnTerminal::Blocked,
                                     serde_json::json!({
-                                        "outcome": "blocked",
                                         "reason": "verifier_rejected",
                                         "failures": verdict.failures,
                                         "text": text,
@@ -4232,42 +4729,29 @@ impl Runner {
                         }
                     }
                 }
-                let verified_label = if !cfg.verify_gate {
-                    "gate_disabled"
-                } else if !files_changed {
-                    "not_required"
-                } else if lsp_errors > 0 || last_verify_failed {
-                    "failed"
-                } else if verified_ok && lsp_errors == 0 {
-                    "passed"
-                } else if verify_not_applicable {
-                    "not_applicable"
-                } else {
-                    "missing"
-                };
+                let verified = verified_label(cfg.verify_gate, files_changed, lsp_errors, verification);
                 // Deterministic claim annotation (no model round-trip): flag a
                 // final message that claims tests/build passed while the
                 // harness knows verification did not pass. The model is not
                 // re-prompted; the UI/CLI renders the warning next to the badge.
                 let claim_hits = verification_claims_in(&text);
                 let mut claim_warning: Option<serde_json::Value> = None;
-                if files_changed && matches!(verified_label, "failed" | "missing") && !claim_hits.is_empty() {
-                    self.emit("guard/unverified_claim", serde_json::json!({"verified": verified_label, "claims": claim_hits}));
-                    claim_warning = Some(serde_json::json!({"verified": verified_label, "claims": claim_hits}));
+                if files_changed && matches!(verified, "failed" | "missing") && !claim_hits.is_empty() {
+                    self.emit("guard/unverified_claim", serde_json::json!({"verified": verified, "claims": claim_hits}));
+                    claim_warning = Some(serde_json::json!({"verified": verified, "claims": claim_hits}));
                 }
-                if let Some(outcome) = self.storage_failure() {
+                if let Some(outcome) = self.storage_failure(&mut turn) {
                     return outcome;
                 }
                 if !changed_deliverables.is_empty() {
                     let files: Vec<serde_json::Value> = changed_deliverables.iter().map(|p| serde_json::json!({"path": p, "status": "changed"})).collect();
                     self.emit("deliverables/changed", serde_json::json!({"files": files}));
                 }
-                self.emit(
-                    "turn/ended",
+                turn.end(
+                    TurnTerminal::Finished,
                     serde_json::json!({
-                        "outcome": "finished",
                         "text": text,
-                        "verified": verified_label,
+                        "verified": verified,
                         "verifier": if self.verifier.is_some() && files_changed { "pass" } else { "not_run" },
                         "diagnostics_errors": lsp_errors,
                         "pending_todos": pending_todos,
@@ -4286,7 +4770,7 @@ impl Runner {
                     self.emit("tool/result", serde_json::to_value(r).unwrap_or_else(|_| serde_json::json!({})));
                 }
                 self.emit("error", serde_json::json!({"scope": "budget", "code": "max_tool_calls", "message": "max tool calls reached"}));
-                self.emit("turn/ended", serde_json::json!({"outcome": "max_steps", "text": last_text}));
+                turn.end(TurnTerminal::MaxSteps, serde_json::json!({"text": last_text}));
                 return RunOutcome::MaxSteps { text: last_text };
             }
 
@@ -4308,7 +4792,7 @@ impl Runner {
                 call_repeat.insert(c.id.clone(), count);
                 self.emit("tool/call", serde_json::json!({"call_id": c.id, "name": c.name, "args": c.arguments}));
             }
-            if let Some(outcome) = self.storage_failure() {
+            if let Some(outcome) = self.storage_failure(&mut turn) {
                 return outcome;
             }
             let cycle = cycle_period(&tool_sig_history);
@@ -4345,6 +4829,8 @@ impl Runner {
                 step_timeout_ms: cfg.step_timeout_ms,
                 team_member: self.team_member_id(),
                 team_home: cfg.team_home.clone(),
+                trace_dir: tool_trace_dir.clone(),
+                session_id: tool_trace_session_id.clone(),
                 ..self.ctx.clone()
             };
             // Mark the event-log position before any tool in this step runs so
@@ -4372,7 +4858,8 @@ impl Runner {
             // scanned for taint — a sibling `write` cannot run on a policy
             // decision made before the injected `read` result was inspected.
             let taint_capable = |name: &str| is_file_content_tool(name) || is_external_content_tool(name) || name == tea_ptc::RUN_CODE_NAME;
-            let mixed_taint_batch = taint.is_none() && calls.iter().any(|c| taint_capable(&c.name)) && calls.iter().any(|c| is_taint_side_effect_tool(&c.name));
+            let mixed_taint_batch =
+                !taint.is_tainted() && calls.iter().any(|c| taint_capable(&c.name)) && calls.iter().any(|c| is_taint_side_effect_tool(&c.name));
             let mut early_results: HashMap<String, ToolResult> = HashMap::new();
             // Layout convention: per-call notes (warn / fix) appended to the
             // result preview, and the new-file targets created by each call
@@ -4438,20 +4925,20 @@ impl Runner {
                     denied.insert(c.id.clone(), r);
                     continue;
                 }
-                if let Err(r) = self.guard_call(c, taint.is_some()).await {
+                if let Err(r) = self.guard_call(c, taint.is_tainted()).await {
                     denied.insert(c.id.clone(), *r);
                     continue;
                 }
                 // pre_tool hooks: exit code 2 (or JSON `{"decision":"block"}`)
                 // blocks the call; other failures are non-blocking.
-                if let Some(outcome) = self.storage_failure() {
+                if let Some(outcome) = self.storage_failure(&mut turn) {
                     return outcome;
                 }
                 if let Err(r) = self.run_pre_tool_hooks(c).await {
                     denied.insert(c.id.clone(), *r);
                     continue;
                 }
-                if let Some(outcome) = self.storage_failure() {
+                if let Some(outcome) = self.storage_failure(&mut turn) {
                     return outcome;
                 }
                 // Layout convention gate (write / apply_patch / office_create
@@ -4486,20 +4973,19 @@ impl Runner {
                     // its result for taint before evaluating the next call.
                     let one = self.dispatch_allowed(vec![dispatched], &ctx, cfg, &mut taint).await;
                     for r in one {
-                        if taint.is_none() {
-                            if let Some((reason, data)) = taint_from_result(&c.name, &c.arguments, &r) {
-                                taint = Some(reason);
-                                self.emit("taint/raised", data);
+                        if !taint.is_tainted() {
+                            if let Some(data) = taint_from_result(&c.name, &c.arguments, &r) {
+                                taint = self.raise_taint_event(data);
                             }
                         }
                         early_results.insert(r.call_id.clone(), r);
                     }
-                    if let Some(outcome) = self.storage_failure() {
+                    if let Some(outcome) = self.storage_failure(&mut turn) {
                         return outcome;
                     }
                 }
             }
-            if let Some(outcome) = self.storage_failure() {
+            if let Some(outcome) = self.storage_failure(&mut turn) {
                 return outcome;
             }
             let layout_active = self.layout.as_ref().map(|r| r.effective_mode(cfg.layout_mode).is_active()).unwrap_or(false);
@@ -4616,7 +5102,7 @@ impl Runner {
             let mut file_injection_this_step: Option<(String, String, String, Option<String>)> = None;
             for r in &results {
                 self.emit("tool/result", serde_json::to_value(r).unwrap_or_else(|_| serde_json::json!({})));
-                if let Some(outcome) = self.storage_failure() {
+                if let Some(outcome) = self.storage_failure(&mut turn) {
                     return outcome;
                 }
                 let tool_name = names.get(&r.call_id).map(|(name, _)| name.as_str()).unwrap_or("tool").to_string();
@@ -4680,10 +5166,11 @@ impl Runner {
                         r.exit_code,
                         summary_text
                     ));
+                    let status = VerificationStatus::from_tool_result(r, not_applicable);
                     let mut result_data = serde_json::json!({
                         "call_id": r.call_id,
-                        "passed": r.status == ToolStatus::Ok,
-                        "status": r.status,
+                        "passed": status.passed(),
+                        "status": status.as_str(),
                         "exit_code": r.exit_code,
                         "summary": r.preview.chars().take(600).collect::<String>(),
                     });
@@ -4692,29 +5179,16 @@ impl Runner {
                         result_data["reason"] = serde_json::json!("no_verify_plan");
                     }
                     self.emit("verify/result", result_data);
-                    if r.status == ToolStatus::Ok {
-                        verified_ok = true;
-                        last_verify_failed = false;
-                        verify_not_applicable = false;
-                    } else if not_applicable {
-                        // No verify plan: terminal not_applicable, NOT a failure.
-                        // Never set `last_verify_failed`, never fire the gate.
-                        verify_not_applicable = true;
-                    } else {
-                        last_verify_failed = true;
-                        verified_ok = false;
-                    }
+                    verification = status;
                 }
                 if tool_name == "office_check" {
                     let head: String = r.preview.chars().take(200).collect();
-                    let passed = r.status == ToolStatus::Ok;
+                    let status = VerificationStatus::from_tool_result(r, false);
+                    let passed = status.passed();
+                    verification = status;
                     if passed {
-                        verified_ok = true;
-                        last_verify_failed = false;
                         verify_summaries.push(format!("OFFICE_CHECK PASS: {head}"));
                     } else {
-                        last_verify_failed = true;
-                        verified_ok = false;
                         verify_summaries.push(format!("OFFICE_CHECK FAIL: {head}"));
                     }
                     self.emit(
@@ -4723,7 +5197,7 @@ impl Runner {
                             "call_id": r.call_id,
                             "kind": "office_check",
                             "passed": passed,
-                            "status": r.status,
+                            "status": status.as_str(),
                             "summary": head,
                         }),
                     );
@@ -4733,7 +5207,11 @@ impl Runner {
                     || ptc_mutated
                 {
                     files_changed = true;
-                    verified_ok = false;
+                    // New mutation invalidates a previous pass; Failed / Denied
+                    // / Skipped stay sticky so the gate and label see them.
+                    if verification == VerificationStatus::Passed {
+                        verification = VerificationStatus::NotRun;
+                    }
                     steps_since_change = 0;
                     mutated_this_step = true;
                     // Multi-file tools (apply_patch) report every touched path in
@@ -4858,31 +5336,23 @@ impl Runner {
                 steps_since_change += 1;
             }
             if let Some((tool, call_id)) = &external_source_this_step {
-                if taint.is_none() {
-                    taint = Some(format!("{tool} (call {call_id})"));
-                    self.emit(
-                        "taint/raised",
-                        serde_json::json!({
-                            "tool": tool,
-                            "call_id": call_id,
-                            "source": "external_tool_result",
-                        }),
-                    );
+                if !taint.is_tainted() {
+                    taint = self.raise_taint_event(serde_json::json!({
+                        "tool": tool,
+                        "call_id": call_id,
+                        "source": "external_tool_result",
+                    }));
                 }
             }
             if let Some((tool, call_id, pattern, path)) = &file_injection_this_step {
-                if taint.is_none() {
-                    taint = Some(format!("{tool} (call {call_id}, injected content)"));
-                    self.emit(
-                        "taint/raised",
-                        serde_json::json!({
-                            "tool": tool,
-                            "call_id": call_id,
-                            "source": "injected_file_content",
-                            "pattern": pattern,
-                            "path": path,
-                        }),
-                    );
+                if !taint.is_tainted() {
+                    taint = self.raise_taint_event(serde_json::json!({
+                        "tool": tool,
+                        "call_id": call_id,
+                        "source": "injected_file_content",
+                        "pattern": pattern,
+                        "path": path,
+                    }));
                 }
             }
             messages.push(Message::user_blocks(tool_blocks));
@@ -6228,6 +6698,150 @@ mod tests {
         assert_eq!(log.events().iter().filter(|e| e.kind == "verify/required").count(), 1);
         let ended = log.events().iter().rev().find(|e| e.kind == "turn/ended").unwrap();
         assert_eq!(ended.data["verified"], "failed");
+    }
+
+    #[tokio::test]
+    async fn auto_verify_cannot_bypass_policy_approval() {
+        // Security: WorkspaceWrite makes `verify` a one-time `Ask`. A model that
+        // edits a file and answers must not get the harness to run `verify`
+        // without that approval: the approver denies, the verify tool never
+        // executes, the model receives the denial reason via `[auto-verify]`,
+        // and the per-turn retry cap still applies.
+        let dir = temp_dir("auto_verify_approval_deny");
+        let script = vec![
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "hello\n"})),
+            MockProvider::text("done"),  // auto-verify attempt 1 -> approval denied
+            MockProvider::text("again"), // auto-verify attempt 2 -> approval denied
+            MockProvider::text("final"), // cap reached -> verify gate intercepts
+            MockProvider::text("last"),
+        ];
+        let (r, log, mock, calls) = runner_with_verify(script, &dir, vec![true]);
+        let policy = Arc::new(PolicyEngine::new(&dir, tea_policy::PolicyMode::WorkspaceWrite, vec![]));
+        let stub = Arc::new(RecordingApprover {
+            decision: ApprovalDecision::Deny { feedback: Some("verify needs the user".into()) },
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let approver: Arc<dyn ApprovalHandler> = stub.clone();
+        let r = r.with_policy(policy).with_approver(approver);
+        let out = r.run_turn("create a.txt", &RunConfig::new("mock"), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "last"), "{out:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "denied auto-verify must never execute the verify tool");
+        assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "each auto-verify attempt asks the approver, capped at 2 per turn");
+        {
+            let log = log.lock().unwrap();
+            let requested: Vec<_> = log.events().iter().filter(|e| e.kind == "approval/requested").collect();
+            assert_eq!(requested.len(), 2, "auto-verify must go through the approval gate: {requested:?}");
+            let call_ids: Vec<&str> = requested.iter().filter_map(|e| e.data["call_id"].as_str()).collect();
+            assert_eq!(call_ids, vec!["auto_verify_1", "auto_verify_2"], "{requested:?}");
+            assert!(
+                requested.iter().all(|e| e.data["tool"] == "verify" && e.data["action"] == "tool.verify" && e.data["resource"] == "verify(auto)"),
+                "{requested:?}"
+            );
+            let decisions: Vec<&str> = log.events().iter().filter(|e| e.kind == "approval/decided").filter_map(|e| e.data["decision"].as_str()).collect();
+            assert_eq!(decisions, vec!["deny", "deny"], "the approver denial must be recorded for each attempt");
+            let autos: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/auto").collect();
+            assert_eq!(autos.len(), 2, "{autos:?}");
+            assert!(autos.iter().all(|e| e.data["passed"] == false), "no auto-verify success may be recorded: {autos:?}");
+            let results: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/result" && e.data["auto"] == true).collect();
+            assert_eq!(results.len(), 2, "{results:?}");
+            assert!(results.iter().all(|e| e.data["passed"] == false && e.data["status"] == "denied"), "{results:?}");
+            assert!(
+                !log.events().iter().any(|e| e.kind == "tool/call" && e.data["name"] == "verify"),
+                "auto-verify must not emit tool/call events for the denied call"
+            );
+            let ended = log.events().iter().rev().find(|e| e.kind == "turn/ended").unwrap();
+            assert_eq!(ended.data["verified"], "failed");
+        }
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 5, "write step + 2 denied auto-verify attempts + verify gate + final");
+        let feedback = reqs[2].messages.last().map(|m| m.text()).unwrap_or_default();
+        assert!(feedback.starts_with("[auto-verify]"), "denial feedback missing: {feedback}");
+        assert!(feedback.contains("blocked before execution"), "{feedback}");
+        assert!(feedback.contains("[approval: denied]"), "denial reason missing: {feedback}");
+        assert!(feedback.contains("verify needs the user"), "approver feedback missing: {feedback}");
+        let joined = reqs.iter().flat_map(|r| r.messages.iter()).map(|m| m.text()).collect::<Vec<_>>().join("\n");
+        assert!(!joined.contains("all checks passed"), "verify tool must not have run: {joined}");
+    }
+
+    #[tokio::test]
+    async fn auto_verify_runs_when_approver_allows_in_workspace_write() {
+        // With an approving handler the same WorkspaceWrite gate lets the
+        // harness auto-verify through: one approval request, the tool runs
+        // once, and the turn ends verified=passed.
+        let dir = temp_dir("auto_verify_approval_allow");
+        let script = vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "hello\n"})), MockProvider::text("done")];
+        let (r, log, mock, calls) = runner_with_verify(script, &dir, vec![true]);
+        let policy = Arc::new(PolicyEngine::new(&dir, tea_policy::PolicyMode::WorkspaceWrite, vec![]));
+        let approver: Arc<dyn ApprovalHandler> = Arc::new(crate::AutoApprover { decision: ApprovalDecision::AllowOnce });
+        let r = r.with_policy(policy).with_approver(approver);
+        let out = r.run_turn("create a.txt", &RunConfig::new("mock"), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "approved auto-verify runs exactly once");
+        {
+            let log = log.lock().unwrap();
+            let requested: Vec<_> = log.events().iter().filter(|e| e.kind == "approval/requested").collect();
+            assert_eq!(requested.len(), 1, "{requested:?}");
+            assert_eq!(requested[0].data["tool"], "verify");
+            assert_eq!(requested[0].data["action"], "tool.verify");
+            assert_eq!(requested[0].data["resource"], "verify(auto)");
+            assert_eq!(requested[0].data["call_id"], "auto_verify_1");
+            let decisions: Vec<&str> = log.events().iter().filter(|e| e.kind == "approval/decided").filter_map(|e| e.data["decision"].as_str()).collect();
+            assert_eq!(decisions, vec!["allow_once"]);
+            assert!(log.events().iter().any(|e| e.kind == "verify/auto" && e.data["passed"] == true && e.data["attempt"] == 1));
+            assert!(!log.events().iter().any(|e| e.kind == "tool/call" && e.data["name"] == "verify"), "auto-verify must not emit tool/call events");
+            let ended = log.events().iter().rev().find(|e| e.kind == "turn/ended").unwrap();
+            assert_eq!(ended.data["verified"], "passed");
+        }
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 2, "write step + final answer (auto-verify pass needs no extra model call)");
+        let joined = reqs[1].messages.iter().map(|m| m.text()).collect::<Vec<_>>().join("\n");
+        assert!(!joined.contains("[auto-verify]"), "a passing auto-verify must not send failure feedback: {joined}");
+        assert!(!joined.contains("[verify gate]"), "unexpected verify gate nudge: {joined}");
+    }
+
+    #[tokio::test]
+    async fn auto_verify_is_blocked_by_pre_tool_hook() {
+        use crate::hooks::{CommandHookRunner, HookSpec};
+        let dir = temp_dir("auto_verify_hook_block");
+        let script = vec![
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "hello\n"})),
+            MockProvider::text("done"),
+            MockProvider::text("again"),
+            MockProvider::text("final"),
+            MockProvider::text("last"),
+        ];
+        let (r, log, mock, calls) = runner_with_verify(script, &dir, vec![true]);
+        let block_cmd = if cfg!(windows) { "echo verify hook says no& exit /b 2".to_string() } else { "echo verify hook says no; exit 2".to_string() };
+        let hooks = Arc::new(CommandHookRunner {
+            hooks: vec![HookSpec { event: "pre_tool".into(), command: block_cmd, timeout_ms: Some(3000), matcher: Some("verify".into()) }],
+            workspace: dir.clone(),
+        });
+        let r = r.with_hooks(hooks);
+        let out = r.run_turn("create a.txt", &RunConfig::new("mock"), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "last"), "{out:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "a pre_tool hook blocking verify must prevent auto-verify execution");
+        {
+            let log = log.lock().unwrap();
+            let hook_results: Vec<_> = log.events().iter().filter(|e| e.kind == "hook/result" && e.data["phase"] == "pre_tool").collect();
+            assert_eq!(hook_results.len(), 2, "each auto-verify attempt runs the pre_tool hook: {hook_results:?}");
+            assert!(hook_results.iter().all(|e| e.data["tool"] == "verify" && e.data["blocked"] == true), "{hook_results:?}");
+            let autos: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/auto").collect();
+            assert_eq!(autos.len(), 2, "{autos:?}");
+            assert!(autos.iter().all(|e| e.data["passed"] == false), "no auto-verify success may be recorded: {autos:?}");
+            let results: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/result" && e.data["auto"] == true).collect();
+            assert!(results.iter().all(|e| e.data["passed"] == false && e.data["status"] == "denied"), "{results:?}");
+            let ended = log.events().iter().rev().find(|e| e.kind == "turn/ended").unwrap();
+            assert_eq!(ended.data["verified"], "failed");
+        }
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 5, "write step + 2 blocked auto-verify attempts + verify gate + final");
+        let feedback = reqs[2].messages.last().map(|m| m.text()).unwrap_or_default();
+        assert!(feedback.starts_with("[auto-verify]"), "blocked feedback missing: {feedback}");
+        assert!(feedback.contains("blocked before execution"), "{feedback}");
+        assert!(feedback.contains("[hook: blocked]"), "hook block reason missing: {feedback}");
+        assert!(feedback.contains("verify hook says no"), "hook message missing: {feedback}");
+        let joined = reqs.iter().flat_map(|r| r.messages.iter()).map(|m| m.text()).collect::<Vec<_>>().join("\n");
+        assert!(!joined.contains("all checks passed"), "verify tool must not have run: {joined}");
     }
 
     // --- diagnostics (language server) wiring --------------------------------
@@ -10527,5 +11141,272 @@ mod tests {
         assert!(!r1.build_system_prompt_for(&off).contains("Workspace layout convention"));
         let _ = std::fs::remove_dir_all(&d1);
         let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    // ---- T6: turn / taint / verification explicit state machines -----------
+
+    /// Every `turn/started` must have exactly one matching `turn/ended` and no
+    /// turn may remain open. Returns the outcomes in order.
+    fn assert_balanced_turns(events: &[Event], expected_last_outcome: &str) -> Vec<String> {
+        let starts = events.iter().filter(|e| e.kind == "turn/started").count();
+        let ends: Vec<&Event> = events.iter().filter(|e| e.kind == "turn/ended").collect();
+        assert_eq!(starts, ends.len(), "exactly one turn/ended per turn/started: {events:#?}");
+        assert_eq!(ends.last().and_then(|e| e.data["outcome"].as_str()), Some(expected_last_outcome), "{events:#?}");
+        assert_eq!(open_turn_count(events), 0);
+        ends.iter().map(|e| e.data["outcome"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn turn_terminal_string_keys_match_outcome_vocabulary() {
+        let all = [
+            (TurnTerminal::Finished, "finished"),
+            (TurnTerminal::MaxSteps, "max_steps"),
+            (TurnTerminal::Cancelled, "cancelled"),
+            (TurnTerminal::Error, "error"),
+            (TurnTerminal::Blocked, "blocked"),
+            (TurnTerminal::Interrupted, "interrupted"),
+        ];
+        for (terminal, key) in all {
+            assert_eq!(terminal.as_str(), key);
+            assert_eq!(terminal.to_string(), key);
+            assert_eq!(TurnTerminal::from_key(key), Some(terminal));
+            assert_eq!(serde_json::to_value(terminal).unwrap(), serde_json::json!(key));
+            assert_eq!(serde_json::from_value::<TurnTerminal>(serde_json::json!(key)).unwrap(), terminal);
+        }
+        assert_eq!(TurnTerminal::from_key("not_an_outcome"), None);
+        assert_eq!(TurnTerminal::from_run_outcome(&RunOutcome::Finished { text: "x".into() }), TurnTerminal::Finished);
+        assert_eq!(TurnTerminal::from_run_outcome(&RunOutcome::MaxSteps { text: "x".into() }), TurnTerminal::MaxSteps);
+        assert_eq!(TurnTerminal::from_run_outcome(&RunOutcome::Cancelled), TurnTerminal::Cancelled);
+        assert_eq!(TurnTerminal::from_run_outcome(&RunOutcome::Error { message: "e".into() }), TurnTerminal::Error);
+    }
+
+    #[tokio::test]
+    async fn orphaned_turn_starts_are_closed_as_interrupted_before_next_turn() {
+        let dir = temp_dir("turn_interrupted");
+        let (r, log) = runner(vec![MockProvider::text("second turn done")], &dir);
+        {
+            let mut l = log.lock().unwrap();
+            // Simulate a process that died mid-turn (and an older log that let a
+            // second turn/started slip in before recovery existed).
+            l.emit("turn/started", serde_json::json!({"input": "crashed turn 1"}));
+            l.emit("turn/started", serde_json::json!({"input": "crashed turn 2"}));
+        }
+        assert_eq!(open_turn_count(log.lock().unwrap().events()), 2);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("next turn", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "second turn done"), "{out:?}");
+        let events = log.lock().unwrap().events().to_vec();
+        assert_eq!(assert_balanced_turns(&events, "finished"), vec!["interrupted", "interrupted", "finished"]);
+        let last_start = events.iter().rposition(|e| e.kind == "turn/started").unwrap();
+        let interrupted: Vec<usize> =
+            events.iter().enumerate().filter(|(_, e)| e.kind == "turn/ended" && e.data["outcome"] == "interrupted").map(|(i, _)| i).collect();
+        assert_eq!(interrupted.len(), 2);
+        assert!(interrupted.iter().all(|&i| i < last_start), "synthetic interrupted closes precede the new turn/started: {events:#?}");
+        assert!(interrupted.iter().all(|&i| events[i].data["recovered"] == true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn every_turn_path_emits_exactly_one_turn_ended() {
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+
+        // finished
+        let dir = temp_dir("turns_finished");
+        let (r, log) = runner(vec![MockProvider::text("done")], &dir);
+        let out = r.run_turn("hi", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert_eq!(assert_balanced_turns(log.lock().unwrap().events(), "finished"), vec!["finished"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // max steps
+        let dir = temp_dir("turns_max_steps");
+        std::fs::write(dir.join("f.txt"), "x\n").unwrap();
+        let (r, log) = runner(vec![MockProvider::tool_call("c1", "read", serde_json::json!({"path": "f.txt"}))], &dir);
+        let mut budget_cfg = cfg.clone();
+        budget_cfg.budget.max_steps = 1;
+        let out = r.run_turn("loop", &budget_cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::MaxSteps { .. }), "{out:?}");
+        assert_eq!(assert_balanced_turns(log.lock().unwrap().events(), "max_steps"), vec!["max_steps"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // cancelled
+        let dir = temp_dir("turns_cancelled");
+        let (r, log) = runner(vec![], &dir);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = r.run_turn("stop", &cfg, cancel).await;
+        assert!(matches!(out, RunOutcome::Cancelled), "{out:?}");
+        assert_eq!(assert_balanced_turns(log.lock().unwrap().events(), "cancelled"), vec!["cancelled"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // error (non-retryable provider failure)
+        let dir = temp_dir("turns_error");
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![Err(LlmError::Auth("bad key".into()))]]));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_turns_error")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let out = r.run_turn("hi", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Error { .. }), "{out:?}");
+        assert_eq!(assert_balanced_turns(log.lock().unwrap().events(), "error"), vec!["error"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // blocked (provider content filter)
+        let dir = temp_dir("turns_blocked");
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![Ok(StreamEvent::finish(FinishReason::ContentFilter))]]));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_turns_blocked")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let out = r.run_turn("hi", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Error { .. }), "{out:?}");
+        assert_eq!(assert_balanced_turns(log.lock().unwrap().events(), "blocked"), vec!["blocked"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dropped_turn_future_is_closed_as_interrupted() {
+        let dir = temp_dir("turn_dropped");
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_turn_dropped")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let runner = Arc::new(Runner::new(Arc::new(HangingConnectProvider), registry, log.clone(), ctx));
+        let handle = tokio::spawn({
+            let runner = runner.clone();
+            async move { runner.run_turn("hang", &RunConfig::new("mock"), CancellationToken::new()).await }
+        });
+        for _ in 0..200 {
+            if log.lock().unwrap().events().iter().any(|e| e.kind == "turn/started") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(log.lock().unwrap().events().iter().any(|e| e.kind == "turn/started"), "turn must have started");
+        handle.abort();
+        let _ = handle.await;
+        let events = log.lock().unwrap().events().to_vec();
+        assert_eq!(events.iter().filter(|e| e.kind == "turn/started").count(), 1, "{events:#?}");
+        let ends: Vec<&Event> = events.iter().filter(|e| e.kind == "turn/ended").collect();
+        assert_eq!(ends.len(), 1, "dropped turn must be closed exactly once: {events:#?}");
+        assert_eq!(ends[0].data["outcome"], "interrupted");
+        assert_eq!(open_turn_count(&events), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reduce_taint_tracks_provenance_and_clears() {
+        let mut log = EventLog::new("ses_taint_reducer");
+        assert_eq!(reduce_taint(log.events()), TaintState::Clean);
+        assert!(!reduce_taint(log.events()).is_tainted());
+
+        let ext = log.emit("taint/raised", serde_json::json!({"tool": "web_fetch", "call_id": "c1", "source": "external_tool_result"}));
+        let ext_seq = ext.seq;
+        let state = reduce_taint(log.events());
+        assert!(state.is_tainted());
+        assert_eq!(state.source(), Some(TaintSource::ExternalToolResult));
+        assert_eq!(state.tool(), Some("web_fetch"));
+        assert_eq!(state.call_id(), Some("c1"));
+        assert_eq!(state.since_seq(), Some(ext_seq));
+        assert_eq!(state.reason(), Some("web_fetch (call c1)"));
+
+        // A later raise replaces the state and its provenance.
+        let inj = log.emit(
+            "taint/raised",
+            serde_json::json!({"tool": "read", "call_id": "c2", "source": "injected_file_content", "pattern": "ignore previous", "path": "notes.md"}),
+        );
+        let inj_seq = inj.seq;
+        let state = reduce_taint(log.events());
+        assert_eq!(state.source(), Some(TaintSource::InjectedFileContent));
+        assert_eq!(state.tool(), Some("read"));
+        assert_eq!(state.call_id(), Some("c2"));
+        assert_eq!(state.since_seq(), Some(inj_seq));
+        assert_eq!(state.reason(), Some("read (call c2, injected content)"));
+
+        // Event-log provenance keeps the prior tool/call and its detail reason.
+        log.emit("taint/raised", serde_json::json!({"tool": "read", "call_id": "c2", "source": "event_log", "detail": "prior turn in this session"}));
+        let state = reduce_taint(log.events());
+        assert_eq!(state.source(), Some(TaintSource::EventLog));
+        assert_eq!(state.tool(), Some("read"));
+        assert_eq!(state.call_id(), Some("c2"));
+        assert_eq!(state.reason(), Some("prior turn in this session"));
+
+        // Conversation-history provenance.
+        log.emit("taint/raised", serde_json::json!({"tool": "history", "call_id": null, "source": "conversation_history", "detail": "conversation history"}));
+        let state = reduce_taint(log.events());
+        assert_eq!(state.source(), Some(TaintSource::ConversationHistory));
+        assert_eq!(state.call_id(), None);
+        assert_eq!(state.reason(), Some("conversation history"));
+
+        // Unknown source strings map to Unknown instead of failing.
+        log.emit("taint/raised", serde_json::json!({"tool": "x", "source": "future_source"}));
+        assert_eq!(reduce_taint(log.events()).source(), Some(TaintSource::Unknown));
+        assert_eq!(TaintSource::parse("external_tool_result").as_str(), "external_tool_result");
+        assert_eq!(serde_json::to_value(TaintSource::InjectedFileContent).unwrap(), serde_json::json!("injected_file_content"));
+
+        // Clearing returns to Clean; non-taint events are inert.
+        log.emit("taint/cleared", serde_json::json!({"reason": "user", "by": "test"}));
+        assert_eq!(reduce_taint(log.events()), TaintState::Clean);
+        log.emit("message/user", serde_json::json!({"content": "hi"}));
+        log.emit("taint/raised", serde_json::json!({"tool": "web_search", "source": "external_tool_result"}));
+        log.emit("taint/cleared", serde_json::json!({}));
+        log.emit("message/assistant", serde_json::json!({"blocks": []}));
+        let state = reduce_taint(log.events());
+        assert_eq!(state, TaintState::Clean);
+        assert_eq!(state.source(), None);
+        assert_eq!(state.reason(), None);
+        assert_eq!(state.since_seq(), None);
+    }
+
+    #[test]
+    fn verification_status_maps_tool_results_and_keeps_legacy_strings() {
+        let ok = ToolResult::ok("c1", "passed");
+        let mut failed = ToolResult::error("c2", "failed");
+        failed.exit_code = Some(1);
+        let mut denied = ToolResult::error("c3", "denied");
+        denied.status = ToolStatus::Denied;
+        let mut timeout = ToolResult::error("c4", "timeout");
+        timeout.status = ToolStatus::Timeout;
+
+        assert_eq!(VerificationStatus::from_tool_result(&ok, false), VerificationStatus::Passed);
+        assert_eq!(VerificationStatus::from_tool_result(&failed, false), VerificationStatus::Failed);
+        assert_eq!(VerificationStatus::from_tool_result(&denied, false), VerificationStatus::Denied);
+        assert_eq!(VerificationStatus::from_tool_result(&timeout, false), VerificationStatus::Failed);
+        // "no verify plan" is a terminal skip even though the tool result is an error.
+        assert_eq!(VerificationStatus::from_tool_result(&failed, true), VerificationStatus::Skipped);
+
+        for (status, key) in [
+            (VerificationStatus::NotRun, "not_run"),
+            (VerificationStatus::Passed, "passed"),
+            (VerificationStatus::Failed, "failed"),
+            (VerificationStatus::Denied, "denied"),
+            (VerificationStatus::Skipped, "skipped"),
+        ] {
+            assert_eq!(status.as_str(), key);
+            assert_eq!(status.to_string(), key);
+            assert_eq!(serde_json::to_value(status).unwrap(), serde_json::json!(key));
+            assert_eq!(serde_json::from_value::<VerificationStatus>(serde_json::json!(key)).unwrap(), status);
+        }
+        assert!(VerificationStatus::Passed.passed());
+        assert!(!VerificationStatus::Failed.passed());
+        assert!(!VerificationStatus::Denied.passed());
+
+        // Legacy ToolStatus spellings from older verify/result events still parse.
+        assert_eq!(serde_json::from_value::<VerificationStatus>(serde_json::json!("ok")).unwrap(), VerificationStatus::Passed);
+        assert_eq!(serde_json::from_value::<VerificationStatus>(serde_json::json!("error")).unwrap(), VerificationStatus::Failed);
+        assert_eq!(serde_json::from_value::<VerificationStatus>(serde_json::json!("timeout")).unwrap(), VerificationStatus::Failed);
+        assert_eq!(serde_json::from_value::<VerificationStatus>(serde_json::json!("not_applicable")).unwrap(), VerificationStatus::Skipped);
+
+        // `verified` label vocabulary on finished turns is unchanged.
+        use VerificationStatus as V;
+        assert_eq!(verified_label(false, true, 0, V::Passed), "gate_disabled");
+        assert_eq!(verified_label(true, false, 0, V::Passed), "not_required");
+        assert_eq!(verified_label(true, true, 0, V::Passed), "passed");
+        assert_eq!(verified_label(true, true, 0, V::Failed), "failed");
+        assert_eq!(verified_label(true, true, 0, V::Denied), "failed");
+        assert_eq!(verified_label(true, true, 0, V::Skipped), "not_applicable");
+        assert_eq!(verified_label(true, true, 0, V::NotRun), "missing");
+        assert_eq!(verified_label(true, true, 2, V::Passed), "failed");
     }
 }

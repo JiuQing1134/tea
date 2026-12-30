@@ -322,8 +322,10 @@ impl Hub {
         }
         for s in map.values_mut() {
             s.worktree = self.worktrees.get(&s.key).cloned();
-            if let Some(p) = self.paused.get(&s.key) {
-                s.paused = true;
+            let paused = self.paused.get(&s.key);
+            s.paused = paused.is_some();
+            s.pause_reason = paused.map(|p| PauseReason::Conflict { path: p.path.clone(), other: p.other.clone() });
+            if let Some(p) = paused {
                 s.conflict_note = Some(format!("Paused: file conflict on `{}` with {} (resolve it, then resume this agent)", p.path, p.other));
             }
         }
@@ -381,6 +383,7 @@ impl Hub {
                     worktree: None,
                     paused: false,
                     conflict_note: None,
+                    pause_reason: None,
                     transcript_path: Some(tr.path.clone()),
                 },
             );
@@ -462,6 +465,7 @@ impl Hub {
                     worktree: None,
                     paused: false,
                     conflict_note: None,
+                    pause_reason: None,
                     transcript_path: None,
                 },
             );
@@ -499,6 +503,7 @@ impl Hub {
                     worktree: None,
                     paused: false,
                     conflict_note: None,
+                    pause_reason: None,
                     transcript_path: info.path.clone(),
                 },
             );
@@ -614,6 +619,7 @@ impl Hub {
                     worktree: None,
                     paused: false,
                     conflict_note: None,
+                    pause_reason: None,
                     transcript_path: None,
                 },
             );
@@ -657,8 +663,9 @@ impl Hub {
                 continue;
             };
             let member_id = if agent.key.contains(':') { agent.key.clone() } else { format!("{}:{}", agent.provider.as_str(), agent.native_id) };
+            let state = agent.canonical_state();
             let fingerprint = format!(
-                "{:?}|{}|{}|{:?}|{:?}|{}",
+                "{state:?}|{:?}|{}|{}|{:?}|{:?}|{}",
                 agent.status,
                 agent.last_assistant,
                 agent.title,
@@ -685,19 +692,11 @@ impl Hub {
                 branch,
                 worktree,
             });
-            let status = match agent.status {
-                AgentStatus::Working => Some(tea_team::MemberStatus::Working),
-                AgentStatus::Idle => Some(tea_team::MemberStatus::Idle),
-                AgentStatus::WaitingApproval | AgentStatus::WaitingInput => Some(tea_team::MemberStatus::WaitingApproval),
-                AgentStatus::Failed => Some(tea_team::MemberStatus::Blocked),
-                AgentStatus::Stopped | AgentStatus::Offline => Some(tea_team::MemberStatus::Offline),
-                AgentStatus::Unknown => None,
-            };
+            // Canonical projection: paused -> Blocked, WaitingInput -> WaitingApproval,
+            // Failed -> Blocked, Stopped/Unknown -> Offline (see `From<AgentState> for MemberStatus`).
+            let status = Some(tea_team::MemberStatus::from(state));
             let context_summary = if agent.last_assistant.trim().is_empty() { None } else { Some(Some(truncate_chars(&agent.last_assistant, 2000))) };
             let note = agent.conflict_note.clone().map(Some);
-            if status.is_none() && context_summary.is_none() && note.is_none() {
-                continue;
-            }
             let patch = tea_team::MemberPatch { status, context_summary, note, ..Default::default() };
             let _ = board.update_member(&member_id, &patch);
         }
@@ -740,16 +739,20 @@ impl Hub {
                 .map(|(prefix, _)| prefix.trim().to_string())
                 .filter(|prefix| !prefix.is_empty())
                 .unwrap_or_else(|| agent.provider.as_str().to_string());
-            let status = bus_status_for(agent.status);
+            // Canonical projection: a conflict-paused agent publishes `Paused`
+            // (even when its coarse status is still Working); `Unknown` maps to
+            // `Offline` and is never published as an online idle peer.
+            let state = agent.canonical_state();
+            let status = bus_status_for(agent);
             let current_task = bus_current_task(agent);
             let mut entries: Vec<tea_bus::TranscriptEntry> = Vec::new();
             let mut operation: Option<tea_bus::Operation> = None;
             let mut new_seen: Option<usize> = None;
             // Non-Tea agents need their timeline for transcript deltas; Tea
             // agents only need it when working (to derive the current operation).
-            if agent.provider != Provider::Tea || agent.status == AgentStatus::Working {
+            if agent.provider != Provider::Tea || state == AgentState::Working {
                 let timeline = self.timeline_for(agent, MAX_TIMELINE_EVENTS);
-                if agent.status == AgentStatus::Working {
+                if state == AgentState::Working {
                     operation = bus_operation_from_timeline(&timeline);
                 }
                 if agent.provider != Provider::Tea {
@@ -2575,7 +2578,9 @@ fn codex_rollout_status(info: &CodexThreadInfo, now: i64) -> AgentStatus {
     match codex::rollout_status(info, now) {
         AgentStatus::Working => AgentStatus::Working,
         AgentStatus::Unknown => AgentStatus::Unknown,
-        _ => AgentStatus::Offline,
+        AgentStatus::Idle | AgentStatus::WaitingApproval | AgentStatus::WaitingInput | AgentStatus::Stopped | AgentStatus::Failed | AgentStatus::Offline => {
+            AgentStatus::Offline
+        }
     }
 }
 
@@ -2710,19 +2715,15 @@ fn codex_steer_miss(err: &str) -> bool {
         || e.contains("unknown turn")
 }
 
-/// Map a hub agent status to a bus peer status.
+/// Map a hub agent summary to a bus peer status through the canonical
+/// [`AgentState`] (`AgentStatus -> AgentState -> PeerStatus`).
 ///
-/// `Unknown` (no reliable live signal) and agents without a live control
-/// plane map to `Offline` so they never appear online; `WaitingInput` keeps
-/// its own waiting status instead of being folded into `WaitingApproval`.
-fn bus_status_for(status: AgentStatus) -> tea_bus::PeerStatus {
-    match status {
-        AgentStatus::Working => tea_bus::PeerStatus::Working,
-        AgentStatus::Idle => tea_bus::PeerStatus::Idle,
-        AgentStatus::WaitingApproval => tea_bus::PeerStatus::WaitingApproval,
-        AgentStatus::WaitingInput => tea_bus::PeerStatus::WaitingInput,
-        AgentStatus::Stopped | AgentStatus::Failed | AgentStatus::Offline | AgentStatus::Unknown => tea_bus::PeerStatus::Offline,
-    }
+/// A conflict-paused agent publishes `Paused` even when its coarse status is
+/// still `Working`; `Unknown` maps to `Offline` so it never appears online;
+/// `WaitingInput` keeps its own waiting status instead of being folded into
+/// `WaitingApproval`.
+fn bus_status_for(agent: &AgentSummary) -> tea_bus::PeerStatus {
+    tea_bus::PeerStatus::from(agent.canonical_state())
 }
 
 /// Current task label for a bus peer derived from the agent summary (title,
@@ -2910,14 +2911,24 @@ mod tests {
 
     #[test]
     fn bus_status_and_event_mapping() {
-        assert_eq!(bus_status_for(AgentStatus::Working), tea_bus::PeerStatus::Working);
-        assert_eq!(bus_status_for(AgentStatus::Idle), tea_bus::PeerStatus::Idle);
-        assert_eq!(bus_status_for(AgentStatus::WaitingApproval), tea_bus::PeerStatus::WaitingApproval);
-        assert_eq!(bus_status_for(AgentStatus::WaitingInput), tea_bus::PeerStatus::WaitingInput);
-        assert_eq!(bus_status_for(AgentStatus::Stopped), tea_bus::PeerStatus::Offline);
-        assert_eq!(bus_status_for(AgentStatus::Failed), tea_bus::PeerStatus::Offline);
-        assert_eq!(bus_status_for(AgentStatus::Offline), tea_bus::PeerStatus::Offline);
-        assert_eq!(bus_status_for(AgentStatus::Unknown), tea_bus::PeerStatus::Offline);
+        // AgentStatus -> AgentState -> PeerStatus is exhaustive and faithful:
+        // Stopped/Failed keep their own peer status, WaitingInput is preserved
+        // and Unknown maps to Offline (never to an online Idle peer).
+        let summary = |status: AgentStatus| AgentSummary { status, ..Default::default() };
+        assert_eq!(bus_status_for(&summary(AgentStatus::Working)), tea_bus::PeerStatus::Working);
+        assert_eq!(bus_status_for(&summary(AgentStatus::Idle)), tea_bus::PeerStatus::Idle);
+        assert_eq!(bus_status_for(&summary(AgentStatus::WaitingApproval)), tea_bus::PeerStatus::WaitingApproval);
+        assert_eq!(bus_status_for(&summary(AgentStatus::WaitingInput)), tea_bus::PeerStatus::WaitingInput);
+        assert_eq!(bus_status_for(&summary(AgentStatus::Stopped)), tea_bus::PeerStatus::Stopped);
+        assert_eq!(bus_status_for(&summary(AgentStatus::Failed)), tea_bus::PeerStatus::Failed);
+        assert_eq!(bus_status_for(&summary(AgentStatus::Offline)), tea_bus::PeerStatus::Offline);
+        assert_eq!(bus_status_for(&summary(AgentStatus::Unknown)), tea_bus::PeerStatus::Offline);
+        assert_ne!(bus_status_for(&summary(AgentStatus::Unknown)), tea_bus::PeerStatus::Idle);
+
+        // A conflict pause overrides the coarse status on the bus.
+        let paused = AgentSummary { status: AgentStatus::Working, paused: true, ..Default::default() };
+        assert_eq!(bus_status_for(&paused), tea_bus::PeerStatus::Paused);
+        assert_ne!(bus_status_for(&paused), tea_bus::PeerStatus::Working);
 
         let user = AgentEvent::new("u", AgentEventKind::User, "hello").with_ts(Some(1_700_000_000));
         let e = bus_transcript_entry(&user);
@@ -2973,6 +2984,129 @@ mod tests {
         assert_eq!(op.summary, "cargo test --all");
         assert_eq!(op.since_ms, 1_700_000_020_000);
         assert!(bus_operation_from_timeline(&AgentTimeline::default()).is_none());
+    }
+
+    #[test]
+    fn sync_bus_and_team_project_every_canonical_state() {
+        let root = tmp("canonical-projection");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let paths = AgentPaths::for_root(&root);
+        let mut hub = Hub::new(paths.clone());
+        let ws_str = ws.display().to_string();
+        let statuses = [
+            AgentStatus::Working,
+            AgentStatus::Idle,
+            AgentStatus::WaitingApproval,
+            AgentStatus::WaitingInput,
+            AgentStatus::Stopped,
+            AgentStatus::Failed,
+            AgentStatus::Offline,
+            AgentStatus::Unknown,
+        ];
+        let mut agents: Vec<AgentSummary> = statuses
+            .iter()
+            .enumerate()
+            .map(|(i, status)| AgentSummary {
+                key: format!("claude:a{i}"),
+                provider: Provider::Claude,
+                native_id: format!("a{i}"),
+                workspace: Some(ws_str.clone()),
+                status: *status,
+                ..Default::default()
+            })
+            .collect();
+        agents.push(AgentSummary {
+            key: "claude:paused".into(),
+            provider: Provider::Claude,
+            native_id: "paused".into(),
+            workspace: Some(ws_str.clone()),
+            status: AgentStatus::Working,
+            paused: true,
+            pause_reason: Some(PauseReason::Conflict { path: "src/lib.rs".into(), other: "claude:a0".into() }),
+            conflict_note: Some("Paused: file conflict on `src/lib.rs` with claude:a0".into()),
+            ..Default::default()
+        });
+        hub.agents = agents;
+
+        hub.sync_team_board();
+        hub.sync_bus();
+
+        let board = tea_team::Board::discover(&ws, &paths.tea_home);
+        let board_state = board.snapshot().unwrap();
+        let bus = tea_bus::Bus::discover(&ws, &paths.tea_home);
+        for (i, status) in statuses.iter().enumerate() {
+            let key = format!("claude:a{i}");
+            let state = AgentState::from(*status);
+            let member = board_state.members.get(&key).unwrap_or_else(|| panic!("member synced: {key}"));
+            assert_eq!(member.status, tea_team::MemberStatus::from(state), "{key} {status:?}");
+            let peer = bus.peer(&key).unwrap_or_else(|| panic!("peer published: {key}"));
+            assert_eq!(peer.status, tea_bus::PeerStatus::from(state), "{key} {status:?}");
+            assert_eq!(peer.online, state.is_online(), "{key} {status:?}");
+        }
+        // Unknown never becomes an online idle peer on the bus or a live member on the board.
+        let unknown = bus.peer("claude:a7").unwrap();
+        assert_eq!(unknown.status, tea_bus::PeerStatus::Offline);
+        assert!(!unknown.online);
+        assert!(!unknown.is_live(crate::util::now_ms() as u64, tea_bus::DEFAULT_LEASE_MS));
+        assert_eq!(board_state.members["claude:a7"].status, tea_team::MemberStatus::Offline);
+
+        // An explicit conflict pause overrides the coarse Working status on both surfaces.
+        let paused_member = &board_state.members["claude:paused"];
+        assert_eq!(paused_member.status, tea_team::MemberStatus::Blocked);
+        assert_eq!(paused_member.note.as_deref(), Some("Paused: file conflict on `src/lib.rs` with claude:a0"));
+        let paused_peer = bus.peer("claude:paused").unwrap();
+        assert_eq!(paused_peer.status, tea_bus::PeerStatus::Paused);
+        assert!(paused_peer.online);
+        assert!(paused_peer.is_live(crate::util::now_ms() as u64, tea_bus::DEFAULT_LEASE_MS));
+
+        // Resuming toggles both projections back to the coarse status.
+        hub.agents[8].paused = false;
+        hub.agents[8].pause_reason = None;
+        hub.agents[8].status = AgentStatus::Idle;
+        hub.sync_team_board();
+        hub.sync_bus();
+        assert_eq!(board.snapshot().unwrap().members["claude:paused"].status, tea_team::MemberStatus::Idle);
+        let resumed = bus.peer("claude:paused").unwrap();
+        assert_eq!(resumed.status, tea_bus::PeerStatus::Idle);
+        assert!(resumed.online);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_agents_applies_conflict_pause_and_structured_reason() {
+        let root = tmp("pause-fields");
+        let mut hub = Hub::new(AgentPaths::for_root(&root));
+        hub.tea_sessions = vec![AgentSummary {
+            key: "tea:ses_1".into(),
+            provider: Provider::Tea,
+            native_id: "ses_1".into(),
+            status: AgentStatus::Working,
+            ..Default::default()
+        }];
+        hub.paused.insert("tea:ses_1".into(), PauseInfo { path: "src/lib.rs".into(), other: "codex:t1".into() });
+        hub.build_agents(crate::util::now_secs());
+
+        let agent = hub.agents.iter().find(|a| a.key == "tea:ses_1").unwrap();
+        assert!(agent.paused);
+        assert_eq!(agent.pause_reason, Some(PauseReason::Conflict { path: "src/lib.rs".into(), other: "codex:t1".into() }));
+        assert_eq!(agent.canonical_state(), AgentState::Paused);
+        assert!(agent.conflict_note.as_deref().unwrap().contains("src/lib.rs"));
+        assert_eq!(bus_status_for(agent), tea_bus::PeerStatus::Paused);
+        assert_eq!(tea_team::MemberStatus::from(agent.canonical_state()), tea_team::MemberStatus::Blocked);
+
+        // Clearing the coordinator pause drops the flag and the structured reason.
+        hub.paused.clear();
+        hub.build_agents(crate::util::now_secs());
+        let agent = hub.agents.iter().find(|a| a.key == "tea:ses_1").unwrap();
+        assert!(!agent.paused);
+        assert_eq!(agent.pause_reason, None);
+        assert_eq!(agent.canonical_state(), AgentState::Working);
+        assert_eq!(bus_status_for(agent), tea_bus::PeerStatus::Working);
+        assert_eq!(tea_team::MemberStatus::from(agent.canonical_state()), tea_team::MemberStatus::Working);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn claude_record(ty: &str, uuid: &str, ts: &str, message: Value) -> Value {

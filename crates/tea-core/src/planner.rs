@@ -4,12 +4,13 @@
 //! When the planner call fails or returns invalid JSON the turn continues with
 //! a `plan/fallback` event (never silently blocks).
 
+use crate::trace::{CallRole, TraceResponse, TraceSource, TraceTarget};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
-use tea_protocol::Message;
+use tea_protocol::{FinishReason, Message, Usage};
 use tokio_util::sync::CancellationToken;
 
 pub const PLANNER_SYSTEM_PROMPT: &str = "You are the planner role of a coding/office agent harness. \
@@ -103,11 +104,20 @@ pub fn render_plan_message(plan: &Plan) -> String {
 pub struct Planner {
     provider: Arc<dyn Provider>,
     model: String,
+    /// Optional trace destination plus the user's original input.
+    trace: Option<(TraceTarget, String)>,
 }
 
 impl Planner {
     pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
-        Self { provider, model: model.into() }
+        Self { provider, model: model.into(), trace: None }
+    }
+
+    /// Record every planner model call into `target` (role
+    /// [`CallRole::Planner`]) with `user_input` as the originating request.
+    pub fn with_trace(mut self, target: TraceTarget, user_input: impl Into<String>) -> Self {
+        self.trace = Some((target, user_input.into()));
+        self
     }
 
     /// Plan with a fresh (never-cancelled) token and the default timeout.
@@ -134,20 +144,44 @@ impl Planner {
             reasoning_effort: None,
         };
         let stream_cancel = cancel.clone();
+        let trace = self.trace.clone();
         let work = async move {
-            let mut stream = self.provider.stream(req, stream_cancel.clone()).await.map_err(|e| format!("planner model call failed: {e}"))?;
+            let mut stream = self.provider.stream(req.clone(), stream_cancel.clone()).await.map_err(|e| format!("planner model call failed: {e}"))?;
             let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut reasoning_signature: Option<String> = None;
+            let mut usage: Option<Usage> = None;
+            let mut finish_reason: Option<FinishReason> = None;
             loop {
                 tokio::select! {
                     biased;
                     _ = stream_cancel.cancelled() => return Err("planner cancelled".to_string()),
                     item = stream.next() => match item {
                         Some(Ok(StreamEvent::TextDelta { text: t })) => text.push_str(&t),
+                        Some(Ok(StreamEvent::ReasoningDelta { text: t })) => reasoning.push_str(&t),
+                        Some(Ok(StreamEvent::ReasoningSignature { signature })) => match &mut reasoning_signature {
+                            Some(sig) => sig.push_str(&signature),
+                            None => reasoning_signature = Some(signature),
+                        },
+                        Some(Ok(StreamEvent::Usage { usage: u })) => usage = Some(u),
+                        Some(Ok(StreamEvent::Finish { reason, .. })) => finish_reason = Some(reason),
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(format!("planner stream failed: {e}")),
                         None => break,
                     },
                 }
+            }
+            if let Some((target, user_input)) = &trace {
+                let response = TraceResponse {
+                    text: text.clone(),
+                    reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+                    reasoning_signature,
+                    tool_calls: Vec::new(),
+                    finish_reason: finish_reason.map(crate::trace::finish_reason_key),
+                    usage: usage.as_ref().map(crate::trace::usage_view),
+                    tool_results: Vec::new(),
+                };
+                crate::trace::record_if_enabled(Some(target), TraceSource::Tea, CallRole::Planner, None, Some(user_input), &req, &response);
             }
             parse_plan(&text)
         };

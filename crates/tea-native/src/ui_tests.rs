@@ -309,7 +309,7 @@ fn headless_ui_flow() {
     assert_eq!(h.app.settings.theme, "light");
     // Grouped settings nav — General (Appearance, Models & API, Agent & session, Prompts),
     // Tools (Skills, Plugins, MCP services, Computer Use, Agents), Data (Usage & runtime,
-    // Workspace trust), Tea (About Tea).
+    // Workspace trust, Agent Trace), Tea (About Tea).
     h.step(vec![]);
     let nav_order: Vec<SettingsPage> = h.app.settings_nav_rects.iter().map(|(p, _)| *p).collect();
     assert_eq!(
@@ -326,6 +326,7 @@ fn headless_ui_flow() {
             SettingsPage::Agents,
             SettingsPage::Host,
             SettingsPage::Trust,
+            SettingsPage::AgentTrace,
             SettingsPage::About,
         ],
         "settings nav is grouped General / Tools / Data / Tea"
@@ -341,6 +342,7 @@ fn headless_ui_flow() {
         SettingsPage::Agents,
         SettingsPage::Host,
         SettingsPage::Trust,
+        SettingsPage::AgentTrace,
         SettingsPage::About,
     ] {
         let p = settings_nav_center(&h.app, expected);
@@ -5207,4 +5209,679 @@ fn settings_plugins_audit_plugin_card_installs_enables_and_warns() {
     let _ = std::fs::remove_dir_all(&src);
     std::env::remove_var("TEA_AUDIT_PLUGIN_PATH");
     std::env::remove_var("TEA_CONFIG_DIR");
+}
+
+/// Round 53 (T8): the single Esc dispatcher handles the delete-chat confirmation first
+/// and dismisses ONLY the confirmation — a running turn underneath must not be cancelled.
+#[test]
+fn esc_at_delete_session_confirm_dismisses_only_the_confirm() {
+    use crate::state::Connection;
+    let cfg = temp_dir("delete_confirm_esc_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    // A turn is running in the active chat.
+    h.app.state.connection = Connection::Connected;
+    h.app.state.busy = true;
+    h.app.rpc = None;
+    h.app.state.toasts.clear();
+
+    h.app.request_delete_session("ses-delete-me", &h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.delete_session_confirm.as_deref(), Some("ses-delete-me"));
+    assert!(h.app.window_rects.contains_key("delete-session-confirm"), "delete confirmation is drawn");
+    assert!(h.app.blocking_modal_active(), "the delete confirmation is a blocking modal");
+
+    // Esc dismisses only the confirmation; the running turn keeps running.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.delete_session_confirm.is_none(), "Esc dismisses the delete-session confirmation");
+    assert!(h.app.state.is_busy(), "the running turn stays busy");
+    assert!(
+        !h.app.state.toasts.iter().any(|t| t.text.contains("no rpc session")),
+        "Esc at the delete confirmation must not call cancel_turn: {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+
+    // Once the confirmation is gone, the next Esc reaches the main window and cancels the turn.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(
+        h.app.state.toasts.iter().any(|t| t.level == "error" && t.text.contains("no rpc session")),
+        "a following Esc cancels the running turn: {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// Round 53 (T8): the command palette sits below the blocking modals. It cannot open while
+/// a pending approval / question / consent prompt or the delete-chat confirmation is
+/// active, and a palette that was open when a modal appeared is closed instead of drawn
+/// above it.
+#[test]
+fn command_palette_cannot_open_or_draw_above_a_blocking_modal() {
+    use serde_json::json;
+    let cfg = temp_dir("palette_modal_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    let mods = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+
+    // No modal: Ctrl+Shift+P opens the palette normally.
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_some(), "palette opens when no blocking modal is active");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.cmd_palette.is_none(), "Esc closes the palette");
+
+    // Pending approval prompt: the palette cannot open, and a forced open palette is closed.
+    h.app.state.apply_record(&json!({
+        "type": "approval_request", "id": "apr-block", "call_id": "c1", "tool": "shell",
+        "action": "run", "resource": "cargo test", "rememberable": false
+    }));
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.blocking_modal_active(), "approval prompt is a blocking modal");
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_none(), "Ctrl+Shift+P must not open the palette while an approval prompt is pending");
+    assert!(h.app.cmd_palette_rect.is_none());
+    crate::ui::palette::open(&mut h.app, &h.ctx);
+    assert!(h.app.cmd_palette.is_none(), "palette::open refuses while a blocking modal is active");
+    h.app.cmd_palette = Some(crate::app::CmdPaletteState { focus_input: true, ..Default::default() });
+    h.step(vec![]);
+    assert!(h.app.cmd_palette.is_none(), "a palette open while an approval is pending is closed, not drawn");
+    assert!(h.app.cmd_palette_rect.is_none(), "no palette panel is laid out over the approval modal");
+    let approval = h.app.window_rects.get("approval").copied().expect("approval modal rect");
+    assert_eq!(
+        h.ctx.layer_id_at(approval.center()),
+        Some(crate::ui::overlays::window_layer_id("approval")),
+        "the approval modal sits on the top-most overlay layer above the palette"
+    );
+    h.app.state.pending_approvals.clear();
+
+    // Pending question prompt blocks the palette too.
+    h.app.state.apply_record(&json!({
+        "type": "response", "command": "user_question_request", "success": true,
+        "data": {"id": "q-block", "question": "Pick?", "options": [{"label": "a"}], "mode": "blocking"}
+    }));
+    h.step(vec![]);
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_none(), "pending question prompt blocks the palette");
+    h.app.state.pending_questions.clear();
+
+    // Pending Computer Use consent prompt blocks the palette too.
+    h.app.state.apply_record(&json!({
+        "type": "response", "command": "consent_request", "success": true,
+        "data": {"request_id": "consent-block", "app_id": "c:\\apps\\demo.exe", "app_name": "demo", "exe_path": "c:\\apps\\demo.exe", "reason": "click"}
+    }));
+    h.step(vec![]);
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_none(), "pending consent prompt blocks the palette");
+    h.app.state.pending_consents.clear();
+
+    // Delete-chat confirmation blocks the palette.
+    h.app.request_delete_session("ses-block", &h.ctx);
+    h.step(vec![]);
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_none(), "the delete-session confirmation blocks the palette");
+    assert!(h.app.delete_session_confirm.is_some(), "the palette shortcut does not dismiss the confirmation");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.delete_session_confirm.is_none());
+
+    // After the modal clears, the palette opens again.
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_some(), "palette opens again once the blocking modal is gone");
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// Round 53 (T8): Esc pressed in the main window closes Settings only while the settings
+/// window is live and in front; a buried Settings window stays open and Esc goes to the
+/// main window (e.g. cancels the running turn).
+#[test]
+fn esc_in_main_does_not_close_buried_settings() {
+    use crate::state::Connection;
+    let cfg = temp_dir("buried_settings_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    let settings_layer = crate::ui::overlays::window_layer_id("settings");
+
+    // Open Settings (embedded sheet) and let it lay out in front.
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Appearance;
+    crate::ui::overlays::raise_window(&h.ctx, "settings");
+    h.step(vec![]);
+    h.step(vec![]);
+    let srect = h.app.window_rects.get("settings").copied().expect("settings sheet rect");
+    assert_eq!(h.ctx.layer_id_at(srect.center()), Some(settings_layer), "settings is in front after opening");
+
+    // Esc while Settings is in front closes it.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.app.settings_open, "Esc closes Settings when its sheet is in front");
+
+    // Reopen Settings and click a visible part of the main window to bury it.
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Appearance;
+    crate::ui::overlays::raise_window(&h.ctx, "settings");
+    h.step(vec![]);
+    h.step(vec![]);
+    let srect = h.app.window_rects.get("settings").copied().expect("settings sheet rect");
+    let main_spot = pos2(1240.0, 420.0);
+    assert!(!srect.contains(main_spot), "test point lies on the visible main window");
+    h.click(main_spot.x, main_spot.y);
+    h.step(vec![]);
+    assert!(h.app.settings_open, "clicking the main window leaves Settings open behind it");
+    assert_ne!(h.ctx.layer_id_at(srect.center()), Some(settings_layer), "Settings is buried behind the main window");
+
+    // Esc in the main window must NOT close the buried Settings window.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.settings_open, "Esc in the main window must not close buried Settings");
+
+    // With a running turn in the main window, Esc cancels the turn instead of closing
+    // Settings, and Settings stays open behind.
+    h.app.state.connection = Connection::Connected;
+    h.app.state.busy = true;
+    h.app.rpc = None;
+    h.app.state.toasts.clear();
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.settings_open, "buried Settings stays open while the main window handles Esc");
+    assert!(
+        h.app.state.toasts.iter().any(|t| t.level == "error" && t.text.contains("no rpc session")),
+        "the main-window Esc reaches cancel_turn: {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    h.app.state.busy = false;
+    h.app.state.connection = Connection::Disconnected;
+
+    // Bringing Settings back to the front makes Esc close it once more.
+    h.app.settings_open = true;
+    crate::ui::overlays::raise_window(&h.ctx, "settings");
+    h.step(vec![]);
+    assert_eq!(h.ctx.layer_id_at(srect.center()), Some(settings_layer), "Settings is back in front");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.app.settings_open, "Esc closes Settings again once it is live and in front");
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// Round 53 (T8): Esc cancels an in-progress activity-rail drag: rail_drag clears (the
+/// ghost stops following the pointer) and the later pointer release does not commit
+/// move_rail_view.
+#[test]
+fn esc_cancels_activity_rail_drag_and_ignores_pointer_release() {
+    let cfg = temp_dir("rail_drag_esc_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.rail_order = LeftView::ALL.to_vec();
+    h.app.rail_hidden.clear();
+    h.app.rail_drag = None;
+    h.app.rail_menu = None;
+    h.app.sidebar_open = true;
+    h.app.left_view = LeftView::Skills;
+    h.step(vec![]);
+    h.step(vec![]);
+    let order_before: Vec<LeftView> = h.app.rail_icon_rects.iter().map(|(v, _)| *v).collect();
+    assert_eq!(order_before, LeftView::ALL.to_vec());
+    let from = h.app.rail_icon_rects.iter().find(|(v, _)| *v == LeftView::Skills).map(|(_, r)| r.center()).expect("Skills rail icon");
+
+    // Press on the first rail icon and drag it down past the next slot, holding the button.
+    h.step(vec![Event::PointerMoved(from)]);
+    h.step(vec![]);
+    h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    let mid = pos2(from.x, from.y + 45.0);
+    h.step(vec![Event::PointerMoved(mid)]);
+    h.step(vec![]);
+    assert_eq!(h.app.rail_drag, Some(LeftView::Skills), "dragging a rail icon starts the rail drag");
+
+    // Esc cancels the drag: the ghost stops following the pointer.
+    h.step(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert!(h.app.rail_drag.is_none(), "Esc clears rail_drag");
+    h.step(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+
+    // Move further and release: the release must not commit move_rail_view.
+    let far = pos2(from.x, from.y + 130.0);
+    h.step(vec![Event::PointerMoved(far)]);
+    h.step(vec![]);
+    assert!(h.app.rail_drag.is_none(), "the drag stays cancelled while the pointer moves");
+    h.step(vec![Event::PointerButton { pos: far, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    h.step(vec![]);
+    let order_after: Vec<LeftView> = h.app.rail_icon_rects.iter().map(|(v, _)| *v).collect();
+    assert_eq!(order_after, order_before, "releasing after Esc does not reorder the rail");
+    assert_eq!(h.app.rail_order, LeftView::ALL.to_vec(), "the stored rail order is unchanged");
+    assert!(h.app.rail_drag.is_none());
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// Round 53 (T8): `resolve_surface` derives the main-column surface from left_view +
+/// active_tab + split_file + agents.selected, and rail navigation clears a selected agent
+/// so another view is never hijacked by a stale agent detail.
+#[test]
+fn resolve_surface_covers_agent_selection_and_rail_views() {
+    use crate::agents::NEW_AGENT_KEY;
+    use crate::app::{MainSurface, Tab, TabKind};
+    let cfg = temp_dir("surface_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    // Baseline: chat tab active, no selection.
+    h.app.settings.file_open_mode = "split".into();
+    h.app.settings.team_view_placement = "activity_bar".into();
+    h.app.tabs = vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }];
+    h.app.active_tab = "agent".into();
+    h.app.split_file = None;
+    h.app.files.clear();
+    h.app.agents.selected = None;
+    h.app.team_tab = false;
+    h.app.left_view = LeftView::Skills;
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat, "default main column is the chat");
+
+    // A stale selection only matters while the Agents view is current: under another rail
+    // view it must not hijack the main column.
+    h.app.agents.selected = Some("claude:cc1".into());
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat, "a selection under Skills does not hijack the main column");
+
+    // Rail navigation (select_view) clears the selected agent.
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Agents, &h.ctx);
+    assert!(h.app.agents.selected.is_none(), "rail navigation clears the selected agent");
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat, "Agents view with no selection falls back to the chat");
+
+    // Selecting an agent inside the Agents view resolves to its detail surface.
+    h.app.select_agent("claude:cc1", &h.ctx);
+    assert_eq!(h.app.resolve_surface(), MainSurface::AgentDetail { key: "claude:cc1".into() });
+
+    // Clicking another rail icon (Files) leaves the agent detail behind.
+    let files_icon = h.app.rail_icon_rects.iter().find(|(v, _)| *v == LeftView::Files).map(|(_, r)| r.center()).expect("Files rail icon");
+    h.click(files_icon.x, files_icon.y);
+    assert_eq!(h.app.left_view, LeftView::Files, "clicking the rail switches the left view");
+    assert!(h.app.agents.selected.is_none(), "rail click clears the selected agent");
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat, "the Files view shows the chat, not the stale agent detail");
+
+    // New-agent form resolves only under the Agents view, and rail navigation clears it.
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Agents, &h.ctx);
+    h.app.open_new_agent_form();
+    assert_eq!(h.app.agents.selected.as_deref(), Some(NEW_AGENT_KEY));
+    assert_eq!(h.app.resolve_surface(), MainSurface::NewAgentForm);
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Memory, &h.ctx);
+    assert!(h.app.agents.selected.is_none());
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat);
+
+    // Team board: the activity-bar view and the Agents view's Team tab.
+    h.app.left_view = LeftView::Team;
+    assert_eq!(h.app.resolve_surface(), MainSurface::Team);
+    h.app.settings.team_view_placement = "agents_tab".into();
+    h.app.left_view = LeftView::Agents;
+    h.app.agents.selected = Some("claude:cc1".into());
+    h.app.team_tab = false;
+    assert_eq!(h.app.resolve_surface(), MainSurface::AgentDetail { key: "claude:cc1".into() });
+    h.app.team_tab = true;
+    assert_eq!(h.app.resolve_surface(), MainSurface::Team, "the Agents view's Team tab resolves to Team");
+    h.app.team_tab = false;
+    h.app.agents.selected = None;
+    h.app.settings.team_view_placement = "activity_bar".into();
+
+    // Diff tab takes the main column; switching back to the agent tab returns to Chat.
+    h.app.left_view = LeftView::Files;
+    h.app.open_diff_change("src/lib.rs");
+    assert_eq!(h.app.resolve_surface(), MainSurface::Diff { path: "src/lib.rs".into() });
+    h.app.set_active_tab("agent");
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat);
+
+    // Split mode: the split-pane file resolves to File; closing it returns to Chat.
+    h.app.open_file("src/main.rs");
+    assert_eq!(h.app.resolve_surface(), MainSurface::File { path: "src/main.rs".into() });
+    h.app.close_tab("file:src/main.rs");
+    assert_eq!(h.app.split_file, None);
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat);
+
+    // Tabs mode: the active file tab resolves to File, the agent tab back to Chat.
+    h.app.settings.file_open_mode = "tabs".into();
+    h.app.open_file("src/tabs.rs");
+    assert_eq!(h.app.resolve_surface(), MainSurface::File { path: "src/tabs.rs".into() });
+    h.app.set_active_tab("agent");
+    assert_eq!(h.app.resolve_surface(), MainSurface::Chat);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// Round 54 (T9e): Settings → Data → Agent Trace page, capture-proxy toggle persistence
+/// and the entry button that opens the independent trace window.
+#[test]
+fn agent_trace_settings_page_toggle_and_open_window() {
+    let cfg = temp_dir("trace_settings_cfg");
+    let claude_home = temp_dir("trace_settings_claude");
+    let codex_home = temp_dir("trace_settings_codex");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.trace_homes_override = Some((claude_home.clone(), codex_home.clone()));
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::AgentTrace;
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // The Data group carries the Agent Trace entry (translated through i18n).
+    let nav: Vec<SettingsPage> = h.app.settings_nav_rects.iter().map(|(p, _)| *p).collect();
+    let trace_pos = nav.iter().position(|p| *p == SettingsPage::AgentTrace).expect("Agent Trace nav row");
+    let trust_pos = nav.iter().position(|p| *p == SettingsPage::Trust).expect("Workspace trust nav row");
+    let about_pos = nav.iter().position(|p| *p == SettingsPage::About).expect("About nav row");
+    assert!(trust_pos < trace_pos && trace_pos < about_pos, "Agent Trace lives in the Data group before About: {nav:?}");
+
+    // Page content: title + capture proxy section + stopped status + open button.
+    assert!(find_text_rect(&h.shapes, &crate::i18n::t("Agent Trace")).is_some(), "Agent Trace page title rendered");
+    assert!(find_text_rect(&h.shapes, &crate::i18n::t("Capture proxy")).is_some(), "capture proxy section rendered");
+    assert!(find_text_rect(&h.shapes, &crate::i18n::t("Capture proxy is stopped.")).is_some(), "stopped status line rendered");
+    let toggle = h.app.trace_capture_toggle_rect.expect("capture toggle rect");
+    let open = h.app.trace_open_button_rect.expect("open trace window button rect");
+    assert!(!h.app.trace_window_open, "trace window starts closed");
+    assert!(h.app.settings.agent_trace_capture, "capture toggle defaults on");
+
+    // The toggle is bound to settings.agent_trace_capture: turning it off persists false
+    // and never starts the proxy (tests never enable capture, which would bind a port).
+    assert!(!h.app.trace_capture.status().running, "headless capture proxy starts stopped");
+    h.click(toggle.center().x, toggle.center().y);
+    h.step(vec![]);
+    assert!(!h.app.settings.agent_trace_capture, "clicking the toggle turns capture off");
+    assert!(!crate::settings::UiSettings::load(&cfg).agent_trace_capture, "capture choice persisted in ui_config.json");
+    assert!(!h.app.trace_capture.status().running, "turning capture off leaves the proxy stopped");
+
+    // set_agent_trace_capture(false) is idempotent, persists and does not start a proxy.
+    h.app.set_agent_trace_capture(false);
+    assert!(!crate::settings::UiSettings::load(&cfg).agent_trace_capture);
+    assert!(!h.app.trace_capture.status().running);
+
+    // Primary button opens the independent window and reloads sessions.
+    h.click(open.center().x, open.center().y);
+    assert!(h.app.trace_window_open, "Open Agent Trace window opens the independent trace window");
+    assert!(h.app.trace_sessions.is_empty(), "empty test homes yield no trace sessions");
+    h.step(vec![]);
+    assert!(h.app.window_rects.contains_key("trace"), "trace window is laid out");
+
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&claude_home);
+    let _ = std::fs::remove_dir_all(&codex_home);
+}
+
+/// Round 54 (T9e): the independent Agent Trace window lists a Tea session from a temp
+/// config/workspace, loads its records on selection, filters by keyword and role, and
+/// renders the full read-only detail (system prompt, user input, reasoning, tool args).
+#[test]
+fn agent_trace_window_lists_loads_searches_filters_and_shows_details() {
+    use serde_json::json;
+    use tea_trace::{CallRole, ModelRequest, ModelResponse, ToolCallView, ToolResultView, TraceRecord, TraceSource, TraceUsage};
+
+    let cfg = temp_dir("trace_view_cfg");
+    let ws = temp_dir("trace_view_ws");
+    let claude_home = temp_dir("trace_view_claude");
+    let codex_home = temp_dir("trace_view_codex");
+    let sessions_root = tea_workspace::sessions::sessions_root_in(&cfg, &ws);
+    let session_dir = sessions_root.join("ses_trace_demo");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let main_record = TraceRecord {
+        ts_ms: 1_700_000_000_000,
+        session_id: "ses_trace_demo".into(),
+        source: TraceSource::Tea,
+        role: CallRole::Main,
+        user_input: Some("Please inspect the quantum flux capacitor".into()),
+        request: Some(ModelRequest {
+            model: "trace-test-model".into(),
+            system: "SYSTEM_PROMPT_BEACON you are a careful assistant".into(),
+            messages: vec![json!({"role": "user", "content": "message payload beacon"})],
+            tools: vec![json!({"name": "read_file", "description": "Read a workspace file"})],
+            params: json!({"temperature": 0.2, "max_tokens": 512}),
+        }),
+        response: Some(ModelResponse {
+            text: "ANSWER_TEXT_BEACON all done".into(),
+            reasoning: Some("REASONING_BEACON step by step".into()),
+            reasoning_signature: Some("SIGNATURE_BEACON".into()),
+            tool_calls: vec![ToolCallView {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "src/lib.rs", "marker": "TOOL_ARG_BEACON"}),
+            }],
+            finish_reason: Some("tool_use".into()),
+            usage: Some(TraceUsage { input_tokens: 10, output_tokens: 20, cache_read_tokens: 3, cache_write_tokens: 4 }),
+        }),
+        tool_results: vec![ToolResultView { call_id: "call_1".into(), name: Some("read_file".into()), output: "TOOL_RESULT_BEACON".into(), is_error: false }],
+        note: Some("NOTE_BEACON diagnostic".into()),
+        ..TraceRecord::default()
+    };
+    let planner_record = TraceRecord {
+        ts_ms: 1_700_000_001_000,
+        session_id: "ses_trace_demo".into(),
+        source: TraceSource::Tea,
+        role: CallRole::Planner,
+        user_input: Some("PLAN_ZEBRA_KEYWORD migrate the schema".into()),
+        response: Some(ModelResponse { text: "PLAN_RESPONSE_BEACON".into(), ..ModelResponse::default() }),
+        ..TraceRecord::default()
+    };
+    tea_trace::append_record(&session_dir, &main_record).unwrap();
+    tea_trace::append_record(&session_dir, &planner_record).unwrap();
+
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.root_path = Some(ws.clone());
+    h.app.trace_homes_override = Some((claude_home.clone(), codex_home.clone()));
+    h.app.open_trace_window();
+    assert!(h.app.trace_window_open);
+    assert_eq!(h.app.trace_sessions.len(), 1, "only the Tea session is listed: {:?}", h.app.trace_sessions);
+    let summary = &h.app.trace_sessions[0];
+    assert_eq!(summary.id, "ses_trace_demo");
+    assert_eq!(summary.source, TraceSource::Tea);
+    assert_eq!(summary.record_count, 2);
+    assert!(h.app.trace_records.is_empty(), "records load on demand when a session is selected");
+
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.window_rects.contains_key("trace"), "embedded trace window laid out");
+    let row = h.app.trace_session_rects.iter().find(|(id, _)| id == "ses_trace_demo").map(|(_, r)| *r).expect("session row rect");
+    h.click(row.center().x, row.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.trace_selected_session.as_deref(), Some("ses_trace_demo"));
+    assert_eq!(h.app.trace_records.len(), 2, "selecting the session loads its records");
+    assert_eq!(h.app.trace_selected_record, Some(0), "first record auto-selected");
+
+    // Full detail text is rendered read-only/selectable: request (system prompt, ...),
+    // user input, thinking + signature, response, tool call name/args, tool result.
+    assert!(find_text_rect(&h.shapes, "read_file").is_some(), "tool call name/description rendered");
+    for needle in
+        ["SYSTEM_PROMPT_BEACON", "Please inspect the quantum flux capacitor", "REASONING_BEACON", "SIGNATURE_BEACON", "ANSWER_TEXT_BEACON", "TOOL_ARG_BEACON"]
+    {
+        assert!(find_text_rect(&h.shapes, needle).is_some(), "detail view shows {needle:?}");
+    }
+    assert_eq!(h.app.trace_records[0].tool_results[0].output, "TOOL_RESULT_BEACON", "tool results are loaded with the record");
+
+    // Keyword search filters records and shows hit snippets.
+    h.app.trace_query = "PLAN_ZEBRA_KEYWORD".into();
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.filtered_trace_records(), vec![1]);
+    assert_eq!(h.app.trace_selected_record, Some(1), "selection follows the filtered record");
+    assert_eq!(h.app.trace_record_rects.len(), 1, "only the matching record is listed");
+    assert!(find_text_rect(&h.shapes, "PLAN_ZEBRA_KEYWORD").is_some(), "search hit snippet is visible");
+    // Request/tool fields are searched too.
+    h.app.trace_query = "TOOL_ARG_BEACON".into();
+    h.step(vec![]);
+    assert_eq!(h.app.filtered_trace_records(), vec![0]);
+    assert_eq!(h.app.trace_selected_record, Some(0));
+    // No matches yields an empty list and no selection.
+    h.app.trace_query = "no-such-trace-token-xyz".into();
+    h.step(vec![]);
+    assert!(h.app.filtered_trace_records().is_empty());
+    assert_eq!(h.app.trace_selected_record, None);
+    assert!(h.app.trace_record_rects.is_empty());
+    h.app.trace_query.clear();
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.filtered_trace_records(), vec![0, 1]);
+
+    // Role filter chips come from the records' role_key().
+    let role_rect = |h: &Headless, key: &str| {
+        h.app
+            .trace_role_rects
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("role chip {key:?} missing: {:?}", h.app.trace_role_rects.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()))
+    };
+    let planner_chip = role_rect(&h, "planner");
+    h.click(planner_chip.center().x, planner_chip.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.trace_role_filter, "planner");
+    assert_eq!(h.app.filtered_trace_records(), vec![1]);
+    assert_eq!(h.app.trace_selected_record, Some(1));
+    assert_eq!(h.app.trace_record_rects.len(), 1);
+    let all_chip = role_rect(&h, "");
+    h.click(all_chip.center().x, all_chip.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.trace_role_filter.is_empty(), "All roles chip clears the role filter");
+    assert_eq!(h.app.filtered_trace_records(), vec![0, 1]);
+
+    // Clicking a record row selects it and shows its detail.
+    let record0 = h.app.trace_record_rects.iter().find(|(idx, _)| *idx == 0).map(|(_, r)| *r).expect("record #1 row");
+    h.click(record0.center().x, record0.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.trace_selected_record, Some(0));
+    assert!(find_text_rect(&h.shapes, "SYSTEM_PROMPT_BEACON").is_some());
+
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&claude_home);
+    let _ = std::fs::remove_dir_all(&codex_home);
+}
+
+/// Round 54 (T9e): `TEA_UI_STATE` parsing (`trace=1`, `settings=agent_trace`) opens the
+/// trace window / page via the testable apply function while existing states keep working.
+#[test]
+fn agent_trace_ui_state_opens_trace_window_and_settings_page() {
+    let cfg = temp_dir("trace_state_cfg");
+    let claude_home = temp_dir("trace_state_claude");
+    let codex_home = temp_dir("trace_state_codex");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.trace_homes_override = Some((claude_home.clone(), codex_home.clone()));
+    assert!(!h.app.trace_window_open);
+    h.app.apply_shot_state_str(&h.ctx, "trace=1");
+    assert!(h.app.trace_window_open, "TEA_UI_STATE trace=1 opens the trace window at startup");
+    h.step(vec![]);
+    assert!(h.app.window_rects.contains_key("trace"));
+    h.app.trace_window_open = false;
+    h.app.apply_shot_state_str(&h.ctx, "trace=0");
+    assert!(!h.app.trace_window_open, "trace=0 leaves the trace window closed");
+    h.app.apply_shot_state_str(&h.ctx, "settings=agent_trace,debugwin=1");
+    assert!(h.app.settings_open);
+    assert_eq!(h.app.settings_page, SettingsPage::AgentTrace);
+    assert!(h.app.debug_window_open, "existing TEA_UI_STATE states keep working");
+    h.app.apply_shot_state_str(&h.ctx, "settings=appearance");
+    assert_eq!(h.app.settings_page, SettingsPage::Appearance);
+
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&claude_home);
+    let _ = std::fs::remove_dir_all(&codex_home);
+}
+
+/// Round 54 (T9e): the Agent Trace viewer is its own immediate viewport (not the DAP debug
+/// viewport), honors OS close requests and can be reopened across cycles.
+#[test]
+fn agent_trace_window_native_viewport_close_and_reopen() {
+    use eframe::egui::{ViewportEvent, ViewportId, ViewportInfo};
+    use std::sync::{Arc, Mutex};
+
+    struct Shared {
+        builder: Option<egui::ViewportBuilder>,
+        close: bool,
+        time: f64,
+        renders: usize,
+    }
+
+    let cfg = temp_dir("trace_native_cfg");
+    let claude_home = temp_dir("trace_native_claude");
+    let codex_home = temp_dir("trace_native_codex");
+    let ctx = egui::Context::default();
+    ctx.set_pixels_per_point(1.0);
+    ctx.set_embed_viewports(false);
+    let mut app = NativeApp::with_ctx_test(&ctx, cfg.clone());
+    app.trace_homes_override = Some((claude_home.clone(), codex_home.clone()));
+
+    let shared = Arc::new(Mutex::new(Shared { builder: None, close: false, time: 0.0, renders: 0 }));
+    let s = shared.clone();
+    egui::Context::set_immediate_viewport_renderer(move |egui_ctx, vp| {
+        let mut sh = s.lock().unwrap();
+        sh.builder = Some(vp.builder.clone());
+        sh.renders += 1;
+        let close = std::mem::replace(&mut sh.close, false);
+        sh.time += 1.0 / 60.0;
+        let mut info = ViewportInfo { parent: Some(ViewportId::ROOT), focused: Some(true), ..Default::default() };
+        if close {
+            info.events.push(ViewportEvent::Close);
+        }
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(vp.ids.this, info);
+        viewports.insert(
+            ViewportId::ROOT,
+            ViewportInfo {
+                outer_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                monitor_size: Some(vec2(1920.0, 1080.0)),
+                focused: Some(true),
+                ..Default::default()
+            },
+        );
+        let input = RawInput {
+            viewport_id: vp.ids.this,
+            viewports,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1040.0, 700.0))),
+            time: Some(sh.time),
+            events: Vec::new(),
+            ..Default::default()
+        };
+        drop(sh);
+        let mut cb = vp.viewport_ui_cb;
+        let _ = egui_ctx.run(input, |ctx| cb(ctx));
+    });
+
+    let mut time = 0.0_f64;
+    let mut step = |app: &mut NativeApp| {
+        time += 1.0 / 60.0;
+        let trace_vp = crate::ui::trace::viewport_id();
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            ViewportId::ROOT,
+            ViewportInfo {
+                outer_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                monitor_size: Some(vec2(1920.0, 1080.0)),
+                focused: Some(true),
+                ..Default::default()
+            },
+        );
+        viewports.insert(trace_vp, ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() });
+        let input = RawInput {
+            viewport_id: ViewportId::ROOT,
+            viewports,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            time: Some(time),
+            events: Vec::new(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| crate::ui::draw(app, ctx));
+    };
+
+    step(&mut app);
+    assert_eq!(shared.lock().unwrap().renders, 0, "closed trace window creates no viewport");
+    app.open_trace_window();
+    step(&mut app);
+    assert_eq!(shared.lock().unwrap().renders, 1, "opening the trace window renders its own viewport");
+    let trace_vp = crate::ui::trace::viewport_id();
+    assert_ne!(trace_vp, egui::ViewportId::ROOT);
+    assert_ne!(trace_vp, crate::ui::settings::viewport_id());
+    let builder = shared.lock().unwrap().builder.clone().expect("trace viewport builder recorded");
+    assert!(builder.title.as_deref().is_some_and(|title| title.starts_with("Tea — ")), "trace window title: {:?}", builder.title);
+    assert_eq!(builder.inner_size, Some(vec2(1040.0, 700.0)));
+    assert_eq!(builder.min_inner_size, Some(vec2(720.0, 480.0)));
+    assert!(app.trace_window_open);
+
+    // OS close request flips trace_window_open; the viewport stops being created.
+    shared.lock().unwrap().close = true;
+    step(&mut app);
+    assert!(!app.trace_window_open, "OS close request closes the trace window");
+    let renders_after_close = shared.lock().unwrap().renders;
+    step(&mut app);
+    assert_eq!(shared.lock().unwrap().renders, renders_after_close, "closed trace window is not rendered again");
+
+    // Reopen cycle works.
+    app.open_trace_window();
+    assert!(app.trace_window_open);
+    step(&mut app);
+    assert_eq!(shared.lock().unwrap().renders, renders_after_close + 1, "trace window reopens in a new viewport pass");
+
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&claude_home);
+    let _ = std::fs::remove_dir_all(&codex_home);
 }

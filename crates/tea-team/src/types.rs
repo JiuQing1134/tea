@@ -85,6 +85,10 @@ impl std::str::FromStr for MemberStatus {
 }
 
 /// Lifecycle state of a board task.
+///
+/// `Done` and `Cancelled` are terminal: `task_update` rejects changes to a
+/// terminal task from normal actors, and only [`USER_MEMBER`](crate::USER_MEMBER)
+/// may reopen it (to `Todo` or `InProgress`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -294,7 +298,7 @@ pub struct NewTask {
     pub title: String,
     /// Long description (<= 16 KiB).
     pub description: String,
-    /// Dependency task ids.
+    /// Dependency task ids (each must refer to an existing task).
     #[serde(default)]
     pub deps: Vec<String>,
     /// Optional priority (`normal` when absent; `high` / `low` allowed).
@@ -324,6 +328,9 @@ pub struct TaskPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<TaskStatus>,
     /// Owner: claim with `Some(Some(actor))`, release with `Some(None)`.
+    /// Non-`user` actors may only claim an unowned task (or re-claim their
+    /// own) and may not assign ownership to another member; only the current
+    /// owner or `user` may release.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_double_option")]
     pub owner: Option<Option<String>>,
     /// Replacement dependency list.

@@ -699,8 +699,13 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     if let Some(d) = &diagnostics {
         runner = runner.with_diagnostics(d.clone());
     }
+    let trace_target = log.lock().ok().and_then(|l| tea_core::trace::TraceTarget::from_event_log(&l));
     if let Some(vm) = verifier_model(&eff, &cfg.model) {
-        runner = runner.with_verifier(Arc::new(tea_core::ProviderVerifier::new(provider_for_verifier, vm)));
+        let mut verifier = tea_core::ProviderVerifier::new(provider_for_verifier, vm);
+        if let Some(target) = trace_target.clone() {
+            verifier = verifier.with_trace(target);
+        }
+        runner = runner.with_verifier(Arc::new(verifier));
     }
     let hooks = hook_specs(&eff);
     if !hooks.is_empty() {
@@ -734,6 +739,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         ptc: args.ptc,
         ptc_limits: Default::default(),
         layout_mode: parse_layout_mode_arg(args.layout_mode.as_deref())?,
+        trace_role: tea_core::trace::CallRole::Main,
+        trace_target: None,
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let outcome = match history {
@@ -1615,8 +1622,13 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     if let Some(d) = &diagnostics {
         runner = runner.with_diagnostics(d.clone());
     }
+    let trace_target = log.lock().ok().and_then(|l| tea_core::trace::TraceTarget::from_event_log(&l));
     if let Some(vm) = verifier_model(&eff, &cfg.model) {
-        runner = runner.with_verifier(Arc::new(tea_core::ProviderVerifier::new(provider_for_verifier, vm)));
+        let mut verifier = tea_core::ProviderVerifier::new(provider_for_verifier, vm);
+        if let Some(target) = trace_target.clone() {
+            verifier = verifier.with_trace(target);
+        }
+        runner = runner.with_verifier(Arc::new(verifier));
     }
     let hooks = hook_specs(&eff);
     if !hooks.is_empty() {
@@ -1644,6 +1656,8 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         ptc: args.ptc,
         ptc_limits: Default::default(),
         layout_mode: parse_layout_mode_arg(args.layout_mode.as_deref())?,
+        trace_role: tea_core::trace::CallRole::Main,
+        trace_target: None,
     };
     apply_effective_settings(&mut run_cfg, &eff);
     println!("Tea TUI · provider {} · model {} · policy {:?}", cfg.provider, cfg.model, policy_mode);

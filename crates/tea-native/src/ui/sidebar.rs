@@ -68,6 +68,9 @@ pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
         app.team_tab = true;
     }
     app.left_view = view;
+    // Navigating to a rail view leaves any selected agent detail / new-agent form behind,
+    // so the main column is not hijacked by a stale selection under another left view.
+    app.agents.selected = None;
     app.sidebar_open = true;
     app.settings_open = false;
     match view {
@@ -223,8 +226,12 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         ctx.request_repaint();
     }
     if let Some((view, p)) = drag_stopped {
-        let target = rail_drop_index(p.y, &slots);
-        app.move_rail_view(view, target);
+        // Only commit a drop while the drag is still active: Esc clears `rail_drag` mid-drag,
+        // so the later pointer release must be ignored instead of reordering the rail.
+        if app.rail_drag == Some(view) {
+            let target = rail_drop_index(p.y, &slots);
+            app.move_rail_view(view, target);
+        }
         app.rail_drag = None;
         ctx.request_repaint();
     } else if let Some(view) = clicked_view {

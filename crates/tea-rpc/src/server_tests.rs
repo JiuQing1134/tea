@@ -775,9 +775,30 @@ async fn rpc_set_policy_mode_updates_live_policy_for_subsequent_turns() {
     let state1 = read_response_for(&mut lines, "g1").await;
     assert_eq!(state1["data"]["policy_mode"], "workspace-write");
 
-    // Turn 2 runs on the same sidecar/session and now allows the workspace write.
+    // Turn 2 runs on the same sidecar/session and now allows the workspace
+    // write. The harness-initiated auto-verify `verify` call goes through the
+    // same gate as a manual verify (WorkspaceWrite asks once), so approve it
+    // and collect the turn events.
     send(&mut cw, r#"{"id":"p2","type":"prompt","text":"write b"}"#).await;
-    let ev2 = wait_turn_end(&mut lines).await;
+    let mut ev2: Vec<Value> = Vec::new();
+    let mut verify_approvals = 0usize;
+    loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "approval_request" {
+            assert_eq!(v["tool"], "verify", "auto-verify approval expected: {v}");
+            verify_approvals += 1;
+            let rid = v["id"].as_str().unwrap();
+            send(&mut cw, &format!(r#"{{"id":"va{verify_approvals}","type":"approval_response","request_id":"{rid}","decision":"allow_once"}}"#)).await;
+        } else if v["type"] == "response" && v["id"].as_str().map(|s| s.starts_with("va")).unwrap_or(false) {
+            assert_eq!(v["success"], true, "{v}");
+        } else if v["type"] == "event" {
+            ev2.push(v["event"].clone());
+            if v["event"]["type"] == "turn/ended" {
+                break;
+            }
+        }
+    }
+    assert_eq!(verify_approvals, 1, "the auto-verify command asked for approval once");
     let res2 = ev2.iter().find(|e| e["type"] == "tool/result").expect("tool/result in turn 2");
     assert_eq!(res2["data"]["status"], "ok", "workspace-write allows workspace writes: {res2}");
     assert_eq!(ev2.last().unwrap()["data"]["text"], "second done");
@@ -2307,7 +2328,7 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
         } else if v["type"] == "response" && v["id"] == "gstate" {
             assert_eq!(v["success"], true, "{v}");
             assert_eq!(v["data"]["phase"], "waiting_consent", "{v}");
-            assert_eq!(v["data"]["pending_consents"], serde_json::json!([{"id": "consent_c1", "app": "demo"}]), "{v}");
+            assert_eq!(v["data"]["pending_consents"], serde_json::json!([{"id": "consent_c1", "app": "demo", "state": "pending"}]), "{v}");
             assert_eq!(v["data"]["pending_approvals"], serde_json::json!([]), "{v}");
             saw_waiting_consent = true;
         } else if v["type"] == "response" && v["id"] == "stale" {
@@ -2342,6 +2363,11 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
     let done_state = read_response_for(&mut lines, "gdone").await;
     assert_eq!(done_state["data"]["phase"], "idle", "{done_state}");
     assert_eq!(done_state["data"]["pending_consents"], serde_json::json!([]), "{done_state}");
+    assert_eq!(
+        done_state["data"]["pending_state_counts"],
+        serde_json::json!({"pending": 0, "resolved": 5, "expired": 0, "abandoned": 0}),
+        "every answered consent is counted Resolved: {done_state}"
+    );
 
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let _ = read_until_id(&mut lines, "s1").await;
@@ -2352,7 +2378,7 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
 #[tokio::test]
 async fn consent_handler_dedupes_ids_and_denies_when_sender_is_dropped() {
     let (tx, mut rx) = mpsc::unbounded_channel::<RpcOut>();
-    let pending: PendingConsentMap = Arc::new(Mutex::new(HashMap::new()));
+    let pending = Arc::new(PendingRegistry::new());
     let handler = Arc::new(RpcConsentHandler { out_tx: tx, pending: pending.clone() });
     let make_req = |id: &str| tea_tools::consent::ConsentRequest {
         id: id.into(),
@@ -2380,20 +2406,29 @@ async fn consent_handler_dedupes_ids_and_denies_when_sender_is_dropped() {
     let r2 = next_request_id(&mut rx).await;
     assert_eq!(r1, "consent_c1");
     assert_eq!(r2, "consent_c1_1", "duplicate request ids get a unique suffix");
-    pending.lock().unwrap().remove(&r1).unwrap().tx.send(ConsentDecision::AllowSession).unwrap();
-    pending.lock().unwrap().remove(&r2).unwrap().tx.send(ConsentDecision::AllowAlways).unwrap();
+    // The emitted record ids are the registry keys and the get_state info ids.
+    let snap = pending.snapshot();
+    assert_eq!(snap.consents.len(), 2, "{snap:?}");
+    assert_eq!(snap.consents[0], serde_json::json!({"id": r1.as_str(), "app": "demo", "state": "pending"}));
+    assert_eq!(snap.consents[1], serde_json::json!({"id": r2.as_str(), "app": "demo", "state": "pending"}));
+    assert!(pending.answer_consent(&r1, ConsentDecision::AllowSession));
+    assert!(pending.answer_consent(&r2, ConsentDecision::AllowAlways));
     assert_eq!(t1.await.unwrap(), ConsentDecision::AllowSession);
     assert_eq!(t2.await.unwrap(), ConsentDecision::AllowAlways);
-    assert!(pending.lock().unwrap().is_empty());
+    assert!(!pending.answer_consent(&r1, ConsentDecision::AllowSession), "a duplicate consent answer is rejected");
+    let snap = pending.snapshot();
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 2, expired: 0, abandoned: 0 }, "{snap:?}");
 
-    // Dropping the pending sender (shutdown / cancelled turn) resolves as Deny.
+    // Abandoning the pending entry (shutdown / cancelled turn) resolves as Deny.
     let h3 = handler.clone();
     let t3 = tokio::spawn(async move { h3.request_consent(make_req("consent_c9")).await });
     let r3 = next_request_id(&mut rx).await;
     assert_eq!(r3, "consent_c9");
-    let dropped = pending.lock().unwrap().remove(&r3).unwrap();
-    drop(dropped);
+    assert!(pending.abandon(PendingKind::Consent, &r3), "a Pending consent transitions to Abandoned");
+    assert!(!pending.abandon(PendingKind::Consent, &r3), "a terminal entry cannot be abandoned twice");
     assert_eq!(t3.await.unwrap(), ConsentDecision::Deny);
+    let snap = pending.snapshot();
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 2, expired: 0, abandoned: 1 }, "{snap:?}");
 }
 
 #[tokio::test]
@@ -2812,6 +2847,171 @@ async fn rpc_side_question_reset_cancels_the_in_flight_question() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ------------------------------------------------------------ session trace
+
+/// Like `start_capturing`, but backed by a file-backed session event log
+/// rooted at `<dir>/config` (so trace records land in the session directory
+/// beside `events.jsonl`) and an optional verifier model. Returns the mock
+/// provider and the session directory (`<config>/projects/<key>/sessions/<id>`).
+async fn start_trace_server(
+    dir: PathBuf,
+    session_id: &str,
+    script: Vec<Vec<StreamEvent>>,
+    verifier_model: Option<&str>,
+) -> (
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    tokio::task::JoinHandle<()>,
+    Arc<MockProvider>,
+    PathBuf,
+) {
+    let config_dir = dir.join("config");
+    let events_path = tea_workspace::sessions::new_session_events_path_in(&config_dir, &dir, session_id);
+    let session_dir = events_path.parent().expect("session events path has a parent directory").to_path_buf();
+    let log = Arc::new(Mutex::new(EventLog::with_file(session_id, &events_path).unwrap()));
+    let mock = Arc::new(MockProvider::new(script));
+    let provider: Arc<dyn Provider> = mock.clone();
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let mut run_cfg = RunConfig::new("mock");
+    run_cfg.verify_gate = false;
+    let cfg = RpcConfig {
+        config_dir,
+        workspace: dir,
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg,
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: verifier_model.map(str::to_string),
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let (client, server_io) = tokio::io::duplex(1024 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, cw) = tokio::io::split(client);
+    (cw, BufReader::new(cr).lines(), handle, mock, session_dir)
+}
+
+/// Parse every line of `<session dir>/trace.jsonl` as raw JSON.
+fn read_trace_lines(session_dir: &Path) -> Vec<Value> {
+    let trace_path = session_dir.join(tea_trace::TRACE_FILE_NAME);
+    assert!(trace_path.is_file(), "trace file expected at {}", trace_path.display());
+    let raw = std::fs::read_to_string(&trace_path).unwrap();
+    raw.lines().filter(|line| !line.trim().is_empty()).map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn rpc_side_question_records_trace_record() {
+    let dir = temp_ws("side_trace");
+    let script = vec![
+        MockProvider::text("main reply"),
+        vec![
+            StreamEvent::ReasoningDelta { text: "thinking about cats".into() },
+            StreamEvent::text("Side answer: cats"),
+            StreamEvent::finish(tea_protocol::FinishReason::Stop),
+        ],
+    ];
+    let (mut cw, mut lines, handle, _mock, session_dir) = start_trace_server(dir.clone(), "ses_rpc_side_trace", script, None).await;
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"Hello main"}"#).await;
+    let ev = wait_turn_end(&mut lines).await;
+    assert_eq!(ev.last().unwrap()["data"]["outcome"], "finished");
+
+    send(&mut cw, r#"{"id":"sq1","type":"side_question","text":"What did we talk about?"}"#).await;
+    let (_, resp) = read_until_id(&mut lines, "sq1").await;
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(resp["data"]["answer"], "Side answer: cats", "{resp}");
+    assert_eq!(resp["data"]["cancelled"], false, "{resp}");
+
+    let trace_path = session_dir.join(tea_trace::TRACE_FILE_NAME);
+    assert!(trace_path.is_file(), "side question must write a trace file at {}", trace_path.display());
+    let records = tea_trace::read_records(&session_dir).unwrap();
+    let side: Vec<&tea_trace::TraceRecord> = records.iter().filter(|r| r.role == tea_trace::CallRole::SideQuery).collect();
+    assert_eq!(side.len(), 1, "exactly one side_query record per side question: {records:?}");
+    let record = side[0];
+    assert_eq!(record.source, tea_trace::TraceSource::Tea);
+    assert_eq!(record.session_id, "ses_rpc_side_trace");
+    assert_eq!(record.user_input.as_deref(), Some("What did we talk about?"));
+    let request = record.request.as_ref().expect("side request recorded");
+    assert_eq!(request.model, "mock");
+    assert!(request.system.contains("side question"), "side system prompt expected: {:?}", request.system);
+    assert!(!request.messages.is_empty(), "side request messages recorded: {:?}", request.messages);
+    let response = record.response.as_ref().expect("side response recorded");
+    assert_eq!(response.text, "Side answer: cats");
+    assert_eq!(response.reasoning.as_deref(), Some("thinking about cats"));
+    assert!(response.tool_calls.is_empty(), "side questions never call tools: {:?}", response.tool_calls);
+
+    // Wire shape: the JSONL record uses snake_case source/role keys.
+    let wire = read_trace_lines(&session_dir);
+    let wire_side = wire.iter().find(|line| line["role"] == "side_query").expect("side_query line in trace.jsonl");
+    assert_eq!(wire_side["source"], "tea");
+    assert_eq!(wire_side["user_input"], "What did we talk about?");
+    assert_eq!(wire_side["response"]["text"], "Side answer: cats");
+    assert_eq!(wire_side["response"]["reasoning"], "thinking about cats");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_until_id(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_verifier_records_trace_record() {
+    let dir = temp_ws("verifier_trace");
+    let script = vec![
+        MockProvider::tool_call("w1", "write", serde_json::json!({"path": "note.txt", "content": "hello"})),
+        MockProvider::text("wrote note.txt"),
+        MockProvider::text(r#"{"pass": true, "failures": [], "evidence": ["note.txt written"]}"#),
+    ];
+    let (mut cw, mut lines, handle, mock, session_dir) = start_trace_server(dir.clone(), "ses_rpc_verifier_trace", script, Some("mock-verifier")).await;
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"write a note"}"#).await;
+    let ev = wait_turn_end(&mut lines).await;
+    let ended = ev.last().unwrap();
+    assert_eq!(ended["data"]["outcome"], "finished", "{ended}");
+    assert_eq!(ended["data"]["verifier"], "pass", "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "hello");
+
+    // The verifier ran on the shared mock provider after the two main calls.
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3, "tool call, final answer, verifier");
+    assert_eq!(reqs[2].model, "mock-verifier");
+
+    let trace_path = session_dir.join(tea_trace::TRACE_FILE_NAME);
+    assert!(trace_path.is_file(), "verifier call must write a trace file at {}", trace_path.display());
+    let records = tea_trace::read_records(&session_dir).unwrap();
+    let verifier: Vec<&tea_trace::TraceRecord> = records.iter().filter(|r| r.role == tea_trace::CallRole::Verifier).collect();
+    assert_eq!(verifier.len(), 1, "exactly one verifier record: {records:?}");
+    let record = verifier[0];
+    assert_eq!(record.source, tea_trace::TraceSource::Tea);
+    assert_eq!(record.session_id, "ses_rpc_verifier_trace");
+    if let Some(input) = &record.user_input {
+        assert_eq!(input, "write a note", "verifier user_input is the task");
+    }
+    let request = record.request.as_ref().expect("verifier request recorded");
+    assert_eq!(request.model, "mock-verifier");
+    assert!(request.system.contains("verifier"), "verifier system prompt expected: {:?}", request.system);
+    assert!(!request.messages.is_empty(), "verifier request messages recorded: {:?}", request.messages);
+    let response = record.response.as_ref().expect("verifier response recorded");
+    assert!(response.text.contains("\"pass\": true"), "verifier response text: {:?}", response.text);
+
+    let wire = read_trace_lines(&session_dir);
+    let wire_verifier = wire.iter().find(|line| line["role"] == "verifier").expect("verifier line in trace.jsonl");
+    assert_eq!(wire_verifier["source"], "tea");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_until_id(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ------------------------------------------------- change review / artifacts
 
 /// Like `start_in`, but with the verify gate disabled so scripted turns end
@@ -3074,6 +3274,7 @@ async fn rpc_get_state_fresh_server_reports_idle_phase_and_empty_pending() {
     assert_eq!(g1["data"]["pending_approvals"], serde_json::json!([]), "{g1}");
     assert_eq!(g1["data"]["pending_questions"], serde_json::json!([]), "{g1}");
     assert_eq!(g1["data"]["pending_consents"], serde_json::json!([]), "{g1}");
+    assert_eq!(g1["data"]["pending_state_counts"], serde_json::json!({"pending": 0, "resolved": 0, "expired": 0, "abandoned": 0}), "{g1}");
     // Existing fields stay compatible.
     assert_eq!(g1["data"]["model"], "mock", "{g1}");
     assert_eq!(g1["data"]["provider"], "mock", "{g1}");
@@ -3118,6 +3319,8 @@ async fn rpc_get_state_tracks_waiting_approval_until_answered() {
     assert_eq!(entry["risk"], approval["risk"], "{g1}");
     assert_eq!(entry["rememberable"], approval["rememberable"], "{g1}");
     assert!(entry["task_id"].is_null(), "{g1}");
+    assert_eq!(entry["state"], "pending", "{g1}");
+    assert_eq!(g1["data"]["pending_state_counts"], serde_json::json!({"pending": 1, "resolved": 0, "expired": 0, "abandoned": 0}), "{g1}");
     assert_eq!(g1["data"]["pending_questions"], serde_json::json!([]), "{g1}");
     assert_eq!(g1["data"]["pending_consents"], serde_json::json!([]), "{g1}");
 
@@ -3133,6 +3336,11 @@ async fn rpc_get_state_tracks_waiting_approval_until_answered() {
             send(&mut cw, r#"{"id":"g2","type":"get_state"}"#).await;
         } else if v["type"] == "response" && v["id"] == "g2" {
             assert_eq!(v["data"]["pending_approvals"], serde_json::json!([]), "{v}");
+            assert_eq!(
+                v["data"]["pending_state_counts"],
+                serde_json::json!({"pending": 0, "resolved": 1, "expired": 0, "abandoned": 0}),
+                "the answered approval is counted Resolved: {v}"
+            );
             assert_ne!(v["data"]["phase"], "waiting_approval", "phase must leave waiting_approval: {v}");
             phase_after = Some(v["data"]["phase"].as_str().unwrap_or("").to_string());
         } else if v["type"] == "event" && v["event"]["type"] == "turn/ended" {
@@ -3147,6 +3355,11 @@ async fn rpc_get_state_tracks_waiting_approval_until_answered() {
     let g3 = read_response_for(&mut lines, "g3").await;
     assert_eq!(g3["data"]["phase"], "idle", "{g3}");
     assert_eq!(g3["data"]["pending_approvals"], serde_json::json!([]), "{g3}");
+    assert_eq!(
+        g3["data"]["pending_state_counts"],
+        serde_json::json!({"pending": 0, "resolved": 1, "expired": 0, "abandoned": 0}),
+        "state counts are session-cumulative and never reset: {g3}"
+    );
 
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let _ = read_response_for(&mut lines, "s1").await;
@@ -3174,7 +3387,7 @@ async fn rpc_get_state_reports_waiting_input_for_pending_question() {
     send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
     let g1 = read_response_for(&mut lines, "g1").await;
     assert_eq!(g1["data"]["phase"], "waiting_input", "{g1}");
-    assert_eq!(g1["data"]["pending_questions"], serde_json::json!([{"id": qid, "question": "Which mode?"}]), "{g1}");
+    assert_eq!(g1["data"]["pending_questions"], serde_json::json!([{"id": qid, "question": "Which mode?", "state": "pending"}]), "{g1}");
     assert_eq!(g1["data"]["pending_approvals"], serde_json::json!([]), "{g1}");
     assert_eq!(g1["data"]["pending_consents"], serde_json::json!([]), "{g1}");
 
@@ -3189,6 +3402,7 @@ async fn rpc_get_state_reports_waiting_input_for_pending_question() {
     let g2 = read_response_for(&mut lines, "g2").await;
     assert_eq!(g2["data"]["phase"], "idle", "{g2}");
     assert_eq!(g2["data"]["pending_questions"], serde_json::json!([]), "{g2}");
+    assert_eq!(g2["data"]["pending_state_counts"], serde_json::json!({"pending": 0, "resolved": 1, "expired": 0, "abandoned": 0}), "{g2}");
 
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let _ = read_response_for(&mut lines, "s1").await;
@@ -3230,6 +3444,11 @@ async fn rpc_cancel_while_approval_pending_clears_pending_and_reports_cancelling
     }
     let state = state_after_cancel.unwrap();
     assert_eq!(state["pending_approvals"], serde_json::json!([]), "cancel must drop the pending approval: {state}");
+    assert_eq!(
+        state["pending_state_counts"],
+        serde_json::json!({"pending": 0, "resolved": 0, "expired": 0, "abandoned": 1}),
+        "cancelling the turn abandons the pending approval: {state}"
+    );
     assert!(matches!(state["phase"].as_str(), Some("cancelling" | "idle")), "phase after cancel should be cancelling or idle: {state}");
     assert_eq!(outcome.as_deref(), Some("cancelled"), "cancelled turn ends as cancelled");
 
@@ -3237,6 +3456,11 @@ async fn rpc_cancel_while_approval_pending_clears_pending_and_reports_cancelling
     let g2 = read_response_for(&mut lines, "g2").await;
     assert_eq!(g2["data"]["phase"], "idle", "{g2}");
     assert_eq!(g2["data"]["pending_approvals"], serde_json::json!([]), "{g2}");
+    assert_eq!(
+        g2["data"]["pending_state_counts"],
+        serde_json::json!({"pending": 0, "resolved": 0, "expired": 0, "abandoned": 1}),
+        "the abandoned count persists after the turn ends: {g2}"
+    );
 
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let _ = read_response_for(&mut lines, "s1").await;
@@ -3284,12 +3508,12 @@ fn test_approval_request(call_id: &str) -> ApprovalRequest {
 #[tokio::test]
 async fn approval_handlers_guard_removes_pending_when_future_is_dropped() {
     let (tx, mut rx) = mpsc::unbounded_channel::<RpcOut>();
-    let pending: PendingApprovalMap = Arc::new(Mutex::new(HashMap::new()));
+    let pending = Arc::new(PendingRegistry::new());
     let next_id = Arc::new(AtomicU64::new(0));
     let handler = Arc::new(RpcApprovalHandler { out_tx: tx.clone(), pending: pending.clone(), next_id: next_id.clone() });
     let task_handler = Arc::new(RpcTaskApprovalHandler { out_tx: tx, pending: pending.clone(), next_id });
 
-    // Aborting the waiting `approve` future drops its PendingApprovalGuard.
+    // Aborting the waiting `approve` future drops its PendingGuard.
     let h = handler.clone();
     let waiting = tokio::spawn(async move { h.approve(test_approval_request("c1")).await });
     let id = loop {
@@ -3299,10 +3523,14 @@ async fn approval_handlers_guard_removes_pending_when_future_is_dropped() {
         }
     };
     assert_eq!(id, "apr-1");
-    assert!(pending.lock().unwrap().contains_key("apr-1"));
+    let snap = pending.snapshot();
+    assert_eq!(snap.approvals.len(), 1, "the approval stays pending while its waiter lives: {snap:?}");
+    assert_eq!(snap.approvals[0]["state"], "pending", "{snap:?}");
     waiting.abort();
     let _ = waiting.await;
-    assert!(pending.lock().unwrap().is_empty(), "aborting approve must remove the pending entry and its info");
+    let snap = pending.snapshot();
+    assert!(snap.approvals.is_empty(), "aborting approve must remove the pending entry and its info: {snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 1 }, "{snap:?}");
 
     // Same guard for orchestrated-task approvals (`tapr-N`, task_id set).
     let t = task_handler.clone();
@@ -3314,10 +3542,12 @@ async fn approval_handlers_guard_removes_pending_when_future_is_dropped() {
         }
     };
     assert_eq!(id, "tapr-2");
-    assert!(pending.lock().unwrap().contains_key("tapr-2"));
+    assert_eq!(pending.snapshot().approvals.len(), 1);
     waiting_task.abort();
     let _ = waiting_task.await;
-    assert!(pending.lock().unwrap().is_empty(), "aborting approve_task must remove the pending entry and its info");
+    let snap = pending.snapshot();
+    assert!(snap.approvals.is_empty(), "aborting approve_task must remove the pending entry and its info: {snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 2 }, "{snap:?}");
 
     // Send-error path: the client channel is gone when the request is emitted.
     let (dead_tx, dead_rx) = mpsc::unbounded_channel::<RpcOut>();
@@ -3325,31 +3555,32 @@ async fn approval_handlers_guard_removes_pending_when_future_is_dropped() {
     let dead_handler = RpcApprovalHandler { out_tx: dead_tx, pending: pending.clone(), next_id: Arc::new(AtomicU64::new(0)) };
     let dec = dead_handler.approve(test_approval_request("c3")).await;
     assert!(matches!(dec, ApprovalDecision::Deny { .. }), "disconnected client fails closed: {dec:?}");
-    assert!(pending.lock().unwrap().is_empty(), "send-error path must remove the pending entry");
+    let snap = pending.snapshot();
+    assert!(snap.approvals.is_empty(), "send-error path must remove the pending entry: {snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 3 }, "{snap:?}");
 }
 
 #[tokio::test]
-async fn drain_helpers_clear_all_pending_maps_and_resolve_waiters() {
-    let approvals: PendingApprovalMap = Arc::new(Mutex::new(HashMap::new()));
-    let consents: PendingConsentMap = Arc::new(Mutex::new(HashMap::new()));
-    let questions: PendingQuestionMap = Arc::new(Mutex::new(HashMap::new()));
+async fn abandon_all_clears_registry_and_resolves_waiters() {
+    let pending = PendingRegistry::new();
     let (a_tx, a_rx) = oneshot::channel();
-    approvals.lock().unwrap().insert("apr-1".into(), PendingApprovalEntry { tx: a_tx, info: serde_json::json!({"id": "apr-1"}) });
+    let apr = pending.register_unique("apr-1", |id| serde_json::json!({"id": id}), PendingSender::Approval(a_tx));
     let (c_tx, c_rx) = oneshot::channel();
-    consents.lock().unwrap().insert("consent_1".into(), PendingConsentEntry { tx: c_tx, info: serde_json::json!({"id": "consent_1"}) });
+    let consent = pending.register_unique("consent_1", |id| serde_json::json!({"id": id}), PendingSender::Consent(c_tx));
     let (q_tx, q_rx) = oneshot::channel();
-    questions.lock().unwrap().insert("q_1".into(), PendingQuestionEntry { tx: q_tx, info: serde_json::json!({"id": "q_1"}) });
+    let question = pending.register_unique("q_1", |id| serde_json::json!({"id": id}), PendingSender::Question(q_tx));
+    assert_eq!((apr.as_str(), consent.as_str(), question.as_str()), ("apr-1", "consent_1", "q_1"));
+    assert_eq!(pending.snapshot().counts, PendingStateCounts { pending: 3, resolved: 0, expired: 0, abandoned: 0 });
 
-    drain_pending_approvals(&approvals, "eof");
-    drain_pending_consents(&consents);
-    drain_pending_questions(&questions);
-
-    assert!(approvals.lock().unwrap().is_empty(), "approval map must be drained");
-    assert!(consents.lock().unwrap().is_empty(), "consent map must be drained");
-    assert!(questions.lock().unwrap().is_empty(), "question map must be drained");
+    assert_eq!(pending.abandon_all("eof"), 3);
+    let snap = pending.snapshot();
+    assert!(snap.approvals.is_empty() && snap.consents.is_empty() && snap.questions.is_empty(), "{snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 3 });
     assert!(matches!(a_rx.await.unwrap(), ApprovalDecision::Deny { feedback: Some(f) } if f == "eof"));
     assert_eq!(c_rx.await.unwrap(), ConsentDecision::Deny);
     assert_eq!(q_rx.await.unwrap(), QuestionAnswer::Cancelled);
+    assert_eq!(pending.abandon_all("eof"), 0, "already-abandoned entries are never counted twice");
+    assert_eq!(pending.snapshot().counts.abandoned, 3);
 }
 
 #[tokio::test]
@@ -3375,9 +3606,7 @@ async fn rpc_eof_drains_pending_approval_and_exits() {
         task_max_concurrent: 3,
     };
     let server = RpcServer::new(cfg, provider, registry, log);
-    let pending_approvals = server.pending_approvals.clone();
-    let pending_consents = server.pending_consents.clone();
-    let pending_questions = server.pending_questions.clone();
+    let pending = server.pending.clone();
     let (client, server_io) = tokio::io::duplex(64 * 1024);
     let (sr, sw) = tokio::io::split(server_io);
     let handle = tokio::spawn(async move {
@@ -3394,7 +3623,7 @@ async fn rpc_eof_drains_pending_approval_and_exits() {
         }
     };
     assert_eq!(approval_id, "apr-1");
-    assert_eq!(pending_approvals.lock().unwrap().len(), 1, "the approval must be pending before EOF");
+    assert_eq!(pending.snapshot().counts.pending, 1, "the approval must be pending before EOF");
 
     // Closing the client's input (both halves drop the duplex client) is EOF on
     // server stdin. The server must drain pending interactions (releasing the
@@ -3403,8 +3632,381 @@ async fn rpc_eof_drains_pending_approval_and_exits() {
     drop(cw);
     drop(lines);
     tokio::time::timeout(Duration::from_secs(5), handle).await.expect("server must stop on EOF without waiting for approval timeout").unwrap();
-    assert!(pending_approvals.lock().unwrap().is_empty(), "EOF must drain pending approvals and their info");
-    assert!(pending_consents.lock().unwrap().is_empty(), "EOF must drain pending consents");
-    assert!(pending_questions.lock().unwrap().is_empty(), "EOF must drain pending questions");
+    let snap = pending.snapshot();
+    assert_eq!(snap.counts.pending, 0, "EOF must drain pending approvals and their info: {snap:?}");
+    assert!(snap.approvals.is_empty() && snap.consents.is_empty() && snap.questions.is_empty(), "{snap:?}");
+    assert_eq!(
+        snap.counts,
+        PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 1 },
+        "EOF records the drained approval as Abandoned: {snap:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ pending interaction registry
+
+#[test]
+fn pending_kind_and_state_serde_are_snake_case() {
+    let states =
+        [(PendingState::Pending, "pending"), (PendingState::Resolved, "resolved"), (PendingState::Expired, "expired"), (PendingState::Abandoned, "abandoned")];
+    for (state, key) in states {
+        assert_eq!(state.key(), key);
+        let json = serde_json::Value::String(key.to_string());
+        assert_eq!(serde_json::to_value(state).unwrap(), json);
+        assert_eq!(serde_json::from_value::<PendingState>(json).unwrap(), state);
+    }
+    let kinds = [(PendingKind::Approval, "approval"), (PendingKind::Question, "question"), (PendingKind::Consent, "consent")];
+    for (kind, key) in kinds {
+        let json = serde_json::Value::String(key.to_string());
+        assert_eq!(serde_json::to_value(kind).unwrap(), json);
+        assert_eq!(serde_json::from_value::<PendingKind>(json).unwrap(), kind);
+    }
+}
+
+fn test_question_request(id: &str) -> QuestionRequest {
+    QuestionRequest {
+        id: id.into(),
+        question: "Pick one".into(),
+        options: vec![tea_tools::question::QuestionOption { label: "A".into(), description: None }],
+        multi_select: false,
+        mode: tea_tools::question::QuestionMode::Blocking,
+        timeout_secs: None,
+    }
+}
+
+#[tokio::test]
+async fn pending_registry_lifecycle_transitions_for_each_kind() {
+    let registry = PendingRegistry::new();
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 0 });
+
+    // --- Approval: answered -> Resolved ---
+    let (tx, rx) = oneshot::channel();
+    let id = registry.register_unique("apr-1", |id| approval_info(id, None, &test_approval_request("c1")), PendingSender::Approval(tx));
+    assert_eq!(id, "apr-1");
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 1, resolved: 0, expired: 0, abandoned: 0 });
+    assert!(registry.answer_approval("apr-1", ApprovalDecision::AllowOnce));
+    assert_eq!(rx.await.unwrap(), ApprovalDecision::AllowOnce);
+    assert!(!registry.answer_approval("apr-1", ApprovalDecision::AllowOnce), "an approval resolves only from Pending");
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 1, expired: 0, abandoned: 0 });
+
+    // --- Approval: timed out -> Expired; a later response is rejected ---
+    let (tx, rx) = oneshot::channel();
+    registry.register_unique("apr-2", |id| approval_info(id, None, &test_approval_request("c2")), PendingSender::Approval(tx));
+    assert!(registry.expire(PendingKind::Approval, "apr-2"));
+    assert!(rx.await.is_err(), "an expired waiter receives no decision");
+    assert!(!registry.answer_approval("apr-2", ApprovalDecision::AllowOnce), "a response after Expired is rejected");
+    assert!(!registry.expire(PendingKind::Approval, "apr-2"), "an Expired entry cannot expire twice");
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 1, expired: 1, abandoned: 0 });
+
+    // --- Consent: answered -> Resolved ---
+    let (tx, rx) = oneshot::channel();
+    let id = registry.register_unique("consent_c3", |id| serde_json::json!({"id": id, "app": "demo"}), PendingSender::Consent(tx));
+    assert_eq!(id, "consent_c3");
+    assert_eq!(registry.snapshot().consents, vec![serde_json::json!({"id": "consent_c3", "app": "demo", "state": "pending"})]);
+    assert!(registry.answer_consent("consent_c3", ConsentDecision::AllowAlways));
+    assert_eq!(rx.await.unwrap(), ConsentDecision::AllowAlways);
+    assert!(!registry.answer_consent("consent_c3", ConsentDecision::Deny), "a consent resolves only from Pending");
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 2, expired: 1, abandoned: 0 });
+
+    // --- Question: answered -> Resolved ---
+    let (tx, rx) = oneshot::channel();
+    let id = registry.register_unique("q_4", |id| serde_json::json!({"id": id, "question": "Q?"}), PendingSender::Question(tx));
+    assert_eq!(id, "q_4");
+    assert_eq!(registry.answer_question("q_4", QuestionAnswer::FreeText { text: "yes".into() }), Ok(()));
+    assert_eq!(rx.await.unwrap(), QuestionAnswer::FreeText { text: "yes".into() });
+    assert_eq!(
+        registry.answer_question("q_4", QuestionAnswer::Cancelled),
+        Err(QuestionAnswer::Cancelled),
+        "an already-answered question is not resolved twice"
+    );
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 3, expired: 1, abandoned: 0 });
+
+    // --- Consent and question: a timed-out waiter also expires ---
+    let (tx, rx) = oneshot::channel();
+    registry.register_unique("consent_exp", |id| serde_json::json!({"id": id, "app": "demo"}), PendingSender::Consent(tx));
+    assert!(registry.expire(PendingKind::Consent, "consent_exp"));
+    assert!(rx.await.is_err(), "an expired consent waiter receives no decision");
+    assert!(!registry.answer_consent("consent_exp", ConsentDecision::AllowOnce), "a response after Expired is rejected");
+    let (tx, rx) = oneshot::channel();
+    registry.register_unique("q_exp", |id| serde_json::json!({"id": id, "question": "Q?"}), PendingSender::Question(tx));
+    assert!(registry.expire(PendingKind::Question, "q_exp"));
+    assert!(rx.await.is_err(), "an expired question waiter receives no decision");
+    assert_eq!(registry.answer_question("q_exp", QuestionAnswer::Cancelled), Err(QuestionAnswer::Cancelled), "a response after Expired is not resolved");
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 3, expired: 3, abandoned: 0 });
+
+    // --- Abandon via turn cancel: apr-* approval, question and consent; tapr-* stays ---
+    let (apr_tx, apr_rx) = oneshot::channel();
+    registry.register_unique("apr-5", |id| approval_info(id, None, &test_approval_request("c5")), PendingSender::Approval(apr_tx));
+    let (tapr_tx, mut tapr_rx) = oneshot::channel();
+    registry.register_unique("tapr-6", |id| approval_info(id, Some("task-1"), &test_approval_request("c6")), PendingSender::Approval(tapr_tx));
+    let (consent_tx, consent_rx) = oneshot::channel();
+    registry.register_unique("consent_c7", |id| serde_json::json!({"id": id, "app": "demo"}), PendingSender::Consent(consent_tx));
+    let (question_tx, question_rx) = oneshot::channel();
+    registry.register_unique("q_8", |id| serde_json::json!({"id": id, "question": "Q?"}), PendingSender::Question(question_tx));
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 4, resolved: 3, expired: 3, abandoned: 0 });
+    assert_eq!(registry.abandon_main_turn("turn cancelled"), 3, "main-turn approvals, consents and questions are abandoned; task approvals are not");
+    let snap = registry.snapshot();
+    assert_eq!(snap.approvals.len(), 1, "only the tapr-* approval stays pending: {snap:?}");
+    assert_eq!(snap.approvals[0]["id"], "tapr-6", "{snap:?}");
+    assert_eq!(snap.approvals[0]["state"], "pending", "{snap:?}");
+    assert!(snap.consents.is_empty() && snap.questions.is_empty(), "{snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 1, resolved: 3, expired: 3, abandoned: 3 });
+    assert!(matches!(apr_rx.await.unwrap(), ApprovalDecision::Deny { feedback: Some(f) } if f == "turn cancelled"));
+    assert_eq!(consent_rx.await.unwrap(), ConsentDecision::Deny);
+    assert_eq!(question_rx.await.unwrap(), QuestionAnswer::Cancelled);
+    assert!(tapr_rx.try_recv().is_err(), "the task approval waiter is still waiting");
+
+    // --- Abandon via EOF / shutdown: the remaining task approval ---
+    assert_eq!(registry.abandon_all("shutdown"), 1);
+    assert!(matches!(tapr_rx.await.unwrap(), ApprovalDecision::Deny { feedback: Some(f) } if f == "shutdown"));
+    let snap = registry.snapshot();
+    assert!(snap.approvals.is_empty() && snap.consents.is_empty() && snap.questions.is_empty(), "{snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 3, expired: 3, abandoned: 4 });
+
+    // Duplicate / stale answers for abandoned ids are rejected and never move the counters.
+    assert!(!registry.answer_approval("apr-5", ApprovalDecision::AllowOnce));
+    assert!(!registry.answer_consent("consent_c7", ConsentDecision::Deny));
+    assert_eq!(registry.answer_question("q_8", QuestionAnswer::Cancelled), Err(QuestionAnswer::Cancelled));
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 3, expired: 3, abandoned: 4 });
+}
+
+#[tokio::test]
+async fn pending_guards_record_abandoned_when_waiter_is_dropped() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<RpcOut>();
+    let registry = Arc::new(PendingRegistry::new());
+    let late: Arc<Mutex<Vec<(String, QuestionAnswer)>>> = Arc::new(Mutex::new(Vec::new()));
+    let consent = Arc::new(RpcConsentHandler { out_tx: tx.clone(), pending: registry.clone() });
+    let question = Arc::new(RpcQuestionHandler { out_tx: tx, pending: registry.clone(), late: late.clone() });
+    async fn next_record(rx: &mut mpsc::UnboundedReceiver<RpcOut>, command: &str) -> Value {
+        loop {
+            if let Some(RpcOut::Response { command: c, data, .. }) = rx.recv().await {
+                if c == command {
+                    return data.expect("request record carries data");
+                }
+            }
+        }
+    }
+
+    // Consent waiter dropped before an answer -> Abandoned, no stale entry.
+    let h = consent.clone();
+    let waiting = tokio::spawn(async move {
+        h.request_consent(ConsentRequest { id: "consent_drop".into(), app_id: "a".into(), app_name: "demo".into(), exe_path: "a".into(), reason: "r".into() })
+            .await
+    });
+    let record = next_record(&mut rx, "consent_request").await;
+    assert_eq!(record["request_id"], "consent_drop");
+    assert_eq!(registry.snapshot().consents.len(), 1);
+    waiting.abort();
+    let _ = waiting.await;
+    let snap = registry.snapshot();
+    assert!(snap.consents.is_empty(), "{snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 1 }, "{snap:?}");
+
+    // Question waiter dropped (e.g. the tool's timed timeout) -> Abandoned; a
+    // response arriving afterwards keeps the documented late-answer path.
+    let h = question.clone();
+    let waiting = tokio::spawn(async move { h.ask(test_question_request("q_drop")).await });
+    let record = next_record(&mut rx, "user_question_request").await;
+    assert_eq!(record["id"], "q_drop");
+    assert_eq!(registry.snapshot().questions.len(), 1);
+    waiting.abort();
+    let _ = waiting.await;
+    let snap = registry.snapshot();
+    assert!(snap.questions.is_empty(), "{snap:?}");
+    assert_eq!(snap.counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 2 }, "{snap:?}");
+
+    deliver_question_answer(&registry, &late, &question.out_tx, None, "q_drop", "user_question_response", QuestionAnswer::FreeText { text: "late".into() });
+    let ack = next_record(&mut rx, "user_question_response").await;
+    assert_eq!(ack, serde_json::json!({"accepted": true, "id": "q_drop", "late": true}));
+    assert_eq!(late.lock().unwrap().as_slice(), &[("q_drop".to_string(), QuestionAnswer::FreeText { text: "late".into() })]);
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 0, expired: 0, abandoned: 2 });
+}
+
+#[tokio::test]
+async fn question_handler_suffix_id_matches_emitted_record_and_registry_key() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<RpcOut>();
+    let registry = Arc::new(PendingRegistry::new());
+    let late: Arc<Mutex<Vec<(String, QuestionAnswer)>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(RpcQuestionHandler { out_tx: tx, pending: registry.clone(), late: late.clone() });
+    async fn next_record(rx: &mut mpsc::UnboundedReceiver<RpcOut>, command: &str) -> Value {
+        loop {
+            if let Some(RpcOut::Response { command: c, success, data, .. }) = rx.recv().await {
+                if c == command && success {
+                    return data.expect("record carries data");
+                }
+            }
+        }
+    }
+
+    let h1 = handler.clone();
+    let t1 = tokio::spawn(async move { h1.ask(test_question_request("q_dup")).await });
+    let first = next_record(&mut rx, "user_question_request").await;
+    assert_eq!(first["id"], "q_dup", "{first}");
+    let h2 = handler.clone();
+    let t2 = tokio::spawn(async move { h2.ask(test_question_request("q_dup")).await });
+    let second = next_record(&mut rx, "user_question_request").await;
+    assert_eq!(second["id"], "q_dup_1", "a colliding question id gets a numeric suffix: {second}");
+    assert_eq!(second["question"], "Pick one", "{second}");
+
+    // The emitted records, the registry keys and the get_state infos agree on
+    // the final ids.
+    let snap = registry.snapshot();
+    assert_eq!(
+        snap.questions,
+        vec![
+            serde_json::json!({"id": "q_dup", "question": "Pick one", "state": "pending"}),
+            serde_json::json!({"id": "q_dup_1", "question": "Pick one", "state": "pending"}),
+        ],
+        "{snap:?}"
+    );
+
+    // Answering by the suffixed record id resolves the second waiter only.
+    deliver_question_answer(
+        &registry,
+        &late,
+        &handler.out_tx,
+        None,
+        "q_dup_1",
+        "user_question_response",
+        QuestionAnswer::Selected { selected: vec!["A".into()] },
+    );
+    let ack = next_record(&mut rx, "user_question_response").await;
+    assert_eq!(ack, serde_json::json!({"accepted": true, "id": "q_dup_1", "pending": false}));
+    assert_eq!(t2.await.unwrap(), QuestionAnswer::Selected { selected: vec!["A".into()] });
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 1, resolved: 1, expired: 0, abandoned: 0 });
+
+    deliver_question_answer(&registry, &late, &handler.out_tx, None, "q_dup", "user_question_response", QuestionAnswer::FreeText { text: "B".into() });
+    let ack = next_record(&mut rx, "user_question_response").await;
+    assert_eq!(ack, serde_json::json!({"accepted": true, "id": "q_dup", "pending": false}));
+    assert_eq!(t1.await.unwrap(), QuestionAnswer::FreeText { text: "B".into() });
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 2, expired: 0, abandoned: 0 });
+
+    // A response for an already-answered question (absent entry) keeps the
+    // documented late-answer path.
+    deliver_question_answer(&registry, &late, &handler.out_tx, Some("late-req".into()), "q_dup_1", "user_question_response", QuestionAnswer::Cancelled);
+    let ack = next_record(&mut rx, "user_question_response").await;
+    assert_eq!(ack, serde_json::json!({"accepted": true, "id": "q_dup_1", "late": true}));
+    assert_eq!(late.lock().unwrap().len(), 1, "the late answer is queued for the kernel");
+    assert_eq!(registry.snapshot().counts, PendingStateCounts { pending: 0, resolved: 2, expired: 0, abandoned: 0 });
+}
+
+#[tokio::test]
+async fn rpc_duplicate_approval_response_is_rejected() {
+    let script = vec![MockProvider::tool_call("c1", "shell", serde_json::json!({"command": "echo dup"})), MockProvider::text("done")];
+    let (mut cw, mut lines, handle) = start_with(script, PolicyMode::WorkspaceWrite).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"run"}"#).await;
+    let approval_id = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "approval_request" {
+            break v["id"].as_str().unwrap().to_string();
+        }
+    };
+    send(&mut cw, &format!(r#"{{"id":"a1","type":"approval_response","request_id":"{approval_id}","decision":"allow_once"}}"#)).await;
+    // A duplicate response for the same (now Resolved) id must be rejected.
+    send(&mut cw, &format!(r#"{{"id":"a2","type":"approval_response","request_id":"{approval_id}","decision":"deny"}}"#)).await;
+    let mut a1: Option<Value> = None;
+    let mut a2: Option<Value> = None;
+    let mut ended = false;
+    while a1.is_none() || a2.is_none() || !ended {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["id"] == "a1" {
+            a1 = Some(v);
+        } else if v["type"] == "response" && v["id"] == "a2" {
+            a2 = Some(v);
+        } else if v["type"] == "event" && v["event"]["type"] == "turn/ended" {
+            ended = true;
+        }
+    }
+    let a1 = a1.unwrap();
+    assert_eq!(a1["success"], true, "{a1}");
+    let a2 = a2.unwrap();
+    assert_eq!(a2["success"], false, "a duplicate approval response must be rejected: {a2}");
+    assert!(a2["error"].as_str().unwrap_or("").contains(&approval_id), "{a2}");
+
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let g1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(
+        g1["data"]["pending_state_counts"],
+        serde_json::json!({"pending": 0, "resolved": 1, "expired": 0, "abandoned": 0}),
+        "only the first answer resolves the interaction: {g1}"
+    );
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_duplicate_consent_response_is_rejected() {
+    let dir = temp_ws("consent_dup");
+    let script = vec![MockProvider::tool_call("c1", "consent_probe", serde_json::json!({"i": 1})), MockProvider::text("done")];
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+    let mut reg = tea_tools::default_registry(dir.join("artifacts"));
+    reg.register(Arc::new(ConsentProbeTool));
+    let registry = Arc::new(reg);
+    let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_consent_dup")));
+    let cfg = RpcConfig {
+        config_dir: dir.join("config"),
+        workspace: dir.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg: RunConfig::new("mock"),
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = BufReader::new(cr).lines();
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"click"}"#).await;
+    let rid = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["command"] == "consent_request" {
+            break v["data"]["request_id"].as_str().unwrap().to_string();
+        }
+    };
+    assert_eq!(rid, "consent_c1");
+    send(&mut cw, &format!(r#"{{"id":"r1","type":"consent_response","request_id":"{rid}","decision":"allow_once"}}"#)).await;
+    // A duplicate response for the same (now Resolved) id must be rejected.
+    send(&mut cw, &format!(r#"{{"id":"r2","type":"consent_response","request_id":"{rid}","decision":"deny"}}"#)).await;
+    let mut r1: Option<Value> = None;
+    let mut r2: Option<Value> = None;
+    let mut ended = false;
+    while r1.is_none() || r2.is_none() || !ended {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["id"] == "r1" {
+            r1 = Some(v);
+        } else if v["type"] == "response" && v["id"] == "r2" {
+            r2 = Some(v);
+        } else if v["type"] == "event" && v["event"]["type"] == "turn/ended" {
+            ended = true;
+        }
+    }
+    assert_eq!(r1.unwrap()["success"], true);
+    let r2 = r2.unwrap();
+    assert_eq!(r2["success"], false, "a duplicate consent response must be rejected: {r2}");
+    assert!(r2["error"].as_str().unwrap_or("").contains("consent_c1"), "{r2}");
+
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let g1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(
+        g1["data"]["pending_state_counts"],
+        serde_json::json!({"pending": 0, "resolved": 1, "expired": 0, "abandoned": 0}),
+        "only the first answer resolves the consent: {g1}"
+    );
+    assert!(g1["success"] == true, "server stays healthy after the duplicate response: {g1}");
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

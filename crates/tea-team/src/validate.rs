@@ -3,7 +3,10 @@
 //! All validation happens before anything is appended, so a rejected call
 //! never leaves a partial event in `board.jsonl`.
 
+use std::collections::{BTreeMap, HashSet};
+
 use crate::types::*;
+use crate::USER_MEMBER;
 
 /// Clean and validate a member id (used for `actor`, `from`, `to` and
 /// `member_id`). Surrounding whitespace is trimmed.
@@ -236,6 +239,146 @@ pub(crate) fn validate_task_patch(patch: &TaskPatch) -> Result<ValidTaskPatch, T
         }
     };
     Ok(ValidTaskPatch { title, description, owner, deps, priority, tags, files, result, note })
+}
+
+/// Whether `status` is a terminal task state (`done` or `cancelled`).
+pub(crate) fn is_terminal_status(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
+}
+
+/// Validate that every dependency id in `deps` refers to an existing task.
+///
+/// Duplicate ids are allowed and looked up once. When `task_id` is provided
+/// (task updates), a task may not depend on itself.
+pub(crate) fn validate_dependencies(tasks: &BTreeMap<String, Task>, task_id: Option<&str>, deps: &[String]) -> Result<(), TeamError> {
+    let mut seen = HashSet::new();
+    for dep in deps {
+        if let Some(id) = task_id {
+            if dep == id {
+                return Err(TeamError::Invalid(format!("task {id} cannot depend on itself")));
+            }
+        }
+        if seen.insert(dep.as_str()) && !tasks.contains_key(dep) {
+            return Err(TeamError::NotFound(format!("dependency task {dep}")));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce the task transition rules on a `task_update` before it is applied.
+///
+/// These are policy rules (they depend on the current board state), kept
+/// separate from the field validation in [`validate_task_patch`]:
+///
+/// - **Terminal lock**: a `done` or `cancelled` task is locked for normal
+///   actors: any `task_update` from a non-[`USER_MEMBER`] actor is rejected
+///   (additive comments via `task_comment` still work). [`USER_MEMBER`] may
+///   edit fields and explicitly reopen a terminal task by setting `status` to
+///   `todo` or `in_progress`; any other terminal transition (`done ->
+///   cancelled`, `cancelled -> done`, `done -> review`, ...) is rejected even
+///   for [`USER_MEMBER`].
+/// - **Ownership**: a non-[`USER_MEMBER`] actor may only claim (set `owner`)
+///   for themselves, and only when the task is unowned or already owned by
+///   them — never steal another member's task and never assign ownership to
+///   someone else. Releasing the owner (`Some(None)`) is allowed only for the
+///   current owner or [`USER_MEMBER`]. [`USER_MEMBER`] may assign or clear
+///   the owner freely.
+/// - **Dependencies**: a replacement `deps` list must reference existing
+///   tasks and must not contain the task itself (duplicates are allowed).
+/// - **Completion**: transitioning into `done` requires the resulting task to
+///   have an owner (owner is required for everyone, including
+///   [`USER_MEMBER`]); a non-[`USER_MEMBER`] actor must be that owner; and
+///   every dependency must already be `done`.
+pub(crate) fn check_task_update_rules(
+    tasks: &BTreeMap<String, Task>,
+    actor: &str,
+    current: &Task,
+    new_status: TaskStatus,
+    owner_change: Option<&Option<String>>,
+    new_deps: Option<&[String]>,
+) -> Result<(), TeamError> {
+    let task_id = current.id.as_str();
+    let is_user = actor == USER_MEMBER;
+
+    // 1. Terminal lock.
+    if is_terminal_status(current.status) {
+        if !is_user {
+            return Err(TeamError::Invalid(format!(
+                "task {task_id} is {} and locked; only `{USER_MEMBER}` can reopen or edit a terminal task (use task_comment to add a comment)",
+                current.status
+            )));
+        }
+        if new_status != current.status && !matches!(new_status, TaskStatus::Todo | TaskStatus::InProgress) {
+            return Err(TeamError::Invalid(format!(
+                "task {task_id} is {}; the user may reopen a terminal task only to todo or in_progress, not {new_status}",
+                current.status
+            )));
+        }
+    }
+
+    // 2. Ownership.
+    let effective_owner: Option<&str> = match owner_change {
+        None => current.owner.as_deref(),
+        Some(None) => {
+            if !is_user && current.owner.as_deref() != Some(actor) {
+                return Err(TeamError::Invalid(match current.owner.as_deref() {
+                    Some(owner) => format!("task {task_id} is owned by {owner}; only the owner or `{USER_MEMBER}` can release it"),
+                    None => format!("task {task_id} has no owner; only `{USER_MEMBER}` can clear an unowned task"),
+                }));
+            }
+            None
+        }
+        Some(Some(new_owner)) => {
+            if !is_user {
+                if new_owner != actor {
+                    return Err(TeamError::Invalid(format!(
+                        "task {task_id}: only `{USER_MEMBER}` can assign ownership to another member ({actor} cannot assign {new_owner})"
+                    )));
+                }
+                if let Some(existing) = current.owner.as_deref() {
+                    if existing != actor {
+                        return Err(TeamError::Invalid(format!("task {task_id} is already owned by {existing}; {actor} cannot claim it")));
+                    }
+                }
+            }
+            Some(new_owner.as_str())
+        }
+    };
+
+    // 3. Dependencies: existence and no self-dependency.
+    let effective_deps: &[String] = match new_deps {
+        Some(deps) => {
+            validate_dependencies(tasks, Some(task_id), deps)?;
+            deps
+        }
+        None => &current.deps,
+    };
+
+    // 4. Completion (only on a transition into `done`).
+    if new_status == TaskStatus::Done && current.status != TaskStatus::Done {
+        let Some(owner) = effective_owner else {
+            return Err(TeamError::Invalid(format!("task {task_id} cannot be marked done without an owner; claim it first")));
+        };
+        if !is_user && owner != actor {
+            return Err(TeamError::Invalid(format!("task {task_id} is owned by {owner}; only the owner or `{USER_MEMBER}` can mark it done")));
+        }
+        for dep in effective_deps {
+            match tasks.get(dep) {
+                Some(dep_task) if dep_task.status == TaskStatus::Done => {}
+                Some(dep_task) => {
+                    return Err(TeamError::Invalid(format!(
+                        "task {task_id} cannot be marked done: dependency {dep} is {} (must be done first)",
+                        dep_task.status
+                    )));
+                }
+                None => {
+                    return Err(TeamError::Invalid(format!("task {task_id} cannot be marked done: dependency {dep} does not exist")));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

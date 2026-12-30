@@ -26,6 +26,7 @@ fn page_title(p: SettingsPage) -> &'static str {
         SettingsPage::Trust => "Workspace trust",
         SettingsPage::Host => "Usage & runtime",
         SettingsPage::Agents => "Agents",
+        SettingsPage::AgentTrace => "Agent Trace",
         SettingsPage::About => "About Tea",
     }
 }
@@ -44,6 +45,7 @@ fn page_sub(p: SettingsPage) -> &'static str {
         SettingsPage::Trust => "Workspace trust, session safety and persisted approvals",
         SettingsPage::Host => "Provider balance and usage, sidecar host and the current session",
         SettingsPage::Agents => "Supported coding agents, local detection and ACP readiness",
+        SettingsPage::AgentTrace => "Inspect what each agent sent to the model, what it thought and how it answered",
         SettingsPage::About => "App version, configuration directory and sidecar binary",
     }
 }
@@ -225,7 +227,7 @@ fn effective_page(app: &NativeApp) -> SettingsPage {
 /// Close the settings window from inside its own UI (Back / × / Esc / close request):
 /// flips `settings_open` and, on desktop, hands focus back to the main Tea window so it
 /// returns to the front.
-fn close_settings(app: &mut NativeApp, ctx: &egui::Context) {
+pub(crate) fn close_settings(app: &mut NativeApp, ctx: &egui::Context) {
     if !app.settings_open {
         return;
     }
@@ -485,6 +487,7 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                         SettingsPage::Skills => app.load_skills(ctx),
                         SettingsPage::Plugins => app.load_plugins(ctx),
                         SettingsPage::Mcp => app.refresh_mcp(ctx),
+                        SettingsPage::AgentTrace => app.reload_trace_sessions(),
                         _ => {
                             app.refresh_profiles();
                             app.refresh_trust();
@@ -534,6 +537,7 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                 SettingsPage::Trust => trust(app, ui),
                 SettingsPage::Host => usage_runtime(app, ui, ctx),
                 SettingsPage::Agents => crate::ui::catalog::agents_page(app, ui, ctx),
+                SettingsPage::AgentTrace => agent_trace_page(app, ui, ctx),
                 SettingsPage::About => about_page(app, ui, ctx),
                 SettingsPage::Home => appearance(app, ui, ctx),
             });
@@ -605,7 +609,14 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                     (SettingsPage::Agents, Icon::Agents, "Agents"),
                 ],
             ),
-            ("Data", &[(SettingsPage::Host, Icon::Info, "Usage & runtime"), (SettingsPage::Trust, Icon::Shield, "Workspace trust")]),
+            (
+                "Data",
+                &[
+                    (SettingsPage::Host, Icon::Info, "Usage & runtime"),
+                    (SettingsPage::Trust, Icon::Shield, "Workspace trust"),
+                    (SettingsPage::AgentTrace, Icon::Clock, "Agent Trace"),
+                ],
+            ),
             ("Tea", &[(SettingsPage::About, Icon::Info, "About Tea")]),
         ];
         let avail_h = ui.available_height().max(40.0);
@@ -636,7 +647,9 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                     ui.add_space(2.0);
                     for &(p, icon, label) in *items {
                         let active = page == p;
-                        let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+                        // 33 px rows keep all four nav groups (13 entries) visible without
+                        // scrolling in the fixed 940×660 settings window.
+                        let (rect, resp) = ui.allocate_exact_size(vec2(w, 33.0), Sense::click());
                         app.settings_nav_rects.push((p, rect));
                         crate::ui::accessible_button(&resp, t(label));
                         let pressed = resp.is_pointer_button_down_on();
@@ -2596,6 +2609,111 @@ fn usage_runtime(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 /// Settings → Tea → About Tea: version, `~/.tea` config directory and sidecar binary.
 fn about_page(app: &mut NativeApp, ui: &mut Ui, _ctx: &egui::Context) {
     host_info_section(app, ui, "About Tea");
+}
+
+/// Pill-shaped toggle switch used by the Agent Trace capture setting.
+fn trace_toggle_switch(ui: &mut Ui, pal: &Palette, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
+    crate::ui::accessible_button(&resp, t(if on { "Enabled" } else { "Disabled" }));
+    let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+    let track = if on {
+        if hovered {
+            crate::ui::mix(pal.primary, Color32::BLACK, 0.12)
+        } else {
+            pal.primary
+        }
+    } else if hovered {
+        pal.border_strong
+    } else {
+        pal.surface_3
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(255), track);
+    ui.painter().rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0_f32, if on { track } else { pal.border }), egui::StrokeKind::Inside);
+    let knob_r = 8.0_f32;
+    let cx = if on { rect.right() - 3.0 - knob_r } else { rect.left() + 3.0 + knob_r };
+    ui.painter().circle_filled(pos2(cx, rect.center().y), knob_r, Color32::WHITE);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Settings → Data → Agent Trace: local capture proxy toggle/status and the entry button
+/// that opens the independent Agent Trace viewer window.
+fn agent_trace_page(app: &mut NativeApp, ui: &mut Ui, _ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    app.trace_open_button_rect = None;
+    app.trace_capture_toggle_rect = None;
+    let collapsed = app.settings.collapsed_sections.iter().any(|s| s == "Capture proxy");
+    if section(pal, ui, "Capture proxy", collapsed, |ui| {
+        let mut enabled = app.settings.agent_trace_capture;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Label::new(RichText::new(t("Capture proxy")).size(12.5).color(pal.text).strong()).selectable(false));
+            let resp = trace_toggle_switch(ui, pal, enabled);
+            app.trace_capture_toggle_rect = Some(resp.rect);
+            if resp.clicked() {
+                enabled = !enabled;
+                app.set_agent_trace_capture(enabled);
+            }
+            let (state_label, state_color) = if enabled { (t("Enabled"), pal.success) } else { (t("Disabled"), pal.muted) };
+            ui.add(egui::Label::new(RichText::new(state_label).size(11.5).color(state_color)).selectable(false));
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(t(
+                    "While enabled, Claude Code and Codex launched by Tea send their model traffic through a local capture proxy, and each captured exchange appears in the Agent Trace window.",
+                ))
+                .size(11.5)
+                .color(pal.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        let status = app.trace_capture.status();
+        if let Some(error) = &status.error {
+            ui.add(egui::Label::new(RichText::new(tv("Capture proxy error: {error}", &[("error", error)])).size(11.5).color(pal.danger)).wrap());
+        } else if status.running {
+            ui.horizontal_wrapped(|ui| {
+                crate::ui::pill(ui, pal, &t("Running"), pal.success, pal.success_soft, pal.border);
+                let addr = status.addr.map(|addr| addr.to_string()).unwrap_or_else(|| "127.0.0.1".to_string());
+                ui.add(egui::Label::new(RichText::new(tv("Running on {addr}", &[("addr", &addr)])).size(11.5).color(pal.text)).selectable(true).wrap());
+            });
+            if let Some(url) = &status.claude_url {
+                ui.add(egui::Label::new(RichText::new(tv("Claude Code route: {url}", &[("url", url)])).size(11.5).color(pal.text_2)).selectable(true).wrap());
+            }
+            if let Some(url) = &status.codex_url {
+                ui.add(egui::Label::new(RichText::new(tv("Codex route: {url}", &[("url", url)])).size(11.5).color(pal.text_2)).selectable(true).wrap());
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                crate::ui::pill(ui, pal, &t("Stopped"), pal.muted, pal.surface_3, pal.border);
+                ui.add(egui::Label::new(RichText::new(t("Capture proxy is stopped.")).size(11.5).color(pal.text_2)).selectable(false));
+            });
+        }
+        let dir = status.capture_dir.display().to_string();
+        ui.add(egui::Label::new(RichText::new(tv("Capture files: {dir}", &[("dir", &dir)])).size(11.0).color(pal.muted)).wrap());
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(t(
+                    "Trace data is read-only: Tea sessions, Claude Code transcripts, Codex rollouts and captured proxy records are shown exactly as recorded.",
+                ))
+                .size(11.0)
+                .color(pal.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        let open_label = t("Open Agent Trace window");
+        let open_resp = crate::ui::text_button(ui, pal, &open_label, Btn::Primary, true);
+        app.trace_open_button_rect = Some(open_resp.rect);
+        if open_resp.clicked() {
+            app.open_trace_window();
+        }
+    }) {
+        app.toggle_section("Capture proxy");
+    }
 }
 
 #[cfg(test)]

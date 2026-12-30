@@ -14,7 +14,12 @@
 //!   [`computer_tools_for`] share "Allow for session" decisions.
 //! * Real mouse/keyboard injection (`use_system_input: true`) additionally
 //!   requires `allow_system_input: true`; otherwise the action fails with
-//!   `SYSTEM_INPUT_DISABLED` before any consent prompt or input is sent.
+//!   `SYSTEM_INPUT_DISABLED` before any consent prompt or input is sent. It
+//!   also requires a session-level system-input approval (recorded when the
+//!   user answers `AllowSession`/`AllowAlways` to a system-input prompt). The
+//!   session `"system_input"` key only satisfies that extra requirement for an
+//!   application that is itself consented; it never replaces per-application
+//!   consent.
 //!
 //! Session events emitted through `ctx.events` (only when an emitter is set):
 //!
@@ -395,13 +400,24 @@ fn consent_reason(action: &str, window_id: Option<&str>, app_name: &str, use_sys
 
 /// Ensure the user approved access to `target` for this call.
 ///
+/// Per-application consent (`(app_id, stamp)`) is always required. A
+/// session-level `"system_input"` grant only satisfies the additional
+/// system-input requirement for an application that is itself consented; it
+/// never substitutes for per-app consent.
+///
 /// Order of precedence:
-/// 1. persisted grant for `(app_id, stamp)`: `allow` -> ok, `deny` -> denied;
-/// 2. session grant for `(app_id, stamp)` (and, for system input, a
-///    session-level `"system_input"` grant);
-/// 3. interactive [`ConsentHandler`](crate::consent::ConsentHandler) on
-///    `ctx.consent`; `AllowSession` records the session grant, `AllowAlways`
-///    persists an `allow` grant into `cua_config.json` (best effort);
+/// 1. application consent: persisted grant for `(app_id, stamp)` (`allow` ->
+///    consented, `deny` -> denied) or a session grant for `(app_id, stamp)`;
+/// 2. system-input consent (only for `use_system_input` actions, after the
+///    caller verified `allow_system_input`): a session-level `"system_input"`
+///    grant;
+/// 3. if application consent or (when required) system-input consent is
+///    missing, an interactive
+///    [`ConsentHandler`](crate::consent::ConsentHandler) on `ctx.consent` is
+///    asked for the app (with system-input wording when `use_system_input`)
+///    or, when the app is already consented, for system input.
+///    `AllowSession` records the session grant(s), `AllowAlways` persists an
+///    `allow` grant into `cua_config.json` (best effort);
 /// 4. no handler -> fail closed with `APP_ACCESS_DENIED`.
 ///
 /// `AllowOnce` is never remembered. `Deny` is not persisted (the user is asked
@@ -423,26 +439,31 @@ async fn ensure_app_consent(
     let app_key = session_key(&target.app_id, &target.stamp);
     let deny_message = format!("APP_ACCESS_DENIED: the user denied access to {}", target.app_name);
 
-    match effective_grant(cfg, &target.app_id, &target.stamp) {
-        Some(true) => return Ok(()),
+    // Per-app consent is mandatory: the session-wide `system_input` approval
+    // never replaces it.
+    let app_consented = match effective_grant(cfg, &target.app_id, &target.stamp) {
+        Some(true) => true,
         Some(false) => {
             emit_denied(ctx, action, "APP_ACCESS_DENIED", Some(&target.app_id), Some(&target.app_name), window_id);
             return Err(deny_message);
         }
-        None => {}
-    }
-
-    let sys_ok = !use_system_input || session_has(session, SYSTEM_INPUT_SESSION_KEY);
-    if session_has(session, &app_key) && sys_ok {
-        return Ok(());
-    }
-    if use_system_input && session_has(session, SYSTEM_INPUT_SESSION_KEY) {
+        None => session_has(session, &app_key),
+    };
+    // System input needs its own approval, but only for an app that is already
+    // consented above.
+    let system_input_consented = !use_system_input || session_has(session, SYSTEM_INPUT_SESSION_KEY);
+    if app_consented && system_input_consented {
         return Ok(());
     }
 
     let Some(handler) = ctx.consent.clone() else {
         emit_denied(ctx, action, "APP_ACCESS_DENIED", Some(&target.app_id), Some(&target.app_name), window_id);
-        return Err(format!("APP_ACCESS_DENIED: app {} is not pre-approved and no interactive consent handler is available", target.app_name));
+        let message = if app_consented {
+            format!("APP_ACCESS_DENIED: system input for {} is not pre-approved and no interactive consent handler is available", target.app_name)
+        } else {
+            format!("APP_ACCESS_DENIED: app {} is not pre-approved and no interactive consent handler is available", target.app_name)
+        };
+        return Err(message);
     };
 
     let request = ConsentRequest {
@@ -1118,6 +1139,9 @@ mod tests {
     const APP_ID: &str = "c:\\demo\\app.exe";
     const WIN: &str = "0x00000042";
     const STAMP: &str = "100:200";
+    const APP_B_ID: &str = "c:\\demo\\other.exe";
+    const WIN_B: &str = "0x00000043";
+    const STAMP_B: &str = "300:400";
 
     struct FakeConsentHandler {
         decision: ConsentDecision,
@@ -1215,6 +1239,37 @@ mod tests {
 
     fn fake_backend() -> Arc<FakeBackend> {
         let b = FakeBackend::new().with_apps(vec![sample_app()]).with_windows(vec![sample_window()]);
+        b.set_tree(sample_tree());
+        Arc::new(b)
+    }
+
+    fn sample_app_b() -> AppInfo {
+        AppInfo {
+            id: APP_B_ID.to_string(),
+            name: "other".to_string(),
+            exe_path: "C:\\Demo\\Other.exe".to_string(),
+            is_running: true,
+            pid: Some(8),
+            stamp: STAMP_B.to_string(),
+        }
+    }
+
+    fn sample_window_b() -> WindowInfo {
+        WindowInfo {
+            window_id: WIN_B.to_string(),
+            title: "Other Window".to_string(),
+            class: "OtherClass".to_string(),
+            app_id: APP_B_ID.to_string(),
+            pid: Some(8),
+            rect: [0, 0, 400, 300],
+            client_size: [400, 300],
+            minimized: false,
+            visible: true,
+        }
+    }
+
+    fn two_app_backend() -> Arc<FakeBackend> {
+        let b = FakeBackend::new().with_apps(vec![sample_app(), sample_app_b()]).with_windows(vec![sample_window(), sample_window_b()]);
         b.set_tree(sample_tree());
         Arc::new(b)
     }
@@ -1738,6 +1793,253 @@ mod tests {
         // Backend error with a mapped code (no tree configured -> invalid element
         // is still INVALID_ARGS; missing window gives WINDOW_NOT_FOUND).
         assert!(backend.recorded_calls().iter().all(|c| !c.starts_with("click(") || c.contains("0xdeadbeef")), "{:?}", backend.recorded_calls());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn system_input_session_grant_without_app_consent_is_denied() {
+        let root = temp_root("sys_input_without_app");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, true, &[]);
+        let backend = fake_backend();
+        let handler = FakeConsentHandler::new(ConsentDecision::Deny);
+        let (mut ctx, events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir));
+        session_insert(&act.session, SYSTEM_INPUT_SESSION_KEY);
+
+        // A session-wide system-input approval must not skip consent for appA.
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+
+        let reqs = handler.requests();
+        assert_eq!(reqs.len(), 1, "the app itself must still be prompted for consent");
+        assert_eq!(reqs[0].app_id, APP_ID);
+        assert!(reqs[0].reason.contains("system mouse/keyboard"), "{}", reqs[0].reason);
+        assert!(backend.recorded_calls().iter().all(|c| !c.starts_with("click(")), "{:?}", backend.recorded_calls());
+        assert!(events.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["error"] == "APP_ACCESS_DENIED"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn system_input_approved_for_one_app_does_not_allow_another_app() {
+        let root = temp_root("sys_input_other_app");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, true, &[]);
+        let backend = two_app_backend();
+        let handler = FakeConsentHandler::new(ConsentDecision::AllowSession);
+        let (mut ctx, _events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir));
+
+        // Approving appB (including system input) records both session grants.
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN_B, "x": 1, "y": 2, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 1);
+        assert_eq!(handler.requests()[0].app_id, APP_B_ID);
+        assert!(session_has(&act.session, &session_key(APP_B_ID, STAMP_B)));
+        assert!(session_has(&act.session, SYSTEM_INPUT_SESSION_KEY));
+
+        // appA was never consented: even with the system_input session key and
+        // no handler available it must fail closed instead of reusing appB's consent.
+        let (ctx2, events2) = test_ctx(&root);
+        assert!(ctx2.consent.is_none());
+        let r = act.execute(&call("c2", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6, "use_system_input": true})), &ctx2).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert!(r.preview.contains("no interactive consent handler is available"), "{}", r.preview);
+        let clicks: Vec<String> = backend.recorded_calls().into_iter().filter(|c| c.starts_with("click(")).collect();
+        assert_eq!(clicks, vec![format!("click(window={WIN_B}, x=1, y=2, element=-, button=left, count=1, system=true)")]);
+        assert!(events2.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["error"] == "APP_ACCESS_DENIED" && d["app_id"] == APP_ID));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn consent_for_one_app_does_not_cover_another_app() {
+        let root = temp_root("other_app_consent");
+        let backend = two_app_backend();
+
+        // Persisted allow grant for appB only.
+        let cfg_dir = root.join("cfg_persisted");
+        write_config(&cfg_dir, true, false, &[(APP_B_ID, "other", STAMP_B)]);
+        let (ctx, events) = test_ctx(&root);
+        assert!(ctx.consent.is_none());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir));
+        let r = act.execute(&call("p1", json!({"action": "click", "window_id": WIN_B, "x": 1, "y": 2})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        let r = act.execute(&call("p2", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert!(events.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["app_id"] == APP_ID));
+        let clicks: Vec<String> = backend.recorded_calls().into_iter().filter(|c| c.starts_with("click(")).collect();
+        assert_eq!(
+            clicks,
+            vec![format!("click(window={WIN_B}, x=1, y=2, element=-, button=left, count=1, system=false)")],
+            "appA click must not run on appB's persisted grant"
+        );
+
+        // Session allow grant for appB only.
+        let cfg_dir2 = root.join("cfg_session");
+        write_config(&cfg_dir2, true, false, &[]);
+        let backend2 = two_app_backend();
+        let handler = FakeConsentHandler::new(ConsentDecision::AllowSession);
+        let (mut ctx1, _events1) = test_ctx(&root);
+        ctx1.consent = Some(handler.clone());
+        let act2 = ComputerActTool::with_backend(backend2.clone(), Some(cfg_dir2));
+        let r = act2.execute(&call("s1", json!({"action": "click", "window_id": WIN_B, "x": 1, "y": 2})), &ctx1).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 1);
+        assert!(session_has(&act2.session, &session_key(APP_B_ID, STAMP_B)));
+        assert!(!session_has(&act2.session, &session_key(APP_ID, STAMP)));
+
+        // A handler-less context must not inherit appB's session consent for appA.
+        let (ctx2, events2) = test_ctx(&root);
+        assert!(ctx2.consent.is_none());
+        let r = act2.execute(&call("s2", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6})), &ctx2).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert!(events2.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["app_id"] == APP_ID));
+        let clicks2: Vec<String> = backend2.recorded_calls().into_iter().filter(|c| c.starts_with("click(")).collect();
+        assert_eq!(clicks2, vec![format!("click(window={WIN_B}, x=1, y=2, element=-, button=left, count=1, system=false)")]);
+
+        // With a handler present, appA gets its own prompt rather than reusing appB's consent.
+        let (mut ctx3, _events3) = test_ctx(&root);
+        ctx3.consent = Some(handler.clone());
+        let r = act2.execute(&call("s3", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6})), &ctx3).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 2, "appA must be prompted independently of appB");
+        assert_eq!(handler.requests()[1].app_id, APP_ID);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn app_consent_plus_session_system_input_allows_that_app() {
+        let root = temp_root("app_and_sys_input");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, true, &[]);
+        let backend = two_app_backend();
+        let handler = FakeConsentHandler::new(ConsentDecision::AllowSession);
+        let (mut ctx, _events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir));
+
+        // appA is consented for the session without system input.
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 1, "y": 2})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(session_has(&act.session, &session_key(APP_ID, STAMP)));
+        assert!(!session_has(&act.session, SYSTEM_INPUT_SESSION_KEY));
+
+        // appB gets system input approved for the session.
+        let r = act.execute(&call("c2", json!({"action": "click", "window_id": WIN_B, "x": 1, "y": 2, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(session_has(&act.session, SYSTEM_INPUT_SESSION_KEY));
+        assert_eq!(handler.calls(), 2);
+
+        // appA has its own consent; with the session system_input key present it
+        // may use system input without another prompt.
+        let (ctx2, _events2) = test_ctx(&root);
+        assert!(ctx2.consent.is_none());
+        let r = act.execute(&call("c3", json!({"action": "click", "window_id": WIN, "x": 3, "y": 4, "use_system_input": true})), &ctx2).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 2, "consented app + session system-input approval must not prompt again");
+        let recorded = backend.recorded_calls();
+        assert!(recorded.iter().any(|c| c == &format!("click(window={WIN}, x=3, y=4, element=-, button=left, count=1, system=true)")), "{recorded:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn persisted_app_grant_still_requires_system_input_consent() {
+        let root = temp_root("persisted_system_input");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, true, &[(APP_ID, "app", STAMP)]);
+        let backend = fake_backend();
+        let handler = FakeConsentHandler::new(ConsentDecision::AllowSession);
+        let (mut ctx, events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir.clone()));
+
+        // Synthetic window messages need only the persisted app grant.
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 1, "y": 2})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 0);
+
+        // System input still needs its own approval even though the app is granted.
+        let r = act.execute(&call("c2", json!({"action": "click", "window_id": WIN, "x": 1, "y": 2, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        let reqs = handler.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].app_id, APP_ID);
+        assert!(reqs[0].reason.contains("system mouse/keyboard"), "{}", reqs[0].reason);
+        assert!(session_has(&act.session, SYSTEM_INPUT_SESSION_KEY));
+        assert!(events.lock().unwrap().iter().any(|(k, d)| k == "cua/consent" && d["decision"] == "allow_session"));
+
+        // The session system-input approval is reused.
+        let r = act.execute(&call("c3", json!({"action": "click", "window_id": WIN, "x": 3, "y": 4, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 1);
+
+        // A fresh session with the same persisted app grant but no handler fails
+        // closed instead of assuming system input.
+        let (ctx2, events2) = test_ctx(&root);
+        assert!(ctx2.consent.is_none());
+        let fresh = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir));
+        let r = fresh.execute(&call("c4", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6, "use_system_input": true})), &ctx2).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert!(r.preview.contains("system input"), "{}", r.preview);
+        assert!(r.preview.contains("no interactive consent handler is available"), "{}", r.preview);
+        assert!(events2.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["error"] == "APP_ACCESS_DENIED"));
+        let recorded = backend.recorded_calls();
+        assert_eq!(recorded.iter().filter(|c| c.starts_with("click(")).count(), 3, "{recorded:?}");
+        assert!(recorded.iter().any(|c| c == &format!("click(window={WIN}, x=3, y=4, element=-, button=left, count=1, system=true)")), "{recorded:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn denied_system_input_consent_fails_closed() {
+        let root = temp_root("deny_system_input");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, true, &[(APP_ID, "app", STAMP)]);
+        let backend = fake_backend();
+        let handler = FakeConsentHandler::new(ConsentDecision::Deny);
+        let (mut ctx, events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir));
+
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert_eq!(handler.calls(), 1, "system input must be prompted for an already-granted app");
+        assert!(handler.requests()[0].reason.contains("system mouse/keyboard"), "{}", handler.requests()[0].reason);
+        assert!(backend.recorded_calls().iter().all(|c| !c.starts_with("click(")), "{:?}", backend.recorded_calls());
+        assert!(!session_has(&act.session, SYSTEM_INPUT_SESSION_KEY), "deny must not record a session system-input grant");
+        assert!(events.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["error"] == "APP_ACCESS_DENIED"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn persisted_deny_grant_cannot_be_overridden_by_session_grants() {
+        let root = temp_root("persisted_deny");
+        let cfg_dir = root.join("cfg");
+        let mut cfg = CuaConfig { enabled: true, allow_system_input: true, app_grants: Default::default() };
+        grant_app(&mut cfg, APP_ID, "app", STAMP, "deny");
+        save_cua_config_in(&cfg_dir, &cfg).unwrap();
+        let backend = fake_backend();
+        let handler = FakeConsentHandler::new(ConsentDecision::AllowOnce);
+        let (mut ctx, events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir));
+        session_insert(&act.session, &session_key(APP_ID, STAMP));
+        session_insert(&act.session, SYSTEM_INPUT_SESSION_KEY);
+
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert_eq!(handler.calls(), 0, "a persisted deny fails closed without prompting");
+        assert!(backend.recorded_calls().iter().all(|c| !c.starts_with("click(")), "{:?}", backend.recorded_calls());
+        assert!(events.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["error"] == "APP_ACCESS_DENIED"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

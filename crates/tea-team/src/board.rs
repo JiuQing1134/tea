@@ -266,12 +266,15 @@ impl Board {
     }
 
     /// Create a task (`T-<n>`, `rev = 1`, status `todo`, priority `normal`
-    /// unless overridden). Validates all fields before appending.
+    /// unless overridden). Validates all fields before appending; every id in
+    /// `deps` must refer to an existing task (duplicates are allowed) or
+    /// [`TeamError::NotFound`] is returned.
     pub fn task_create(&self, actor: &str, new: &NewTask) -> Result<Task, TeamError> {
         let actor = clean_member_id(actor)?;
         let valid = validate_new_task(new)?;
         self.mutate(|b| {
             b.ensure_actor(&actor)?;
+            validate_dependencies(&b.state.tasks, None, &valid.deps)?;
             let seq = b.next_seq();
             let n = b.state.task_counter.checked_add(1).ok_or_else(|| TeamError::Invalid("task id counter overflow".into()))?;
             let task = Task {
@@ -305,6 +308,28 @@ impl Board {
     /// resulting task. Claim ownership with `owner: Some(Some(actor))`; clear
     /// it with `owner: Some(None)`. A non-blank `note` is appended as a
     /// [`Comment`] in the same update (its `seq` is the update event's seq).
+    ///
+    /// Transition rules (checked after the revision check, before anything is
+    /// appended; violations return [`TeamError::Invalid`], except unknown
+    /// dependencies which return [`TeamError::NotFound`]):
+    ///
+    /// - **Ownership**: a non-[`USER_MEMBER`] actor can claim only an unowned
+    ///   task (or re-claim one they already own) and cannot assign ownership
+    ///   to another member. Releasing the owner requires being the current
+    ///   owner or [`USER_MEMBER`]. [`USER_MEMBER`] may assign or clear the
+    ///   owner freely.
+    /// - **Dependencies**: a replacement `deps` list must reference existing
+    ///   tasks and cannot include the task itself (duplicates are allowed).
+    /// - **Completion**: transitioning to [`TaskStatus::Done`] requires the
+    ///   resulting task to have an owner (for every actor, including
+    ///   [`USER_MEMBER`]), requires the actor to be that owner unless it is
+    ///   [`USER_MEMBER`], and requires every dependency to already be
+    ///   [`TaskStatus::Done`].
+    /// - **Terminal lock**: once a task is [`TaskStatus::Done`] or
+    ///   [`TaskStatus::Cancelled`], normal actors cannot update it (comments
+    ///   via [`Board::task_comment`] still work). [`USER_MEMBER`] may edit
+    ///   fields and reopen it by setting `status` to `todo` or `in_progress`;
+    ///   other status changes out of a terminal state are rejected.
     pub fn task_update(&self, actor: &str, id: &str, expected_rev: u64, patch: &TaskPatch) -> Result<Task, TeamError> {
         let actor = clean_member_id(actor)?;
         let id = id.trim().to_string();
@@ -318,6 +343,8 @@ impl Board {
                 return Err(TeamError::RevConflict { task_id: current.id.clone(), expected_rev, current_rev: current.rev, current: Box::new(current) });
             }
             b.ensure_actor(&actor)?;
+            let new_status = patch.status.unwrap_or(current.status);
+            check_task_update_rules(&b.state.tasks, &actor, &current, new_status, valid.owner.as_ref(), valid.deps.as_deref())?;
             let seq = b.next_seq();
             let mut task = current;
             if let Some(title) = &valid.title {

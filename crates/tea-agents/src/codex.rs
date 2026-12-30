@@ -13,7 +13,7 @@
 //! itself owns/resumed the thread. `thread/resume` is only used for threads this hub has
 //! already adopted (or for idle history when explicitly requested).
 
-use crate::cli::{resolve_bin, spawn_long_lived};
+use crate::cli::{env_non_empty, resolve_bin, spawn_long_lived, CAPTURE_CODEX_BASE_URL_ENV};
 use crate::paths::AgentPaths;
 use crate::types::{AgentEvent, AgentEventKind, AgentTimeline, PendingApproval};
 use crate::util::{collapse_ws, parse_epoch_value, parse_jsonl_tail, read_head_text, title_from_text, truncate_chars};
@@ -534,6 +534,117 @@ fn prepare_isolated_codex_home(source: &Path, target: &Path) -> Result<(), Strin
     Ok(())
 }
 
+/// Extract the top-level `model_provider = "name"` value from Codex `config.toml` text.
+///
+/// Minimal line-based parse: only keys before the first `[table]` header are top-level
+/// (TOML root keys precede tables); blank lines, comments and other keys are skipped.
+/// Returns `None` when the key is absent, empty, malformed, or not a plain provider
+/// key (`[A-Za-z0-9_-]+`), because Codex splits the `-c` dotted override path on `.`.
+/// Only this one field is extracted; the config text is never logged.
+pub fn codex_model_provider_name(config_toml: &str) -> Option<String> {
+    let config_toml = config_toml.strip_prefix('\u{feff}').unwrap_or(config_toml);
+    for raw in config_toml.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break; // first table header: everything after belongs to a table, not the root
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if key.trim() != "model_provider" {
+            continue;
+        }
+        let name = parse_toml_string_value(value)?;
+        let safe = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        return safe.then_some(name);
+    }
+    None
+}
+
+/// Parse a single-line TOML string value: `"basic"` (with `\` escapes), `'literal'`,
+/// or a bare word. Stops at a trailing `#` comment; `None` for unterminated quotes.
+fn parse_toml_string_value(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next()?),
+                '"' => return Some(out),
+                other => out.push(other),
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some(rest[..end].to_string());
+    }
+    let bare: String = raw.chars().take_while(|c| !c.is_whitespace() && *c != '#').collect();
+    (!bare.is_empty()).then_some(bare)
+}
+
+fn escape_toml_basic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Build the argv for spawning `codex app-server`.
+///
+/// When `capture_url` is set (non-empty after trimming), the active provider's
+/// `base_url` is overridden through Codex's global `-c key=value` flag placed before
+/// the subcommand:
+///
+/// ```text
+/// ["-c", "model_providers.<provider>.base_url=\"<url>\"", ...base_args]
+/// ```
+///
+/// Verified against the Codex CLI source (`codex-rs`): `-c`/`--config` is declared
+/// `global = true` with `ArgAction::Append`, so clap accepts it before `app-server`;
+/// its value is parsed as TOML first (the quoted URL is therefore a TOML string);
+/// keys are dotted paths split on `.` and merged as the highest-precedence config
+/// layer; and `model_providers.*.base_url` is part of the accepted override-key
+/// vocabulary used by `app-server`'s startup validation. The provider name comes from
+/// top-level `model_provider` in `config_toml` (default `"openai"`; profiles and
+/// per-project config are intentionally not parsed). Without a capture URL the base
+/// args are returned unchanged (`["app-server"]`).
+pub fn codex_capture_args(capture_url: Option<&str>, config_toml: Option<&str>, base_args: &[String]) -> Vec<String> {
+    let Some(url) = capture_url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return base_args.to_vec();
+    };
+    let provider = config_toml.and_then(codex_model_provider_name).unwrap_or_else(|| "openai".to_string());
+    let mut args = Vec::with_capacity(base_args.len() + 2);
+    args.push("-c".to_string());
+    args.push(format!("model_providers.{provider}.base_url=\"{}\"", escape_toml_basic(url)));
+    args.extend(base_args.iter().cloned());
+    args
+}
+
+/// Codex home whose `config.toml` describes the child being launched: an explicit
+/// `CODEX_HOME` in `envs` (Tea's isolated home) wins, otherwise the paths' `codex_home`
+/// (already resolved from `TEA_CODEX_HOME` / `CODEX_HOME` / `<home>/.codex`).
+fn codex_config_home(paths: &AgentPaths, envs: &[(&str, &str)]) -> PathBuf {
+    envs.iter().rev().find(|(k, v)| *k == "CODEX_HOME" && !v.trim().is_empty()).map(|(_, v)| PathBuf::from(*v)).unwrap_or_else(|| paths.codex_home.clone())
+}
+
+/// Read the Codex `config.toml` text for a spawn, if present and readable. Only the
+/// provider name is extracted from it; the text is never logged.
+fn codex_config_toml(paths: &AgentPaths, envs: &[(&str, &str)]) -> Option<String> {
+    std::fs::read_to_string(codex_config_home(paths, envs).join("config.toml")).ok()
+}
+
 impl CodexRuntime {
     pub fn spawn(paths: &AgentPaths, cwd: Option<&Path>) -> Result<Self, String> {
         match Self::spawn_with_env(paths, cwd, &[]) {
@@ -558,7 +669,12 @@ impl CodexRuntime {
 
     fn spawn_with_env(paths: &AgentPaths, cwd: Option<&Path>, envs: &[(&str, &str)]) -> Result<Self, String> {
         let bin = resolve_bin(paths.codex_bin.as_deref(), "codex").map_err(|e| format!("{e}. Install Codex CLI or set TEA_CODEX_BIN."))?;
-        let args = vec!["app-server".to_string()];
+        let base_args = vec!["app-server".to_string()];
+        let capture_url = env_non_empty(CAPTURE_CODEX_BASE_URL_ENV);
+        // Only read config.toml when capture is active; `envs` may override CODEX_HOME
+        // (isolated home) and is still passed through to the child untouched.
+        let config_toml = capture_url.as_ref().and_then(|_| codex_config_toml(paths, envs));
+        let args = codex_capture_args(capture_url.as_deref(), config_toml.as_deref(), &base_args);
         let mut child = spawn_long_lived(&bin, &args, cwd, envs)?;
         let stdin = child.stdin.take().ok_or_else(|| "codex app-server stdin unavailable".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "codex app-server stdout unavailable".to_string())?;
@@ -906,5 +1022,87 @@ mod tests {
     fn clean_path_strips_verbatim_prefix() {
         assert_eq!(clean_path(r"\\?\C:\Users\me\.codex\sessions\x.jsonl"), PathBuf::from(r"C:\Users\me\.codex\sessions\x.jsonl"));
         assert_eq!(clean_path("/tmp/a.jsonl"), PathBuf::from("/tmp/a.jsonl"));
+    }
+
+    #[test]
+    fn codex_model_provider_name_parses_only_top_level_key() {
+        assert_eq!(
+            codex_model_provider_name("model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://example.invalid\"\n").as_deref(),
+            Some("custom")
+        );
+        assert_eq!(codex_model_provider_name("# comment\nmodel = \"gpt-5\"\nmodel_provider = 'literal' # trailing\n").as_deref(), Some("literal"));
+        assert_eq!(codex_model_provider_name("model_provider = \"my-provider_2\"").as_deref(), Some("my-provider_2"));
+        assert_eq!(codex_model_provider_name("\u{feff}model_provider = \"bom\"\n").as_deref(), Some("bom"));
+        // Table headers end the root table: a profile's model_provider is not top-level.
+        assert_eq!(codex_model_provider_name("[profiles.work]\nmodel_provider = \"custom\"\n"), None);
+        assert_eq!(codex_model_provider_name("model_provider = \"\"\n"), None);
+        assert_eq!(codex_model_provider_name("model_provider = \"has.dot\"\n"), None);
+        assert_eq!(codex_model_provider_name("model_provider = \"unterminated\n"), None);
+        assert_eq!(codex_model_provider_name(""), None);
+    }
+
+    #[test]
+    fn codex_capture_args_override_configured_provider_base_url() {
+        let base = vec!["app-server".to_string()];
+        let config = "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://example.invalid/v1\"\n";
+        let args = codex_capture_args(Some("http://127.0.0.1:9999/a/codex"), Some(config), &base);
+        assert_eq!(args, vec!["-c", "model_providers.custom.base_url=\"http://127.0.0.1:9999/a/codex\"", "app-server"]);
+    }
+
+    #[test]
+    fn codex_capture_args_default_to_openai_when_config_missing() {
+        let base = vec!["app-server".to_string()];
+        let expected = vec!["-c", "model_providers.openai.base_url=\"http://127.0.0.1:9999/a/codex\"", "app-server"];
+        assert_eq!(codex_capture_args(Some("http://127.0.0.1:9999/a/codex"), None, &base), expected);
+        assert_eq!(codex_capture_args(Some("http://127.0.0.1:9999/a/codex"), Some("model = \"gpt-5\"\n"), &base), expected);
+        // A non-plain provider name falls back to the default rather than emitting a bad dotted key.
+        assert_eq!(codex_capture_args(Some("http://127.0.0.1:9999/a/codex"), Some("model_provider = \"a.b\"\n"), &base), expected);
+    }
+
+    #[test]
+    fn codex_capture_args_empty_url_leaves_args_unchanged() {
+        let base = vec!["app-server".to_string()];
+        let config = "model_provider = \"custom\"\n";
+        for url in [None, Some(""), Some("   ")] {
+            assert_eq!(codex_capture_args(url, Some(config), &base), base);
+            assert_eq!(codex_capture_args(url, Some(config), &[] as &[String]), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn codex_capture_args_escape_toml_string() {
+        let args = codex_capture_args(Some("http://127.0.0.1:1/a\"b"), None, &["app-server".to_string()]);
+        assert_eq!(args[1], "model_providers.openai.base_url=\"http://127.0.0.1:1/a\\\"b\"");
+    }
+
+    #[test]
+    fn codex_config_home_prefers_isolated_envs_and_keeps_envs_intact() {
+        let root = tmp("capture-home");
+        let paths = AgentPaths::for_root(&root);
+        std::fs::create_dir_all(&paths.codex_home).unwrap();
+        std::fs::write(paths.codex_home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
+        let isolated = paths.tea_home.join("codex-home");
+        std::fs::create_dir_all(&isolated).unwrap();
+        std::fs::write(isolated.join("config.toml"), "model_provider = \"isolated_provider\"\n").unwrap();
+
+        // Isolated spawn: explicit CODEX_HOME (from spawn_isolated) wins, and the env
+        // overlay passed to the child is preserved verbatim.
+        let iso_str = isolated.to_string_lossy().to_string();
+        let envs: Vec<(&str, &str)> = vec![("CODEX_HOME", iso_str.as_str()), ("OTHER", "1")];
+        assert_eq!(codex_config_home(&paths, &envs), isolated);
+        let config = codex_config_toml(&paths, &envs).unwrap();
+        let args = codex_capture_args(Some("http://127.0.0.1:9999/a/codex"), Some(config.as_str()), &["app-server".to_string()]);
+        assert_eq!(args[1], "model_providers.isolated_provider.base_url=\"http://127.0.0.1:9999/a/codex\"");
+        assert_eq!(envs, vec![("CODEX_HOME", iso_str.as_str()), ("OTHER", "1")]);
+
+        // Normal spawn: no env override -> paths.codex_home.
+        assert_eq!(codex_config_home(&paths, &[]), paths.codex_home);
+        let config = codex_config_toml(&paths, &[]).unwrap();
+        assert_eq!(codex_model_provider_name(&config).as_deref(), Some("custom"));
+
+        // Missing config.toml -> None, provider defaults to openai.
+        let missing = AgentPaths::for_root(&root.join("missing"));
+        assert_eq!(codex_config_toml(&missing, &[]), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

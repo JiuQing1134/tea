@@ -14,6 +14,8 @@ eframe = { version = "0.33.3", default-features = false, features = ["accesskit"
 serde.workspace = true
 serde_json.workspace = true
 tea-config = { path = "../tea-config" }
+tea-capture = { path = "../tea-capture" }
+tea-trace = { path = "../tea-trace" }
 tea-host = { path = "../tea-host" }
 tea-office = { path = "../tea-office" }
 tea-workspace = { path = "../tea-workspace" }

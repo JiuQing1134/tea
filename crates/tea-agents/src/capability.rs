@@ -1154,6 +1154,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// `TEA_TEST_CAP_PASS` is process-global: serialize the test that sets it
+    /// with the bundle test that asserts `pass_env` was NOT forwarded.
+    static CAP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("tea-agents-caps-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
@@ -1200,6 +1204,7 @@ mod tests {
 
     #[test]
     fn collect_servers_merges_plugin_mcp_and_bridge_with_validation() {
+        let _env_lock = CAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tmp("collect");
         let ws = root.join("ws");
         let tea = root.join(".tea");
@@ -1341,6 +1346,7 @@ mod tests {
 
     #[test]
     fn bundle_writes_session_scoped_claude_codex_and_acp_payloads_and_cleans_up() {
+        let _env_lock = CAP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tmp("bundle");
         let ws = root.join("ws");
         let tea = root.join(".tea");

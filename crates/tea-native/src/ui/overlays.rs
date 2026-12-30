@@ -2,18 +2,28 @@
 //! dialog, Item editor, catalog detail window, the prompt editor and the small dialogs
 //! (new session settings / workspace trust / host status / problems / events & output).
 //!
-//! Every floating window (except the fail-closed approval gate, which keeps its blocking
-//! backdrop) is **non-modal and draggable**: it has no full-screen backdrop, clicks outside
-//! its card reach the main UI underneath, and its title row moves the window (positions are
-//! remembered per window id in `NativeApp::floating_positions`).
+//! Every non-blocking floating window is **non-modal and draggable**: it has no
+//! full-screen backdrop, clicks outside its card reach the main UI underneath, and its
+//! title row moves the window (positions are remembered per window id in
+//! `NativeApp::floating_positions`).
 //!
-//! The main desktop surface and every floating window are `Order::Middle` areas — egui's
-//! reorderable *normal window* layer (popups/menus stay `Order::Foreground`, toasts
-//! `Order::Tooltip`). Clicking a window's visible area raises it above the others, and
-//! `raise_window` brings a window to the front when an entry point opens/focuses it.
-//! On desktop Settings is a separate top-level OS window (an eframe immediate viewport,
-//! see `ui::settings`); `raise_window("settings")` focuses that native window, and dialogs
-//! opened from it are raised in the main window after bringing main to the front.
+//! Explicit overlay stack, lowest → highest:
+//! 1. main desktop surface (`Order::Middle`, reorderable normal window);
+//! 2. non-blocking floating windows / editors / settings sheet (`Order::Middle`,
+//!    reorderable with the main surface) and menus/popovers (`Order::Foreground`);
+//! 3. the command palette (`Order::Foreground`, see `ui::palette`);
+//! 4. blocking modals — the fail-closed approval/question/consent prompts, the delete-chat
+//!    confirmation and the unsaved-changes confirmation — drawn last by
+//!    [`draw_blocking_modals`] in `Order::Foreground` and moved to the top every frame;
+//! 5. toasts (`Order::Tooltip`).
+//!
+//! The main desktop surface and every non-blocking floating window are `Order::Middle`
+//! areas — egui's reorderable *normal window* layer. Clicking a window's visible area
+//! raises it above the others, and `raise_window` brings a window to the front when an
+//! entry point opens/focuses it. On desktop Settings is a separate top-level OS window
+//! (an eframe immediate viewport, see `ui::settings`); `raise_window("settings")` focuses
+//! that native window, and dialogs opened from it are raised in the main window after
+//! bringing main to the front.
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder};
 use serde_json::Value;
@@ -33,15 +43,25 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     draw_toasts(app, ctx);
     draw_session_menu(app, ctx);
     draw_rail_menu(app, ctx);
-    draw_delete_session_confirm(app, ctx);
     draw_branch(app, ctx);
     draw_task_diff(app, ctx);
     draw_task_steer(app, ctx);
-    draw_close_confirm(app, ctx);
     draw_item_modal(app, ctx);
     draw_catalog_detail(app, ctx);
     draw_prompt_modal(app, ctx);
     draw_dialog(app, ctx);
+}
+
+/// Blocking modals, drawn together above every other overlay (after the command palette)
+/// in priority order, lowest → highest: delete-chat confirmation, unsaved-changes
+/// confirmation, then the fail-closed pending prompts (approval / question / consent).
+/// All of them live on the top-most `Order::Foreground` layers and are moved to the top
+/// every frame, so nothing (including the palette, menus and the search dropdown) can
+/// cover them.
+pub fn draw_blocking_modals(app: &mut NativeApp, ctx: &egui::Context) {
+    draw_delete_session_confirm(app, ctx);
+    draw_close_confirm(app, ctx);
+    draw_approval_modal(app, ctx);
 }
 
 /// The approval modal is always the top-most foreground layer (fail-closed).
@@ -64,7 +84,7 @@ fn draw_consent(app: &mut NativeApp, ctx: &egui::Context) {
     ctx.move_to_top(window_layer_id("consent"));
 
     let mut decision: Option<&'static str> = None;
-    let area = egui::Area::new(egui::Id::new("consent-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("consent-modal")).order(window_order("consent")).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -166,7 +186,7 @@ fn draw_question(app: &mut NativeApp, ctx: &egui::Context) {
     let mut cancel = false;
     let mut toggled: Option<String> = None;
 
-    let area = egui::Area::new(egui::Id::new("question-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("question-modal")).order(window_order("question")).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -326,10 +346,21 @@ fn window_area_id(window_id: &str) -> &str {
     }
 }
 
-/// Layer id of floating window `window_id`. The main desktop surface ("main-window") and all
-/// floating windows live in `Order::Middle`, so egui raises whichever window is clicked.
+/// Layer order of window `window_id`: blocking modals (pending prompts, delete-chat and
+/// unsaved-changes confirmations) sit on the top-most `Order::Foreground` layers above the
+/// command palette and the other popups; every non-blocking floating window lives in
+/// `Order::Middle` next to the main desktop surface, where egui raises whichever window is
+/// clicked.
+pub(crate) fn window_order(window_id: &str) -> egui::Order {
+    match window_id {
+        "approval" | "question" | "consent" | "delete-session-confirm" | "close-confirm" => egui::Order::Foreground,
+        _ => egui::Order::Middle,
+    }
+}
+
+/// Layer id of floating window `window_id` (see [`window_order`] for its stack order).
 pub(crate) fn window_layer_id(window_id: &str) -> egui::LayerId {
-    egui::LayerId::new(egui::Order::Middle, egui::Id::new(window_area_id(window_id)))
+    egui::LayerId::new(window_order(window_id), egui::Id::new(window_area_id(window_id)))
 }
 
 /// Layer id of the main desktop surface (a full-screen `Order::Middle` window too).
@@ -495,19 +526,21 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let count = app.state.pending_approvals.len();
     // Fail-closed approval gate: the full-screen backdrop and the approval card are kept at
-    // the top of the normal-window stack (Order::Middle) for as long as a request is pending —
-    // even a raised main window or dialog stays below the backdrop and cannot be clicked.
+    // the top of the foreground stack (above the command palette, menus, the search
+    // dropdown and every floating window) for as long as a request is pending — even a
+    // raised main window or dialog stays below the backdrop and cannot be clicked.
     // The backdrop is moved to the top first so the card always stays above it.
-    let backdrop_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("approval-backdrop"));
+    let order = window_order("approval");
+    let backdrop_layer = egui::LayerId::new(order, egui::Id::new("approval-backdrop"));
     ctx.move_to_top(backdrop_layer);
-    egui::Area::new(egui::Id::new("approval-backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+    egui::Area::new(egui::Id::new("approval-backdrop")).order(order).fixed_pos(screen.min).show(ctx, |ui| {
         let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(30, 41, 59, 70));
     });
     let w = (screen.width() - 40.0).clamp(320.0, 600.0);
     let (pos, dragging) = float_pos(app, ctx, "approval", w, 420.0);
     ctx.move_to_top(window_layer_id("approval"));
-    let area = egui::Area::new(egui::Id::new("approval-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("approval-modal")).order(order).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -915,12 +948,12 @@ fn draw_delete_session_confirm(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(sid) = app.delete_session_confirm.clone() else { return };
     let pal = app.theme.palette();
     let (pos, dragging) = float_pos(app, ctx, "delete-session-confirm", 400.0, 168.0);
+    ctx.move_to_top(window_layer_id("delete-session-confirm"));
     let mut confirm = false;
     let mut cancel = false;
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        cancel = true;
-    }
-    let area = egui::Area::new(egui::Id::new("delete-session-confirm-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+    // Esc is handled by the single Esc dispatcher (`ui::dispatch_escape`), which dismisses
+    // only this confirmation without cancelling a running turn.
+    let area = egui::Area::new(egui::Id::new("delete-session-confirm-modal")).order(window_order("delete-session-confirm")).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(360.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -1123,10 +1156,11 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
     let w = (screen.width() - 48.0).clamp(360.0, 560.0);
     let h = (screen.height() - 80.0).clamp(260.0, 420.0);
     let (pos, dragging) = float_pos(app, ctx, "close-confirm", w, h);
+    ctx.move_to_top(window_layer_id("close-confirm"));
     let mut save = false;
     let mut discard = false;
     let mut cancel = false;
-    let area = egui::Area::new(egui::Id::new("unsaved-close-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("unsaved-close-modal")).order(window_order("close-confirm")).fixed_pos(pos).show(ctx, |ui| {
         overlay_frame(pal).show(ui, |ui| {
             ui.set_width(w - 36.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {

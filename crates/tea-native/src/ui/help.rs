@@ -13,9 +13,10 @@
 //! `overlays::raise_window`. The open state is kept in egui temporary data, so wiring only
 //! needs:
 //! 1. `pub mod help;` and a `help::draw(app, ctx);` call in `ui::draw` (after
-//!    `overlays::draw` / `settings::draw`, before `overlays::draw_approval_modal`),
+//!    `overlays::draw` / `settings::draw`, before the command palette and blocking modals),
 //! 2. a Help-menu action whose handler calls [`open`],
-//! 3. an Esc branch in `ui::handle_shortcuts` that calls [`close`] when [`is_open`].
+//! 3. an Esc branch in the single Esc dispatcher (`ui::dispatch_escape`) that calls
+//!    [`close`] when [`is_open`].
 
 use eframe::egui::{self, pos2, vec2, Align, CornerRadius, FontId, Layout, Margin, Rect, RichText, Stroke};
 
@@ -109,17 +110,10 @@ pub(crate) fn toggle(ctx: &egui::Context) {
 }
 
 /// Draw the Help window when open. Called from `ui::draw` after `overlays::draw` /
-/// `settings::draw` and before `overlays::draw_approval_modal` (the fail-closed approval
-/// modal stays on top).
+/// `settings::draw` and before the command palette and blocking modals. Esc is handled by
+/// the single Esc dispatcher (`ui::dispatch_escape`).
 pub(crate) fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     if !is_open(ctx) {
-        return;
-    }
-    // Fallback for builds whose `handle_shortcuts` has no Help branch yet: in the normal
-    // flow `handle_shortcuts` (or the focused title-bar search box) already consumed Esc
-    // before this draw runs, so this only fires when the key event is still queued.
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        close(ctx);
         return;
     }
     let pal = app.theme.palette();

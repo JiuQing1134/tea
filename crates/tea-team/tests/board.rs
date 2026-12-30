@@ -360,10 +360,11 @@ fn task_lifecycle_revision_conflict_and_comments() {
     let (_dir, board) = temp_board("tasks");
 
     // Unknown actor is auto-joined as an observed member before the task event.
+    // (Dependencies must reference existing tasks; see the dependency tests.)
     let new = NewTask {
         title: "  Initial title  ".to_string(),
         description: "desc".to_string(),
-        deps: vec!["T-0".to_string()],
+        deps: vec![],
         priority: Some("high".to_string()),
         tags: vec!["a".to_string()],
         files: vec!["src/lib.rs".to_string()],
@@ -374,7 +375,7 @@ fn task_lifecycle_revision_conflict_and_comments() {
     assert_eq!(created.description, "desc");
     assert_eq!(created.status, TaskStatus::Todo);
     assert_eq!(created.owner, None);
-    assert_eq!(created.deps, vec!["T-0".to_string()]);
+    assert!(created.deps.is_empty());
     assert_eq!(created.priority, "high");
     assert_eq!(created.tags, vec!["a".to_string()]);
     assert_eq!(created.files, vec!["src/lib.rs".to_string()]);
@@ -421,7 +422,7 @@ fn task_lifecycle_revision_conflict_and_comments() {
         title: Some("  Updated title  ".to_string()),
         description: Some("new desc".to_string()),
         status: Some(TaskStatus::InProgress),
-        deps: Some(vec!["T-2".to_string(), "T-3".to_string()]),
+        deps: Some(vec![]),
         priority: Some("low".to_string()),
         tags: Some(vec!["x".to_string(), "y".to_string()]),
         files: Some(vec!["a.rs".to_string()]),
@@ -433,7 +434,7 @@ fn task_lifecycle_revision_conflict_and_comments() {
     assert_eq!(updated.title, "Updated title");
     assert_eq!(updated.description, "new desc");
     assert_eq!(updated.status, TaskStatus::InProgress);
-    assert_eq!(updated.deps, vec!["T-2".to_string(), "T-3".to_string()]);
+    assert!(updated.deps.is_empty());
     assert_eq!(updated.priority, "low");
     assert_eq!(updated.tags, vec!["x".to_string(), "y".to_string()]);
     assert_eq!(updated.files, vec!["a.rs".to_string()]);
@@ -498,10 +499,18 @@ fn task_lifecycle_revision_conflict_and_comments() {
     assert_eq!(snap.last_seq, 10);
     assert!(!snap.members.contains_key("ghost"));
 
+    // A done task is terminal: a normal actor cannot edit it; the human `user`
+    // must reopen it explicitly (to todo or in_progress) first.
+    let locked = board.task_update("alice", "T-1", 5, &TaskPatch { status: Some(TaskStatus::Review), ..Default::default() }).unwrap_err();
+    assert!(matches!(locked, TeamError::Invalid(_)), "{locked:?}");
+    let reopened = board.task_update(USER_MEMBER, "T-1", 5, &TaskPatch { status: Some(TaskStatus::InProgress), ..Default::default() }).unwrap();
+    assert_eq!(reopened.rev, 6);
+    assert_eq!(reopened.status, TaskStatus::InProgress);
+
     // A later comment does not invalidate an update made against the last rev.
     board.task_comment("codex-1", "T-1", "late note").unwrap();
-    let patched = board.task_update("alice", "T-1", 5, &TaskPatch { status: Some(TaskStatus::Review), ..Default::default() }).unwrap();
-    assert_eq!(patched.rev, 6);
+    let patched = board.task_update("alice", "T-1", 6, &TaskPatch { status: Some(TaskStatus::Review), ..Default::default() }).unwrap();
+    assert_eq!(patched.rev, 7);
     assert_eq!(patched.status, TaskStatus::Review);
     assert_eq!(patched.comments.len(), 4);
 }
@@ -534,11 +543,12 @@ fn task_validation_and_boundaries() {
     }
     assert_eq!(board.snapshot().unwrap().last_seq, baseline, "failed creates append nothing");
 
-    // Exact boundaries are accepted.
+    // Exact boundaries are accepted. (Dependencies must reference real tasks;
+    // the 32-item deps boundary is covered in the dependency tests below.)
     let big = NewTask {
         title: "t".repeat(MAX_TITLE_CHARS),
         description: "d".repeat(MAX_DESCRIPTION_BYTES),
-        deps: vec!["T-1".to_string(); MAX_LIST_ITEMS],
+        deps: vec![],
         priority: Some("low".to_string()),
         tags: vec!["g".repeat(MAX_LIST_ITEM_CHARS); MAX_LIST_ITEMS],
         files: vec!["f".to_string(); MAX_LIST_ITEMS],
@@ -547,7 +557,7 @@ fn task_validation_and_boundaries() {
     assert_eq!(ok.id, "T-1");
     assert_eq!(ok.title.chars().count(), MAX_TITLE_CHARS);
     assert_eq!(ok.description.len(), MAX_DESCRIPTION_BYTES);
-    assert_eq!(ok.deps.len(), MAX_LIST_ITEMS);
+    assert!(ok.deps.is_empty());
     assert_eq!(ok.tags[0].chars().count(), MAX_LIST_ITEM_CHARS);
     assert_eq!(ok.priority, "low");
 
@@ -584,9 +594,25 @@ fn task_validation_and_boundaries() {
     assert_eq!(after.description, "");
     assert!(after.comments.is_empty());
 
-    // Status roundtrip through update for every variant.
-    let mut expected_rev = after.rev;
-    for (i, status) in [TaskStatus::Blocked, TaskStatus::Review, TaskStatus::Cancelled, TaskStatus::Done, TaskStatus::Todo].into_iter().enumerate() {
+    // Completion requires an owner, so claim the task as `user` first.
+    let owned = board.task_update(USER_MEMBER, &ok.id, after.rev, &TaskPatch { owner: Some(Some(USER_MEMBER.to_string())), ..Default::default() }).unwrap();
+    assert_eq!(owned.owner.as_deref(), Some(USER_MEMBER));
+    assert_eq!(owned.rev, after.rev + 1);
+
+    // Status roundtrip through update for every variant. Terminal states
+    // (cancelled/done) are reopened explicitly by `user` to todo/in_progress.
+    let mut expected_rev = owned.rev;
+    let walk = [
+        TaskStatus::Blocked,
+        TaskStatus::Review,
+        TaskStatus::InProgress,
+        TaskStatus::Cancelled,
+        TaskStatus::Todo,
+        TaskStatus::InProgress,
+        TaskStatus::Done,
+        TaskStatus::Todo,
+    ];
+    for (i, status) in walk.into_iter().enumerate() {
         let t = board.task_update(USER_MEMBER, &ok.id, expected_rev, &TaskPatch { status: Some(status), ..Default::default() }).unwrap();
         assert_eq!(t.status, status);
         assert_eq!(t.rev, expected_rev + 1, "rev bumps once per update ({i})");
@@ -1180,4 +1206,292 @@ fn replay_recovers_counters_and_task_revisions_from_events() {
     assert_eq!(snap.message_counter, 8);
     assert_eq!(snap.tasks.len(), 3);
     assert_eq!(snap.messages.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Task transition rules: ownership, dependencies, completion, terminal lock
+// ---------------------------------------------------------------------------
+
+#[test]
+fn claim_cannot_steal_and_release_requires_owner_or_user() {
+    let (_dir, board) = temp_board("ownership");
+    board.join_member(&join("alice", "Alice")).unwrap();
+    board.join_member(&join("bob", "Bob")).unwrap();
+    let created = board.task_create(USER_MEMBER, &task("Shared task")).unwrap();
+    let id = created.id.clone();
+    let claim = |actor: &str| TaskPatch { owner: Some(Some(actor.to_string())), ..Default::default() };
+
+    // Any valid actor may claim an unowned task.
+    let bob_owned = board.task_update("bob", &id, 1, &claim("bob")).unwrap();
+    assert_eq!(bob_owned.owner.as_deref(), Some("bob"));
+    assert_eq!(bob_owned.rev, 2);
+
+    // Another member cannot steal it: Err, and nothing is appended.
+    let before = board.snapshot().unwrap();
+    let err = board.task_update("alice", &id, 2, &claim("alice")).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    assert!(err.to_string().contains("bob"), "{err}");
+    assert_eq!(board.snapshot().unwrap(), before, "rejected claim appends nothing");
+
+    // A non-user actor cannot assign ownership to someone else either.
+    let err = board.task_update("alice", &id, 2, &claim("carol")).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    let err = board.task_update("alice", &id, 2, &claim(USER_MEMBER)).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+
+    // The owner can re-claim (idempotent; still bumps rev).
+    let re_claimed = board.task_update("bob", &id, 2, &claim("bob")).unwrap();
+    assert_eq!(re_claimed.rev, 3);
+    assert_eq!(re_claimed.owner.as_deref(), Some("bob"));
+
+    // Release is only allowed for the current owner or `user`.
+    let err = board.task_update("alice", &id, 3, &TaskPatch { owner: Some(None), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    assert_eq!(board.snapshot().unwrap().tasks[&id].owner.as_deref(), Some("bob"));
+
+    // `user` may reassign and release any task.
+    let reassigned = board.task_update(USER_MEMBER, &id, 3, &claim("alice")).unwrap();
+    assert_eq!(reassigned.owner.as_deref(), Some("alice"));
+    assert_eq!(reassigned.rev, 4);
+    let released = board.task_update(USER_MEMBER, &id, 4, &TaskPatch { owner: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(released.owner, None);
+    assert_eq!(released.rev, 5);
+
+    // Clearing an already-unowned task is not allowed for normal actors.
+    let err = board.task_update("alice", &id, 5, &TaskPatch { owner: Some(None), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    let cleared_by_user = board.task_update(USER_MEMBER, &id, 5, &TaskPatch { owner: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(cleared_by_user.rev, 6);
+
+    // The owner may release their own task.
+    board.task_update("alice", &id, 6, &claim("alice")).unwrap();
+    let self_released = board.task_update("alice", &id, 7, &TaskPatch { owner: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(self_released.owner, None);
+    assert_eq!(self_released.rev, 8);
+
+    // A brand-new actor may claim an unowned task (auto-joined as observed).
+    let fresh = board.task_update("dave", &id, 8, &claim("dave")).unwrap();
+    assert_eq!(fresh.owner.as_deref(), Some("dave"));
+    assert_eq!(board.snapshot().unwrap().members["dave"].vendor, OBSERVED_VENDOR);
+}
+
+#[test]
+fn dependencies_must_exist_and_complete_before_done() {
+    let (_dir, board) = temp_board("deps");
+    board.join_member(&join("alice", "Alice")).unwrap();
+    board.join_member(&join("bob", "Bob")).unwrap();
+
+    let t1 = board.task_create("alice", &task("Base")).unwrap();
+    assert_eq!(t1.id, "T-1");
+
+    // Creating with a missing dependency fails without appending or auto-joining.
+    let missing = NewTask { deps: vec!["T-99".to_string()], ..task("Blocked on ghost") };
+    let err = board.task_create("ghost", &missing).unwrap_err();
+    assert!(matches!(err, TeamError::NotFound(_)), "{err:?}");
+    let snap = board.snapshot().unwrap();
+    assert!(!snap.members.contains_key("ghost"), "failed create does not auto-join");
+    assert_eq!(snap.tasks.len(), 1);
+
+    // Duplicate dep ids are accepted.
+    let t2 = board.task_create("alice", &NewTask { deps: vec!["T-1".to_string(), "T-1".to_string()], ..task("Child") }).unwrap();
+    assert_eq!(t2.id, "T-2");
+    assert_eq!(t2.deps, vec!["T-1".to_string(), "T-1".to_string()]);
+
+    // A task cannot depend on the id it would receive (it does not exist yet).
+    let err = board.task_create("alice", &NewTask { deps: vec!["T-3".to_string()], ..task("Future self") }).unwrap_err();
+    assert!(matches!(err, TeamError::NotFound(_)), "{err:?}");
+    assert_eq!(board.snapshot().unwrap().tasks.len(), 2);
+
+    // Updates with missing deps fail and leave the task untouched.
+    let bad_dep = TaskPatch { deps: Some(vec!["T-99".to_string()]), ..Default::default() };
+    let err = board.task_update("alice", "T-2", 1, &bad_dep).unwrap_err();
+    assert!(matches!(err, TeamError::NotFound(_)), "{err:?}");
+    assert_eq!(board.snapshot().unwrap().tasks["T-2"].rev, 1);
+
+    // Self-dependency is rejected.
+    let self_dep = TaskPatch { deps: Some(vec!["T-2".to_string()]), ..Default::default() };
+    let err = board.task_update("alice", "T-2", 1, &self_dep).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+
+    // Claim T-2 as bob; completing fails while the dependency is not done.
+    let t2_claimed = board
+        .task_update("bob", "T-2", 1, &TaskPatch { owner: Some(Some("bob".to_string())), status: Some(TaskStatus::InProgress), ..Default::default() })
+        .unwrap();
+    assert_eq!(t2_claimed.rev, 2);
+    let err = board.task_update("bob", "T-2", 2, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    assert!(err.to_string().contains("T-1"), "{err}");
+    let unchanged = board.snapshot().unwrap();
+    assert_eq!(unchanged.tasks["T-2"].status, TaskStatus::InProgress);
+    assert_eq!(unchanged.tasks["T-2"].rev, 2);
+
+    // A cancelled dependency also does not satisfy completion.
+    let t3 = board.task_create("alice", &task("Cancelled dep")).unwrap();
+    assert_eq!(t3.id, "T-3");
+    board.task_update("alice", "T-3", 1, &TaskPatch { status: Some(TaskStatus::Cancelled), ..Default::default() }).unwrap();
+    let t4 = board.task_create("alice", &NewTask { deps: vec!["T-3".to_string()], ..task("Depends on cancelled") }).unwrap();
+    assert_eq!(t4.id, "T-4");
+    board.task_update("alice", "T-4", 1, &TaskPatch { owner: Some(Some("alice".to_string())), ..Default::default() }).unwrap();
+    let err = board.task_update("alice", "T-4", 2, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    assert!(err.to_string().contains("T-3"), "{err}");
+
+    // Complete the base task: alice claims T-1 and finishes it.
+    let t1_claimed = board
+        .task_update("alice", "T-1", 1, &TaskPatch { owner: Some(Some("alice".to_string())), status: Some(TaskStatus::InProgress), ..Default::default() })
+        .unwrap();
+    assert_eq!(t1_claimed.rev, 2);
+    let t1_done = board
+        .task_update("alice", "T-1", 2, &TaskPatch { status: Some(TaskStatus::Done), result: Some(Some("base".to_string())), ..Default::default() })
+        .unwrap();
+    assert_eq!(t1_done.status, TaskStatus::Done);
+    assert_eq!(t1_done.rev, 3);
+
+    // Now T-2 may be completed by its owner.
+    let t2_done = board.task_update("bob", "T-2", 2, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+    assert_eq!(t2_done.status, TaskStatus::Done);
+    assert_eq!(t2_done.rev, 3);
+
+    // Replacing deps uses the new list at completion time: point T-4 at the
+    // completed T-1, then complete it.
+    let t4_fixed = board.task_update("alice", "T-4", 2, &TaskPatch { deps: Some(vec!["T-1".to_string()]), ..Default::default() }).unwrap();
+    assert_eq!(t4_fixed.rev, 3);
+    let t4_done = board.task_update("alice", "T-4", 3, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+    assert_eq!(t4_done.status, TaskStatus::Done);
+
+    // Non-owner actors cannot complete an owned task; `user` can.
+    let t5 = board.task_create("alice", &task("Owned by alice")).unwrap();
+    assert_eq!(t5.id, "T-5");
+    board
+        .task_update("alice", "T-5", 1, &TaskPatch { owner: Some(Some("alice".to_string())), status: Some(TaskStatus::InProgress), ..Default::default() })
+        .unwrap();
+    let err = board.task_update("bob", "T-5", 2, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    let done_by_user = board.task_update(USER_MEMBER, "T-5", 2, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+    assert_eq!(done_by_user.status, TaskStatus::Done);
+    assert_eq!(done_by_user.owner.as_deref(), Some("alice"));
+
+    // Completion requires an owner even for `user`.
+    let t6 = board.task_create("alice", &task("Unowned")).unwrap();
+    assert_eq!(t6.id, "T-6");
+    let err = board.task_update(USER_MEMBER, "T-6", 1, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    assert!(err.to_string().contains("owner"), "{err}");
+    // Claiming an unowned task and completing it in the same update works.
+    let t6_done =
+        board.task_update("bob", "T-6", 1, &TaskPatch { owner: Some(Some("bob".to_string())), status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+    assert_eq!(t6_done.owner.as_deref(), Some("bob"));
+    assert_eq!(t6_done.status, TaskStatus::Done);
+
+    // Releasing the owner and completing in one update leaves no owner -> rejected.
+    let t7 = board.task_create("alice", &task("Release and complete")).unwrap();
+    assert_eq!(t7.id, "T-7");
+    board.task_update("alice", "T-7", 1, &TaskPatch { owner: Some(Some("alice".to_string())), ..Default::default() }).unwrap();
+    let err = board.task_update("alice", "T-7", 2, &TaskPatch { owner: Some(None), status: Some(TaskStatus::Done), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    assert_eq!(board.snapshot().unwrap().tasks["T-7"].rev, 2);
+}
+
+#[test]
+fn terminal_tasks_are_locked_and_only_user_can_reopen() {
+    let (_dir, board) = temp_board("terminal");
+    board.join_member(&join("alice", "Alice")).unwrap();
+    board.join_member(&join("bob", "Bob")).unwrap();
+
+    let t1 = board.task_create("alice", &task("Finish me")).unwrap();
+    board
+        .task_update("alice", &t1.id, 1, &TaskPatch { owner: Some(Some("alice".to_string())), status: Some(TaskStatus::InProgress), ..Default::default() })
+        .unwrap();
+    let done = board
+        .task_update("alice", &t1.id, 2, &TaskPatch { status: Some(TaskStatus::Done), result: Some(Some("ok".to_string())), ..Default::default() })
+        .unwrap();
+    assert_eq!(done.rev, 3);
+    assert_eq!(done.status, TaskStatus::Done);
+
+    // Normal actors cannot edit, reopen, re-own, or add notes to a done task.
+    let before = board.snapshot().unwrap();
+    let locked_patches = [
+        TaskPatch { title: Some("edited".to_string()), ..Default::default() },
+        TaskPatch { description: Some("edited".to_string()), ..Default::default() },
+        TaskPatch { status: Some(TaskStatus::InProgress), ..Default::default() },
+        TaskPatch { status: Some(TaskStatus::Cancelled), ..Default::default() },
+        TaskPatch { status: Some(TaskStatus::Todo), ..Default::default() },
+        TaskPatch { owner: Some(None), ..Default::default() },
+        TaskPatch { note: Some("late note".to_string()), ..Default::default() },
+        TaskPatch { result: Some(None), ..Default::default() },
+    ];
+    for (i, patch) in locked_patches.iter().enumerate() {
+        for actor in ["alice", "bob"] {
+            let err = board.task_update(actor, &t1.id, 3, patch).unwrap_err();
+            assert!(matches!(err, TeamError::Invalid(_)), "case {i} by {actor}: {err:?}");
+        }
+    }
+    assert_eq!(board.snapshot().unwrap(), before, "rejected terminal updates append nothing");
+
+    // Adding a comment to a terminal task is still allowed.
+    let commented = board.task_comment("bob", &t1.id, "fyi").unwrap();
+    assert_eq!(commented.comments.len(), 1);
+    assert_eq!(commented.rev, 3);
+
+    // Revision conflicts still take priority over the terminal lock.
+    match board.task_update("alice", &t1.id, 2, &TaskPatch { status: Some(TaskStatus::Todo), ..Default::default() }).unwrap_err() {
+        TeamError::RevConflict { current_rev, .. } => assert_eq!(current_rev, 3),
+        other => panic!("expected RevConflict, got {other:?}"),
+    }
+
+    // `user` may edit fields on a terminal task without changing its status.
+    let edited = board.task_update(USER_MEMBER, &t1.id, 3, &TaskPatch { result: Some(Some("verified".to_string())), ..Default::default() }).unwrap();
+    assert_eq!(edited.rev, 4);
+    assert_eq!(edited.status, TaskStatus::Done);
+    assert_eq!(edited.result.as_deref(), Some("verified"));
+    assert_eq!(edited.owner.as_deref(), Some("alice"));
+
+    // `user` cannot move one terminal state directly to another non-reopen state.
+    for status in [TaskStatus::Cancelled, TaskStatus::Review, TaskStatus::Blocked] {
+        let err = board.task_update(USER_MEMBER, &t1.id, 4, &TaskPatch { status: Some(status), ..Default::default() }).unwrap_err();
+        assert!(matches!(err, TeamError::Invalid(_)), "{status}: {err:?}");
+    }
+
+    // `user` reopens explicitly to todo/in_progress; normal actors can work again.
+    let reopened = board.task_update(USER_MEMBER, &t1.id, 4, &TaskPatch { status: Some(TaskStatus::Todo), ..Default::default() }).unwrap();
+    assert_eq!(reopened.rev, 5);
+    assert_eq!(reopened.status, TaskStatus::Todo);
+    let in_progress = board
+        .task_update("alice", &t1.id, 5, &TaskPatch { status: Some(TaskStatus::InProgress), note: Some("reopened".to_string()), ..Default::default() })
+        .unwrap();
+    assert_eq!(in_progress.rev, 6);
+    assert_eq!(in_progress.status, TaskStatus::InProgress);
+    assert_eq!(in_progress.comments.len(), 2);
+
+    // Cancelled is terminal too: normal actors are locked out, `user` can reopen.
+    let t2 = board.task_create("alice", &task("Cancel me")).unwrap();
+    let cancelled = board.task_update("alice", &t2.id, 1, &TaskPatch { status: Some(TaskStatus::Cancelled), ..Default::default() }).unwrap();
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    assert_eq!(cancelled.rev, 2);
+    let before_cancel = board.snapshot().unwrap();
+    for patch in [
+        TaskPatch { status: Some(TaskStatus::Todo), ..Default::default() },
+        TaskPatch { status: Some(TaskStatus::InProgress), ..Default::default() },
+        TaskPatch { title: Some("back".to_string()), ..Default::default() },
+        TaskPatch { owner: Some(Some("alice".to_string())), ..Default::default() },
+    ] {
+        let err = board.task_update("alice", &t2.id, 2, &patch).unwrap_err();
+        assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    }
+    assert_eq!(board.snapshot().unwrap(), before_cancel);
+
+    // Even `user` cannot jump cancelled -> done directly (only reopen targets).
+    let err = board.task_update(USER_MEMBER, &t2.id, 2, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    let reopened_cancelled = board.task_update(USER_MEMBER, &t2.id, 2, &TaskPatch { status: Some(TaskStatus::InProgress), ..Default::default() }).unwrap();
+    assert_eq!(reopened_cancelled.status, TaskStatus::InProgress);
+    assert_eq!(reopened_cancelled.rev, 3);
+
+    // Re-completing after reopen runs the completion checks again (owner required).
+    let err = board.task_update(USER_MEMBER, &t2.id, 3, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap_err();
+    assert!(matches!(err, TeamError::Invalid(_)), "{err:?}");
+    board.task_update("alice", &t2.id, 3, &TaskPatch { owner: Some(Some("alice".to_string())), ..Default::default() }).unwrap();
+    let redone = board.task_update("alice", &t2.id, 4, &TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+    assert_eq!(redone.status, TaskStatus::Done);
+    assert_eq!(redone.rev, 5);
 }

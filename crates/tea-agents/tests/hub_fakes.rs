@@ -574,6 +574,11 @@ fn hub_warns_by_default_on_shared_workspace_conflict_and_pauses_when_opted_in() 
         let b_agent = snap.agents.iter().find(|x| x.key == b.key).unwrap();
         assert!(b_agent.paused, "{b_agent:?}");
         assert!(b_agent.conflict_note.as_deref().unwrap_or("").contains("src/shared.rs"));
+        assert_eq!(b_agent.pause_reason, Some(PauseReason::Conflict { path: "src/shared.rs".into(), other: a.key.clone() }));
+        let bus = tea_bus::Bus::discover(&ws, &paths.tea_home);
+        let b_peer = bus.peer(&b.key).expect("paused agent published to bus");
+        assert_eq!(b_peer.status, tea_bus::PeerStatus::Paused);
+        assert!(b_peer.online, "paused is a reporting peer, not offline");
         let err = hub.send(&b.key, "continue", false).unwrap_err();
         assert!(err.contains("paused") && err.contains("src/shared.rs"), "{err}");
         let ok = hub.send(&a.key, "second step", false).unwrap();
@@ -581,7 +586,12 @@ fn hub_warns_by_default_on_shared_workspace_conflict_and_pauses_when_opted_in() 
         let msg = hub.resume_agent(&b.key).unwrap();
         assert!(msg.contains("Resumed"), "{msg}");
         let snap2 = hub.refresh();
-        assert!(!snap2.agents.iter().find(|x| x.key == b.key).unwrap().paused);
+        let b_agent2 = snap2.agents.iter().find(|x| x.key == b.key).unwrap();
+        assert!(!b_agent2.paused);
+        assert_eq!(b_agent2.pause_reason, None);
+        let b_peer_resumed = bus.peer(&b.key).unwrap();
+        assert_eq!(b_peer_resumed.status, tea_bus::PeerStatus::from(b_agent2.canonical_state()));
+        assert_ne!(b_peer_resumed.status, tea_bus::PeerStatus::Paused);
         assert_eq!(hub.send(&b.key, "guided step", false).unwrap().key, b.key);
 
         // A new later writer C takes over the pause; B is resumed automatically.
@@ -605,6 +615,8 @@ fn hub_warns_by_default_on_shared_workspace_conflict_and_pauses_when_opted_in() 
         assert!(conflict3.agents.contains(&b.key) && conflict3.agents.contains(&c.key), "{conflict3:?}");
         assert!(snap3.agents.iter().find(|x| x.key == c.key).unwrap().paused, "C paused");
         assert!(!snap3.agents.iter().find(|x| x.key == b.key).unwrap().paused, "B resumed when no longer the later writer");
+        assert_eq!(bus.peer(&c.key).map(|p| p.status), Some(tea_bus::PeerStatus::Paused), "C publishes Paused on the bus");
+        assert_ne!(bus.peer(&b.key).map(|p| p.status), Some(tea_bus::PeerStatus::Paused), "B no longer publishes Paused");
     }
 
     std::env::remove_var("TEA_AGENT_CONFLICT_POLICY");
@@ -988,4 +1000,83 @@ fn acp_fake_receives_injected_mcp_servers_in_session_new() {
     std::env::remove_var("TEA_ACP_BIN_GEMINI");
     std::env::remove_var("TEA_FAKE_ACP_MCP_CAPTURE");
     std::env::remove_var("TEA_BRIDGE_BIN");
+}
+
+#[test]
+fn capture_proxy_env_routes_claude_and_codex_children() {
+    let _guard = lock();
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let _restore = Restore(
+        [
+            "TEA_CAPTURE_CLAUDE_BASE_URL",
+            "TEA_CAPTURE_CODEX_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+            "TEA_FAKE_CLAUDE_DIR",
+            "TEA_FAKE_CLAUDE_ENV_FILE",
+            "TEA_FAKE_CODEX_DIR",
+            "TEA_FAKE_CODEX_ARGV_FILE",
+        ]
+        .iter()
+        .map(|k| (*k, std::env::var_os(k)))
+        .collect(),
+    );
+
+    let (root, ws) = tmp("capture");
+    let paths = AgentPaths::for_root(&root).with_bins(Some(fake_claude()), Some(fake_codex()));
+    let claude_dir = paths.claude_home.clone();
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::env::set_var("TEA_FAKE_CLAUDE_DIR", &claude_dir);
+    let claude_env_file = root.join("claude-env.json");
+    std::env::set_var("TEA_FAKE_CLAUDE_ENV_FILE", &claude_env_file);
+    let adapter = tea_agents::claude::ClaudeAdapter::new(paths.clone());
+
+    // Claude: capture off -> inherited ANTHROPIC_BASE_URL passes through, autoupdater stays off.
+    std::env::remove_var("TEA_CAPTURE_CLAUDE_BASE_URL");
+    std::env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:1/inherited");
+    adapter.list_live().expect("fake claude list");
+    let rec: serde_json::Value = serde_json::from_slice(&std::fs::read(&claude_env_file).unwrap()).unwrap();
+    assert_eq!(rec["anthropic_base_url"], "http://127.0.0.1:1/inherited", "{rec}");
+    assert_eq!(rec["disable_autoupdater"], "1", "{rec}");
+
+    // Claude: capture on -> ANTHROPIC_BASE_URL overridden with the proxy URL.
+    std::env::set_var("TEA_CAPTURE_CLAUDE_BASE_URL", "http://127.0.0.1:9999/a/claude");
+    adapter.list_live().expect("fake claude list with capture");
+    let rec: serde_json::Value = serde_json::from_slice(&std::fs::read(&claude_env_file).unwrap()).unwrap();
+    assert_eq!(rec["anthropic_base_url"], "http://127.0.0.1:9999/a/claude", "{rec}");
+    assert_eq!(rec["disable_autoupdater"], "1", "{rec}");
+
+    // Codex: config.toml selects the active provider; the isolated spawn gets the -c
+    // override and still receives its CODEX_HOME env.
+    let codex_dir = paths.codex_home.clone();
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(codex_dir.join("config.toml"), "model_provider = \"custom\"\n\n[model_providers.custom]\nbase_url = \"https://example.invalid/v1\"\n")
+        .unwrap();
+    let argv_file = root.join("codex-argv.json");
+    std::env::set_var("TEA_FAKE_CODEX_DIR", &codex_dir);
+    std::env::set_var("TEA_FAKE_CODEX_ARGV_FILE", &argv_file);
+    let isolated = paths.tea_home.join("codex-home");
+
+    std::env::set_var("TEA_CAPTURE_CODEX_BASE_URL", "http://127.0.0.1:9999/a/codex");
+    let rt = tea_agents::codex::CodexRuntime::spawn_isolated(&paths, Some(&ws)).expect("isolated fake app-server with capture");
+    let rec: serde_json::Value = serde_json::from_slice(&std::fs::read(&argv_file).unwrap()).unwrap();
+    assert_eq!(rec["args"], json!(["-c", "model_providers.custom.base_url=\"http://127.0.0.1:9999/a/codex\"", "app-server"]), "{rec}");
+    assert_eq!(rec["codex_home"].as_str(), Some(isolated.to_string_lossy().as_ref()), "CODEX_HOME env preserved for isolated home: {rec}");
+    drop(rt);
+
+    std::env::remove_var("TEA_CAPTURE_CODEX_BASE_URL");
+    let rt = tea_agents::codex::CodexRuntime::spawn_isolated(&paths, Some(&ws)).expect("isolated fake app-server without capture");
+    let rec: serde_json::Value = serde_json::from_slice(&std::fs::read(&argv_file).unwrap()).unwrap();
+    assert_eq!(rec["args"], json!(["app-server"]), "{rec}");
+    assert_eq!(rec["codex_home"].as_str(), Some(isolated.to_string_lossy().as_ref()), "{rec}");
+    drop(rt);
 }

@@ -8,6 +8,7 @@ pub mod injection;
 pub mod kernel;
 pub mod planner;
 pub mod subagent;
+pub mod trace;
 pub mod verifier;
 
 pub use approval::{ApprovalDecision, ApprovalHandler, ApprovalRequest, AutoApprover, GrantSink};

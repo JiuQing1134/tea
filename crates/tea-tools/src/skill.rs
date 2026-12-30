@@ -109,9 +109,7 @@ async fn gate_skill_first_use(ctx: &ToolCtx, call_id: &str, name: &str, path: &s
             Some(blocked_skill(ctx, call_id, name, message))
         }
         Err(e) => {
-            let message = format!(
-                "审计未完成（{e}）；按默认阻止处理。可选项：允许本次 / 信任并记录 / 取消。（命令行：te audit trust skill {name}）"
-            );
+            let message = format!("审计未完成（{e}）；按默认阻止处理。可选项：允许本次 / 信任并记录 / 取消。（命令行：te audit trust skill {name}）");
             Some(blocked_skill(ctx, call_id, name, message))
         }
     }
@@ -369,7 +367,8 @@ mod tests {
         }
     }
 
-    const BLOCKED_STUB: &str = r#"{"blocked":true,"from_cache":false,"verdict":"malicious","summary":"bad","message":"audit blocked by stub","kind":"skill","id":"evil"}"#;
+    const BLOCKED_STUB: &str =
+        r#"{"blocked":true,"from_cache":false,"verdict":"malicious","summary":"bad","message":"audit blocked by stub","kind":"skill","id":"evil"}"#;
     const ALLOWED_STUB: &str = r#"{"blocked":false,"from_cache":false,"verdict":"safe","summary":"ok","model":"stub","kind":"skill","id":"x"}"#;
 
     #[tokio::test]
@@ -487,8 +486,13 @@ mod tests {
 
     #[tokio::test]
     async fn loads_skill_body_and_rejects_unknown() {
+        // `TEA_CONFIG_DIR` is process-global: serialize with the audit tests
+        // that point it at stub plugin homes (an active audit plugin would
+        // otherwise gate this skill mid-test).
+        let _lock = ENV_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("tea_skill_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let _env = EnvGuard::set("TEA_CONFIG_DIR", &dir.join("config"));
         let sd = dir.join(".tea/skills/demo");
         std::fs::create_dir_all(&sd).unwrap();
         std::fs::write(sd.join("SKILL.md"), "---\nname: demo\ndescription: demo skill\n---\n# Demo\nDo the thing.\n").unwrap();

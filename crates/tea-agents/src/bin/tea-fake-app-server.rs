@@ -288,6 +288,14 @@ fn start_turn<W: Write>(p: &mut Proc, out: &mut W, thread_id: &str, turn_id: Str
 }
 
 fn main() {
+    if let Ok(path) = std::env::var("TEA_FAKE_CODEX_ARGV_FILE") {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let record = json!({
+            "args": args,
+            "codex_home": std::env::var("CODEX_HOME").ok(),
+        });
+        let _ = std::fs::write(path, serde_json::to_vec(&record).unwrap_or_default());
+    }
     let dir = std::env::var("TEA_FAKE_CODEX_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir().join("tea-fake-codex"));
     let _ = std::fs::create_dir_all(&dir);
     let mut p = Proc::new(dir);

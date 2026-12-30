@@ -1198,16 +1198,24 @@ mod tests {
         // Legacy-only session.
         let legacy_only = legacy_root.join("ses_legacy");
         write_events(&legacy_only, &[r#"{"seq":1,"type":"message/user","data":{"content":"legacy"}}"#]);
+        // Agent Trace files live inside the session directory and must be
+        // deleted together with the chat record (no orphan trace left behind).
+        std::fs::write(new_root.join("ses_keep/trace.jsonl"), "{\"seq\":1}\n").unwrap();
+        std::fs::write(new_root.join("ses_del/trace.jsonl"), "{\"seq\":1}\n").unwrap();
+        std::fs::write(legacy_only.join("trace.jsonl"), "{\"seq\":1}\n").unwrap();
 
         let deleted = delete_session_in(&new_root, &legacy_root, "ses_del").unwrap();
         assert_eq!(deleted, new_root.join("ses_del"));
         assert!(!new_root.join("ses_del").exists(), "session dir must be removed recursively");
+        assert!(!new_root.join("ses_del/trace.jsonl").exists(), "trace file is deleted with the session");
         assert!(!stale.exists(), "legacy duplicate must be removed too");
         assert!(new_root.join("ses_keep/events.jsonl").is_file(), "other sessions must stay intact");
+        assert!(new_root.join("ses_keep/trace.jsonl").is_file(), "other sessions keep their trace");
 
         let deleted = delete_session_in(&new_root, &legacy_root, "ses_legacy").unwrap();
         assert_eq!(deleted, legacy_root.join("ses_legacy"));
         assert!(!legacy_only.exists(), "legacy-only session is deleted via fallback");
+        assert!(!legacy_only.join("trace.jsonl").exists(), "legacy session trace is deleted too");
         assert!(new_root.join("ses_keep/events.jsonl").is_file());
 
         // Deleting again reports the session as missing.

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tea_core::trace::{CallRole, TraceResponse, TraceSource, TraceTarget};
 use tea_core::{ApprovalDecision, ApprovalHandler, ApprovalRequest, DeltaHook, RunConfig, RunOutcome, Runner};
 use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
 use tea_orchestrator::{Orchestrator, OrchestratorConfig, OrchestratorEvent, TaskApprovalHandler};
@@ -236,30 +237,384 @@ fn truncate_artifact_content(content: String, max_bytes: usize) -> (String, bool
     (content[..cut].to_string(), true)
 }
 
-/// Pending approval entry: the channel that resolves the waiting handler plus
-/// the request metadata exposed by `get_state.pending_approvals`.
-struct PendingApprovalEntry {
-    tx: oneshot::Sender<ApprovalDecision>,
-    info: serde_json::Value,
+/// Kind of an interaction waiting for an RPC client response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingKind {
+    Approval,
+    Question,
+    Consent,
 }
 
-/// Pending user question entry: sender plus the `{id, question}` info exposed
-/// by `get_state.pending_questions`.
-struct PendingQuestionEntry {
-    tx: oneshot::Sender<QuestionAnswer>,
-    info: serde_json::Value,
+/// Lifecycle state of a pending interaction.
+///
+/// Every interaction is created [`PendingState::Pending`] and reaches exactly
+/// one terminal state:
+/// - [`PendingState::Resolved`]: the client answered it;
+/// - [`PendingState::Expired`]: its waiter timed out;
+/// - [`PendingState::Abandoned`]: it was never answered (dropped waiter,
+///   cancelled turn, EOF or shutdown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingState {
+    Pending,
+    Resolved,
+    Expired,
+    Abandoned,
 }
 
-/// Pending application-consent entry: sender plus the `{id, app}` info exposed
-/// by `get_state.pending_consents`.
-struct PendingConsentEntry {
-    tx: oneshot::Sender<ConsentDecision>,
-    info: serde_json::Value,
+impl PendingState {
+    /// Stable snake_case wire name (matches the serde representation).
+    pub fn key(self) -> &'static str {
+        match self {
+            PendingState::Pending => "pending",
+            PendingState::Resolved => "resolved",
+            PendingState::Expired => "expired",
+            PendingState::Abandoned => "abandoned",
+        }
+    }
 }
 
-type PendingApprovalMap = Arc<Mutex<HashMap<String, PendingApprovalEntry>>>;
-type PendingQuestionMap = Arc<Mutex<HashMap<String, PendingQuestionEntry>>>;
-type PendingConsentMap = Arc<Mutex<HashMap<String, PendingConsentEntry>>>;
+/// Session counts of pending interactions by state, exposed by
+/// `get_state.pending_state_counts`.
+///
+/// `pending` is the number of interactions currently awaiting an answer. The
+/// terminal counters are cumulative for the session and never reset; every
+/// interaction registered this session is counted in `pending` while live and
+/// later moves into exactly one terminal counter, so
+/// `created == pending + resolved + expired + abandoned`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PendingStateCounts {
+    pub pending: u64,
+    pub resolved: u64,
+    pub expired: u64,
+    pub abandoned: u64,
+}
+
+/// Sender half of the oneshot channel that wakes the waiting handler. The
+/// variant is the interaction's [`PendingKind`].
+enum PendingSender {
+    Approval(oneshot::Sender<ApprovalDecision>),
+    Question(oneshot::Sender<QuestionAnswer>),
+    Consent(oneshot::Sender<ConsentDecision>),
+}
+
+impl PendingSender {
+    fn kind(&self) -> PendingKind {
+        match self {
+            PendingSender::Approval(_) => PendingKind::Approval,
+            PendingSender::Question(_) => PendingKind::Question,
+            PendingSender::Consent(_) => PendingKind::Consent,
+        }
+    }
+}
+
+/// One registered interaction: its kind, the request metadata exposed by
+/// `get_state`, its lifecycle state and the channel that resolves the waiter.
+struct PendingInteraction {
+    id: String,
+    kind: PendingKind,
+    info: serde_json::Value,
+    state: PendingState,
+    tx: PendingSender,
+}
+
+impl PendingInteraction {
+    /// Main-turn interactions are cancelled with the main turn: main-session
+    /// approvals (`apr-*`), questions and consents. Orchestrated-task approvals
+    /// (`tapr-*`) belong to background tasks and are left untouched.
+    fn is_main_turn(&self) -> bool {
+        match self.kind {
+            PendingKind::Approval => self.id.starts_with("apr-"),
+            PendingKind::Question | PendingKind::Consent => true,
+        }
+    }
+
+    /// Wake the waiting handler with the fail-closed decision for its kind when
+    /// EOF / shutdown / turn cancel abandons a still-pending interaction.
+    fn notify_abandoned(self, feedback: &str) {
+        debug_assert_eq!(self.state, PendingState::Abandoned);
+        match self.tx {
+            PendingSender::Approval(tx) => {
+                let _ = tx.send(ApprovalDecision::Deny { feedback: Some(feedback.to_string()) });
+            }
+            PendingSender::Question(tx) => {
+                let _ = tx.send(QuestionAnswer::Cancelled);
+            }
+            PendingSender::Consent(tx) => {
+                let _ = tx.send(ConsentDecision::Deny);
+            }
+        }
+    }
+}
+
+/// Live (`Pending`) interactions keyed by their final id, plus the session
+/// counters for terminal transitions.
+struct PendingRegistryInner {
+    entries: HashMap<String, PendingInteraction>,
+    resolved: u64,
+    expired: u64,
+    abandoned: u64,
+}
+
+impl PendingRegistryInner {
+    /// `base_id`, or `base_id_1`, `base_id_2`, ... when the id is already live.
+    fn unique_id(&self, base_id: &str) -> String {
+        if !self.entries.contains_key(base_id) {
+            return base_id.to_string();
+        }
+        let mut n = 1u32;
+        loop {
+            let candidate = format!("{base_id}_{n}");
+            if !self.entries.contains_key(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Remove an interaction only while it is still `Pending` and of `kind`.
+    /// Unknown, wrong-kind and already-terminal ids return `None`, so a
+    /// duplicate or stale response can never resolve anything twice.
+    fn take_pending(&mut self, kind: PendingKind, id: &str) -> Option<PendingInteraction> {
+        let entry = self.entries.get(id)?;
+        if entry.kind != kind || entry.state != PendingState::Pending {
+            return None;
+        }
+        let entry = self.entries.remove(id).expect("entry checked above");
+        debug_assert_eq!(entry.id, id);
+        Some(entry)
+    }
+
+    /// Record one terminal transition for the state counters.
+    fn record(&mut self, state: PendingState) {
+        debug_assert!(state != PendingState::Pending, "only terminal transitions are recorded");
+        match state {
+            PendingState::Resolved => self.resolved += 1,
+            PendingState::Expired => self.expired += 1,
+            PendingState::Abandoned => self.abandoned += 1,
+            PendingState::Pending => {}
+        }
+    }
+}
+
+/// Snapshot of the registry for `get_state`.
+#[derive(Debug)]
+struct PendingSnapshot {
+    approvals: Vec<serde_json::Value>,
+    questions: Vec<serde_json::Value>,
+    consents: Vec<serde_json::Value>,
+    counts: PendingStateCounts,
+}
+
+fn sorted_infos(mut items: Vec<(String, serde_json::Value)>) -> Vec<serde_json::Value> {
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items.into_iter().map(|(_, info)| info).collect()
+}
+
+/// Single registry for every interaction waiting on an RPC client answer
+/// (policy approvals, user questions and Computer Use consents).
+///
+/// Every insert, answer, timeout, drain and drop-guard site goes through this
+/// type so the lifecycle state, the `get_state` snapshot and the per-state
+/// counters can never drift apart.
+struct PendingRegistry {
+    inner: Mutex<PendingRegistryInner>,
+}
+
+impl PendingRegistry {
+    fn new() -> Self {
+        Self { inner: Mutex::new(PendingRegistryInner { entries: HashMap::new(), resolved: 0, expired: 0, abandoned: 0 }) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingRegistryInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Register a new `Pending` interaction. The final id (`base_id`, or a
+    /// numeric suffix when it is already live) is allocated and passed to
+    /// `build_info` under the same lock, so the registry key, the request
+    /// metadata and the emitted request record always carry the same id.
+    fn register_unique(&self, base_id: &str, build_info: impl FnOnce(&str) -> serde_json::Value, tx: PendingSender) -> String {
+        let kind = tx.kind();
+        let mut inner = self.lock();
+        let id = inner.unique_id(base_id);
+        let info = build_info(&id);
+        inner.entries.insert(id.clone(), PendingInteraction { id: id.clone(), kind, info, state: PendingState::Pending, tx });
+        id
+    }
+
+    /// Answer a pending approval (`Pending` -> `Resolved`). Returns `false`
+    /// when the id is unknown, belongs to another kind, or is already terminal
+    /// (duplicate / stale response).
+    fn answer_approval(&self, id: &str, decision: ApprovalDecision) -> bool {
+        let mut inner = self.lock();
+        let Some(entry) = inner.take_pending(PendingKind::Approval, id) else {
+            return false;
+        };
+        let PendingSender::Approval(tx) = entry.tx else {
+            unreachable!("PendingKind::Approval entries hold an approval sender");
+        };
+        let state = if tx.send(decision).is_ok() { PendingState::Resolved } else { PendingState::Abandoned };
+        inner.record(state);
+        true
+    }
+
+    /// Answer a pending consent (`Pending` -> `Resolved`). Returns `false` when
+    /// the id is unknown, belongs to another kind, or is already terminal.
+    fn answer_consent(&self, id: &str, decision: ConsentDecision) -> bool {
+        let mut inner = self.lock();
+        let Some(entry) = inner.take_pending(PendingKind::Consent, id) else {
+            return false;
+        };
+        let PendingSender::Consent(tx) = entry.tx else {
+            unreachable!("PendingKind::Consent entries hold a consent sender");
+        };
+        let state = if tx.send(decision).is_ok() { PendingState::Resolved } else { PendingState::Abandoned };
+        inner.record(state);
+        true
+    }
+
+    /// Answer a pending question (`Pending` -> `Resolved`). An absent or
+    /// already-terminal id returns the answer back so the caller can use the
+    /// documented late-answer path.
+    fn answer_question(&self, id: &str, answer: QuestionAnswer) -> Result<(), QuestionAnswer> {
+        let mut inner = self.lock();
+        let Some(entry) = inner.take_pending(PendingKind::Question, id) else {
+            return Err(answer);
+        };
+        let PendingSender::Question(tx) = entry.tx else {
+            unreachable!("PendingKind::Question entries hold a question sender");
+        };
+        match tx.send(answer) {
+            Ok(()) => {
+                inner.record(PendingState::Resolved);
+                Ok(())
+            }
+            Err(answer) => {
+                inner.record(PendingState::Abandoned);
+                Err(answer)
+            }
+        }
+    }
+
+    /// The waiter timed out: remove the still-pending entry and record
+    /// `Expired` (dropping the sender, so a late response is rejected).
+    fn expire(&self, kind: PendingKind, id: &str) -> bool {
+        self.terminate_dropping(kind, id, PendingState::Expired)
+    }
+
+    /// The waiter was dropped, the turn was cancelled, or the session ended:
+    /// remove the still-pending entry and record `Abandoned`.
+    fn abandon(&self, kind: PendingKind, id: &str) -> bool {
+        self.terminate_dropping(kind, id, PendingState::Abandoned)
+    }
+
+    fn terminate_dropping(&self, kind: PendingKind, id: &str, terminal: PendingState) -> bool {
+        debug_assert!(matches!(terminal, PendingState::Expired | PendingState::Abandoned));
+        let mut inner = self.lock();
+        let Some(mut entry) = inner.take_pending(kind, id) else {
+            return false;
+        };
+        entry.state = terminal;
+        drop(entry);
+        inner.record(terminal);
+        true
+    }
+
+    /// Abandon every pending interaction (EOF / shutdown), waking each waiter
+    /// with the fail-closed decision for its kind. Returns how many were
+    /// abandoned.
+    fn abandon_all(&self, feedback: &str) -> usize {
+        self.abandon_where(feedback, |_| true)
+    }
+
+    /// Abandon only the interactions owned by the main turn (`apr-*` approvals,
+    /// questions and consents); orchestrated-task approvals (`tapr-*`) stay.
+    fn abandon_main_turn(&self, feedback: &str) -> usize {
+        self.abandon_where(feedback, PendingInteraction::is_main_turn)
+    }
+
+    fn abandon_where(&self, feedback: &str, predicate: impl Fn(&PendingInteraction) -> bool) -> usize {
+        let mut inner = self.lock();
+        let ids: Vec<String> =
+            inner.entries.values().filter(|entry| entry.state == PendingState::Pending && predicate(entry)).map(|entry| entry.id.clone()).collect();
+        let mut abandoned = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(mut entry) = inner.entries.remove(&id) {
+                entry.state = PendingState::Abandoned;
+                abandoned.push(entry);
+            }
+        }
+        let count = abandoned.len();
+        inner.abandoned += count as u64;
+        drop(inner);
+        for entry in abandoned {
+            entry.notify_abandoned(feedback);
+        }
+        count
+    }
+
+    /// Snapshot for `get_state`: the currently `Pending` entries per kind (each
+    /// tagged with `"state": "pending"`) plus the session state counts.
+    fn snapshot(&self) -> PendingSnapshot {
+        let inner = self.lock();
+        let mut approvals: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut questions: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut consents: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut pending = 0u64;
+        for entry in inner.entries.values() {
+            if entry.state != PendingState::Pending {
+                continue;
+            }
+            pending += 1;
+            let mut info = entry.info.clone();
+            if let Some(obj) = info.as_object_mut() {
+                obj.insert("state".to_string(), serde_json::Value::String(entry.state.key().to_string()));
+            }
+            match entry.kind {
+                PendingKind::Approval => approvals.push((entry.id.clone(), info)),
+                PendingKind::Question => questions.push((entry.id.clone(), info)),
+                PendingKind::Consent => consents.push((entry.id.clone(), info)),
+            }
+        }
+        PendingSnapshot {
+            approvals: sorted_infos(approvals),
+            questions: sorted_infos(questions),
+            consents: sorted_infos(consents),
+            counts: PendingStateCounts { pending, resolved: inner.resolved, expired: inner.expired, abandoned: inner.abandoned },
+        }
+    }
+}
+
+/// Marks a still-pending interaction `Abandoned` when a waiter future is
+/// dropped before an answer arrives (turn cancelled, waiter timeout, task
+/// abort), so no stale interaction stays visible in `get_state`.
+struct PendingGuard<'a> {
+    pending: &'a PendingRegistry,
+    kind: PendingKind,
+    id: Option<String>,
+}
+
+impl<'a> PendingGuard<'a> {
+    fn new(pending: &'a PendingRegistry, kind: PendingKind, id: String) -> Self {
+        Self { pending, kind, id: Some(id) }
+    }
+
+    /// Disarm after the interaction already reached a terminal state.
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.pending.abandon(self.kind, &id);
+        }
+    }
+}
 
 /// Metadata for `get_state.pending_approvals` for one request.
 fn approval_info(id: &str, task_id: Option<&str>, req: &ApprovalRequest) -> serde_json::Value {
@@ -281,37 +636,18 @@ fn approval_info(id: &str, task_id: Option<&str>, req: &ApprovalRequest) -> serd
 /// or client disconnect).
 struct RpcApprovalHandler {
     out_tx: mpsc::UnboundedSender<RpcOut>,
-    pending: PendingApprovalMap,
+    pending: Arc<PendingRegistry>,
     next_id: Arc<AtomicU64>,
-}
-
-/// Removes the pending approval entry (sender and `get_state` info) when an
-/// `approve` future is dropped before a decision arrives (turn cancelled, EOF,
-/// task abort), so no stale interaction remains visible.
-struct PendingApprovalGuard<'a> {
-    pending: &'a PendingApprovalMap,
-    id: Option<String>,
-}
-
-impl Drop for PendingApprovalGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&id);
-            }
-        }
-    }
 }
 
 #[async_trait::async_trait]
 impl ApprovalHandler for RpcApprovalHandler {
     async fn approve(&self, req: ApprovalRequest) -> ApprovalDecision {
         let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let id = format!("apr-{n}");
+        let base_id = format!("apr-{n}");
         let (tx, rx) = oneshot::channel();
-        let info = approval_info(&id, None, &req);
-        self.pending.lock().unwrap().insert(id.clone(), PendingApprovalEntry { tx, info });
-        let mut guard = PendingApprovalGuard { pending: &self.pending, id: Some(id.clone()) };
+        let id = self.pending.register_unique(&base_id, |id| approval_info(id, None, &req), PendingSender::Approval(tx));
+        let mut guard = PendingGuard::new(&self.pending, PendingKind::Approval, id.clone());
         let out = RpcOut::ApprovalRequest {
             id: id.clone(),
             call_id: req.call_id,
@@ -326,26 +662,26 @@ impl ApprovalHandler for RpcApprovalHandler {
             task_id: None,
         };
         if self.out_tx.send(out).is_err() {
-            guard.id = None;
-            self.pending.lock().unwrap().remove(&id);
+            guard.disarm();
+            self.pending.abandon(PendingKind::Approval, &id);
             return ApprovalDecision::Deny { feedback: Some("client disconnected".into()) };
         }
         match tokio::time::timeout(Duration::from_secs(300), rx).await {
             Ok(Ok(dec)) => {
-                // The responder already removed the entry; never touch a newer
-                // entry that might share the id.
-                guard.id = None;
+                // The responder already resolved the entry.
+                guard.disarm();
                 dec
             }
             Ok(Err(_)) => {
-                // The sender was dropped (cancel / EOF / shutdown); entry gone.
-                guard.id = None;
+                // The sender was dropped (EOF / shutdown / cancel abandoned the
+                // entry); the entry is already terminal.
+                guard.disarm();
                 ApprovalDecision::Deny { feedback: Some("approval timed out or client disconnected (fail-closed)".into()) }
             }
             Err(_) => {
-                // Timed out waiting for the client: remove the entry explicitly.
-                guard.id = None;
-                self.pending.lock().unwrap().remove(&id);
+                // Timed out waiting for the client: record the entry Expired.
+                guard.disarm();
+                self.pending.expire(PendingKind::Approval, &id);
                 ApprovalDecision::Deny { feedback: Some("approval timed out or client disconnected (fail-closed)".into()) }
             }
         }
@@ -358,56 +694,20 @@ impl ApprovalHandler for RpcApprovalHandler {
 /// disconnected client or a closed channel all yield [`ConsentDecision::Deny`].
 struct RpcConsentHandler {
     out_tx: mpsc::UnboundedSender<RpcOut>,
-    pending: PendingConsentMap,
-}
-
-/// Removes the pending entry when a `request_consent` future is dropped before
-/// an answer arrives (turn cancelled), so a late response cannot leave a stale
-/// sender behind.
-struct PendingConsentGuard<'a> {
-    pending: &'a PendingConsentMap,
-    id: Option<String>,
-}
-
-impl Drop for PendingConsentGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&id);
-            }
-        }
-    }
+    pending: Arc<PendingRegistry>,
 }
 
 #[async_trait::async_trait]
 impl ConsentHandler for RpcConsentHandler {
     async fn request_consent(&self, request: ConsentRequest) -> ConsentDecision {
         // Keep the request id (`consent_<tool call id>`); if a request with the
-        // same id is already pending, append a numeric suffix so both waiters
-        // can be resolved independently.
-        let id = {
-            let pending = self.pending.lock().unwrap();
-            if pending.contains_key(&request.id) {
-                let base = request.id.clone();
-                let mut n = 1u32;
-                loop {
-                    let cand = format!("{base}_{n}");
-                    if !pending.contains_key(&cand) {
-                        break cand;
-                    }
-                    n += 1;
-                }
-            } else {
-                request.id.clone()
-            }
-        };
+        // same id is already pending, the registry appends a numeric suffix so
+        // both waiters can be resolved independently. The registry key, the
+        // `get_state` info and the emitted `consent_request` record all carry
+        // the same final id.
         let (tx, rx) = oneshot::channel();
-        let info = serde_json::json!({
-            "id": &id,
-            "app": &request.app_name,
-        });
-        self.pending.lock().unwrap().insert(id.clone(), PendingConsentEntry { tx, info });
-        let mut guard = PendingConsentGuard { pending: &self.pending, id: Some(id.clone()) };
+        let id = self.pending.register_unique(&request.id, |id| serde_json::json!({"id": id, "app": &request.app_name}), PendingSender::Consent(tx));
+        let mut guard = PendingGuard::new(&self.pending, PendingKind::Consent, id.clone());
         let data = serde_json::json!({
             "request_id": &id,
             "app_id": request.app_id,
@@ -416,18 +716,18 @@ impl ConsentHandler for RpcConsentHandler {
             "reason": request.reason,
         });
         if self.out_tx.send(RpcOut::ok(None, "consent_request", Some(data))).is_err() {
-            guard.id = None;
-            self.pending.lock().unwrap().remove(&id);
+            guard.disarm();
+            self.pending.abandon(PendingKind::Consent, &id);
             return ConsentDecision::Deny;
         }
         match rx.await {
             Ok(decision) => {
-                guard.id = None;
+                guard.disarm();
                 decision
             }
             // The sender was dropped (shutdown / cancelled turn): fail closed.
             Err(_) => {
-                guard.id = None;
+                guard.disarm();
                 ConsentDecision::Deny
             }
         }
@@ -451,68 +751,34 @@ fn consent_decision_from_str(decision: &str) -> ConsentDecision {
 /// in `late` and drained by the kernel on the next model step.
 struct RpcQuestionHandler {
     out_tx: mpsc::UnboundedSender<RpcOut>,
-    pending: PendingQuestionMap,
+    pending: Arc<PendingRegistry>,
     late: Arc<Mutex<Vec<(String, QuestionAnswer)>>>,
-}
-
-/// Removes the pending entry when an `ask` future is dropped before an answer
-/// arrives (timed timeout), so a later response lands in `late`.
-struct PendingQuestionGuard<'a> {
-    pending: &'a PendingQuestionMap,
-    id: Option<String>,
-}
-
-impl Drop for PendingQuestionGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&id);
-            }
-        }
-    }
 }
 
 #[async_trait::async_trait]
 impl QuestionHandler for RpcQuestionHandler {
     async fn ask(&self, mut request: QuestionRequest) -> QuestionAnswer {
         // Keep the request id (derived from the tool call id) unless it is
-        // already pending, in which case append a numeric suffix.
-        {
-            let pending = self.pending.lock().unwrap();
-            if pending.contains_key(&request.id) {
-                let base = request.id.clone();
-                let mut n = 1u32;
-                loop {
-                    let cand = format!("{base}_{n}");
-                    if !pending.contains_key(&cand) {
-                        request.id = cand;
-                        break;
-                    }
-                    n += 1;
-                }
-            }
-        }
-        let id = request.id.clone();
+        // already pending, in which case the registry appends a numeric suffix.
+        // The registry key, the `get_state` info and the emitted
+        // `user_question_request` record all carry the same final id.
         let (tx, rx) = oneshot::channel();
-        let info = serde_json::json!({
-            "id": &id,
-            "question": &request.question,
-        });
-        self.pending.lock().unwrap().insert(id.clone(), PendingQuestionEntry { tx, info });
-        let mut guard = PendingQuestionGuard { pending: &self.pending, id: Some(id.clone()) };
+        let id = self.pending.register_unique(&request.id, |id| serde_json::json!({"id": id, "question": &request.question}), PendingSender::Question(tx));
+        request.id = id.clone();
+        let mut guard = PendingGuard::new(&self.pending, PendingKind::Question, id.clone());
         let data = serde_json::to_value(&request).unwrap_or(serde_json::Value::Null);
         if self.out_tx.send(RpcOut::ok(None, "user_question_request", Some(data))).is_err() {
-            guard.id = None;
-            self.pending.lock().unwrap().remove(&id);
+            guard.disarm();
+            self.pending.abandon(PendingKind::Question, &id);
             return QuestionAnswer::Cancelled;
         }
         match rx.await {
             Ok(answer) => {
-                guard.id = None;
+                guard.disarm();
                 answer
             }
             Err(_) => {
-                guard.id = None;
+                guard.disarm();
                 QuestionAnswer::Cancelled
             }
         }
@@ -524,7 +790,7 @@ impl QuestionHandler for RpcQuestionHandler {
 }
 
 fn deliver_question_answer(
-    pending: &PendingQuestionMap,
+    pending: &PendingRegistry,
     late: &Arc<Mutex<Vec<(String, QuestionAnswer)>>>,
     out_tx: &mpsc::UnboundedSender<RpcOut>,
     req_id: Option<String>,
@@ -532,22 +798,26 @@ fn deliver_question_answer(
     command: &str,
     answer: QuestionAnswer,
 ) {
-    let sender = pending.lock().unwrap().remove(qid).map(|entry| entry.tx).filter(|tx| !tx.is_closed());
-    if let Some(tx) = sender {
-        let _ = tx.send(answer);
-        let _ = out_tx.send(RpcOut::ok(req_id, command, Some(serde_json::json!({"accepted": true, "id": qid, "pending": false}))));
-    } else {
-        late.lock().unwrap().push((qid.to_string(), answer));
-        let _ = out_tx.send(RpcOut::ok(req_id, command, Some(serde_json::json!({"accepted": true, "id": qid, "late": true}))));
+    match pending.answer_question(qid, answer) {
+        Ok(()) => {
+            let _ = out_tx.send(RpcOut::ok(req_id, command, Some(serde_json::json!({"accepted": true, "id": qid, "pending": false}))));
+        }
+        Err(answer) => {
+            // No live waiter: the entry is absent or already terminal (e.g. the
+            // tool's timed timeout dropped it). Keep the answer for the kernel's
+            // next model step, as before.
+            late.lock().unwrap().push((qid.to_string(), answer));
+            let _ = out_tx.send(RpcOut::ok(req_id, command, Some(serde_json::json!({"accepted": true, "id": qid, "late": true}))));
+        }
     }
 }
 
 /// JSONL RPC server over an async reader/writer pair (stdio in the CLI).
-/// Bridges orchestrated-task approvals to the same pending map / request
+/// Bridges orchestrated-task approvals to the same pending registry / request
 /// stream as main-session approvals (ids prefixed `tapr-`, `task_id` set).
 struct RpcTaskApprovalHandler {
     out_tx: mpsc::UnboundedSender<RpcOut>,
-    pending: PendingApprovalMap,
+    pending: Arc<PendingRegistry>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -555,11 +825,10 @@ struct RpcTaskApprovalHandler {
 impl TaskApprovalHandler for RpcTaskApprovalHandler {
     async fn approve_task(&self, task_id: &str, req: ApprovalRequest) -> ApprovalDecision {
         let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let id = format!("tapr-{n}");
+        let base_id = format!("tapr-{n}");
         let (tx, rx) = oneshot::channel();
-        let info = approval_info(&id, Some(task_id), &req);
-        self.pending.lock().unwrap().insert(id.clone(), PendingApprovalEntry { tx, info });
-        let mut guard = PendingApprovalGuard { pending: &self.pending, id: Some(id.clone()) };
+        let id = self.pending.register_unique(&base_id, |id| approval_info(id, Some(task_id), &req), PendingSender::Approval(tx));
+        let mut guard = PendingGuard::new(&self.pending, PendingKind::Approval, id.clone());
         let out = RpcOut::ApprovalRequest {
             id: id.clone(),
             call_id: req.call_id,
@@ -574,54 +843,29 @@ impl TaskApprovalHandler for RpcTaskApprovalHandler {
             task_id: Some(task_id.to_string()),
         };
         if self.out_tx.send(out).is_err() {
-            guard.id = None;
-            self.pending.lock().unwrap().remove(&id);
+            guard.disarm();
+            self.pending.abandon(PendingKind::Approval, &id);
             return ApprovalDecision::Deny { feedback: Some("client disconnected".into()) };
         }
         match tokio::time::timeout(Duration::from_secs(300), rx).await {
             Ok(Ok(dec)) => {
-                // The responder already removed the entry; never touch a newer
-                // entry that might share the id.
-                guard.id = None;
+                // The responder already resolved the entry.
+                guard.disarm();
                 dec
             }
             Ok(Err(_)) => {
-                // The sender was dropped (cancel / EOF / shutdown); entry gone.
-                guard.id = None;
+                // The sender was dropped (EOF / shutdown / cancel abandoned the
+                // entry); the entry is already terminal.
+                guard.disarm();
                 ApprovalDecision::Deny { feedback: Some("approval timed out or client disconnected (fail-closed)".into()) }
             }
             Err(_) => {
-                // Timed out waiting for the client: remove the entry explicitly.
-                guard.id = None;
-                self.pending.lock().unwrap().remove(&id);
+                // Timed out waiting for the client: record the entry Expired.
+                guard.disarm();
+                self.pending.expire(PendingKind::Approval, &id);
                 ApprovalDecision::Deny { feedback: Some("approval timed out or client disconnected (fail-closed)".into()) }
             }
         }
-    }
-}
-
-/// Drain pending approval waits, resolving each as a fail-closed Deny with
-/// `feedback` (dropping the sender would resolve them as Deny too).
-fn drain_pending_approvals(pending: &PendingApprovalMap, feedback: &str) {
-    let drained = std::mem::take(&mut *pending.lock().unwrap());
-    for entry in drained.into_values() {
-        let _ = entry.tx.send(ApprovalDecision::Deny { feedback: Some(feedback.to_string()) });
-    }
-}
-
-/// Drain pending consent waits, resolving each as fail-closed Deny.
-fn drain_pending_consents(pending: &PendingConsentMap) {
-    let drained = std::mem::take(&mut *pending.lock().unwrap());
-    for entry in drained.into_values() {
-        let _ = entry.tx.send(ConsentDecision::Deny);
-    }
-}
-
-/// Drain pending question waits, resolving each as Cancelled.
-fn drain_pending_questions(pending: &PendingQuestionMap) {
-    let drained = std::mem::take(&mut *pending.lock().unwrap());
-    for entry in drained.into_values() {
-        let _ = entry.tx.send(QuestionAnswer::Cancelled);
     }
 }
 
@@ -637,10 +881,8 @@ pub struct RpcServer {
     log: Arc<Mutex<EventLog>>,
     out_tx: mpsc::UnboundedSender<RpcOut>,
     out_rx: Mutex<Option<mpsc::UnboundedReceiver<RpcOut>>>,
-    pending_approvals: PendingApprovalMap,
-    /// Pending Computer Use app-consent prompts awaiting a `consent_response`.
-    pending_consents: PendingConsentMap,
-    pending_questions: PendingQuestionMap,
+    /// Unified pending-interaction registry (approvals, questions, consents).
+    pending: Arc<PendingRegistry>,
     late_answers: Arc<Mutex<Vec<(String, QuestionAnswer)>>>,
     orchestrator: Orchestrator,
     /// Resolved workspace layout convention (shared by the runner, the
@@ -685,8 +927,18 @@ fn cancel_side_question(side: &Arc<Mutex<SideState>>) {
     }
 }
 
+/// Answer text and reasoning accumulated from a side-question stream. Owned
+/// by the caller so the reply (even a partial, cancelled one) can be written to
+/// the session trace after the stream ends.
+#[derive(Debug, Default)]
+struct SideReply {
+    text: String,
+    reasoning: String,
+}
+
 /// Stream a side-question answer from `provider`, forwarding text/reasoning
-/// deltas as `side_question_delta` records and honouring `cancel`.
+/// deltas as `side_question_delta` records and honouring `cancel`. Streamed
+/// text and reasoning are appended to `reply`.
 ///
 /// Returns `Ok((answer, cancelled))` on completion or cancellation (with the
 /// partial answer streamed so far) and `Err(message)` on a provider error.
@@ -696,6 +948,7 @@ async fn stream_side_answer(
     req: ModelRequest,
     cancel: CancellationToken,
     out_tx: &mpsc::UnboundedSender<RpcOut>,
+    reply: &mut SideReply,
 ) -> Result<(String, bool), String> {
     // Race stream establishment with cancellation so cancel/reset/shutdown take
     // effect immediately even if the provider has not connected yet.
@@ -713,26 +966,26 @@ async fn stream_side_answer(
             return Err(format!("side question failed: {e}"));
         }
     };
-    let mut answer = String::new();
     loop {
         tokio::select! {
             biased;
             // Cancellation wins over a pending item: stop now and keep the
             // partial answer already streamed.
-            _ = cancel.cancelled() => return Ok((answer, true)),
+            _ = cancel.cancelled() => return Ok((reply.text.clone(), true)),
             item = stream.next() => match item {
-                None => return Ok((answer, false)),
+                None => return Ok((reply.text.clone(), false)),
                 Some(Ok(StreamEvent::TextDelta { text })) => {
-                    answer.push_str(&text);
+                    reply.text.push_str(&text);
                     let _ = out_tx.send(RpcOut::ok(None, "side_question_delta", Some(serde_json::json!({"kind": "text", "delta": text}))));
                 }
                 Some(Ok(StreamEvent::ReasoningDelta { text })) => {
+                    reply.reasoning.push_str(&text);
                     let _ = out_tx.send(RpcOut::ok(None, "side_question_delta", Some(serde_json::json!({"kind": "reasoning", "delta": text}))));
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     if cancel.is_cancelled() || tea_llm::is_cancelled_error(&e) {
-                        return Ok((answer, true));
+                        return Ok((reply.text.clone(), true));
                     }
                     return Err(format!("side question failed: {e}"));
                 }
@@ -905,6 +1158,11 @@ impl RpcServer {
             }
         }
         let artifacts = config.workspace.join(".tea/artifacts");
+        // Trace target for the verifier: the server's event log is fixed for
+        // the lifetime of this `RpcServer`, so the verifier records into the
+        // session that was active at startup. In-memory logs yield `None` and
+        // verifier calls are simply not traced.
+        let trace_target = log.lock().ok().and_then(|log| TraceTarget::from_event_log(&log));
         let mut ctx = ToolCtx::new(&config.workspace, &artifacts);
         ctx.verify_commands = config.verify_commands.clone();
         let policy = Arc::new(PolicyEngine::new(&config.workspace, config.policy_mode, config.policy_rules.clone()));
@@ -931,14 +1189,12 @@ impl RpcServer {
             _ => registry,
         };
         let (out_tx, out_rx) = mpsc::unbounded_channel::<RpcOut>();
-        let pending_approvals: PendingApprovalMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(PendingRegistry::new());
         let next_id = Arc::new(AtomicU64::new(0));
-        let approver = Arc::new(RpcApprovalHandler { out_tx: out_tx.clone(), pending: pending_approvals.clone(), next_id: next_id.clone() });
-        let pending_questions: PendingQuestionMap = Arc::new(Mutex::new(HashMap::new()));
+        let approver = Arc::new(RpcApprovalHandler { out_tx: out_tx.clone(), pending: pending.clone(), next_id: next_id.clone() });
         let late_answers: Arc<Mutex<Vec<(String, QuestionAnswer)>>> = Arc::new(Mutex::new(Vec::new()));
-        let questioner = Arc::new(RpcQuestionHandler { out_tx: out_tx.clone(), pending: pending_questions.clone(), late: late_answers.clone() });
-        let pending_consents: PendingConsentMap = Arc::new(Mutex::new(HashMap::new()));
-        let consent_handler = Arc::new(RpcConsentHandler { out_tx: out_tx.clone(), pending: pending_consents.clone() });
+        let questioner = Arc::new(RpcQuestionHandler { out_tx: out_tx.clone(), pending: pending.clone(), late: late_answers.clone() });
+        let consent_handler = Arc::new(RpcConsentHandler { out_tx: out_tx.clone(), pending: pending.clone() });
         let out_tx_delta = out_tx.clone();
         let delta_hook: DeltaHook = Arc::new(move |step, kind, delta| {
             let _ = out_tx_delta.send(RpcOut::StreamDelta { item_id: format!("step-{step}"), kind: kind.to_string(), delta: delta.to_string() });
@@ -951,7 +1207,12 @@ impl RpcServer {
             .with_consent(consent_handler.clone())
             .with_delta_hook(delta_hook);
         if let Some(vm) = &config.verifier_model {
-            runner = runner.with_verifier(Arc::new(tea_core::ProviderVerifier::new(provider.clone(), vm.clone())));
+            let verifier = tea_core::ProviderVerifier::new(provider.clone(), vm.clone());
+            let verifier = match trace_target {
+                Some(target) => verifier.with_trace(target),
+                None => verifier,
+            };
+            runner = runner.with_verifier(Arc::new(verifier));
         }
         if let Some(diag) = &config.diagnostics {
             runner = runner.with_diagnostics(diag.clone());
@@ -963,7 +1224,7 @@ impl RpcServer {
             runner = runner.with_hooks(hooks.clone());
         }
         let runner = Arc::new(runner);
-        let task_approver = Arc::new(RpcTaskApprovalHandler { out_tx: out_tx.clone(), pending: pending_approvals.clone(), next_id: next_id.clone() });
+        let task_approver = Arc::new(RpcTaskApprovalHandler { out_tx: out_tx.clone(), pending: pending.clone(), next_id: next_id.clone() });
         let orchestrator = Orchestrator::new(OrchestratorConfig {
             workspace: config.workspace.clone(),
             provider: provider.clone(),
@@ -987,38 +1248,26 @@ impl RpcServer {
             log,
             out_tx,
             out_rx: Mutex::new(Some(out_rx)),
-            pending_approvals,
-            pending_consents,
-            pending_questions,
+            pending,
             late_answers,
             orchestrator,
             layout_rules,
         }
     }
 
-    /// Resolve and clear all pending interactions (EOF / shutdown), waking any
-    /// waiting handler futures with fail-closed decisions.
+    /// Abandon all pending interactions (EOF / shutdown), waking every waiting
+    /// handler with a fail-closed decision and recording the entries
+    /// `Abandoned`.
     fn drain_pending_interactions(&self, feedback: &str) {
-        drain_pending_approvals(&self.pending_approvals, feedback);
-        drain_pending_consents(&self.pending_consents);
-        drain_pending_questions(&self.pending_questions);
+        self.pending.abandon_all(feedback);
     }
 
-    /// Resolve and clear interactions belonging to the main turn when its cancel
-    /// is requested: main-session approvals (`apr-*`) plus consents/questions.
+    /// Abandon interactions belonging to the main turn when its cancel is
+    /// requested: main-session approvals (`apr-*`) plus consents/questions.
     /// Orchestrated-task approvals (`tapr-*`) belong to background tasks and are
     /// left untouched.
     fn cancel_main_pending_interactions(&self) {
-        let drained: Vec<PendingApprovalEntry> = {
-            let mut pending = self.pending_approvals.lock().unwrap();
-            let ids: Vec<String> = pending.keys().filter(|id| id.starts_with("apr-")).cloned().collect();
-            ids.into_iter().filter_map(|id| pending.remove(&id)).collect()
-        };
-        for entry in drained {
-            let _ = entry.tx.send(ApprovalDecision::Deny { feedback: Some("turn cancelled".into()) });
-        }
-        drain_pending_consents(&self.pending_consents);
-        drain_pending_questions(&self.pending_questions);
+        self.pending.abandon_main_turn("turn cancelled");
     }
 
     pub async fn run<R, W>(mut self, reader: R, writer: W) -> std::io::Result<()>
@@ -1164,15 +1413,12 @@ impl RpcServer {
                                 )
                             };
                             let session_id = self.log.lock().unwrap().session_id.clone();
-                            let mut pending_approvals: Vec<serde_json::Value> =
-                                self.pending_approvals.lock().unwrap().values().map(|entry| entry.info.clone()).collect();
-                            pending_approvals.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-                            let mut pending_questions: Vec<serde_json::Value> =
-                                self.pending_questions.lock().unwrap().values().map(|entry| entry.info.clone()).collect();
-                            pending_questions.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-                            let mut pending_consents: Vec<serde_json::Value> =
-                                self.pending_consents.lock().unwrap().values().map(|entry| entry.info.clone()).collect();
-                            pending_consents.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                            let PendingSnapshot {
+                                approvals: pending_approvals,
+                                questions: pending_questions,
+                                consents: pending_consents,
+                                counts: pending_state_counts,
+                            } = self.pending.snapshot();
                             let phase = if active_cancel.is_none() {
                                 SessionPhase::Idle
                             } else if cancel_requested {
@@ -1201,6 +1447,7 @@ impl RpcServer {
                                 "pending_approvals": pending_approvals,
                                 "pending_questions": pending_questions,
                                 "pending_consents": pending_consents,
+                                "pending_state_counts": pending_state_counts,
                                 "active_turn": active_cancel.is_some(),
                                 "last_seq": last_seq,
                                 "event_count": event_count,
@@ -1447,9 +1694,15 @@ impl RpcServer {
                             // projected from the event log, without system messages
                             // (the side prompt replaces the main system prompt), plus
                             // the in-memory side history and the new question.
-                            let conversation: Vec<Message> = {
+                            // The trace target follows the server's current
+                            // session log file: the trace lands beside this
+                            // session's events file. In-memory logs yield
+                            // `None` and the side question runs untraced.
+                            let (conversation, trace_target): (Vec<Message>, Option<TraceTarget>) = {
                                 let log = self.log.lock().unwrap();
-                                tea_session::derive_messages(log.events()).into_iter().filter(|m| m.role != Role::System).collect()
+                                let conversation = tea_session::derive_messages(log.events()).into_iter().filter(|m| m.role != Role::System).collect();
+                                let target = TraceTarget::from_event_log(&log);
+                                (conversation, target)
                             };
                             let history: Vec<Message> = side_state.lock().unwrap().messages.clone();
                             let mut messages: Vec<Message> = Vec::with_capacity(conversation.len() + history.len() + 2);
@@ -1472,7 +1725,31 @@ impl RpcServer {
                             // serving cancel/reset/shutdown meanwhile. Nothing here
                             // touches the runner, approvals or the event log.
                             tokio::spawn(async move {
-                                let outcome = stream_side_answer(provider, req, cancel, &out_tx_side).await;
+                                let mut reply = SideReply::default();
+                                // Clone the request: the stream consumes one
+                                // copy, the session trace records the exact
+                                // request that was sent.
+                                let outcome = stream_side_answer(provider, req.clone(), cancel, &out_tx_side, &mut reply).await;
+                                // Record this side-question model call in the
+                                // session trace before answering the client.
+                                // Best effort: a trace failure must never
+                                // break the side question.
+                                if let Some(target) = trace_target {
+                                    let response = TraceResponse {
+                                        text: reply.text,
+                                        reasoning: (!reply.reasoning.is_empty()).then_some(reply.reasoning),
+                                        ..TraceResponse::default()
+                                    };
+                                    let _ = tea_core::trace::record_call(
+                                        &target,
+                                        TraceSource::Tea,
+                                        CallRole::SideQuery,
+                                        None,
+                                        Some(text.as_str()),
+                                        &req,
+                                        &response,
+                                    );
+                                }
                                 {
                                     let mut state = side.lock().unwrap();
                                     // Only the current request may update the history
@@ -1532,31 +1809,23 @@ impl RpcServer {
                             };
                             match dec {
                                 Some(d) => {
-                                    let sender = self
-                                        .pending_approvals
-                                        .lock()
-                                        .unwrap()
-                                        .remove(&request_id)
-                                        .map(|entry| entry.tx);
-                                    match sender {
-                                        Some(tx) => {
-                                            let _ = tx.send(d);
-                                            let _ = out_tx.send(RpcOut::ok(
-                                                id,
-                                                "approval_response",
-                                                Some(serde_json::json!({
-                                                    "accepted": true,
-                                                    "request_id": request_id,
-                                                })),
-                                            ));
-                                        }
-                                        None => {
-                                            let _ = out_tx.send(RpcOut::err(
-                                                id,
-                                                "approval_response",
-                                                format!("no pending approval for `{request_id}`"),
-                                            ));
-                                        }
+                                    // Only a currently-Pending approval can be
+                                    // resolved; a duplicate/stale id is rejected.
+                                    if self.pending.answer_approval(&request_id, d) {
+                                        let _ = out_tx.send(RpcOut::ok(
+                                            id,
+                                            "approval_response",
+                                            Some(serde_json::json!({
+                                                "accepted": true,
+                                                "request_id": request_id,
+                                            })),
+                                        ));
+                                    } else {
+                                        let _ = out_tx.send(RpcOut::err(
+                                            id,
+                                            "approval_response",
+                                            format!("no pending approval for `{request_id}`"),
+                                        ));
                                     }
                                 }
                                 None => {
@@ -1572,32 +1841,28 @@ impl RpcServer {
                         }
                         RpcCommand::ConsentResponse { request_id, decision } => {
                             // Answer a pending Computer Use consent prompt. Unknown
-                            // decision strings fail closed to Deny. A missing or
-                            // already-resolved id is answered with an error so a
-                            // late/duplicate answer never panics or gets silently
+                            // decision strings fail closed to Deny. Only a
+                            // currently-Pending consent can be resolved; a missing,
+                            // duplicate or already-terminal id is rejected with an
+                            // error so a late answer never panics or gets silently
                             // dropped.
                             let dec = consent_decision_from_str(&decision);
-                            let sender = self.pending_consents.lock().unwrap().remove(&request_id).map(|entry| entry.tx);
-                            match sender {
-                                Some(tx) => {
-                                    let _ = tx.send(dec);
-                                    let _ = out_tx.send(RpcOut::ok(
-                                        id,
-                                        "consent_response",
-                                        Some(serde_json::json!({
-                                            "accepted": true,
-                                            "request_id": request_id,
-                                            "decision": dec.as_str(),
-                                        })),
-                                    ));
-                                }
-                                None => {
-                                    let _ = out_tx.send(RpcOut::err(
-                                        id,
-                                        "consent_response",
-                                        format!("no pending consent for `{request_id}`"),
-                                    ));
-                                }
+                            if self.pending.answer_consent(&request_id, dec) {
+                                let _ = out_tx.send(RpcOut::ok(
+                                    id,
+                                    "consent_response",
+                                    Some(serde_json::json!({
+                                        "accepted": true,
+                                        "request_id": request_id,
+                                        "decision": dec.as_str(),
+                                    })),
+                                ));
+                            } else {
+                                let _ = out_tx.send(RpcOut::err(
+                                    id,
+                                    "consent_response",
+                                    format!("no pending consent for `{request_id}`"),
+                                ));
                             }
                         }
                         RpcCommand::UserQuestionResponse { id: qid, selected, text, cancelled } => {
@@ -1610,10 +1875,10 @@ impl RpcServer {
                             } else {
                                 QuestionAnswer::Cancelled
                             };
-                            deliver_question_answer(&self.pending_questions, &self.late_answers, &out_tx, id, &qid, "user_question_response", answer);
+                            deliver_question_answer(&self.pending, &self.late_answers, &out_tx, id, &qid, "user_question_response", answer);
                         }
                         RpcCommand::UserQuestionCancel { id: qid } => {
-                            deliver_question_answer(&self.pending_questions, &self.late_answers, &out_tx, id, &qid, "user_question_cancel", QuestionAnswer::Cancelled);
+                            deliver_question_answer(&self.pending, &self.late_answers, &out_tx, id, &qid, "user_question_cancel", QuestionAnswer::Cancelled);
                         }
                         RpcCommand::SetReasoningEffort { effort } => {
                             // Allowed while a turn is running: the active turn
@@ -2035,7 +2300,12 @@ impl RpcServer {
                                 let _ = out_tx.send(RpcOut::err(id, "task_pause", e));
                             }
                         },
-                        RpcCommand::TaskSteer { task_id, text } => match self.orchestrator.steer(&task_id, &text) {
+                        // `task_steer` from desktop/CLI clients means "give this
+                        // task more instructions": live steer while a worker is
+                        // running, follow-up turn on the same session when the
+                        // task is paused/done/failed (`Orchestrator::steer`
+                        // itself stays strict; queued/cancelled reject).
+                        RpcCommand::TaskSteer { task_id, text } => match self.orchestrator.follow_up(&task_id, &text) {
                             Ok(task) => {
                                 let _ = out_tx.send(RpcOut::ok(id, "task_steer", Some(serde_json::json!({"task": task}))));
                             }

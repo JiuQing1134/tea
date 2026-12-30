@@ -221,6 +221,46 @@ fn publish_state_upserts_and_lists_peers() {
     drop(dir);
 }
 
+#[test]
+fn publish_state_maps_every_canonical_agent_state_to_a_peer_status() {
+    let states = [
+        AgentState::Starting,
+        AgentState::Working,
+        AgentState::WaitingApproval,
+        AgentState::WaitingInput,
+        AgentState::Paused,
+        AgentState::Blocked,
+        AgentState::Idle,
+        AgentState::Done,
+        AgentState::Failed,
+        AgentState::Stopped,
+        AgentState::Offline,
+        AgentState::Unknown,
+    ];
+    let (dir, bus) = temp_bus("canonical-states");
+    for (i, state) in states.iter().enumerate() {
+        let peer = format!("peer-{i}");
+        let status = PeerStatus::from(*state);
+        let published = bus.publish_state(&peer_state(&peer, status)).unwrap();
+        assert_eq!(published.status, status, "{state:?}");
+        assert_eq!(published.online, state.is_online(), "{state:?}");
+        assert_eq!(published.online, status.is_online(), "{state:?}");
+    }
+    // Unknown is never published as an online idle peer.
+    let unknown = bus.peer("peer-11").unwrap();
+    assert_eq!(unknown.status, PeerStatus::Offline);
+    assert!(!unknown.online);
+    assert!(!unknown.is_live(now_ms_rough(), DEFAULT_LEASE_MS));
+
+    // Replaying the log from disk preserves every status and the online flag.
+    let reopened = Bus::open(dir.path().join("bus")).unwrap();
+    for (i, state) in states.iter().enumerate() {
+        let peer = reopened.peer(&format!("peer-{i}")).expect("peer persisted");
+        assert_eq!(peer.status, PeerStatus::from(*state), "{state:?}");
+        assert_eq!(peer.online, state.is_online(), "{state:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Heartbeat and remove_peer
 // ---------------------------------------------------------------------------

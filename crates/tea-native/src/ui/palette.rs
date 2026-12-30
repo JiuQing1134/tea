@@ -124,7 +124,14 @@ pub(crate) fn close(app: &mut NativeApp) {
 
 /// Open the palette with an empty query, or re-focus the input when it is already open.
 /// Opening dismisses transient popovers / menus so the palette floats over a calm surface.
+/// A blocking modal (pending approval/question/consent prompt, delete-chat confirmation or
+/// unsaved-changes confirmation) sits above the palette, so the palette refuses to open
+/// while one is active and closes any palette that is already open.
 pub(crate) fn open(app: &mut NativeApp, ctx: &egui::Context) {
+    if app.blocking_modal_active() {
+        close_state(app);
+        return;
+    }
     app.menu_open = None;
     app.model_popup = false;
     app.ws_popup = false;
@@ -193,16 +200,16 @@ fn open_settings_page(app: &mut NativeApp, page: SettingsPage, ctx: &egui::Conte
 pub(crate) fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     app.cmd_palette_rect = None;
     app.cmd_palette_row_rects.clear();
-    let Some(mut st) = app.cmd_palette.take() else { return };
-    let pal = app.theme.palette();
-
-    // Esc fallback: the global shortcut handler normally consumes Esc first, but it skips
-    // Escape while the title-bar search box owns it; the palette is on top there too.
-    let esc = ctx.input_mut(|i| super::consume_key_exact(&mut i.events, Modifiers::NONE, Key::Escape));
-    if esc {
+    // Blocking modals render above the palette (fail-closed): never draw or execute the
+    // palette while one is active, and close a palette that was open when one appeared.
+    if app.blocking_modal_active() {
         close_state(app);
         return;
     }
+    let Some(mut st) = app.cmd_palette.take() else { return };
+    let pal = app.theme.palette();
+
+    // Esc is handled by the single Esc dispatcher (`ui::dispatch_escape`) before this draw.
 
     // Consume navigation keys before the TextEdit is drawn so the input never moves its
     // caret / inserts a newline instead of driving the list.

@@ -79,9 +79,15 @@ fn default_message_kind() -> String {
 }
 
 /// Lifecycle / activity status of a peer on the bus (wire format: snake_case).
+///
+/// Mirrors the canonical [`AgentState`](crate::AgentState) one-to-one (except
+/// `Unknown`, which is published as `Offline`); see the `From` adapters in
+/// `state.rs`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerStatus {
+    /// Starting up, not yet available.
+    Starting,
     /// Available, not currently executing work.
     #[default]
     Idle,
@@ -91,8 +97,16 @@ pub enum PeerStatus {
     WaitingApproval,
     /// Blocked on a user question.
     WaitingInput,
+    /// Paused (e.g. by the conflict coordinator), not executing work.
+    Paused,
+    /// Blocked on a dependency or external condition.
+    Blocked,
     /// Finished its current assignment.
     Done,
+    /// The last run failed.
+    Failed,
+    /// Stopped; the session may still be resumable.
+    Stopped,
     /// Disconnected, removed, or no longer reporting.
     Offline,
 }
@@ -101,11 +115,16 @@ impl PeerStatus {
     /// Canonical snake_case wire string.
     pub fn as_str(self) -> &'static str {
         match self {
+            PeerStatus::Starting => "starting",
             PeerStatus::Idle => "idle",
             PeerStatus::Working => "working",
             PeerStatus::WaitingApproval => "waiting_approval",
             PeerStatus::WaitingInput => "waiting_input",
+            PeerStatus::Paused => "paused",
+            PeerStatus::Blocked => "blocked",
             PeerStatus::Done => "done",
+            PeerStatus::Failed => "failed",
+            PeerStatus::Stopped => "stopped",
             PeerStatus::Offline => "offline",
         }
     }
@@ -114,15 +133,38 @@ impl PeerStatus {
     #[allow(clippy::should_implement_trait)] // inherent Option-returning helper requested by the API surface
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
+            "starting" => Some(PeerStatus::Starting),
             "idle" => Some(PeerStatus::Idle),
             "working" => Some(PeerStatus::Working),
             "waiting_approval" => Some(PeerStatus::WaitingApproval),
             "waiting_input" => Some(PeerStatus::WaitingInput),
+            "paused" => Some(PeerStatus::Paused),
+            "blocked" => Some(PeerStatus::Blocked),
             "done" => Some(PeerStatus::Done),
+            "failed" => Some(PeerStatus::Failed),
+            "stopped" => Some(PeerStatus::Stopped),
             "offline" => Some(PeerStatus::Offline),
             _ => None,
         }
     }
+
+    /// Whether this status refers to a reachable / reporting peer: every
+    /// status except [`PeerStatus::Offline`].
+    pub fn is_online(self) -> bool {
+        self != PeerStatus::Offline
+    }
+}
+
+/// Lenient deserializer for the `status` field of persisted [`PeerState`]
+/// records: unknown wire strings (a newer writer, a hand-edited log, a
+/// corrupted status) become [`PeerStatus::Offline`] instead of failing the
+/// whole replay, and an unknown status is never treated as online.
+fn deserialize_peer_status_lenient<'de, D>(deserializer: D) -> Result<PeerStatus, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.as_deref().and_then(PeerStatus::from_str).unwrap_or(PeerStatus::Offline))
 }
 
 impl fmt::Display for PeerStatus {
@@ -284,8 +326,9 @@ pub struct PeerState {
     /// Display name; blank defaults to the peer id.
     #[serde(default)]
     pub name: String,
-    /// Current activity status.
-    #[serde(default)]
+    /// Current activity status. Deserialized leniently from persisted logs:
+    /// unknown wire strings become [`PeerStatus::Offline`].
+    #[serde(default, deserialize_with = "deserialize_peer_status_lenient")]
     pub status: PeerStatus,
     /// Task id or short description the peer is currently working on.
     #[serde(default)]
@@ -479,16 +522,22 @@ mod tests {
     #[test]
     fn peer_status_wire_strings_and_roundtrip() {
         let cases = [
+            (PeerStatus::Starting, "starting"),
             (PeerStatus::Idle, "idle"),
             (PeerStatus::Working, "working"),
             (PeerStatus::WaitingApproval, "waiting_approval"),
             (PeerStatus::WaitingInput, "waiting_input"),
+            (PeerStatus::Paused, "paused"),
+            (PeerStatus::Blocked, "blocked"),
             (PeerStatus::Done, "done"),
+            (PeerStatus::Failed, "failed"),
+            (PeerStatus::Stopped, "stopped"),
             (PeerStatus::Offline, "offline"),
         ];
         for (status, wire) in cases {
             assert_eq!(status.as_str(), wire);
             assert_eq!(PeerStatus::from_str(wire), Some(status));
+            assert_eq!(status.is_online(), status != PeerStatus::Offline);
             assert_eq!(serde_json::to_string(&status).unwrap(), format!("\"{wire}\""));
             assert_eq!(serde_json::from_str::<PeerStatus>(&format!("\"{wire}\"")).unwrap(), status);
             assert_eq!(wire.parse::<PeerStatus>().unwrap(), status);
@@ -497,6 +546,25 @@ mod tests {
         assert_eq!(PeerStatus::from_str("waiting"), None);
         assert!(serde_json::from_str::<PeerStatus>("\"waiting\"").is_err());
         assert!("waiting".parse::<PeerStatus>().is_err());
+    }
+
+    #[test]
+    fn peer_state_status_deserializes_leniently_but_never_as_online() {
+        // Old logs keep parsing with the exact same variants.
+        for wire in ["starting", "idle", "working", "waiting_approval", "waiting_input", "paused", "blocked", "done", "failed", "stopped", "offline"] {
+            let state: PeerState = serde_json::from_str(&format!(r#"{{"peer":"p","status":"{wire}"}}"#)).unwrap();
+            assert_eq!(state.status.as_str(), wire);
+        }
+        // Unknown wire strings (a newer writer or a corrupted line) fall back
+        // to Offline instead of failing the replay, and never stay online.
+        for raw in ["\"waiting\"", "\"cancelled\"", "\"future_state\"", "\"\"", "null"] {
+            let state: PeerState = serde_json::from_str(&format!(r#"{{"peer":"p","status":{raw},"online":true}}"#)).unwrap();
+            assert_eq!(state.status, PeerStatus::Offline, "{raw}");
+            assert_eq!(crate::AgentState::from(state.status), crate::AgentState::Offline);
+        }
+        // A missing status field still defaults to Idle.
+        let state: PeerState = serde_json::from_str(r#"{"peer":"p"}"#).unwrap();
+        assert_eq!(state.status, PeerStatus::Idle);
     }
 
     #[test]
@@ -590,7 +658,18 @@ mod tests {
 
         // Every non-offline status is live while online and within the ttl.
         state.online = true;
-        for status in [PeerStatus::Idle, PeerStatus::Working, PeerStatus::WaitingApproval, PeerStatus::WaitingInput, PeerStatus::Done] {
+        for status in [
+            PeerStatus::Starting,
+            PeerStatus::Idle,
+            PeerStatus::Working,
+            PeerStatus::WaitingApproval,
+            PeerStatus::WaitingInput,
+            PeerStatus::Paused,
+            PeerStatus::Blocked,
+            PeerStatus::Done,
+            PeerStatus::Failed,
+            PeerStatus::Stopped,
+        ] {
             state.status = status;
             assert!(state.is_live(1_500, 500), "{status}");
             assert!(!state.is_live(1_501, 500), "{status}");

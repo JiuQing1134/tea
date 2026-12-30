@@ -17,7 +17,7 @@
 //!   attaches a second writer to a live transcript.
 //! - stop: `claude stop <short>` (the conversation is kept and can be woken again).
 
-use crate::cli::{claude_env_without_autoupdate, resolve_bin, run_command, CommandOutput};
+use crate::cli::{claude_env, env_pairs, resolve_bin, run_command, CommandOutput};
 use crate::paths::AgentPaths;
 use crate::types::{AgentEvent, AgentEventKind, AgentTimeline};
 use crate::util::{collapse_ws, parse_epoch_value, parse_jsonl_tail, read_head_text, strip_ansi, strip_system_reminders, title_from_text, truncate_chars};
@@ -140,7 +140,8 @@ impl ClaudeAdapter {
     /// Run `claude agents --json --all`. Retries without `--all` for older CLIs.
     pub fn list_live(&self) -> Result<Vec<ClaudeLiveAgent>, String> {
         let bin = self.bin()?;
-        let env = claude_env_without_autoupdate();
+        let owned = claude_env();
+        let env = env_pairs(&owned);
         let cwd = self.paths.claude_home.parent().filter(|p| p.is_dir());
         let first = run_command(&bin, &["agents".into(), "--json".into(), "--all".into()], cwd, &env, LIST_TIMEOUT)?;
         let out = if first.success { first } else { run_command(&bin, &["agents".into(), "--json".into()], cwd, &env, LIST_TIMEOUT)? };
@@ -227,7 +228,8 @@ impl ClaudeAdapter {
 
     fn run_bg(&self, args: Vec<String>, cwd: &Path) -> Result<SpawnResult, String> {
         let bin = self.bin()?;
-        let env = claude_env_without_autoupdate();
+        let owned = claude_env();
+        let env = env_pairs(&owned);
         let cwd = if cwd.is_dir() { cwd } else { &self.paths.claude_home };
         let out = run_command(&bin, &args, Some(cwd), &env, SPAWN_TIMEOUT)?;
         parse_spawn_output(&out)
@@ -235,7 +237,8 @@ impl ClaudeAdapter {
 
     pub fn stop_bg(&self, short_id: &str) -> Result<String, String> {
         let bin = self.bin()?;
-        let env = claude_env_without_autoupdate();
+        let owned = claude_env();
+        let env = env_pairs(&owned);
         let out = run_command(&bin, &["stop".into(), short_id.to_string()], None, &env, STOP_TIMEOUT)?;
         if out.success {
             Ok(out.clean_stdout())
@@ -246,7 +249,8 @@ impl ClaudeAdapter {
 
     pub fn remove_bg(&self, short_id: &str) -> Result<String, String> {
         let bin = self.bin()?;
-        let env = claude_env_without_autoupdate();
+        let owned = claude_env();
+        let env = env_pairs(&owned);
         let out = run_command(&bin, &["rm".into(), short_id.to_string()], None, &env, STOP_TIMEOUT)?;
         if out.success {
             Ok(out.clean_stdout())
@@ -259,7 +263,8 @@ impl ClaudeAdapter {
     /// is available yet).
     pub fn logs(&self, short_id: &str) -> Result<String, String> {
         let bin = self.bin()?;
-        let env = claude_env_without_autoupdate();
+        let owned = claude_env();
+        let env = env_pairs(&owned);
         let out = run_command(&bin, &["logs".into(), short_id.to_string()], None, &env, STOP_TIMEOUT)?;
         if out.success {
             Ok(out.clean_stdout())

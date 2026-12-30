@@ -267,6 +267,9 @@ pub enum SettingsPage {
     Trust,
     Host,
     Agents,
+    /// Agent Trace capture proxy settings and the entry point to the independent
+    /// trace viewer window (Data → Agent Trace).
+    AgentTrace,
     /// App version, `~/.tea` location and sidecar binary (last nav group "Tea").
     About,
 }
@@ -292,6 +295,27 @@ pub struct Tab {
     pub kind: TabKind,
     pub title: String,
     pub path: Option<String>,
+}
+
+/// What the main column currently shows. Resolved once per frame by
+/// [`NativeApp::resolve_surface`] from `left_view` + `active_tab` + `split_file` +
+/// `agents.selected`, so the renderer dispatches on one explicit value instead of
+/// re-deriving the decision from independent flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MainSurface {
+    /// Chat column (chat alone, chat beside the split file pane, or the docked-chat hint).
+    Chat,
+    /// A file shown by the editor: the split-pane file in split mode, or the active file
+    /// tab in tabs mode (and the full-width editor while the chat is docked elsewhere).
+    File { path: String },
+    /// Side-by-side AI change review (`diff:<path>` tab).
+    Diff { path: String },
+    /// Selected agent detail in the Agents view.
+    AgentDetail { key: String },
+    /// New-agent form in the Agents view.
+    NewAgentForm,
+    /// Team board (activity-bar view, or the Agents view's Team tab).
+    Team,
 }
 
 /// One pending AI file change derived from the session event log: a `file/changed`
@@ -1293,6 +1317,9 @@ pub struct ChatMenu {
 pub struct NativeApp {
     pub settings: UiSettings,
     pub cfg_dir: PathBuf,
+    /// Agent Trace capture proxy (Claude Code / Codex loopback capture; see `trace_service`).
+    #[allow(dead_code)] // read by the Agent Trace view UI (follow-up task)
+    pub trace_capture: crate::trace_service::TraceCapture,
     pub theme: ThemeId,
     pub theme_applied: Option<ThemeId>,
     pub state: ChatState,
@@ -1435,6 +1462,33 @@ pub struct NativeApp {
     /// Independent OS debug window (eframe immediate viewport); closed → false, re-open
     /// from Run → Open debug window.
     pub debug_window_open: bool,
+    /// Independent Agent Trace viewer window (eframe immediate viewport, separate from the
+    /// debug window); opened from Settings → Agent Trace or `TEA_UI_STATE=trace=1`.
+    pub trace_window_open: bool,
+    /// Test knob: explicit `(claude_home, codex_home)` directories used by
+    /// [`Self::reload_trace_sessions`] instead of the real user homes. `None` in normal use.
+    pub trace_homes_override: Option<(PathBuf, PathBuf)>,
+    /// Trace sessions listed for the current config dir / workspace (newest first).
+    pub trace_sessions: Vec<crate::trace_service::TraceSessionSummary>,
+    /// Session id selected in the trace viewer (`None` = no session selected yet).
+    pub trace_selected_session: Option<String>,
+    /// Records loaded on demand for the selected trace session.
+    pub trace_records: Vec<tea_trace::TraceRecord>,
+    /// Keyword query filtering the selected session's trace records.
+    pub trace_query: String,
+    /// Active role filter (`""` = all roles; otherwise a [`tea_trace::TraceRecord::role_key`]).
+    pub trace_role_filter: String,
+    /// Index into `trace_records` of the record shown in the trace detail pane.
+    pub trace_selected_record: Option<usize>,
+    /// Screen rects recorded by the trace viewer for headless tests: session rows
+    /// `(session id, rect)`, record rows `(record index, rect)` and role filter chips
+    /// `(role key, rect; "" = All roles)`.
+    pub trace_session_rects: Vec<(String, egui::Rect)>,
+    pub trace_record_rects: Vec<(usize, egui::Rect)>,
+    pub trace_role_rects: Vec<(String, egui::Rect)>,
+    /// Screen rects of the Settings → Agent Trace controls for headless tests.
+    pub trace_open_button_rect: Option<egui::Rect>,
+    pub trace_capture_toggle_rect: Option<egui::Rect>,
     /// Screen rects of the theme-dot options drawn by Settings → Appearance (used by the
     /// headless UI tests to click a theme).
     pub theme_item_rects: Vec<(crate::theme::ThemeId, egui::Rect)>,
@@ -1762,6 +1816,14 @@ impl NativeApp {
             left_view = rail_visible.first().copied().unwrap_or(LeftView::Skills);
             team_tab = false;
         }
+        // Agent Trace capture: start the loopback proxy on startup when enabled. Headless
+        // tests stay hermetic (stopped) and can start it explicitly via
+        // `set_agent_trace_capture`.
+        let trace_capture = if !cfg!(test) && settings.agent_trace_capture {
+            crate::trace_service::TraceCapture::start_with(&cfg_dir, crate::trace_service::default_bind_addr())
+        } else {
+            crate::trace_service::TraceCapture::stopped(&cfg_dir)
+        };
         let mut app = Self {
             theme,
             theme_applied: Some(theme),
@@ -1821,6 +1883,19 @@ impl NativeApp {
             focus_restore: false,
             pending_edit_keys: Vec::new(),
             debug_window_open: false,
+            trace_window_open: false,
+            trace_homes_override: None,
+            trace_sessions: Vec::new(),
+            trace_selected_session: None,
+            trace_records: Vec::new(),
+            trace_query: String::new(),
+            trace_role_filter: String::new(),
+            trace_selected_record: None,
+            trace_session_rects: Vec::new(),
+            trace_record_rects: Vec::new(),
+            trace_role_rects: Vec::new(),
+            trace_open_button_rect: None,
+            trace_capture_toggle_rect: None,
             tabs: vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }],
             active_tab: "agent".into(),
             split_file: None,
@@ -1985,6 +2060,7 @@ impl NativeApp {
             connecting: false,
             start_error: String::new(),
             settings,
+            trace_capture,
             cfg_dir,
         };
         // Old / hand-edited settings may pair a collapsed sidebar with the chat docked in
@@ -2029,9 +2105,15 @@ impl NativeApp {
     /// Diagnostic hook for automated screenshots (headless CI / release review): when
     /// `TEA_UI_STATE` is set, apply a comma-separated list of UI states once at
     /// startup, e.g. `left=memory,menu=run`, `settings=appearance`, `dialog=trust`,
-    /// `debugwin=1`. Never set during normal use, so it has no effect on the app.
+    /// `debugwin=1`, `trace=1`. Never set during normal use, so it has no effect on the app.
     fn apply_shot_state(&mut self, ctx: &egui::Context) {
         let Ok(raw) = std::env::var("TEA_UI_STATE") else { return };
+        self.apply_shot_state_str(ctx, &raw);
+    }
+
+    /// Apply one comma-separated `TEA_UI_STATE` list. Split out from `apply_shot_state` so
+    /// tests can exercise the parser/apply path without touching the process environment.
+    pub(crate) fn apply_shot_state_str(&mut self, ctx: &egui::Context, raw: &str) {
         for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let (key, value) = token.split_once('=').unwrap_or((token, "1"));
             match key {
@@ -2062,6 +2144,7 @@ impl NativeApp {
                         "trust" => SettingsPage::Trust,
                         "host" | "usage" | "runtime" => SettingsPage::Host,
                         "agents" => SettingsPage::Agents,
+                        "agent_trace" | "agent-trace" | "trace" => SettingsPage::AgentTrace,
                         "about" => SettingsPage::About,
                         _ => SettingsPage::Appearance,
                     };
@@ -2089,6 +2172,11 @@ impl NativeApp {
                     }
                 }
                 "debugwin" => self.debug_window_open = true,
+                "trace" => {
+                    if value != "0" {
+                        self.open_trace_window();
+                    }
+                }
                 "chatdock" => {
                     let dock = match value {
                         "sidebar" => ChatDock::Sidebar,
@@ -2135,6 +2223,118 @@ impl NativeApp {
         self.settings.debug_stop_on_entry = self.debug_stop_on_entry;
         self.settings.debug_bps = self.debug_bps.clone();
         let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    /// Enable or disable Agent Trace capture (Claude Code / Codex traffic through the
+    /// loopback capture proxy). Persists the choice in `ui_config.json` and starts or
+    /// stops the proxy immediately; the live state is in `self.trace_capture.status()`.
+    pub fn set_agent_trace_capture(&mut self, enabled: bool) {
+        self.settings.agent_trace_capture = enabled;
+        self.save_settings();
+        if enabled {
+            if self.trace_capture.status().running {
+                return;
+            }
+            // Stop any failed/previous instance first so its Drop cannot clear the env
+            // variables of the instance we are about to start.
+            self.trace_capture.stop();
+            let capture = crate::trace_service::TraceCapture::start_with(&self.cfg_dir, crate::trace_service::default_bind_addr());
+            self.trace_capture = capture;
+        } else {
+            self.trace_capture.stop();
+        }
+    }
+
+    /// Open the independent Agent Trace viewer window and reload the session list.
+    pub fn open_trace_window(&mut self) {
+        self.trace_window_open = true;
+        self.reload_trace_sessions();
+    }
+
+    /// Reload the trace session list for the current config dir and workspace root
+    /// (`cfg_dir` is used when no workspace root is open). `trace_homes_override` supplies
+    /// explicit Claude Code / Codex homes in tests; otherwise the real user homes are read.
+    /// When the selected session is still listed its records are reloaded on demand.
+    pub fn reload_trace_sessions(&mut self) {
+        let workspace = self.root_path.clone().unwrap_or_else(|| self.cfg_dir.clone());
+        let sessions = match &self.trace_homes_override {
+            Some((claude_home, codex_home)) => {
+                crate::trace_service::list_trace_sessions_in_with_homes(&self.cfg_dir, &workspace, Some(claude_home.as_path()), Some(codex_home.as_path()))
+            }
+            None => crate::trace_service::list_trace_sessions_in(&self.cfg_dir, &workspace),
+        };
+        self.trace_sessions = sessions;
+        let still_listed = self.trace_selected_session.as_deref().is_some_and(|id| self.trace_sessions.iter().any(|summary| summary.id == id));
+        if still_listed {
+            self.load_selected_trace_records();
+        } else {
+            self.trace_selected_session = None;
+            self.trace_records.clear();
+            self.trace_selected_record = None;
+        }
+    }
+
+    /// Load the records of the currently selected trace session on demand.
+    fn load_selected_trace_records(&mut self) {
+        let summary = self.trace_selected_session.as_deref().and_then(|id| self.trace_sessions.iter().find(|summary| summary.id == id)).cloned();
+        let Some(summary) = summary else {
+            self.trace_records.clear();
+            self.trace_selected_record = None;
+            return;
+        };
+        self.trace_records = crate::trace_service::load_trace_records(&summary);
+        if !self.trace_role_filter.is_empty() && !self.trace_records.iter().any(|record| record.role_key() == self.trace_role_filter) {
+            self.trace_role_filter.clear();
+        }
+        self.normalize_trace_selection();
+    }
+
+    /// Select a listed trace session and load its records on demand.
+    pub fn load_trace_session(&mut self, session_id: &str) {
+        if !self.trace_sessions.iter().any(|summary| summary.id == session_id) {
+            return;
+        }
+        self.trace_selected_session = Some(session_id.to_string());
+        self.load_selected_trace_records();
+    }
+
+    /// Select one record of the loaded session for the trace detail pane.
+    pub fn select_trace_record(&mut self, index: usize) {
+        if index < self.trace_records.len() {
+            self.trace_selected_record = Some(index);
+        }
+    }
+
+    /// Indices into `trace_records` matching the current keyword query and role filter.
+    /// The query is matched with [`tea_trace::search`] (empty query matches every record).
+    pub fn filtered_trace_records(&self) -> Vec<usize> {
+        let query = self.trace_query.trim();
+        let role = self.trace_role_filter.as_str();
+        self.trace_records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let role_matches = role.is_empty() || record.role_key() == role;
+                let query_matches = query.is_empty() || !tea_trace::search(std::slice::from_ref(record), query).is_empty();
+                (role_matches && query_matches).then_some(index)
+            })
+            .collect()
+    }
+
+    /// Keep `trace_selected_record` on a record visible under the current search and role
+    /// filter; when the previous selection is filtered out select the first visible record.
+    pub fn normalize_trace_selection(&mut self) {
+        let visible = self.filtered_trace_records();
+        let keep = self.trace_selected_record.filter(|index| visible.contains(index));
+        self.trace_selected_record = keep.or_else(|| visible.first().copied());
+    }
+
+    /// Change the role filter chip (`""` = all roles) and normalize the record selection.
+    pub fn set_trace_role_filter(&mut self, role_key: &str) {
+        if self.trace_role_filter != role_key {
+            self.trace_role_filter = role_key.to_string();
+            self.normalize_trace_selection();
+        }
     }
 
     /// Keep the chat panel reachable: if the left sidebar is collapsed while the chat is
@@ -2576,6 +2776,47 @@ impl NativeApp {
         } else {
             None
         }
+    }
+
+    /// Resolve what the main column shows from the navigation state in one place:
+    /// `left_view` + `active_tab` + `split_file` + `agents.selected`.
+    ///
+    /// Priority: Team board (activity-bar view, or the Agents view's Team tab), then the
+    /// Agents detail / new-agent form (only while the Agents view is current — a stale
+    /// selection must not hijack another rail view), then a Diff tab, then the split-pane
+    /// file / active file tab, and finally the chat.
+    pub fn resolve_surface(&self) -> MainSurface {
+        if self.left_view == LeftView::Team || (self.left_view == LeftView::Agents && self.team_in_agents_tab() && self.team_tab) {
+            return MainSurface::Team;
+        }
+        if self.left_view == LeftView::Agents {
+            if let Some(key) = self.agents.selected.as_deref() {
+                return if key == crate::agents::NEW_AGENT_KEY { MainSurface::NewAgentForm } else { MainSurface::AgentDetail { key: key.to_string() } };
+            }
+        }
+        if let Some(path) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::Diff).and_then(|t| t.path.clone()) {
+            return MainSurface::Diff { path };
+        }
+        if let Some(path) = self.split_file_path() {
+            return MainSurface::File { path: path.to_string() };
+        }
+        if let Some(path) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::File).and_then(|t| t.path.clone()) {
+            return MainSurface::File { path };
+        }
+        MainSurface::Chat
+    }
+
+    /// True while a blocking modal is active: a fail-closed pending interaction (approval,
+    /// question or Computer Use consent prompt) or a destructive/unsaved confirmation
+    /// (delete chat, unsaved changes). Blocking modals sit above the command palette and
+    /// every other overlay, suspend global shortcuts except Esc, and are handled first by
+    /// the single Esc dispatcher.
+    pub fn blocking_modal_active(&self) -> bool {
+        !self.state.pending_approvals.is_empty()
+            || !self.state.pending_questions.is_empty()
+            || !self.state.pending_consents.is_empty()
+            || self.close_confirm.is_some()
+            || self.delete_session_confirm.is_some()
     }
 
     /// Switch how files open (`"split"` right-hand pane or `"tabs"` in-place tabs),

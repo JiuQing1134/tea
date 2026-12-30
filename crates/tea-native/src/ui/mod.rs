@@ -26,6 +26,7 @@ pub mod sources;
 pub mod team;
 pub mod title_search;
 pub mod titlebar;
+pub mod trace;
 pub mod working;
 
 use eframe::egui::{
@@ -34,7 +35,7 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
-use crate::app::{ChatDock, NativeApp};
+use crate::app::{ChatDock, MainSurface, NativeApp};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
@@ -813,12 +814,21 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     for id in overlays::take_pending_raises(ctx) {
         ctx.move_to_top(overlays::window_layer_id(&id));
     }
+    // Explicit overlay stack (lowest → highest; see `ui::overlays` module docs):
+    //   1. main surface + non-blocking floating windows (Order::Middle, reorderable);
+    //   2. menus/popovers and the command palette (Order::Foreground);
+    //   3. blocking modals — approval/question/consent prompts, delete-chat and
+    //      unsaved-changes confirmations (Order::Foreground, moved to the top and drawn
+    //      last so nothing, including the palette, can cover or bypass them).
+    // The command palette refuses to open/draw while a blocking modal is active
+    // (`NativeApp::blocking_modal_active`).
     overlays::draw(app, ctx);
     settings::draw(app, ctx);
+    trace::draw(app, ctx);
     help::draw(app, ctx);
-    overlays::draw_approval_modal(app, ctx);
     chat::draw_chat_menu(app, ctx);
     palette::draw(app, ctx);
+    overlays::draw_blocking_modals(app, ctx);
     // A sidebar toggle executed from the command palette runs after the layout was drawn;
     // re-dock the chat now so the invariant holds by the end of this frame too.
     if app.sync_chat_dock_with_sidebar() {
@@ -1109,80 +1119,19 @@ fn take_hotkeys(events: &mut Vec<egui::Event>, escape_allowed: bool) -> Hotkeys 
 /// menu labels in `ui::menu::entries` mirror this table.
 fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     // Global shortcuts are suspended only while a blocking modal is open (the fail-closed
-    // approval gate and the unsaved-close confirmation). Floating dialogs/editors/detail
-    // windows are non-modal: they can stay open while the main UI keeps working.
-    let modal_open = !app.state.pending_approvals.is_empty() || app.close_confirm.is_some();
+    // approval/question/consent prompts and the delete-chat / unsaved-changes
+    // confirmations). Floating dialogs/editors/detail windows are non-modal: they can stay
+    // open while the main UI keeps working.
+    let modal_open = app.blocking_modal_active();
     let search_focused = app.search.focused || app.search.box_id.map(|id| ctx.memory(|memory| memory.has_focus(id))).unwrap_or(false);
     // A focused search box owns Escape so Enter/Escape don't dismiss the
-    // dropdown through two competing handlers. Open modals take precedence.
-    let escape_allowed = !(search_focused && !modal_open);
+    // dropdown through two competing handlers. Open modal prompts take precedence, and the
+    // command palette floats above the search box, so it owns Escape while open too.
+    let search_owns_escape = search_focused && !modal_open && app.cmd_palette.is_none();
+    let escape_allowed = !search_owns_escape;
     let h = ctx.input_mut(|i| take_hotkeys(&mut i.events, escape_allowed));
     if h.escape {
-        if app.cmd_palette.is_some() {
-            // Close the command palette first: it floats above the rest of the UI.
-            palette::close(app);
-        } else if app.chat_drag.take().is_some() {
-            // Cancel an in-progress chat dock drag; the later pointer release is ignored.
-        } else if app.chat_menu.take().is_some() {
-            // Close the chat dock context menu.
-        } else if app.close_confirm.take().is_some() {
-            // Cancel the unsaved-changes confirmation only.
-        } else if app.task_diff.take().is_some() {
-            // Dismiss the task diff sheet.
-        } else if app.task_steer.take().is_some() {
-            // Dismiss the steering sheet.
-        } else if app.profile_draft.take().is_some() {
-            // The provider editor guarantees no partial data was saved.
-        } else if app.item_modal.take().is_some() {
-            // Cancel item editing.
-        } else if app.branch_dialog.take().is_some() {
-            // Cancel fork/rewind.
-        } else if app.prompt_draft.take().is_some() {
-            // Cancel the prompt editor.
-        } else if app.skills.detail.take().is_some() || app.plugins.detail.take().is_some() {
-            // Close the skill / plugin detail window.
-            app.plugins.detail = None;
-        } else if app.menu_open.take().is_some() {
-            // Close the open title-bar menu.
-        } else if app.dialog.take().is_some() {
-            // Close the active dialog (SessionDefaults / Trust / HostStatus / Problems / EventsOutput).
-        } else if crate::ui::help::is_open(ctx) {
-            // Close the Help documentation window.
-            crate::ui::help::close(ctx);
-        } else if app.settings_open {
-            app.settings_open = false;
-        } else if app.model_popup
-            || app.ws_popup
-            || app.ctx_popup
-            || app.subagent_popup
-            || app.policy_popup
-            || app.session_menu.is_some()
-            || app.rail_menu.is_some()
-        {
-            // Close any open composer popover first.
-            app.model_popup = false;
-            app.ws_popup = false;
-            app.ctx_popup = false;
-            app.subagent_popup = false;
-            app.policy_popup = false;
-            app.session_menu = None;
-            app.rail_menu = None;
-        } else if !modal_open && app.awaiting_turn_start && !app.connecting {
-            // Esc cancels a prompt that is still waiting for `turn/started`: tell the
-            // connected sidecar to cancel, release the soft busy latch (so the composer
-            // and queue are usable again), and let a queued message proceed.
-            if app.rpc.is_some() {
-                app.cancel_turn();
-            }
-            app.clear_awaiting_turn_start();
-            app.drain_queued();
-        } else if !modal_open && app.state.is_busy() && !app.connecting {
-            // Esc stops the running turn; anything queued is sent when it ends.
-            app.cancel_turn();
-        } else if !modal_open && !app.queued_prompts.is_empty() {
-            // Esc sends the next queued message right away (when the session is idle).
-            app.drain_queued();
-        }
+        dispatch_escape(app, ctx);
     }
     if modal_open {
         return;
@@ -1253,6 +1202,142 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     if h.dbg_continue || h.dbg_stop || h.dbg_next || h.dbg_step_in || h.dbg_step_out {
         debug_shortcut(app, h.dbg_continue, h.dbg_stop, h.dbg_next, h.dbg_step_in, h.dbg_step_out);
     }
+}
+
+/// The single ordered Escape dispatcher for the main window: walks the overlay stack from
+/// the topmost overlay down to the main surface and handles Esc with exactly one action.
+/// Order (topmost first):
+///
+/// 1. fail-closed pending prompts (approval / question / consent): Esc is swallowed and
+///    changes nothing — they require an explicit decision;
+/// 2. delete-chat confirmation and unsaved-changes confirmation: Esc dismisses only the
+///    confirmation (never a running turn underneath);
+/// 3. the command palette;
+/// 4. in-progress drags: chat dock drag and activity-rail drag (cancelled; the later
+///    pointer release is ignored);
+/// 5. transient menus / popovers (chat dock menu, title-bar menu, composer popovers,
+///    session menu, rail menu);
+/// 6. non-blocking floating editors/dialogs (task diff, task steer, provider editor, item
+///    editor, fork/rewind, prompt editor, skill/plugin detail, dialog, Help);
+/// 7. the Settings window, only when it is live and in front of the main window;
+/// 8. the main window itself: cancel an awaiting-start latch, stop a running turn, or
+///    drain the queue.
+///
+/// The settings OS window consumes Esc in its own viewport (`ui::settings::draw_window`);
+/// the title-bar search box keeps owning Esc while focused (`handle_shortcuts` skips
+/// `take_hotkeys` for it).
+fn dispatch_escape(app: &mut NativeApp, ctx: &egui::Context) {
+    // 1. Fail-closed pending prompts cannot be dismissed with Esc and must not let Esc
+    //    reach anything underneath.
+    if !app.state.pending_approvals.is_empty() || !app.state.pending_questions.is_empty() || !app.state.pending_consents.is_empty() {
+        return;
+    }
+    // 2. Blocking confirmations: dismiss only the confirmation itself.
+    if app.delete_session_confirm.is_some() {
+        app.cancel_delete_session();
+        return;
+    }
+    if app.close_confirm.take().is_some() {
+        return;
+    }
+    // 3. Command palette: it floats above the non-blocking UI.
+    if app.cmd_palette.is_some() {
+        palette::close(app);
+        return;
+    }
+    // 4. Cancel in-progress pointer drags; the later pointer release is ignored by the
+    //    chat-dock and rail drag handlers.
+    if app.chat_drag.take().is_some() {
+        return;
+    }
+    if app.rail_drag.take().is_some() {
+        ctx.request_repaint();
+        return;
+    }
+    // 5. Transient menus / popovers.
+    if app.chat_menu.take().is_some() {
+        return;
+    }
+    if app.menu_open.take().is_some() {
+        return;
+    }
+    if app.model_popup || app.ws_popup || app.ctx_popup || app.subagent_popup || app.policy_popup || app.session_menu.is_some() || app.rail_menu.is_some() {
+        app.model_popup = false;
+        app.ws_popup = false;
+        app.ctx_popup = false;
+        app.subagent_popup = false;
+        app.policy_popup = false;
+        app.session_menu = None;
+        app.rail_menu = None;
+        return;
+    }
+    // 6. Non-blocking floating editors / dialogs.
+    if app.task_diff.take().is_some() {
+        return;
+    }
+    if app.task_steer.take().is_some() {
+        return;
+    }
+    if app.profile_draft.take().is_some() {
+        // The provider editor guarantees no partial data was saved.
+        return;
+    }
+    if app.item_modal.take().is_some() {
+        return;
+    }
+    if app.branch_dialog.take().is_some() {
+        return;
+    }
+    if app.prompt_draft.take().is_some() {
+        return;
+    }
+    if app.skills.detail.take().is_some() || app.plugins.detail.take().is_some() {
+        app.plugins.detail = None;
+        return;
+    }
+    if app.dialog.take().is_some() {
+        return;
+    }
+    if crate::ui::help::is_open(ctx) {
+        crate::ui::help::close(ctx);
+        return;
+    }
+    // 7. Settings: only when its window is live and in front of the main window. A buried
+    //    Settings window must not swallow Esc aimed at the main window.
+    if settings_escape_closes(app, ctx) {
+        settings::close_settings(app, ctx);
+        return;
+    }
+    // 8. Main window: cancel an armed prompt still waiting for `turn/started` (tell the
+    //    sidecar to cancel, release the soft latch so the composer/queue are usable again,
+    //    and let a queued message proceed), stop a running turn, or send the next queued
+    //    message when idle.
+    if app.awaiting_turn_start && !app.connecting {
+        if app.rpc.is_some() {
+            app.cancel_turn();
+        }
+        app.clear_awaiting_turn_start();
+        app.drain_queued();
+        return;
+    }
+    if app.state.is_busy() && !app.connecting {
+        app.cancel_turn();
+        return;
+    }
+    if !app.queued_prompts.is_empty() {
+        app.drain_queued();
+    }
+}
+
+/// Does Esc pressed in the main window close Settings? Only when Settings is actually
+/// live and in front: in the embedded fallback the settings sheet must be the top-most
+/// in-main Middle layer (`window_is_front`), and on desktop the settings OS window must be
+/// live (`settings::window_live`) and hold OS focus/front status (`settings_window_front`).
+fn settings_escape_closes(app: &NativeApp, ctx: &egui::Context) -> bool {
+    if !app.settings_open || !settings_is_front(app, ctx) {
+        return false;
+    }
+    ctx.embed_viewports() || settings::window_live(ctx)
 }
 
 /// Ctrl+, / Ctrl+Alt+S: toggle the settings window; when it is already open but not in
@@ -1964,13 +2049,9 @@ fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
         app.left_view = crate::app::LeftView::Agents;
         app.team_tab = true;
     }
-    // Team view (activity-bar placement) fills the whole main column.
-    if app.left_view == crate::app::LeftView::Team && app.team_in_activity_bar() {
-        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            team::draw_main(app, ui, rect, ctx);
-        });
-        return;
-    }
+    // Resolve once what the main column shows from left_view + active_tab + split_file +
+    // agents.selected; every branch below dispatches on this single value.
+    let surface = app.resolve_surface();
     // Agents view with the Team placement: the shared tab strip sits at the top of the
     // main column; the Team tab takes over the rest of the column.
     let mut body = rect;
@@ -1985,26 +2066,30 @@ fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
             team::draw_tabs(app, ui, ctx);
         });
         body = Rect::from_min_max(pos2(rect.left(), rect.top() + strip_h), rect.max);
-        if app.team_tab {
+    }
+    match surface {
+        // Team board (activity-bar placement fills the column; agents_tab placement uses
+        // the body below the shared tab strip).
+        MainSurface::Team => {
             ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
                 team::draw_main(app, ui, body, ctx);
             });
-            return;
+        }
+        // Agents detail / new-agent form takes over the main column while selected; the
+        // active chat and any background sidecars keep running untouched underneath.
+        MainSurface::NewAgentForm | MainSurface::AgentDetail { .. } => {
+            ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                crate::ui::agents::draw_detail(app, ui, body, ctx);
+            });
+        }
+        MainSurface::Chat | MainSurface::File { .. } | MainSurface::Diff { .. } => {
+            draw_chat_column(app, ui, body, ctx, &surface);
         }
     }
-    // Agents detail / new-agent form takes over the main column while selected; the
-    // active chat and any background sidecars keep running untouched underneath.
-    if app.agents.selected.is_some() {
-        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-            crate::ui::agents::draw_detail(app, ui, body, ctx);
-        });
-        return;
-    }
-    draw_chat_column(app, ui, body, ctx);
 }
 
 /// The chat / editor main column (gradient backdrop + top bar + chat/editor/split view).
-fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context, surface: &MainSurface) {
     let pal = app.theme.palette();
     // Subtle top gradient like the web UI (canvas-top → canvas over 240px).
     let top_h = 240.0_f32.min(rect.height());
@@ -2026,9 +2111,9 @@ fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
     });
     let content = Rect::from_min_max(pos2(rect.left(), rect.top() + topbar_h), rect.max);
     // AI change review tab: a full-width side-by-side diff (even while split mode is on).
-    if let Some(path) = app.tabs.iter().find(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::Diff).and_then(|t| t.path.clone()) {
+    if let MainSurface::Diff { path } = surface {
         ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-            changes::draw_diff_view(app, ui, content, ctx, &path);
+            changes::draw_diff_view(app, ui, content, ctx, path);
         });
         return;
     }
@@ -2036,7 +2121,7 @@ fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
     // top bar and shows the open file (full width) or a hint pointing at the docked chat.
     if app.chat_dock != ChatDock::Main {
         sidechat::clear_rects(app);
-        draw_docked_main(app, ui, content, ctx);
+        draw_docked_main(app, ui, content, ctx, surface);
         return;
     }
     // Side-question panel: docked right column beside the chat/editor, with a draggable
@@ -2048,13 +2133,15 @@ fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
         sidechat::clear_rects(app);
         (content, None)
     };
-    let split_mode = app.file_mode_split();
-    let split_path = app.split_file_path().map(str::to_string);
-    if let Some(path) = split_path {
+    let split_path = match surface {
         // Split mode (default): chat on the left, the opened file in the right-hand pane.
-        draw_split_view(app, ui, content, ctx, &path);
+        MainSurface::File { path } if app.file_mode_split() => Some(path.as_str()),
+        _ => None,
+    };
+    if let Some(path) = split_path {
+        draw_split_view(app, ui, content, ctx, path);
     } else {
-        let show_editor = !split_mode && app.tabs.iter().any(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File);
+        let show_editor = matches!(surface, MainSurface::File { .. });
         ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
             if show_editor {
                 editor::draw_editor(app, ui, content, ctx);
@@ -2073,18 +2160,15 @@ fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
 /// Main column body while the chat is docked in the sidebar or floating: a file opened in
 /// the split pane (or the active file tab in tabs mode) fills the column; otherwise a
 /// centred empty-state hint says where the chat went and how to bring it back.
-fn draw_docked_main(app: &mut NativeApp, ui: &mut Ui, content: Rect, ctx: &egui::Context) {
-    if let Some(path) = app.split_file_path().map(str::to_string) {
-        // Split mode: the right-hand file pane now takes the full main column width.
+fn draw_docked_main(app: &mut NativeApp, ui: &mut Ui, content: Rect, ctx: &egui::Context, surface: &MainSurface) {
+    if let MainSurface::File { path } = surface {
         ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-            editor::draw_editor_for(app, ui, content, ctx, &path, true);
-        });
-        return;
-    }
-    let active_file = app.tabs.iter().any(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File);
-    if active_file {
-        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-            editor::draw_editor(app, ui, content, ctx);
+            if app.file_mode_split() {
+                // Split mode: the right-hand file pane now takes the full main column width.
+                editor::draw_editor_for(app, ui, content, ctx, path, true);
+            } else {
+                editor::draw_editor(app, ui, content, ctx);
+            }
         });
         return;
     }
