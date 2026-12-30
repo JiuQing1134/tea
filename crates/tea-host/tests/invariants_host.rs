@@ -81,9 +81,9 @@ fn inv_b42_resolve_under_rejects_escapes_and_accepts_nested_relative_paths() {
     // A symlink component is refused (skipped when the host refuses symlinks).
     let link = root.join("link");
     #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(&base.path().join("outside"), &link).is_ok();
+    let linked = std::os::unix::fs::symlink(base.path().join("outside"), link.as_path()).is_ok();
     #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_dir(&base.path().join("outside"), &link).is_ok();
+    let linked = std::os::windows::fs::symlink_dir(base.path().join("outside"), link.as_path()).is_ok();
     #[cfg(not(any(unix, windows)))]
     let linked = false;
     if linked {

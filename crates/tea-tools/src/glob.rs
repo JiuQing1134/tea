@@ -351,9 +351,10 @@ mod tests {
         std::fs::write(ws.join("inside.txt"), "needle-inside\n").unwrap();
         std::fs::write(outside.join("secret.txt"), "needle-outside\n").unwrap();
         #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&outside, ws.join("outdir")).is_ok() && std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("link.txt")).is_ok();
+        let linked = std::os::unix::fs::symlink(outside.as_path(), ws.join("outdir")).is_ok()
+            && std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("link.txt")).is_ok();
         #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(&outside, ws.join("outdir")).is_ok()
+        let linked = std::os::windows::fs::symlink_dir(outside.as_path(), ws.join("outdir")).is_ok()
             && std::os::windows::fs::symlink_file(outside.join("secret.txt"), ws.join("link.txt")).is_ok();
         #[cfg(not(any(unix, windows)))]
         let linked = false;
@@ -363,7 +364,7 @@ mod tests {
         }
         // Self-referential loop: must not hang the walk either.
         #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&ws, ws.join("loop"));
+        let _ = std::os::unix::fs::symlink(ws.as_path(), ws.join("loop"));
         let ctx = ToolCtx::new(&ws, ws.join("artifacts"));
         let g = GlobTool.execute(&ToolCall { id: "g".into(), name: "glob".into(), arguments: json!({"pattern": "**/*"}) }, &ctx).await;
         assert!(!g.status.is_error(), "{}", g.preview);

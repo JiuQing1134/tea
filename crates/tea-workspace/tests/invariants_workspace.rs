@@ -124,9 +124,9 @@ fn inv_b41_delete_session_refuses_traversal_and_symlink_and_deletes_real_dir() {
     // creating symlinks).
     let link = new_root.join("ses_link");
     #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    let linked = std::os::unix::fs::symlink(outside.as_path(), link.as_path()).is_ok();
     #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+    let linked = std::os::windows::fs::symlink_dir(outside.as_path(), link.as_path()).is_ok();
     #[cfg(not(any(unix, windows)))]
     let linked = false;
     if linked {
