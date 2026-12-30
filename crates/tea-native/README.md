@@ -19,7 +19,8 @@ Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL
 | `src/folder_picker.rs` | 系统文件夹选择对话框：Windows `IFileOpenDialog`（raw-dylib FFI）、macOS `osascript`、Linux `zenity`→`kdialog` 回退；外部程序只接收 argv，不经过 shell |
 | `src/platform.rs` | 初始窗口放置（Windows 工作区 `SPI_GETWORKAREA` + DPI；其它平台回退）、Windows 11 圆角偏好（DWM corner preference）、Windows 系统 UI 语言 |
 | `src/rpc.rs` | sidecar 进程管理（stdin / stdout / stderr 线程 + `UiMsg` 通道）、后台 CLI 调用 |
-| `src/diff.rs` | 统一 diff → 结构化 JSON（Changes 视图） |
+| `src/diff.rs` | 统一 diff → 结构化 JSON（Changes 视图）；`side_by_side(before, after)` 行级双边对齐（LCS + 大输入线性回退）与 `side_stats` |
+| `src/ui/changes.rs` | AI 改动双边对比标签页：Before / After 两栏（行号、+N/-M、增删着色、4000 行上限）、确认修改（`change_accept`）/ 撤销修改（`change_revert`）按钮、Accepted / Reverted 状态 |
 | `src/debug.rs` | 进程内 DAP 引擎：独立工作线程（tokio + `tea-dap`）持有 `DebugRegistry`（多会话、条件断点、实时断点同步、监视表达式），UI 读 JSON 快照；含 `tea-fake-dap` 端到端测试 |
 | `src/pricing.rs` | 模型参考价（CNY / 1M tokens）、上下文窗口、token / 耗时 / 费用格式化；单元测试 |
 | `src/reasoning.rs` | 推理强度挡位：只读发现本机 Codex 模型目录（`model_catalog_json` / `commandcode-models.json` / `models_cache.json` / `models.json`，mtime+size 失效缓存）读取每模型 `supported_reasoning_levels`；未知模型回退 `minimal/low/medium/high/xhigh/max/ultra/ultrahigh`；`effort_choices` / `effort_label`；单元测试 |
@@ -38,7 +39,7 @@ Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL
 | `src/ui/editor.rs` | 文本编辑器（行号、语法高亮、断点 gutter 点击切换、跳转 / 保存）与 Office 结构预览（docx / pptx / xlsx） |
 | `src/ui/settings.rs` | 设置中心 8 页（外观与语言 / 模型与 API / 提示词 / Skills / Plugins / Agent & session / Workspace trust / Host, balance & session）及可复用的安全区（taint 清除、持久授权撤销与两步清空）；卡片折叠持久化 |
 | `src/ui/overlays.rs` | Toast（Tooltip）、审批模态框（每帧置顶 fail-closed）、全部浮窗（`Order::Middle`，与主界面同层点击置前，`raise_window` / `window_is_front`；拖动条覆盖卡片顶部 20px 内边距）：会话菜单、Fork/Rewind、Item/Prompt 编辑、Task Diff/Steer、未保存关闭确认，以及新会话设置 / 工作区信任与安全区 / Host / Problems / Events & Output 小对话框 |
-| `src/ui_tests.rs` | 61 项测试的一部分：自绘控件、菜单与搜索/快捷键、窄窗抽屉、设置 8 页与安全区、编辑器保存/冲突/草稿恢复、Composer（入队 / Esc / 推理 / 权限 / 拖拽调整大小）、模型与独立调试窗口、窗口层叠与顶边拖动（`ViewportCommand` 捕获）、按模型推理挡位 |
+| `src/ui_tests.rs` | 205 项测试的一部分：自绘控件、菜单与搜索/快捷键、窄窗抽屉、设置 8 页与安全区、编辑器保存/冲突/草稿恢复、Composer（入队 / Esc / 推理 / 权限 / 拖拽调整大小）、模型与独立调试窗口、窗口层叠与顶边拖动（`ViewportCommand` 捕获）、按模型推理挡位 |
 | `build.rs` + `tea.rc` | Windows 下用 `windres` 把 `icons/icon.ico` 编译为 exe 资源（图标）；找不到 windres 时跳过并警告 |
 
 ## 跨平台与窗口行为
@@ -53,7 +54,7 @@ Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL
 
 ```bash
 cargo build --release -p tea-native     # 产物在 E:/tea-build/target/release/tea-native.exe（按规则 C12 在 E 盘编译，复制到 D 盘）（约 25 MB）
-cargo test -p tea-native                # 61 个用例
+cargo test -p tea-native                # 205 个用例
 cargo xtask make-icon                       # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 cargo xtask release-check                   # 全量门禁（含本 crate 测试）
 ```
@@ -149,3 +150,20 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - `src/ui/sidebar.rs`：`draw_rail` 图标改为 `Sense::click_and_drag()`：拖拽时浮起图标跟随指针 + 插入线，松开落位并保存；右键图标/空白处打开 rail 菜单；底部新增 `Icon::Sliders` 自定义按钮；`draw_icons_dialog`（9 行开关 + ↑/↓ + 恢复默认，Team 在 `agents_tab` 放置下有说明）。
 - `src/ui/overlays.rs`：`draw_rail_menu`（Hide {name} / Reset sidebar icons / Customize sidebar icons，外部点击与 Esc 关闭）；`draw_dialog` 接入 `Dialog::SidebarIcons`；`src/ui/settings.rs` 外观页新增 Activity bar 入口卡片；`src/ui/mod.rs` Esc 关闭 rail 菜单。
 - i18n `remediation.json` 6 语言各 +12 键；新增无头测试 `rail_customization_drag_reorder_hide_show_and_persist`（拖拽排序/右键隐藏/对话框开关与排序/重置/最后一项保护/持久化与规范化）。`cargo test -p tea-native` **172 passed**；`cargo clippy -p tea-native --all-targets --offline --no-deps -- -D warnings` 通过；`cargo fmt -p tea-native -- --check` 通过。
+
+
+## 第四十九轮（2026-12-30）：PTC 模式（Programmatic Tool Calling）
+
+- 新 crate `tea-ptc`（Boa 0.22 + oxc 0.164）；内核 `RunConfig.ptc` / `run_code` / `ptc/*` 事件；CLI `--ptc`、RPC `set_ptc_mode`、设置「智能体与会话 → PTC mode」；详见 `RELEASE.md` 第四十九轮。
+
+## 第五十轮（2026-12-30）：改动双边对比 + 互通总线 + 订阅 UI + 可停靠聊天 + 命令面板 / 用量环 / 审批 Diff
+
+- `src/ui/changes.rs`（新）+ `src/diff.rs::side_by_side`：Source Control 默认作用域「AI 改动」列出本会话 `file/changed`（未 accepted/reverted）的 AI 改动（工具标签 / 路径 / Pending），点击打开全宽 Diff 标签页（Before | After 两栏、行号、`+N/-M`、增删着色、4000 行上限）；「Confirm change」发 RPC `change_accept`，「Revert change」发 `change_revert`（撤销后重读 after 文本、重载打开的 FileBuf 并刷新 git 改动）；pre-image 经 `artifact_read` 取回并缓存；`Pending::{ChangeAccept, ChangeRevert, ArtifactRead}`。
+- 审批卡（`ui/overlays.rs` + `state.rs`）：`ApprovalRequest` 新增 `risk` / `diff`（解析 `approval_request` 记录的字段），显示风险药丸（low/medium/high/critical）与可着色滚动 Diff 预览；模态体可滚动以适配 1000×640。
+- 聊天面板可拖动停靠（`app.rs` / `settings.rs` / `ui/mod.rs` / `ui/chat.rs`）：`ChatDock{Main, Sidebar, Float}`、`chat_dock` / `chat_float` / `chat_sidebar_ratio` 持久化；顶栏左侧 20px 把手拖动 → 3 个投放区（侧边栏 / 主区域 / 底部浮动条）高亮；侧边栏上下分区（6px 分隔缝，双击复位 0.5）；浮动窗口 `Order::Middle` 可移动 / 可缩放；右键盘「Dock chat to sidebar / main area / Float chat」。
+- CLI 订阅（`tea_agents::subscription::detect_all` 后台线程 → `UiMsg::CliSubs`）：设置 → 模型与 API 新增「Local CLI subscriptions」卡片（Claude Code / Codex 版本与登录状态 + 「New session with …」→ Agents 新建表单预选 provider）；Agents 新建表单显示订阅提示。
+- 命令面板（新 `src/ui/palette.rs`）：`Ctrl+Shift+P` 居中浮层（输入框 + 最多 10 行、↑↓ Enter Esc、点击外部关闭），27 条命令（9 视图、4 设置页、新建对话 / 对话框、切换侧边栏、循环主题、调试窗口、外部终端、压缩、聊天停靠）。
+- 用量环（`ui/chat.rs::draw_ctx_popup`）：56px 环形图（输入 / 缓存读 / 缓存写 / 输出 + 总 token + 缓存命中率），在会话用量为 0 时隐藏。
+- Agents 视图 bus 信息（`agents.rs` / `ui/agents.rs`）：`AgentMsg::BusPeers(Vec<BusPeerView>)` 经 `tea_bus::Bus` 同步；成员行显示当前操作 + 进度（行高 66→82），等待审批 / 提问状态覆盖状态文字；详情头部显示操作 + 进度 + 当前任务。
+- 欢迎页本地日期时间（`time` crate `now_local`）。
+- i18n `remediation.json` 6 语言各 475 键（键集一致）；无头测试 205 项。

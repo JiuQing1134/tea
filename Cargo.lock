@@ -4947,6 +4947,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tea-agents",
+ "tea-bus",
  "tea-config",
  "tea-dap",
  "tea-host",

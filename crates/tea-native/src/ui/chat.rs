@@ -3850,6 +3850,103 @@ fn context_categories(c: &Value) -> (Vec<(&'static str, f64)>, f64) {
     }
 }
 
+/// Total tokens recorded for the session across input, cache read, cache write and output.
+fn usage_total(u: &crate::state::Usage) -> u64 {
+    u.input.saturating_add(u.output).saturating_add(u.cache_read).saturating_add(u.cache_write)
+}
+
+/// Session cache-hit percentage: `cache_read / (input + cache_read)`, `None` when there
+/// was no prompt-side input at all.
+fn cache_hit_pct(u: &crate::state::Usage) -> Option<f32> {
+    let denom = u.input.saturating_add(u.cache_read);
+    (denom > 0).then(|| u.cache_read as f32 / denom as f32 * 100.0)
+}
+
+/// Donut ring for session usage: a `pal.surface_3` track with four clockwise segments
+/// (uncached input, cache read, cache write, output) starting at the top (-90°), drawn as
+/// 40-point polylines with an 8 px stroke on a 24 px centre-line radius (56 px diameter).
+fn draw_usage_ring(painter: &egui::Painter, center: Pos2, pal: &Palette, u: &crate::state::Usage, total: u64) {
+    let radius = 24.0_f32;
+    let width = 8.0_f32;
+    painter.circle_stroke(center, radius, Stroke::new(width, pal.surface_3));
+    if total == 0 {
+        return;
+    }
+    let segments: [(u64, Color32); 4] = [(u.input, pal.primary), (u.cache_read, pal.success), (u.cache_write, pal.violet), (u.output, pal.warning)];
+    let mut start = -std::f32::consts::FRAC_PI_2;
+    for (n, color) in segments {
+        if n == 0 {
+            continue;
+        }
+        let sweep = std::f32::consts::TAU * (n as f64 / total as f64) as f32;
+        let steps = 40usize;
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let angle = start + sweep * (i as f32 / steps as f32);
+                center + vec2(angle.cos(), angle.sin()) * radius
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+        start += sweep;
+    }
+}
+
+fn usage_legend_row(ui: &mut Ui, pal: &Palette, color: Color32, label: &str, tokens: u64) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.0, color);
+        ui.label(RichText::new(label).size(10.5).color(pal.text_2));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(crate::pricing::fmt_tokens(tokens as f64)).font(FontId::monospace(10.0)).color(if tokens > 0 {
+                pal.text_2
+            } else {
+                pal.muted
+            }));
+        });
+    });
+}
+
+/// Session totals block at the top of the context popover: donut ring + legend of input /
+/// cache read / cache write / output, then the total and cache-hit rate. Renders nothing
+/// until the session has recorded some usage.
+fn draw_session_usage(ui: &mut Ui, pal: &Palette, u: &crate::state::Usage) {
+    let total = usage_total(u);
+    if total == 0 {
+        return;
+    }
+    ui.label(RichText::new(t("Session usage")).size(11.5).color(pal.text).strong());
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let (ring, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+        draw_usage_ring(ui.painter(), ring.center(), pal, u, total);
+        let legend_w = (ui.available_width() - 8.0).max(120.0);
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(vec2(legend_w, 56.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(legend_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            usage_legend_row(ui, pal, pal.primary, &t("Input"), u.input);
+            usage_legend_row(ui, pal, pal.success, &t("Cache read"), u.cache_read);
+            usage_legend_row(ui, pal, pal.violet, &t("Cache write"), u.cache_write);
+            usage_legend_row(ui, pal, pal.warning, &t("Output"), u.output);
+        });
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let total_text = tv("Total {n} tokens", &[("n", &crate::pricing::fmt_tokens(total as f64))]);
+        ui.label(RichText::new(total_text).size(10.5).color(pal.text_2));
+        if let Some(pct) = cache_hit_pct(u) {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{} {:.0}%", t("Cache hit"), pct)).size(10.5).color(pal.muted));
+            });
+        }
+    });
+    ui.add_space(4.0);
+    let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rule, 0.0, pal.border);
+    ui.add_space(4.0);
+}
+
 fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
     let pal = app.theme.palette();
     let (total, window, pct) = context_usage(&app.state, &app.settings.context_window);
@@ -3864,6 +3961,7 @@ fn draw_ctx_popup(app: &mut NativeApp, ui: &mut Ui) {
             }
         });
     });
+    draw_session_usage(ui, pal, &app.state.usage);
     let Some(c) = app.state.context.clone() else {
         ui.label(RichText::new(t("No context usage yet — it appears after the first model call.")).size(11.5).color(pal.muted));
         return;

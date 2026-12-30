@@ -20,8 +20,84 @@ pub enum AgentMsg {
     Timeline(AgentTimeline),
     Focus(String),
     Status(String),
-    Toast { level: String, text: String },
+    Toast {
+        level: String,
+        text: String,
+    },
     Error(String),
+    /// Interop bus peer states read from every workspace the hub knows about.
+    BusPeers(Vec<BusPeerView>),
+}
+
+/// Compact projection of a `tea_bus::PeerState` for the Agents view: what another agent
+/// is doing right now (operation, progress, current task) and its lifecycle status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusPeerView {
+    pub peer: String,
+    /// Canonical snake_case bus status (`working`, `idle`, `waiting_approval`,
+    /// `waiting_input`, `done`, `offline`).
+    pub status: String,
+    /// `(tool, summary)` of the operation currently executing.
+    pub operation: Option<(String, String)>,
+    /// `(done, total, current step)` of the current task.
+    pub progress: Option<(u32, u32, Option<String>)>,
+    pub current_task: Option<String>,
+}
+
+impl BusPeerView {
+    pub fn from_peer(state: &tea_bus::PeerState) -> Self {
+        let operation = state
+            .operation
+            .as_ref()
+            .map(|o| (o.tool.trim().to_string(), o.summary.trim().to_string()))
+            .filter(|(tool, summary)| !tool.is_empty() || !summary.is_empty());
+        let progress = state.progress.as_ref().map(|p| (p.done, p.total, p.step.clone()));
+        let current_task = state.current_task.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        Self { peer: state.peer.trim().to_string(), status: state.status.as_str().to_string(), operation, progress, current_task }
+    }
+}
+
+/// One-line operation summary for a bus peer: `tool · summary` plus `(done/total)` when
+/// progress is known. `None` when the peer reports neither an operation nor progress.
+pub fn bus_line(view: &BusPeerView) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((tool, summary)) = &view.operation {
+        let op = match (tool.is_empty(), summary.is_empty()) {
+            (false, false) => format!("{tool} · {summary}"),
+            (false, true) => tool.clone(),
+            (true, false) => summary.clone(),
+            (true, true) => String::new(),
+        };
+        if !op.is_empty() {
+            parts.push(op);
+        }
+    }
+    if let Some((done, total, _)) = &view.progress {
+        parts.push(if *total > 0 { format!("({done}/{total})") } else { format!("({done})") });
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Detail-view status line: [`bus_line`] plus the peer's current task.
+pub fn bus_detail_line(view: &BusPeerView) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(line) = bus_line(view) {
+        parts.push(line);
+    }
+    if let Some(task) = &view.current_task {
+        parts.push(task.clone());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Existing status-pill copy for bus states that need the user's attention. `None` for
+/// statuses the agent summary already conveys (or that have no dedicated label).
+pub fn bus_status_override(status: &str) -> Option<&'static str> {
+    match status {
+        "waiting_approval" => Some("Needs approval"),
+        "waiting_input" => Some("Needs input"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,6 +178,9 @@ pub struct AgentsState {
     pub directive_auto: bool,
     pub directive_max: u32,
     pub status: String,
+    /// Interop bus peers keyed by peer id (same shape as agent keys: `claude:<id>`,
+    /// `tea:<sid>`, `codex:<id>`, `acp:<agent>:<session>`).
+    pub bus_peers: HashMap<String, BusPeerView>,
     /// Decoded PNG brand icons (agent/provider keys → texture).
     pub icon_textures: HashMap<String, Option<egui::TextureHandle>>,
     // Rects recorded for headless UI tests.
@@ -147,6 +226,7 @@ impl AgentsState {
             directive_auto: true,
             directive_max: 8,
             status: String::new(),
+            bus_peers: HashMap::new(),
             icon_textures: HashMap::new(),
             row_rects: Vec::new(),
             new_rect: None,
@@ -258,10 +338,42 @@ fn drain_events(hub: &mut tea_agents::Hub, ctx: &egui::Context, tx: &Sender<crat
     }
 }
 
+/// Read every interop bus peer state relevant to the hub: one bus per workspace the hub's
+/// agents live in, or the `TEA_BUS_DIR` override when that variable is set. Peers are
+/// merged by peer id (sorted for deterministic UI updates).
+fn read_bus_peers(hub: &tea_agents::Hub) -> Vec<BusPeerView> {
+    let tea_home = hub.paths().tea_home.clone();
+    let mut workspaces: Vec<std::path::PathBuf> = Vec::new();
+    if std::env::var_os("TEA_BUS_DIR").is_some_and(|v| !v.is_empty()) {
+        workspaces.push(std::env::current_dir().unwrap_or_default());
+    } else {
+        for agent in hub.agents() {
+            if let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let path = std::path::PathBuf::from(ws);
+                if !workspaces.contains(&path) {
+                    workspaces.push(path);
+                }
+            }
+        }
+    }
+    let mut by_peer: std::collections::BTreeMap<String, BusPeerView> = std::collections::BTreeMap::new();
+    for ws in workspaces {
+        let bus = tea_bus::Bus::discover(&ws, &tea_home);
+        for peer in bus.peers() {
+            let view = BusPeerView::from_peer(&peer);
+            if !view.peer.is_empty() {
+                by_peer.insert(view.peer.clone(), view);
+            }
+        }
+    }
+    by_peer.into_values().collect()
+}
+
 fn publish_snapshot(hub: &mut tea_agents::Hub, ctx: &egui::Context, tx: &Sender<crate::rpc::UiMsg>) {
     let snap = hub.refresh();
     emit(ctx, tx, AgentMsg::Snapshot(snap));
     drain_events(hub, ctx, tx);
+    emit(ctx, tx, AgentMsg::BusPeers(read_bus_peers(hub)));
 }
 
 fn worker_loop(ctx: egui::Context, tx: Sender<crate::rpc::UiMsg>, cmd_rx: mpsc::Receiver<HubCommand>) {
@@ -576,6 +688,9 @@ impl NativeApp {
                 self.agents.status.clear();
                 self.state.toast("error", e);
             }
+            AgentMsg::BusPeers(peers) => {
+                self.agents.bus_peers = peers.into_iter().map(|p| (p.peer.clone(), p)).collect();
+            }
         }
     }
 
@@ -584,5 +699,70 @@ impl NativeApp {
             bridge.send(HubCommand::Shutdown);
         }
         self.agents_bridge = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tea_agents::types::{AgentStatus, AgentSummary, Provider};
+
+    fn peer_view(peer: &str, status: tea_bus::PeerStatus) -> BusPeerView {
+        let state = tea_bus::PeerState {
+            peer: peer.into(),
+            provider: "claude".into(),
+            name: "Claude Code".into(),
+            status,
+            current_task: Some("Fix the parser".into()),
+            progress: Some(tea_bus::Progress { done: 2, total: 5, step: Some("cargo test".into()) }),
+            operation: Some(tea_bus::Operation { tool: "bash".into(), summary: "cargo test".into(), resource: None, since_ms: 0 }),
+            ..Default::default()
+        };
+        BusPeerView::from_peer(&state)
+    }
+
+    #[test]
+    fn bus_peer_view_projects_state_and_formats_compact_lines() {
+        let view = peer_view("claude:cc1", tea_bus::PeerStatus::Working);
+        assert_eq!(view.peer, "claude:cc1");
+        assert_eq!(view.status, "working");
+        assert_eq!(view.operation.as_ref().map(|(t, s)| (t.as_str(), s.as_str())), Some(("bash", "cargo test")));
+        assert_eq!(view.progress.as_ref().map(|(d, t, _)| (*d, *t)), Some((2, 5)));
+        assert_eq!(view.current_task.as_deref(), Some("Fix the parser"));
+        assert_eq!(bus_line(&view).as_deref(), Some("bash · cargo test (2/5)"));
+        assert_eq!(bus_detail_line(&view).as_deref(), Some("bash · cargo test (2/5) · Fix the parser"));
+
+        // A peer with only a current task still gets a detail line but no fleet row line.
+        let quiet = BusPeerView {
+            peer: "tea:s1".into(),
+            status: "waiting_input".into(),
+            operation: None,
+            progress: None,
+            current_task: Some("Answer the question".into()),
+        };
+        assert_eq!(bus_line(&quiet), None);
+        assert_eq!(bus_detail_line(&quiet).as_deref(), Some("Answer the question"));
+        // Empty operation/progress components never produce dangling separators.
+        let sparse =
+            BusPeerView { peer: "codex:x".into(), status: "idle".into(), operation: Some((String::new(), String::new())), progress: None, current_task: None };
+        assert_eq!(bus_line(&sparse), None);
+        assert_eq!(bus_detail_line(&sparse), None);
+    }
+
+    #[test]
+    fn agents_state_joins_bus_peers_with_agent_summaries_by_key() {
+        let agent =
+            AgentSummary { key: "claude:cc1".into(), provider: Provider::Claude, native_id: "cc1".into(), status: AgentStatus::Working, ..Default::default() };
+        let mut state = AgentsState::new();
+        let view = peer_view("claude:cc1", tea_bus::PeerStatus::WaitingApproval);
+        state.bus_peers.insert(view.peer.clone(), view);
+        let joined = state.bus_peers.get(&agent.key).expect("bus peer keyed like the agent summary");
+        assert_eq!(joined.status, "waiting_approval");
+        assert_eq!(bus_line(joined).as_deref(), Some("bash · cargo test (2/5)"));
+        assert_eq!(bus_status_override(&joined.status), Some("Needs approval"));
+        assert_eq!(bus_status_override("waiting_input"), Some("Needs input"));
+        assert_eq!(bus_status_override("working"), None);
+        assert_eq!(bus_status_override("idle"), None);
+        assert!(state.bus_peers.get("codex:cx1").and_then(bus_line).is_none());
     }
 }

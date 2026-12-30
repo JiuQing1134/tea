@@ -35,7 +35,10 @@
 //! on `std`, `serde`, `serde_json`, `fs2`, `time`, `tea-config` and
 //! `tea-team`.
 //!
-//! ```
+//! Example (illustrative; no_run is not enough here because linking doctests in
+//! a multi-crate Windows GNU workspace is environment-sensitive, so it is ignored):
+//!
+//! ```ignore
 //! use tea_bus::{Bus, BusMessage, PeerState, PeerStatus};
 //!
 //! let dir = std::env::temp_dir().join(format!("tea-bus-doc-{}", std::process::id()));

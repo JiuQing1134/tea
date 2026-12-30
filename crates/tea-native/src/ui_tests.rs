@@ -4423,3 +4423,191 @@ fn local_cli_subscriptions_render_in_settings_and_start_agent() {
     h.step(vec![]);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn command_palette_opens_filters_runs_and_closes() {
+    use crate::app::ChatDock;
+    let cfg = temp_dir("cmd_palette_cfg");
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.cfg_dir = cfg.clone();
+    let mods = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+
+    // Ctrl+Shift+P opens the palette without triggering Ctrl+P quick open.
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_some(), "Ctrl+Shift+P opens the command palette");
+    assert!(!h.app.search.focus, "Ctrl+Shift+P must not focus the title-bar search");
+    let panel = h.app.cmd_palette_rect.expect("palette panel rect recorded");
+    assert!(panel.width() >= 460.0 && panel.width() <= 620.0 + 1.0, "panel width clamped 460..620: {panel:?}");
+    assert!((panel.center().x - 640.0).abs() < 2.0, "panel is horizontally centered: {panel:?}");
+    assert!((panel.top() - 80.0).abs() < 2.0, "panel sits near the top (y≈80): {panel:?}");
+    assert_eq!(h.app.cmd_palette_row_rects.len(), 10, "at most 10 rows are visible");
+    assert!(h.app.cmd_palette_row_rects.iter().all(|(_, r)| (r.height() - 28.0).abs() < 0.5), "rows are 28px high");
+
+    // Typing filters; ArrowDown moves the selection; Enter runs it and closes the palette.
+    h.text("dock");
+    let rows: Vec<usize> = h.app.cmd_palette_row_rects.iter().map(|(i, _)| *i).collect();
+    assert_eq!(rows, vec![0, 1, 2], "the two dock commands and Float chat match 'dock'");
+    assert_eq!(h.app.cmd_palette.as_ref().map(|s| s.sel), Some(0));
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.app.cmd_palette.as_ref().map(|s| s.sel), Some(1), "ArrowDown moves the selection");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.cmd_palette.is_none(), "Enter runs the selected command and closes the palette");
+    assert!(h.app.cmd_palette_rect.is_none(), "closed palette clears its recorded rect");
+    assert_eq!(h.app.chat_dock, ChatDock::Sidebar, "selected 'Dock chat to sidebar' ran");
+    assert!(h.app.sidebar_open);
+    h.app.set_chat_dock(ChatDock::Main, &h.ctx);
+
+    // "Problems…" via keyboard: one filtered row, Enter opens the Problems dialog/tab.
+    h.key(Key::P, mods);
+    h.text("problems");
+    assert_eq!(h.app.cmd_palette.as_ref().map(|s| s.query.as_str()), Some("problems"));
+    assert_eq!(h.app.cmd_palette_row_rects.len(), 1, "only the Problems command matches");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.cmd_palette.is_none());
+    assert_eq!(h.app.dialog, Some(Dialog::Problems));
+    assert_eq!(h.app.dialog_tab, ActivityTab::Problems);
+
+    // Arrow keys wrap: ArrowUp from row 0 selects the last command, ArrowDown wraps back.
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_some(), "palette reopens after running a command");
+    h.key(Key::ArrowUp, Modifiers::NONE);
+    let last = h.app.cmd_palette.as_ref().map(|s| s.sel).unwrap_or(0);
+    assert!(last > 0, "ArrowUp wraps from the first row to the last command");
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.app.cmd_palette.as_ref().map(|s| s.sel), Some(0), "ArrowDown wraps back to the first row");
+
+    // Clicking a filtered row runs it: "Go to Files" switches the left view.
+    h.text("files");
+    assert_eq!(h.app.cmd_palette_row_rects.len(), 1, "'files' matches only Go to Files");
+    let row = h.app.cmd_palette_row_rects[0].1;
+    h.click(row.center().x, row.center().y);
+    assert!(h.app.cmd_palette.is_none(), "clicking a row closes the palette");
+    assert_eq!(h.app.left_view, LeftView::Files, "Go to Files switched the sidebar view");
+
+    // Settings command opens the settings hub at the requested page.
+    h.key(Key::P, mods);
+    h.text("prompts");
+    assert_eq!(h.app.cmd_palette_row_rects.len(), 1, "'prompts' matches Settings: Prompts");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.cmd_palette.is_none());
+    assert!(h.app.settings_open, "Settings: Prompts opens the settings window");
+    assert_eq!(h.app.settings_page, SettingsPage::Prompts);
+    h.app.settings_open = false;
+
+    // Esc closes the palette.
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_some());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.cmd_palette.is_none(), "Esc closes the command palette");
+    assert!(h.app.cmd_palette_rect.is_none());
+
+    // Clicking outside closes the palette.
+    h.key(Key::P, mods);
+    assert!(h.app.cmd_palette.is_some());
+    let panel = h.app.cmd_palette_rect.expect("palette laid out");
+    let outside = pos2((panel.right() + 40.0).min(1260.0), (panel.bottom() + 60.0).min(780.0));
+    assert!(!panel.contains(outside));
+    h.click(outside.x, outside.y);
+    assert!(h.app.cmd_palette.is_none(), "clicking outside closes the command palette");
+    assert!(h.app.cmd_palette_row_rects.is_empty());
+
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn context_popup_draws_session_usage_ring_and_legend() {
+    use crate::state::Usage;
+    let cfg = temp_dir("ctx_usage_cfg");
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.cfg_dir = cfg.clone();
+    h.app.ctx_anchor = Some(Rect::from_min_size(pos2(600.0, 720.0), vec2(120.0, 28.0)));
+    h.app.ctx_popup = true;
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.ctx_popup, "ctx popup stays open without clicks");
+    let base = h.app.ctx_popup_rect.expect("ctx popup laid out");
+    assert!(base.width() > 300.0, "popup keeps its width: {base:?}");
+
+    // Session totals > 0 add the ring + legend even before a context snapshot exists.
+    h.app.state.context = None;
+    h.app.state.usage = Usage { input: 12_000, output: 3_000, cache_read: 36_000, cache_write: 4_000, requests: 5 };
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.ctx_popup, "ctx popup still open with usage");
+    let with_usage = h.app.ctx_popup_rect.expect("ctx popup laid out with session usage");
+    assert!(with_usage.height() > base.height() + 40.0, "session ring block grows the popup: base={base:?} usage={with_usage:?}");
+    assert!(with_usage.bottom() <= base.bottom() + 1.0, "the popup stays anchored by its bottom edge");
+
+    // Ring + legend and the context category table render together.
+    h.app.state.context = Some(serde_json::json!({
+        "reported_input_tokens": 50_000,
+        "estimated": {"system": 2_000.0, "rules": 1_000.0, "memory": 0.0, "skills": 500.0, "tools_builtin": 1_500.0, "tools_mcp": 0.0, "messages": 8_000.0, "total": 13_000.0}
+    }));
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.ctx_popup, "ctx popup renders with usage + context categories");
+    let with_ctx = h.app.ctx_popup_rect.expect("ctx popup rect with context");
+    assert!(with_ctx.height() > with_usage.height(), "context categories add below the usage block");
+
+    // Zero usage renders no session block (the popup shrinks back).
+    h.app.state.usage = Usage::default();
+    h.step(vec![]);
+    h.step(vec![]);
+    let no_usage = h.app.ctx_popup_rect.expect("ctx popup rect without usage");
+    assert!(no_usage.height() < with_ctx.height());
+
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn agents_view_bus_peers_add_operation_line_and_attention_status() {
+    use crate::agents::{AgentMsg, BusPeerView};
+    use tea_agents::types::{AgentStatus, AgentSummary, Capabilities, HubSnapshot, Provider};
+    let mut h = Headless::new(1280.0, 800.0);
+    let ws = temp_dir("agents_bus_ws");
+    let agent = AgentSummary {
+        key: "claude:cc1".into(),
+        provider: Provider::Claude,
+        native_id: "cc1".into(),
+        title: "Claude worker".into(),
+        workspace: Some(ws.to_string_lossy().to_string()),
+        status: AgentStatus::Working,
+        live: true,
+        managed: true,
+        source: "background".into(),
+        capabilities: Capabilities { follow_up: true, steer: true, interrupt: true, stop: true, ..Default::default() },
+        ..Default::default()
+    };
+    h.app.handle_agents_msg(AgentMsg::Snapshot(HubSnapshot {
+        agents: vec![agent],
+        approvals: vec![],
+        directives: vec![],
+        warnings: vec![],
+        conflicts: vec![],
+    }));
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Agents, &h.ctx);
+    h.step(vec![]);
+    let plain_row = h.app.agents.row_rects.iter().find(|(k, _)| k == "claude:cc1").expect("agent row").1;
+    assert!((plain_row.height() - 66.0).abs() < 0.5, "without bus state rows keep their 66px height");
+
+    h.app.handle_agents_msg(AgentMsg::BusPeers(vec![BusPeerView {
+        peer: "claude:cc1".into(),
+        status: "waiting_approval".into(),
+        operation: Some(("bash".into(), "cargo test".into())),
+        progress: Some((2, 5, None)),
+        current_task: Some("Fix the parser".into()),
+    }]));
+    h.step(vec![]);
+    h.step(vec![]);
+    let bus_row = h.app.agents.row_rects.iter().find(|(k, _)| k == "claude:cc1").expect("agent row with bus").1;
+    assert!(bus_row.height() > plain_row.height(), "bus operation line makes room under the name: {bus_row:?}");
+    assert!(h.app.agents.bus_peers.contains_key("claude:cc1"));
+
+    // Selecting the row draws the detail header bus line (operation + progress + task).
+    h.click(bus_row.center().x, bus_row.center().y);
+    assert_eq!(h.app.agents.selected.as_deref(), Some("claude:cc1"));
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.agents.detail_rect.is_some());
+    let _ = std::fs::remove_dir_all(&ws);
+}

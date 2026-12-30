@@ -34,6 +34,17 @@ async fn lowbox_confines_writes_to_workspace() {
     let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(lowbox_tmp_dir(&ws));
     std::fs::create_dir_all(&ws).unwrap();
+    // Environment probe: some hosts block icacls (an endpoint policy can make it
+    // exit with code -1 and no output at all). The helper needs icacls to label
+    // the workspace for the low-integrity token, so skip this integration test
+    // when the system tool cannot run here (the rest of the suite still runs).
+    match std::process::Command::new("icacls").arg(&ws).output() {
+        Ok(o) if o.status.success() && !o.stdout.is_empty() => {}
+        other => {
+            eprintln!("skipping lowbox_confines_writes_to_workspace: icacls is unavailable on this host ({other:?})");
+            return;
+        }
+    }
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(ws.join("existing.txt"), "seed\n").unwrap();
     std::fs::create_dir_all(ws.join(".tea").join("sessions")).unwrap();

@@ -8,7 +8,9 @@ use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rec
 use tea_agents::catalog::{agent_icon_png, find_agent, AGENT_CATALOG};
 use tea_agents::types::{AgentEvent, AgentEventKind, AgentStatus, AgentSummary, AgentTimeline, HubCommand, PendingApproval, Provider};
 
-use crate::agents::{paint_brand_tile, status_color, AgentFilter, AgentMsg, AgentsState, NEW_AGENT_KEY};
+use crate::agents::{
+    bus_detail_line, bus_line, bus_status_override, paint_brand_tile, status_color, AgentFilter, AgentMsg, AgentsState, BusPeerView, NEW_AGENT_KEY,
+};
 use crate::app::NativeApp;
 use crate::i18n::{t, tv};
 use crate::ui::{self, Btn};
@@ -69,6 +71,15 @@ fn status_label(status: AgentStatus) -> String {
         AgentStatus::Failed => t("Failed"),
         AgentStatus::Offline => t("History"),
         AgentStatus::Unknown => t("Unknown"),
+    }
+}
+
+/// Status text for an agent row / detail header: a bus peer blocked on approval or input
+/// overrides the locally derived label so the fleet shows that it needs the user.
+fn status_label_with_peer(agent: &AgentSummary, peer: Option<&BusPeerView>) -> String {
+    match peer.and_then(|p| bus_status_override(&p.status)) {
+        Some(key) => t(key),
+        None => status_label(agent.status),
     }
 }
 
@@ -196,12 +207,21 @@ pub fn draw_sidebar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         textures.push(icon_texture_for(ctx, &mut app.agents, a.provider, &icon_key, &icon_name));
         icons.push((icon_key, icon_name));
     }
+    // Interop bus state joined by agent key: the live operation line (if any) and the
+    // attention status overriding the local label.
+    let bus_lines: Vec<Option<String>> = agents.iter().map(|a| app.agents.bus_peers.get(&a.key).and_then(bus_line)).collect();
+    let peer_status: Vec<String> = agents.iter().map(|a| status_label_with_peer(a, app.agents.bus_peers.get(&a.key))).collect();
     egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("agents-list").max_height(avail_h).auto_shrink([false, false]).show(
         ui,
         |ui| {
             ui.set_width(ui.available_width());
-            for ((a, tex), (_, icon_name)) in agents.iter().zip(textures.iter()).zip(icons.iter()) {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::click());
+            for (i, a) in agents.iter().enumerate() {
+                let tex = &textures[i];
+                let icon_name = icons[i].1.as_str();
+                let bus = bus_lines[i].as_deref();
+                let status_text = peer_status[i].as_str();
+                let row_h = if bus.is_some() { 82.0 } else { 66.0 };
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 let is_sel = selected.as_deref() == Some(a.key.as_str());
                 let hovered = resp.hovered();
                 let bg = if is_sel {
@@ -227,14 +247,21 @@ pub fn draw_sidebar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 let text_left = icon_rect.right() + 8.0;
                 let right = rect.right() - 8.0;
                 let max_w = (right - text_left).max(30.0);
-                // line 1: status dot + title
-                let dot = pos2(text_left + 3.0, rect.top() + 17.0);
+                let has_bus = bus.is_some();
+                // line 1: status dot + title (+ optional compact bus operation line)
+                let title_y = rect.top() + if has_bus { 15.0 } else { 17.0 };
+                let dot = pos2(text_left + 3.0, title_y);
                 ui.painter().circle_filled(dot, 3.2, status_color(pal, a.status));
                 let title = ui::truncate_width(ui.painter(), &a.display_title(), FontId::proportional(12.5), max_w - 12.0);
-                ui.painter().text(pos2(text_left + 11.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, FontId::proportional(12.5), pal.text);
+                ui.painter().text(pos2(text_left + 11.0, title_y), Align2::LEFT_CENTER, title, FontId::proportional(12.5), pal.text);
+                if let Some(line) = bus {
+                    let line = ui::truncate_width(ui.painter(), line, FontId::proportional(10.5), max_w);
+                    ui.painter().text(pos2(text_left, rect.top() + 31.0), Align2::LEFT_CENTER, line, FontId::proportional(10.5), pal.muted);
+                }
                 // line 2: provider · status · workspace
-                let kind_label = if a.provider == Provider::Acp { icon_name.as_str() } else { a.provider.display_name() };
-                let mut meta = format!("{kind_label} · {}", status_label(a.status));
+                let meta_y = rect.top() + if has_bus { 48.0 } else { 35.0 };
+                let kind_label = if a.provider == Provider::Acp { icon_name } else { a.provider.display_name() };
+                let mut meta = format!("{kind_label} · {status_text}");
                 if a.paused {
                     meta.push_str(&format!(" · {}", t("Paused")));
                 }
@@ -242,16 +269,17 @@ pub fn draw_sidebar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     meta.push_str(&format!(" · {}", a.workspace_label()));
                 }
                 let meta = ui::truncate_width(ui.painter(), &meta, FontId::proportional(11.0), max_w);
-                ui.painter().text(pos2(text_left, rect.top() + 35.0), Align2::LEFT_CENTER, meta, FontId::proportional(11.0), pal.muted);
+                ui.painter().text(pos2(text_left, meta_y), Align2::LEFT_CENTER, meta, FontId::proportional(11.0), pal.muted);
                 // line 3: snippet + age
                 let age = fmt_time(a.updated_at);
                 let snippet_max = max_w - if age.is_empty() { 0.0 } else { 34.0 };
                 let snippet = ui::truncate_width(ui.painter(), &a.snippet(), FontId::proportional(11.0), snippet_max.max(20.0));
-                ui.painter().text(pos2(text_left, rect.top() + 52.0), Align2::LEFT_CENTER, snippet, FontId::proportional(11.0), pal.text_2);
+                let snippet_y = rect.top() + if has_bus { 64.0 } else { 52.0 };
+                ui.painter().text(pos2(text_left, snippet_y), Align2::LEFT_CENTER, snippet, FontId::proportional(11.0), pal.text_2);
                 if !age.is_empty() {
-                    ui.painter().text(pos2(right, rect.top() + 17.0), Align2::RIGHT_CENTER, age, FontId::proportional(10.5), pal.muted);
+                    ui.painter().text(pos2(right, title_y), Align2::RIGHT_CENTER, age, FontId::proportional(10.5), pal.muted);
                 }
-                ui::accessible_button(&resp, format!("Agent {} · {} · {}", a.display_title(), a.provider.display_name(), a.status.label()));
+                ui::accessible_button(&resp, format!("Agent {} · {} · {}", a.display_title(), a.provider.display_name(), status_text));
                 rows.push((a.key.clone(), rect));
                 if resp.clicked() {
                     action = Some(Action::Select(a.key.clone()));
@@ -287,6 +315,8 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let directive_open = app.agents.directive_open;
     let status_text = app.agents.status.clone();
     let conflict_note: Option<String> = app.agents.conflicts.iter().find(|c| c.agents.iter().any(|k| k == &selected)).map(|c| c.message.clone());
+    let peer = app.agents.bus_peers.get(&selected).cloned();
+    let bus_text = peer.as_ref().and_then(bus_detail_line);
 
     let mut action: Option<Action> = None;
     let inner_l = rect.left() + 18.0;
@@ -317,7 +347,7 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let title = ui::truncate_width(ui.painter(), &agent.display_title(), FontId::proportional(14.5), title_w);
     ui.painter().text(pos2(title_left, header.top() + 12.0), Align2::LEFT_CENTER, title, FontId::proportional(14.5), pal.text);
     let kind_label = if agent.provider == Provider::Acp { icon_name.as_str() } else { agent.provider.display_name() };
-    let mut sub = format!("{kind_label} · {}", status_label(agent.status));
+    let mut sub = format!("{kind_label} · {}", status_label_with_peer(&agent, peer.as_ref()));
     if let Some(ws) = &agent.workspace {
         let short = ws.replace('\\', "/");
         let short = short.trim_end_matches('/').rsplit('/').next().unwrap_or(ws.as_str()).to_string();
@@ -366,7 +396,13 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     let directive_rect = Rect::from_min_size(pos2(inner_l, guide_rect.top() - directive_panel_h - 4.0), vec2(inner_w, directive_panel_h));
     app.agents.composer_rect = Some(composer_rect);
 
-    let timeline_top = header.bottom() + 8.0;
+    // ---- compact interop-bus status line (operation + progress + current task) ----
+    let mut timeline_top = header.bottom() + 8.0;
+    if let Some(line) = &bus_text {
+        let show = ui::truncate_width(ui.painter(), line, FontId::proportional(11.0), inner_w);
+        ui.painter().text(pos2(inner_l, header.bottom() + 14.0), Align2::LEFT_CENTER, show, FontId::proportional(11.0), pal.muted);
+        timeline_top = header.bottom() + 26.0;
+    }
     let timeline_bottom = (guide_rect.top() - 6.0).max(timeline_top + 40.0);
     let timeline_rect = Rect::from_min_max(pos2(inner_l, timeline_top), pos2(inner_r, timeline_bottom.min(rect.bottom() - bottom_h)));
 

@@ -35,11 +35,14 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 - **Items / Tasks**：Item 是持久化的工作主题（标题、目标、简报、关联项目），把相关任务与交付物归在一起；Task 在后台并发执行（桌面端默认最多 3 个）。
 - **编辑器**：从 Files 视图打开文件成为标签页（语法高亮、Office 预览、断点 gutter）。`Ctrl+S` 保存；关闭未保存的标签页或窗口会先确认；手动修改的草稿按「工作区 + 路径」原子保存，重新打开时恢复。
 - **Skills / Plugins / Memory**：Skills 是按需加载的说明与流程（`SKILL.md`）；Plugins 打包技能、hooks 与 MCP 服务器（安装后默认停用，需显式启用）；Memory 查看并编辑工作区 `.tea/MEMORY.md`。技能仓库与插件仓库**分开管理、互不影响**：在 Skills 面板（或「设置 → Skills」）点「Skill repositories / 技能仓库」接入只供 Skills 目录使用的技能仓库；在 Plugins 面板（或「设置 → Plugins」）点「Plugin repositories / 插件仓库」接入只供 Plugins 目录使用的插件仓库，同一个仓库地址可分别在两个作用域各接入一次。远程仓库只需填 GitHub 地址（`https://github.com/owner/repo` 或 `owner/repo`）即可接入，**不会 git clone，也不会下载整个仓库**：Tea 通过 GitHub API 按需惰性拉取轻量元数据（列表与描述，缓存在 `~/.tea/sources-meta/`），只有安装某个技能或插件时才下载所选条目的文件；也支持接入本地文件夹（原地扫描）。所有已安装的技能与插件（包括来自 Claude Code / Codex / DeepSeek 目录或连接仓库的条目）卡片上都有「移除」按钮：Tea 自己目录下的副本会从磁盘删除；外部目录的条目只会从 Tea 隐藏（记录在 `~/.tea/hidden_config.json`），不会删除 `~/.claude`、`~/.codex` 等目录中的源文件，重新安装可恢复显示。
-- **Source Control**：只读查看工作区的 Working / Staged / 分支差异。
+- **Source Control / 改动审阅**：作用域 `AI 改动`（默认）/ Working / Staged / Branch。**AI 改动**列出本会话 AI 改过的文件（工具标签 + 路径 + 待确认，不依赖 git、新文件也可见）；点击打开全宽**双边对比**标签页（Before | After 两栏、行号、`+N/-M`、增删着色），顶部有「确认修改」（写入 `change/accepted`）与「撤销修改」（恢复 pre-image / 删除新建文件，可再撤销）按钮。
+- **聊天面板停靠**：拖动聊天顶栏最左的 20px 把手（或右键 → 停靠菜单）可把聊天停靠在 主区域（默认）/ 侧边栏（上下分区，可拖分隔缝，双击复位）/ 浮动窗口（可移动、可缩放）；布局记在 `ui_config.json`。
+- **本机 CLI 订阅**：设置 → 模型与 API → **Local CLI subscriptions** 检测本机 Claude Code / Codex CLI（版本 + 是否已登录，只探测状态、不读取令牌）；「New session with …」打开 Agents 新建表单并预选对应 provider，直接复用用户已登录的 CLI 订阅（不消耗 API Key）。
+- **命令面板**：`Ctrl+Shift+P` 打开（输入即过滤，↑↓ 选择，Enter 执行，Esc 关闭）：跳转 9 个视图、打开设置页 / 对话框、新建对话、切换侧边栏、循环主题、调试窗口、外部终端、压缩上下文、聊天停靠；上下文弹层里另有会话**用量环图**（输入 / 缓存读 / 缓存写 / 输出 + 缓存命中率）。
 - **终端**：`运行 → 打开外部终端`（Ctrl + 反引号键，或 `Alt+F12`）在系统终端中打开工作区目录；Tea 不内嵌终端。
 - **MCP 服务**：在 `设置 → MCP 服务` 管理 MCP 服务器：手动添加 / 编辑 / 删除 / 启用禁用 / 连接测试（显示工具列表）；列出受信任项目与启用插件贡献的只读 MCP；市场页可选择 Claude Code / Codex / DeepSeek 生态浏览并一键安装（仅按需拉取轻量元数据并缓存，不克隆整个仓库；需要的环境变量以密码框填写）。配置保存在独立的 `~/.tea/mcp_config.toml`（顶层 `[[servers]]`）。
 - **调试（DAP）**：独立调试窗口设置 Program / Args / Adapter（留空自动推断：Python → debugpy，Rust / C / C++ → lldb-dap）与「启动时暂停」；支持断点（条件、命中次数、日志点）、单步、调用栈、Locals、Evaluate 与 Watch 监视表达式。
-- **审批**：需要确认的工具调用会弹出审批框（工具、动作、资源、原因、预览）：拒绝、带反馈拒绝、允许一次、本会话允许、总是允许。审批门禁是阻塞的（fail-closed）；持久授权与 taint 状态可在 `设置 → 工作区信任` 中查看、逐项撤销或清空。
+- **审批**：需要确认的工具调用会弹出审批框（工具、动作、资源、原因、预览、**风险徽标** 低 / 中 / 高 / 严重，以及 write / edit / apply_patch 的统一 **Diff 预览**）：拒绝、带反馈拒绝、允许一次、本会话允许、总是允许。审批门禁是阻塞的（fail-closed）；持久授权与 taint 状态可在 `设置 → 工作区信任` 中查看、逐项撤销或清空。
 - **会话操作**：点击活动栏的 Chats（对话气泡）图标打开全侧边栏聊天记录管理器；点击「新建对话」创建新对话，点击会话行切换/恢复对话（运行中的对话继续在后台进行），点击行尾「…」或右键可恢复 / Fork / Rewind / 复制 session id / 删除会话。
 
 ## 3. 权限模式、推理强度与步骤超时
@@ -111,6 +114,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 | `Ctrl+P` | 转到文件（标题栏搜索，文件范围） |
 | `Ctrl+Shift+O` | 转到符号 |
 | `Ctrl+Shift+F` | 在文件中查找（内容搜索；等同 编辑 → 在文件中查找） |
+| `Ctrl+Shift+P` | 打开命令面板 |
 | `Ctrl+Shift+M` | 打开 / 关闭「问题」（Problems）对话框 |
 | `Ctrl+Shift+E` / `Alt+1` | 打开 Files 视图 |
 | `Ctrl+B` | 切换侧边栏 |
@@ -143,7 +147,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 
 - 阻塞性模态（审批弹窗、未保存关闭确认）打开时，除 `Esc` 外全部全局快捷键暂停。
 - `Esc` 按优先级逐层处理：取消未保存关闭确认 → Task diff / Steer / 服务商编辑 / Item / Fork-Rewind / 提示词编辑 → 技能或插件详情 → 标题栏菜单 → 小对话框（问题、事件与输出、新会话设置、信任、Host）→ 帮助文档 / 设置浮窗 → 输入框弹层；都没有打开时，若回合正在运行则停止回合，否则立即发送队列中的下一条消息。搜索框聚焦时 `Esc` 归搜索框（清空并关闭下拉），不被全局快捷键抢先消费。
-- **未绑定快捷键的功能**：Tea 没有文件内查找 / 替换、跳转行、命令面板、多光标、切换注释、快速修复、重命名、代码补全、删除行、`Ctrl+K` 组合键等功能，因此 `Ctrl+F`、`Ctrl+H`、`Ctrl+G`、`Ctrl+Shift+P`、`Ctrl+Shift+A`、`Ctrl+D`、`Ctrl+/`、`Alt+Enter`、`Shift+F6`、`F2`、`Ctrl+Space`、`Ctrl+Shift+K`、`Ctrl+K` 均**未绑定**，保留按键原本的含义。`运行 → 测试`、`打开调试窗口`、`事件与输出…` 以及「帮助」菜单项也没有快捷键。
+- **未绑定快捷键的功能**：Tea 没有文件内查找 / 替换、跳转行、多光标、切换注释、快速修复、重命名、代码补全、删除行、`Ctrl+K` 组合键等功能，因此 `Ctrl+F`、`Ctrl+H`、`Ctrl+G`、`Ctrl+Shift+P`、`Ctrl+Shift+A`、`Ctrl+D`、`Ctrl+/`、`Alt+Enter`、`Shift+F6`、`F2`、`Ctrl+Space`、`Ctrl+Shift+K`、`Ctrl+K` 均**未绑定**，保留按键原本的含义。`运行 → 测试`、`打开调试窗口`、`事件与输出…` 以及「帮助」菜单项也没有快捷键。
 - 修饰键要求严格匹配：`Ctrl+B` 与 `Ctrl+Shift+B`、`F5` 与 `Shift+F5`、`F10` 与 `Shift+F10`、`Ctrl+Tab` 与 `Ctrl+Shift+Tab` 互不触发。
 
 ## 6. CLI 命令（te）
@@ -203,6 +207,7 @@ Tea 是一套用纯 Rust 实现的编码与办公 Agent Harness，以及同一�
 | `te mcp servers / add / update / remove / enable / disable / test` | 管理 `mcp_config.toml` 中的 MCP 服务器（增删改查、启用/禁用、单服务器连接测试；`servers --json` 输出元数据且不泄露密钥） |
 | `te debug <程序>` | 一次性 DAP 调试（debugpy / lldb-dap） |
 | `te ab` | 真实模型 / 弱模型 A/B 基准 |
+| `te bus list / status / transcript / tasks / send / inbox / handoff` | Agent 互通总线（`tea-bus`）：列出所有 Agent 的状态 / 当前操作 / 进度 / 任务 / 聊天记录（transcript），发消息、看收件箱、生成 handoff 交接包（`--json`） |
 
 多数命令都接受 `--cwd <目录>`（默认当前目录）；`sessions`、`trust`、`approvals`、`taint`、`mcp`、`item`、`task` 的 `--cwd` 是全局参数。多数输出型命令接受 `--json`。
 
@@ -338,11 +343,14 @@ Tea is a pure-Rust coding and office agent harness plus a native desktop IDE (`t
 - **Items / Tasks** — an Item is a durable work theme (title, goal, brief, associated projects) grouping related tasks and delivered files; tasks run concurrently in the background (up to 3 by default in the desktop app).
 - **Editor** — open files from the Files view as tabs (syntax highlighting, Office preview, breakpoint gutter). `Ctrl+S` saves; closing a dirty tab or the window asks first; manual edits are persisted atomically per workspace + path and restored when reopened.
 - **Skills / Plugins / Memory** — Skills are on-demand instructions and workflows (`SKILL.md`); Plugins bundle skills, hooks and MCP servers (disabled after install until you enable them); Memory shows and edits the workspace `.tea/MEMORY.md`. Skill repositories and plugin repositories are managed **separately and independently**: open "Skill repositories" from the Skills panel (or Settings → Skills) to connect repositories that feed only the Skills catalog; open "Plugin repositories" from the Plugins panel (or Settings → Plugins) for repositories that feed only the Plugins catalog. The same repository URL can be connected once in each scope. Remote repositories connect by GitHub URL only (`https://github.com/owner/repo` or `owner/repo`) — **nothing is cloned and the full repository is never downloaded**: Tea browses lightweight metadata (listing and descriptions, cached under `~/.tea/sources-meta/`) lazily through the GitHub API, and downloads only the files of the skill or plugin you choose to install. Local folders are also supported and scanned in place. Every installed skill and plugin (including entries from Claude Code / Codex / DeepSeek directories or connected repositories) has a Remove button: Tea-owned copies are deleted from disk, while external entries are only hidden from Tea in `~/.tea/hidden_config.json` — source files under `~/.claude`, `~/.codex`, etc. are never deleted, and reinstalling makes them visible again.
-- **Source Control** — read-only diffs for Working / Staged / branch changes.
+- **Source Control / change review** — scopes `AI changes` (default) / Working / Staged / Branch. **AI changes** lists the files AI edited in this session (tool chip + path + Pending; works without git and includes new files); click to open a full-width **side-by-side** tab (Before | After, line numbers, `+N/-M`, tinted edits) with Confirm change (`change/accepted`) and Revert change (restores the pre-image / deletes new files; itself undoable).
+- **Dockable chat** — drag the 20px grip at the far left of the chat top bar (or right-click for the dock menu) to dock the chat in the main column (default), the sidebar (vertical split with a draggable seam, double-click resets) or a floating, movable, resizable window; stored in `ui_config.json`.
+- **Local CLI subscriptions** — Settings → Models & API → Local CLI subscriptions detects the local Claude Code / Codex CLIs (version and login state; presence only, tokens are never read). "New session with …" opens the Agents New-agent form prefilled with that provider, reusing the user subscription without an API key.
+- **Command palette** — `Ctrl+Shift+P` (type to filter, ↑/↓, Enter, Esc): go to the 9 views, open settings pages / dialogs, new chat, toggle sidebar, cycle theme, debug window, external terminal, compact context, chat dock; the context popover also shows a session **usage ring** (input / cache read / cache write / output and cache hit rate).
 - **Terminal** — `Run → Open external terminal` (Ctrl + backtick key, or `Alt+F12`) opens the workspace folder in the system terminal; Tea has no embedded terminal.
 - **MCP services** — manage MCP servers under Settings → MCP services: add / edit / delete / enable-disable manually and test connections (tool list); trusted-project and enabled-plugin MCP servers are listed read-only; the Marketplace tab browses the Claude Code / Codex / DeepSeek ecosystems and installs with one click (lightweight metadata fetched lazily and cached, no full repository clone; required environment variables are entered in password fields). Configuration lives in its own `~/.tea/mcp_config.toml` (top-level `[[servers]]`).
 - **Debug (DAP)** — the separate debug window takes Program / Args / Adapter (auto-detected when empty: Python → debugpy, Rust / C / C++ → lldb-dap) and stop-on-entry; it supports breakpoints (condition, hit count, log message), stepping, call stack, Locals, Evaluate and Watch expressions.
-- **Approvals** — tool calls that need confirmation open an approval card (tool, action, resource, reason, preview): Deny, Deny with feedback, Allow once, Allow for session, Always allow. The gate is blocking and fail-closed; persisted grants and taint state are managed under Settings → Workspace trust.
+- **Approvals** — tool calls that need confirmation open an approval card (tool, action, resource, reason, preview, a **risk badge** low / medium / high / critical, and a unified **diff preview** for write / edit / apply_patch): Deny, Deny with feedback, Allow once, Allow for session, Always allow. The gate is blocking and fail-closed; persisted grants and taint state are managed under Settings → Workspace trust.
 - **Session actions** — open the Chats view from the activity rail's speech-bubble icon; use the full-width New chat action to start a new conversation (the current one keeps running in the background), click a session row to switch/resume it, and use the row "…" button or right-click to Resume / Fork / Rewind / Copy session id / Delete.
 
 ## 3. Permission modes, reasoning effort and step timeout
@@ -414,6 +422,7 @@ Everything Tea currently implements — identical to `ui::handle_shortcuts` and 
 | `Ctrl+P` | Go to file (title-bar search, files scope) |
 | `Ctrl+Shift+O` | Go to symbol |
 | `Ctrl+Shift+F` | Find in files (content search; same as Edit → Find in Files) |
+| `Ctrl+Shift+P` | Open the command palette |
 | `Ctrl+Shift+M` | Open / close the Problems dialog |
 | `Ctrl+Shift+E` / `Alt+1` | Open the Files view |
 | `Ctrl+B` | Toggle the sidebar |
@@ -506,6 +515,7 @@ Default models: DeepSeek `deepseek-flash`, Anthropic `claude-sonnet-4-5`, mock `
 | `te mcp servers / add / update / remove / enable / disable / test` | Manage MCP servers in `mcp_config.toml` (CRUD, enable/disable, per-server connection test; `servers --json` returns metadata without secrets) |
 | `te debug <PROGRAM>` | One-shot DAP debugging (debugpy / lldb-dap) |
 | `te ab` | Real-model / weak-model A/B benchmark |
+| `te bus list / status / transcript / tasks / send / inbox / handoff` | Agent interop bus (`tea-bus`): list every agent status / current operation / progress / tasks / transcript, send messages, read the inbox and create handoff packages (`--json`) |
 
 Most commands accept `--cwd <DIR>` (default: current directory; for `sessions`, `trust`, `approvals`, `taint`, `mcp`, `item`, `task` it is a global option), and most reporting commands accept `--json`.
 

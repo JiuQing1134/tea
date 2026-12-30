@@ -18,6 +18,7 @@ pub mod markdown;
 pub mod mcp;
 pub mod menu;
 pub mod overlays;
+pub mod palette;
 pub mod settings;
 pub mod sidebar;
 pub mod sidechat;
@@ -805,6 +806,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     help::draw(app, ctx);
     overlays::draw_approval_modal(app, ctx);
     chat::draw_chat_menu(app, ctx);
+    palette::draw(app, ctx);
     window_edges(ctx);
 
     // Remember the focused widget so Edit-menu commands can restore it after egui's
@@ -965,6 +967,7 @@ pub fn wheel_scroll() -> egui::containers::scroll_area::ScrollSource {
 #[derive(Clone, Copy, Debug, Default)]
 struct Hotkeys {
     quick_open: bool,        // Ctrl+P
+    command_palette: bool,   // Ctrl+Shift+P
     quick_symbol: bool,      // Ctrl+Shift+O
     find_in_files: bool,     // Ctrl+Shift+F
     problems: bool,          // Ctrl+Shift+M
@@ -1024,6 +1027,7 @@ fn take_hotkeys(events: &mut Vec<egui::Event>, escape_allowed: bool) -> Hotkeys 
     }
     Hotkeys {
         quick_open: consume_key_exact(events, cmd, Key::P),
+        command_palette: consume_key_exact(events, cmd_shift, Key::P),
         quick_symbol: consume_key_exact(events, cmd_shift, Key::O),
         find_in_files: consume_key_exact(events, cmd_shift, Key::F),
         problems: consume_key_exact(events, cmd_shift, Key::M),
@@ -1054,13 +1058,14 @@ fn take_hotkeys(events: &mut Vec<egui::Event>, escape_allowed: bool) -> Hotkeys 
 /// Global keyboard shortcuts: **VS Code defaults first, RustRover (JetBrains) aliases
 /// second — and only for features Tea actually has.** Keys for missing features are
 /// deliberately left unbound so they keep their native meaning (no Ctrl+F / Ctrl+H
-/// in-file find & replace, Ctrl+G go-to-line, Ctrl+Shift+P / Ctrl+Shift+A command palette
-/// or action search, Ctrl+D multi-cursor, Ctrl+/ comment, Alt+Enter quick fix, Shift+F6 /
-/// F2 rename, Ctrl+Space completion, Ctrl+Shift+K delete line, Ctrl+K chords).
+/// in-file find & replace, Ctrl+G go-to-line, Ctrl+Shift+A action search, Ctrl+D
+/// multi-cursor, Ctrl+/ comment, Alt+Enter quick fix, Shift+F6 / F2 rename, Ctrl+Space
+/// completion, Ctrl+Shift+K delete line, Ctrl+K chords).
 ///
 /// | Keys | Action |
 /// |---|---|
 /// | Ctrl+P | Go to file (title-bar search, Files scope) |
+/// | Ctrl+Shift+P | Command palette |
 /// | Ctrl+Shift+O | Go to symbol |
 /// | Ctrl+Shift+F | Find in files (content search) |
 /// | Ctrl+Shift+M | Problems |
@@ -1096,7 +1101,10 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     let escape_allowed = !(search_focused && !modal_open);
     let h = ctx.input_mut(|i| take_hotkeys(&mut i.events, escape_allowed));
     if h.escape {
-        if app.chat_drag.take().is_some() {
+        if app.cmd_palette.is_some() {
+            // Close the command palette first: it floats above the rest of the UI.
+            palette::close(app);
+        } else if app.chat_drag.take().is_some() {
             // Cancel an in-progress chat dock drag; the later pointer release is ignored.
         } else if app.chat_menu.take().is_some() {
             // Close the chat dock context menu.
@@ -1177,6 +1185,9 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     }
     if h.settings {
         toggle_settings(app, ctx);
+    }
+    if h.command_palette {
+        palette::open(app, ctx);
     }
     // Ctrl+P (go to file), Ctrl+Shift+O (go to symbol) and Ctrl+Shift+F (find) all focus
     // the same command box but restrict its visible/navigable result scope.
@@ -2209,6 +2220,7 @@ mod shortcut_tests {
         }
         collect!(
             quick_open,
+            command_palette,
             quick_symbol,
             find_in_files,
             problems,
@@ -2287,6 +2299,7 @@ mod shortcut_tests {
     fn every_bound_shortcut_maps_to_its_action() {
         let cases: &[(&str, Key, Modifiers, &str)] = &[
             ("Ctrl+P", Key::P, Modifiers::COMMAND, "quick_open"),
+            ("Ctrl+Shift+P", Key::P, Modifiers::COMMAND.plus(Modifiers::SHIFT), "command_palette"),
             ("Ctrl+Shift+O", Key::O, Modifiers::COMMAND.plus(Modifiers::SHIFT), "quick_symbol"),
             ("Ctrl+Shift+F", Key::F, Modifiers::COMMAND.plus(Modifiers::SHIFT), "find_in_files"),
             ("Ctrl+Shift+M", Key::M, Modifiers::COMMAND.plus(Modifiers::SHIFT), "problems"),
@@ -2349,7 +2362,6 @@ mod shortcut_tests {
             ("Ctrl+F in-file find (missing)", Key::F, Modifiers::COMMAND),
             ("Ctrl+H in-file replace (missing)", Key::H, Modifiers::COMMAND),
             ("Ctrl+G go to line (missing)", Key::G, Modifiers::COMMAND),
-            ("Ctrl+Shift+P command palette (missing)", Key::P, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
             ("Ctrl+Shift+A actions (missing)", Key::A, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
             ("Ctrl+D multi-cursor (missing)", Key::D, Modifiers::COMMAND),
             ("Ctrl+/ comment (missing)", Key::Slash, Modifiers::COMMAND),

@@ -404,6 +404,19 @@ impl SearchScope {
     }
 }
 
+/// Command palette (Ctrl+Shift+P) state: the typed query, the selected row in the
+/// filtered command list, and a one-shot request to focus the input when it opens.
+#[derive(Clone, Debug, Default)]
+pub struct CmdPaletteState {
+    pub query: String,
+    pub sel: usize,
+    /// Request keyboard focus for the palette input on the next frame (set on open and
+    /// cleared once the TextEdit has been drawn).
+    pub focus_input: bool,
+    /// egui time the palette opened; a click from that same frame must not dismiss it.
+    pub opened_at: f64,
+}
+
 #[derive(Default)]
 pub struct SearchState {
     pub query: String,
@@ -1559,6 +1572,12 @@ pub struct NativeApp {
     // title-bar search / changes
     pub search: SearchState,
     pub changes: ChangesState,
+    // command palette (Ctrl+Shift+P)
+    pub cmd_palette: Option<CmdPaletteState>,
+    /// Screen rects recorded each frame for the headless UI tests: the palette panel and
+    /// its visible rows `(index into the filtered command list, row rect)`.
+    pub cmd_palette_rect: Option<egui::Rect>,
+    pub cmd_palette_row_rects: Vec<(usize, egui::Rect)>,
     pub file_index: Option<(PathBuf, Arc<SharedIndex>)>,
     pub symbol_index: Option<(PathBuf, Arc<SharedSymbolIndex>)>,
     // catalogs
@@ -1856,6 +1875,9 @@ impl NativeApp {
             balance_loading: false,
             search: SearchState::default(),
             changes: ChangesState { scope: "ai".into(), ..Default::default() },
+            cmd_palette: None,
+            cmd_palette_rect: None,
+            cmd_palette_row_rects: Vec::new(),
             file_index: None,
             symbol_index: None,
             skills: CatalogState::default(),
@@ -2025,6 +2047,17 @@ impl NativeApp {
                     }
                 }
                 "debugwin" => self.debug_window_open = true,
+                "chatdock" => {
+                    let dock = match value {
+                        "sidebar" => ChatDock::Sidebar,
+                        "float" => ChatDock::Float,
+                        _ => ChatDock::Main,
+                    };
+                    self.set_chat_dock(dock, ctx);
+                }
+                "palette" => {
+                    self.cmd_palette = Some(CmdPaletteState { focus_input: true, ..Default::default() });
+                }
                 _ => {}
             }
         }

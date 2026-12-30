@@ -21,6 +21,7 @@ tea-search = { path = "../tea-search" }
 tea-mcp = { path = "../tea-mcp" }
 tea-dap = { path = "../tea-dap" }
 tea-agents = { path = "../tea-agents" }
+tea-bus = { path = "../tea-bus" }
 tea-team = { path = "../tea-team" }
 raw-window-handle = "0.6"
 tokio.workspace = true
