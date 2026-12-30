@@ -74,3 +74,42 @@ fn pkce_challenge_is_deterministic_and_sha256_sized() {
     assert!(!c.contains('=') && !c.contains('+') && !c.contains('/'));
     assert_ne!(pkce_challenge("another-verifier"), c);
 }
+
+/// INV-R-07 counterexample (requires the opt-in `--counter-file` mode of the
+/// fake MCP server): a `tools/call` that times out after the server already
+/// performed its side effect is retried after an automatic restart, so the
+/// side effect happens twice. The assertion states the TRUE invariant.
+#[tokio::test]
+#[ignore = "counterexample INV-R-07: McpClient::request retries tools/call after a timeout, executing the side effect twice"]
+async fn inv_r_07_tools_call_executes_at_most_once_on_timeout() {
+    use tea_mcp::{McpServerConfig, McpSession};
+    let dir = std::env::temp_dir().join(format!(
+        "tea_mcp_inv_r_07_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let counter = dir.join("counter.log");
+    let cfg = McpServerConfig {
+        name: "counter".into(),
+        command: env!("CARGO_BIN_EXE_tea-fake-mcp").into(),
+        args: vec!["--counter-file".into(), counter.to_string_lossy().into_owned()],
+        url: None,
+        headers: Default::default(),
+        oauth: None,
+        timeout_ms: Some(250),
+        allow_tools: None,
+        env: Default::default(),
+        inherit_env: false,
+        pass_env: vec![],
+        cwd: None,
+    };
+    let session = McpSession::connect(&cfg).await.expect("connect");
+    let res = session.client.call_tool("bump_and_sleep", serde_json::json!({"ms": 700})).await;
+    let count = std::fs::read_to_string(&counter).map(|s| s.lines().count()).unwrap_or(0);
+    // TRUE invariant: the requested tool call must have executed at most once.
+    assert_eq!(count, 1, "tools/call executed {count} times; client result: {res:?}");
+    session.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

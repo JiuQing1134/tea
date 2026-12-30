@@ -216,3 +216,86 @@ fn inv_r_43_compact_with_zero_keep_recent_does_not_panic() {
     assert_eq!(r.messages.len(), 2, "system + task-with-summary");
     assert!(r.messages[1].text().contains("[compacted]"));
 }
+
+struct InvTempDir {
+    path: std::path::PathBuf,
+}
+
+impl InvTempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("tea-context-inv-{tag}-{}-{nanos}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        InvTempDir { path }
+    }
+}
+
+impl Drop for InvTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_skill(root: &std::path::Path, dir: &str, name: &str, desc: &str) {
+    let d = root.join(dir);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("SKILL.md"), format!("---\nname: {name}\ndescription: {desc}\n---\nbody\n")).unwrap();
+}
+
+#[test]
+fn inv_r_33_skill_discovery_is_deterministic_deduped_project_first_and_capped() {
+    use tea_context::prompt::{build_segments, discover_skills_in, PromptInputs, MAX_SKILL_INDEX_ENTRIES};
+    let tmp = InvTempDir::new("skills");
+    let ws = tmp.path.join("ws");
+    let cfg = tmp.path.join("cfg");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    // Same logical name in several roots: the first root in the fixed order
+    // wins (project `.tea` > `.claude` > `.agents` > `.dsh` > global).
+    write_skill(&ws, ".tea/skills/same", "dup", "from tea");
+    write_skill(&ws, ".claude/skills/other", "dup", "from claude");
+    write_skill(&ws, ".agents/skills/third", "dup", "from agents");
+    write_skill(&cfg, "skills/global-dup", "dup", "from global");
+    write_skill(&cfg, "skills/zzz-global", "zzz_global", "G");
+    write_skill(&ws, ".claude/skills/alpha", "alpha", "A");
+    write_skill(&ws, ".tea/skills/zeta", "zeta", "Z");
+    // A directory without SKILL.md is ignored.
+    std::fs::create_dir_all(ws.join(".tea/skills/not_a_skill")).unwrap();
+
+    let got = discover_skills_in(&ws, &cfg);
+    assert_eq!(got, discover_skills_in(&ws, &cfg), "discovery is deterministic");
+    assert_eq!(
+        got,
+        vec![
+            ("alpha".to_string(), "A".to_string()),
+            ("dup".to_string(), "from tea".to_string()),
+            ("zeta".to_string(), "Z".to_string()),
+            ("zzz_global".to_string(), "G".to_string()),
+        ],
+        "deduped by name, project-first, sorted by name"
+    );
+    let mut names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+    let sorted = {
+        let mut s = names.clone();
+        s.sort_unstable();
+        s
+    };
+    assert_eq!(names, sorted, "output sorted by name");
+    names.dedup();
+    assert_eq!(names.len(), got.len(), "no duplicate names");
+
+    // The system-prompt index caps at MAX_SKILL_INDEX_ENTRIES after sorting.
+    let mut skills: Vec<(String, String)> = (0..MAX_SKILL_INDEX_ENTRIES + 6).map(|i| (format!("skill_{i:02}"), "d".to_string())).collect();
+    skills.reverse(); // unsorted input must still keep the first names lexicographically
+    let inputs = PromptInputs { base: "base".into(), skills, ..Default::default() };
+    let seg = build_segments(&inputs);
+    assert!(seg.l2_skills.contains("skill_00"), "{}", seg.l2_skills);
+    assert!(seg.l2_skills.contains(&format!("skill_{:02}", MAX_SKILL_INDEX_ENTRIES - 1)));
+    assert!(!seg.l2_skills.contains(&format!("skill_{:02}", MAX_SKILL_INDEX_ENTRIES)), "cap enforced after sort");
+    assert!(!seg.l2_skills.contains(&format!("skill_{:02}", MAX_SKILL_INDEX_ENTRIES + 5)));
+}
