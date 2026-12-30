@@ -224,6 +224,16 @@ impl JobRegistry {
                     cancelled = true;
                 }
                 sandbox.terminate();
+                // POSIX: shell children are spawned in their own process group
+                // (`process_group(0)`, pgid == pid). Kill the whole group while
+                // the child is still unreaped so grandchildren (`sh -c "sleep
+                // 1000 & ..."`, background jobs) cannot outlive the timeout,
+                // cancel or `job kill`. `Child::start_kill` alone signals only
+                // the direct child.
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    kill_process_group(pid);
+                }
                 let _ = child.start_kill();
                 exit_res = Some(child.wait().await);
             }
@@ -270,6 +280,23 @@ impl JobRegistry {
     /// still-running job.
     pub fn remove(&self, id: &str) {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
+    }
+}
+
+/// Send `SIGKILL` to the process group led by `pid` (POSIX). The caller must
+/// ensure the child has not been reaped yet so the pid/pgid cannot have been
+/// recycled.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(p) = i32::try_from(pid) {
+        // SAFETY: plain libc syscall; killing a non-existent group is a harmless error.
+        unsafe {
+            let _ = kill(-p, SIGKILL);
+        }
     }
 }
 

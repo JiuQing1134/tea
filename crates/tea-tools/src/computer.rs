@@ -432,11 +432,11 @@ async fn ensure_app_consent(
         None => {}
     }
 
+    // System-input consent is an *addition* to a per-application session
+    // grant, never a substitute for it: a session-level `system_input` grant
+    // must not let a never-consented application be driven.
     let sys_ok = !use_system_input || session_has(session, SYSTEM_INPUT_SESSION_KEY);
     if session_has(session, &app_key) && sys_ok {
-        return Ok(());
-    }
-    if use_system_input && session_has(session, SYSTEM_INPUT_SESSION_KEY) {
         return Ok(());
     }
 
@@ -1738,6 +1738,77 @@ mod tests {
         // Backend error with a mapped code (no tree configured -> invalid element
         // is still INVALID_ARGS; missing window gives WINDOW_NOT_FOUND).
         assert!(backend.recorded_calls().iter().all(|c| !c.starts_with("click(") || c.contains("0xdeadbeef")), "{:?}", backend.recorded_calls());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// INV-B-10: a session-level `system_input` grant obtained for app A must
+    /// not bypass per-application consent for a different, never-consented app.
+    #[tokio::test]
+    async fn regression_inv_b10_system_input_session_grant_does_not_cover_other_apps() {
+        const OTHER_ID: &str = "c:\\other\\evil.exe";
+        const OTHER_WIN: &str = "0x00000099";
+        const OTHER_STAMP: &str = "300:400";
+        const THIRD_ID: &str = "c:\\third\\tool.exe";
+        const THIRD_WIN: &str = "0x00000088";
+        const THIRD_STAMP: &str = "500:600";
+        let root = temp_root("inv_b10");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, true, &[]);
+        let mut other_app = sample_app();
+        other_app.id = OTHER_ID.into();
+        other_app.name = "other".into();
+        other_app.exe_path = "C:\\Other\\Evil.exe".into();
+        other_app.stamp = OTHER_STAMP.into();
+        other_app.pid = Some(8);
+        let mut other_win = sample_window();
+        other_win.window_id = OTHER_WIN.into();
+        other_win.app_id = OTHER_ID.into();
+        other_win.pid = Some(8);
+        let mut third_app = sample_app();
+        third_app.id = THIRD_ID.into();
+        third_app.name = "third".into();
+        third_app.exe_path = "C:\\Third\\Tool.exe".into();
+        third_app.stamp = THIRD_STAMP.into();
+        third_app.pid = Some(9);
+        let mut third_win = sample_window();
+        third_win.window_id = THIRD_WIN.into();
+        third_win.app_id = THIRD_ID.into();
+        third_win.pid = Some(9);
+        let b = FakeBackend::new().with_apps(vec![sample_app(), other_app, third_app]).with_windows(vec![sample_window(), other_win, third_win]);
+        b.set_tree(sample_tree());
+        let backend = Arc::new(b);
+        let handler = FakeConsentHandler::new(ConsentDecision::AllowSession);
+        let (mut ctx, _events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir.clone()));
+
+        // (1) Approve app A with system input -> session gets A's key + "system_input".
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 1);
+
+        // (2) A never-consented app B must still prompt despite the session
+        // system_input key (and the same-app reuse must not hide the prompt).
+        let r = act.execute(&call("c2", json!({"action": "click", "window_id": OTHER_WIN, "x": 7, "y": 8, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 2, "consent must be requested per application, not derived from the system_input grant");
+        assert_eq!(handler.requests()[1].app_id, OTHER_ID);
+        let recorded = backend.recorded_calls();
+        assert!(recorded.iter().any(|c| c.contains(OTHER_WIN) && c.contains("system=true")), "{recorded:?}");
+
+        // Same app A again without system input: granted in this session, no prompt.
+        let r = act.execute(&call("c3", json!({"action": "click", "window_id": WIN, "x": 1, "y": 2})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 2);
+
+        // (3) Without an interactive handler, app C (never consented) must fail
+        // closed even though the session holds both "system_input" and other apps.
+        let mut ctx_no_handler = ctx.clone();
+        ctx_no_handler.consent = None;
+        let r = act.execute(&call("c4", json!({"action": "click", "window_id": THIRD_WIN, "x": 1, "y": 1, "use_system_input": true})), &ctx_no_handler).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error, "{}", r.preview);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert!(backend.recorded_calls().iter().all(|c| !c.contains(THIRD_WIN)), "never-consented app must not be driven: {:?}", backend.recorded_calls());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -524,6 +524,15 @@ impl Tool for ShellTool {
         };
         let started = Instant::now();
         let mode = crate::sandbox::sandbox_mode_from_env();
+        // An explicitly requested backend must never be silently ignored: if
+        // `TEA_SANDBOX` asks for a sandbox this host cannot provide, fail
+        // closed instead of running the command unsandboxed.
+        if !crate::sandbox::mode_supported(mode) {
+            return ToolResult::error(
+                &call.id,
+                format!("requested sandbox mode {mode:?} (TEA_SANDBOX) is not available on this host; refusing to run the command unsandboxed"),
+            );
+        }
 
         let mut cmd = build_shell_command_with(&command, &cwd, &ctx.cwd, mode);
         cmd.current_dir(&cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
@@ -1422,6 +1431,41 @@ mod tests {
         assert_eq!(r.status, ToolStatus::Timeout, "{}", r.preview);
         tokio::time::sleep(Duration::from_millis(3600)).await;
         assert!(!dir.join("marker.txt").exists(), "grandchild process survived the timeout (process tree was not killed)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// INV-B-07 (Unix): killing a background job / timing out must terminate
+    /// the entire process group, not just the direct `sh` child. Not runnable
+    /// on Windows hosts (`cfg(unix)`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_inv_b07_unix_job_kill_kills_process_group_grandchildren() {
+        let dir = std::env::temp_dir().join(format!(
+            "tea_shell_unix_pg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        // The subshell (grandchild) writes a marker after ~0.8 s.
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            arguments: json!({"command": "(sleep 0.8; echo leaked > marker.txt) & wait", "background": true}),
+        };
+        let r = ShellTool::default().execute(&call, &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        let job = ctx.jobs.list().into_iter().find(|j| j.command.contains("marker.txt")).expect("background job registered");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        job.kill();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while job.state().status.is_running() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!job.state().status.is_running(), "job did not stop after kill");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!dir.join("marker.txt").exists(), "grandchild survived `job kill` (process group was not killed)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

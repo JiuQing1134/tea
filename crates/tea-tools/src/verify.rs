@@ -237,6 +237,15 @@ async fn run_one(
 ) -> (Option<i32>, String, u64, bool, bool) {
     let started = Instant::now();
     let mode = crate::sandbox::sandbox_mode_from_env();
+    if !crate::sandbox::mode_supported(mode) {
+        return (
+            None,
+            format!("requested sandbox mode {mode:?} (TEA_SANDBOX) is not available on this host; refusing to run verify unsandboxed"),
+            started.elapsed().as_millis() as u64,
+            false,
+            false,
+        );
+    }
     let mut cmd = build_verify_command(spec, workspace, mode);
     cmd.current_dir(cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     // Same secret-scrubbing environment allowlist as the shell tool: verify

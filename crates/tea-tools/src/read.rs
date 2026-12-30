@@ -68,12 +68,14 @@ impl Tool for ReadTool {
 
         let mut out = String::new();
         let mut byte_limited = false;
+        let mut any_line_truncated = false;
         let mut last_line = start;
         for (i, line) in lines[start..end].iter().enumerate() {
             let n = start + i + 1;
             let mut l = line.chars().take(2000).collect::<String>();
             if line.chars().count() > 2000 {
                 l.push_str(" ...[line truncated]");
+                any_line_truncated = true;
             }
             let row = format!("{n:>5}| {l}\n");
             if out.len() + row.len() > MAX_READ_BYTES {
@@ -83,18 +85,91 @@ impl Tool for ReadTool {
             out.push_str(&row);
             last_line = n;
         }
-        let full_read = full_requested && !byte_limited && last_line == end;
+        // A line cut at 2000 chars was NOT shown in full: the model must not
+        // get `full_read` credit for it (nor the "[unchanged]" shortcut).
+        let full_read = full_requested && !byte_limited && !any_line_truncated && last_line == end;
         let range = if full_read { None } else { Some((start + 1, last_line.max(start + 1))) };
-        if let Ok(mut ledger) = ctx.ledger.lock() {
-            ledger.record_read(&path, fp, full_read, range);
+        if start < end || full_read {
+            if let Ok(mut ledger) = ctx.ledger.lock() {
+                ledger.record_read(&path, fp, full_read, range);
+            }
         }
         let mut result = ToolResult::ok(&call.id, out.trim_end_matches('\n').to_string());
         let more_lines = last_line < end;
-        if more_lines || end < total || byte_limited {
+        if more_lines || end < total || byte_limited || any_line_truncated {
             result.truncated = true;
-            let next = if last_line == 0 { offset } else { last_line + 1 };
-            result.preview.push_str(&format!("\n[truncated: showing lines {}..{} of {}; next offset={next}]", offset.min(total.max(1)), last_line, total));
+            if more_lines || end < total || byte_limited {
+                let next = if last_line == 0 { offset } else { last_line + 1 };
+                result
+                    .preview
+                    .push_str(&format!("\n[truncated: showing lines {}..{} of {}; next offset={next}]", offset.min(total.max(1)), last_line, total));
+            }
+            if any_line_truncated {
+                result
+                    .preview
+                    .push_str("\n[note: at least one line exceeded 2000 chars and was display-truncated; the file was NOT recorded as fully read]");
+            }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(name: &str, content: &str) -> (ToolCtx, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tea_read_test_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.txt");
+        std::fs::write(&path, content).unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        (ctx, path)
+    }
+
+    fn read_call(args: serde_json::Value) -> ToolCall {
+        ToolCall { id: "r1".into(), name: "read".into(), arguments: args }
+    }
+
+    /// INV-B-16: a line cut at 2000 chars for display must NOT mark the file as
+    /// fully read (and must set `truncated` and say so).
+    #[tokio::test]
+    async fn regression_inv_b16_display_truncated_line_is_not_a_full_read() {
+        let long = "x".repeat(2500);
+        let (ctx, path) = setup("inv_b16", &format!("{long}\n"));
+        let r = ReadTool.execute(&read_call(json!({"path": "file.txt"})), &ctx).await;
+        assert!(r.preview.contains("[line truncated]"), "{}", r.preview);
+        assert!(r.truncated, "display-truncated line must set truncated: {}", r.preview);
+        let ledger = ctx.ledger.lock().unwrap();
+        let fp = FileFingerprint::read(&path);
+        assert!(!ledger.is_full_read_unchanged(&path, &fp), "display-truncated content must not be recorded as a full read");
+        // The recorded range covers the shown line so partial-read edits of
+        // line 1 remain possible.
+        assert_eq!(ledger.decide_edit(&path, &fp, 2, 2, "w"), LedgerDecision::Partial);
+        assert_eq!(ledger.decide_edit(&path, &fp, 1, 1, "w"), LedgerDecision::Ok);
+        drop(ledger);
+        // A second read does not answer with the "[unchanged]" shortcut.
+        let r2 = ReadTool.execute(&read_call(json!({"path": "file.txt"})), &ctx).await;
+        assert!(!r2.preview.starts_with("[unchanged]"), "{}", r2.preview);
+
+        // A short file still records a full read.
+        let (ctx2, path2) = setup("inv_b16_short", "a\nb\n");
+        let r = ReadTool.execute(&read_call(json!({"path": "file.txt"})), &ctx2).await;
+        assert!(!r.truncated, "{}", r.preview);
+        let fp2 = FileFingerprint::read(&path2);
+        assert!(ctx2.ledger.lock().unwrap().is_full_read_unchanged(&path2, &fp2));
+    }
+
+    /// A read whose offset is past EOF shows nothing and must not record a
+    /// bogus `(total+1, total+1)` range.
+    #[tokio::test]
+    async fn regression_inv_b16_read_past_eof_records_no_range() {
+        let (ctx, path) = setup("inv_b16_eof", "a\nb\n");
+        let r = ReadTool.execute(&read_call(json!({"path": "file.txt", "offset": 99})), &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        let fp = FileFingerprint::read(&path);
+        let ledger = ctx.ledger.lock().unwrap();
+        assert_eq!(ledger.decide_edit(&path, &fp, 1, 1, "w"), LedgerDecision::Unseen);
     }
 }

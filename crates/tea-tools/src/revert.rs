@@ -191,4 +191,35 @@ mod tests {
         assert!(!res.status.is_error(), "{}", res.preview);
         assert!(res.artifact.is_none());
     }
+
+    /// INV-B-23 (documented counterexample): `revert` does not bind the handle
+    /// to the target path; a pre-image of file A can be written over file B.
+    /// The test asserts the TRUE invariant; it fails until handles are bound.
+    #[tokio::test]
+    #[ignore = "counterexample INV-B-23: revert does not bind the handle to the target path"]
+    async fn counterexample_inv_b23_revert_handle_from_other_file_is_rejected() {
+        let (ctx, dir) = setup("inv_b23_other", "BBB\n");
+        let store = ArtifactStore::new(&ctx.artifact_dir);
+        let handle_a = store.save("AAA\n").unwrap();
+        let b = dir.join("file.txt");
+        let call = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "file.txt", "handle": handle_a}) };
+        let r = RevertTool.execute(&call, &ctx).await;
+        assert!(r.status.is_error(), "a handle produced for another file must be refused: {}", r.preview);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "BBB\n");
+    }
+
+    /// INV-B-23 (documented counterexample): reverting a non-existent target
+    /// treats the old content as "" and creates the file instead of refusing.
+    #[tokio::test]
+    #[ignore = "counterexample INV-B-23: revert accepts a missing target and writes the snapshot"]
+    async fn counterexample_inv_b23_revert_missing_target_is_rejected() {
+        let (ctx, dir) = setup("inv_b23_missing", "unused\n");
+        let store = ArtifactStore::new(&ctx.artifact_dir);
+        let handle = store.save("restored\n").unwrap();
+        let target = dir.join("does_not_exist.txt");
+        let call = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "does_not_exist.txt", "handle": handle}) };
+        let r = RevertTool.execute(&call, &ctx).await;
+        assert!(r.status.is_error(), "revert of a missing/unknown target must fail: {}", r.preview);
+        assert!(!target.exists());
+    }
 }

@@ -86,15 +86,22 @@ impl Tool for EditTool {
         // numbers are identical to the raw file (CRLF->LF keeps every '\n').
         let positions: Vec<usize> = if replace_all { norm.match_indices(&old_norm).map(|(i, _)| i).collect() } else { vec![norm.find(&old_norm).unwrap_or(0)] };
         // read-before-edit v2: fingerprint + full/partial range + writer claim.
-        let pos = positions[0];
-        let start_line = norm[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
-        let end_line = start_line + old_norm.lines().count().max(1) - 1;
+        // Every occurrence modified by `replace_all` must lie inside a read
+        // range — checking only the first match lets an edit reach unread lines.
+        let span_lines = old_norm.lines().count().max(1);
+        let line_ranges: Vec<(usize, usize)> = positions
+            .iter()
+            .map(|&pos| {
+                let start_line = norm[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+                (start_line, start_line + span_lines - 1)
+            })
+            .collect();
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,
                 Err(_) => return ToolResult::error(&call.id, "internal ledger error"),
             };
-            let decision = ledger.decide_edit(&path, &current_fp, start_line, end_line, &call.id);
+            let decision = ledger.decide_edit_ranges(&path, &current_fp, &line_ranges, &call.id);
             if !decision.is_ok() {
                 return ToolResult::error(&call.id, decision.message(&path_str, "edit"));
             }
@@ -492,5 +499,31 @@ mod tests {
         let r = EditTool.execute(&call, &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "L1\nL2\nl3\n");
+    }
+
+    /// INV-B-11: with `replace_all`, EVERY modified line range must lie inside
+    /// the recorded partial-read range; matching only the first occurrence let
+    /// an edit rewrite unread lines.
+    #[tokio::test]
+    async fn regression_inv_b11_replace_all_requires_all_matches_to_be_read() {
+        let (ctx, path) = setup("inv_b11", "head\nneedle\nmiddle\nmiddle2\nneedle\ntail\n");
+        let read = ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "file.txt", "offset": 1, "limit": 2}) };
+        crate::read::ReadTool.execute(&read, &ctx).await;
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "edit".into(),
+            arguments: json!({"path": "file.txt", "old_string": "needle", "new_string": "X", "replace_all": true}),
+        };
+        let r = EditTool.execute(&call, &ctx).await;
+        assert!(r.status.is_error(), "second match on line 5 was never read: {}", r.preview);
+        assert!(r.preview.contains("read-before-edit"), "{}", r.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "head\nneedle\nmiddle\nmiddle2\nneedle\ntail\n");
+
+        // Once the unread region is read too, replace_all succeeds.
+        let read2 = ToolCall { id: "r2".into(), name: "read".into(), arguments: json!({"path": "file.txt", "offset": 3, "limit": 4}) };
+        crate::read::ReadTool.execute(&read2, &ctx).await;
+        let r = EditTool.execute(&call, &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "head\nX\nmiddle\nmiddle2\nX\ntail\n");
     }
 }
