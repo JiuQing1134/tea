@@ -11,3 +11,6 @@ uuid.workspace = true
 time.workspace = true
 async-trait.workspace = true
 fs2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

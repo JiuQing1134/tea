@@ -24,3 +24,6 @@ serde_json.workspace = true
 # Already a dev-dependency; promoted so the server can drive the provider's
 # `EventStream` (`StreamExt::next`) for side questions.
 futures-util.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

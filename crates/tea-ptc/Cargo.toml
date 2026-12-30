@@ -17,3 +17,6 @@ oxc = { version = "0.164", default-features = false, features = ["semantic", "tr
 tokio.workspace = true
 tokio-util.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

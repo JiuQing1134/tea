@@ -19,6 +19,7 @@ sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tea-core = { path = "../tea-core" }
 tea-llm = { path = "../tea-llm" }
 tea-policy = { path = "../tea-policy" }

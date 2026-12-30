@@ -10,3 +10,6 @@ serde_json.workspace = true
 sha2.workspace = true
 toml = "0.8"
 tea-config = { path = "../tea-config" }
+
+[dev-dependencies]
+proptest.workspace = true
