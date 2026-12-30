@@ -674,20 +674,32 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
 
 fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
+    app.ai_change_rects.clear();
     // Scope filter: wraps onto a second line in long translations instead of overflowing
-    // the sidebar. Refresh lives in the sidebar header (↻ refreshes the active view).
+    // the sidebar. "AI changes" (pending file edits from the agent event log) leads;
+    // Working / Staged / Branch remain git views. Refresh lives in the sidebar header.
     ui.horizontal_wrapped(|ui| {
-        for (scope, label) in [("working", "Working"), ("staged", "Staged"), ("branch", "Branch")] {
+        for (scope, label) in [("ai", "AI changes"), ("working", "Working"), ("staged", "Staged"), ("branch", "Branch")] {
             let active = app.changes.scope == scope;
             if crate::ui::text_button(ui, pal, &t(label), if active { BtnStyle::Soft } else { BtnStyle::Subtle }, true).clicked() && !active {
                 app.changes.scope = scope.to_string();
-                app.changes.loading = true;
-                app.changes.pending = true;
-                app.changes.last_change = Some(std::time::Instant::now());
+                if scope == "ai" {
+                    app.changes.pending = false;
+                    app.changes.loading = false;
+                    app.changes.loading_since = None;
+                } else {
+                    app.changes.loading = true;
+                    app.changes.pending = true;
+                    app.changes.last_change = Some(std::time::Instant::now());
+                }
             }
         }
     });
     ui.add_space(4.0);
+    if app.changes.scope == "ai" {
+        draw_ai_changes(app, ui);
+        return;
+    }
     if let Some(e) = &app.changes.error {
         ui.label(RichText::new(e).size(11.5).color(pal.danger));
     }
@@ -749,6 +761,65 @@ fn draw_changes(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         }
     }
     let _ = ctx;
+}
+
+/// Compact uppercase tool label for the change rows (e.g. `WRITE`, `EDIT`, `PATCH`).
+fn change_tool_chip(tool: &str) -> String {
+    let lower = tool.trim().to_ascii_lowercase();
+    if lower.contains("patch") {
+        "PATCH".into()
+    } else if lower.contains("write") {
+        "WRITE".into()
+    } else if lower.contains("edit") {
+        "EDIT".into()
+    } else if lower.contains("revert") {
+        "REVERT".into()
+    } else if lower.contains("delete") || lower.contains("remove") {
+        "DELETE".into()
+    } else if lower.is_empty() {
+        "CHANGE".into()
+    } else {
+        lower.chars().take(8).collect::<String>().to_ascii_uppercase()
+    }
+}
+
+/// Pending AI file changes from the session event log (no git needed). Each 24 px row:
+/// uppercase tool chip, truncated path, "Pending" status; clicking opens the Diff tab.
+fn draw_ai_changes(app: &mut NativeApp, ui: &mut Ui) {
+    let pal = app.theme.palette();
+    let changes = app.ai_changes();
+    if changes.is_empty() {
+        ui.label(RichText::new(t("No pending AI changes")).size(11.5).color(pal.muted));
+        return;
+    }
+    let status_label = t("Pending");
+    let status_font = FontId::proportional(10.5);
+    let status_w = ui.painter().layout_no_wrap(status_label.clone(), status_font.clone(), pal.muted).size().x;
+    let chip_font = FontId::proportional(9.5);
+    for change in changes {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+        let fill = row_fill(pal, &resp, false);
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        }
+        hand_cursor(ui, &resp);
+        let chip_label = change_tool_chip(&change.tool);
+        let chip_w = (ui.painter().layout_no_wrap(chip_label.clone(), chip_font.clone(), pal.primary_ink).size().x + 10.0).clamp(34.0, 62.0);
+        let chip_rect = Rect::from_center_size(pos2(rect.left() + 4.0 + chip_w / 2.0, rect.center().y), vec2(chip_w, 15.0));
+        ui.painter().rect_filled(chip_rect, CornerRadius::same(4), pal.primary_soft);
+        ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, &chip_label, chip_font.clone(), pal.primary_ink);
+        let status_x = rect.right() - 4.0;
+        ui.painter().text(pos2(status_x, rect.center().y), Align2::RIGHT_CENTER, &status_label, status_font.clone(), pal.muted);
+        let path_left = chip_rect.right() + 6.0;
+        let path_max = (status_x - status_w - 6.0 - path_left).max(24.0);
+        let path_show = crate::ui::truncate_width(ui.painter(), &change.path, FontId::proportional(11.5), path_max);
+        ui.painter().text(pos2(path_left, rect.center().y), Align2::LEFT_CENTER, &path_show, FontId::proportional(11.5), pal.text);
+        app.ai_change_rects.push((change.path.clone(), rect));
+        let resp = resp.on_hover_text(change.path.clone());
+        if resp.clicked() {
+            app.open_diff_change(&change.path);
+        }
+    }
 }
 
 fn draw_files(app: &mut NativeApp, ui: &mut Ui) {

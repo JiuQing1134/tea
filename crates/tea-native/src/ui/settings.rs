@@ -1071,6 +1071,69 @@ fn providers(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         profile_editor(app, ui, ctx);
         return;
     }
+    // ---- local CLI subscriptions: reuse the Claude Code / Codex CLI login ----
+    let collapsed_cli = app.settings.collapsed_sections.iter().any(|s| s == "Local CLI subscriptions");
+    let mut start_cli: Option<String> = None;
+    if section(pal, ui, "Local CLI subscriptions", collapsed_cli, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(t("Tea can reuse the Claude Code or Codex CLI login already on this machine - no API key needed.")).size(11.5).color(pal.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        match app.cli_subs.clone() {
+            None => {
+                ui.label(RichText::new(t("Detecting local CLIs…")).size(12.0).color(pal.muted));
+            }
+            Some(list) => {
+                if list.is_empty() {
+                    ui.label(RichText::new(t("Detecting local CLIs…")).size(12.0).color(pal.muted));
+                }
+                for sub in &list {
+                    egui::Frame::new()
+                        .fill(pal.surface_2)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(crate::ui::R_MD))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(&sub.display_name).size(12.5).color(pal.text).strong()).selectable(false));
+                                    if !sub.note.trim().is_empty() {
+                                        ui.add(egui::Label::new(RichText::new(&sub.note).size(11.0).color(pal.muted)).selectable(false));
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let (status, fg, bg) = if sub.installed && sub.logged_in {
+                                        (t("Ready · reuses your subscription"), pal.success, pal.success_soft)
+                                    } else if sub.installed {
+                                        (t("Installed, not logged in"), pal.warning, pal.warning_soft)
+                                    } else {
+                                        (t("Not installed"), pal.text_2, pal.surface_3)
+                                    };
+                                    crate::ui::pill(ui, pal, &status, fg, bg, pal.border);
+                                    let ready = sub.installed && sub.logged_in;
+                                    let label = tv("New session with {name}", &[("name", &sub.display_name)]);
+                                    if crate::ui::text_button(ui, pal, &label, Btn::Primary, ready).clicked() && ready {
+                                        start_cli = Some(sub.provider.clone());
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+        }
+    }) {
+        app.toggle_section("Local CLI subscriptions");
+    };
+    if let Some(provider) = start_cli {
+        app.start_subscription_agent(&provider);
+        close_settings(app, ctx);
+    }
     let mut profiles = app.profiles.clone();
     // ---- quick setup: choose a provider preset and enter its API key ----
     let quick_id = egui::Id::new("provider-quick-setup");

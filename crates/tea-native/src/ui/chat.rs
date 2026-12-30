@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use serde_json::Value;
 
-use crate::app::{ComposerMode, NativeApp, ProfileView, SettingsPage, TabKind};
+use crate::app::{ChatDock, ComposerMode, NativeApp, ProfileView, SettingsPage, TabKind};
 use crate::i18n::{t, tv};
 use crate::icons::{self, Icon};
 use crate::state::{ChatState, Item, NoticeLevel, Plan};
@@ -45,6 +45,188 @@ fn provider_needs_setup(app: &NativeApp) -> bool {
 /// the sidebar, VS Code-style; `composer_auto_h` mirrors it for the composer's wrap width.
 const CHAT_PAD_X: f32 = 8.0;
 
+// ------------------------------------------------------------------ chat dock (grip, header, menu)
+
+/// Size of the square icon buttons in the sidebar / floating chat panel header.
+const CHAT_HEADER_BTN: f32 = 24.0;
+/// Width of the chat drag grip slot (two columns of three dots).
+pub(crate) const CHAT_GRIP_W: f32 = 20.0;
+
+/// Paint the chat dock grip: two columns of three dots inside a 20 px wide slot.
+pub(crate) fn paint_chat_grip(painter: &egui::Painter, pal: &Palette, rect: Rect, hot: bool) {
+    let col = if hot { pal.text } else { pal.muted };
+    let c = rect.center();
+    for dx in [-2.5_f32, 2.5] {
+        for dy in [-5.0_f32, 0.0, 5.0] {
+            painter.circle_filled(pos2(c.x + dx, c.y + dy), 1.3, col);
+        }
+    }
+}
+
+/// Interactive chat drag grip (`Sense::click_and_drag`). Dragging starts a dock drag whose
+/// drop zones are painted by `ui::draw_body`; right-clicking opens the dock context menu.
+/// Records `rect` in `app.chat_handle_rect` (the active grip for the current dock).
+pub(crate) fn chat_grip(app: &mut NativeApp, ui: &mut Ui, id_salt: impl std::hash::Hash, rect: Rect, ctx: &egui::Context) -> egui::Response {
+    let pal = app.theme.palette();
+    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click_and_drag());
+    crate::ui::accessible_button(&resp, t("Drag to move the chat"));
+    let hot = resp.hovered() || resp.is_pointer_button_down_on();
+    paint_chat_grip(ui.painter(), pal, rect, hot);
+    if resp.dragged() {
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::Grab);
+    }
+    app.chat_handle_rect = Some(rect);
+    if resp.drag_started() {
+        app.chat_drag = Some(crate::app::ChatDrag { pointer: resp.interact_pointer_pos().unwrap_or(rect.center()), origin: app.chat_dock });
+        app.chat_menu = None;
+        ctx.request_repaint();
+    } else if resp.dragged() {
+        if let Some(drag) = app.chat_drag.as_mut() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                drag.pointer = p;
+            }
+        }
+        ctx.request_repaint();
+    }
+    if resp.secondary_clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            open_chat_menu(app, p, ctx);
+        }
+    }
+    resp.on_hover_text(t("Drag to move the chat"))
+}
+
+/// Small 24 px icon button used in the sidebar / floating chat panel headers.
+pub(crate) fn chat_header_button(ui: &mut Ui, pal: &Palette, rect: Rect, id_salt: &'static str, icon: Icon, tip: &str) -> bool {
+    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+    crate::ui::paint_icon_button(ui, pal, rect, &resp, icon, false, tip);
+    resp.on_hover_text(tip).clicked()
+}
+
+/// Open the chat dock context menu at screen position `pos` (pointer position of the
+/// right-click). Closes the other floating menus.
+pub(crate) fn open_chat_menu(app: &mut NativeApp, pos: Pos2, ctx: &egui::Context) {
+    app.chat_menu = Some(crate::app::ChatMenu { x: pos.x, y: pos.y, opened_at: ctx.input(|i| i.time) });
+    app.session_menu = None;
+    app.rail_menu = None;
+    ctx.request_repaint();
+}
+
+/// Request a dock change from a header button. The header is drawn before the surface the
+/// chat is moving to, so the change is applied at the start of the next frame by `ui::draw`
+/// (applying it mid-frame would draw the chat twice in one frame, in two layers sharing
+/// widget ids). `NativeApp::set_chat_dock` performs the actual move + persist.
+pub(crate) fn request_chat_dock(app: &mut NativeApp, dock: ChatDock, ctx: &egui::Context) {
+    app.pending_chat_dock = Some(dock);
+    ctx.request_repaint();
+}
+
+/// Header row of the docked chat panel (sidebar bottom and floating window): drag grip,
+/// "Chat" title and the dock buttons. `Sidebar`: dock-to-main + float; `Float`: dock-to-main
+/// + dock-to-sidebar. Records the grip and button rects on the app for the headless tests.
+pub(crate) fn draw_docked_header(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context, dock: ChatDock) {
+    let pal = app.theme.palette();
+    ui.painter().rect_filled(rect, 0.0, pal.surface);
+    ui.painter().rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.0), rect.max), 0.0, pal.border);
+    let cy = rect.center().y;
+    let grip = Rect::from_min_size(pos2(rect.left() + 8.0, cy - CHAT_GRIP_W / 2.0), vec2(CHAT_GRIP_W, CHAT_GRIP_W));
+    let _ = chat_grip(app, ui, ("chat-panel-grip", dock.key()), grip, ctx);
+    let right_reserve = 8.0 + 2.0 * CHAT_HEADER_BTN + 2.0 + 6.0;
+    let title_rect = Rect::from_min_max(pos2(grip.right() + 2.0, rect.top()), pos2((rect.right() - right_reserve).max(grip.right() + 2.0), rect.bottom()));
+    let title_resp = ui.interact(title_rect, ui.id().with(("chat-panel-title", dock.key())), Sense::click());
+    ui.painter().text(pos2(title_rect.left() + 4.0, cy), Align2::LEFT_CENTER, t("Chat"), FontId::proportional(13.0), pal.text);
+    if title_resp.secondary_clicked() {
+        if let Some(p) = title_resp.interact_pointer_pos() {
+            open_chat_menu(app, p, ctx);
+        }
+    }
+    let main_rect =
+        Rect::from_center_size(pos2(rect.right() - 8.0 - CHAT_HEADER_BTN / 2.0 - CHAT_HEADER_BTN - 2.0, cy), vec2(CHAT_HEADER_BTN, CHAT_HEADER_BTN));
+    let other_rect = Rect::from_center_size(pos2(rect.right() - 8.0 - CHAT_HEADER_BTN / 2.0, cy), vec2(CHAT_HEADER_BTN, CHAT_HEADER_BTN));
+    match dock {
+        ChatDock::Sidebar => {
+            let tip = t("Float chat");
+            if chat_header_button(ui, pal, other_rect, "chat-panel-float", Icon::Restore, &tip) {
+                request_chat_dock(app, ChatDock::Float, ctx);
+            }
+            app.chat_dock_float_rect = Some(other_rect);
+            let tip = t("Dock chat to main area");
+            if chat_header_button(ui, pal, main_rect, "chat-panel-main", Icon::PanelRight, &tip) {
+                request_chat_dock(app, ChatDock::Main, ctx);
+            }
+            app.chat_dock_main_rect = Some(main_rect);
+        }
+        ChatDock::Float => {
+            let tip = t("Dock chat to sidebar");
+            if chat_header_button(ui, pal, other_rect, "chat-panel-sidebar", Icon::PanelLeft, &tip) {
+                request_chat_dock(app, ChatDock::Sidebar, ctx);
+            }
+            app.chat_dock_sidebar_rect = Some(other_rect);
+            let tip = t("Dock chat to main area");
+            if chat_header_button(ui, pal, main_rect, "chat-panel-main", Icon::PanelRight, &tip) {
+                request_chat_dock(app, ChatDock::Main, ctx);
+            }
+            app.chat_dock_main_rect = Some(main_rect);
+        }
+        ChatDock::Main => {}
+    }
+}
+
+/// Right-click menu of the chat dock handle / chat tab: "Dock chat to sidebar", "Dock chat
+/// to main area", "Float chat" (all go through `NativeApp::set_chat_dock`). Closes on an
+/// outside click (Esc is handled in `ui::handle_shortcuts`).
+pub fn draw_chat_menu(app: &mut NativeApp, ctx: &egui::Context) {
+    let Some(menu) = app.chat_menu.clone() else {
+        app.chat_menu_hits.clear();
+        return;
+    };
+    let pal = app.theme.palette();
+    let screen = ctx.content_rect();
+    let pos = pos2(menu.x.clamp(8.0, (screen.right() - 232.0).max(8.0)), menu.y.clamp(44.0, (screen.bottom() - 150.0).max(44.0)));
+    // Close on any click outside the menu.
+    let click = ctx.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
+    let entries = [(ChatDock::Sidebar, "Dock chat to sidebar"), (ChatDock::Main, "Dock chat to main area"), (ChatDock::Float, "Float chat")];
+    let mut action: Option<ChatDock> = None;
+    let mut hits: Vec<(ChatDock, Rect)> = Vec::new();
+    let area = egui::Area::new(egui::Id::new("chat-dock-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_LG))
+            .inner_margin(Margin::same(5))
+            .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow_color() })
+            .show(ui, |ui| {
+                ui.set_width(200.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    for (dock, key) in entries {
+                        let states = row_button_states(pal, pal.text);
+                        let row_w = ui.available_width();
+                        let resp = state_button(ui, true, pal.muted, states, |ui| {
+                            let b = egui::Button::new(RichText::new(t(key)).size(12.0)).corner_radius(CornerRadius::same(6)).min_size(vec2(row_w, 26.0));
+                            ui.add(b)
+                        });
+                        hits.push((dock, resp.rect));
+                        if resp.clicked() {
+                            action = Some(dock);
+                        }
+                    }
+                });
+            });
+    });
+    app.chat_menu_hits = hits;
+    let inside = area.response.rect.contains(click.unwrap_or(pos2(-1.0, -1.0)));
+    // The right-click that opened the menu is still in this frame's input: never let it
+    // dismiss the menu immediately.
+    let opened_now = (ctx.input(|i| i.time) - menu.opened_at).abs() < 1e-6;
+    if let Some(dock) = action {
+        app.set_chat_dock(dock, ctx);
+    } else if click.is_some() && !inside && !opened_now {
+        app.chat_menu = None;
+    }
+}
+
 // ------------------------------------------------------------------ top bar
 
 pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
@@ -56,6 +238,14 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     // on the activity rail and the tab strip only appears once at least one file tab exists
     // (the lone agent tab is the default view and needs no pill).
     let mut x = rect.left() + CHAT_PAD_X;
+    // Dock grip at the far left (before the session chip): drag it onto the sidebar / main
+    // area / bottom float strip to move the chat; right-click opens the dock menu. When the
+    // chat lives in the sidebar or a floating panel, that panel's own header carries the grip.
+    if app.chat_dock == ChatDock::Main {
+        let grip = Rect::from_min_size(pos2(x, cy - CHAT_GRIP_W / 2.0), vec2(CHAT_GRIP_W, CHAT_GRIP_W));
+        let _ = chat_grip(app, ui, "chat-topbar-grip", grip, ctx);
+        x += CHAT_GRIP_W + 6.0;
+    }
     let active_tab = app.tabs.iter().find(|t| t.id == app.active_tab).cloned();
     let is_file = active_tab.as_ref().map(|t| t.kind == TabKind::File).unwrap_or(false);
     let split_mode = app.file_mode_split();
@@ -131,9 +321,10 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     // agent tab is the only tab). Split mode: the chat lives in the left pane, so only the
     // open file tabs are listed and clicking one swaps the right-hand file pane.
     let tabs = app.tabs.clone();
-    let show_tabs = if split_mode { tabs.iter().any(|t| t.kind == TabKind::File) } else { tabs.len() > 1 };
+    let show_tabs = if split_mode { tabs.iter().any(|t| t.kind == TabKind::File || t.kind == TabKind::Diff) } else { tabs.len() > 1 };
     let mut switch_to: Option<String> = None;
     let mut close_id: Option<String> = None;
+    let mut chat_menu_at: Option<Pos2> = None;
     let tab_font = FontId::proportional(12.5);
     for tab in tabs.iter().filter(|_| show_tabs) {
         if split_mode && tab.kind == TabKind::Agent {
@@ -143,6 +334,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let marker_w = match tab.kind {
             TabKind::Agent => 8.0,
             TabKind::File => 24.0,
+            TabKind::Diff => 24.0,
         };
         let has_close = tab.kind != TabKind::Agent;
         let dirty = tab.path.as_ref().map(|p| app.files.get(p).map(|b| b.dirty).unwrap_or(false)).unwrap_or(false);
@@ -159,7 +351,15 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         if tr.right() > rect.right() - right_reserved - 8.0 {
             break;
         }
-        let active = if split_mode { tab.path.is_some() && app.split_file.as_deref() == tab.path.as_deref() } else { app.active_tab == tab.id };
+        let active = if split_mode {
+            if tab.kind == TabKind::Diff {
+                app.active_tab == tab.id
+            } else {
+                tab.path.is_some() && app.split_file.as_deref() == tab.path.as_deref()
+            }
+        } else {
+            app.active_tab == tab.id
+        };
         let resp = ui.interact(tr, ui.id().with(("tab", &tab.id)), Sense::click());
         crate::ui::accessible_button(&resp, format!("{} {label}", t("Switch to")));
         let pressed = resp.is_pointer_button_down_on();
@@ -198,6 +398,11 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
                 ui.painter().rect_filled(chip, CornerRadius::same(5), pal.primary_soft);
                 ui.painter().text(chip.center(), Align2::CENTER_CENTER, &ext, FontId::proportional(8.0), pal.primary_ink);
             }
+            TabKind::Diff => {
+                let chip = Rect::from_center_size(mc, vec2(24.0, 15.0));
+                ui.painter().rect_filled(chip, CornerRadius::same(5), pal.primary_soft);
+                ui.painter().text(chip.center(), Align2::CENTER_CENTER, "DIFF", FontId::proportional(7.5), pal.primary_ink);
+            }
         }
         let tcol = if active || hovered || pressed { pal.text } else { pal.text_2 };
         let text_x = tr.left() + 10.0 + marker_w + 6.0;
@@ -233,12 +438,18 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         if resp.clicked() {
             switch_to = Some(tab.id.clone());
         }
+        if tab.kind == TabKind::Agent && resp.secondary_clicked() {
+            chat_menu_at = resp.interact_pointer_pos();
+        }
         x += w + 4.0;
     }
     if let Some(id) = close_id {
         app.close_tab(&id);
     } else if let Some(id) = switch_to {
         app.set_active_tab(&id);
+    }
+    if let Some(p) = chat_menu_at {
+        open_chat_menu(app, p, ctx);
     }
 
     // ---- right: approval bell, problems ----
@@ -320,6 +531,10 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
 
 pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     app.link_rects.clear();
+    // Geometry record for the headless tests: where the chat body was drawn this frame
+    // (main column / split pane / sidebar panel / floating panel). Reset at the start of
+    // `ui::draw_body` so a hidden chat reads as `None`.
+    app.chat_panel_rect = Some(rect);
     if rect.width() < 140.0 || rect.height() < 90.0 {
         return; // too small to lay out (e.g. while the window is being minimized/resized)
     }
@@ -592,10 +807,31 @@ fn draw_queue_strip(app: &mut NativeApp, ui: &mut Ui, rect: Rect) {
     }
 }
 
+/// Current local date + time for the welcome screen: `2026年12月30日 11:20`
+/// in Chinese, `2026-12-30 11:20` otherwise. Returns the text plus the seconds
+/// until the displayed minute rolls over (so the caller can schedule a repaint
+/// exactly at the next minute tick). Falls back to UTC if the local offset is
+/// unavailable.
+fn welcome_clock_text() -> (String, u64) {
+    let (year, month, day, hour, minute, second) = match time::OffsetDateTime::now_local() {
+        Ok(dt) => (dt.year(), u8::from(dt.month()), dt.day(), dt.hour(), dt.minute(), dt.second()),
+        Err(_) => {
+            let dt = time::OffsetDateTime::now_utc();
+            (dt.year(), u8::from(dt.month()), dt.day(), dt.hour(), dt.minute(), dt.second())
+        }
+    };
+    let text = if crate::i18n::lang() == crate::i18n::Lang::Zh {
+        format!("{year}年{month:02}月{day:02}日 {hour:02}:{minute:02}")
+    } else {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    };
+    let until_next = 60u64.saturating_sub(u64::from(second)).max(1);
+    (text, until_next)
+}
+
 fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let workspace = app.state.workspace.clone();
-    let connected = app.state.connection == crate::state::Connection::Connected;
     ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)), |ui| {
         ui.add_space((rect.height() * 0.16).clamp(12.0, 90.0));
         // Borderless hand-written "Tea" wordmark, 60 pt ink height (~174 pt wide).
@@ -605,29 +841,23 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
         ui.add_space(10.0);
         ui.label(RichText::new(t("Tea makes work reliable.")).size(21.0).color(pal.text).strong());
         ui.add_space(4.0);
-        // Description: a measured reserve (at least 60 px so the hint below keeps its place),
-        // with the wrapped paragraph centred vertically inside it instead of pinned to the top
-        // with dead space underneath (or overflowing the reserve when it wraps to more lines).
-        let desc_text = t(
-            "A local coding-agent harness with explicit gates — planner, read-before-edit ledger, approval modal, verify-on-stop and an independent verifier.",
-        );
+        // Welcome subtitle: the current local date and time
+        // (year-month-day hour:minute), refreshed at the next minute tick.
+        // Replaces the old static harness description / start hint.
+        let (clock_text, until_next_minute) = welcome_clock_text();
+        ctx.request_repaint_after(std::time::Duration::from_secs(until_next_minute));
         let desc_w = rect.width().clamp(120.0, 560.0);
-        let desc_h = ui.painter().layout(desc_text.clone(), FontId::proportional(12.5), pal.text_2, desc_w).size().y;
-        let desc_reserve = 60.0_f32.max(desc_h);
+        let desc_h = ui.painter().layout(clock_text.clone(), FontId::proportional(14.0), pal.text_2, desc_w).size().y;
+        let desc_reserve = 36.0_f32.max(desc_h);
         ui.allocate_ui_with_layout(vec2(desc_w, desc_reserve), Layout::top_down(Align::Center), |ui| {
             ui.add_space(((desc_reserve - desc_h) / 2.0).max(0.0));
-            ui.add(egui::Label::new(RichText::new(desc_text).size(12.5).color(pal.text_2)).wrap());
+            ui.add(egui::Label::new(RichText::new(clock_text).size(14.0).color(pal.text_2)).wrap());
         });
         ui.add_space(8.0);
-        let hint = if connected {
-            String::new()
-        } else if !workspace.is_empty() {
-            t("Send a message below to start a session — or switch the composer to Task to dispatch background work.")
-        } else {
-            t("Open a workspace folder from the workspace button in the composer to begin.")
-        };
-        if !hint.is_empty() {
-            ui.label(RichText::new(hint).size(12.0).color(pal.muted));
+        // Without a workspace there is still nothing to send to: keep the
+        // pointer to the workspace button in the composer.
+        if workspace.is_empty() {
+            ui.label(RichText::new(t("Open a workspace folder from the workspace button in the composer to begin.")).size(12.0).color(pal.muted));
         }
         if provider_needs_setup(app) {
             // No usable provider configured yet: make that obvious and offer a
@@ -653,7 +883,6 @@ fn draw_welcome(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Contex
                     });
                 });
         }
-        let _ = ctx;
     });
 }
 
@@ -2546,8 +2775,12 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         }
     }
 
-    // Bottom bar
+    // Bottom bar. Narrow docks (e.g. the ~240 px sidebar chat panel) hide the secondary
+    // chips so the mode toggle, context ring, send/stop and model button never spill out
+    // of the composer card; the full toolbar returns as soon as the pane is wide enough.
     let bar = Rect::from_min_max(pos2(inner.left(), bar_top), pos2(inner.right(), (bar_top + bottom_h).max(inner.bottom())));
+    let compact = inner.width() < 440.0;
+    let tight = inner.width() < 260.0;
     let mut bui = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
     bui.spacing_mut().item_spacing.x = 6.0;
 
@@ -2571,50 +2804,56 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
 
     // Permission mode chip (shield icon + active mode label): opens the Mode menu to
     // switch the live permission mode right from the composer (Shift+Tab cycles it too).
-    let policy_label = t(match app.active_policy_mode() {
-        "read-only" => "Read only",
-        "full-access" => "Full access",
-        _ => "Smart authorization",
-    });
-    let pol_resp = icon_chip(&mut bui, pal, Icon::Shield, &policy_label, app.policy_popup, 110.0).on_hover_text(format!("{}: {policy_label}", t("Mode")));
-    let pol_rect = pol_resp.rect;
-    if pol_resp.clicked() {
-        app.policy_popup = !app.policy_popup;
-        app.model_popup = false;
-        app.ws_popup = false;
-        app.ctx_popup = false;
-        app.subagent_popup = false;
-    }
-    app.policy_anchor = Some(pol_rect);
-
-    // Workspace chip: folder icon + workspace folder name.
-    let ws_name = app.workspace_name();
-    let ws_label = if ws_name.is_empty() { t("Open workspace…") } else { ws_name };
-    let ws_resp = icon_chip(&mut bui, pal, Icon::Folder, &ws_label, app.ws_popup, 120.0).on_hover_text(if app.state.workspace.is_empty() {
-        t("Workspace folder path").to_string()
+    // Hidden in the compact (narrow-pane) toolbar; Shift+Tab and Settings still work.
+    if compact {
+        app.policy_anchor = None;
+        app.ws_anchor = None;
     } else {
-        app.state.workspace.clone()
-    });
-    let ws_rect = ws_resp.rect;
-    if ws_resp.clicked() {
-        if app.folder_picker_open && crate::folder_picker::focus_folder_dialog() {
-            // The native folder picker is already open: focus that existing window instead
-            // of opening the workspace popup again (one workspace chooser at a time).
+        let policy_label = t(match app.active_policy_mode() {
+            "read-only" => "Read only",
+            "full-access" => "Full access",
+            _ => "Smart authorization",
+        });
+        let pol_resp = icon_chip(&mut bui, pal, Icon::Shield, &policy_label, app.policy_popup, 110.0).on_hover_text(format!("{}: {policy_label}", t("Mode")));
+        let pol_rect = pol_resp.rect;
+        if pol_resp.clicked() {
+            app.policy_popup = !app.policy_popup;
+            app.model_popup = false;
             app.ws_popup = false;
-        } else {
-            app.ws_popup = !app.ws_popup;
-            app.ws_path_input = app.state.workspace.clone();
+            app.ctx_popup = false;
+            app.subagent_popup = false;
         }
-        app.model_popup = false;
-        app.ctx_popup = false;
-        app.policy_popup = false;
+        app.policy_anchor = Some(pol_rect);
+
+        // Workspace chip: folder icon + workspace folder name.
+        let ws_name = app.workspace_name();
+        let ws_label = if ws_name.is_empty() { t("Open workspace…") } else { ws_name };
+        let ws_resp = icon_chip(&mut bui, pal, Icon::Folder, &ws_label, app.ws_popup, 120.0).on_hover_text(if app.state.workspace.is_empty() {
+            t("Workspace folder path").to_string()
+        } else {
+            app.state.workspace.clone()
+        });
+        let ws_rect = ws_resp.rect;
+        if ws_resp.clicked() {
+            if app.folder_picker_open && crate::folder_picker::focus_folder_dialog() {
+                // The native folder picker is already open: focus that existing window instead
+                // of opening the workspace popup again (one workspace chooser at a time).
+                app.ws_popup = false;
+            } else {
+                app.ws_popup = !app.ws_popup;
+                app.ws_path_input = app.state.workspace.clone();
+            }
+            app.model_popup = false;
+            app.ctx_popup = false;
+            app.policy_popup = false;
+        }
+        app.ws_anchor = Some(ws_rect);
     }
-    app.ws_anchor = Some(ws_rect);
 
     // Task-mode item picker: Inbox (default bucket for Tasks not grouped under an Item)
     // + the user's Items. Always interactive — even with zero Items the dropdown still
     // exposes "＋ New item", so an Item can be created straight from the composer.
-    if app.composer_mode == ComposerMode::Task {
+    if app.composer_mode == ComposerMode::Task && !compact {
         let items = app.state.orch.items.clone();
         let current = app
             .task_item_id
@@ -2715,7 +2954,9 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     app.ctx_anchor = Some(ring_rect);
 
     // Subagent chip (when subagents exist): click to open the list / live events popup.
-    if !app.state.subagents.is_empty() {
+    if compact {
+        app.subagent_anchor = None;
+    } else if !app.state.subagents.is_empty() {
         let running = app.state.subagents.iter().filter(|s| s.status == "running").count();
         let label = format!("{} {}/{}", t("Subagents"), running, app.state.subagents.len());
         let chip_id = bui.id().with("subagent-chip");
@@ -2740,7 +2981,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         .iter()
         .filter(|task| matches!(task.get("status").and_then(|v| v.as_str()).unwrap_or(""), "queued" | "running" | "waiting_approval"))
         .count();
-    if active_tasks > 0 {
+    if active_tasks > 0 && !compact {
         let label = format!("{} {}", t("Active tasks"), active_tasks);
         let chip_id = bui.id().with("active-tasks-chip");
         let resp = status_chip(&mut bui, pal, chip_id, &label, pal.warning, pal.warning_soft);
@@ -2802,26 +3043,31 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 app.composer_text.clear();
             }
         }
-        // Model button: provider · model
-        let model_label = model_button_label(app);
-        let btn_gap = ui.spacing().item_spacing.x;
-        let buttons_w = if show_stop { 60.0 + 2.0 * btn_gap } else { 30.0 + btn_gap };
-        let fixed_w = buttons_w + 4.0;
-        let model_label = crate::ui::truncate_width(ui.painter(), &model_label, FontId::proportional(11.5), (right_avail - fixed_w).max(72.0));
-        let states = row_button_states(pal, pal.text_2);
-        let label = RichText::new(model_label).size(11.5);
-        let mresp = state_button(ui, true, pal.muted, states, |ui| {
-            let mb = egui::Button::new(label).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
-            ui.add(mb)
-        });
-        let mresp = mresp.on_hover_text(t("Provider, model and Base URL are set from the model button at the bottom-right of the composer."));
-        if mresp.clicked() {
-            app.model_popup = !app.model_popup;
-            app.ws_popup = false;
-            app.ctx_popup = false;
-            app.policy_popup = false;
+        // Model button: provider · model (hidden in the tightest toolbar; the model stays
+        // selectable from a wider chat or the main-column composer).
+        if tight {
+            app.model_anchor = None;
+        } else {
+            let model_label = model_button_label(app);
+            let btn_gap = ui.spacing().item_spacing.x;
+            let buttons_w = if show_stop { 60.0 + 2.0 * btn_gap } else { 30.0 + btn_gap };
+            let fixed_w = buttons_w + 4.0;
+            let model_label = crate::ui::truncate_width(ui.painter(), &model_label, FontId::proportional(11.5), (right_avail - fixed_w).max(72.0));
+            let states = row_button_states(pal, pal.text_2);
+            let label = RichText::new(model_label).size(11.5);
+            let mresp = state_button(ui, true, pal.muted, states, |ui| {
+                let mb = egui::Button::new(label).corner_radius(CornerRadius::same(7)).min_size(vec2(0.0, 24.0));
+                ui.add(mb)
+            });
+            let mresp = mresp.on_hover_text(t("Provider, model and Base URL are set from the model button at the bottom-right of the composer."));
+            if mresp.clicked() {
+                app.model_popup = !app.model_popup;
+                app.ws_popup = false;
+                app.ctx_popup = false;
+                app.policy_popup = false;
+            }
+            app.model_anchor = Some(mresp.rect);
         }
-        app.model_anchor = Some(mresp.rect);
     });
 }
 
@@ -4254,5 +4500,24 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(toggle_id, true));
         let reopened_h = render_card(&ctx, pal, toggle_id, &args, preview, &mut links);
         assert!((reopened_h - open_h).abs() < 0.5, "reopening restores the expanded height");
+    }
+
+    #[test]
+    fn welcome_clock_text_shows_current_date_and_time() {
+        // The welcome subtitle is the current local date/time (year/month/day +
+        // hour:minute) with a repaint delay that lands on the next minute tick.
+        let (text, until_next) = welcome_clock_text();
+        assert!((1..=60).contains(&until_next), "repaint delay must fall within the next minute: {until_next}");
+        let now = match time::OffsetDateTime::now_local() {
+            Ok(dt) => dt,
+            Err(_) => time::OffsetDateTime::now_utc(),
+        };
+        assert!(text.contains(&now.year().to_string()), "text must contain the current year: {text}");
+        assert!(text.contains(':'), "text must include hour:minute: {text}");
+        if crate::i18n::lang() == crate::i18n::Lang::Zh {
+            assert!(text.contains('年') && text.contains('月') && text.contains('日'), "Chinese year-month-day format expected: {text}");
+        } else {
+            assert!(text.contains('-'), "ISO-like year-month-day format expected: {text}");
+        }
     }
 }

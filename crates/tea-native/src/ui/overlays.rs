@@ -482,6 +482,13 @@ fn draw_toasts(app: &mut NativeApp, ctx: &egui::Context) {
     }
 }
 
+/// Small rounded risk pill painted inline next to the approval title.
+fn paint_risk_pill(painter: &egui::Painter, rect: Rect, label: &str, fg: Color32, bg: Color32) {
+    painter.rect_filled(rect, CornerRadius::same(255), bg);
+    painter.rect_stroke(rect, CornerRadius::same(255), Stroke::new(1.0_f32, crate::ui::alpha(fg, 80)), egui::StrokeKind::Inside);
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(10.5), fg);
+}
+
 fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(req) = app.state.pending_approvals.first().cloned() else { return };
     let pal = app.theme.palette();
@@ -521,111 +528,200 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                     }
                     let avail = ui.available_width();
                     let text_w = (avail - 34.0 - spacing).max(80.0);
-                    let title_h = ui.painter().layout(title_text.clone(), FontId::proportional(15.5), pal.text, text_w).size().y;
+                    // Risk badge next to the title: low / medium / high / critical.
+                    let risk_pill: Option<(String, Color32, Color32)> = match req.risk.as_deref().map(|r| r.trim().to_ascii_lowercase()).as_deref() {
+                        Some("low") => Some((t("Low risk"), pal.success, pal.success_soft)),
+                        Some("medium") => Some((t("Medium risk"), pal.warning, pal.warning_soft)),
+                        Some("high") => Some((t("High risk"), pal.danger, pal.danger_soft)),
+                        Some("critical") => Some((t("Critical risk"), pal.danger, pal.danger_soft)),
+                        _ => None,
+                    };
+                    let title_font = FontId::proportional(15.5);
+                    let pill_font = FontId::proportional(10.5);
+                    let title_single_w = ui.painter().layout_no_wrap(title_text.clone(), title_font.clone(), pal.text).size().x;
+                    let pill_w = risk_pill
+                        .as_ref()
+                        .map(|(label, fg, _)| ui.painter().layout_no_wrap(label.clone(), pill_font.clone(), *fg).size().x + 16.0)
+                        .unwrap_or(0.0);
+                    let pill_fits = risk_pill.is_some() && title_single_w + 8.0 + pill_w <= text_w;
+                    let pill_below = risk_pill.is_some() && !pill_fits;
+                    let title_h = ui.painter().layout(title_text.clone(), title_font, pal.text, text_w).size().y;
                     let sub_h = ui.painter().layout(sub.clone(), FontId::proportional(11.5), pal.muted, text_w).size().y;
                     let line_gap = 2.0_f32;
-                    let text_h = title_h + line_gap + sub_h;
+                    // A pill on its own line occupies ~18 px + two 2 px gaps.
+                    let pill_extra = if pill_below { 22.0 } else { 0.0 };
+                    let text_h = title_h + line_gap + pill_extra + sub_h;
                     let row_h = text_h.max(34.0);
                     let (row, _) = ui.allocate_exact_size(vec2(avail, row_h), Sense::hover());
                     let tile = Rect::from_min_size(pos2(row.left(), row.center().y - 17.0), vec2(34.0, 34.0));
                     ui.painter().rect_filled(tile, CornerRadius::same(10), pal.warning_soft);
                     icons::draw(ui.painter(), Rect::from_center_size(tile.center(), vec2(18.0, 18.0)), Icon::Warn, pal.warning);
                     let text_rect = Rect::from_min_size(pos2(row.left() + 34.0 + spacing, row.center().y - text_h / 2.0), vec2(text_w, text_h));
+                    if let (true, Some((label, fg, bg))) = (pill_fits, &risk_pill) {
+                        let pill_rect = Rect::from_min_size(
+                            pos2(text_rect.left() + title_single_w + 8.0, text_rect.top() + ((title_h - 18.0) / 2.0).max(0.0)),
+                            vec2(pill_w, 18.0),
+                        );
+                        paint_risk_pill(ui.painter(), pill_rect, label, *fg, *bg);
+                    }
                     let mut text_ui = ui.new_child(UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
                     text_ui.spacing_mut().item_spacing.y = line_gap;
                     text_ui.add(egui::Label::new(RichText::new(title_text).size(15.5).color(pal.text).strong()).selectable(false).wrap());
+                    if let (true, Some((label, fg, bg))) = (pill_below, &risk_pill) {
+                        text_ui.add_space(2.0);
+                        crate::ui::pill(&mut text_ui, pal, label, *fg, *bg, crate::ui::alpha(*fg, 80));
+                        text_ui.add_space(2.0);
+                    }
                     text_ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(pal.muted)).selectable(false).wrap());
                 }
-                ui.add_space(8.0);
-                if let Some(tid) = &req.task_id {
-                    let title = app
-                        .state
-                        .orch
-                        .tasks
-                        .iter()
-                        .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(tid.as_str()))
-                        .and_then(|x| x.get("title").and_then(|v| v.as_str()).map(str::to_string))
-                        .unwrap_or_else(|| tid.clone());
-                    ui.label(RichText::new(format!("{}: {}", t("Task"), title)).size(11.5).color(pal.primary_ink));
-                }
-                let rows: [(&str, String); 4] = [
-                    ("Tool", format!("{} ({})", req.tool, req.tool)),
-                    ("Action", req.action.clone()),
-                    ("Resource", req.resource.clone()),
-                    ("Why", if req.reason.is_empty() { t("policy requires confirmation") } else { req.reason.clone() }),
-                ];
-                // Size the key column to the widest localized label so labels never clip and
-                // the values stay aligned across rows (with a sane cap; a key wider than the
-                // cap is truncated in its row).
-                let key_w = rows
-                    .iter()
-                    .map(|(k, _)| ui.painter().layout_no_wrap(t(*k), FontId::proportional(11.5), pal.muted).size().x)
-                    .fold(58.0_f32, f32::max)
-                    .min(120.0);
-                egui::Frame::new()
-                    .fill(pal.surface_2)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(10, 8))
+                // Keep the whole card inside the viewport (even at the 1000×640 minimum):
+                // the middle of the card scrolls when a diff preview makes it tall, while
+                // the header and the action buttons stay put.
+                let body_max_h = (screen.bottom() - pos.y - 160.0).max(140.0);
+                let diff_text: Option<String> = req.diff.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
+                let preview_max_h = if diff_text.is_some() { 84.0 } else { 140.0 };
+                crate::ui::solid_scroll_style(ui);
+                egui::ScrollArea::vertical()
+                    .scroll_source(crate::ui::wheel_scroll())
+                    .id_salt("approval-body")
+                    .max_height(body_max_h)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            // Key/value rows: the key column is fixed-width and left-aligned;
-                            // both the key and the (possibly wrapped) value are centred vertically
-                            // on the row, so labels never float mid-cell or drift between lines.
-                            let spacing = ui.spacing().item_spacing.x;
-                            let key_font = FontId::proportional(11.5);
-                            let value_font = FontId::proportional(12.0);
-                            for (k, v) in rows {
-                                let row_w = ui.available_width();
-                                let key_text = crate::ui::truncate_width(ui.painter(), &t(k), key_font.clone(), key_w);
-                                let key_gal = ui.painter().layout_no_wrap(key_text, key_font.clone(), pal.muted);
-                                let value_w = (row_w - key_w - spacing).max(60.0);
-                                let value_gal = ui.painter().layout(v.clone(), value_font.clone(), pal.text, value_w);
-                                let row_h = value_gal.size().y.max(key_gal.size().y).max(ui.spacing().interact_size.y);
-                                let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
-                                let cy = rect.center().y;
-                                ui.painter().galley(pos2(rect.left(), cy - key_gal.size().y / 2.0), key_gal, pal.muted);
-                                ui.painter().galley(pos2(rect.left() + key_w + spacing, cy - value_gal.size().y / 2.0), value_gal, pal.text);
-                            }
-                        });
+                        ui.add_space(8.0);
+                        if let Some(tid) = &req.task_id {
+                            let title = app
+                                .state
+                                .orch
+                                .tasks
+                                .iter()
+                                .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(tid.as_str()))
+                                .and_then(|x| x.get("title").and_then(|v| v.as_str()).map(str::to_string))
+                                .unwrap_or_else(|| tid.clone());
+                            ui.label(RichText::new(format!("{}: {}", t("Task"), title)).size(11.5).color(pal.primary_ink));
+                        }
+                        let rows: [(&str, String); 4] = [
+                            ("Tool", format!("{} ({})", req.tool, req.tool)),
+                            ("Action", req.action.clone()),
+                            ("Resource", req.resource.clone()),
+                            ("Why", if req.reason.is_empty() { t("policy requires confirmation") } else { req.reason.clone() }),
+                        ];
+                        // Size the key column to the widest localized label so labels never clip and
+                        // the values stay aligned across rows (with a sane cap; a key wider than the
+                        // cap is truncated in its row).
+                        let key_w = rows
+                            .iter()
+                            .map(|(k, _)| ui.painter().layout_no_wrap(t(*k), FontId::proportional(11.5), pal.muted).size().x)
+                            .fold(58.0_f32, f32::max)
+                            .min(120.0);
+                        egui::Frame::new()
+                            .fill(pal.surface_2)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    // Key/value rows: the key column is fixed-width and left-aligned;
+                                    // both the key and the (possibly wrapped) value are centred vertically
+                                    // on the row, so labels never float mid-cell or drift between lines.
+                                    let spacing = ui.spacing().item_spacing.x;
+                                    let key_font = FontId::proportional(11.5);
+                                    let value_font = FontId::proportional(12.0);
+                                    for (k, v) in rows {
+                                        let row_w = ui.available_width();
+                                        let key_text = crate::ui::truncate_width(ui.painter(), &t(k), key_font.clone(), key_w);
+                                        let key_gal = ui.painter().layout_no_wrap(key_text, key_font.clone(), pal.muted);
+                                        let value_w = (row_w - key_w - spacing).max(60.0);
+                                        let value_gal = ui.painter().layout(v.clone(), value_font.clone(), pal.text, value_w);
+                                        let row_h = value_gal.size().y.max(key_gal.size().y).max(ui.spacing().interact_size.y);
+                                        let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                                        let cy = rect.center().y;
+                                        ui.painter().galley(pos2(rect.left(), cy - key_gal.size().y / 2.0), key_gal, pal.muted);
+                                        ui.painter().galley(pos2(rect.left() + key_w + spacing, cy - value_gal.size().y / 2.0), value_gal, pal.text);
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(pal.surface_2)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(9))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let preview = if req.preview.is_empty() { t("(no preview)") } else { req.preview.clone() };
+                                egui::ScrollArea::vertical()
+                                    .scroll_source(crate::ui::wheel_scroll())
+                                    .id_salt("approval-preview")
+                                    .max_height(preview_max_h)
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(RichText::new(preview).font(FontId::monospace(11.0)).color(pal.text_2)).wrap());
+                                    });
+                            });
+                        // Unified diff of the pending change (colored, scrollable, capped).
+                        if let Some(diff) = diff_text.as_deref() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t("Changes")).size(11.5).color(pal.text_2).strong());
+                            ui.add_space(4.0);
+                            egui::Frame::new()
+                                .fill(pal.surface_2)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .scroll_source(crate::ui::wheel_scroll())
+                                        .id_salt("approval-diff")
+                                        .max_height(200.0)
+                                        .min_scrolled_height(60.0)
+                                        .show(ui, |ui| {
+                                            let row_h = 15.0;
+                                            let diff_font = FontId::monospace(11.0);
+                                            for line in diff.lines().take(2000) {
+                                                let (fg, bg) = if line.starts_with("@@") {
+                                                    (pal.primary_ink, Color32::TRANSPARENT)
+                                                } else if line.starts_with('+') {
+                                                    (pal.success, crate::ui::alpha(pal.success, 22))
+                                                } else if line.starts_with('-') {
+                                                    (pal.danger, crate::ui::alpha(pal.danger, 22))
+                                                } else {
+                                                    (pal.text_2, Color32::TRANSPARENT)
+                                                };
+                                                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+                                                if bg != Color32::TRANSPARENT {
+                                                    ui.painter().rect_filled(r, 0.0, bg);
+                                                }
+                                                let shown = crate::ui::truncate_width(ui.painter(), line, diff_font.clone(), (r.width() - 6.0).max(20.0));
+                                                ui.painter().text(pos2(r.left() + 2.0, r.center().y), Align2::LEFT_CENTER, shown, diff_font.clone(), fg);
+                                            }
+                                        });
+                                });
+                        }
+                        if !req.rememberable {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {} {}",
+                                    t("This request is dynamic, unparseable or sensitive — it can only be"),
+                                    t("allowed once"),
+                                    t("; a session/always grant will not be remembered.")
+                                ))
+                                .size(11.0)
+                                .color(pal.warning),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t("Feedback (optional)")).size(11.5).color(pal.text_2).strong());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut app.approval_feedback)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(t("Tell Tea what to do instead…"))
+                                .char_limit(2000),
+                        );
                     });
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(pal.surface_2)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(9))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let preview = if req.preview.is_empty() { t("(no preview)") } else { req.preview.clone() };
-                        crate::ui::solid_scroll_style(ui);
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("approval-preview").max_height(140.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(preview).font(FontId::monospace(11.0)).color(pal.text_2)).wrap());
-                        });
-                    });
-                if !req.rememberable {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {} {}",
-                            t("This request is dynamic, unparseable or sensitive — it can only be"),
-                            t("allowed once"),
-                            t("; a session/always grant will not be remembered.")
-                        ))
-                        .size(11.0)
-                        .color(pal.warning),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new(t("Feedback (optional)")).size(11.5).color(pal.text_2).strong());
-                ui.add(
-                    egui::TextEdit::multiline(&mut app.approval_feedback)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(t("Tell Tea what to do instead…"))
-                        .char_limit(2000),
-                );
                 ui.add_space(8.0);
                 let busy = app.approval_busy;
                 let fb = app.approval_feedback.clone();

@@ -416,9 +416,15 @@ impl NativeApp {
     }
 
     pub fn open_new_agent(&mut self, ctx: &egui::Context) {
+        self.ensure_agents_bridge(ctx);
+        self.open_new_agent_form();
+    }
+
+    /// Open the "New agent" form in the main column (without starting the hub bridge, so
+    /// callers that have no egui context — e.g. `start_subscription_agent` — can use it).
+    pub fn open_new_agent_form(&mut self) {
         self.left_view = LeftView::Agents;
         self.sidebar_open = true;
-        self.ensure_agents_bridge(ctx);
         self.agents.selected = Some(NEW_AGENT_KEY.to_string());
         self.agents.directive_open = false;
         if self.agents.new_agent.cwd.trim().is_empty() {

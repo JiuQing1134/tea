@@ -10,7 +10,7 @@ use tea_agents::types::{AgentEvent, AgentEventKind, AgentStatus, AgentSummary, A
 
 use crate::agents::{paint_brand_tile, status_color, AgentFilter, AgentMsg, AgentsState, NEW_AGENT_KEY};
 use crate::app::NativeApp;
-use crate::i18n::t;
+use crate::i18n::{t, tv};
 use crate::ui::{self, Btn};
 
 enum Action {
@@ -925,6 +925,23 @@ fn draw_new_form(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                         }
                     }
                 });
+                // Local CLI subscription note: whether the selected provider reuses the
+                // installed CLI's own login / subscription on this machine.
+                if matches!(app.agents.new_agent.provider, Provider::Claude | Provider::Codex) {
+                    let want = if app.agents.new_agent.provider == Provider::Claude { "claude" } else { "codex" };
+                    let sub = app.cli_subs.as_ref().and_then(|subs| subs.iter().find(|s| s.provider.eq_ignore_ascii_case(want)));
+                    if let Some(sub) = sub {
+                        let (note, color) = if sub.installed && sub.logged_in {
+                            (tv("Reuses your local {name} login (subscription) - no API key needed.", &[("name", &sub.display_name)]), pal.success)
+                        } else if sub.installed {
+                            (tv("{name} is installed but not signed in - sign in with its CLI first.", &[("name", &sub.display_name)]), pal.warning)
+                        } else {
+                            (tv("{name} CLI was not found on PATH.", &[("name", &sub.display_name)]), pal.muted)
+                        };
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new(note).size(11.0).color(color)).wrap());
+                    }
+                }
                 if app.agents.new_agent.provider == Provider::Acp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(t("ACP agent")).size(12.0).color(pal.text_2).strong());

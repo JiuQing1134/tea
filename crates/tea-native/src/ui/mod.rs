@@ -8,6 +8,7 @@
 
 pub mod agents;
 pub mod catalog;
+pub mod changes;
 pub mod chat;
 pub mod computer_use;
 pub mod debug;
@@ -32,7 +33,7 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
-use crate::app::NativeApp;
+use crate::app::{ChatDock, NativeApp};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
@@ -637,6 +638,17 @@ pub(crate) fn with_viewport_label_selection<R>(ctx: &egui::Context, viewport: eg
 }
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    // Per-frame hit-test rects: cleared before anything is drawn this frame.
+    app.ai_change_rects.clear();
+    app.diff_button_rects.clear();
+    app.diff_view_rect = None;
+    app.diff_tab_rect = None;
+    // Dock changes requested by the chat panel header buttons are deferred to the start of
+    // the next frame so this frame's layout is drawn with a single, consistent chat dock
+    // (the header is drawn before the surface the chat is moving to).
+    if let Some(dock) = app.pending_chat_dock.take() {
+        app.set_chat_dock(dock, ctx);
+    }
     // Before this frame draws/raises any window: on a pointer press remember whether the
     // settings window was in front. On desktop settings is its own OS window: clicking the
     // main window puts main in front (and takes OS focus), so the rail gear must know the
@@ -792,6 +804,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     settings::draw(app, ctx);
     help::draw(app, ctx);
     overlays::draw_approval_modal(app, ctx);
+    chat::draw_chat_menu(app, ctx);
     window_edges(ctx);
 
     // Remember the focused widget so Edit-menu commands can restore it after egui's
@@ -1083,7 +1096,11 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
     let escape_allowed = !(search_focused && !modal_open);
     let h = ctx.input_mut(|i| take_hotkeys(&mut i.events, escape_allowed));
     if h.escape {
-        if app.close_confirm.take().is_some() {
+        if app.chat_drag.take().is_some() {
+            // Cancel an in-progress chat dock drag; the later pointer release is ignored.
+        } else if app.chat_menu.take().is_some() {
+            // Close the chat dock context menu.
+        } else if app.close_confirm.take().is_some() {
             // Cancel the unsaved-changes confirmation only.
         } else if app.task_diff.take().is_some() {
             // Dismiss the task diff sheet.
@@ -1427,7 +1444,170 @@ fn paint_sidebar_sash(painter: &egui::Painter, pal: &Palette, boundary_x: f32, b
     }
 }
 
+// ------------------------------------------------------------------ draggable chat dock
+//
+// The chat can live in the main column (default), be docked at the bottom of the left
+// sidebar, or float as a movable/resizable panel. A drag grip (main top bar, sidebar panel
+// header, floating header) starts a drag whose drop zones are painted over the body:
+// left sidebar column -> Sidebar, remaining main area -> Main, bottom strip -> Float.
+// Releasing over a zone docks the chat there; Esc cancels the drag.
+
+/// Height of the docked chat panel's header row (sidebar / floating), matching the main topbar.
+pub const CHAT_HEADER_H: f32 = 48.0;
+/// Height of the bottom "Float" drop strip shown while a chat drag is in progress.
+const CHAT_FLOAT_STRIP_H: f32 = 72.0;
+/// Width of the left sidebar drop zone when the sidebar itself is collapsed.
+const CHAT_SIDEBAR_ZONE_W: f32 = 260.0;
+/// Splitter thickness between the sidebar view and the chat panel docked below it.
+const CHAT_SPLIT_SASH_H: f32 = 6.0;
+/// Minimum height of either half of the sidebar/chat vertical split.
+const CHAT_SPLIT_MIN_H: f32 = 160.0;
+/// Default and minimum size of the floating chat panel.
+pub const CHAT_FLOAT_W: f32 = 560.0;
+pub const CHAT_FLOAT_H: f32 = 620.0;
+pub const CHAT_FLOAT_MIN_W: f32 = 320.0;
+pub const CHAT_FLOAT_MIN_H: f32 = 320.0;
+/// Size of the bottom-right resize grip on the floating chat panel.
+const CHAT_FLOAT_GRIP: f32 = 14.0;
+
+/// Window body below the self-drawn title bar.
+fn window_body(screen: Rect) -> Rect {
+    Rect::from_min_max(pos2(screen.left(), screen.top() + TITLEBAR_H), screen.max)
+}
+
+/// Default rect of the floating chat panel: ~560×620 centred in the window body (below
+/// the title bar), shrunk to fit when the window is smaller than the preferred size.
+pub fn default_chat_float_rect(screen: Rect) -> Rect {
+    let body = window_body(screen);
+    let max_w = (body.width() - 16.0).max(1.0);
+    let max_h = (body.height() - 16.0).max(1.0);
+    let w = CHAT_FLOAT_W.min(max_w).max(CHAT_FLOAT_MIN_W.min(max_w));
+    let h = CHAT_FLOAT_H.min(max_h).max(CHAT_FLOAT_MIN_H.min(max_h));
+    Rect::from_center_size(body.center(), vec2(w, h))
+}
+
+/// Clamp a floating chat rect into the window body: at least 320×320 (shrunk only when the
+/// window itself is smaller), at most the body minus a small margin, and kept inside the body.
+fn clamp_chat_float(rect: Rect, body: Rect) -> Rect {
+    let max_w = (body.width() - 8.0).max(1.0);
+    let max_h = (body.height() - 8.0).max(1.0);
+    let w = rect.width().clamp(CHAT_FLOAT_MIN_W.min(max_w), max_w);
+    let h = rect.height().clamp(CHAT_FLOAT_MIN_H.min(max_h), max_h);
+    let min_x = body.left() + 4.0;
+    let max_x = (body.right() - w - 4.0).max(min_x);
+    let min_y = body.top() + 4.0;
+    let max_y = (body.bottom() - h - 4.0).max(min_y);
+    Rect::from_min_size(pos2(rect.left().clamp(min_x, max_x), rect.top().clamp(min_y, max_y)), vec2(w, h))
+}
+
+/// Drop zones shown while the chat is being dragged: the left sidebar column (full body
+/// height), the main area above the bottom strip, and the bottom "Float" strip across the
+/// remaining width.
+#[derive(Clone, Copy, Debug)]
+struct ChatDropZones {
+    sidebar: Rect,
+    main: Rect,
+    float: Rect,
+}
+
+fn chat_drop_zones(body: Rect, sidebar_right: f32) -> ChatDropZones {
+    let left = body.left();
+    let right = body.right();
+    let max_split = (right - 60.0).max(left + 60.0);
+    let split_x = sidebar_right.max(left + 60.0).min(max_split);
+    let strip_h = CHAT_FLOAT_STRIP_H.min((body.height() * 0.5).max(0.0));
+    ChatDropZones {
+        sidebar: Rect::from_min_max(body.min, pos2(split_x, body.bottom())),
+        main: Rect::from_min_max(pos2(split_x, body.top()), pos2(right, body.bottom() - strip_h)),
+        float: Rect::from_min_max(pos2(split_x, body.bottom() - strip_h), body.max),
+    }
+}
+
+/// Dock the pointer `p` would drop the chat into (`None` outside the body).
+fn chat_drop_zone(zones: &ChatDropZones, p: egui::Pos2) -> Option<ChatDock> {
+    if zones.float.contains(p) {
+        Some(ChatDock::Float)
+    } else if zones.sidebar.contains(p) {
+        Some(ChatDock::Sidebar)
+    } else if zones.main.contains(p) {
+        Some(ChatDock::Main)
+    } else {
+        None
+    }
+}
+
+/// Resolve an in-progress chat drag at the end of the body layout: follow the pointer,
+/// resolve the drop on release, paint the three drop zones while dragging. Esc cancels the
+/// drag in `handle_shortcuts` (the later pointer release is then ignored).
+fn draw_chat_drag_overlay(app: &mut NativeApp, ctx: &egui::Context, body: Rect, sidebar_right: f32) {
+    let Some(mut drag) = app.chat_drag else { return };
+    let zones = chat_drop_zones(body, sidebar_right);
+    let pointer = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+    if let Some(p) = pointer {
+        drag.pointer = p;
+    }
+    if ctx.input(|i| i.pointer.primary_released()) {
+        app.chat_drag = None;
+        let Some(p) = pointer else { return };
+        let Some(dock) = chat_drop_zone(&zones, p) else { return };
+        if dock == drag.origin && dock == app.chat_dock {
+            // Dropped back where it came from: nothing moves (a floating panel released on
+            // the float strip keeps its current rect; just make sure it is persisted).
+            if dock == ChatDock::Float {
+                app.save_settings();
+            }
+        } else {
+            app.set_chat_dock(dock, ctx);
+        }
+        return;
+    }
+    app.chat_drag = Some(drag);
+
+    // Translucent drop zones on a foreground layer above the main window and the float chat.
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tea-chat-drop-overlay"));
+    ctx.move_to_top(layer);
+    let painter = ctx.layer_painter(layer);
+    let pal = app.theme.palette();
+    let hovered = chat_drop_zone(&zones, drag.pointer);
+    let zone = |rect: Rect, dock: ChatDock, label: String| {
+        let active = hovered == Some(dock);
+        let inner = rect.shrink(4.0).intersect(body.shrink(2.0));
+        if inner.width() < 24.0 || inner.height() < 20.0 {
+            return;
+        }
+        painter.rect_filled(inner, CornerRadius::same(R_MD), alpha(pal.primary, if active { 56 } else { 22 }));
+        painter.rect_stroke(
+            inner,
+            CornerRadius::same(R_MD),
+            Stroke::new(if active { 2.0 } else { 1.0_f32 }, if active { pal.primary } else { alpha(pal.primary, 140) }),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(inner.center(), Align2::CENTER_CENTER, label, FontId::proportional(if active { 14.0 } else { 12.5 }), pal.text);
+    };
+    zone(zones.sidebar, ChatDock::Sidebar, t("Sidebar"));
+    zone(zones.main, ChatDock::Main, t("Main area"));
+    zone(zones.float, ChatDock::Float, t("Float"));
+    // Hint pill centred along the top of the body.
+    let hint = t("Drop on sidebar / main area / float");
+    let galley = painter.layout_no_wrap(hint, FontId::proportional(12.5), pal.text);
+    let pill = Rect::from_center_size(pos2(body.center().x, body.top() + 26.0), galley.size() + vec2(28.0, 14.0));
+    painter.rect_filled(pill, CornerRadius::same(255), pal.surface);
+    painter.rect_stroke(pill, CornerRadius::same(255), Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Inside);
+    painter.galley(pill.center() - galley.size() / 2.0, galley, pal.text);
+    ctx.set_cursor_icon(CursorIcon::Grabbing);
+    ctx.request_repaint();
+}
+
 fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) {
+    // Per-frame geometry for the headless tests; set below when each surface is drawn.
+    app.chat_panel_rect = None;
+    app.chat_handle_rect = None;
+    app.chat_sash_rect = None;
+    app.chat_dock_main_rect = None;
+    app.chat_dock_sidebar_rect = None;
+    app.chat_dock_float_rect = None;
+    app.chat_float_move_rect = None;
+    app.chat_float_resize_rect = None;
     // The viewport minimum is 1000 px. Keep the compact drawer layout
     // reachable at that minimum instead of using a threshold the window can
     // never cross.
@@ -1447,6 +1627,9 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     let mut main_left = body.min.x + rail_w;
     let main_right = body.max.x;
     let side_resize_id = egui::Id::new("tea-resize-side");
+    // Right edge of the left sidebar column for the chat drop zones (actual boundary when
+    // open, the default sidebar width while collapsed).
+    let mut drop_sidebar_right = (body.min.x + CHAT_SIDEBAR_ZONE_W).min(body.max.x - 60.0);
 
     if !narrow {
         // Track the pointer 1:1 before laying out the sidebar and main column, so the sash
@@ -1469,10 +1652,15 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
         let side_w = if app.sidebar_open { app.side_w.clamp(SIDE_MIN_W, side_max) } else { 0.0 };
         let boundary_x = main_left + side_w;
         if app.sidebar_open {
+            drop_sidebar_right = boundary_x;
             let side_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(boundary_x, body.max.y));
-            ui.scope_builder(UiBuilder::new().max_rect(side_rect), |ui| {
-                sidebar::draw(app, ui, side_rect, ctx);
-            });
+            if app.chat_dock == ChatDock::Sidebar {
+                draw_sidebar_with_chat(app, ui, side_rect, ctx);
+            } else {
+                ui.scope_builder(UiBuilder::new().max_rect(side_rect), |ui| {
+                    sidebar::draw(app, ui, side_rect, ctx);
+                });
+            }
             main_left += side_w;
         }
         let main_rect = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_right.max(main_left + 100.0).min(body.max.x), body.max.y));
@@ -1512,15 +1700,217 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
         if app.sidebar_open {
             let w = app.side_w.clamp(200.0, 320.0).min(body.width() - rail_w - 20.0).max(200.0);
             let sr = Rect::from_min_max(pos2(main_left, body.min.y), pos2(main_left + w, body.max.y));
+            drop_sidebar_right = sr.right();
             ui.painter().rect_filled(
                 Rect::from_min_max(pos2(body.min.x + rail_w, body.min.y), pos2((sr.right() + 16.0).min(body.max.x), body.max.y)),
                 0,
                 Color32::from_black_alpha(24),
             );
             ui.scope_builder(UiBuilder::new().max_rect(sr), |ui| {
-                sidebar::draw(app, ui, sr, ctx);
+                if app.chat_dock == ChatDock::Sidebar {
+                    draw_sidebar_with_chat(app, ui, sr, ctx);
+                } else {
+                    sidebar::draw(app, ui, sr, ctx);
+                }
             });
         }
+    }
+
+    // Floating chat panel: its own Middle-order area above the main window, drawn after the
+    // main column so it starts on top and is raised when clicked.
+    if app.chat_dock == ChatDock::Float {
+        draw_float_chat(app, ctx);
+    }
+    // Drop-zone overlay + drop resolution for an in-progress chat drag.
+    draw_chat_drag_overlay(app, ctx, body, drop_sidebar_right);
+}
+
+/// Sidebar column while the chat is docked in the sidebar: the active sidebar view on top,
+/// a 6 px draggable horizontal sash, and the chat panel (header + timeline/composer) below.
+/// The split share `app.chat_sidebar_ratio` (0.25..=0.75) is the chat's share of the height
+/// above the sash; dragging tracks the pointer 1:1 and persists on release, double-click
+/// resets it to 0.5.
+fn draw_sidebar_with_chat(app: &mut NativeApp, ui: &mut Ui, side_rect: Rect, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    let sash_id = egui::Id::new("tea-resize-chat-sidebar");
+    let total = (side_rect.height() - CHAT_SPLIT_SASH_H).max(1.0);
+    let min_part = CHAT_SPLIT_MIN_H.min(total * 0.5);
+    // Track the pointer 1:1 before laying out so the split follows the cursor in the same
+    // frame the sash is dragged.
+    if let Some(p) = dragging_pointer(ctx, sash_id) {
+        let top_h = (p.y - side_rect.top() - CHAT_SPLIT_SASH_H * 0.5).clamp(min_part, (total - min_part).max(min_part));
+        app.chat_sidebar_ratio = crate::settings::normalize_chat_sidebar_ratio((total - top_h) / total);
+    }
+    app.chat_sidebar_ratio = crate::settings::normalize_chat_sidebar_ratio(app.chat_sidebar_ratio);
+    let chat_h = (total * app.chat_sidebar_ratio).clamp(min_part, (total - min_part).max(min_part));
+    let top_h = total - chat_h;
+    let top_rect = Rect::from_min_max(side_rect.min, pos2(side_rect.right(), side_rect.top() + top_h));
+    let sash_rect = Rect::from_min_max(pos2(side_rect.left(), top_rect.bottom()), pos2(side_rect.right(), top_rect.bottom() + CHAT_SPLIT_SASH_H));
+    let chat_rect = Rect::from_min_max(pos2(side_rect.left(), sash_rect.bottom()), side_rect.max);
+
+    ui.scope_builder(UiBuilder::new().max_rect(top_rect), |ui| {
+        sidebar::draw(app, ui, top_rect, ctx);
+    });
+
+    // 6 px horizontal splitter between the sidebar view and the chat panel.
+    let sresp = ui.interact(sash_rect, sash_id, Sense::click_and_drag());
+    let hot = sresp.hovered() || sresp.dragged() || sresp.is_pointer_button_down_on();
+    if hot {
+        ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+    }
+    ui.painter().rect_filled(sash_rect, 0.0, pal.sidebar);
+    ui.painter().rect_filled(Rect::from_min_max(sash_rect.min, pos2(sash_rect.right(), sash_rect.top() + 1.0)), 0.0, pal.border);
+    ui.painter().rect_filled(Rect::from_min_max(pos2(sash_rect.left(), sash_rect.bottom() - 1.0), sash_rect.max), 0.0, pal.border);
+    if hot {
+        ui.painter().rect_filled(
+            Rect::from_min_max(pos2(sash_rect.left(), sash_rect.center().y - 1.0), pos2(sash_rect.right(), sash_rect.center().y + 1.0)),
+            0.0,
+            pal.primary,
+        );
+    }
+    for k in -1..=1 {
+        ui.painter().circle_filled(pos2(sash_rect.center().x + k as f32 * 4.0, sash_rect.center().y), 1.25, if hot { pal.surface } else { pal.muted });
+    }
+    app.chat_sash_rect = Some(sash_rect);
+    let sresp = sresp.on_hover_text(t("Reset split"));
+    if sresp.double_clicked() {
+        app.reset_chat_sidebar_ratio(ctx);
+    }
+    if sresp.drag_stopped() {
+        app.save_settings();
+    }
+
+    // Chat panel below the sash: its own 48 px header (grip, "Chat", dock buttons) and the
+    // regular chat timeline + composer (draw_chat) in the remaining rect.
+    ui.painter().rect_filled(chat_rect, 0.0, pal.canvas);
+    // Right hairline continuing the sidebar's border down to the bottom of the column.
+    ui.painter().rect_filled(Rect::from_min_max(pos2(chat_rect.right() - 1.0, chat_rect.top()), chat_rect.max), 0.0, pal.border);
+    let header = Rect::from_min_size(chat_rect.min, vec2(chat_rect.width(), CHAT_HEADER_H));
+    ui.scope_builder(UiBuilder::new().max_rect(header), |ui| {
+        chat::draw_docked_header(app, ui, header, ctx, ChatDock::Sidebar);
+    });
+    let body = Rect::from_min_max(pos2(chat_rect.left(), header.bottom()), chat_rect.max);
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        chat::draw_chat(app, ui, body, ctx);
+    });
+}
+
+/// Floating chat panel: an `Order::Middle` area (`tea-chat-float`) above the main window.
+/// The header grip starts a dock drag (same drop zones as the main grip), dragging the
+/// "Chat" title moves the panel, the header buttons dock it to the main area / sidebar and
+/// the bottom-right 14 px grip resizes it (min 320×320). The rect lives in `app.chat_float`
+/// and is persisted on move / resize stop.
+fn draw_float_chat(app: &mut NativeApp, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    let screen = ctx.content_rect();
+    let body = window_body(screen);
+    let base = app.chat_float.unwrap_or_else(|| default_chat_float_rect(screen));
+    let mut rect = clamp_chat_float(base, body);
+    let move_id = egui::Id::new("tea-chat-float-move");
+    let resize_id = egui::Id::new("tea-resize-chat-float");
+    // Moving follows the header-title drag delta (same pattern as the floating dialogs).
+    let moving = ctx.is_being_dragged(move_id) || ctx.drag_stopped_id() == Some(move_id);
+    if moving {
+        let delta = ctx.input(|i| i.pointer.delta());
+        rect = clamp_chat_float(Rect::from_min_size(rect.min + delta, rect.size()), body);
+    }
+    // Resizing tracks the bottom-right grip 1:1 in the same frame.
+    if let Some(p) = dragging_pointer(ctx, resize_id) {
+        let max_w = (body.width() - 8.0).max(CHAT_FLOAT_MIN_W.min(body.width()));
+        let max_h = (body.height() - 8.0).max(CHAT_FLOAT_MIN_H.min(body.height()));
+        let w = (p.x - rect.left()).clamp(CHAT_FLOAT_MIN_W.min(body.width()), max_w);
+        let h = (p.y - rect.top()).clamp(CHAT_FLOAT_MIN_H.min(body.height()), max_h);
+        rect = clamp_chat_float(Rect::from_min_size(rect.min, vec2(w, h)), body);
+    }
+    app.chat_float = Some(rect);
+    let mut persist = moving && ctx.drag_stopped_id() == Some(move_id);
+
+    let mut grip_rect = Rect::NOTHING;
+    let mut main_btn = Rect::NOTHING;
+    let mut sidebar_btn = Rect::NOTHING;
+    let mut resize_rect = Rect::NOTHING;
+    let mut move_rect = Rect::NOTHING;
+    let _ = egui::Area::new(egui::Id::new("tea-chat-float")).order(egui::Order::Middle).fixed_pos(rect.min).constrain(false).movable(false).show(ctx, |ui| {
+        let radius = CornerRadius::same(R_LG);
+        let (card, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+        let shadow = egui::Shadow { offset: [0, 12], blur: 36, spread: 0, color: pal.shadow_color() };
+        ui.painter().add(egui::Shape::from(shadow.as_shape(card, radius)));
+        ui.painter().rect_filled(card, radius, pal.canvas);
+        ui.painter().rect_stroke(card, radius, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Inside);
+        let header = Rect::from_min_size(card.min, vec2(card.width(), CHAT_HEADER_H));
+        ui.painter().rect_filled(header, CornerRadius { nw: R_LG, ne: R_LG, sw: 0, se: 0 }, pal.surface);
+        ui.painter().rect_filled(Rect::from_min_max(pos2(header.left(), header.bottom() - 1.0), header.max), 0.0, pal.border);
+
+        let cy = header.center().y;
+        grip_rect = Rect::from_min_size(pos2(header.left() + 8.0, cy - chat::CHAT_GRIP_W / 2.0), vec2(chat::CHAT_GRIP_W, chat::CHAT_GRIP_W));
+        let _ = chat::chat_grip(app, ui, "chat-float-grip", grip_rect, ctx);
+        let btn = 24.0;
+        sidebar_btn = Rect::from_center_size(pos2(header.right() - 8.0 - btn / 2.0, cy), vec2(btn, btn));
+        main_btn = Rect::from_center_size(pos2(sidebar_btn.left() - 2.0 - btn / 2.0, cy), vec2(btn, btn));
+        // The "Chat" title drags the panel; right-click opens the dock menu.
+        move_rect = Rect::from_min_max(pos2(grip_rect.right() + 2.0, header.top()), pos2(main_btn.left() - 4.0, header.bottom()));
+        let move_resp = ui.interact(move_rect, move_id, Sense::click_and_drag());
+        crate::ui::accessible_button(&move_resp, format!("{} — {}", t("Chat"), t("Drag to move the chat")));
+        ui.painter().text(pos2(move_rect.left() + 4.0, cy), Align2::LEFT_CENTER, t("Chat"), FontId::proportional(13.0), pal.text);
+        if move_resp.dragged() {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        } else if move_resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+        }
+        if move_resp.secondary_clicked() {
+            if let Some(p) = move_resp.interact_pointer_pos() {
+                chat::open_chat_menu(app, p, ctx);
+            }
+        }
+        // The frame the title drag starts is only visible inside this closure (the pre-layout
+        // `is_being_dragged` check above still sees last frame's state), so apply its pointer
+        // delta to the stored rect for the next frame; the panel then follows the pointer with
+        // the full delta instead of dropping the first drag step.
+        if move_resp.drag_started() {
+            let delta = ctx.input(|i| i.pointer.delta());
+            app.chat_float = Some(clamp_chat_float(Rect::from_min_size(rect.min + delta, rect.size()), body));
+        }
+        let _ = move_resp.on_hover_text(t("Drag to move the chat"));
+        let tip = t("Dock chat to main area");
+        if chat::chat_header_button(ui, pal, main_btn, "chat-float-main", Icon::PanelRight, &tip) {
+            chat::request_chat_dock(app, ChatDock::Main, ctx);
+        }
+        let tip = t("Dock chat to sidebar");
+        if chat::chat_header_button(ui, pal, sidebar_btn, "chat-float-sidebar", Icon::PanelLeft, &tip) {
+            chat::request_chat_dock(app, ChatDock::Sidebar, ctx);
+        }
+        // Chat body below the header (inset 1 px so it stays inside the card border).
+        let content = Rect::from_min_max(pos2(card.left() + 1.0, header.bottom()), pos2(card.right() - 1.0, card.bottom() - 1.0));
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            chat::draw_chat(app, ui, content, ctx);
+        });
+        // Bottom-right resize grip (registered last so it wins the corner).
+        resize_rect = Rect::from_min_max(pos2(card.right() - CHAT_FLOAT_GRIP, card.bottom() - CHAT_FLOAT_GRIP), card.max);
+        let rresp = ui.interact(resize_rect, resize_id, Sense::click_and_drag());
+        let hot = rresp.hovered() || rresp.dragged() || rresp.is_pointer_button_down_on();
+        if hot {
+            ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+        }
+        for i in 0..3 {
+            let off = 4.0 + i as f32 * 3.5;
+            ui.painter().line_segment(
+                [pos2(resize_rect.right() - off, resize_rect.bottom() - 2.0), pos2(resize_rect.right() - 2.0, resize_rect.bottom() - off)],
+                Stroke::new(1.0_f32, if hot { pal.primary } else { pal.muted }),
+            );
+        }
+        let rresp = rresp.on_hover_text(t("Resize chat"));
+        if rresp.drag_stopped() {
+            persist = true;
+        }
+    });
+    app.chat_handle_rect = Some(grip_rect);
+    app.chat_dock_main_rect = Some(main_btn);
+    app.chat_dock_sidebar_rect = Some(sidebar_btn);
+    app.chat_float_move_rect = Some(move_rect);
+    app.chat_float_resize_rect = Some(resize_rect);
+    if persist {
+        app.save_settings();
+        ctx.request_repaint();
     }
 }
 
@@ -1595,6 +1985,20 @@ fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
         chat::draw_topbar(app, ui, top_rect, ctx);
     });
     let content = Rect::from_min_max(pos2(rect.left(), rect.top() + topbar_h), rect.max);
+    // AI change review tab: a full-width side-by-side diff (even while split mode is on).
+    if let Some(path) = app.tabs.iter().find(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::Diff).and_then(|t| t.path.clone()) {
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            changes::draw_diff_view(app, ui, content, ctx, &path);
+        });
+        return;
+    }
+    // Chat docked elsewhere (sidebar bottom or floating panel): the main column keeps the
+    // top bar and shows the open file (full width) or a hint pointing at the docked chat.
+    if app.chat_dock != ChatDock::Main {
+        sidechat::clear_rects(app);
+        draw_docked_main(app, ui, content, ctx);
+        return;
+    }
     // Side-question panel: docked right column beside the chat/editor, with a draggable
     // seam that resizes it (double-click restores the default width).
     let (content, side_rect) = if app.side_chat.open {
@@ -1624,6 +2028,42 @@ fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
             sidechat::draw(app, ui, side_rect, ctx);
         });
     }
+}
+
+/// Main column body while the chat is docked in the sidebar or floating: a file opened in
+/// the split pane (or the active file tab in tabs mode) fills the column; otherwise a
+/// centred empty-state hint says where the chat went and how to bring it back.
+fn draw_docked_main(app: &mut NativeApp, ui: &mut Ui, content: Rect, ctx: &egui::Context) {
+    if let Some(path) = app.split_file_path().map(str::to_string) {
+        // Split mode: the right-hand file pane now takes the full main column width.
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            editor::draw_editor_for(app, ui, content, ctx, &path, true);
+        });
+        return;
+    }
+    let active_file = app.tabs.iter().any(|t| t.id == app.active_tab && t.kind == crate::app::TabKind::File);
+    if active_file {
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            editor::draw_editor(app, ui, content, ctx);
+        });
+        return;
+    }
+    let pal = app.theme.palette();
+    let (title_key, hint_key) = match app.chat_dock {
+        ChatDock::Sidebar => ("Chat is docked in the sidebar", "Drag the handle back to the main area to dock the chat"),
+        ChatDock::Float => ("Chat is floating", "Drag to move the chat"),
+        ChatDock::Main => return,
+    };
+    let wrap = (content.width() - 48.0).max(120.0);
+    let title = ui.painter().layout(t(title_key), FontId::proportional(14.0), pal.text, wrap);
+    let hint = ui.painter().layout(t(hint_key), FontId::proportional(12.0), pal.muted, wrap);
+    let title_size = title.size();
+    let hint_size = hint.size();
+    let gap = 6.0;
+    let total_h = title_size.y + gap + hint_size.y;
+    let top = (content.center().y - total_h / 2.0).max(content.top() + 12.0);
+    ui.painter().galley(pos2(content.center().x - title_size.x / 2.0, top), title, pal.text);
+    ui.painter().galley(pos2(content.center().x - hint_size.x / 2.0, top + title_size.y + gap), hint, pal.muted);
 }
 
 /// Split `content` into the chat/editor column (left) and the docked side-question panel
@@ -2195,6 +2635,56 @@ mod split_view_tests {
         assert!(split_pane_rects(tight).2);
         let threshold = Rect::from_min_max(pos2(0.0, 0.0), pos2(SPLIT_MIN_PANE_W * 2.0 + 1.0, 500.0));
         assert!(!split_pane_rects(threshold).2);
+    }
+}
+
+#[cfg(test)]
+mod chat_dock_tests {
+    use super::*;
+
+    #[test]
+    fn chat_drop_zones_partition_the_body_and_map_pointer_to_dock() {
+        let body = Rect::from_min_max(pos2(0.0, 36.0), pos2(1280.0, 800.0));
+        let zones = chat_drop_zones(body, 286.0);
+        assert_eq!(zones.sidebar.left(), body.left());
+        assert_eq!(zones.sidebar.right(), 286.0);
+        assert_eq!(zones.sidebar.bottom(), body.bottom());
+        assert_eq!(zones.main.left(), 286.0);
+        assert_eq!(zones.main.right(), body.right());
+        assert_eq!(zones.main.top(), body.top());
+        assert_eq!(zones.main.bottom(), body.bottom() - CHAT_FLOAT_STRIP_H);
+        assert_eq!(zones.float.left(), 286.0);
+        assert_eq!(zones.float.top(), body.bottom() - CHAT_FLOAT_STRIP_H);
+        assert_eq!(zones.float.bottom(), body.bottom());
+        assert_eq!(chat_drop_zone(&zones, pos2(120.0, 400.0)), Some(ChatDock::Sidebar));
+        assert_eq!(chat_drop_zone(&zones, pos2(800.0, 300.0)), Some(ChatDock::Main));
+        assert_eq!(chat_drop_zone(&zones, pos2(800.0, 780.0)), Some(ChatDock::Float));
+        assert_eq!(chat_drop_zone(&zones, pos2(-5.0, 300.0)), None, "outside the body drops nowhere");
+        // A very narrow body still yields ordered, non-overlapping zones without panicking.
+        let tiny = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 80.0));
+        let z = chat_drop_zones(tiny, 286.0);
+        assert!(z.sidebar.right() <= z.main.left());
+        assert!(z.main.left() <= z.float.left());
+        assert!(z.main.bottom() <= z.float.top());
+    }
+
+    #[test]
+    fn default_float_rect_is_centred_and_clamps_into_the_body() {
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 800.0));
+        let r = default_chat_float_rect(screen);
+        let body = window_body(screen);
+        assert!(body.contains_rect(r), "default float rect {r:?} inside body {body:?}");
+        assert!((r.width() - CHAT_FLOAT_W).abs() < 0.01 && (r.height() - CHAT_FLOAT_H).abs() < 0.01);
+        assert!((r.center().x - body.center().x).abs() < 0.01 && (r.center().y - body.center().y).abs() < 0.01);
+        // Small windows shrink the panel to fit instead of overflowing.
+        let small = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 420.0));
+        let r = default_chat_float_rect(small);
+        assert!(window_body(small).contains_rect(r), "small window float rect {r:?} fits");
+        // Clamping enforces the 320×320 minimum and keeps the panel inside the body.
+        let tiny = Rect::from_min_size(pos2(1270.0, 790.0), vec2(20.0, 20.0));
+        let c = clamp_chat_float(tiny, body);
+        assert_eq!((c.width(), c.height()), (CHAT_FLOAT_MIN_W, CHAT_FLOAT_MIN_H));
+        assert!(body.contains_rect(c), "clamped float rect {c:?} stays inside {body:?}");
     }
 }
 

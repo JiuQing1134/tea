@@ -169,6 +169,9 @@ pub enum UiMsg {
     Agents(crate::agents::AgentMsg),
     /// Result of the native folder picker (path chosen, or None when cancelled).
     FolderPicked(Option<String>),
+    /// Result of detecting the local Claude Code / Codex CLI subscriptions (runs
+    /// subprocesses off the UI thread).
+    CliSubs(Vec<tea_agents::subscription::CliSubscription>),
 }
 
 pub struct RpcHandle {

@@ -3854,3 +3854,572 @@ fn rail_customization_drag_reorder_hide_show_and_persist() {
 
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+/// Draggable / dockable chat panel: the chat starts in the main column, can be dragged by
+/// its grip to the sidebar column (or the float strip / main area), docked back by dragging
+/// again, floated through the right-click dock menu, and every dock choice is persisted in
+/// `ui_config.json`. Also covers the sidebar/chat split sash, the float header dock button
+/// and Esc cancelling an in-progress drag.
+#[test]
+fn chat_dock_drag_between_zones_and_persist() {
+    use crate::app::ChatDock;
+    let cfg = temp_dir("chat_dock_cfg");
+
+    let mut h = Headless::new(1280.0, 800.0);
+    // Isolate persistence from the real user config without touching process-wide env vars
+    // (other tests run in parallel and own TEA_CONFIG_DIR): point this app at the temp dir
+    // and reset the layout state to the built-in defaults.
+    h.app.cfg_dir = cfg.clone();
+    let _ = std::fs::remove_file(crate::settings::settings_path(&cfg));
+    h.app.chat_dock = ChatDock::Main;
+    h.app.chat_float = None;
+    h.app.chat_sidebar_ratio = 0.5;
+    h.app.chat_drag = None;
+    h.app.chat_menu = None;
+    h.app.pending_chat_dock = None;
+    h.app.settings.chat_dock = "main".into();
+    h.app.settings.chat_float = None;
+    h.app.settings.chat_sidebar_ratio = 0.5;
+    h.app.sidebar_open = true;
+    h.app.side_w = 240.0;
+    h.app.left_view = LeftView::Skills;
+    h.app.team_tab = false;
+    h.app.settings_open = false;
+    h.app.dialog = None;
+    h.app.menu_open = None;
+    h.app.debug_window_open = false;
+    h.app.side_chat.open = false;
+    h.app.settings.file_open_mode = "split".into();
+    h.app.settings.composer_h = None;
+    h.step(vec![]);
+    h.step(vec![]);
+    let right_click = |h: &mut Headless, p: Pos2| {
+        h.step(vec![Event::PointerMoved(p)]);
+        h.step(vec![]);
+        h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+        h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.step(vec![]);
+    };
+    // Grab the active chat grip (main topbar / sidebar panel / float header) and drag it to
+    // `to`; checks that the dock drag is active mid-way and the pointer is tracked.
+    let drag_grip = |h: &mut Headless, to: Pos2| {
+        let from = h.app.chat_handle_rect.expect("chat drag grip").center();
+        let origin = h.app.chat_dock;
+        h.step(vec![Event::PointerMoved(from)]);
+        h.step(vec![]);
+        h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        h.step(vec![]);
+        let mut mid = None;
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            let p = Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            h.step(vec![Event::PointerMoved(p)]);
+            if i == 5 {
+                mid = Some((h.app.chat_drag, p));
+            }
+        }
+        let (drag, p5) = mid.expect("mid-drag sample");
+        let drag = drag.expect("dragging the chat grip starts a dock drag");
+        assert_eq!(drag.origin, origin, "the drag remembers where the chat came from");
+        assert!((drag.pointer.x - p5.x).abs() < 1.5 && (drag.pointer.y - p5.y).abs() < 1.5, "drag pointer tracks the cursor: {:?} vs {p5:?}", drag.pointer);
+        h.step(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.step(vec![]);
+        assert!(h.app.chat_drag.is_none(), "the drag ends on release");
+    };
+    let saved_dock = |cfg: &std::path::Path| crate::settings::UiSettings::load(cfg).chat_dock;
+
+    // ---- default: chat lives in the main column, grip at the far left of the main topbar ----
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "chat starts in the main column");
+    assert_eq!(h.app.settings.chat_dock, "main");
+    assert_eq!((h.app.chat_sidebar_ratio, h.app.settings.chat_sidebar_ratio), (0.5, 0.5));
+    let main_panel = h.app.chat_panel_rect.expect("chat body drawn in the main column");
+    let main_handle = h.app.chat_handle_rect.expect("chat drag grip in the main topbar");
+    assert!((main_handle.width() - 20.0).abs() < 0.5 && (main_handle.height() - 20.0).abs() < 0.5, "20 px grip slot: {main_handle:?}");
+    assert!(main_handle.top() >= 36.0 && main_handle.bottom() <= 84.0, "grip sits in the 48 px topbar: {main_handle:?}");
+    assert!(main_handle.left() < 306.0, "grip sits at the far left of the topbar, before the session chip/tabs: {main_handle:?}");
+    assert!(main_panel.left() >= 286.0 && main_panel.width() > 800.0, "chat body fills the main column: {main_panel:?}");
+
+    // ---- drag the topbar grip into the left sidebar column -> docked in the sidebar ----
+    drag_grip(&mut h, pos2(140.0, 420.0));
+    assert_eq!(h.app.chat_dock, ChatDock::Sidebar, "dropping over the sidebar column docks the chat in the sidebar");
+    assert_eq!(h.app.settings.chat_dock, "sidebar");
+    assert_eq!(saved_dock(&cfg), "sidebar", "dock choice persisted to ui_config.json");
+    let raw = std::fs::read_to_string(crate::settings::settings_path(&cfg)).expect("ui_config.json written");
+    assert!(raw.contains("\"chat_dock\": \"sidebar\""), "ui_config.json records the dock: {raw}");
+    let sidebar = Rect::from_min_max(pos2(46.0, 36.0), pos2(286.0, 800.0));
+    let panel = h.app.chat_panel_rect.expect("chat body drawn in the sidebar panel");
+    let handle = h.app.chat_handle_rect.expect("sidebar chat header grip");
+    assert!(sidebar.contains_rect(panel), "sidebar chat body {panel:?} sits inside the sidebar {sidebar:?}");
+    assert!(panel.width() > 180.0 && panel.height() > 150.0, "docked chat stays usable: {panel:?}");
+    assert!(handle.top() >= sidebar.top() && handle.bottom() < panel.top(), "grip in the sidebar chat header above the body: {handle:?} {panel:?}");
+    assert!(h.app.chat_sash_rect.is_some(), "6 px split sash between the sidebar view and the chat");
+    assert!(h.app.chat_dock_float_rect.is_some() && h.app.chat_dock_main_rect.is_some(), "sidebar header offers dock-to-main and float buttons");
+
+    // The timeline + composer render at the ~240 px sidebar width without panicking.
+    h.app.state.items.push(crate::state::Item::User { seq: 1, text: "hello from the sidebar".into(), ts: None, images: Vec::new() });
+    h.app.state.items.push(crate::state::Item::Assistant {
+        seq: 2,
+        text: "A reply with `inline code` and a paragraph that wraps across several lines inside the narrow sidebar chat panel.".into(),
+        reasoning: String::new(),
+        usage: None,
+        stop_reason: Some("stop".into()),
+        elapsed_ms: 42,
+    });
+    h.step(vec![]);
+    let with_msgs = h.app.chat_panel_rect.expect("sidebar chat still drawn with messages");
+    assert!(sidebar.contains_rect(with_msgs), "messages render inside the sidebar chat body: {with_msgs:?}");
+    h.app.state.items.clear();
+    h.step(vec![]);
+
+    // Split-view consistency: with the chat docked in the sidebar, an open file fills the
+    // main column on its own while the chat stays live in the sidebar (split mode and tabs mode).
+    h.app.open_file("README.md");
+    h.step(vec![]);
+    assert_eq!(h.app.split_file_path(), Some("README.md"));
+    assert!(
+        sidebar.contains_rect(h.app.chat_panel_rect.expect("chat stays in the sidebar while a file is open")),
+        "chat stays docked in the sidebar beside the full-width editor"
+    );
+    h.app.close_split_file();
+    h.step(vec![]);
+    assert_eq!(h.app.split_file_path(), None);
+    assert!(sidebar.contains_rect(h.app.chat_panel_rect.expect("chat back in the sidebar after closing the file")));
+    h.app.settings.file_open_mode = "tabs".into();
+    h.app.open_file("README.md");
+    h.step(vec![]);
+    assert_eq!(h.app.split_file_path(), None, "tabs mode has no split pane");
+    assert!(
+        sidebar.contains_rect(h.app.chat_panel_rect.expect("chat stays in the sidebar in tabs mode")),
+        "active file tab fills the main column, chat keeps its sidebar dock"
+    );
+    h.app.close_tab("file:README.md");
+    h.app.settings.file_open_mode = "split".into();
+    h.step(vec![]);
+
+    // ---- drag the sidebar panel's grip back into the main area -> Main ----
+    drag_grip(&mut h, pos2(800.0, 320.0));
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "dropping over the main area docks the chat back in the main column");
+    assert_eq!(h.app.settings.chat_dock, "main");
+    assert_eq!(saved_dock(&cfg), "main");
+    let back = h.app.chat_panel_rect.expect("chat body back in the main column");
+    assert!(back.left() >= 286.0 && back.width() > 800.0, "chat body fills the main column again: {back:?}");
+
+    // ---- right-click the grip -> dock menu -> Float chat ----
+    let grip = h.app.chat_handle_rect.expect("main grip");
+    right_click(&mut h, grip.center());
+    assert!(h.app.chat_menu.is_some(), "right-clicking the chat grip opens the dock menu");
+    assert_eq!(h.app.chat_menu_hits.len(), 3, "menu lists sidebar, main area and float");
+    assert!(h.app.chat_menu_hits.iter().any(|(d, _)| *d == ChatDock::Sidebar) && h.app.chat_menu_hits.iter().any(|(d, _)| *d == ChatDock::Main));
+    let float_entry = h.app.chat_menu_hits.iter().find(|(d, _)| *d == ChatDock::Float).map(|(_, r)| *r).expect("Float chat entry");
+    h.click(float_entry.center().x, float_entry.center().y);
+    h.step(vec![]);
+    assert!(h.app.chat_menu.is_none(), "picking an entry closes the menu");
+    assert_eq!(h.app.chat_dock, ChatDock::Float, "Float chat floats the chat panel");
+    assert_eq!(h.app.settings.chat_dock, "float");
+    assert_eq!(saved_dock(&cfg), "float");
+    let float_rect = h.app.chat_float.expect("default float rect seeded");
+    assert!(float_rect.width() >= 320.0 && float_rect.height() >= 320.0, "float panel respects its minimum size: {float_rect:?}");
+    assert!(
+        float_rect.left() >= 0.0 && float_rect.top() >= 36.0 && float_rect.right() <= 1280.0 && float_rect.bottom() <= 800.0,
+        "float panel clamped into the window: {float_rect:?}"
+    );
+    let saved = crate::settings::UiSettings::load(&cfg);
+    assert!(saved.chat_float.is_some(), "float rect persisted: {:?}", saved.chat_float);
+    let float_panel = h.app.chat_panel_rect.expect("floating chat body drawn");
+    assert!(float_panel.width() > 100.0 && float_panel.height() > 100.0, "floating chat rect is nonzero: {float_panel:?}");
+    assert!(h.app.chat_handle_rect.is_some(), "floating header carries the drag grip");
+    assert!(h.app.chat_float_move_rect.is_some() && h.app.chat_float_resize_rect.is_some(), "float header move area and resize grip drawn");
+    assert!(h.app.chat_dock_main_rect.is_some() && h.app.chat_dock_sidebar_rect.is_some(), "float header offers main / sidebar dock buttons");
+
+    // ---- float header "dock to main" button restores the main column ----
+    let to_main = h.app.chat_dock_main_rect.expect("float header dock-to-main button");
+    h.click(to_main.center().x, to_main.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "the float header's main button docks the chat back");
+    assert_eq!(saved_dock(&cfg), "main");
+    assert!(h.app.chat_panel_rect.expect("main chat body").left() >= 286.0);
+
+    // ---- context menu "Dock chat to sidebar" ----
+    let grip = h.app.chat_handle_rect.expect("main grip");
+    right_click(&mut h, grip.center());
+    let sidebar_entry = h.app.chat_menu_hits.iter().find(|(d, _)| *d == ChatDock::Sidebar).map(|(_, r)| *r).expect("Dock chat to sidebar entry");
+    h.click(sidebar_entry.center().x, sidebar_entry.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.chat_dock, ChatDock::Sidebar, "the context menu docks the chat to the sidebar");
+    assert!(h.app.sidebar_open);
+    assert_eq!(saved_dock(&cfg), "sidebar");
+
+    // ---- sidebar/chat split sash: drag resizes and persists, double-click resets to 50/50 ----
+    let sash = h.app.chat_sash_rect.expect("sidebar/chat split sash");
+    assert!((sash.height() - 6.0).abs() < 0.5, "6 px split sash: {sash:?}");
+    let before = h.app.chat_sidebar_ratio;
+    h.drag_steps(sash.center(), pos2(sash.center().x, sash.top() - 80.0), 8);
+    h.step(vec![]);
+    let after = h.app.chat_sidebar_ratio;
+    assert!(after > before + 0.05 && after <= 0.75, "dragging the sash up enlarges the chat share: {before} -> {after}");
+    let persisted = crate::settings::UiSettings::load(&cfg).chat_sidebar_ratio;
+    assert!((persisted - after).abs() < 1e-4, "split ratio persisted on drag release: {persisted} vs {after}");
+    let sash = h.app.chat_sash_rect.expect("split sash after resize");
+    // Let egui's multi-click window expire so the earlier menu click cannot turn the second
+    // click into a triple click (triple clicks are not reported as `double_clicked`).
+    for _ in 0..45 {
+        h.step(vec![]);
+    }
+    let p = sash.center();
+    h.step(vec![Event::PointerMoved(p)]);
+    h.step(vec![]);
+    for _ in 0..2 {
+        h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    }
+    h.step(vec![]);
+    assert_eq!(h.app.chat_sidebar_ratio, 0.5, "double-clicking the split sash resets the split to 50/50");
+    assert_eq!(crate::settings::UiSettings::load(&cfg).chat_sidebar_ratio, 0.5, "Reset split is persisted");
+
+    // ---- sidebar header buttons: Float chat -> float; the float header's sidebar button -> back ----
+    let float_btn = h.app.chat_dock_float_rect.expect("sidebar header float button");
+    h.click(float_btn.center().x, float_btn.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.chat_dock, ChatDock::Float, "the sidebar header's float button floats the chat");
+    assert_eq!(saved_dock(&cfg), "float");
+    let sidebar_btn = h.app.chat_dock_sidebar_rect.expect("float header dock-to-sidebar button");
+    h.click(sidebar_btn.center().x, sidebar_btn.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.chat_dock, ChatDock::Sidebar, "the float header's sidebar button docks the chat to the sidebar");
+    assert_eq!(saved_dock(&cfg), "sidebar");
+
+    // ---- drag onto the bottom float strip -> Float, then drag the float header grip onto
+    //      the main area -> Main (the float header grip starts the same dock drag) ----
+    drag_grip(&mut h, pos2(800.0, 776.0));
+    assert_eq!(h.app.chat_dock, ChatDock::Float, "dropping on the bottom float strip floats the chat");
+    assert_eq!(saved_dock(&cfg), "float");
+    assert!(h.app.chat_handle_rect.expect("float header grip").top() >= 36.0, "drag now starts from the float header grip");
+
+    // The "Chat" title drags the floating panel (persisting the new rect on release) and the
+    // bottom-right corner grip resizes it (min 320×320, persisted on release).
+    let move_rect = h.app.chat_float_move_rect.expect("float title move area");
+    let before_move = h.app.chat_float.expect("float rect before moving");
+    let from = pos2(move_rect.left() + 20.0, move_rect.center().y);
+    h.drag_steps(from, pos2(from.x - 30.0, from.y + 16.0), 6);
+    h.step(vec![]);
+    let moved = h.app.chat_float.expect("float rect after moving");
+    assert!(
+        (moved.left() - (before_move.left() - 30.0)).abs() < 2.0 && (moved.top() - (before_move.top() + 16.0)).abs() < 2.0,
+        "dragging the title moves the float panel: {before_move:?} -> {moved:?}"
+    );
+    let saved = crate::settings::UiSettings::load(&cfg);
+    assert!((saved.chat_float.expect("persisted float rect")[0] - moved.left()).abs() < 0.5, "float move persisted on drag stop");
+    let grip = h.app.chat_float_resize_rect.expect("float corner resize grip");
+    let from = grip.center();
+    h.drag_steps(from, pos2(from.x - 80.0, from.y - 60.0), 6);
+    h.step(vec![]);
+    let resized = h.app.chat_float.expect("float rect after resizing");
+    assert!(
+        resized.width() < moved.width() - 40.0 && resized.height() < moved.height() - 30.0,
+        "dragging the corner grip resizes the float panel: {moved:?} -> {resized:?}"
+    );
+    assert!(resized.width() >= 320.0 && resized.height() >= 320.0, "float panel keeps its 320x320 minimum: {resized:?}");
+    let saved = crate::settings::UiSettings::load(&cfg);
+    assert!((saved.chat_float.expect("persisted float rect")[2] - resized.width()).abs() < 0.5, "float resize persisted on drag stop");
+
+    drag_grip(&mut h, pos2(1000.0, 200.0));
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "dragging the float header grip onto the main area docks the chat back");
+    assert_eq!(saved_dock(&cfg), "main");
+
+    // ---- Esc cancels an in-progress drag: the release is ignored ----
+    h.app.set_chat_dock(ChatDock::Main, &h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.chat_dock, ChatDock::Main);
+    let from = h.app.chat_handle_rect.expect("main grip").center();
+    h.step(vec![Event::PointerMoved(from)]);
+    h.step(vec![]);
+    h.step(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    for i in 1..=8 {
+        let t = i as f32 / 8.0;
+        h.step(vec![Event::PointerMoved(pos2(from.x + (120.0 - from.x) * t, from.y + (420.0 - from.y) * t))]);
+    }
+    assert!(h.app.chat_drag.is_some(), "drag is active before Esc");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.chat_drag.is_none(), "Esc cancels the chat dock drag");
+    h.step(vec![Event::PointerButton { pos: pos2(120.0, 420.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.step(vec![]);
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "releasing after Esc does not drop the chat");
+    assert_eq!(saved_dock(&cfg), "main");
+
+    // Restore the default dock at the end.
+    h.app.set_chat_dock(ChatDock::Main, &h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(saved_dock(&cfg), "main");
+
+    h.app.stop_session();
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn ai_change_review_lists_opens_diff_tab_and_accepts() {
+    use serde_json::json;
+    let cfg = temp_dir("changes_cfg");
+    let ws = temp_dir("changes_ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.rs"), "let x = 2;\nlet y = 3;\n").unwrap();
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.cfg_dir = cfg.clone();
+    h.app.root_path = Some(ws.clone());
+    h.app.state.workspace = ws.to_string_lossy().to_string();
+    h.app.sidebar_open = true;
+    h.app.left_view = LeftView::SourceControl;
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.changes.scope, "ai", "Source Control defaults to the AI changes scope");
+    assert!(h.app.ai_changes().is_empty());
+    assert!(h.app.ai_change_rects.is_empty(), "no pending rows in the empty state");
+
+    // file/changed -> pending; a brand-new file (existed=false, no handle) is kept too.
+    h.app.state.apply_event(&json!({"seq": 1, "type": "file/changed", "data": {"call_id": "c1", "tool": "write", "path": "src/a.rs", "handle": "h1", "existed": true, "scope_violation": false}}));
+    h.app.state.apply_event(
+        &json!({"seq": 2, "type": "file/changed", "data": {"call_id": "c2", "tool": "apply_patch", "path": "new.txt", "handle": null, "existed": false}}),
+    );
+    h.step(vec![]);
+    let pending: Vec<(String, bool)> = h.app.ai_changes().into_iter().map(|c| (c.path, c.existed)).collect();
+    assert_eq!(pending, vec![("new.txt".to_string(), false), ("src/a.rs".to_string(), true)], "newest change first; existed=false preserved");
+    let rows: Vec<String> = h.app.ai_change_rects.iter().map(|(p, _)| p.clone()).collect();
+    assert_eq!(rows, vec!["new.txt", "src/a.rs"], "pending AI rows listed in the sidebar");
+    let row = h.app.ai_change_rects.iter().find(|(p, _)| p == "src/a.rs").map(|(_, r)| *r).expect("src/a.rs row");
+    assert!((row.height() - 24.0).abs() < 0.5, "AI change rows are 24 px high: {row:?}");
+
+    // Clicking the row opens the Diff tab (id diff:<path>).
+    h.click(row.center().x, row.center().y);
+    assert_eq!(h.app.active_tab, "diff:src/a.rs", "clicking an AI change opens its Diff tab");
+    assert!(h.app.tabs.iter().any(|t| t.id == "diff:src/a.rs" && t.kind == crate::app::TabKind::Diff));
+    // No sidecar is running: no artifact fetch is launched, the "after" text comes from disk.
+    assert!(!h.app.diff_loading.contains("src/a.rs"), "no artifact fetch without a running session");
+    assert_eq!(h.app.diff_after.get("src/a.rs").map(String::as_str), Some("let x = 2;\nlet y = 3;\n"));
+    h.app.diff_before.insert("src/a.rs".into(), "let x = 1;\nlet y = 3;\n".into());
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.diff_tab_rect.is_some(), "Diff tab fills the main column");
+    assert!(h.app.diff_view_rect.is_some(), "Diff body laid out");
+    let btns: Vec<String> = h.app.diff_button_rects.iter().map(|(k, _)| k.clone()).collect();
+    assert!(btns.contains(&"accept".to_string()) && btns.contains(&"revert".to_string()), "Diff header exposes accept/revert: {btns:?}");
+
+    // Confirm without a running session: toasts an error, never panics, change stays pending.
+    let accept = h.app.diff_button_rects.iter().find(|(k, _)| k == "accept").map(|(_, r)| *r).expect("accept button rect");
+    let toasts_before = h.app.state.toasts.len();
+    h.click(accept.center().x, accept.center().y);
+    assert!(h.app.state.toasts.len() > toasts_before, "clicking confirm without a session explains why");
+    assert_eq!(h.app.state.toasts.last().map(|t| t.level.as_str()), Some("error"));
+    assert!(h.app.ai_changes().iter().any(|c| c.path == "src/a.rs"), "failed confirm leaves the change pending");
+
+    // existed=false change: empty pre-image directly, no RPC needed.
+    h.app.open_diff_change("new.txt");
+    assert_eq!(h.app.diff_before.get("new.txt").map(String::as_str), Some(""), "new file has an empty pre-image");
+    h.step(vec![]);
+    assert!(h.app.diff_view_rect.is_some());
+
+    // change/accepted removes the path from the pending list; the open tab stays done.
+    h.app.open_diff_change("src/a.rs");
+    h.app.state.apply_event(&json!({"seq": 3, "type": "change/accepted", "data": {"path": "src/a.rs"}}));
+    h.step(vec![]);
+    assert!(h.app.ai_changes().iter().all(|c| c.path != "src/a.rs"), "accepted change leaves the pending list");
+    assert_eq!(h.app.active_tab, "diff:src/a.rs");
+    assert!(h.app.diff_view_rect.is_some(), "done Diff tab still renders");
+    h.app.left_view = LeftView::SourceControl;
+    h.step(vec![]);
+    let rows: Vec<String> = h.app.ai_change_rects.iter().map(|(p, _)| p.clone()).collect();
+    assert_eq!(rows, vec!["new.txt"], "accepted change row disappears from the sidebar");
+
+    // change/reverted removes the remaining one too.
+    h.app.state.apply_event(&json!({"seq": 4, "type": "change/reverted", "data": {"path": "new.txt", "existed": false}}));
+    h.step(vec![]);
+    assert!(h.app.ai_changes().is_empty(), "reverted change leaves the pending list");
+    assert!(h.app.ai_change_rects.is_empty());
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn diff_tab_rpc_responses_update_cache_buffer_and_decisions() {
+    use crate::app::{FileBuf, Pending};
+    use serde_json::json;
+    let cfg = temp_dir("diffrpc_cfg");
+    let ws = temp_dir("diffrpc_ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.rs"), "after\n").unwrap();
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.cfg_dir = cfg.clone();
+    h.app.root_path = Some(ws.clone());
+    h.app.state.workspace = ws.to_string_lossy().to_string();
+    h.app.state.apply_event(
+        &json!({"seq": 1, "type": "file/changed", "data": {"call_id": "c1", "tool": "edit", "path": "src/a.rs", "handle": "h1", "existed": true}}),
+    );
+    h.app.open_diff_change("src/a.rs");
+    // Pretend the artifact_read request is in flight and answer it.
+    h.app.diff_loading.insert("src/a.rs".into());
+    h.app.pending.insert("c9".into(), Pending::ArtifactRead { path: "src/a.rs".into(), handle: "h1".into() });
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Record(json!({"type": "response", "id": "c9", "command": "artifact_read", "success": true, "data": {"handle": "h1", "content": "before\n", "bytes": 7, "truncated": false}})),
+        &h.ctx,
+    );
+    assert_eq!(h.app.diff_before.get("src/a.rs").map(String::as_str), Some("before\n"));
+    assert!(!h.app.diff_loading.contains("src/a.rs"), "loading cleared on response");
+    assert!(h.app.diff_before_error.is_empty());
+
+    // Open an editor buffer for the same file (dirty) to check revert reloads it.
+    h.app.files.insert("src/a.rs".into(), FileBuf { content: "after\n".into(), original: "after\n".into(), dirty: true, ..Default::default() });
+
+    // change_accept response: decision recorded + success toast.
+    h.app.pending.insert("c10".into(), Pending::ChangeAccept { path: "src/a.rs".into() });
+    let toasts = h.app.state.toasts.len();
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Record(
+            json!({"type": "response", "id": "c10", "command": "change_accept", "success": true, "data": {"path": "src/a.rs", "accepted": true}}),
+        ),
+        &h.ctx,
+    );
+    assert_eq!(h.app.diff_decisions.get("src/a.rs").map(String::as_str), Some("accepted"));
+    assert!(h.app.state.toasts.len() > toasts && h.app.state.toasts.last().map(|t| t.level.as_str()) == Some("success"));
+
+    // change_revert response: sidecar restored the pre-image on disk; the app re-reads the
+    // "after" text, reloads the open dirty buffer, marks the change and refreshes git changes.
+    std::fs::write(ws.join("src/a.rs"), "before\n").unwrap();
+    h.app.pending.insert("c11".into(), Pending::ChangeRevert { path: "src/a.rs".into() });
+    h.app.handle_msg(
+        crate::rpc::UiMsg::Record(json!({"type": "response", "id": "c11", "command": "change_revert", "success": true, "data": {"path": "src/a.rs", "reverted": true, "existed": true}})),
+        &h.ctx,
+    );
+    assert_eq!(h.app.diff_decisions.get("src/a.rs").map(String::as_str), Some("reverted"));
+    assert_eq!(h.app.diff_after.get("src/a.rs").map(String::as_str), Some("before\n"), "after text re-read from disk");
+    let buf = h.app.files.get("src/a.rs").expect("open buffer kept");
+    assert_eq!(buf.content, "before\n");
+    assert_eq!(buf.original, "before\n");
+    assert!(!buf.dirty, "revert clears the dirty flag");
+    assert!(h.app.changes.pending, "git changes refreshed after revert");
+    assert_eq!(h.app.state.toasts.last().map(|t| t.level.as_str()), Some("success"));
+
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.diff_view_rect.is_some());
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn approval_modal_with_risk_badge_and_diff_fits_min_window() {
+    use serde_json::json;
+    let cfg = temp_dir("approval_cfg");
+    let mut h = Headless::new(1000.0, 640.0);
+    h.app.cfg_dir = cfg.clone();
+    h.app.state.apply_record(&json!({
+        "type": "approval_request",
+        "id": "req-risk",
+        "call_id": "c9",
+        "tool": "write",
+        "action": "write",
+        "resource": "src/main.rs",
+        "reason": "write outside the allowlist",
+        "preview": "fn main() {}\n",
+        "rememberable": true,
+        "risk": "high",
+        "diff": "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-fn main() {}\n+fn main() { println!(\"hi\"); }\n",
+    }));
+    {
+        let req = &h.app.state.pending_approvals[0];
+        assert_eq!(req.risk.as_deref(), Some("high"));
+        assert!(req.diff.as_deref().unwrap_or("").contains("println"));
+    }
+    h.step(vec![]);
+    h.step(vec![]);
+    let modal = h.app.window_rects.get("approval").copied().expect("approval modal laid out");
+    assert!(modal.width() > 200.0 && modal.height() > 200.0, "approval modal drawn: {modal:?}");
+    assert!(modal.bottom() <= 640.0 + 1.0, "approval modal with risk + diff fits the 640 px minimum height: {modal:?}");
+    assert!(modal.right() <= 1000.0 + 1.0, "approval modal fits the 1000 px minimum width: {modal:?}");
+
+    // Every risk level (and an unknown one) renders without panicking.
+    for risk in ["low", "medium", "critical", "weird"] {
+        h.app.state.pending_approvals[0].risk = Some(risk.into());
+        h.step(vec![]);
+    }
+    h.app.state.pending_approvals[0].risk = None;
+    h.app.state.pending_approvals[0].diff = None;
+    h.step(vec![]);
+    let plain = h.app.window_rects.get("approval").copied().expect("approval modal still drawn");
+    assert!(plain.bottom() <= 640.0 + 1.0, "plain approval modal also fits: {plain:?}");
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn local_cli_subscriptions_render_in_settings_and_start_agent() {
+    use tea_agents::subscription::CliSubscription;
+    let cfg = temp_dir("cli_subs_cfg");
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.cfg_dir = cfg.clone();
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Providers;
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.settings_page, SettingsPage::Providers);
+    assert!(h.app.cli_subs.is_none(), "detection starts in the loading state");
+
+    let subs = vec![
+        CliSubscription {
+            provider: "claude".into(),
+            display_name: "Claude Code".into(),
+            installed: true,
+            binary: Some(std::path::PathBuf::from("/usr/bin/claude")),
+            version: Some("2.1.0".into()),
+            logged_in: true,
+            auth_kind: "oauth".into(),
+            note: "version 2.1.0 · OAuth login".into(),
+        },
+        CliSubscription {
+            provider: "codex".into(),
+            display_name: "Codex".into(),
+            installed: true,
+            binary: Some(std::path::PathBuf::from("/usr/bin/codex")),
+            version: Some("0.5.0".into()),
+            logged_in: false,
+            auth_kind: "none".into(),
+            note: "installed, not logged in".into(),
+        },
+        CliSubscription {
+            provider: "other".into(),
+            display_name: "Other CLI".into(),
+            installed: false,
+            binary: None,
+            version: None,
+            logged_in: false,
+            auth_kind: "none".into(),
+            note: "not installed".into(),
+        },
+    ];
+    h.app.cli_subs = Some(subs.clone());
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // The background probe delivers its result through the normal UiMsg channel.
+    h.app.cli_subs = None;
+    h.app.handle_msg(crate::rpc::UiMsg::CliSubs(subs), &h.ctx);
+    h.step(vec![]);
+    assert_eq!(h.app.cli_subs.as_ref().map(|v| v.len()), Some(3), "CliSubs UiMsg populates the list");
+
+    // "New session with Claude Code" opens the Agents New agent form for Claude.
+    h.app.start_subscription_agent("claude");
+    assert_eq!(h.app.left_view, LeftView::Agents);
+    assert!(h.app.sidebar_open);
+    assert_eq!(h.app.agents.selected.as_deref(), Some(crate::agents::NEW_AGENT_KEY));
+    assert_eq!(h.app.agents.new_agent.provider, tea_agents::types::Provider::Claude);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.left_view, LeftView::Agents);
+
+    // Codex maps to the Codex provider.
+    h.app.start_subscription_agent("codex");
+    assert_eq!(h.app.agents.new_agent.provider, tea_agents::types::Provider::Codex);
+    assert_eq!(h.app.agents.selected.as_deref(), Some(crate::agents::NEW_AGENT_KEY));
+    h.step(vec![]);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

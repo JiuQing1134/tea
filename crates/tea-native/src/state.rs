@@ -81,6 +81,10 @@ pub struct ApprovalRequest {
     pub preview: String,
     pub rememberable: bool,
     pub task_id: Option<String>,
+    /// Optional risk level of the requested action: `"low"` | `"medium"` | `"high"` | `"critical"`.
+    pub risk: Option<String>,
+    /// Optional unified diff of the pending change (shown below the preview).
+    pub diff: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -797,6 +801,8 @@ impl ChatState {
                     preview: obj.get("preview").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     rememberable: obj.get("rememberable").and_then(|v| v.as_bool()).unwrap_or(true),
                     task_id: obj.get("task_id").and_then(|v| v.as_str()).map(str::to_string),
+                    risk: obj.get("risk").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+                    diff: obj.get("diff").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
                 });
             }
             "task_update" => {
@@ -1438,6 +1444,32 @@ mod tests {
         // Unknown orchestrator commands stay quiet.
         s.apply_record(&json!({"type": "response", "success": false, "command": "task_list", "error": "unknown command"}));
         assert_eq!(s.toasts.len(), 1);
+    }
+
+    #[test]
+    fn approval_request_carries_optional_risk_and_diff() {
+        let mut s = ChatState::new();
+        s.apply_record(&json!({
+            "type": "approval_request",
+            "id": "req2",
+            "call_id": "c2",
+            "tool": "write",
+            "action": "write",
+            "resource": "a.rs",
+            "rememberable": true,
+            "risk": "high",
+            "diff": "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        }));
+        let req = &s.pending_approvals[0];
+        assert_eq!(req.risk.as_deref(), Some("high"));
+        assert!(req.diff.as_deref().unwrap_or("").contains("+new"));
+        // Absent fields stay None.
+        s.apply_record(
+            &json!({"type": "approval_request", "id": "req3", "call_id": "c3", "tool": "shell", "action": "run", "resource": "ls", "rememberable": true}),
+        );
+        let plain = &s.pending_approvals[1];
+        assert!(plain.risk.is_none());
+        assert!(plain.diff.is_none());
     }
 
     #[test]

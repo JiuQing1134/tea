@@ -15,6 +15,18 @@ pub const LEGACY_UI_CONFIG_FILE: &str = "native-ui.json";
 pub const TEAM_PLACEMENT_ACTIVITY_BAR: &str = "activity_bar";
 /// Team view placement: the Team board is a "Team" tab inside the Agents view.
 pub const TEAM_PLACEMENT_AGENTS_TAB: &str = "agents_tab";
+/// Chat dock placement: the chat fills the main column / split pane (default).
+pub const CHAT_DOCK_MAIN: &str = "main";
+/// Chat dock placement: the chat is docked at the bottom of the left sidebar.
+pub const CHAT_DOCK_SIDEBAR: &str = "sidebar";
+/// Chat dock placement: the chat is a movable, resizable floating panel.
+pub const CHAT_DOCK_FLOAT: &str = "float";
+/// Default share of the sidebar height given to the chat while docked in the sidebar.
+pub const CHAT_SIDEBAR_RATIO_DEFAULT: f32 = 0.5;
+/// Minimum share of the sidebar height given to the chat while docked in the sidebar.
+pub const CHAT_SIDEBAR_RATIO_MIN: f32 = 0.25;
+/// Maximum share of the sidebar height given to the chat while docked in the sidebar.
+pub const CHAT_SIDEBAR_RATIO_MAX: f32 = 0.75;
 
 pub fn config_dir() -> PathBuf {
     tea_config::default_config_dir()
@@ -191,6 +203,13 @@ pub struct UiSettings {
     pub collapsed_sections: Vec<String>,
     /// Legacy flag for the removed collapsible bottom chat-history mini pane (ignored).
     pub sessions_collapsed: bool,
+    /// Where the chat panel is docked: `"main"` (default; main column), `"sidebar"` (bottom
+    /// of the left sidebar) or `"float"` (movable/resizable floating panel).
+    pub chat_dock: String,
+    /// Floating chat panel rect `[x, y, w, h]` in screen points (`None` = centred default).
+    pub chat_float: Option<[f32; 4]>,
+    /// Share of the sidebar height given to the chat while docked in the sidebar (0.25..=0.75).
+    pub chat_sidebar_ratio: f32,
     // Debug panel (DAP): last launch form, breakpoints and watch expressions.
     pub debug_program: String,
     pub debug_args: String,
@@ -233,6 +252,9 @@ impl Default for UiSettings {
             rail_hidden: Vec::new(),
             collapsed_sections: Vec::new(),
             sessions_collapsed: false,
+            chat_dock: CHAT_DOCK_MAIN.into(),
+            chat_float: None,
+            chat_sidebar_ratio: CHAT_SIDEBAR_RATIO_DEFAULT,
             debug_program: String::new(),
             debug_args: String::new(),
             debug_adapter: String::new(),
@@ -282,6 +304,9 @@ impl UiSettings {
         }
         self.file_open_mode = normalize_file_open_mode(&self.file_open_mode);
         self.team_view_placement = normalize_team_view_placement(&self.team_view_placement);
+        self.chat_dock = normalize_chat_dock(&self.chat_dock);
+        self.chat_float = normalize_chat_float(self.chat_float);
+        self.chat_sidebar_ratio = normalize_chat_sidebar_ratio(self.chat_sidebar_ratio);
         // An empty `rail_order` means "built-in order" and stays empty; a customized order is
         // canonicalized so it always names all nine views exactly once.
         if !self.rail_order.is_empty() {
@@ -372,6 +397,32 @@ pub fn normalize_team_view_placement(raw: &str) -> String {
     } else {
         TEAM_PLACEMENT_ACTIVITY_BAR.into()
     }
+}
+
+/// Canonical chat dock placement (`"main"`, `"sidebar"` or `"float"`). Anything else falls
+/// back to `"main"`.
+pub fn normalize_chat_dock(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        CHAT_DOCK_SIDEBAR => CHAT_DOCK_SIDEBAR.into(),
+        CHAT_DOCK_FLOAT => CHAT_DOCK_FLOAT.into(),
+        _ => CHAT_DOCK_MAIN.into(),
+    }
+}
+
+/// Clamp the sidebar/chat split share into `0.25..=0.75`; non-finite values fall back to the
+/// default 50/50 share.
+pub fn normalize_chat_sidebar_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(CHAT_SIDEBAR_RATIO_MIN, CHAT_SIDEBAR_RATIO_MAX)
+    } else {
+        CHAT_SIDEBAR_RATIO_DEFAULT
+    }
+}
+
+/// Sanitize a persisted floating chat rect `[x, y, w, h]`: every value must be finite and
+/// the size positive; anything else falls back to `None` (the centred default rect).
+pub fn normalize_chat_float(raw: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    raw.filter(|f| f.iter().all(|v| v.is_finite()) && f[2] > 0.0 && f[3] > 0.0)
 }
 
 /// Choosing a provider resets the model so the provider's own default applies.
@@ -708,5 +759,39 @@ mod tests {
         assert!(!settings_path(&d2).exists(), "corrupt legacy settings are not copied to ui_config.json");
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn chat_dock_defaults_sanitize_and_round_trip() {
+        let d = UiSettings::default();
+        assert_eq!(d.chat_dock, "main", "existing installs keep the chat in the main column");
+        assert_eq!(d.chat_float, None, "the floating chat starts centred");
+        assert_eq!(d.chat_sidebar_ratio, 0.5, "the sidebar/chat split starts 50/50");
+        let dir = tmp("chat_dock");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Settings from before the draggable chat dock load with the defaults.
+        std::fs::write(settings_path(&dir), r#"{"theme":"light"}"#).unwrap();
+        let s = UiSettings::load(&dir);
+        assert_eq!((s.chat_dock.as_str(), s.chat_float, s.chat_sidebar_ratio), ("main", None, 0.5));
+        // Unknown dock values fall back to main, the ratio clamps into 0.25..=0.75 and a
+        // nonsensical float rect drops to the centred default.
+        std::fs::write(settings_path(&dir), r#"{"chat_dock":"ceiling","chat_sidebar_ratio":0.9,"chat_float":[1.0,2.0,0.0,5.0]}"#).unwrap();
+        let s = UiSettings::load(&dir);
+        assert_eq!(s.chat_dock, "main");
+        assert_eq!(s.chat_sidebar_ratio, 0.75);
+        assert_eq!(s.chat_float, None);
+        std::fs::write(settings_path(&dir), r#"{"chat_dock":" SIDEBAR ","chat_sidebar_ratio":0.0}"#).unwrap();
+        let s = UiSettings::load(&dir);
+        assert_eq!(s.chat_dock, "sidebar");
+        assert_eq!(s.chat_sidebar_ratio, 0.25);
+        // float is accepted case-insensitively and its rect + ratio round-trip through save.
+        std::fs::write(settings_path(&dir), r#"{"chat_dock":" FLOAT ","chat_sidebar_ratio":0.6,"chat_float":[10.0,20.0,560.0,620.0]}"#).unwrap();
+        let s = UiSettings::load(&dir);
+        assert_eq!(s.chat_dock, "float");
+        assert_eq!(s.chat_sidebar_ratio, 0.6);
+        assert_eq!(s.chat_float, Some([10.0, 20.0, 560.0, 620.0]));
+        s.save(&dir).unwrap();
+        assert_eq!(UiSettings::load(&dir), s, "chat dock settings survive a ui_config.json round trip");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

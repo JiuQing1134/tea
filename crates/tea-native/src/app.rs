@@ -281,6 +281,9 @@ pub enum ComposerMode {
 pub enum TabKind {
     Agent,
     File,
+    /// Side-by-side review of one AI file change (`diff:<path>`): before/after columns
+    /// with Confirm / Revert actions. Drawn full width even while split mode is on.
+    Diff,
 }
 
 #[derive(Clone, Debug)]
@@ -289,6 +292,81 @@ pub struct Tab {
     pub kind: TabKind,
     pub title: String,
     pub path: Option<String>,
+}
+
+/// One pending AI file change derived from the session event log: a `file/changed`
+/// event not yet followed by `change/accepted` or `change/reverted` for the same path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiChange {
+    /// Workspace-relative path with forward slashes (normalized for matching).
+    pub path: String,
+    pub tool: String,
+    /// Artifact handle of the pre-image snapshot (`None` for a brand-new file).
+    pub handle: Option<String>,
+    /// False when the change created the file (no pre-image existed).
+    pub existed: bool,
+    pub call_id: String,
+    /// Sequence number of the latest `file/changed` event for this path.
+    pub seq: u64,
+}
+
+/// Normalize a change path for event matching: forward slashes and no leading `./`
+/// (mirrors the sidecar's `change_accept` / `change_revert` normalization).
+pub fn normalize_change_path(path: &str) -> String {
+    let slashed = path.trim().replace('\\', "/");
+    let mut s = slashed.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// Fold history + live session events (both lists of `{seq, type, data}` envelopes) into
+/// the pending AI changes: dedupe by `seq`, sort by `seq`, upsert on `file/changed`, and
+/// drop the path on `change/accepted` / `change/reverted`. Newest change first.
+fn fold_ai_changes(history: &[Value], live: &[Value]) -> Vec<AiChange> {
+    let mut by_seq: BTreeMap<u64, &Value> = BTreeMap::new();
+    for ev in history.iter().chain(live.iter()) {
+        if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
+            by_seq.entry(seq).or_insert(ev);
+        }
+    }
+    let mut pending: HashMap<String, AiChange> = HashMap::new();
+    for ev in by_seq.values() {
+        let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let data = ev.get("data");
+        match etype {
+            "file/changed" => {
+                let Some(d) = data else { continue };
+                let Some(raw_path) = d.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { continue };
+                let path = normalize_change_path(raw_path);
+                if path.is_empty() {
+                    continue;
+                }
+                let handle = d.get("handle").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                pending.insert(
+                    path.clone(),
+                    AiChange {
+                        path,
+                        tool: d.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        handle,
+                        existed: d.get("existed").and_then(|v| v.as_bool()).unwrap_or(true),
+                        call_id: d.get("call_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        seq: ev.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                    },
+                );
+            }
+            "change/accepted" | "change/reverted" => {
+                if let Some(raw_path) = data.and_then(|d| d.get("path")).and_then(|v| v.as_str()) {
+                    pending.remove(&normalize_change_path(raw_path));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<AiChange> = pending.into_values().collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.seq));
+    out
 }
 
 #[derive(Clone, Default)]
@@ -1070,6 +1148,19 @@ pub enum Pending {
     },
     TaskApply,
     TaskSteer,
+    /// `change_accept` response: marks the path accepted and toasts.
+    ChangeAccept {
+        path: String,
+    },
+    /// `change_revert` response: marks the path reverted, reloads open buffers and toasts.
+    ChangeRevert {
+        path: String,
+    },
+    /// `artifact_read` response for a Diff tab: caches the pre-image content for `path`.
+    ArtifactRead {
+        path: String,
+        handle: String,
+    },
     Other,
 }
 
@@ -1116,6 +1207,56 @@ pub struct CloseConfirm {
     pub paths: Vec<String>,
 }
 
+/// Where the chat panel lives: the main column (default, the pre-existing layout), docked
+/// at the bottom of the left sidebar, or a movable/resizable floating panel. Persisted in
+/// `UiSettings::chat_dock`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ChatDock {
+    #[default]
+    Main,
+    Sidebar,
+    Float,
+}
+
+impl ChatDock {
+    /// Stable settings key (`"main"` / `"sidebar"` / `"float"`).
+    pub fn key(self) -> &'static str {
+        match self {
+            ChatDock::Main => settings::CHAT_DOCK_MAIN,
+            ChatDock::Sidebar => settings::CHAT_DOCK_SIDEBAR,
+            ChatDock::Float => settings::CHAT_DOCK_FLOAT,
+        }
+    }
+
+    /// Parse a persisted dock key; unknown values fall back to `Main`.
+    pub fn from_key(raw: &str) -> ChatDock {
+        match settings::normalize_chat_dock(raw).as_str() {
+            settings::CHAT_DOCK_SIDEBAR => ChatDock::Sidebar,
+            settings::CHAT_DOCK_FLOAT => ChatDock::Float,
+            _ => ChatDock::Main,
+        }
+    }
+}
+
+/// In-progress drag of a chat dock grip: the drop zones (sidebar / main area / float strip)
+/// are derived from the pointer position when the button is released.
+#[derive(Clone, Copy, Debug)]
+pub struct ChatDrag {
+    /// Latest pointer position while the drag is active.
+    pub pointer: egui::Pos2,
+    /// Dock the chat was dragged from.
+    pub origin: ChatDock,
+}
+
+/// Open right-click menu of chat dock actions: screen position + open time (the right-click
+/// that opened it is still in the same frame's input and must not dismiss the menu).
+#[derive(Clone, Debug)]
+pub struct ChatMenu {
+    pub x: f32,
+    pub y: f32,
+    pub opened_at: f64,
+}
+
 pub struct NativeApp {
     pub settings: UiSettings,
     pub cfg_dir: PathBuf,
@@ -1158,6 +1299,33 @@ pub struct NativeApp {
     // chrome
     pub sidebar_open: bool,
     pub side_w: f32,
+    /// Where the chat panel is docked right now (main column / sidebar bottom / floating).
+    pub chat_dock: ChatDock,
+    /// Floating chat panel rect while `chat_dock == ChatDock::Float` (None = centred default).
+    pub chat_float: Option<egui::Rect>,
+    /// Share of the sidebar height given to the chat while docked in the sidebar (0.25..=0.75).
+    pub chat_sidebar_ratio: f32,
+    /// In-progress chat dock drag (grip handle), resolved into a drop zone on release.
+    pub chat_drag: Option<ChatDrag>,
+    /// Open right-click context menu for the chat dock actions.
+    pub chat_menu: Option<ChatMenu>,
+    /// Dock change requested by a chat panel header button; applied at the start of the next
+    /// frame by `ui::draw` so the current frame never draws the chat twice (the header is
+    /// drawn before the surface the chat is moving to).
+    pub pending_chat_dock: Option<ChatDock>,
+    /// Screen rects recorded each frame for the headless UI tests: the chat body (`None`
+    /// when the chat is not drawn), the active chat drag grip, the sidebar/chat split sash,
+    /// the dock buttons in the sidebar / floating chat headers, the floating chat move
+    /// area + resize grip, and the open dock-menu entries (with their target dock).
+    pub chat_panel_rect: Option<egui::Rect>,
+    pub chat_handle_rect: Option<egui::Rect>,
+    pub chat_sash_rect: Option<egui::Rect>,
+    pub chat_dock_main_rect: Option<egui::Rect>,
+    pub chat_dock_sidebar_rect: Option<egui::Rect>,
+    pub chat_dock_float_rect: Option<egui::Rect>,
+    pub chat_float_move_rect: Option<egui::Rect>,
+    pub chat_float_resize_rect: Option<egui::Rect>,
+    pub chat_menu_hits: Vec<(ChatDock, egui::Rect)>,
     pub left_view: LeftView,
     pub dialog: Option<Dialog>,
     /// Remembered top-left positions of floating (draggable, non-modal) windows, keyed by
@@ -1252,6 +1420,32 @@ pub struct NativeApp {
     /// `"tabs"` mode `active_tab` decides what the main column shows instead.
     pub split_file: Option<String>,
     pub files: HashMap<String, FileBuf>,
+    /// AI change review (Diff tabs): cached pre-image / current content per change path.
+    pub diff_before: HashMap<String, String>,
+    pub diff_after: HashMap<String, String>,
+    /// Paths whose pre-image `artifact_read` RPC is still in flight.
+    pub diff_loading: HashSet<String>,
+    pub diff_before_error: HashMap<String, String>,
+    pub diff_after_error: HashMap<String, String>,
+    /// Local decision recorded when change_accept / change_revert succeeds
+    /// (`"accepted"` | `"reverted"`).
+    pub diff_decisions: HashMap<String, String>,
+    /// Tool name cached when a Diff tab is opened (kept after the change leaves the
+    /// pending list so the header chip stays meaningful).
+    pub diff_tool: HashMap<String, String>,
+    /// Sequence number of the change the cached pre-image belongs to; a newer
+    /// `file/changed` for the same path invalidates the cached pre-image.
+    pub diff_seq: HashMap<String, u64>,
+    /// Screen rects recorded each frame for the headless UI tests: pending AI change rows
+    /// `(path, rect)` in the Source Control sidebar and Diff header actions (`accept`,
+    /// `revert`, `close`), plus the Diff tab / body rects.
+    pub ai_change_rects: Vec<(String, egui::Rect)>,
+    pub diff_button_rects: Vec<(String, egui::Rect)>,
+    pub diff_view_rect: Option<egui::Rect>,
+    pub diff_tab_rect: Option<egui::Rect>,
+    /// Local CLI subscription detection (Claude Code / Codex). `None` while the
+    /// background probe is running.
+    pub cli_subs: Option<Vec<tea_agents::subscription::CliSubscription>>,
     pub close_confirm: Option<CloseConfirm>,
     // explorer
     pub root_path: Option<PathBuf>,
@@ -1456,8 +1650,18 @@ impl NativeApp {
 
     /// Build the app state against an egui context (used by `new` and by headless UI tests).
     pub fn with_ctx(ctx: &egui::Context) -> Self {
+        Self::with_ctx_in(ctx, settings::config_dir())
+    }
+
+    /// Build the app state against an explicit config directory (unit tests use a temp
+    /// dir so they never read or write the developer's real `~/.tea`).
+    #[cfg(test)]
+    pub(crate) fn with_ctx_test(ctx: &egui::Context, cfg_dir: PathBuf) -> Self {
+        Self::with_ctx_in(ctx, cfg_dir)
+    }
+
+    fn with_ctx_in(ctx: &egui::Context, cfg_dir: PathBuf) -> Self {
         crate::fonts::install(ctx);
-        let cfg_dir = settings::config_dir();
         let mut settings = UiSettings::load(&cfg_dir);
         // Make sure the Tea home has a visible `skills/` directory right after launch and
         // mirror skills installed by other agents (Claude Code / Codex / DeepSeek) into it
@@ -1486,6 +1690,13 @@ impl NativeApp {
         let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 4096.0);
         let mut left_view = LeftView::from_key(&settings.left_view);
         let mut team_tab = false;
+        // Chat dock placement persists across restarts: main column (default), bottom of the
+        // sidebar, or a floating panel seeded with the last known rect.
+        let chat_dock = ChatDock::from_key(&settings.chat_dock);
+        let chat_float = settings.chat_float.and_then(|f| {
+            (f.iter().all(|v| v.is_finite()) && f[2] > 0.0 && f[3] > 0.0).then(|| egui::Rect::from_min_size(egui::pos2(f[0], f[1]), egui::vec2(f[2], f[3])))
+        });
+        let chat_sidebar_ratio = settings::normalize_chat_sidebar_ratio(settings.chat_sidebar_ratio);
         // In the agents_tab placement the Team view lives inside the Agents view: a persisted
         // `team` view key falls back to Agents with the Team tab selected.
         if left_view == LeftView::Team && settings.team_view_placement == settings::TEAM_PLACEMENT_AGENTS_TAB {
@@ -1506,6 +1717,21 @@ impl NativeApp {
             theme_applied: Some(theme),
             sidebar_open: settings.sidebar_open,
             side_w,
+            chat_dock,
+            chat_float,
+            chat_sidebar_ratio,
+            chat_drag: None,
+            chat_menu: None,
+            pending_chat_dock: None,
+            chat_panel_rect: None,
+            chat_handle_rect: None,
+            chat_sash_rect: None,
+            chat_dock_main_rect: None,
+            chat_dock_sidebar_rect: None,
+            chat_dock_float_rect: None,
+            chat_float_move_rect: None,
+            chat_float_resize_rect: None,
+            chat_menu_hits: Vec::new(),
             left_view,
             dialog: None,
             floating_positions: HashMap::new(),
@@ -1548,6 +1774,19 @@ impl NativeApp {
             active_tab: "agent".into(),
             split_file: None,
             files: HashMap::new(),
+            diff_before: HashMap::new(),
+            diff_after: HashMap::new(),
+            diff_loading: HashSet::new(),
+            diff_before_error: HashMap::new(),
+            diff_after_error: HashMap::new(),
+            diff_decisions: HashMap::new(),
+            diff_tool: HashMap::new(),
+            diff_seq: HashMap::new(),
+            ai_change_rects: Vec::new(),
+            diff_button_rects: Vec::new(),
+            diff_view_rect: None,
+            diff_tab_rect: None,
+            cli_subs: None,
             close_confirm: None,
             root_path: None,
             tree_children: HashMap::new(),
@@ -1616,7 +1855,7 @@ impl NativeApp {
             balance: None,
             balance_loading: false,
             search: SearchState::default(),
-            changes: ChangesState { scope: "working".into(), ..Default::default() },
+            changes: ChangesState { scope: "ai".into(), ..Default::default() },
             file_index: None,
             symbol_index: None,
             skills: CatalogState::default(),
@@ -1694,6 +1933,18 @@ impl NativeApp {
         };
         app.refresh_profiles();
         app.debug.set_watch(app.settings.debug_watch.clone());
+        // Detect the local Claude Code / Codex CLI installs and login state off the UI
+        // thread (it runs `<cli> --version` subprocesses). Headless tests skip the
+        // probe so they never spawn external CLIs; they inject `cli_subs` directly.
+        if !cfg!(test) {
+            let ctx = ctx.clone();
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let subs = tea_agents::subscription::detect_all();
+                let _ = tx.send(UiMsg::CliSubs(subs));
+                ctx.request_repaint();
+            });
+        }
         // Restore the last workspace if it still exists.
         let last = app.settings.last_workspace.clone();
         if !last.is_empty() && Path::new(&last).is_dir() {
@@ -1796,6 +2047,9 @@ impl NativeApp {
     pub fn save_settings(&mut self) {
         self.settings.sidebar_open = self.sidebar_open;
         self.settings.side_w = Some(self.side_w);
+        self.settings.chat_dock = self.chat_dock.key().to_string();
+        self.settings.chat_float = self.chat_float.map(|r| [r.min.x, r.min.y, r.width(), r.height()]);
+        self.settings.chat_sidebar_ratio = settings::normalize_chat_sidebar_ratio(self.chat_sidebar_ratio);
         self.settings.left_view = self.left_view.key().to_string();
         self.settings.rail_order = self.rail_order.iter().map(|v| v.key().to_string()).collect();
         self.settings.rail_hidden = self.rail_hidden.iter().map(|v| v.key().to_string()).collect();
@@ -1806,6 +2060,38 @@ impl NativeApp {
         self.settings.debug_stop_on_entry = self.debug_stop_on_entry;
         self.settings.debug_bps = self.debug_bps.clone();
         let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    // ------------------------------------------------------------------ chat dock placement
+
+    /// Dock the chat panel to `dock` (main column / bottom of the sidebar / floating),
+    /// persist the choice in `ui_config.json` and repaint. Docking to the sidebar opens the
+    /// sidebar so the chat is visible; floating seeds the centred default rect when the chat
+    /// has never been floated before. The drag, context menu and header buttons all go
+    /// through here.
+    pub fn set_chat_dock(&mut self, dock: ChatDock, ctx: &egui::Context) {
+        self.chat_dock = dock;
+        self.chat_drag = None;
+        self.chat_menu = None;
+        self.pending_chat_dock = None;
+        match dock {
+            ChatDock::Main => {}
+            ChatDock::Sidebar => self.sidebar_open = true,
+            ChatDock::Float => {
+                if self.chat_float.is_none() {
+                    self.chat_float = Some(crate::ui::default_chat_float_rect(ctx.content_rect()));
+                }
+            }
+        }
+        self.save_settings();
+        ctx.request_repaint();
+    }
+
+    /// Reset the sidebar/chat vertical split to the default 50/50 share and persist it.
+    pub fn reset_chat_sidebar_ratio(&mut self, ctx: &egui::Context) {
+        self.chat_sidebar_ratio = settings::CHAT_SIDEBAR_RATIO_DEFAULT;
+        self.save_settings();
+        ctx.request_repaint();
     }
 
     // ------------------------------------------------------------------ activity-rail customization
@@ -2274,6 +2560,182 @@ impl NativeApp {
             self.split_file = Some(path.to_string());
         }
         self.load_file(path);
+    }
+
+    // ------------------------------------------------------------------ AI change review
+
+    /// Pending AI file changes for the active session, newest first: every `file/changed`
+    /// event not yet followed by `change/accepted` or `change/reverted` for the same path.
+    /// Walks loaded history first, then live events, deduping by `seq` and folding in
+    /// sequence order so both sources agree regardless of arrival interleaving.
+    pub fn ai_changes(&self) -> Vec<AiChange> {
+        fold_ai_changes(&self.history_events, &self.state.events)
+    }
+
+    /// Workspace root used to resolve change paths: the session workspace when known,
+    /// else the opened folder.
+    fn diff_workspace_root(&self) -> Option<PathBuf> {
+        let ws = self.state.workspace.trim();
+        if !ws.is_empty() {
+            return Some(PathBuf::from(ws));
+        }
+        self.root_path.clone()
+    }
+
+    /// Read a workspace-relative (or absolute) file as display text, truncated to 512 KiB
+    /// on a UTF-8 char boundary. Returns `(display_text, full_byte_size)`.
+    fn read_display_file(root: &Path, path: &str) -> std::io::Result<(String, u64)> {
+        let p = Path::new(path);
+        let full = if p.is_absolute() { p.to_path_buf() } else { root.join(path) };
+        let content = std::fs::read_to_string(&full)?;
+        let size = content.len() as u64;
+        Ok((truncate_utf8_bytes(content, 512 * 1024), size))
+    }
+
+    fn read_diff_after(&mut self, path: &str) {
+        self.diff_after_error.remove(path);
+        let Some(root) = self.diff_workspace_root() else {
+            self.diff_after_error.insert(path.to_string(), "no workspace is open".to_string());
+            return;
+        };
+        match Self::read_display_file(&root, path) {
+            Ok((content, _)) => {
+                self.diff_after.insert(path.to_string(), content);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A reverted newly-created file was deleted: the "after" side is empty.
+                self.diff_after.insert(path.to_string(), String::new());
+            }
+            Err(e) => {
+                self.diff_after.remove(path);
+                self.diff_after_error.insert(path.to_string(), format!("{path}: {e}"));
+            }
+        }
+    }
+
+    /// Open (or activate) the side-by-side Diff tab for one AI file change and make sure
+    /// its before/after text is available (pre-image fetched via `artifact_read` when the
+    /// change has a snapshot handle).
+    pub fn open_diff_change(&mut self, path: &str) {
+        let path = normalize_change_path(path);
+        if path.is_empty() {
+            return;
+        }
+        self.agents.selected = None;
+        let id = format!("diff:{path}");
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let title = format!("{} · {}", t("Diff"), name);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.title = title;
+            tab.path = Some(path.clone());
+        } else {
+            self.tabs.push(Tab { id: id.clone(), kind: TabKind::Diff, title, path: Some(path.clone()) });
+        }
+        self.active_tab = id;
+        self.read_diff_after(&path);
+        let change = self.ai_changes().into_iter().find(|c| c.path == path);
+        let Some(c) = change else { return };
+        self.diff_tool.insert(path.clone(), c.tool.clone());
+        let stale = self.diff_seq.get(&path).copied() != Some(c.seq);
+        if stale {
+            // A newer change replaced the cached one: drop the old pre-image and any
+            // accept/revert decision recorded for the previous change.
+            self.diff_before.remove(&path);
+            self.diff_before_error.remove(&path);
+            self.diff_loading.remove(&path);
+            self.diff_decisions.remove(&path);
+            self.diff_seq.insert(path.clone(), c.seq);
+        }
+        if !c.existed {
+            // Brand-new file: the pre-image is empty; no snapshot fetch needed.
+            self.diff_before.insert(path.clone(), String::new());
+            self.diff_loading.remove(&path);
+            self.diff_before_error.remove(&path);
+        } else if let Some(handle) = c.handle.clone() {
+            let need = !self.diff_before.contains_key(&path) && !self.diff_loading.contains(&path);
+            if need && self.rpc.is_some() {
+                self.diff_loading.insert(path.clone());
+                self.diff_before_error.remove(&path);
+                let pending = Pending::ArtifactRead { path: path.clone(), handle: handle.clone() };
+                if self.rpc_request(json!({"type": "artifact_read", "handle": handle}), pending).is_none() {
+                    self.diff_loading.remove(&path);
+                }
+            }
+            // No sidecar: leave the pre-image unknown ("pre-image unavailable").
+        }
+        // `existed && handle == None`: no snapshot exists — the view shows the note.
+    }
+
+    /// Send `change_accept` for a pending AI change. Without a running session, toast
+    /// and do nothing.
+    pub fn request_change_accept(&mut self, path: &str) {
+        if self.rpc.is_none() {
+            self.state.toast("error", t("No session running"));
+            return;
+        }
+        let path = normalize_change_path(path);
+        self.rpc_request(json!({"type": "change_accept", "path": path.clone()}), Pending::ChangeAccept { path });
+    }
+
+    /// Send `change_revert` for a pending AI change. Without a running session, toast
+    /// and do nothing.
+    pub fn request_change_revert(&mut self, path: &str) {
+        if self.rpc.is_none() {
+            self.state.toast("error", t("No session running"));
+            return;
+        }
+        let path = normalize_change_path(path);
+        self.rpc_request(json!({"type": "change_revert", "path": path.clone()}), Pending::ChangeRevert { path });
+    }
+
+    /// Refresh an open editor buffer from disk after an AI revert restored (or deleted)
+    /// the file, clearing the dirty flag.
+    fn reload_open_file_from_disk(&mut self, path: &str) {
+        if !self.files.contains_key(path) {
+            return;
+        }
+        let Some(root) = self.diff_workspace_root() else { return };
+        match Self::read_display_file(&root, path) {
+            Ok((content, size)) => {
+                let truncated = size > content.len() as u64;
+                if let Some(buf) = self.files.get_mut(path) {
+                    buf.content = content.clone();
+                    buf.original = content;
+                    buf.dirty = false;
+                    buf.truncated = truncated;
+                    buf.size = size;
+                    buf.error = None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(buf) = self.files.get_mut(path) {
+                    buf.content.clear();
+                    buf.original.clear();
+                    buf.dirty = false;
+                    buf.size = 0;
+                    buf.error = None;
+                }
+            }
+            Err(e) => {
+                if let Some(buf) = self.files.get_mut(path) {
+                    buf.dirty = false;
+                    buf.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    /// Open the Agents "New agent" form pre-selected for a local CLI subscription
+    /// (`"claude"` or `"codex"`); used by Settings → Local CLI subscriptions.
+    pub fn start_subscription_agent(&mut self, provider: &str) {
+        self.left_view = LeftView::Agents;
+        self.sidebar_open = true;
+        self.agents.selected = None;
+        self.agents.new_agent.provider = match provider.trim().to_ascii_lowercase().as_str() {
+            "codex" => tea_agents::types::Provider::Codex,
+            _ => tea_agents::types::Provider::Claude,
+        };
+        self.open_new_agent_form();
     }
 
     /// Normalise a path for tabs/files: absolute paths inside the workspace
@@ -4135,6 +4597,10 @@ impl NativeApp {
             }
             UiMsg::Cli(c) => self.handle_cli(c, ctx),
             UiMsg::Agents(msg) => self.handle_agents_msg(msg),
+            UiMsg::CliSubs(subs) => {
+                self.cli_subs = Some(subs);
+                ctx.request_repaint();
+            }
             UiMsg::FolderPicked(path) => {
                 // The picker thread finished (folder chosen or cancelled): release the
                 // single-instance guard before acting on the result, and keep the workspace
@@ -4585,6 +5051,45 @@ impl NativeApp {
                     self.state.orch.items.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
                     self.state.toast("success", t("Item deleted"));
                 }
+            }
+            Pending::ChangeAccept { path } => {
+                if ok {
+                    let p = data.get("path").and_then(|v| v.as_str()).map(normalize_change_path).unwrap_or_else(|| normalize_change_path(&path));
+                    self.diff_decisions.insert(p, "accepted".to_string());
+                    self.state.toast("success", t("Change accepted"));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", err.to_string());
+                }
+            }
+            Pending::ChangeRevert { path } => {
+                if ok {
+                    let p = data.get("path").and_then(|v| v.as_str()).map(normalize_change_path).unwrap_or_else(|| normalize_change_path(&path));
+                    self.diff_decisions.insert(p.clone(), "reverted".to_string());
+                    // Reload the "after" side (or empty when a new file was removed) and
+                    // refresh any open editor buffer so the revert is reflected immediately.
+                    self.read_diff_after(&p);
+                    self.reload_open_file_from_disk(&p);
+                    self.diff_after_error.remove(&p);
+                    self.changes.pending = true;
+                    self.changes.last_change = Some(Instant::now());
+                    self.state.toast("success", t("Change reverted"));
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", err.to_string());
+                }
+            }
+            Pending::ArtifactRead { path, handle } => {
+                self.diff_loading.remove(&path);
+                if ok {
+                    let content = data.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    self.diff_before.insert(path.clone(), content.to_string());
+                    self.diff_before_error.remove(&path);
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.diff_before_error.insert(path.clone(), err.to_string());
+                }
+                let _ = handle;
             }
             Pending::Other => {}
         }
@@ -5165,6 +5670,13 @@ impl NativeApp {
     }
 
     pub fn refresh_changes(&mut self, ctx: &egui::Context) {
+        // The "ai" scope lists pending AI changes derived from the event log, never git.
+        if self.changes.scope == "ai" {
+            self.changes.pending = false;
+            self.changes.loading = false;
+            self.changes.loading_since = None;
+            return;
+        }
         let Some(root) = self.root_path.clone() else { return };
         let scope = self.changes.scope.clone();
         self.changes.loading = true;
@@ -6426,6 +6938,82 @@ fn session_search_hit_json(hit: &tea_search::SessionHit) -> Value {
 /// (`0` = no limit).
 pub fn clamp_step_timeout_secs(secs: u32) -> u32 {
     secs.min(3600)
+}
+
+/// Truncate `content` to at most `max_bytes` bytes without splitting a UTF-8 character.
+fn truncate_utf8_bytes(content: String, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !content.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    content[..cut].to_string()
+}
+
+#[cfg(test)]
+mod change_review_tests {
+    use super::*;
+
+    fn ev(seq: u64, t: &str, data: Value) -> Value {
+        json!({"seq": seq, "ts": "2026-01-01T00:00:00Z", "session_id": "ses_t", "type": t, "data": data})
+    }
+
+    #[test]
+    fn ai_changes_track_pending_file_changes_across_accept_revert_and_readd() {
+        let cfg = std::env::temp_dir().join(format!("tea_native_changes_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut app = NativeApp::with_ctx_test(&egui::Context::default(), cfg.clone());
+
+        // file/changed -> pending (path slashes normalized, handle/existed/tool kept).
+        app.state.apply_event(&ev(
+            10,
+            "file/changed",
+            json!({"call_id": "c1", "tool": "write", "path": "src\\a.rs", "handle": "h1", "existed": true, "scope_violation": false}),
+        ));
+        let list = app.ai_changes();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, "src/a.rs");
+        assert_eq!(list[0].tool, "write");
+        assert_eq!(list[0].handle.as_deref(), Some("h1"));
+        assert!(list[0].existed);
+        assert_eq!(list[0].call_id, "c1");
+        assert_eq!(list[0].seq, 10);
+
+        // change/accepted removes it (matching normalizes slashes).
+        app.state.apply_event(&ev(11, "change/accepted", json!({"path": "src/a.rs"})));
+        assert!(app.ai_changes().is_empty(), "accepted change leaves the pending list");
+
+        // A brand-new file (existed = false, no handle) is kept with those flags.
+        app.state.apply_event(&ev(12, "file/changed", json!({"call_id": "c2", "tool": "apply_patch", "path": "new.txt", "handle": null, "existed": false})));
+        let list = app.ai_changes();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, "new.txt");
+        assert!(!list[0].existed, "existed=false is preserved");
+        assert!(list[0].handle.is_none());
+        assert_eq!(list[0].tool, "apply_patch");
+
+        // New change after reverted re-adds the path; history + live event lists merge by seq.
+        app.history_events.push(ev(13, "file/changed", json!({"call_id": "c3", "tool": "edit", "path": "src/a.rs", "handle": "h3", "existed": true})));
+        app.state.apply_event(&ev(14, "change/reverted", json!({"path": "new.txt", "existed": false})));
+        let list = app.ai_changes();
+        assert_eq!(list.len(), 1, "new.txt reverted, src/a.rs re-added");
+        assert_eq!(list[0].path, "src/a.rs");
+        assert_eq!(list[0].seq, 13, "re-added path carries the newest change seq");
+        assert_eq!(list[0].handle.as_deref(), Some("h3"));
+
+        // History duplicate of a live event is deduped by seq; newest change first.
+        app.history_events.push(ev(13, "file/changed", json!({"call_id": "c3", "tool": "edit", "path": "src/a.rs", "handle": "h3", "existed": true})));
+        app.state.apply_event(&ev(15, "file/changed", json!({"call_id": "c4", "tool": "write", "path": "b.rs", "handle": "h4", "existed": true})));
+        let list = app.ai_changes();
+        assert_eq!(list.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["b.rs", "src/a.rs"]);
+        assert_eq!(list[0].seq, 15);
+        assert_eq!(list[1].seq, 13);
+
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
 }
 
 #[cfg(test)]
