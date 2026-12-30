@@ -72,7 +72,27 @@ fn capitalize(word: &str) -> String {
 
 /// Convert an arbitrary identifier to `case`. Returns an empty string when
 /// there are no alphanumeric characters at all.
+///
+/// Camel/Pascal output is re-normalized until stable: joining single-letter
+/// words can form a new uppercase run (`a_B_c` -> `aBC`) that the acronym
+/// splitter reads as one word (`aBc`), so a single pass is not always
+/// canonical. Iterating guarantees `is_case(normalize_case(x, c), c)` (the
+/// number of words only decreases, so this terminates in at most a few steps).
 pub fn normalize_case(input: &str, case: Case) -> String {
+    let mut out = normalize_case_once(input, case);
+    if matches!(case, Case::Camel | Case::Pascal) {
+        for _ in 0..8 {
+            let next = normalize_case_once(&out, case);
+            if next == out {
+                break;
+            }
+            out = next;
+        }
+    }
+    out
+}
+
+fn normalize_case_once(input: &str, case: Case) -> String {
     let words = split_words(input);
     if words.is_empty() {
         return String::new();

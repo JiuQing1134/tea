@@ -57,14 +57,36 @@ pub fn read_ledger(root: &Path) -> Vec<LedgerEntry> {
     raw.lines().filter_map(|l| serde_json::from_str::<LedgerEntry>(l).ok()).collect()
 }
 
+/// Resolve a ledger/scratch path strictly under `root`: rejects absolute
+/// paths, Windows drive prefixes, NTFS stream syntax and `.`/`..` traversal so
+/// a committed ledger line or config value can never address a file outside
+/// the workspace.
+fn contained_rel(root: &Path, rel: &str) -> Option<PathBuf> {
+    let cleaned = crate::rules::normalize_rel(rel);
+    if cleaned.is_empty() || cleaned.starts_with('/') {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for seg in cleaned.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') || seg.contains('\0') || seg.ends_with('.') || seg.ends_with(' ') {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
 /// Files the agent created that still exist on disk (latest ledger action per
-/// path is `created`).
+/// path is `created`). Entries whose path escapes the workspace are ignored.
 pub fn agent_created_files(root: &Path) -> Vec<LedgerEntry> {
     let mut latest: BTreeMap<String, LedgerEntry> = BTreeMap::new();
     for e in read_ledger(root) {
         latest.insert(e.path.clone(), e);
     }
-    latest.into_values().filter(|e| e.action == "created" && root.join(&e.path).is_file()).collect()
+    latest
+        .into_values()
+        .filter(|e| e.action == "created" && contained_rel(root, &e.path).map(|p| p.is_file()).unwrap_or(false))
+        .collect()
 }
 
 /// SHA-256 hex digest of a file, or `None` when it cannot be read.
@@ -87,7 +109,13 @@ pub struct CleanOutcome {
 /// Remove every file under the scratch directory (e.g. `.tea/scratch`) and the
 /// directory itself. `apply = false` only lists what would be removed.
 pub fn clean_scratch(root: &Path, scratch_rel: &str, apply: bool) -> CleanOutcome {
-    let dir = root.join(scratch_rel);
+    let Some(dir) = contained_rel(root, scratch_rel) else {
+        return CleanOutcome {
+            dry_run: !apply,
+            removed: Vec::new(),
+            skipped: vec![format!("{scratch_rel}: not a safe workspace-relative directory (refusing to clean)")],
+        };
+    };
     let mut out = CleanOutcome { dry_run: !apply, ..Default::default() };
     let mut stack = vec![dir.clone()];
     let mut files: Vec<PathBuf> = Vec::new();
@@ -125,8 +153,18 @@ pub fn clean_scratch(root: &Path, scratch_rel: &str, apply: bool) -> CleanOutcom
 /// without a hash, are skipped.
 pub fn clean_agent_files(root: &Path, apply: bool) -> CleanOutcome {
     let mut out = CleanOutcome { dry_run: !apply, ..Default::default() };
-    for e in agent_created_files(root) {
-        let full = root.join(&e.path);
+    let mut latest: BTreeMap<String, LedgerEntry> = BTreeMap::new();
+    for e in read_ledger(root) {
+        latest.insert(e.path.clone(), e);
+    }
+    for e in latest.into_values().filter(|e| e.action == "created") {
+        let Some(full) = contained_rel(root, &e.path) else {
+            out.skipped.push(format!("{}: path escapes the workspace (not removed)", e.path));
+            continue;
+        };
+        if !full.is_file() {
+            continue;
+        }
         let recorded = e.sha256.as_deref().unwrap_or("");
         let current = sha256_file(&full);
         if recorded.is_empty() {

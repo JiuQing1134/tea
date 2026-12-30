@@ -388,12 +388,29 @@ pub fn normalize_rel(path: &str) -> String {
     while s.len() > 1 && s.ends_with('/') {
         s.pop();
     }
-    s
+    // Stripping a trailing `/` can expose trailing whitespace ("a /" -> "a ");
+    // trim again so the result is canonical and normalization is idempotent.
+    s.trim().to_string()
 }
 
-fn sanitize_rel_dir(value: &str) -> Option<String> {
+pub(crate) fn sanitize_rel_dir(value: &str) -> Option<String> {
     let s = normalize_rel(value);
-    if s.is_empty() || s.starts_with('/') || s == "." || s == ".." || s.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".") {
+    if s.is_empty() || s.starts_with('/') || s == "." || s == ".." {
+        return None;
+    }
+    if s.split('/').any(|seg| {
+        seg.is_empty()
+            || seg == ".."
+            || seg == "."
+            // Windows drive prefixes (`C:` / `D:rel`) and NTFS alternate data
+            // streams (`name:stream`); `Path::join` would replace the base
+            // directory for a prefixed component, escaping the workspace.
+            || seg.contains(':')
+            // Windows silently strips trailing dots/spaces from components.
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg.contains('\0')
+    }) {
         return None;
     }
     Some(s)
