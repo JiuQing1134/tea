@@ -990,6 +990,30 @@ fn copy_plugin_source_tree(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Installed rustup toolchains (`rustup toolchain list`), used as build
+/// fallbacks when the inherited/default toolchain cannot build the plugin
+/// (e.g. a rustup directory override on the Tea checkout does not apply to the
+/// out-of-tree build directory, or the default MSVC toolchain is unavailable on
+/// a Windows GNU-only machine). Windows GNU toolchains are preferred, then
+/// non-nightly ones.
+fn rustup_toolchains(cargo: &Path) -> Vec<String> {
+    let rustup = match cargo.parent().map(|p| p.join(if cfg!(windows) { "rustup.exe" } else { "rustup" })) {
+        Some(p) if p.is_file() => p,
+        _ => PathBuf::from("rustup"),
+    };
+    let output = match quiet_command(rustup.as_os_str()).args(["toolchain", "list"]).stdin(std::process::Stdio::null()).output() {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let mut names: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort_by_key(|n| (!n.contains("windows-gnu"), n.contains("nightly"), n.clone()));
+    names
+}
+
 /// Compile the standalone `plugins/tea-audit` crate (`tea-audit-plugin` engine)
 /// and place the result at `<plugin_dir>/bin/tea-audit-plugin[.exe]`.
 ///
@@ -1020,15 +1044,27 @@ pub fn build_audit_plugin_binary(config_dir: &Path) -> Result<PathBuf, String> {
         copy_plugin_source_tree(&plugin_dir, &build_dir)?;
         let target_dir = build_dir.join("target");
         let manifest = build_dir.join("Cargo.toml");
+        // Attempts: offline with the inherited toolchain, online, then each
+        // installed rustup toolchain (preferring *-windows-gnu) — the Tea source
+        // checkout pins its GNU toolchain via a directory override that does not
+        // apply to this out-of-tree build directory.
+        let mut attempts: Vec<(bool, Option<String>)> = vec![(true, None), (false, None)];
+        for tc in rustup_toolchains(&cargo) {
+            attempts.push((true, Some(tc.clone())));
+            attempts.push((false, Some(tc)));
+        }
         let mut last_err = String::new();
         let mut built = false;
-        for offline in [true, false] {
+        for (offline, toolchain) in attempts {
             let mut cmd = quiet_command(cargo.as_os_str());
             cmd.arg("build").arg("--release").arg("--locked").arg("--manifest-path").arg(&manifest);
             if offline {
                 cmd.arg("--offline");
             }
             cmd.env("CARGO_TARGET_DIR", &target_dir);
+            if let Some(tc) = &toolchain {
+                cmd.env("RUSTUP_TOOLCHAIN", tc);
+            }
             let output = cmd.output().map_err(|e| format!("failed to run cargo: {e}"))?;
             if output.status.success() {
                 built = true;
