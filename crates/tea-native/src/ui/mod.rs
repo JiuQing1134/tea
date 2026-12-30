@@ -2737,3 +2737,7 @@ mod viewport_selection_tests {
         ctx.set_embed_viewports(true);
     }
 }
+
+#[cfg(test)]
+#[path = "props_ui.rs"]
+mod props;

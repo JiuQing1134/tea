@@ -7191,3 +7191,11 @@ mod round31_tests {
         let _ = std::fs::remove_dir_all(&pyproj);
     }
 }
+
+#[cfg(test)]
+#[path = "props_app.rs"]
+mod props;
+
+#[cfg(test)]
+#[path = "props_app_flow.rs"]
+mod props_flow;

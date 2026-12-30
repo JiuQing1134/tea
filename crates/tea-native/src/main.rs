@@ -29,6 +29,12 @@ mod theme;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(test)]
+mod props_tests;
+#[cfg(test)]
+mod props_headless;
+#[cfg(test)]
+mod props_windows;
 
 use eframe::egui;
 

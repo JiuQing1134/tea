@@ -868,3 +868,7 @@ mod tests {
         assert!(rendered_h > 40.0, "compact Markdown rendered content (height {rendered_h})");
     }
 }
+
+#[cfg(test)]
+#[path = "props_markdown.rs"]
+mod props;

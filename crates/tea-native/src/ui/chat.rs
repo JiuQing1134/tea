@@ -4619,3 +4619,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "props_chat.rs"]
+mod props;

@@ -560,3 +560,7 @@ mod tests {
         assert_eq!(off, ico.len(), "ICO directory + payloads cover the whole file");
     }
 }
+
+#[cfg(test)]
+#[path = "props_icon.rs"]
+mod props_icon;

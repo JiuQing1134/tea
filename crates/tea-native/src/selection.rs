@@ -607,3 +607,7 @@ mod tests {
         assert!(!text.contains("alpha\n"), "wrapped line break must not become a newline: {text:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "props_selection.rs"]
+mod props;
