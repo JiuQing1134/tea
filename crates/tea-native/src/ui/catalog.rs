@@ -5,6 +5,8 @@
 //!   coding plans, relays, aggregators, local servers); clicking one opens the provider
 //!   editor pre-filled with its endpoint and default model.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Ui};
 use tea_agents::catalog::{agent_icon_png, AgentCatalogEntry, AGENT_CATALOG};
 use tea_agents::cli::find_on_path;
@@ -36,6 +38,53 @@ fn detect_agent(entry: &AgentCatalogEntry) -> Detected {
         }
     }
     Detected::Missing
+}
+
+/// Cached result of detecting every catalog agent on this machine. The full detection
+/// probes every PATH directory (× binary suffixes) for ~51 agents, so it must not run on
+/// every repaint: it is computed on entering Settings → Agents and recomputed only after
+/// the Refresh button, when the page/settings sheet is re-entered, or when the PATH/home
+/// environment it was computed from changes.
+struct AgentDetectionCache {
+    env_fp: u64,
+    detected: Vec<Detected>,
+}
+
+fn detection_cache_id() -> egui::Id {
+    egui::Id::new("tea-agent-detection-cache")
+}
+
+/// Fingerprint of the inputs detection depends on (PATH and home directory). Changes when
+/// a test or the process environment alters PATH/HOME.
+fn detection_env_fp() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    if let Some(path) = std::env::var_os("PATH") {
+        path.hash(&mut h);
+    }
+    if let Some(home) = home_dir() {
+        home.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Drop the cached agent detection so the next Settings → Agents frame re-runs the probes
+/// (called from the settings Refresh button and when leaving/closing the page).
+pub(crate) fn invalidate_agent_detection(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Arc<AgentDetectionCache>>(detection_cache_id()));
+}
+
+fn cached_detection(ctx: &egui::Context) -> Arc<AgentDetectionCache> {
+    let env_fp = detection_env_fp();
+    if let Some(hit) = ctx.data(|d| d.get_temp::<Arc<AgentDetectionCache>>(detection_cache_id())) {
+        if hit.env_fp == env_fp {
+            return hit;
+        }
+    }
+    let detected: Vec<Detected> = AGENT_CATALOG.iter().map(detect_agent).collect();
+    let fresh = Arc::new(AgentDetectionCache { env_fp, detected });
+    ctx.data_mut(|d| d.insert_temp(detection_cache_id(), fresh.clone()));
+    fresh
 }
 
 fn config_hint(entry: &AgentCatalogEntry) -> String {
@@ -79,8 +128,10 @@ pub fn agents_page(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let search_id = egui::Id::new("agent-catalog-search");
     let mut query: String = ctx.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
 
-    // Pre-compute detection + textures before borrowing UI closures.
-    let detected: Vec<Detected> = AGENT_CATALOG.iter().map(detect_agent).collect();
+    // Pre-compute detection + textures before borrowing UI closures. Detection is cached
+    // across frames (and invalidated on Refresh / page re-entry / PATH change).
+    let detected_cache = cached_detection(ctx);
+    let detected = &detected_cache.detected;
     let installed_n = detected.iter().filter(|d| !matches!(d, Detected::Missing)).count();
     let acp_n = AGENT_CATALOG.iter().filter(|e| e.supports_acp).count();
     let mut textures: Vec<Option<egui::TextureHandle>> = Vec::with_capacity(AGENT_CATALOG.len());
