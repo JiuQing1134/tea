@@ -11,7 +11,9 @@ tea-protocol = { path = "../tea-protocol" }
 # every side effect must go through the host tool bindings.
 boa_engine = "0.22"
 # Pure-Rust TypeScript type stripper (erasable syntax) for `run_code` programs.
-oxc = { version = "0.165", default-features = false, features = ["semantic", "transformer", "codegen"] }
+# Pinned to 0.164: 0.165+ pulls smallvec 2.0 (requires rustc 1.100; this
+# workspace's GNU toolchain is 1.99.1).
+oxc = { version = "0.164", default-features = false, features = ["semantic", "transformer", "codegen"] }
 tokio.workspace = true
 tokio-util.workspace = true
 serde_json.workspace = true

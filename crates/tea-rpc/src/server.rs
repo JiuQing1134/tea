@@ -848,6 +848,7 @@ impl RpcServer {
                                 "reasoning_effort": self.config.run_cfg.reasoning_effort,
                                 "max_steps": self.config.run_cfg.budget.max_steps,
                                 "step_timeout_secs": self.config.run_cfg.step_timeout_ms / 1000,
+                                "ptc_mode": self.config.run_cfg.ptc,
                                 "policy_mode": policy_mode_label(self.policy.active_mode()),
                                 "active_turn": active_cancel.is_some(),
                                 "last_seq": last_seq,
@@ -968,7 +969,7 @@ impl RpcServer {
                                 tea_session::resume_state(log.events()).messages
                             };
                             let mut msgs: Vec<tea_protocol::Message> = Vec::with_capacity(prior.len() + 1);
-                            msgs.push(tea_protocol::Message::system(self.runner.build_system_prompt()));
+                            msgs.push(tea_protocol::Message::system(self.runner.build_system_prompt_for(&self.config.run_cfg)));
                             msgs.extend(prior.iter().cloned());
                             let task = prior
                                 .iter()
@@ -1288,6 +1289,18 @@ impl RpcServer {
                                 id,
                                 "set_step_timeout",
                                 Some(serde_json::json!({"step_timeout_secs": n})),
+                            ));
+                        }
+                        RpcCommand::SetPtcMode { enabled } => {
+                            // Live switch for subsequent turns: the model tool
+                            // list and system prompt are recomputed per turn
+                            // from `run_cfg.ptc`. A running turn keeps its
+                            // starting config.
+                            self.config.run_cfg.ptc = enabled;
+                            let _ = out_tx.send(RpcOut::ok(
+                                id,
+                                "set_ptc_mode",
+                                Some(serde_json::json!({"ptc_mode": enabled})),
                             ));
                         }
                         RpcCommand::SetPolicyMode { mode } => {

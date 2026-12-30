@@ -11,6 +11,7 @@ tea-tools = { path = "../tea-tools" }
 tea-team = { path = "../tea-team" }
 tea-context = { path = "../tea-context" }
 tea-policy = { path = "../tea-policy" }
+tea-ptc = { path = "../tea-ptc" }
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true

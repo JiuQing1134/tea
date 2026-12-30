@@ -5,7 +5,7 @@
 use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::app::{ActivityTab, Dialog, LeftView, Menu, NativeApp, SettingsPage};
+use crate::app::{ActivityTab, Dialog, LeftView, Menu, NativeApp, RailMenuAction, SettingsPage};
 use crate::ui;
 use crate::ui::menu::MenuAction;
 
@@ -935,6 +935,12 @@ fn headless_ui_flow() {
     h.app.set_policy_mode("read-only");
     assert_eq!(h.app.settings.policy_mode, "read-only");
     h.app.set_policy_mode("workspace-write");
+    // PTC mode default is off and its setter persists (no sidecar connected here).
+    assert!(!h.app.settings.ptc, "PTC mode defaults to off");
+    h.app.set_ptc_mode(true);
+    assert!(h.app.settings.ptc, "set_ptc_mode persists in UiSettings");
+    h.app.set_ptc_mode(false);
+    assert!(!h.app.settings.ptc);
     // The permissions popover draws above its chip without panicking.
     h.app.policy_popup = true;
     h.app.policy_anchor = Some(Rect::from_min_size(pos2(620.0, 700.0), vec2(96.0, 24.0)));
@@ -3663,4 +3669,188 @@ fn side_question_panel_streams_cancels_quotes_and_resets() {
     h.step(vec![]);
     h.step(vec![]);
     assert!(h.app.side_chat_rect.is_none(), "panel is gone after a new chat");
+}
+
+/// Round 48: the left activity rail is customizable — drag icons to reorder them,
+/// right-click an icon to hide it, right-click the empty strip for the menu, and use the
+/// "Customize sidebar icons" dialog (rail button / menu / Settings → Appearance) to toggle
+/// visibility, move entries up/down and reset. Everything persists in `ui_config.json` and
+/// at least one rail icon always stays visible.
+#[test]
+fn rail_customization_drag_reorder_hide_show_and_persist() {
+    let cfg = temp_dir("rail_cfg");
+    let mut h = Headless::new(1280.0, 800.0);
+    // Isolate persistence from the real user config (no process-global env changes).
+    h.app.cfg_dir = cfg.clone();
+    h.app.rail_order = LeftView::ALL.to_vec();
+    h.app.rail_hidden.clear();
+    h.app.rail_drag = None;
+    h.app.rail_menu = None;
+    h.app.sidebar_open = true;
+    h.app.left_view = LeftView::Skills;
+    h.step(vec![]);
+    h.step(vec![]);
+
+    let icon_center = |h: &Headless, view: LeftView| -> Pos2 {
+        h.app
+            .rail_icon_rects
+            .iter()
+            .find(|(v, _)| *v == view)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("rail icon {view:?} missing (have {:?})", h.app.rail_icon_rects.iter().map(|(v, _)| *v).collect::<Vec<_>>()))
+    };
+    let rail_order = |h: &Headless| -> Vec<LeftView> { h.app.rail_icon_rects.iter().map(|(v, _)| *v).collect() };
+    let right_click = |h: &mut Headless, p: Pos2| {
+        h.step(vec![Event::PointerMoved(p)]);
+        h.step(vec![]);
+        h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+        h.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.step(vec![]);
+    };
+    let toggle_rect = |h: &Headless, view: LeftView| -> Rect {
+        h.app.rail_dialog_toggle_rects.iter().find(|(v, _)| *v == view).map(|(_, r)| *r).unwrap_or_else(|| panic!("customize toggle for {view:?} missing"))
+    };
+    let button_rect = |rects: &[(LeftView, Rect)], view: LeftView| -> Rect {
+        rects.iter().find(|(v, _)| *v == view).map(|(_, r)| *r).unwrap_or_else(|| panic!("button for {view:?} missing"))
+    };
+
+    // Default order: all nine views, in the built-in order.
+    assert_eq!(rail_order(&h), LeftView::ALL.to_vec());
+    let padded_rail = h.app.rail_icon_rects.iter().all(|(_, r)| r.width() == 34.0 && r.height() == 34.0);
+    assert!(padded_rail, "rail icons keep their 34 px tile geometry");
+    assert!(h.app.rail_customize_btn_rect.is_some(), "the rail shows the customize button above the settings gear");
+
+    // ---- drag Skills down onto Plugins → swap ----
+    let from = icon_center(&h, LeftView::Skills);
+    let to = icon_center(&h, LeftView::Plugins);
+    h.drag_steps(from, to, 8);
+    h.step(vec![]);
+    assert_eq!(&rail_order(&h)[..3], &[LeftView::Plugins, LeftView::Skills, LeftView::Files], "dragging the Skills icon onto Plugins swaps the two slots");
+    assert_eq!(h.app.settings.rail_order.first().map(String::as_str), Some("plugins"), "the new order is persisted");
+    assert!(h.app.rail_drag.is_none(), "the drag state clears on drop");
+
+    // ---- drag an icon to the bottom of the rail ----
+    let from = icon_center(&h, LeftView::Files);
+    let to = icon_center(&h, LeftView::Team);
+    h.drag_steps(from, to, 12);
+    h.step(vec![]);
+    let order = rail_order(&h);
+    assert_eq!(order.last(), Some(&LeftView::Files), "dragging Files onto the last icon moves it to the end: {order:?}");
+    assert_eq!(order.len(), 9);
+
+    // ---- right-click an icon → Hide <view> ----
+    let skills = icon_center(&h, LeftView::Skills);
+    right_click(&mut h, skills);
+    assert!(h.app.rail_menu.is_some(), "right-clicking a rail icon opens the rail menu");
+    let hide_rect =
+        h.app.rail_menu_hits.iter().find(|(a, _)| *a == RailMenuAction::Hide(LeftView::Skills)).map(|(_, r)| *r).expect("the rail menu offers Hide Skills");
+    h.click(hide_rect.center().x, hide_rect.center().y);
+    h.step(vec![]);
+    assert!(h.app.rail_menu.is_none(), "picking Hide closes the menu");
+    assert!(h.app.rail_hidden.contains(&LeftView::Skills));
+    assert!(!rail_order(&h).contains(&LeftView::Skills), "the hidden icon leaves the rail");
+    assert_eq!(rail_order(&h).len(), 8);
+    assert_eq!(h.app.left_view, LeftView::Plugins, "hiding the active view switches to the first remaining rail view");
+    assert_eq!(h.app.settings.rail_hidden, vec!["skills".to_string()], "the hidden set is persisted");
+
+    // ---- right-click the empty rail strip → menu without a Hide row ----
+    let empty = pos2(icon_center(&h, LeftView::Chats).x, 700.0);
+    right_click(&mut h, empty);
+    assert!(h.app.rail_menu.is_some(), "right-clicking the empty rail strip opens the menu");
+    assert!(!h.app.rail_menu_hits.iter().any(|(a, _)| matches!(a, RailMenuAction::Hide(_))), "no Hide row when no icon was right-clicked");
+    let customize_rect =
+        h.app.rail_menu_hits.iter().find(|(a, _)| *a == RailMenuAction::Customize).map(|(_, r)| *r).expect("the menu offers Customize sidebar icons");
+    h.click(customize_rect.center().x, customize_rect.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.dialog, Some(Dialog::SidebarIcons), "the menu entry opens the customize dialog");
+    assert!(h.app.rail_dialog_toggle_rects.len() == 9, "the dialog lists all nine views (including hidden ones)");
+    assert_eq!(h.app.rail_dialog_toggle_rects.iter().map(|(v, _)| *v).collect::<Vec<_>>(), h.app.rail_order, "dialog rows follow the stored order");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.dialog.is_none(), "Esc closes the customize dialog");
+
+    // ---- the rail's customize button opens the same dialog; reset restores defaults ----
+    let btn = h.app.rail_customize_btn_rect.expect("customize button rect");
+    h.click(btn.center().x, btn.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.dialog, Some(Dialog::SidebarIcons));
+    let reset = h.app.rail_dialog_reset_rect.expect("Reset to defaults button");
+    h.click(reset.center().x, reset.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.rail_order, LeftView::ALL.to_vec(), "Reset restores the built-in order");
+    assert!(h.app.rail_hidden.is_empty(), "Reset shows every icon again");
+    assert_eq!(rail_order(&h), LeftView::ALL.to_vec());
+    assert_eq!(h.app.settings.rail_order, LeftView::ALL.iter().map(|v| v.key().to_string()).collect::<Vec<_>>());
+
+    // ---- dialog toggles: hide Skills, then add it back ----
+    let t = toggle_rect(&h, LeftView::Skills);
+    h.click(t.center().x, t.center().y);
+    h.step(vec![]);
+    assert!(h.app.rail_hidden.contains(&LeftView::Skills), "unticking a row hides its rail icon");
+    assert!(!rail_order(&h).contains(&LeftView::Skills));
+    let t = toggle_rect(&h, LeftView::Skills);
+    h.click(t.center().x, t.center().y);
+    h.step(vec![]);
+    assert!(!h.app.rail_hidden.contains(&LeftView::Skills), "ticking the row again shows the icon");
+    assert!(rail_order(&h).contains(&LeftView::Skills));
+
+    // ---- dialog ↑ / ↓ reorder buttons ----
+    let up_plugins = button_rect(&h.app.rail_dialog_up_rects, LeftView::Plugins);
+    h.click(up_plugins.center().x, up_plugins.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.rail_order[0], LeftView::Plugins, "↑ swaps the row with the one above");
+    assert_eq!(&rail_order(&h)[..2], &[LeftView::Plugins, LeftView::Skills]);
+    let down_plugins = button_rect(&h.app.rail_dialog_down_rects, LeftView::Plugins);
+    h.click(down_plugins.center().x, down_plugins.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.rail_order, LeftView::ALL.to_vec(), "↓ moves the row back to its old slot");
+
+    // ---- the last visible icon cannot be hidden (dialog toggle disabled + Hide menu row inert) ----
+    h.app.rail_hidden = LeftView::ALL.iter().copied().filter(|v| *v != LeftView::Chats).collect();
+    h.app.left_view = LeftView::Chats;
+    h.app.rail_menu = None;
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(rail_order(&h), vec![LeftView::Chats], "only the Chats icon is left on the rail");
+    let t = toggle_rect(&h, LeftView::Chats);
+    h.click(t.center().x, t.center().y);
+    h.step(vec![]);
+    assert!(rail_order(&h) == vec![LeftView::Chats], "the last visible icon's toggle is disabled");
+    assert!(!h.app.rail_hidden.contains(&LeftView::Chats));
+    let chats = icon_center(&h, LeftView::Chats);
+    right_click(&mut h, chats);
+    assert!(h.app.rail_menu.is_some());
+    let hide_chats =
+        h.app.rail_menu_hits.iter().find(|(a, _)| *a == RailMenuAction::Hide(LeftView::Chats)).map(|(_, r)| *r).expect("disabled Hide row is still listed");
+    h.click(hide_chats.center().x, hide_chats.center().y);
+    h.step(vec![]);
+    assert!(!h.app.rail_hidden.contains(&LeftView::Chats), "Hide is inert for the last visible icon");
+    assert_eq!(rail_order(&h), vec![LeftView::Chats]);
+
+    // ---- persistence round-trip + sanitizing unknown / duplicate keys ----
+    h.app.dialog = None;
+    h.app.rail_hidden = vec![LeftView::Skills, LeftView::Memory];
+    h.app.save_settings();
+    let saved = crate::settings::UiSettings::load(&cfg);
+    assert!(saved.rail_hidden.contains(&"skills".to_string()) && saved.rail_hidden.contains(&"memory".to_string()));
+    assert_eq!(saved.rail_order.len(), 9);
+    let bad = serde_json::json!({
+        "rail_order": ["bogus", "files", "files", "team"],
+        "rail_hidden": ["bogus", "chats", "chats"],
+    });
+    std::fs::write(crate::settings::settings_path(&cfg), bad.to_string()).unwrap();
+    let loaded = crate::settings::UiSettings::load(&cfg);
+    assert_eq!(loaded.rail_order.len(), 9, "missing views are appended so the stored order names all nine");
+    assert_eq!(&loaded.rail_order[..2], &["files".to_string(), "team".to_string()], "known keys keep the persisted order; duplicates/unknowns are dropped");
+    assert_eq!(loaded.rail_hidden, vec!["chats".to_string()], "unknown/duplicate hidden keys are dropped");
+    let all_hidden = serde_json::json!({
+        "rail_hidden": LeftView::ALL.iter().map(|v| v.key()).collect::<Vec<_>>(),
+    });
+    std::fs::write(crate::settings::settings_path(&cfg), all_hidden.to_string()).unwrap();
+    let loaded = crate::settings::UiSettings::load(&cfg);
+    assert_eq!(loaded.rail_hidden.len(), 8, "hiding every view is normalized so at least one icon stays visible");
+
+    let _ = std::fs::remove_dir_all(&cfg);
 }

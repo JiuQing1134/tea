@@ -8,10 +8,10 @@
 //!   chat-history + New chat manager; the history is no longer pinned to the bottom of every
 //!   other view.
 
-use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{ItemDraft, LeftView, NativeApp, SessionMenu, SettingsPage};
+use crate::app::{ActivityTab, Dialog, ItemDraft, LeftView, NativeApp, RailMenu, SessionMenu, SettingsPage};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
@@ -19,20 +19,8 @@ use crate::ui::{deepen, hand_cursor, row_fill, Btn as BtnStyle};
 
 /// Width of the always-visible activity rail at the far left of the body.
 pub const RAIL_W: f32 = 46.0;
-/// The rail icons, top to bottom: Skills · Plugins · Files · Source Control · Items · Memory ·
-/// Chats · Agents · Team. `Team` is only shown when the Team view placement is
-/// `activity_bar` (in `agents_tab` placement it lives inside the Agents view instead).
-const LEFT_TABS: [LeftView; 9] = [
-    LeftView::Skills,
-    LeftView::Plugins,
-    LeftView::Files,
-    LeftView::SourceControl,
-    LeftView::Items,
-    LeftView::Memory,
-    LeftView::Chats,
-    LeftView::Agents,
-    LeftView::Team,
-];
+/// Vertical pitch of the activity-rail icons (34 px tile + 6 px gap).
+const RAIL_PITCH: f32 = 40.0;
 
 fn view_icon(view: LeftView) -> Icon {
     match view {
@@ -48,10 +36,16 @@ fn view_icon(view: LeftView) -> Icon {
     }
 }
 
-/// Rail entries for the current Team placement (Team is hidden when it lives in the
-/// Agents view's Team tab).
-fn rail_views(app: &NativeApp) -> Vec<LeftView> {
-    LEFT_TABS.iter().copied().filter(|view| *view != LeftView::Team || app.team_in_activity_bar()).collect()
+/// Index of the rail slot containing (or nearest to) pointer ordinate `pointer_y`: the
+/// dragged icon lands in that slot when dropped.
+fn rail_drop_index(pointer_y: f32, slots: &[(LeftView, Rect)]) -> usize {
+    if slots.is_empty() {
+        return 0;
+    }
+    let first = slots[0].1.center().y;
+    let pitch = if slots.len() > 1 { slots[1].1.center().y - first } else { RAIL_PITCH };
+    let raw = ((pointer_y - first) / pitch).round();
+    raw.clamp(0.0, (slots.len() - 1) as f32) as usize
 }
 
 /// Header title for the Team sidebar: "Team · <open tasks>" once the board is loaded.
@@ -121,10 +115,15 @@ pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
 }
 
 /// The activity rail: a full-height strip flush with the far-left edge (directly under the
-/// brand tile) with one icon per left view, separated from the sidebar by a 1 px hairline
-/// divider like VS Code's activity bar. The active view gets a filled tile; clicking the
-/// active view's icon again collapses the sidebar, clicking any other icon switches to that
-/// view and opens the sidebar (editor activity-bar behaviour).
+/// brand tile) with one icon per visible left view, separated from the sidebar by a 1 px
+/// hairline divider like VS Code's activity bar. The active view gets a filled tile; clicking
+/// the active view's icon again collapses the sidebar, clicking any other icon switches to
+/// that view and opens the sidebar (editor activity-bar behaviour).
+///
+/// The rail is customizable: drag an icon onto another slot to reorder the icons (a
+/// floating tile follows the pointer and an accent line marks the drop slot); right-click an
+/// icon to hide it / open the "Customize sidebar icons" dialog; right-click the empty strip
+/// for the same menu. The bottom [`Icon::Sliders`] button opens that dialog directly.
 pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
     // Full-bleed strip (no floating-card inset) so the rail meets the title bar, the window
@@ -136,22 +135,47 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     ui.painter().rect_filled(card, 0.0, pal.rail);
     ui.painter().rect_filled(Rect::from_min_max(pos2(card.right() - 1.0, card.top()), card.max), 0.0, pal.border);
     let item = 34.0_f32;
-    let pitch = 40.0_f32;
+    let pitch = RAIL_PITCH;
     // 12 px inset at the top (was card inset 6 + inner 6) keeps the icon stack at the same
     // height while the rail background itself reaches the title bar.
-    let mut top = card.top() + 12.0;
-    for view in rail_views(app) {
-        let r = Rect::from_center_size(pos2(card.center().x, top + item / 2.0), vec2(item, item));
-        let resp = ui.interact(r, egui::Id::new(("tea-rail", view.key())), Sense::click());
+    let top = card.top() + 12.0;
+    let views = app.rail_visible_views();
+    // Drop any drag whose icon was hidden while the pointer was still down.
+    if let Some(dragged) = app.rail_drag {
+        if !views.contains(&dragged) {
+            app.rail_drag = None;
+        }
+    }
+    let slots: Vec<(LeftView, Rect)> = views
+        .iter()
+        .enumerate()
+        .map(|(i, view)| (*view, Rect::from_center_size(pos2(card.center().x, top + i as f32 * pitch + item / 2.0), vec2(item, item))))
+        .collect();
+    app.rail_icon_rects.clear();
+    app.rail_customize_btn_rect = None;
+    // Registered before the icons: catches right-clicks on the empty rail strip. Later
+    // widgets (icons, bottom buttons, the sidebar sash) win hit-testing over it.
+    let bg_resp = ui.interact(card, egui::Id::new("tea-rail-bg"), Sense::click());
+
+    let mut clicked_view: Option<LeftView> = None;
+    let mut secondary_view: Option<(LeftView, egui::Pos2)> = None;
+    let mut drag_started: Option<LeftView> = None;
+    let mut drag_stopped: Option<(LeftView, egui::Pos2)> = None;
+    for (view, r) in &slots {
+        let view = *view;
+        let r = *r;
+        let resp = ui.interact(r, egui::Id::new(("tea-rail", view.key())), Sense::click_and_drag());
         crate::ui::accessible_button(&resp, t(view.label_key()));
+        app.rail_icon_rects.push((view, r));
         let active = app.sidebar_open && app.left_view == view;
         let pressed = resp.is_pointer_button_down_on();
+        let is_dragged = app.rail_drag == Some(view);
         // The rail's own tone is deepened on hover and again while pressed (a fixed
         // `surface_3` is nearly invisible on the green/cream rails); the active view keeps
         // the palette's selected tint.
         let bg = if pressed {
             deepen(pal.rail, pal, 0.26)
-        } else if resp.hovered() {
+        } else if resp.hovered() && !is_dragged {
             deepen(pal.rail, pal, 0.14)
         } else if active {
             pal.selected
@@ -168,24 +192,128 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         } else {
             pal.text_2
         };
+        // While dragged, the original tile dims (the floating ghost follows the pointer).
+        let col = if is_dragged { col.gamma_multiply(0.35) } else { col };
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), view_icon(view), col);
-        hand_cursor(ui, &resp);
-        let resp = resp.on_hover_text(t(view.label_key()));
+        if !is_dragged {
+            hand_cursor(ui, &resp);
+        }
+        if resp.drag_started() {
+            drag_started = Some(view);
+        }
+        if resp.drag_stopped() {
+            drag_stopped = Some((view, resp.interact_pointer_pos().unwrap_or_else(|| ctx.pointer_latest_pos().unwrap_or(r.center()))));
+        }
         if resp.clicked() {
-            if active {
-                app.sidebar_open = false;
-                app.save_settings();
-            } else {
-                select_view(app, view, ctx);
+            clicked_view = Some(view);
+        }
+        if resp.secondary_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                secondary_view = Some((view, p));
             }
         }
-        top += pitch;
+        if !is_dragged && !resp.dragged() {
+            let _ = resp.on_hover_text(t(view.label_key()));
+        }
+    }
+
+    if let Some(view) = drag_started {
+        app.rail_drag = Some(view);
+        app.rail_menu = None;
+        ctx.request_repaint();
+    }
+    if let Some((view, p)) = drag_stopped {
+        let target = rail_drop_index(p.y, &slots);
+        app.move_rail_view(view, target);
+        app.rail_drag = None;
+        ctx.request_repaint();
+    } else if let Some(view) = clicked_view {
+        if app.sidebar_open && app.left_view == view {
+            app.sidebar_open = false;
+            app.save_settings();
+        } else {
+            select_view(app, view, ctx);
+        }
+    }
+    if let Some((view, p)) = secondary_view {
+        app.rail_menu = Some(RailMenu { view: Some(view), x: p.x, y: p.y, opened_at: ctx.input(|i| i.time) });
+        app.session_menu = None;
+        ctx.request_repaint();
+    } else if bg_resp.secondary_clicked() {
+        if let Some(p) = bg_resp.interact_pointer_pos() {
+            app.rail_menu = Some(RailMenu { view: None, x: p.x, y: p.y, opened_at: ctx.input(|i| i.time) });
+            app.session_menu = None;
+            ctx.request_repaint();
+        }
+    }
+
+    // Drag feedback: a floating tile under the pointer + an accent line at the slot the
+    // dragged icon will occupy after the drop (drawn on a foreground layer so it is never
+    // clipped by the rail's rect).
+    if let Some(dragged) = app.rail_drag {
+        if let Some(pos) = ctx.pointer_interact_pos() {
+            let target = rail_drop_index(pos.y, &slots);
+            let from = slots.iter().position(|(v, _)| *v == dragged).unwrap_or(0);
+            let remaining: Vec<&Rect> = slots.iter().enumerate().filter(|(i, _)| *i != from).map(|(_, (_, r))| r).collect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tea-rail-drag-ghost")));
+            let line_y = if remaining.is_empty() {
+                slots[from].1.bottom() + 3.0
+            } else if target < remaining.len() {
+                remaining[target].top() - 3.0
+            } else {
+                remaining[remaining.len() - 1].bottom() + 3.0
+            };
+            let line = Rect::from_min_max(pos2(card.left() + 6.0, line_y - 1.5), pos2(card.right() - 7.0, line_y + 1.5));
+            painter.rect_filled(line, CornerRadius::same(2), pal.primary);
+            let ghost = Rect::from_center_size(pos2(card.center().x, pos.y), vec2(item, item));
+            painter.rect_filled(ghost, CornerRadius::same(crate::ui::R_MD), pal.selected);
+            painter.rect_stroke(ghost, CornerRadius::same(crate::ui::R_MD), Stroke::new(1.0_f32, pal.primary), egui::StrokeKind::Inside);
+            icons::draw(&painter, Rect::from_center_size(ghost.center(), vec2(21.0, 21.0)), view_icon(dragged), pal.primary_ink);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+
+    let icons_bottom = top + slots.len() as f32 * pitch;
+    let gear_c = pos2(card.center().x, card.bottom() - 12.0 - item / 2.0);
+    // "Customize sidebar icons" button pinned just above the settings gear: opens the
+    // dialog with every view's show/hide toggle, order buttons and reset (also reachable
+    // from the rail's right-click menu and Settings → Appearance → Activity bar).
+    let customize_c = pos2(card.center().x, gear_c.y - pitch);
+    if customize_c.y - item / 2.0 > icons_bottom + 4.0 {
+        let r = Rect::from_center_size(customize_c, vec2(item, item));
+        app.rail_customize_btn_rect = Some(r);
+        let resp = ui.interact(r, egui::Id::new(("tea-rail", "customize")), Sense::click());
+        crate::ui::accessible_button(&resp, t("Customize sidebar icons"));
+        let pressed = resp.is_pointer_button_down_on();
+        let bg = if pressed {
+            deepen(pal.rail, pal, 0.26)
+        } else if resp.hovered() {
+            deepen(pal.rail, pal, 0.14)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(r, CornerRadius::same(crate::ui::R_MD), bg);
+        }
+        let col = if pressed {
+            pal.primary_ink
+        } else if resp.hovered() {
+            pal.text
+        } else {
+            pal.text_2
+        };
+        icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(21.0, 21.0)), Icon::Sliders, col);
+        hand_cursor(ui, &resp);
+        let resp = resp.on_hover_text(t("Customize sidebar icons"));
+        if resp.clicked() {
+            app.rail_menu = None;
+            app.open_dialog(ctx, Dialog::SidebarIcons, ActivityTab::Problems);
+        }
     }
     // Settings gear pinned to the bottom of the rail (moved here from the sidebar footer
     // in round 31): opens / closes the settings sheet; highlighted while settings is open.
     // 12 px bottom inset matches the top inset and keeps the gear centre where it was.
-    let gear_c = pos2(card.center().x, card.bottom() - 12.0 - item / 2.0);
-    if gear_c.y - item / 2.0 > top + 4.0 {
+    if gear_c.y - item / 2.0 > icons_bottom + 4.0 {
         let r = Rect::from_center_size(gear_c, vec2(item, item));
         let resp = ui.interact(r, egui::Id::new(("tea-rail", "settings")), Sense::click());
         crate::ui::accessible_button(&resp, t("Settings"));
@@ -231,6 +359,145 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ customize icons dialog
+
+/// Body of the `Dialog::SidebarIcons` floating window: every view in the stored rail order
+/// with a show/hide toggle, ↑ / ↓ order buttons and a "Reset to defaults" action. Changes
+/// apply to the rail immediately and are persisted. Row rects are recorded on the app for
+/// the headless UI tests.
+pub fn draw_icons_dialog(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    app.rail_dialog_toggle_rects.clear();
+    app.rail_dialog_up_rects.clear();
+    app.rail_dialog_down_rects.clear();
+    app.rail_dialog_reset_rect = None;
+    ui.add(egui::Label::new(RichText::new(t("Drag icons to reorder. Tick an icon to show it; untick it to hide it.")).size(11.5).color(pal.muted)).wrap());
+    ui.add_space(6.0);
+    // Reset sits above the list so it stays reachable without scrolling.
+    let enabled = app.rail_customized();
+    let reset_label = t("Reset to defaults");
+    let reset_resp = crate::ui::text_button(ui, pal, &reset_label, BtnStyle::Ghost, enabled);
+    app.rail_dialog_reset_rect = Some(reset_resp.rect);
+    if enabled && reset_resp.clicked() {
+        app.reset_rail_order(ctx);
+    }
+    ui.add_space(4.0);
+    let order = app.rail_order.clone();
+    let team_in_tab = app.team_in_agents_tab();
+    let mut toggle: Option<LeftView> = None;
+    let mut move_up: Option<LeftView> = None;
+    let mut move_down: Option<LeftView> = None;
+    // Rows are packed with no inter-item gap (the dialog has to fit the floating window's
+    // default height); 9 × 28 px rows + hint + reset fit without scrolling.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (i, view) in order.iter().copied().enumerate() {
+        let shown = !app.rail_view_hidden(view);
+        let can_toggle = if shown { app.rail_can_hide(view) } else { true };
+        let row_w = ui.available_width();
+        let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::hover());
+        let cy = row_rect.center().y;
+        // Show / hide toggle: a rounded checkbox with a check mark when the icon is shown.
+        let toggle_rect = Rect::from_center_size(pos2(row_rect.left() + 11.0, cy), vec2(22.0, 22.0));
+        app.rail_dialog_toggle_rects.push((view, toggle_rect));
+        let toggle_sense = if can_toggle { Sense::click() } else { Sense::hover() };
+        let tresp = ui.interact(toggle_rect, ui.id().with(("rail-dlg-toggle", view.key())), toggle_sense);
+        let toggle_label = format!("{} {}", t(if shown { "Hide" } else { "Show" }), t(view.label_key()));
+        crate::ui::accessible_button(&tresp, toggle_label);
+        let box_rect = Rect::from_center_size(toggle_rect.center(), vec2(15.0, 15.0));
+        if shown {
+            let fill = if can_toggle { pal.primary } else { pal.muted };
+            ui.painter().rect_filled(box_rect, CornerRadius::same(4), fill);
+            let pts = vec![pos2(box_rect.left() + 3.3, cy + 0.2), pos2(box_rect.left() + 6.2, cy + 3.0), pos2(box_rect.right() - 3.0, cy - 3.2)];
+            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8_f32, pal.primary_ink)));
+        } else {
+            let stroke_col = if tresp.hovered() { pal.primary } else { pal.border_strong };
+            ui.painter().rect_filled(box_rect, CornerRadius::same(4), pal.surface_2);
+            ui.painter().rect_stroke(box_rect, CornerRadius::same(4), Stroke::new(1.2_f32, stroke_col), egui::StrokeKind::Inside);
+        }
+        if can_toggle {
+            hand_cursor(ui, &tresp);
+            let tip = t(if shown { "Hide from the activity bar" } else { "Show on the activity bar" });
+            let tresp = tresp.on_hover_text(tip);
+            if tresp.clicked() {
+                toggle = Some(view);
+            }
+        } else {
+            let _ = tresp.on_hover_text(t("At least one icon must stay visible."));
+        }
+        // Leading view icon + label.
+        icons::draw(
+            ui.painter(),
+            Rect::from_center_size(pos2(row_rect.left() + 40.0, cy), vec2(17.0, 17.0)),
+            view_icon(view),
+            if shown { pal.text } else { pal.muted },
+        );
+        let label_col = if shown { pal.text } else { pal.muted };
+        let label = t(view.label_key());
+        let label_gal = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(12.5), label_col);
+        let label_x = row_rect.left() + 56.0;
+        ui.painter().galley(pos2(label_x, cy - label_gal.size().y / 2.0), label_gal.clone(), label_col);
+        if view == LeftView::Team && team_in_tab {
+            ui.painter().text(
+                pos2(label_x + label_gal.size().x + 8.0, cy),
+                Align2::LEFT_CENTER,
+                t("shown in the Agents view"),
+                FontId::proportional(10.5),
+                pal.muted,
+            );
+        }
+        // ↑ / ↓ order buttons at the right edge.
+        let down_rect = Rect::from_center_size(pos2(row_rect.right() - 13.0, cy), vec2(22.0, 22.0));
+        let up_rect = Rect::from_center_size(pos2(row_rect.right() - 37.0, cy), vec2(22.0, 22.0));
+        app.rail_dialog_down_rects.push((view, down_rect));
+        app.rail_dialog_up_rects.push((view, up_rect));
+        let can_up = i > 0;
+        let can_down = i + 1 < order.len();
+        let up_label = format!("{} {}", t("Move up"), t(view.label_key()));
+        if rail_arrow_button(ui, pal, up_rect, ("rail-dlg-up", view.key()), std::f32::consts::PI, can_up, &up_label) {
+            move_up = Some(view);
+        }
+        let down_label = format!("{} {}", t("Move down"), t(view.label_key()));
+        if rail_arrow_button(ui, pal, down_rect, ("rail-dlg-down", view.key()), 0.0, can_down, &down_label) {
+            move_down = Some(view);
+        }
+    }
+    if let Some(view) = toggle {
+        let hide = !app.rail_view_hidden(view);
+        app.set_rail_hidden(view, hide, ctx);
+    }
+    if let Some(view) = move_up {
+        app.move_rail_order_entry(view, true, ctx);
+    }
+    if let Some(view) = move_down {
+        app.move_rail_order_entry(view, false, ctx);
+    }
+}
+
+/// Small square chevron button (`Icon::ChevronDown` rotated by `angle`) for the dialog's
+/// move-up / move-down controls. Returns true when an enabled button was clicked.
+fn rail_arrow_button(ui: &mut Ui, pal: &Palette, rect: Rect, id: impl std::hash::Hash, angle: f32, enabled: bool, label: &str) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(rect, ui.id().with(id), sense);
+    crate::ui::accessible_button(&resp, label.to_string());
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), pal.selected);
+    }
+    let col = if !enabled {
+        pal.border
+    } else if resp.hovered() {
+        pal.text
+    } else {
+        pal.text_2
+    };
+    icons::draw_rotated(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, col, angle);
+    let clicked = enabled && resp.clicked();
+    if enabled {
+        hand_cursor(ui, &resp);
+        let _ = resp.on_hover_text(label);
+    }
+    clicked
 }
 
 fn refresh_current_view(app: &mut NativeApp, ctx: &egui::Context) {

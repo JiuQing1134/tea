@@ -315,6 +315,10 @@ impl Tool for SubagentTool {
             compaction_summary_max_tokens: 2048,
             team_enabled: false,
             team_home: None,
+            // Sub-agents always run in native tool mode; PTC programs remain a
+            // top-level session feature.
+            ptc: false,
+            ptc_limits: tea_ptc::PtcLimits::default(),
         };
         if let Some(emit) = &ctx.events {
             emit(

@@ -6,7 +6,7 @@
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder};
 use serde_json::{json, Value};
 
-use crate::app::{ComposerMode, NativeApp, ProfileDraft, ProfileView, PromptDraft, SettingsPage};
+use crate::app::{ActivityTab, ComposerMode, Dialog, NativeApp, ProfileDraft, ProfileView, PromptDraft, SettingsPage};
 use crate::i18n::{self, t, tv, Lang};
 use crate::icons::{self, Icon};
 use crate::theme::{Palette, ThemeId};
@@ -849,6 +849,29 @@ fn appearance(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         // so the layout change shows immediately.
         ctx.request_repaint();
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    // "Activity bar": entry point to the sidebar-icon customizer (show / hide icons, reorder
+    // them, reset). The same dialog opens from the rail's customize button and right-click
+    // menu; the icon order can also be changed by dragging icons directly on the rail.
+    let pal = app.theme.palette();
+    let collapsed_rail = app.settings.collapsed_sections.iter().any(|s| s == "Activity bar");
+    if section(pal, ui, "Activity bar", collapsed_rail, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(t("Choose which icons appear on the left activity bar, hide the ones you do not use, and drag icons to reorder them."))
+                    .size(11.5)
+                    .color(pal.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        let label = t("Customize sidebar icons");
+        if crate::ui::text_button(ui, pal, &label, Btn::Soft, true).clicked() {
+            app.open_dialog(ctx, Dialog::SidebarIcons, ActivityTab::Problems);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }) {
+        app.toggle_section("Activity bar");
     }
     let _ = icons::Icon::Info;
 }
@@ -1915,6 +1938,17 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     if section(pal, ui, "Plan", collapsed_5, |ui| {
         ui.checkbox(&mut app.settings.plan_first, RichText::new(t("Plan before acting (plan_first)")).size(12.0).color(pal.text));
         ui.checkbox(&mut app.settings.verify_gate, RichText::new(t("Verify on stop (verify_gate)")).size(12.0).color(pal.text));
+        let mut ptc = app.settings.ptc;
+        if ui.checkbox(&mut ptc, RichText::new(t("PTC mode — call tools only through run_code programs")).size(12.0).color(pal.text)).changed() {
+            app.set_ptc_mode(ptc);
+        }
+        ui.label(
+            RichText::new(t(
+                "The model writes short JavaScript/TypeScript programs that call the other tools through a generated SDK. Tool calls inside programs still follow permissions and approvals.",
+            ))
+            .size(11.0)
+            .color(pal.muted),
+        );
     }) {
         app.toggle_section("Plan");
     };

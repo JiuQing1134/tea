@@ -40,6 +40,10 @@ pub struct RpcStartOptions {
     pub no_verify: bool,
     #[serde(default)]
     pub no_plan: bool,
+    /// PTC (Programmatic Tool Calling) mode passed as `--ptc`: the model sees
+    /// only `run_code` plus a generated TypeScript SDK.
+    #[serde(default)]
+    pub ptc: bool,
     #[serde(default)]
     pub resume: Option<String>,
     /// Saved provider profile id (Settings → 模型与 API). When set, the host resolves the
@@ -129,6 +133,9 @@ pub fn build_rpc_args(opts: &RpcStartOptions) -> Result<Vec<String>, String> {
     }
     if opts.no_plan {
         args.push("--no-plan".into());
+    }
+    if opts.ptc {
+        args.push("--ptc".into());
     }
     if let Some(v) = clean_opt(&opts.resume) {
         args.push("--resume".into());
@@ -237,6 +244,7 @@ mod tests {
             reasoning_effort: None,
             no_verify: true,
             no_plan: true,
+            ptc: true,
             resume: Some("ses_abc".into()),
             profile_id: Some("prv_test".into()),
         };
@@ -257,10 +265,13 @@ mod tests {
                 "64000",
                 "--no-verify",
                 "--no-plan",
+                "--ptc",
                 "--resume",
                 "ses_abc"
             ]
         );
+        // PTC is off by default (no `--ptc` flag).
+        assert!(!build_rpc_args(&RpcStartOptions { cwd: "/w".into(), ..Default::default() }).unwrap().contains(&"--ptc".to_string()));
         let bad = RpcStartOptions { cwd: "   ".into(), ..Default::default() };
         assert!(build_rpc_args(&bad).is_err());
         let bad_mode = RpcStartOptions { cwd: "/w".into(), policy_mode: Some("yolo".into()), ..Default::default() };

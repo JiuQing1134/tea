@@ -962,6 +962,8 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         compaction_summary_max_tokens: 2048,
         team_enabled: true,
         team_home: None,
+        ptc: args.ptc,
+        ptc_limits: Default::default(),
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let runner = Arc::new(runner);

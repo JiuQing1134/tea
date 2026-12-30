@@ -140,6 +140,9 @@ pub struct UiSettings {
     pub policy_mode: String,
     pub plan_first: bool,
     pub verify_gate: bool,
+    /// PTC (Programmatic Tool Calling) mode: the model sees only `run_code`
+    /// plus a generated TypeScript SDK; its programs call the other tools.
+    pub ptc: bool,
     pub context_window: String,
     /// Reasoning effort for the main model: "" (provider default), "off", "minimal", "low",
     /// "medium", "high", "xhigh", "max", "ultra", "ultrahigh", or a custom safe token.
@@ -177,6 +180,13 @@ pub struct UiSettings {
     /// the activity rail and its own sidebar view) or `"agents_tab"` (a "Team" tab inside
     /// the Agents view). Unknown values normalize to `"activity_bar"`.
     pub team_view_placement: String,
+    /// Left activity-rail icon order as view keys (default: empty = built-in order). The
+    /// list is canonicalized on load: unknown / duplicate keys are dropped and missing
+    /// views are appended in the built-in order, so it always names all nine views once.
+    pub rail_order: Vec<String>,
+    /// Left activity-rail view keys hidden from the rail (at least one view always stays
+    /// visible). Empty by default.
+    pub rail_hidden: Vec<String>,
     /// Titles of settings cards collapsed by the user (remembered on this device).
     pub collapsed_sections: Vec<String>,
     /// Legacy flag for the removed collapsible bottom chat-history mini pane (ignored).
@@ -205,6 +215,7 @@ impl Default for UiSettings {
             policy_mode: "workspace-write".into(),
             plan_first: true,
             verify_gate: true,
+            ptc: false,
             context_window: String::new(),
             reasoning_effort: String::new(),
             step_timeout_secs: 300,
@@ -218,6 +229,8 @@ impl Default for UiSettings {
             layout_version: 3,
             file_open_mode: "split".into(),
             team_view_placement: TEAM_PLACEMENT_ACTIVITY_BAR.into(),
+            rail_order: Vec::new(),
+            rail_hidden: Vec::new(),
             collapsed_sections: Vec::new(),
             sessions_collapsed: false,
             debug_program: String::new(),
@@ -269,6 +282,12 @@ impl UiSettings {
         }
         self.file_open_mode = normalize_file_open_mode(&self.file_open_mode);
         self.team_view_placement = normalize_team_view_placement(&self.team_view_placement);
+        // An empty `rail_order` means "built-in order" and stays empty; a customized order is
+        // canonicalized so it always names all nine views exactly once.
+        if !self.rail_order.is_empty() {
+            self.rail_order = crate::app::normalize_rail_order(&self.rail_order).into_iter().map(|v| v.key().to_string()).collect();
+        }
+        self.rail_hidden = crate::app::normalize_rail_hidden(&self.rail_hidden).into_iter().map(|v| v.key().to_string()).collect();
         self.reasoning_effort = tea_config::normalize_reasoning_effort(&self.reasoning_effort).ok().flatten().unwrap_or_default();
         // The desktop app no longer ships the local mock provider: old configs that
         // still point at `mock` become "unconfigured" and show the configure hint.

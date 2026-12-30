@@ -1306,6 +1306,18 @@ impl ChatState {
                     self.session_id = Some(sid.to_string());
                 }
             }
+            // PTC nested tool calls: surface denials/failures as a notice so a
+            // blocked sub-call is visible in the timeline (successful sub-calls
+            // stay in the Events tab; the outer run_code card shows the result).
+            "ptc/dispatch" => {
+                let status = d.get("result").and_then(|r| r.get("status")).and_then(|v| v.as_str()).unwrap_or("unknown");
+                if status != "ok" {
+                    let tool = get("tool");
+                    let call_id = get("call_id");
+                    let detail = format!("tools.{tool} · {call_id} · {status}");
+                    self.push_notice(seq, if status == "denied" { NoticeLevel::Warn } else { NoticeLevel::Error }, "PTC sub-call failed", detail);
+                }
+            }
             _ => {}
         }
     }

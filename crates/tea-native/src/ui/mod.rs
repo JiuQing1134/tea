@@ -1109,7 +1109,14 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             crate::ui::help::close(ctx);
         } else if app.settings_open {
             app.settings_open = false;
-        } else if app.model_popup || app.ws_popup || app.ctx_popup || app.subagent_popup || app.policy_popup || app.session_menu.is_some() {
+        } else if app.model_popup
+            || app.ws_popup
+            || app.ctx_popup
+            || app.subagent_popup
+            || app.policy_popup
+            || app.session_menu.is_some()
+            || app.rail_menu.is_some()
+        {
             // Close any open composer popover first.
             app.model_popup = false;
             app.ws_popup = false;
@@ -1117,6 +1124,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             app.subagent_popup = false;
             app.policy_popup = false;
             app.session_menu = None;
+            app.rail_menu = None;
         } else if !modal_open && app.state.is_busy() && !app.connecting {
             // Esc stops the running turn; anything queued is sent when it ends.
             app.cancel_turn();

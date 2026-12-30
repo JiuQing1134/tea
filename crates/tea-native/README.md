@@ -30,7 +30,7 @@ Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL
 | `src/ui/titlebar.rs` | 自绘标题栏：无框手写体 Tea 品牌艺术字（20pt 墨迹高，约 59pt 宽）、`File / Edit / Run / Help` 菜单与窄窗 `…` 溢出、内嵌全局搜索框、主侧栏开关、窗口控制按钮、拖拽 / 双击最大化；自绘按钮发布 AccessKit 名称 |
 | `src/ui/menu.rs` | 标题栏菜单动作：新建对话/工作区、设置、编辑、构建/运行/测试、外部终端、Debug 窗口、Problems、Events & Output；按上下文禁用不可执行动作 |
 | `src/ui/title_search.rs` | 标题栏搜索结果下拉；`Ctrl+P` 仅文件、`Ctrl+Shift+O` 仅符号、`Ctrl+Shift+F` 仅内容，按钮进入 All；键盘导航、打开与空态 |
-| `src/ui/sidebar.rs` | 左侧 **活动栏**（46px 常驻竖条：Skills / Plugins / Files / Source Control / Items / Memory，底部设置齿轮；当前视图高亮；点击当前图标折叠侧边栏）+ **侧边栏**（当前视图、Source Control diff、Items/Tasks、`.tea/MEMORY.md` 与底部对话历史 / `+` 新建对话） |
+| `src/ui/sidebar.rs` | 左侧 **活动栏**（46px 常驻竖条：默认 Skills / Plugins / Files / Source Control / Items / Memory / Chats / Agents / Team 九项，**可拖动图标排序、右键隐藏、底部滑杆按钮打开「自定义侧边栏图标」对话框（显示/隐藏勾选、↑↓ 排序、恢复默认，最后一个可见图标不可隐藏）**；底部设置齿轮；当前视图高亮；点击当前图标折叠侧边栏）+ **侧边栏**（当前视图、Source Control diff、Items/Tasks、`.tea/MEMORY.md` 与底部对话历史 / `+` 新建对话） |
 | `src/ui/debug.rs` | 独立 Debug（DAP）窗口：Program / Args / Adapter、启动 / 停止、传输控制、断点（条件编辑 / 添加 / 删除）、调用栈、Variables、Evaluate、Watch；输入框与按钮统一为 28px 高 |
 | `src/ui/chat.rs` | 顶栏、时间线、Markdown 助手回复（推理折叠在气泡内）、工具卡、回答用量脚注、Composer（左对齐输入、Enter 直接发送、权限/工作区/模型 chip、队列条、可拖拽输入区边界、按模型挡位的推理强度下拉、PasteTracker 图片粘贴）与底边弹层 |
 | `src/ui/markdown.rs` | 无 HTML/JS 执行的助手 Markdown：标题、段落、列表、引用、表格、行内代码、横向滚动且语法高亮的 fenced code；解析与安全文本单测 |
@@ -140,3 +140,12 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
   - 其他 `ui.spinner()`（Agents 的 `Loading conversation…`、Debug 状态、设置页刷新/拉取 ×3、标题栏搜索）属通用加载态，保持不变；Sources 的 `Working… (n)` 本来就是文字徽标，不是 spinner。
 - **i18n**：`i18n/remediation.json` 每个语言 +12 键（248 → 260）。
 - **测试**：`working.rs` 单测 4 项（圆点脉冲范围与左→右峰值顺序、短语轮换与偏移、短语唯一且短、`busy_elapsed` 锚定与重置）、`i18n::tests::every_working_phrase_is_translated`（6 份词典覆盖全部短语键且译文不同于英文源键）、无头 UI 测试 `working_indicator_paints_three_pulsing_dots_left_to_right`（仅按半径 < 2.8 px 过滤出 3 个圆、t=0 左点最亮→中点→右点、预热后 repaint 延迟 25–40 ms）与 `working_indicator_paints_in_agents_timeline_and_chat_busy_row`（真实 `ui::draw`：Agents 详情空闲无圆点 / Working 在 detail 内 3 个间距 6.8 px 的圆点；Chats 忙碌行 +3 圆点；仅推理流式气泡在 Reasoning 标题下方 +3 圆点）；`cargo test -p tea-native` **148 passed**；`cargo clippy -p tea-native --all-targets --no-deps -- -D warnings` 通过；rustfmt 检查通过。
+
+
+## 第四十八轮（2026-12-30）：活动栏图标自定义 — 拖拽排序 / 显示隐藏
+
+- `src/settings.rs`：`UiSettings` 新增 `rail_order` / `rail_hidden`（`#[serde(default)]`，旧配置兼容）；加载时规范化（去重、丢未知 key、补齐 9 视图、至少保留一个可见图标；空 `rail_order` = 默认顺序）。
+- `src/app.rs`：`LeftView::ALL` / `parse_key`、`normalize_rail_order` / `normalize_rail_hidden` / `rail_visible_views`、`RailMenuAction` / `RailMenu`、`Dialog::SidebarIcons`；`NativeApp::{rail_visible_views, rail_view_hidden, rail_can_hide, rail_customized, set_rail_hidden, move_rail_view, move_rail_order_entry, reset_rail_order}` 全部立即持久化；启动时被隐藏的 `left_view` 回退到首个可见视图。
+- `src/ui/sidebar.rs`：`draw_rail` 图标改为 `Sense::click_and_drag()`：拖拽时浮起图标跟随指针 + 插入线，松开落位并保存；右键图标/空白处打开 rail 菜单；底部新增 `Icon::Sliders` 自定义按钮；`draw_icons_dialog`（9 行开关 + ↑/↓ + 恢复默认，Team 在 `agents_tab` 放置下有说明）。
+- `src/ui/overlays.rs`：`draw_rail_menu`（Hide {name} / Reset sidebar icons / Customize sidebar icons，外部点击与 Esc 关闭）；`draw_dialog` 接入 `Dialog::SidebarIcons`；`src/ui/settings.rs` 外观页新增 Activity bar 入口卡片；`src/ui/mod.rs` Esc 关闭 rail 菜单。
+- i18n `remediation.json` 6 语言各 +12 键；新增无头测试 `rail_customization_drag_reorder_hide_show_and_persist`（拖拽排序/右键隐藏/对话框开关与排序/重置/最后一项保护/持久化与规范化）。`cargo test -p tea-native` **172 passed**；`cargo clippy -p tea-native --all-targets --offline --no-deps -- -D warnings` 通过；`cargo fmt -p tea-native -- --check` 通过。

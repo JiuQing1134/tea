@@ -31,6 +31,8 @@ pub struct ExecOpts {
     pub no_verify: bool,
     pub no_plan: bool,
     pub max_steps: Option<u32>,
+    /// PTC mode: the model sees only `run_code` + a generated SDK.
+    pub ptc: bool,
 }
 
 pub enum ItemAction {
@@ -243,6 +245,8 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         compaction_summary_max_tokens: 2048,
         team_enabled: true,
         team_home: None,
+        ptc: opts.ptc,
+        ptc_limits: Default::default(),
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let hooks = hook_specs(&eff);

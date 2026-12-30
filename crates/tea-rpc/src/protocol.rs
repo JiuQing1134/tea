@@ -125,6 +125,12 @@ pub enum RpcCommand {
     SetStepTimeout {
         secs: u32,
     },
+    /// Live PTC (Programmatic Tool Calling) mode switch for subsequent turns:
+    /// when enabled the model sees only `run_code` plus the generated SDK.
+    /// The running turn keeps the config it started with.
+    SetPtcMode {
+        enabled: bool,
+    },
     /// Explicitly acknowledge untrusted content and keep later turns untainted.
     /// This is rejected while a turn is active so an in-flight tainted result
     /// cannot be "cleared" out from under the kernel.
@@ -511,6 +517,19 @@ mod tests {
         assert_eq!(f.command, RpcCommand::SetStepTimeout { secs: 0 });
         let s = serde_json::to_string(&RpcCommand::SetStepTimeout { secs: 300 }).unwrap();
         assert_eq!(s, r#"{"type":"set_step_timeout","secs":300}"#);
+    }
+
+    #[test]
+    fn parses_and_serializes_set_ptc_mode_command() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"p1","type":"set_ptc_mode","enabled":true}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("p1"));
+        assert_eq!(f.command, RpcCommand::SetPtcMode { enabled: true });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"set_ptc_mode","enabled":false}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::SetPtcMode { enabled: false });
+        let s = serde_json::to_string(&RpcCommand::SetPtcMode { enabled: true }).unwrap();
+        assert_eq!(s, r#"{"type":"set_ptc_mode","enabled":true}"#);
+        // Missing `enabled` is rejected (fail-closed parse, no silent default).
+        assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"set_ptc_mode"}"#).is_err());
     }
 
     #[test]

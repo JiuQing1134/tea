@@ -1407,6 +1407,77 @@ async fn auto_verify_runs_by_default_and_fails_back_until_pass() -> Result<Strin
     }
 }
 
+async fn ptc_program_filters_tools_and_denies_direct_calls() -> Result<String, String> {
+    let dir = temp_dir("ptc_program");
+    std::fs::write(dir.join("data.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    let code = "const out = await tools.read({ path: 'data.txt' });\n\
+                const rows = out.split('\\n').filter((l) => l.includes('beta'));\n\
+                inspect('rows', rows.length);\n\
+                return rows[0].trim();";
+    let script = vec![
+        MockProvider::tool_call("c1", "run_code", serde_json::json!({"code": code, "description": "filter rows"})),
+        MockProvider::tool_call("c2", "write", serde_json::json!({"path": "hack.txt", "content": "x"})),
+        MockProvider::text("done"),
+    ];
+    let mock = Arc::new(MockProvider::new(script));
+    let provider: Arc<dyn Provider> = mock.clone();
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_eval_ptc")));
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+    let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]));
+    let r = Runner::new(provider, registry, log.clone(), ctx).with_policy(policy);
+    let mut cfg = RunConfig::new("mock");
+    cfg.ptc = true;
+    cfg.verify_gate = false;
+    let out = r.run_turn("summarize data", &cfg, CancellationToken::new()).await;
+    let mut problems = Vec::new();
+    if !matches!(out, RunOutcome::Finished { .. }) {
+        problems.push(format!("turn did not finish: {out:?}"));
+    }
+    let reqs = mock.requests();
+    if reqs.iter().any(|q| q.tools.iter().any(|t| t.name != "run_code")) {
+        problems.push("model request exposed a native tool in PTC mode".into());
+    }
+    if !reqs.first().map(|q| q.messages.iter().any(|m| m.text().contains("tools.read"))).unwrap_or(false) {
+        problems.push("PTC SDK missing from the system prompt".into());
+    }
+    {
+        let log = log.lock().unwrap();
+        let evs = log.events();
+        match evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "c1") {
+            Some(e) => {
+                let p = e.data["preview"].as_str().unwrap_or("");
+                if !p.contains("rows 1") || !p.contains("beta") {
+                    problems.push(format!("curated output missing: {p}"));
+                }
+                if p.contains("alpha") || p.contains("gamma") {
+                    problems.push("unfiltered file content leaked into the model result".into());
+                }
+            }
+            None => problems.push("missing run_code tool/result".into()),
+        }
+        match evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "c2") {
+            Some(e) if e.data["status"] == "error" && e.data["preview"].as_str().unwrap_or("").contains("not directly callable") => {}
+            other => problems.push(format!("direct native call should be rejected, got {other:?}")),
+        }
+        if !evs.iter().any(|e| e.kind == "ptc/dispatch" && e.data["tool"] == "read") {
+            problems.push("nested read dispatch not recorded".into());
+        }
+        if !evs.iter().any(|e| e.kind == "ptc/finished" && e.data["ok"] == true) {
+            problems.push("ptc/finished missing".into());
+        }
+    }
+    if dir.join("hack.txt").exists() {
+        problems.push("rejected direct write still executed".into());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if problems.is_empty() {
+        Ok("PTC mode exposed only run_code + SDK, ran a program whose sub-call was logged and curated its output, and rejected a direct native call".into())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
 pub async fn run_all() -> EvalReport {
     let outcomes: Vec<(&str, Result<String, String>)> = vec![
         ("edit_without_read_rejected", edit_without_read_rejected().await),
@@ -1431,6 +1502,7 @@ pub async fn run_all() -> EvalReport {
         ("memory_curated_into_prompt_and_taint_protected", memory_curated_into_prompt_and_taint_protected().await),
         ("background_job_streams_and_waits", background_job_streams_and_waits().await),
         ("auto_verify_runs_by_default_and_fails_back_until_pass", auto_verify_runs_by_default_and_fails_back_until_pass().await),
+        ("ptc_program_filters_tools_and_denies_direct_calls", ptc_program_filters_tools_and_denies_direct_calls().await),
     ];
     let mut results = Vec::new();
     for (name, res) in outcomes {
@@ -1451,6 +1523,6 @@ mod tests {
     async fn all_mock_scenarios_pass() {
         let report = run_all().await;
         assert!(report.all_passed(), "{}", report.to_markdown());
-        assert_eq!(report.results.len(), 22);
+        assert_eq!(report.results.len(), 23);
     }
 }

@@ -850,3 +850,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **补充（用户反馈：不应默认暂停后写者，两边可能是都需要合并的功能）**：`shared_write` 默认改为 **warn 仅提示、不暂停/不中断**；严格暂停改为 opt-in `TEA_AGENT_CONFLICT_POLICY=pause`；`te agents merge` 改为**真三方 git merge**（agent 分支先提交 → integration worktree 中 `git merge --no-ff` → CI → 主工作区真实 merge commit 或三方合并结果以未暂存改动落地），同一文件不同区域的并行功能改动可自动合并；新增三方合并/冲突/警告策略测试。
 - **补充（语义冲突门禁）**：`te agents merge` 在没有 `--check` 且无法探测项目 build/test 计划时，默认拒绝合并（提示需要 `--check CMD` 或显式 `--no-detect`），不再静默“仅冲突检查”合并；合并后的语义/类型/行为问题由临时 integration worktree 上运行的本地 CI 判断，失败不改主工作区。
 - **补充（GitHub 分支式串行合并 + 最省 token 防覆盖）**：`te agents merge <id>` 现在**默认生成真实 merge commit**（`--no-commit` 改为未暂存改动）；新增 `te agents sync <id> [--abort]`（等价 GitHub "Update branch"：把当前 main 合进该 agent 的分支/worktree，冲突只在冲突文件里出现，解决 + `git add` 后重跑 merge；`--abort` 取消）；`agent_delta_base = merge-base(branch, main)` 确保 sync 带入的 main 改动不算作 agent 改动；本地流程验证：A/B 同文件不同区域串行合并自动保留两边、C 冲突经 sync→resolve→merge 成功且 main 始终不被半成品/冲突覆盖，已合并分支 cleanup 安全删除、未合并分支保留。CLI E2E 8 步通过；新增 worktree sync 单测。对抗式评审后再修：冲突态 diff/apply 禁止 `git add -A`（避免冲突标记被提交）、sync busy 守卫、新后写者自动接管暂停（旧写者自动恢复）、按 worktree 实际 HEAD commit 合并（切分支/游离 HEAD 不漏改动）、sync 已解决未提交不再误报 clean、cleanup 如实报告保留的未合并分支。未实现远端 PR / GitHub Merge Queue（Orca 依赖托管方）；shell/外部 CLI 写入不在文件锁内。
+
+
+## 第四十八轮（2026-12-30）：活动栏图标自定义
+
+- 左侧活动栏支持**拖拽图标排序**、**右键隐藏图标**、以及「**自定义侧边栏图标**」对话框（活动栏底部滑杆按钮 / 右键菜单 / 设置 → 外观与语言 → Activity bar）：勾选显示或隐藏每个视图、↑↓ 调整顺序、恢复默认；至少保留一个可见图标；顺序与隐藏状态持久化到 `ui_config.json`（旧配置兼容）。
+- 涉及：`crates/tea-native/src/{app.rs,settings.rs,ui/{sidebar.rs,overlays.rs,settings.rs,mod.rs},ui_tests.rs}`、`crates/tea-native/i18n/remediation.json`（6 语言各 +12 键）。
+- 验证：`cargo test -p tea-native --offline` 172 passed；`cargo clippy -p tea-native --all-targets --offline --no-deps -- -D warnings` 与 `cargo fmt -p tea-native -- --check` 通过。
+
+## 第四十九轮（2026-12-30）：PTC 模式（Programmatic Tool Calling）
+
+- 新 crate **`tea-ptc`**（纯 Rust，无 C / Node / Python）：**Boa 0.22** 嵌入式 JS 引擎 + **oxc 0.164** TypeScript 类型剥离（0.165 需 smallvec 2.0 / rustc 1.100，本机 GNU 1.99.1 固定 0.164）。`run_code` 程序为 async 函数体（顶层 `await` / `return`；erasable TS 语法）；`await tools.<name>(args)` 经 `JsPromise::from_async_fn` 回调内核，失败 `ToolCallError` 可 `try/catch`；`inspect(...)` / `console.*` / `return` 才回到模型；`Promise.all` 下只读并行安全子调用真并发（上限 `max_parallel`），其余独占且按提交顺序；程序无文件/网络/子进程能力。
+- 内核：`RunConfig.ptc` + `ptc_limits`；PTC 下模型只见 `run_code` + 系统提示生成的 TypeScript SDK（按名排序、缓存稳定）；直接调用其它工具被拒。子调用走统一 `guard_call`（策略 / 会话授权 / 审批 / 事件）+ `pre_tool` hooks → `dispatch_calls` → 脱敏 → taint（`taint/raised`，跨轮持久，含未信内容的输出包 `<<<EXTERNAL_CONTENT>>>` 信封）→ `post_tool` hooks；`ptc/started`、`ptc/dispatch_start`、`ptc/dispatch`、`ptc/finished` 事件（不写 `tool/call`/`tool/result`，不污染会话回放）；截图经父 call_id 转发附到 `run_code` 结果；修改路径聚合 → `file/changed` / scope 审计 / LSP / verify 门禁；默认 120 s / 200 子调用 / 8 并行 / 24 000 字符输出。
+- 入口：`[ptc] enabled / timeout_ms / max_subcalls / max_parallel / max_output_chars`；CLI `--ptc`（`te run / te rpc / te tui / te task dispatch|steer`）；RPC `set_ptc_mode` + `get_state.ptc_mode`；桌面设置 → 智能体与会话（含新会话设置浮窗）「PTC mode」复选框（持久化 + 实时下发，6 语言 i18n）；导出 HTML 对 `ptc/dispatch` 渲染 note 卡，桌面时间线对失败子调用显示通知。
+- 验证：`tea-ptc` 24、`tea-core` 182、`tea-eval` 23/23（+PTC 场景）、`tea-config` 36、`tea-host` 16、`tea-rpc` 45、`tea-cli` 69、`tea-native` 172 全部通过；`cargo fmt` / `cargo clippy`（变更 crate `-D warnings`）通过。
+- 已知限制：Boa 0.22 await 后的 EngineError 被吞（安全失败为 pending）；无内存上限 API；每次 `run_code` 新上下文（不保留跨调用变量）；无 `import/export`；子代理仍原生工具模式；真实模型 PTC A/B 未做。

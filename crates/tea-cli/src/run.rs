@@ -386,6 +386,8 @@ pub struct RunArgs {
     pub no_verify: bool,
     pub no_plan: bool,
     pub compact_llm: bool,
+    /// PTC mode: the model sees only `run_code` + a generated SDK.
+    pub ptc: bool,
     /// Raw `--reasoning-effort` flag: default|auto (provider default), off|none,
     /// minimal|low|medium|high|xhigh|max|ultra|ultrahigh, or any custom safe
     /// level token (lowercase letters/digits/`-`/`_`, ≤32 chars).
@@ -487,6 +489,25 @@ pub(crate) fn apply_effective_settings(run_cfg: &mut RunConfig, eff: &tea_config
         run_cfg.compaction_summary_max_tokens = v.clamp(256, 16384);
     }
     run_cfg.team_enabled = eff.config.team.enabled;
+    // PTC mode: a CLI `--ptc` flag set by the caller stays on (`|=`); config
+    // can only turn it on too. Limits apply whenever configured and are
+    // normalized into safe ranges (1 s..=600 s, …).
+    if eff.config.ptc.enabled == Some(true) {
+        run_cfg.ptc = true;
+    }
+    if let Some(v) = eff.config.ptc.timeout_ms {
+        run_cfg.ptc_limits.timeout_ms = v;
+    }
+    if let Some(v) = eff.config.ptc.max_subcalls {
+        run_cfg.ptc_limits.max_subcalls = v.max(1) as usize;
+    }
+    if let Some(v) = eff.config.ptc.max_parallel {
+        run_cfg.ptc_limits.max_parallel = v.max(1) as usize;
+    }
+    if let Some(v) = eff.config.ptc.max_output_chars {
+        run_cfg.ptc_limits.max_output_chars = v.max(1) as usize;
+    }
+    run_cfg.ptc_limits = run_cfg.ptc_limits.clone().normalized();
 }
 
 /// First non-empty line of `text`, trimmed and capped at 120 chars, used as a
@@ -704,6 +725,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         compaction_summary_max_tokens: 2048,
         team_enabled: true,
         team_home: None,
+        ptc: args.ptc,
+        ptc_limits: Default::default(),
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let outcome = match history {
@@ -752,6 +775,8 @@ pub struct RpcArgs {
     pub step_timeout: Option<u32>,
     /// Reasoning effort: off|low|medium|high|default|auto.
     pub reasoning_effort: Option<String>,
+    /// PTC mode: the model sees only `run_code` + a generated SDK.
+    pub ptc: bool,
 }
 
 pub(crate) fn parse_policy_mode(mode: Option<&str>) -> anyhow::Result<tea_policy::PolicyMode> {
@@ -838,6 +863,7 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     run_cfg.scope_allow = eff.config.scope_allow.clone();
     run_cfg.role_models = role_models(&eff);
     run_cfg.compaction_llm = eff.config.compaction_llm.unwrap_or(false);
+    run_cfg.ptc = args.ptc;
     // Apply `[compaction]` + `[team]` from config (clamped in the helper).
     // `team_home` stays rooted at this config dir so tests/embedded hosts stay
     // isolated from the user's real `~/.tea`.
@@ -1420,6 +1446,8 @@ pub struct TuiArgs {
     pub no_verify: bool,
     pub no_plan: bool,
     pub compact_llm: bool,
+    /// PTC mode: the model sees only `run_code` + a generated SDK.
+    pub ptc: bool,
     pub cwd: Option<PathBuf>,
     pub resume: Option<String>,
 }
@@ -1589,6 +1617,8 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         compaction_summary_max_tokens: 2048,
         team_enabled: true,
         team_home: None,
+        ptc: args.ptc,
+        ptc_limits: Default::default(),
     };
     apply_effective_settings(&mut run_cfg, &eff);
     println!("Tea TUI · provider {} · model {} · policy {:?}", cfg.provider, cfg.model, policy_mode);
@@ -2868,6 +2898,59 @@ mod tests {
         assert_eq!(run_cfg.compaction_threshold_ratio, 0.75);
         assert_eq!(run_cfg.compaction_headroom_tokens, 8192);
         assert_eq!(run_cfg.compaction_summary_max_tokens, 1024);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_effective_settings_applies_ptc_config_and_clamps_limits() {
+        let root = std::env::temp_dir().join(format!("tea_cli_apply_ptc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        // No [ptc]: PTC off, default limits untouched.
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let mut run_cfg = RunConfig::new("m");
+        apply_effective_settings(&mut run_cfg, &eff);
+        assert!(!run_cfg.ptc, "PTC defaults to off");
+        assert_eq!(run_cfg.ptc_limits.timeout_ms, 120_000);
+        assert_eq!(run_cfg.ptc_limits.max_subcalls, 200);
+        assert_eq!(run_cfg.ptc_limits.max_parallel, 8);
+        assert_eq!(run_cfg.ptc_limits.max_output_chars, 24_000);
+
+        // Out-of-range limits are clamped into safe ranges; enabled = true turns it on.
+        std::fs::write(
+            cfg.join("tea_config.toml"),
+            "[ptc]\nenabled = true\ntimeout_ms = 500\nmax_subcalls = 0\nmax_parallel = 1000\nmax_output_chars = 99999999\n",
+        )
+        .unwrap();
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let mut run_cfg = RunConfig::new("m");
+        apply_effective_settings(&mut run_cfg, &eff);
+        assert!(run_cfg.ptc);
+        assert_eq!(run_cfg.ptc_limits.timeout_ms, 1_000, "timeout clamps to >= 1s");
+        assert_eq!(run_cfg.ptc_limits.max_subcalls, 1);
+        assert_eq!(run_cfg.ptc_limits.max_parallel, 64);
+        assert_eq!(run_cfg.ptc_limits.max_output_chars, 1_000_000);
+
+        // In-range values pass through; a CLI --ptc (pre-set on run_cfg) wins
+        // even when the config disables PTC.
+        std::fs::write(
+            cfg.join("tea_config.toml"),
+            "[ptc]\nenabled = false\ntimeout_ms = 60000\nmax_subcalls = 40\nmax_parallel = 4\nmax_output_chars = 8000\n",
+        )
+        .unwrap();
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let mut run_cfg = RunConfig::new("m");
+        run_cfg.ptc = true; // simulates `--ptc` on the command line
+        apply_effective_settings(&mut run_cfg, &eff);
+        assert!(run_cfg.ptc, "CLI --ptc wins over config enabled = false");
+        assert_eq!(run_cfg.ptc_limits.timeout_ms, 60_000);
+        assert_eq!(run_cfg.ptc_limits.max_subcalls, 40);
+        assert_eq!(run_cfg.ptc_limits.max_parallel, 4);
+        assert_eq!(run_cfg.ptc_limits.max_output_chars, 8_000);
         let _ = std::fs::remove_dir_all(&root);
     }
 

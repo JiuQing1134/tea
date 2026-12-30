@@ -391,6 +391,33 @@ pub struct CompactionSettings {
     pub summary_max_tokens: Option<u64>,
 }
 
+/// PTC (Programmatic Tool Calling) mode (`[ptc]`). All fields are optional; an
+/// unset option keeps the kernel default (mode off, 120 s timeout, 200
+/// sub-calls per program, 8 overlapping read-only sub-calls, 24 000 output
+/// characters). The CLI clamps values before applying them to `RunConfig`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PtcSettings {
+    /// Enable PTC mode: the model sees only `run_code` plus a generated
+    /// TypeScript SDK (`RunConfig::ptc`).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Per-program wall-clock timeout in milliseconds (`RunConfig::ptc_limits.timeout_ms`;
+    /// clamped 1 000..=600 000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Maximum tool calls per program (clamped 1..=10 000).
+    #[serde(default)]
+    pub max_subcalls: Option<u32>,
+    /// Maximum read-only sub-calls that may overlap (clamped 1..=64).
+    #[serde(default)]
+    pub max_parallel: Option<u32>,
+    /// Maximum captured program output returned to the model, in characters
+    /// (clamped 256..=1 000 000).
+    #[serde(default)]
+    pub max_output_chars: Option<u32>,
+}
+
 /// Team board integration (`[team]`). Both switches default to `true`, which
 /// preserves the historical behavior when no `[team]` section is present.
 ///
@@ -480,6 +507,9 @@ pub struct FileConfig {
     /// Team board integration (`[team]`).
     #[serde(default)]
     pub team: TeamSettings,
+    /// PTC (Programmatic Tool Calling) mode settings (`[ptc]`).
+    #[serde(default)]
+    pub ptc: PtcSettings,
     /// Lifetime in days for persisted "always allow" grants created from now
     /// on (`None` = never expire). Existing grants keep their `expires_at`.
     #[serde(default)]
@@ -631,6 +661,21 @@ fn overlay(base: &mut FileConfig, top: &FileConfig, top_team_presence: TeamKeyPr
     }
     if top.compaction.summary_max_tokens.is_some() {
         base.compaction.summary_max_tokens = top.compaction.summary_max_tokens;
+    }
+    if top.ptc.enabled.is_some() {
+        base.ptc.enabled = top.ptc.enabled;
+    }
+    if top.ptc.timeout_ms.is_some() {
+        base.ptc.timeout_ms = top.ptc.timeout_ms;
+    }
+    if top.ptc.max_subcalls.is_some() {
+        base.ptc.max_subcalls = top.ptc.max_subcalls;
+    }
+    if top.ptc.max_parallel.is_some() {
+        base.ptc.max_parallel = top.ptc.max_parallel;
+    }
+    if top.ptc.max_output_chars.is_some() {
+        base.ptc.max_output_chars = top.ptc.max_output_chars;
     }
     if top_team_presence.enabled {
         base.team.enabled = top.team.enabled;
@@ -2507,6 +2552,55 @@ mod tests {
         let eff = load_effective_in(&ws, &cfg_dir);
         assert!(eff.config.team.enabled, "explicit project enabled = true wins over user false");
         assert!(!eff.config.team.auto_nudge, "project omits auto_nudge → user false kept");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ptc_settings_default_roundtrip_and_overlay() {
+        // Missing [ptc] → all options unset (kernel defaults apply: mode off).
+        let bare: FileConfig = toml::from_str("model = \"m\"\n").unwrap();
+        assert_eq!(bare.ptc, PtcSettings::default());
+        assert_eq!(bare.ptc.enabled, None);
+        assert_eq!(bare.ptc.timeout_ms, None);
+
+        // Explicit values parse; serde roundtrip preserves them.
+        let explicit: FileConfig =
+            toml::from_str("[ptc]\nenabled = true\ntimeout_ms = 60000\nmax_subcalls = 50\nmax_parallel = 4\nmax_output_chars = 8000\n").unwrap();
+        assert_eq!(explicit.ptc.enabled, Some(true));
+        assert_eq!(explicit.ptc.timeout_ms, Some(60_000));
+        assert_eq!(explicit.ptc.max_subcalls, Some(50));
+        assert_eq!(explicit.ptc.max_parallel, Some(4));
+        assert_eq!(explicit.ptc.max_output_chars, Some(8000));
+        let back: FileConfig = toml::from_str(&toml::to_string_pretty(&explicit).unwrap()).unwrap();
+        assert_eq!(back, explicit);
+
+        // Unknown keys inside [ptc] are rejected (same strictness as the other tables).
+        assert!(toml::from_str::<FileConfig>("[ptc]\nruntime = \"node\"\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[ptc]\nenabeld = true\n").is_err());
+
+        // Layer merge: user then trusted project; unset project keys keep user values.
+        let root = tmp("ptc_overlay");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(user_config_path(&cfg_dir), "[ptc]\nenabled = true\ntimeout_ms = 45000\nmax_subcalls = 80\n").unwrap();
+        std::fs::write(project_config_path(&ws), "[ptc]\nmax_parallel = 3\ntimeout_ms = 20000\n").unwrap();
+
+        // Untrusted: project layer ignored entirely.
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(!eff.project_config_loaded);
+        assert_eq!(eff.config.ptc.enabled, Some(true));
+        assert_eq!(eff.config.ptc.timeout_ms, Some(45_000));
+        assert_eq!(eff.config.ptc.max_parallel, None);
+
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.project_config_loaded);
+        assert_eq!(eff.config.ptc.enabled, Some(true), "project omits enabled → user true kept");
+        assert_eq!(eff.config.ptc.timeout_ms, Some(20_000), "project timeout overrides user");
+        assert_eq!(eff.config.ptc.max_subcalls, Some(80), "project omits max_subcalls → user value kept");
+        assert_eq!(eff.config.ptc.max_parallel, Some(3), "project fills unset max_parallel");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

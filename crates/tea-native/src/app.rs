@@ -45,6 +45,20 @@ pub enum LeftView {
 }
 
 impl LeftView {
+    /// Every left-sidebar view in the built-in activity-rail order (also the default order
+    /// of the customizable rail).
+    pub const ALL: [LeftView; 9] = [
+        LeftView::Skills,
+        LeftView::Plugins,
+        LeftView::Files,
+        LeftView::SourceControl,
+        LeftView::Items,
+        LeftView::Memory,
+        LeftView::Chats,
+        LeftView::Agents,
+        LeftView::Team,
+    ];
+
     pub fn key(self) -> &'static str {
         match self {
             LeftView::Skills => "skills",
@@ -58,20 +72,25 @@ impl LeftView {
             LeftView::Team => "team",
         }
     }
-    /// Parse a persisted view key. The old `"changes"` value (round ≤ 30) maps to the
-    /// renamed Source Control view; unknown values fall back to Skills.
-    pub fn from_key(s: &str) -> LeftView {
+    /// Parse a persisted view key; `None` for unknown keys. The old `"changes"` value
+    /// (round ≤ 30) maps to the renamed Source Control view.
+    pub fn parse_key(s: &str) -> Option<LeftView> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "plugins" => LeftView::Plugins,
-            "files" => LeftView::Files,
-            "changes" | "source_control" => LeftView::SourceControl,
-            "items" => LeftView::Items,
-            "memory" => LeftView::Memory,
-            "chats" => LeftView::Chats,
-            "agents" => LeftView::Agents,
-            "team" => LeftView::Team,
-            _ => LeftView::Skills,
+            "skills" => Some(LeftView::Skills),
+            "plugins" => Some(LeftView::Plugins),
+            "files" => Some(LeftView::Files),
+            "changes" | "source_control" => Some(LeftView::SourceControl),
+            "items" => Some(LeftView::Items),
+            "memory" => Some(LeftView::Memory),
+            "chats" => Some(LeftView::Chats),
+            "agents" => Some(LeftView::Agents),
+            "team" => Some(LeftView::Team),
+            _ => None,
         }
+    }
+    /// Parse a persisted view key; unknown values fall back to Skills.
+    pub fn from_key(s: &str) -> LeftView {
+        Self::parse_key(s).unwrap_or(LeftView::Skills)
     }
     pub fn label_key(self) -> &'static str {
         match self {
@@ -86,6 +105,77 @@ impl LeftView {
             LeftView::Team => "Team",
         }
     }
+}
+
+/// Canonical activity-rail order: keep the known keys in their persisted order (first
+/// occurrence wins, unknown keys dropped), then append every missing view in the built-in
+/// [`LeftView::ALL`] order so the stored order always names all nine views exactly once.
+pub fn normalize_rail_order(raw: &[String]) -> Vec<LeftView> {
+    let mut out: Vec<LeftView> = Vec::with_capacity(LeftView::ALL.len());
+    for s in raw {
+        if let Some(v) = LeftView::parse_key(s) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    for v in LeftView::ALL {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Canonical hidden-icon set: known keys only, deduplicated, and never all nine views
+/// (at least one rail icon always stays visible).
+pub fn normalize_rail_hidden(raw: &[String]) -> Vec<LeftView> {
+    let mut out: Vec<LeftView> = Vec::new();
+    for s in raw {
+        if let Some(v) = LeftView::parse_key(s) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    if out.len() >= LeftView::ALL.len() {
+        out.truncate(LeftView::ALL.len() - 1);
+    }
+    out
+}
+
+/// The views actually drawn on the activity rail, top to bottom: `order` minus the
+/// `hidden` views, with Team dropped while the Team board lives in the Agents view
+/// (`team_in_rail == false`). Never empty.
+pub fn rail_visible_views(order: &[LeftView], hidden: &[LeftView], team_in_rail: bool) -> Vec<LeftView> {
+    let visible: Vec<LeftView> = order.iter().copied().filter(|v| !hidden.contains(v) && (*v != LeftView::Team || team_in_rail)).collect();
+    if visible.is_empty() {
+        return LeftView::ALL.to_vec();
+    }
+    visible
+}
+
+/// Right-click menu entries on the activity rail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RailMenuAction {
+    /// Hide one view's icon from the rail.
+    Hide(LeftView),
+    /// Open the "Customize sidebar icons" dialog.
+    Customize,
+    /// Restore the built-in icon order and show all icons again.
+    Reset,
+}
+
+/// Open right-click menu on the activity rail (`view` = the right-clicked icon, or `None`
+/// when the empty rail strip was right-clicked).
+#[derive(Clone, Debug)]
+pub struct RailMenu {
+    pub view: Option<LeftView>,
+    pub x: f32,
+    pub y: f32,
+    /// egui time when the menu was opened; the overlay must not treat the click that
+    /// opened it as an outside-click that immediately dismisses it.
+    pub opened_at: f64,
 }
 
 /// Tabs of the Problems / Events / Output dialog.
@@ -106,6 +196,8 @@ pub enum Dialog {
     Problems,
     EventsOutput,
     Sources,
+    /// Customize the activity-rail icons: show/hide each view, reorder them, reset defaults.
+    SidebarIcons,
 }
 
 impl Dialog {
@@ -119,6 +211,7 @@ impl Dialog {
             // The Sources dialog is scoped (skills or plugins); `ui::sources::scope_title_key`
             // picks the actual title from `app.sources.scope`. This default is the skills title.
             Dialog::Sources => "Skill repositories",
+            Dialog::SidebarIcons => "Customize sidebar icons",
         }
     }
 }
@@ -951,6 +1044,11 @@ pub enum Pending {
     SetStepTimeout {
         secs: u32,
     },
+    /// Live PTC-mode switch (`set_ptc_mode`; applies to the next turn of the
+    /// running sidecar).
+    SetPtcMode {
+        enabled: bool,
+    },
     ClearTaint,
     ApprovalsList,
     ApprovalRevoke,
@@ -1164,6 +1262,25 @@ pub struct NativeApp {
     pub sessions: Vec<Value>,
     pub sessions_error: Option<String>,
     pub session_menu: Option<SessionMenu>,
+    // activity-rail customization (drag to reorder, show / hide icons)
+    /// Order of all left-sidebar views on the activity rail (hidden views keep their slot
+    /// so re-showing them restores their position).
+    pub rail_order: Vec<LeftView>,
+    /// Left views hidden from the activity rail.
+    pub rail_hidden: Vec<LeftView>,
+    /// View currently being dragged on the rail (drag-reorder in progress).
+    pub rail_drag: Option<LeftView>,
+    /// Open right-click menu on the activity rail.
+    pub rail_menu: Option<RailMenu>,
+    /// Screen rects recorded each frame for headless tests: the rail icons, the open rail
+    /// menu entries, the rail's "Customize" button, and the customize dialog's rows.
+    pub rail_icon_rects: Vec<(LeftView, egui::Rect)>,
+    pub rail_menu_hits: Vec<(RailMenuAction, egui::Rect)>,
+    pub rail_customize_btn_rect: Option<egui::Rect>,
+    pub rail_dialog_toggle_rects: Vec<(LeftView, egui::Rect)>,
+    pub rail_dialog_up_rects: Vec<(LeftView, egui::Rect)>,
+    pub rail_dialog_down_rects: Vec<(LeftView, egui::Rect)>,
+    pub rail_dialog_reset_rect: Option<egui::Rect>,
     pub branch_dialog: Option<BranchDraft>,
     /// Session id awaiting the destructive "Delete chat" confirmation dialog.
     pub delete_session_confirm: Option<String>,
@@ -1375,6 +1492,15 @@ impl NativeApp {
             left_view = LeftView::Agents;
             team_tab = true;
         }
+        // Activity-rail customization: canonicalize the persisted icon order / hidden set,
+        // and if the remembered view is hidden on the rail, fall back to the first visible icon.
+        let rail_order = normalize_rail_order(&settings.rail_order);
+        let rail_hidden = normalize_rail_hidden(&settings.rail_hidden);
+        let rail_visible = rail_visible_views(&rail_order, &rail_hidden, settings.team_view_placement != settings::TEAM_PLACEMENT_AGENTS_TAB);
+        if !rail_visible.contains(&left_view) {
+            left_view = rail_visible.first().copied().unwrap_or(LeftView::Skills);
+            team_tab = false;
+        }
         let mut app = Self {
             theme,
             theme_applied: Some(theme),
@@ -1430,6 +1556,17 @@ impl NativeApp {
             sessions: Vec::new(),
             sessions_error: None,
             session_menu: None,
+            rail_order,
+            rail_hidden,
+            rail_drag: None,
+            rail_menu: None,
+            rail_icon_rects: Vec::new(),
+            rail_menu_hits: Vec::new(),
+            rail_customize_btn_rect: None,
+            rail_dialog_toggle_rects: Vec::new(),
+            rail_dialog_up_rects: Vec::new(),
+            rail_dialog_down_rects: Vec::new(),
+            rail_dialog_reset_rect: None,
             branch_dialog: None,
             delete_session_confirm: None,
             composer_text: String::new(),
@@ -1660,6 +1797,8 @@ impl NativeApp {
         self.settings.sidebar_open = self.sidebar_open;
         self.settings.side_w = Some(self.side_w);
         self.settings.left_view = self.left_view.key().to_string();
+        self.settings.rail_order = self.rail_order.iter().map(|v| v.key().to_string()).collect();
+        self.settings.rail_hidden = self.rail_hidden.iter().map(|v| v.key().to_string()).collect();
         self.settings.theme = self.theme.id().to_string();
         self.settings.debug_program = self.debug_program.clone();
         self.settings.debug_args = self.debug_args.clone();
@@ -1667,6 +1806,111 @@ impl NativeApp {
         self.settings.debug_stop_on_entry = self.debug_stop_on_entry;
         self.settings.debug_bps = self.debug_bps.clone();
         let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    // ------------------------------------------------------------------ activity-rail customization
+
+    /// Views shown on the activity rail right now, in the user's order: hidden views are
+    /// skipped and Team is dropped while its board lives in the Agents view.
+    pub fn rail_visible_views(&self) -> Vec<LeftView> {
+        rail_visible_views(&self.rail_order, &self.rail_hidden, self.team_in_activity_bar())
+    }
+
+    pub fn rail_view_hidden(&self, view: LeftView) -> bool {
+        self.rail_hidden.contains(&view)
+    }
+
+    /// Can `view`'s icon be hidden? Hiding the last visible rail icon is never allowed.
+    pub fn rail_can_hide(&self, view: LeftView) -> bool {
+        let visible = self.rail_visible_views();
+        !visible.contains(&view) || visible.len() > 1
+    }
+
+    /// Whether the rail differs from the built-in order / visibility.
+    pub fn rail_customized(&self) -> bool {
+        self.rail_order != LeftView::ALL.to_vec() || !self.rail_hidden.is_empty()
+    }
+
+    /// Show or hide one view on the activity rail. Hiding the active view switches the
+    /// sidebar (and its loaded data) to the first remaining visible view; hiding the last
+    /// visible icon is refused. Persisted immediately.
+    pub fn set_rail_hidden(&mut self, view: LeftView, hidden: bool, ctx: &egui::Context) {
+        if hidden {
+            if self.rail_hidden.contains(&view) || !self.rail_can_hide(view) {
+                return;
+            }
+            self.rail_hidden.push(view);
+            if self.left_view == view {
+                if let Some(&next) = self.rail_visible_views().first() {
+                    let was_open = self.sidebar_open;
+                    crate::ui::sidebar::select_view(self, next, ctx);
+                    self.sidebar_open = was_open;
+                }
+            }
+            if self.rail_drag == Some(view) {
+                self.rail_drag = None;
+            }
+        } else if let Some(i) = self.rail_hidden.iter().position(|v| *v == view) {
+            self.rail_hidden.remove(i);
+        } else {
+            return;
+        }
+        self.save_settings();
+        ctx.request_repaint();
+    }
+
+    /// Move `view` to final position `target` in the visible rail order (0-based index
+    /// into the visible list as it will look afterwards). Hidden views keep their stored
+    /// slot relative to the visible anchors. Persisted immediately.
+    pub fn move_rail_view(&mut self, view: LeftView, target: usize) {
+        let visible = self.rail_visible_views();
+        let Some(from) = visible.iter().position(|v| *v == view) else { return };
+        let target = target.min(visible.len().saturating_sub(1));
+        if target == from {
+            return;
+        }
+        let mut remaining = visible.clone();
+        remaining.remove(from);
+        self.rail_order.retain(|v| *v != view);
+        if target < remaining.len() {
+            let anchor = remaining[target];
+            let pos = self.rail_order.iter().position(|v| *v == anchor).unwrap_or(self.rail_order.len());
+            self.rail_order.insert(pos, view);
+        } else if let Some(last) = remaining.last() {
+            let pos = self.rail_order.iter().position(|v| *v == *last).map(|i| i + 1).unwrap_or(self.rail_order.len());
+            let pos = pos.min(self.rail_order.len());
+            self.rail_order.insert(pos, view);
+        } else {
+            self.rail_order.push(view);
+        }
+        self.save_settings();
+    }
+
+    /// Move one entry one step up/down in the full stored rail order (drives the
+    /// customize dialog's ↑ / ↓ buttons, which list hidden views too).
+    pub fn move_rail_order_entry(&mut self, view: LeftView, up: bool, ctx: &egui::Context) {
+        let Some(i) = self.rail_order.iter().position(|v| *v == view) else { return };
+        let j = if up {
+            i.checked_sub(1)
+        } else if i + 1 < self.rail_order.len() {
+            Some(i + 1)
+        } else {
+            None
+        };
+        let Some(j) = j else { return };
+        self.rail_order.swap(i, j);
+        self.save_settings();
+        ctx.request_repaint();
+    }
+
+    /// Restore the built-in rail order and show every icon again.
+    pub fn reset_rail_order(&mut self, ctx: &egui::Context) {
+        self.rail_order = LeftView::ALL.to_vec();
+        self.rail_hidden.clear();
+        self.rail_drag = None;
+        self.rail_menu = None;
+        self.save_settings();
+        ctx.request_repaint();
     }
 
     pub fn set_theme(&mut self, id: ThemeId, ctx: &egui::Context) {
@@ -2760,6 +3004,7 @@ impl NativeApp {
             reasoning_effort: if self.settings.reasoning_effort.is_empty() { None } else { Some(self.settings.reasoning_effort.clone()) },
             no_verify: !self.settings.verify_gate,
             no_plan: !self.settings.plan_first,
+            ptc: self.settings.ptc,
             resume,
             profile_id: None,
         };
@@ -3632,6 +3877,19 @@ impl NativeApp {
         }
     }
 
+    /// Persist PTC mode as the new-session default and, when a session is
+    /// connected, switch it live for the next turn (`set_ptc_mode`).
+    pub fn set_ptc_mode(&mut self, enabled: bool) {
+        if self.settings.ptc == enabled {
+            return;
+        }
+        self.settings.ptc = enabled;
+        let _ = self.settings.save(&self.cfg_dir);
+        if self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(json!({"type": "set_ptc_mode", "enabled": enabled}), Pending::SetPtcMode { enabled });
+        }
+    }
+
     /// Policy mode actually enforced by the running sidecar (server state from
     /// `get_state` / the `set_policy_mode` response). Falls back to the saved
     /// setting when no session is connected.
@@ -4201,6 +4459,16 @@ impl NativeApp {
                 } else {
                     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
                     self.state.toast("error", tv("Step timeout change failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::SetPtcMode { enabled } => {
+                if ok {
+                    let confirmed = data.get("ptc_mode").and_then(|v| v.as_bool()).unwrap_or(enabled);
+                    self.settings.ptc = confirmed;
+                    let _ = self.settings.save(&self.cfg_dir);
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("PTC mode change failed: {error}", &[("error", err)]));
                 }
             }
             Pending::Approval { id, decision, feedback } => {

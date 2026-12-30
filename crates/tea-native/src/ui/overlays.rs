@@ -18,7 +18,7 @@
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{ActivityTab, BranchDraft, Dialog, NativeApp, PromptDraft};
+use crate::app::{ActivityTab, BranchDraft, Dialog, NativeApp, PromptDraft, RailMenuAction};
 use crate::i18n::{t, tv};
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
@@ -32,6 +32,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     }
     draw_toasts(app, ctx);
     draw_session_menu(app, ctx);
+    draw_rail_menu(app, ctx);
     draw_delete_session_confirm(app, ctx);
     draw_branch(app, ctx);
     draw_task_diff(app, ctx);
@@ -733,6 +734,87 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
     }
 }
 
+/// Right-click menu on the left activity rail: "Hide <view>" for a right-clicked icon,
+/// "Reset sidebar icons" once the rail is customized, and "Customize sidebar icons…" to
+/// open the full show/hide + order dialog. Closes on outside click (Escape is handled in
+/// `ui::handle_shortcuts`).
+fn draw_rail_menu(app: &mut NativeApp, ctx: &egui::Context) {
+    let Some(menu) = app.rail_menu.clone() else {
+        app.rail_menu_hits.clear();
+        return;
+    };
+    let pal = app.theme.palette();
+    let screen = ctx.content_rect();
+    let pos = pos2(menu.x.clamp(8.0, (screen.right() - 232.0).max(8.0)), menu.y.clamp(44.0, (screen.bottom() - 130.0).max(44.0)));
+    // Close on any click outside the menu.
+    let click = ctx.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
+    let can_hide = menu.view.map(|v| app.rail_can_hide(v)).unwrap_or(false);
+    let customized = app.rail_customized();
+    let hide_label = menu.view.map(|v| {
+        let name = t(v.label_key());
+        tv("Hide {name}", &[("name", &name)])
+    });
+    let mut action: Option<RailMenuAction> = None;
+    let mut hits: Vec<(RailMenuAction, Rect)> = Vec::new();
+    let area = egui::Area::new(egui::Id::new("rail-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(5))
+            .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow_color() })
+            .show(ui, |ui| {
+                ui.set_width(200.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    let row = |ui: &mut egui::Ui, label: &str, enabled: bool| -> egui::Response {
+                        let states = crate::ui::row_button_states(pal, pal.text);
+                        let row_w = ui.available_width();
+                        crate::ui::state_button(ui, enabled, pal.muted, states, |ui| {
+                            let b = egui::Button::new(RichText::new(label).size(12.0)).corner_radius(CornerRadius::same(6)).min_size(vec2(row_w, 26.0));
+                            ui.add_enabled(enabled, b)
+                        })
+                    };
+                    if let (Some(view), Some(label)) = (menu.view, hide_label.as_deref()) {
+                        let resp = row(ui, label, can_hide);
+                        hits.push((RailMenuAction::Hide(view), resp.rect));
+                        if can_hide && resp.clicked() {
+                            action = Some(RailMenuAction::Hide(view));
+                        }
+                    }
+                    if customized {
+                        let label = t("Reset sidebar icons");
+                        let resp = row(ui, &label, true);
+                        hits.push((RailMenuAction::Reset, resp.rect));
+                        if resp.clicked() {
+                            action = Some(RailMenuAction::Reset);
+                        }
+                    }
+                    let label = t("Customize sidebar icons");
+                    let resp = row(ui, &label, true);
+                    hits.push((RailMenuAction::Customize, resp.rect));
+                    if resp.clicked() {
+                        action = Some(RailMenuAction::Customize);
+                    }
+                });
+            });
+    });
+    app.rail_menu_hits = hits;
+    let inside = area.response.rect.contains(click.unwrap_or(pos2(-1.0, -1.0)));
+    // The click that opened the menu (the right-click on the rail) is still in this frame's
+    // input; never let it immediately dismiss the menu.
+    let opened_now = (ctx.input(|i| i.time) - menu.opened_at).abs() < 1e-6;
+    if let Some(a) = action {
+        app.rail_menu = None;
+        match a {
+            RailMenuAction::Hide(view) => app.set_rail_hidden(view, true, ctx),
+            RailMenuAction::Customize => app.open_dialog(ctx, Dialog::SidebarIcons, ActivityTab::Problems),
+            RailMenuAction::Reset => app.reset_rail_order(ctx),
+        }
+    } else if click.is_some() && !inside && !opened_now {
+        app.rail_menu = None;
+    }
+}
+
 fn draw_delete_session_confirm(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(sid) = app.delete_session_confirm.clone() else { return };
     let pal = app.theme.palette();
@@ -1166,6 +1248,7 @@ pub(crate) fn dialog_window_id(dlg: Dialog) -> &'static str {
         Dialog::Problems => "dialog-problems",
         Dialog::EventsOutput => "dialog-events",
         Dialog::Sources => "dialog-sources",
+        Dialog::SidebarIcons => "dialog-sidebar-icons",
     }
 }
 
@@ -1262,6 +1345,16 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 crate::ui::sources::draw(app, ui, ctx);
+                            });
+                    }
+                    Dialog::SidebarIcons => {
+                        egui::ScrollArea::vertical()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt("dialog-sidebar-icons")
+                            .max_height(max_h - 64.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                crate::ui::sidebar::draw_icons_dialog(app, ui, ctx);
                             });
                     }
                 }

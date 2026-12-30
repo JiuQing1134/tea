@@ -409,6 +409,23 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                     body.push_str(&render_tool_card(seq, &ts, &tr, call_info.get(&tr.call_id)));
                 }
             }
+            "ptc/dispatch" => {
+                // Nested tool call made by a `run_code` program (PTC mode):
+                // rendered as a compact note card so exported sessions show
+                // every sub-call that ran, even though only the outer
+                // `run_code` call appears in the model transcript.
+                let tool = s(&e.data, "tool");
+                let call_id = s(&e.data, "call_id");
+                let status = e.data.get("result").and_then(|r| r.get("status")).and_then(|v| v.as_str()).unwrap_or("unknown");
+                let ok = status == "ok";
+                let mut detail = format!("<p><code>tools.{}</code> · {} · {}</p>", esc(tool), esc(call_id), esc(status));
+                if let Some(preview) = e.data.get("result").and_then(|r| r.get("preview")).and_then(|v| v.as_str()) {
+                    if !preview.trim().is_empty() {
+                        detail.push_str(&format!("<pre class=\"code small\">{}</pre>", esc(&clip(preview, 1500))));
+                    }
+                }
+                body.push_str(&note_card(seq, &ts, if ok { "ok" } else { "err" }, &format!("PTC dispatch · {}", esc(tool)), &detail));
+            }
             "plan/updated" => {
                 let goal = s(&e.data, "goal");
                 let steps: Vec<String> = e

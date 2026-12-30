@@ -797,6 +797,71 @@ async fn rpc_set_policy_mode_updates_live_policy_for_subsequent_turns() {
 }
 
 #[tokio::test]
+async fn rpc_set_ptc_mode_switches_tool_surface_and_sdk_live() {
+    let script = vec![
+        MockProvider::text("plain answer"),
+        MockProvider::tool_call("c1", "run_code", serde_json::json!({"code": "inspect('hi from ptc');", "description": "say hi"})),
+        MockProvider::text("ptc done"),
+        MockProvider::text("native again"),
+    ];
+    let (mut cw, mut lines, handle, mock) = start_capturing(script, PolicyMode::FullAccess).await;
+
+    // Default: PTC off, native tool schemas advertised, get_state reports false.
+    send(&mut cw, r#"{"id":"g0","type":"get_state"}"#).await;
+    let s0 = read_response_for(&mut lines, "g0").await;
+    assert_eq!(s0["data"]["ptc_mode"], false, "PTC defaults to off: {s0}");
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"hello"}"#).await;
+    let ev1 = wait_turn_end(&mut lines).await;
+    assert_eq!(ev1.last().unwrap()["data"]["text"], "plain answer");
+
+    // Switch PTC on live.
+    send(&mut cw, r#"{"id":"m1","type":"set_ptc_mode","enabled":true}"#).await;
+    let switched = read_response_for(&mut lines, "m1").await;
+    assert_eq!(switched["success"], true, "{switched}");
+    assert_eq!(switched["data"]["ptc_mode"], true);
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let s1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(s1["data"]["ptc_mode"], true);
+
+    // Next turn runs in PTC mode: only run_code is exposed + SDK in the prompt.
+    send(&mut cw, r#"{"id":"p2","type":"prompt","text":"run a program"}"#).await;
+    let ev2 = wait_turn_end(&mut lines).await;
+    assert!(ev2.iter().any(|e| e["type"] == "ptc/started"), "ptc/started emitted: {ev2:?}");
+    assert!(ev2.iter().any(|e| e["type"] == "ptc/finished" && e["data"]["ok"] == true), "ptc/finished emitted: {ev2:?}");
+    let run_res = ev2.iter().find(|e| e["type"] == "tool/result" && e["data"]["call_id"] == "c1").expect("run_code result");
+    assert_eq!(run_res["data"]["status"], "ok", "{run_res}");
+    assert!(run_res["data"]["preview"].as_str().unwrap_or("").contains("hi from ptc"), "{run_res}");
+    assert_eq!(ev2.last().unwrap()["data"]["text"], "ptc done");
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3, "turn1 + (run_code step, final); requests={}", reqs.len());
+    assert!(reqs[0].tools.iter().any(|t| t.name == "read"), "native tools before PTC: {:?}", reqs[0].tools.iter().map(|t| &t.name).collect::<Vec<_>>());
+    assert_eq!(reqs[1].tools.len(), 1, "PTC turn exposes exactly one tool: {:?}", reqs[1].tools.iter().map(|t| &t.name).collect::<Vec<_>>());
+    assert_eq!(reqs[1].tools[0].name, "run_code");
+    let sys: String = reqs[1].messages.iter().filter(|m| m.role == tea_protocol::Role::System).map(|m| m.text()).collect::<Vec<_>>().join("\n");
+    assert!(sys.contains("PTC mode"), "PTC SDK section in system prompt");
+    assert!(sys.contains("tools.read: (args:"), "SDK declares tool bindings: {sys}");
+
+    // Switch back off: the next turn sees the native tools again.
+    send(&mut cw, r#"{"id":"m2","type":"set_ptc_mode","enabled":false}"#).await;
+    let off = read_response_for(&mut lines, "m2").await;
+    assert_eq!(off["success"], true);
+    assert_eq!(off["data"]["ptc_mode"], false);
+    send(&mut cw, r#"{"id":"g2","type":"get_state"}"#).await;
+    assert_eq!(read_response_for(&mut lines, "g2").await["data"]["ptc_mode"], false);
+    send(&mut cw, r#"{"id":"p3","type":"prompt","text":"back to normal"}"#).await;
+    let ev3 = wait_turn_end(&mut lines).await;
+    assert_eq!(ev3.last().unwrap()["data"]["text"], "native again");
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 4, "turn 3 adds one native request");
+    assert!(reqs[3].tools.iter().any(|t| t.name == "read"), "native tools restored after switching PTC off");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
 async fn rpc_reasoning_effort_and_max_steps_are_live_and_visible_in_get_state() {
     let (mut cw, mut lines, handle, mock) = start_capturing(vec![MockProvider::text("ok")], PolicyMode::FullAccess).await;
 

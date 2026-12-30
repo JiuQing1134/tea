@@ -156,6 +156,9 @@ struct ExecCli {
     no_plan: bool,
     #[arg(long)]
     max_steps: Option<u32>,
+    /// PTC mode: the model calls tools only through run_code programs
+    #[arg(long)]
+    ptc: bool,
 }
 
 impl From<ExecCli> for orchestrate::ExecOpts {
@@ -165,6 +168,7 @@ impl From<ExecCli> for orchestrate::ExecOpts {
             model: e.model,
             base_url: e.base_url,
             policy_mode: e.policy_mode,
+            ptc: e.ptc,
             no_verify: e.no_verify,
             no_plan: e.no_plan,
             max_steps: e.max_steps,
@@ -661,6 +665,9 @@ struct RpcCli {
     no_verify: bool,
     #[arg(long)]
     no_plan: bool,
+    /// PTC mode: the model calls tools only through run_code programs
+    #[arg(long)]
+    ptc: bool,
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// Resume an existing session (id or events.jsonl path); events append to it
@@ -687,6 +694,9 @@ struct TuiCli {
     no_plan: bool,
     #[arg(long)]
     compact_llm: bool,
+    /// PTC mode: the model calls tools only through run_code programs
+    #[arg(long)]
+    ptc: bool,
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// Resume an existing session (id or events.jsonl path); new events append to it
@@ -743,6 +753,9 @@ struct RunCli {
     /// Reasoning effort: default | auto | off | none | minimal | low | medium | high | xhigh | max | ultra | ultrahigh (or a custom level)
     #[arg(long)]
     reasoning_effort: Option<String>,
+    /// PTC mode: the model calls tools only through run_code programs
+    #[arg(long)]
+    ptc: bool,
     #[arg(long)]
     cwd: Option<PathBuf>,
 }
@@ -776,6 +789,7 @@ async fn main() {
                 no_plan: a.no_plan,
                 compact_llm: a.compact_llm,
                 reasoning_effort: a.reasoning_effort,
+                ptc: a.ptc,
                 cwd: a.cwd,
             })
             .await
@@ -789,6 +803,7 @@ async fn main() {
                 context_window: a.context_window,
                 no_verify: a.no_verify,
                 no_plan: a.no_plan,
+                ptc: a.ptc,
                 cwd: a.cwd,
                 resume: a.resume,
                 max_steps: a.max_steps,
@@ -807,6 +822,7 @@ async fn main() {
                 no_verify: a.no_verify,
                 no_plan: a.no_plan,
                 compact_llm: a.compact_llm,
+                ptc: a.ptc,
                 cwd: a.cwd,
                 resume: a.resume,
             })
@@ -992,6 +1008,41 @@ mod cli_tests {
             Cmd::Run(a) => assert_eq!(a.max_steps, 7),
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn ptc_flag_parses_for_run_rpc_tui_and_task_exec() {
+        let cli = Cli::try_parse_from(["te", "run", "--task", "hi", "--ptc"]).expect("parse run --ptc");
+        match cli.cmd {
+            Cmd::Run(a) => assert!(a.ptc, "--ptc sets RunCli.ptc"),
+            _ => panic!("expected run command"),
+        }
+        let cli = Cli::try_parse_from(["te", "run", "--task", "hi"]).expect("parse run without --ptc");
+        match cli.cmd {
+            Cmd::Run(a) => assert!(!a.ptc, "--ptc defaults to off"),
+            _ => panic!("expected run command"),
+        }
+        let cli = Cli::try_parse_from(["te", "rpc", "--ptc"]).expect("parse rpc --ptc");
+        match cli.cmd {
+            Cmd::Rpc(a) => assert!(a.ptc),
+            _ => panic!("expected rpc command"),
+        }
+        let cli = Cli::try_parse_from(["te", "tui", "--ptc"]).expect("parse tui --ptc");
+        match cli.cmd {
+            Cmd::Tui(a) => assert!(a.ptc),
+            _ => panic!("expected tui command"),
+        }
+        let cli = Cli::try_parse_from(["te", "task", "dispatch", "x", "--ptc"]).expect("parse task dispatch --ptc");
+        match cli.cmd {
+            Cmd::Task(a) => match a.cmd {
+                TaskCmd::Dispatch { exec, .. } => assert!(exec.ptc, "--ptc forwards to ExecCli"),
+                _ => panic!("expected task dispatch"),
+            },
+            _ => panic!("expected task command"),
+        }
+        use clap::CommandFactory;
+        let help = Cli::command().find_subcommand_mut("run").expect("run subcommand").render_help().to_string();
+        assert!(help.contains("--ptc"), "te run --help lists --ptc: {help}");
     }
 
     #[test]
