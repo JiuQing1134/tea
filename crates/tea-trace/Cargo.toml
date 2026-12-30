@@ -10,3 +10,8 @@ serde_json.workspace = true
 # Content-addressed hash verification used to reconstruct Claude Code
 # `api-request-blob` messages that the transcript only references by hash.
 sha2.workspace = true
+
+[[bench]]
+name = "trace_store"
+path = "benches/trace_store.rs"
+harness = false

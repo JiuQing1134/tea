@@ -110,7 +110,7 @@ pub fn record_call(
     req: &ModelRequest,
     response: &TraceResponse,
 ) -> io::Result<tea_trace::TraceRecord> {
-    let record = tea_trace::TraceRecord {
+    let mut record = tea_trace::TraceRecord {
         seq: 0,
         ts_ms: tea_trace::now_ms(),
         session_id: target.session_id.clone(),
@@ -135,7 +135,8 @@ pub fn record_call(
     }
     let dir_lock = directory_lock(&target.dir);
     let _guard = dir_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    tea_trace::append_record(&target.dir, &record)
+    tea_trace::append_record_in_place(&target.dir, &mut record)?;
+    Ok(record)
 }
 
 /// Process-wide per-directory append mutexes.

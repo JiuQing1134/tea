@@ -196,7 +196,7 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui) {
         ui.add(egui::Label::new(RichText::new(format!("{}", app.trace_sessions.len())).size(10.5).color(pal.muted)).selectable(false));
     });
     ui.add_space(4.0);
-    let sessions = app.trace_sessions.clone();
+    let sessions = &app.trace_sessions;
     if sessions.is_empty() {
         app.trace_session_rects = rects;
         empty_state(ui, pal, "No trace sessions found.");
@@ -215,7 +215,7 @@ fn draw_sessions(app: &mut NativeApp, ui: &mut Ui) {
     crate::ui::solid_scroll_style(ui);
     ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("trace-sessions-scroll").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for summary in &sessions {
+        for summary in sessions {
             let is_selected = selected.as_deref() == Some(summary.id.as_str());
             let w = ui.available_width();
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
@@ -318,6 +318,42 @@ impl RecordRow {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TraceViewState {
+    pub(crate) filter_cache: Option<TraceFilterCache>,
+    pub(crate) rows: TraceRowsCache,
+    pub(crate) detail: TraceDetailCache,
+}
+
+#[derive(Default)]
+pub(crate) struct TraceFilterCache {
+    pub(crate) key: (u64, String, String),
+    pub(crate) indices: Vec<usize>,
+}
+
+#[derive(Default)]
+pub(crate) struct TraceRowsCache {
+    key: Option<(u64, String, String)>,
+    roles: Vec<String>,
+    rows: Vec<RecordRow>,
+    /// Prefix sums of row strides: `offsets.len() == rows.len() + 1`.
+    offsets: Vec<f32>,
+}
+
+#[derive(Default)]
+pub(crate) struct TraceDetailCache {
+    key: Option<(u64, usize, String)>,
+    params: String,
+    messages: String,
+    tools: String,
+    tool_args: Vec<String>,
+    hits: Vec<(String, String)>,
+}
+
+fn row_stride(row: &RecordRow) -> f32 {
+    40.0 + 15.0 * row.hits.len().min(2) as f32 + 2.0
+}
+
 fn preview_text(record: &TraceRecord) -> String {
     let raw = record
         .user_input
@@ -354,12 +390,34 @@ fn draw_records(app: &mut NativeApp, ui: &mut Ui, pal: &Palette, filtered: &[usi
         return;
     }
     let total = app.trace_records.len();
+    let query = app.trace_query.trim().to_string();
+    let key = (app.trace_records_version, query.clone(), app.trace_role_filter.clone());
+    // Cache the derived roles, row previews and search hits once per (records, query,
+    // role filter); steady-state repaints reuse them instead of re-searching + re-collapsing
+    // every record's text on every frame.
+    if app.trace_view.rows.key.as_ref() != Some(&key) {
+        let roles = role_keys(&app.trace_records);
+        let mut rows: Vec<RecordRow> = Vec::with_capacity(filtered.len());
+        for &index in filtered {
+            if let Some(record) = app.trace_records.get(index) {
+                rows.push(RecordRow::new(index, record, &query));
+            }
+        }
+        let mut offsets: Vec<f32> = Vec::with_capacity(rows.len() + 1);
+        offsets.push(0.0);
+        let mut y = 0.0f32;
+        for row in &rows {
+            y += row_stride(row);
+            offsets.push(y);
+        }
+        app.trace_view.rows = TraceRowsCache { key: Some(key), roles, rows, offsets };
+    }
+    let cache = &app.trace_view.rows;
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(RichText::new(t("Records")).size(12.0).color(pal.text).strong()).selectable(false));
         ui.add(egui::Label::new(RichText::new(format!("{}/{}", filtered.len(), total)).size(10.5).color(pal.muted)).selectable(false));
     });
     ui.add_space(4.0);
-    let roles = role_keys(&app.trace_records);
     let current_role = app.trace_role_filter.clone();
     let mut pick_role: Option<String> = None;
     ui.horizontal_wrapped(|ui| {
@@ -370,7 +428,7 @@ fn draw_records(app: &mut NativeApp, ui: &mut Ui, pal: &Palette, filtered: &[usi
         if resp.clicked() && !current_role.is_empty() {
             pick_role = Some(String::new());
         }
-        for role in &roles {
+        for role in &cache.roles {
             let active = current_role == *role;
             let label = crate::ui::truncate(role, 28);
             let resp = role_chip(ui, pal, &label, active);
@@ -381,26 +439,32 @@ fn draw_records(app: &mut NativeApp, ui: &mut Ui, pal: &Palette, filtered: &[usi
         }
     });
     ui.add_space(4.0);
-    let query = app.trace_query.trim().to_string();
-    let rows: Vec<RecordRow> = filtered.iter().filter_map(|&index| app.trace_records.get(index).map(|record| RecordRow::new(index, record, &query))).collect();
-    if rows.is_empty() {
+    let mut pick_record: Option<usize> = None;
+    if cache.rows.is_empty() {
         empty_state(ui, pal, "No records match the current search and role filter.");
     } else {
         let selected = app.trace_selected_record;
-        let mut pick_record: Option<usize> = None;
         let h = ui.available_height().max(40.0);
+        let total_h = cache.offsets.last().copied().unwrap_or(0.0);
         crate::ui::solid_scroll_style(ui);
-        ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("trace-records-scroll").max_height(h).auto_shrink([false, false]).show(
+        ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("trace-records-scroll").max_height(h).auto_shrink([false, false]).show_viewport(
             ui,
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for row in &rows {
-                    let is_selected = selected == Some(row.index);
-                    let hits_n = row.hits.len().min(2);
-                    let row_h = 40.0 + 15.0 * hits_n as f32;
-                    let w = ui.available_width();
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+            |ui, viewport| {
+                let width = ui.available_width();
+                let content_left = ui.max_rect().left();
+                let content_top = ui.max_rect().top();
+                ui.allocate_space(vec2(width, total_h));
+                let n = cache.rows.len();
+                let first = cache.offsets.partition_point(|&off| off <= viewport.min.y).saturating_sub(1).min(n);
+                let last = cache.offsets.partition_point(|&off| off < viewport.max.y).min(n);
+                for r in first..last {
+                    let row = &cache.rows[r];
+                    let y = content_top + cache.offsets[r];
+                    let row_h = cache.offsets[r + 1] - cache.offsets[r] - 2.0;
+                    let rect = Rect::from_min_size(pos2(content_left, y), vec2(width.max(1.0), row_h));
+                    let resp = ui.allocate_rect(rect, Sense::click());
                     record_rects.push((row.index, rect));
+                    let is_selected = selected == Some(row.index);
                     let fill = crate::ui::row_fill(pal, &resp, is_selected);
                     if fill != Color32::TRANSPARENT {
                         ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), fill);
@@ -434,18 +498,17 @@ fn draw_records(app: &mut NativeApp, ui: &mut Ui, pal: &Palette, filtered: &[usi
                             pal.primary_ink,
                         );
                     }
-                    ui.add_space(2.0);
                 }
             },
         );
-        if let Some(index) = pick_record {
-            app.select_trace_record(index);
-        }
     }
     app.trace_role_rects = role_rects;
     app.trace_record_rects = record_rects;
     if let Some(role) = pick_role {
         app.set_trace_role_filter(&role);
+    }
+    if let Some(index) = pick_record {
+        app.select_trace_record(index);
     }
 }
 
@@ -503,7 +566,7 @@ fn text_section(ui: &mut Ui, pal: &Palette, ctx: &egui::Context, title_key: &str
     selectable_text(ui, pal, value.unwrap_or("—"), mono, value.is_some());
 }
 
-fn draw_detail_pane(app: &NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: &Palette, filtered: &[usize]) {
+fn draw_detail_pane(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: &Palette, filtered: &[usize]) {
     if app.trace_selected_session.is_none() {
         empty_state(ui, pal, "Select a session to inspect its trace records.");
         return;
@@ -520,9 +583,33 @@ fn draw_detail_pane(app: &NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: &Pal
         empty_state(ui, pal, "Select a record to inspect its full content.");
         return;
     };
-    let record = &app.trace_records[index];
-    let response = record.response.as_ref();
     let query = app.trace_query.trim().to_string();
+    let key = (app.trace_records_version, index, query.clone());
+    // Pretty-printing the full request (messages/tools) can be hundreds of KB; do it once
+    // per selected record + query instead of on every repaint.
+    if app.trace_view.detail.key.as_ref() != Some(&key) {
+        let record = &app.trace_records[index];
+        let (params, messages, tools, tool_args, hits) = {
+            let params = record.request.as_ref().map(|request| pretty(&request.params)).unwrap_or_default();
+            let messages = record.request.as_ref().map(|request| pretty(&request.messages)).unwrap_or_default();
+            let tools = record.request.as_ref().map(|request| pretty(&request.tools)).unwrap_or_default();
+            let tool_args = record
+                .response
+                .as_ref()
+                .map(|response| response.tool_calls.iter().map(|call| pretty(&call.arguments)).collect())
+                .unwrap_or_default();
+            let hits = if query.is_empty() {
+                Vec::new()
+            } else {
+                tea_trace::search(std::slice::from_ref(record), &query).into_iter().map(|hit| (hit.field, hit.snippet)).collect()
+            };
+            (params, messages, tools, tool_args, hits)
+        };
+        app.trace_view.detail = TraceDetailCache { key: Some(key), params, messages, tools, tool_args, hits };
+    }
+    let record = &app.trace_records[index];
+    let detail = &app.trace_view.detail;
+    let response = record.response.as_ref();
 
     ui.horizontal_wrapped(|ui| {
         ui.add(egui::Label::new(RichText::new(format!("#{}", record.seq)).font(FontId::monospace(14.0)).color(pal.text).strong()).selectable(false));
@@ -541,12 +628,11 @@ fn draw_detail_pane(app: &NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: &Pal
             ui.set_width(ui.available_width());
 
             if !query.is_empty() {
-                let hits = tea_trace::search(std::slice::from_ref(record), &query);
                 detail_heading(ui, pal, ctx, &t("Search hits"), None);
-                if hits.is_empty() {
+                if detail.hits.is_empty() {
                     selectable_text(ui, pal, "—", false, false);
                 } else {
-                    let joined = hits.iter().map(|hit| format!("{}: {}", hit.field, hit.snippet)).collect::<Vec<_>>().join("\n");
+                    let joined = detail.hits.iter().map(|(field, snippet)| format!("{field}: {snippet}")).collect::<Vec<_>>().join("\n");
                     selectable_text(ui, pal, &joined, false, true);
                 }
             }
@@ -559,9 +645,8 @@ fn draw_detail_pane(app: &NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: &Pal
                 let model = if request.model.trim().is_empty() { "—" } else { request.model.as_str() };
                 ui.add(egui::Label::new(RichText::new(format!("{}: {}", t("Model"), model)).size(11.5).color(pal.text)).selectable(true).wrap());
                 let params_has_value = !request.params.is_null();
-                let params = pretty(&request.params);
-                detail_heading(ui, pal, ctx, &t("Parameters"), params_has_value.then_some(params.as_str()));
-                selectable_text(ui, pal, if params_has_value { &params } else { "—" }, true, params_has_value);
+                detail_heading(ui, pal, ctx, &t("Parameters"), params_has_value.then_some(detail.params.as_str()));
+                selectable_text(ui, pal, if params_has_value { &detail.params } else { "—" }, true, params_has_value);
                 let has_system = !request.system.trim().is_empty();
                 detail_heading(ui, pal, ctx, &t("System prompt"), has_system.then_some(request.system.as_str()));
                 selectable_text(ui, pal, if has_system { &request.system } else { "—" }, false, has_system);
@@ -587,13 +672,13 @@ fn draw_detail_pane(app: &NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: &Pal
             detail_heading(ui, pal, ctx, &t("Tool calls"), None);
             match response.map(|response| response.tool_calls.as_slice()).filter(|calls| !calls.is_empty()) {
                 Some(calls) => {
-                    for call in calls {
+                    for (call_index, call) in calls.iter().enumerate() {
                         ui.add_space(3.0);
                         let name_line = if call.id.trim().is_empty() { call.name.clone() } else { format!("{} · {}", call.name, call.id) };
                         ui.add(egui::Label::new(RichText::new(name_line).size(12.0).color(pal.text).strong()).selectable(true).wrap());
-                        let args = pretty(&call.arguments);
+                        let args = detail.tool_args.get(call_index).map(String::as_str).unwrap_or("null");
                         let has_args = !args.trim().is_empty();
-                        selectable_text(ui, pal, if has_args { &args } else { "—" }, true, has_args);
+                        selectable_text(ui, pal, if has_args { args } else { "—" }, true, has_args);
                     }
                 }
                 None => selectable_text(ui, pal, "—", false, false),
@@ -638,13 +723,11 @@ fn draw_detail_pane(app: &NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: &Pal
 
             if let Some(request) = &record.request {
                 let has_messages = !request.messages.is_empty();
-                let messages = pretty(&request.messages);
-                detail_heading(ui, pal, ctx, &t("Messages"), has_messages.then_some(messages.as_str()));
-                selectable_text(ui, pal, if has_messages { &messages } else { "—" }, true, has_messages);
+                detail_heading(ui, pal, ctx, &t("Messages"), has_messages.then_some(detail.messages.as_str()));
+                selectable_text(ui, pal, if has_messages { &detail.messages } else { "—" }, true, has_messages);
                 let has_tools = !request.tools.is_empty();
-                let tools = pretty(&request.tools);
-                detail_heading(ui, pal, ctx, &t("Tools"), has_tools.then_some(tools.as_str()));
-                selectable_text(ui, pal, if has_tools { &tools } else { "—" }, true, has_tools);
+                detail_heading(ui, pal, ctx, &t("Tools"), has_tools.then_some(detail.tools.as_str()));
+                selectable_text(ui, pal, if has_tools { &detail.tools } else { "—" }, true, has_tools);
             }
 
             text_section(ui, pal, ctx, "Note", record.note.as_deref(), false);

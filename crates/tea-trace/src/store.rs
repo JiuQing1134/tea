@@ -13,9 +13,12 @@
 
 use crate::model::{TraceRecord, TraceSource};
 use crate::time::now_ms;
-use std::fs::{self, OpenOptions};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 /// Name of the per-session trace file inside the session directory.
 pub const TRACE_FILE_NAME: &str = "trace.jsonl";
@@ -60,12 +63,71 @@ pub fn read_records(dir: &Path) -> io::Result<Vec<TraceRecord>> {
 /// If the existing file ends in a torn line without a newline, a newline is
 /// written before the new record so the new record starts on its own line.
 pub fn append_record(dir: &Path, record: &TraceRecord) -> io::Result<TraceRecord> {
-    let (existing, needs_newline) = read_trace_file(dir)?;
     let mut stored = record.clone();
-    stored.seq = next_seq_for(&existing);
-    write_record_line(&trace_path(dir), &stored, needs_newline)?;
+    append_record_in_place(dir, &mut stored)?;
     Ok(stored)
 }
+
+/// Append `record` to `<dir>/trace.jsonl`, stamping its `seq` in place. Equivalent to
+/// [`append_record`] but avoids cloning the (potentially large) record; the hot kernel
+/// path uses this.
+pub fn append_record_in_place(dir: &Path, record: &mut TraceRecord) -> io::Result<()> {
+    let path = trace_path(dir);
+    let mut cache = APPEND_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Fast path: the previous append through this API recorded the file's
+    // length/mtime, the next sequence number and an open append handle, so this
+    // append is O(record) instead of re-reading and re-parsing the whole
+    // (uncapped) trace file on every model call. Any external modification
+    // (another writer, a delete, a `TraceLog`) changes length or mtime and
+    // falls back to the full scan.
+    if let Some(entry) = cache.get_mut(&path) {
+        let meta = fs::metadata(&path).ok();
+        let unchanged = meta.as_ref().is_some_and(|m| m.len() == entry.len && m.modified().ok() == entry.modified && m.is_file());
+        if unchanged {
+            let seq = entry.next_seq;
+            record.seq = seq;
+            let written = write_line_to(&mut entry.file, record, entry.needs_newline)?;
+            entry.len += written as u64;
+            entry.modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+            entry.next_seq = seq.saturating_add(1);
+            entry.needs_newline = false;
+            return Ok(());
+        }
+        cache.remove(&path);
+    }
+    // Cold path (first append in this process, or the file changed under us):
+    // read the existing records once to continue `seq` after the highest one.
+    let (existing, needs_newline) = read_trace_file(dir)?;
+    let seq = next_seq_for(&existing);
+    record.seq = seq;
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let written = write_line_to(&mut file, record, needs_newline)?;
+    let meta = fs::metadata(&path).ok();
+    cache.insert(
+        path,
+        AppendState {
+            file,
+            len: meta.as_ref().map(|m| m.len()).unwrap_or(written as u64),
+            modified: meta.and_then(|m| m.modified().ok()),
+            next_seq: seq.saturating_add(1),
+            needs_newline: false,
+        },
+    );
+    Ok(())
+}
+
+/// Cached append state for [`append_record_in_place`]: the open append handle,
+/// the file length/mtime observed after the last append, and the next sequence
+/// number / torn-tail flag.
+struct AppendState {
+    file: File,
+    len: u64,
+    modified: Option<SystemTime>,
+    next_seq: u64,
+    needs_newline: bool,
+}
+
+static APPEND_CACHE: LazyLock<Mutex<HashMap<PathBuf, AppendState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Anything that can durably accept model-call trace records (e.g. the
 /// kernel's trace hook). Implemented for [`TraceLog`] and `Vec<TraceRecord>`
@@ -216,7 +278,17 @@ fn parse_records_bytes(bytes: &[u8]) -> Vec<TraceRecord> {
     records
 }
 
-fn write_record_line(path: &Path, record: &TraceRecord, needs_newline: bool) -> io::Result<()> {
+fn write_line_to(file: &mut File, record: &TraceRecord, needs_newline: bool) -> io::Result<usize> {
+    let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
+    line.push('\n');
+    if needs_newline {
+        file.write_all(b"\n")?;
+    }
+    file.write_all(line.as_bytes())?;
+    Ok(line.len() + usize::from(needs_newline))
+}
+
+fn write_record_line(path: &Path, record: &TraceRecord, needs_newline: bool) -> io::Result<usize> {
     let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
     line.push('\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -224,7 +296,7 @@ fn write_record_line(path: &Path, record: &TraceRecord, needs_newline: bool) -> 
         file.write_all(b"\n")?;
     }
     file.write_all(line.as_bytes())?;
-    Ok(())
+    Ok(line.len() + usize::from(needs_newline))
 }
 
 #[cfg(test)]

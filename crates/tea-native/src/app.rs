@@ -1520,6 +1520,9 @@ pub struct NativeApp {
     pub trace_selected_session: Option<String>,
     /// Records loaded on demand for the selected trace session.
     pub trace_records: Vec<tea_trace::TraceRecord>,
+    /// Bumped whenever `trace_records` is replaced/cleared, so the trace viewer's
+    /// derived caches (filtered indices, rows, pretty detail text) invalidate exactly.
+    pub trace_records_version: u64,
     /// Keyword query filtering the selected session's trace records.
     pub trace_query: String,
     /// Active role filter (`""` = all roles; otherwise a [`tea_trace::TraceRecord::role_key`]).
@@ -1535,6 +1538,11 @@ pub struct NativeApp {
     /// Screen rects of the Settings → Agent Trace controls for headless tests.
     pub trace_open_button_rect: Option<egui::Rect>,
     pub trace_capture_toggle_rect: Option<egui::Rect>,
+    /// Per-frame caches for the Agent Trace viewer (filtered rows, row previews/search
+    /// hits, pretty-printed detail sections), keyed by `trace_records_version` + query +
+    /// role filter. Keeps steady-state repaints O(visible rows) instead of re-searching
+    /// and re-serializing every record on every frame.
+    pub(crate) trace_view: crate::ui::trace::TraceViewState,
     /// Screen rects of the theme-dot options drawn by Settings → Appearance (used by the
     /// headless UI tests to click a theme).
     pub theme_item_rects: Vec<(crate::theme::ThemeId, egui::Rect)>,
@@ -1934,6 +1942,7 @@ impl NativeApp {
             trace_sessions: Vec::new(),
             trace_selected_session: None,
             trace_records: Vec::new(),
+            trace_records_version: 0,
             trace_query: String::new(),
             trace_role_filter: String::new(),
             trace_selected_record: None,
@@ -1942,6 +1951,7 @@ impl NativeApp {
             trace_role_rects: Vec::new(),
             trace_open_button_rect: None,
             trace_capture_toggle_rect: None,
+            trace_view: Default::default(),
             tabs: vec![Tab { id: "agent".into(), kind: TabKind::Agent, title: "Chat".into(), path: None }],
             active_tab: "agent".into(),
             split_file: None,
@@ -2323,6 +2333,7 @@ impl NativeApp {
 
     /// Load the records of the currently selected trace session on demand.
     fn load_selected_trace_records(&mut self) {
+        self.trace_records_version = self.trace_records_version.wrapping_add(1);
         let summary = self.trace_selected_session.as_deref().and_then(|id| self.trace_sessions.iter().find(|summary| summary.id == id)).cloned();
         let Some(summary) = summary else {
             self.trace_records.clear();
@@ -2354,18 +2365,31 @@ impl NativeApp {
 
     /// Indices into `trace_records` matching the current keyword query and role filter.
     /// The query is matched with [`tea_trace::search`] (empty query matches every record).
-    pub fn filtered_trace_records(&self) -> Vec<usize> {
-        let query = self.trace_query.trim();
-        let role = self.trace_role_filter.as_str();
-        self.trace_records
+    ///
+    /// Cached by `(trace_records_version, query, role filter)` so per-frame callers (the
+    /// trace viewer calls this from both `draw_view` and `normalize_trace_selection`)
+    /// never re-run the full-text search over every record on every repaint.
+    pub fn filtered_trace_records(&mut self) -> Vec<usize> {
+        let query = self.trace_query.trim().to_string();
+        let role = self.trace_role_filter.clone();
+        let key = (self.trace_records_version, query.clone(), role.clone());
+        if let Some(cache) = &self.trace_view.filter_cache {
+            if cache.key == key {
+                return cache.indices.clone();
+            }
+        }
+        let indices: Vec<usize> = self
+            .trace_records
             .iter()
             .enumerate()
             .filter_map(|(index, record)| {
                 let role_matches = role.is_empty() || record.role_key() == role;
-                let query_matches = query.is_empty() || !tea_trace::search(std::slice::from_ref(record), query).is_empty();
+                let query_matches = query.is_empty() || !tea_trace::search(std::slice::from_ref(record), &query).is_empty();
                 (role_matches && query_matches).then_some(index)
             })
-            .collect()
+            .collect();
+        self.trace_view.filter_cache = Some(crate::ui::trace::TraceFilterCache { key, indices: indices.clone() });
+        indices
     }
 
     /// Keep `trace_selected_record` on a record visible under the current search and role

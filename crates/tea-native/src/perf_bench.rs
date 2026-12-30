@@ -562,3 +562,86 @@ fn bench_truncate_width() {
     time_truncate(&ctx, "ascii_1000_w1200", &ascii, egui::FontId::proportional(12.0), 1200.0);
     time_truncate(&ctx, "cjk_1000_w300", &cjk, egui::FontId::proportional(12.0), 300.0);
 }
+
+// ------------------------------------------------------------------ scenario 7: Agent Trace viewer
+
+fn synth_trace_records(n: usize) -> Vec<tea_trace::TraceRecord> {
+    use tea_trace::{CallRole, ModelRequest, ModelResponse, ToolCallView, ToolResultView, TraceRecord, TraceSource, TraceUsage};
+    (0..n)
+        .map(|i| {
+            // Record 0 carries a large detail payload; the rest are medium rows.
+            let msgs = if i == 0 { 80 } else { 16 };
+            let messages: Vec<serde_json::Value> = (0..msgs)
+                .map(|m| serde_json::json!({"role": if m % 2 == 0 { "user" } else { "assistant" }, "content": format!("trace message {m} in record {i}: {}", "context payload ".repeat(6))}))
+                .collect();
+            let tools: Vec<serde_json::Value> = (0..6).map(|t| serde_json::json!({"name": format!("tool_{t}"), "description": "tool schema description ".repeat(5), "input_schema": {"type": "object"}})).collect();
+            TraceRecord {
+                seq: i as u64 + 1,
+                ts_ms: 1_700_000_000_000 + i as u64 * 1000,
+                session_id: "ses_trace_bench".into(),
+                source: TraceSource::Tea,
+                role: if i % 5 == 0 { CallRole::Planner } else { CallRole::Main },
+                role_label: None,
+                user_input: Some(format!("user request {i} {}", "with some words ".repeat(4))),
+                request: Some(ModelRequest { model: "deepseek-v4-pro".into(), system: "system prompt ".repeat(60), messages, tools, params: json!({"max_output_tokens": 8192}) }),
+                response: Some(ModelResponse {
+                    text: format!("answer {i}: {}", "needle ".repeat(8) + &"detail ".repeat(60)),
+                    reasoning: Some("thinking step ".repeat(30)),
+                    reasoning_signature: Some("sig".into()),
+                    tool_calls: vec![ToolCallView { id: format!("call_{i}"), name: "read".into(), arguments: json!({"path": "src/lib.rs"}) }],
+                    finish_reason: Some("tool_calls".into()),
+                    usage: Some(TraceUsage { input_tokens: 1000, output_tokens: 100, cache_read_tokens: 500, cache_write_tokens: 10 }),
+                }),
+                tool_results: vec![ToolResultView { call_id: format!("call_{i}"), name: Some("read".into()), output: "tool output line\n".repeat(60), is_error: false }],
+                note: None,
+            }
+        })
+        .collect()
+}
+
+fn trace_bench_app(records: usize) -> (TempDir, Bench) {
+    let cfg = TempDir::new("trace_cfg");
+    let ws = TempDir::new("trace_ws");
+    let session_dir = ws.path().join("ses_trace_bench");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let recs = synth_trace_records(records);
+    let mut text = String::new();
+    for r in &recs {
+        text.push_str(&serde_json::to_string(r).unwrap());
+        text.push('\n');
+    }
+    std::fs::write(session_dir.join("trace.jsonl"), text).unwrap();
+    let mut b = Bench::new(cfg.path());
+    b.app.sidebar_open = false;
+    b.app.trace_window_open = true;
+    b.app.trace_homes_override = Some((cfg.path().join("claude_home"), cfg.path().join("codex_home")));
+    b.app.trace_sessions = vec![crate::trace_service::TraceSessionSummary {
+        id: "ses_trace_bench".into(),
+        source: tea_trace::TraceSource::Tea,
+        label: "bench trace".into(),
+        path: session_dir.to_string_lossy().into_owned(),
+        record_count: recs.len(),
+        updated_ms: 1,
+    }];
+    b.app.load_trace_session("ses_trace_bench");
+    b.app.select_trace_record(0);
+    (cfg, b)
+}
+
+#[test]
+#[ignore]
+fn bench_trace_view() {
+    let (_cfg, mut b) = trace_bench_app(200);
+    println!("PERF trace_view input: records={} query=<empty>", b.app.trace_records.len());
+    b.measure("trace_view", 2, 20);
+}
+
+#[test]
+#[ignore]
+fn bench_trace_search() {
+    let (_cfg, mut b) = trace_bench_app(200);
+    b.app.trace_query = "needle".into();
+    let filtered = b.app.filtered_trace_records();
+    println!("PERF trace_search input: records={} query=needle matches={}", b.app.trace_records.len(), filtered.len());
+    b.measure("trace_search", 2, 20);
+}
