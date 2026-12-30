@@ -1,12 +1,112 @@
 //! File editor tab (plain monospace text editor with line numbers, save, jump-to-line)
 //! and the structural Office preview (docx paragraphs/tables, pptx slides, xlsx sheets).
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, TextStyle, Ui, UiBuilder};
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Galley, Margin, Rect, RichText, Sense, Stroke, TextStyle, Ui, UiBuilder};
 use serde_json::Value;
 
 use crate::app::NativeApp;
 use crate::i18n::{t, tv};
 use crate::ui::Btn;
+
+// ------------------------------------------------------------------ editor render cache
+
+/// Line-count / widest-line statistics for one buffer text.
+struct EditorStatsEntry {
+    text: Arc<str>,
+    line_count: usize,
+    max_line_chars: usize,
+}
+
+/// Highlighted `LayoutJob` layout for one (text, path, font, palette, wrap) combination.
+/// `syntax::highlight` tokenizes the whole buffer and egui hashes the resulting job on every
+/// `layout_job` call; caching the returned `Arc<Galley>` makes idle editor frames compare
+/// the buffer text and return the cached galley without either cost.
+struct EditorGalleyEntry {
+    text: Arc<str>,
+    path: String,
+    font: FontId,
+    pal_hash: u64,
+    ppp_bits: u32,
+    wrap_bits: u32,
+    galley: Arc<Galley>,
+}
+
+#[derive(Default)]
+struct EditorRenderCache {
+    stats: Option<Arc<EditorStatsEntry>>,
+    galley: Option<Arc<EditorGalleyEntry>>,
+}
+
+fn editor_render_cache(ctx: &egui::Context) -> Arc<Mutex<EditorRenderCache>> {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<EditorRenderCache>>>(egui::Id::new("tea-editor-render-cache")).clone())
+}
+
+/// `(line_count, max_line_chars)` for `text` with the same semantics as
+/// `text.lines().count().max(1)` / `text.lines().map(chars().count()).max().unwrap_or(0)`,
+/// memoized on exact text equality (byte comparison — no false cache hits on edits).
+fn editor_stats_cached(ctx: &egui::Context, text: &str) -> (usize, usize) {
+    let cache = editor_render_cache(ctx);
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.stats.as_ref() {
+            if hit.text.as_bytes() == text.as_bytes() {
+                return (hit.line_count, hit.max_line_chars);
+            }
+        }
+    }
+    let line_count = text.lines().count().max(1);
+    let max_line_chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    if let Ok(mut guard) = cache.lock() {
+        guard.stats = Some(Arc::new(EditorStatsEntry { text: Arc::from(text), line_count, max_line_chars }));
+    }
+    (line_count, max_line_chars)
+}
+
+/// Cached highlighted galley for the editor's custom layouter. Validity requires exact text
+/// equality plus identical path (syntax language), font, palette, pixels-per-point and wrap
+/// width; any edit / file switch / theme switch / resize recomputes once.
+#[allow(clippy::too_many_arguments)]
+fn editor_layout_cached(
+    ui: &Ui,
+    cache: &Arc<Mutex<EditorRenderCache>>,
+    path: &str,
+    text: &str,
+    font: &FontId,
+    pal: &crate::theme::Palette,
+    pal_hash: u64,
+    wrap: f32,
+) -> Arc<Galley> {
+    let wrap_bits = wrap.to_bits();
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.galley.as_ref() {
+            if hit.wrap_bits == wrap_bits
+                && hit.ppp_bits == ppp_bits
+                && hit.pal_hash == pal_hash
+                && hit.font == *font
+                && hit.path == path
+                && hit.text.as_bytes() == text.as_bytes()
+            {
+                return Arc::clone(&hit.galley);
+            }
+        }
+    }
+    let job = crate::syntax::highlight(path, text, font, pal);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    if let Ok(mut guard) = cache.lock() {
+        guard.galley = Some(Arc::new(EditorGalleyEntry {
+            text: Arc::from(text),
+            path: path.to_string(),
+            font: font.clone(),
+            pal_hash,
+            ppp_bits,
+            wrap_bits,
+            galley: Arc::clone(&galley),
+        }));
+    }
+    galley
+}
 
 /// Editor shown for the active file tab (tabs mode: the file replaces the chat in the main
 /// column).
@@ -184,9 +284,8 @@ pub fn draw_editor_for(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui:
     crate::ui::solid_scroll_style(&mut body_ui);
     let font = FontId::monospace(12.5);
     let row_h = body_ui.fonts_mut(|f| f.row_height(&font));
-    let line_count = buf.content.lines().count().max(1);
     let scroll = buf.jump.take().map(|(line, _)| ((line.saturating_sub(4)) as f32 * row_h).max(0.0));
-    let max_line_chars = buf.content.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    let (line_count, max_line_chars) = editor_stats_cached(ctx, &buf.content);
     let content_w = (max_line_chars as f32 * 7.6 + 60.0).max(body.width() - 20.0);
     let read_only = buf.truncated;
     let mut changed = false;
@@ -261,9 +360,10 @@ pub fn draw_editor_for(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui:
             let text_color = pal.text;
             let font_clone = font.clone();
             let path_for_syntax = path.clone();
-            let mut layouter = move |ui: &Ui, s: &dyn egui::TextBuffer, _wrap: f32| {
-                let job = crate::syntax::highlight(&path_for_syntax, s.as_str(), &font_clone, pal);
-                ui.fonts_mut(|f| f.layout_job(job))
+            let editor_pal_hash = crate::ui::palette_hash(pal);
+            let editor_cache = editor_render_cache(ctx);
+            let mut layouter = move |ui: &Ui, s: &dyn egui::TextBuffer, wrap: f32| {
+                editor_layout_cached(ui, &editor_cache, &path_for_syntax, s.as_str(), &font_clone, pal, editor_pal_hash, wrap)
             };
             let te = egui::TextEdit::multiline(editing)
                 .id_salt(("editor", &path))
