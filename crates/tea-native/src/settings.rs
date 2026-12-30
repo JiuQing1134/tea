@@ -155,6 +155,8 @@ pub struct UiSettings {
     /// PTC (Programmatic Tool Calling) mode: the model sees only `run_code`
     /// plus a generated TypeScript SDK; its programs call the other tools.
     pub ptc: bool,
+    /// Layout convention mode: "" (follow config → enforce) or `off` / `warn` / `enforce` / `fix`.
+    pub layout_mode: String,
     pub context_window: String,
     /// Reasoning effort for the main model: "" (provider default), "off", "minimal", "low",
     /// "medium", "high", "xhigh", "max", "ultra", "ultrahigh", or a custom safe token.
@@ -235,6 +237,7 @@ impl Default for UiSettings {
             plan_first: true,
             verify_gate: true,
             ptc: false,
+            layout_mode: String::new(),
             context_window: String::new(),
             reasoning_effort: String::new(),
             step_timeout_secs: 300,

@@ -67,10 +67,7 @@ fn walk(
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<(String, bool)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir()))
-        .collect();
+    let mut entries: Vec<(String, bool)> = rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir())).collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, is_dir) in entries {
         let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
@@ -100,15 +97,7 @@ fn walk(
                 if !seen_root_dir.insert(top.clone()) {
                     continue;
                 }
-                push_finding(
-                    findings,
-                    AuditFinding {
-                        path: format!("{top}/"),
-                        rule: "root-dir".into(),
-                        message: v.message,
-                        suggestion: None,
-                    },
-                );
+                push_finding(findings, AuditFinding { path: format!("{top}/"), rule: "root-dir".into(), message: v.message, suggestion: None });
             } else {
                 push_finding(findings, AuditFinding { path: v.path, rule: v.rule, message: v.message, suggestion: v.suggestion });
             }

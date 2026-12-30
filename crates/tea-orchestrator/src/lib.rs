@@ -321,6 +321,9 @@ struct Inner {
     sem: Arc<Semaphore>,
     max_concurrent: usize,
     handles: Mutex<HashMap<String, Arc<TaskHandle>>>,
+    /// Workspace layout convention (resolved once from the workspace; tasks in
+    /// isolated worktrees build their own rules per worktree path).
+    layout: Arc<tea_layout::LayoutRules>,
 }
 
 #[derive(Clone)]
@@ -332,6 +335,7 @@ impl Orchestrator {
     pub fn new(cfg: OrchestratorConfig) -> Self {
         let (events, _) = broadcast::channel(1024);
         let max_concurrent = cfg.max_concurrent.max(1);
+        let layout = Arc::new(tea_layout::resolve_for(&cfg.workspace));
         Orchestrator {
             inner: Arc::new(Inner {
                 workspace: cfg.workspace,
@@ -348,6 +352,7 @@ impl Orchestrator {
                 sem: Arc::new(Semaphore::new(max_concurrent)),
                 max_concurrent,
                 handles: Mutex::new(HashMap::new()),
+                layout,
             }),
         }
     }
@@ -1248,6 +1253,7 @@ impl Inner {
             });
             let mut runner = Runner::new(self.provider.clone(), self.registry.clone(), log.clone(), ctx)
                 .with_policy(task_policy.clone())
+                .with_layout(self.layout.clone())
                 .with_approver(approver)
                 .with_delta_hook(delta_hook);
             if let Some(g) = &self.grant_sink {

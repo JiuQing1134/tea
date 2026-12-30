@@ -14,9 +14,7 @@ fn test_rule_line(p: ProfileKind) -> String {
 
 fn code_rule_line(p: ProfileKind, rules: &LayoutRules) -> String {
     match p {
-        ProfileKind::Rust => format!(
-            "Rust source: `<src>/<module>.rs` or `<src>/<module>/mod.rs` + `<src>/<module>/<sub>.rs` (snake_case; module name = file name); entries `<src>/main.rs`, `<src>/lib.rs`; extras: `examples/`, `benches/`, `crates/`."
-        ),
+        ProfileKind::Rust => "Rust source: `<src>/<module>.rs` or `<src>/<module>/mod.rs` + `<src>/<module>/<sub>.rs` (snake_case; module name = file name); entries `<src>/main.rs`, `<src>/lib.rs`; extras: `examples/`, `benches/`, `crates/`.".to_string(),
         ProfileKind::Python => format!(
             "Python source: `{}`/<package>/`<module>.py` (snake_case; package dirs hold `__init__.py`); entry `<src>/main.py` or `<package>/__main__.py`.",
             rules.dirs.src
@@ -70,7 +68,10 @@ pub fn render_prompt(rules: &LayoutRules, mode: LayoutMode) -> String {
         "- Docs: `docs/<kebab-topic>.md`; scripts: `scripts/<name>.<ext>`; config: `config/`; data: `data/`; assets: `assets/`; fixtures: `{}` (file names lower-case ASCII words; `-` or `_` separators).\n",
         rules.dirs.fixtures
     ));
-    out.push_str(&format!("- Scratch / temporary files (and anything unimportant or throw-away): `{}/` only — never at the workspace root.\n", rules.scratch_dir));
+    out.push_str(&format!(
+        "- Scratch / temporary files (and anything unimportant or throw-away): `{}/` only — never at the workspace root.\n",
+        rules.scratch_dir
+    ));
     out.push_str(&format!("- Allowed top-level directories: {}.\n", rules.declared_root_dirs.iter().cloned().collect::<Vec<_>>().join(", ")));
     let root_files: Vec<&str> = rules.allow_root_files.iter().map(|s| s.as_str()).collect();
     out.push_str(&format!("- Allowed root files: {}.\n", root_files.join(", ")));

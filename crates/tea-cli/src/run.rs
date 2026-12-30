@@ -98,7 +98,8 @@ pub(crate) fn register_subagent(
         return;
     }
     let child_tools: Vec<Arc<dyn tea_tools::tool::Tool>> = registry.tools().into_iter().filter(|t| t.spec().name != "subagent").collect();
-    registry.register(tea_core::SubagentTool::new(provider, child_tools, policy.clone(), model, config).into_arc());
+    let layout = Arc::new(tea_layout::resolve_for(policy.workspace_root()));
+    registry.register(tea_core::SubagentTool::new(provider, child_tools, policy.clone(), model, config).with_layout(Some(layout)).into_arc());
 }
 
 /// Validated wiring contributed by installed, enabled plugins (hooks + MCP).
@@ -388,6 +389,8 @@ pub struct RunArgs {
     pub compact_llm: bool,
     /// PTC mode: the model sees only `run_code` + a generated SDK.
     pub ptc: bool,
+    /// `--layout-mode` override (off | warn | enforce | fix).
+    pub layout_mode: Option<String>,
     /// Raw `--reasoning-effort` flag: default|auto (provider default), off|none,
     /// minimal|low|medium|high|xhigh|max|ultra|ultrahigh, or any custom safe
     /// level token (lowercase letters/digits/`-`/`_`, ≤32 chars).
@@ -690,6 +693,9 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         workspace: cwd.clone(),
         ttl_days: eff.config.approval_grant_ttl_days,
     }));
+    let layout_rules = Arc::new(tea_layout::resolve_for(&cwd));
+    let auto_clean_scratch = layout_rules.auto_clean_scratch;
+    runner = runner.with_layout(layout_rules.clone());
     if let Some(d) = &diagnostics {
         runner = runner.with_diagnostics(d.clone());
     }
@@ -727,6 +733,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         team_home: None,
         ptc: args.ptc,
         ptc_limits: Default::default(),
+        layout_mode: parse_layout_mode_arg(args.layout_mode.as_deref())?,
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let outcome = match history {
@@ -737,6 +744,9 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         d.shutdown().await;
     }
     shutdown_mcp(&mcp_sessions).await;
+    if auto_clean_scratch {
+        let _ = tea_layout::clean_scratch(&cwd, &layout_rules.scratch_dir, true);
+    }
     let exit = match &outcome {
         RunOutcome::Finished { .. } => 0,
         _ => 1,
@@ -777,6 +787,16 @@ pub struct RpcArgs {
     pub reasoning_effort: Option<String>,
     /// PTC mode: the model sees only `run_code` + a generated SDK.
     pub ptc: bool,
+    /// `--layout-mode` override (off | warn | enforce | fix).
+    pub layout_mode: Option<String>,
+}
+
+/// Parse a `--layout-mode` value (`off | warn | enforce | fix`); empty/absent → `None`.
+pub(crate) fn parse_layout_mode_arg(raw: Option<&str>) -> anyhow::Result<Option<tea_layout::LayoutMode>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => tea_layout::parse_mode(m).map(Some).map_err(|e| anyhow::anyhow!(e)),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn parse_policy_mode(mode: Option<&str>) -> anyhow::Result<tea_policy::PolicyMode> {
@@ -864,6 +884,7 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     run_cfg.role_models = role_models(&eff);
     run_cfg.compaction_llm = eff.config.compaction_llm.unwrap_or(false);
     run_cfg.ptc = args.ptc;
+    run_cfg.layout_mode = parse_layout_mode_arg(args.layout_mode.as_deref())?;
     // Apply `[compaction]` + `[team]` from config (clamped in the helper).
     // `team_home` stays rooted at this config dir so tests/embedded hosts stay
     // isolated from the user's real `~/.tea`.
@@ -1448,6 +1469,8 @@ pub struct TuiArgs {
     pub compact_llm: bool,
     /// PTC mode: the model sees only `run_code` + a generated SDK.
     pub ptc: bool,
+    /// `--layout-mode` override (off | warn | enforce | fix).
+    pub layout_mode: Option<String>,
     pub cwd: Option<PathBuf>,
     pub resume: Option<String>,
 }
@@ -1580,6 +1603,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     let provider_for_verifier = provider.clone();
     let mut runner = Runner::new(provider, registry, log.clone(), ctx)
         .with_policy(policy)
+        .with_layout(Arc::new(tea_layout::resolve_for(&cwd)))
         .with_approver(Arc::new(TuiApprover { input: input.clone() }))
         .with_delta_hook(Arc::new(|_step, kind, delta| {
             if kind == "text" {
@@ -1619,6 +1643,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         team_home: None,
         ptc: args.ptc,
         ptc_limits: Default::default(),
+        layout_mode: parse_layout_mode_arg(args.layout_mode.as_deref())?,
     };
     apply_effective_settings(&mut run_cfg, &eff);
     println!("Tea TUI · provider {} · model {} · policy {:?}", cfg.provider, cfg.model, policy_mode);
@@ -2556,6 +2581,18 @@ pub fn doctor() -> anyhow::Result<i32> {
         None => println!("verifier: disabled"),
     }
     println!("compaction llm summary: {}", if eff.config.compaction_llm.unwrap_or(false) { "on" } else { "off" });
+    {
+        let layout = tea_layout::resolve_for(&cwd);
+        let profiles = if layout.profiles.is_empty() { "generic".to_string() } else { layout.profiles.iter().map(|p| p.label()).collect::<Vec<_>>().join(",") };
+        println!(
+            "layout: mode={} profiles={} configured={} lenient={} scratch={}",
+            layout.mode.as_str(),
+            profiles,
+            layout.configured,
+            layout.lenient(),
+            layout.scratch_dir
+        );
+    }
     match subagent_config(&eff) {
         Some(sa) => {
             let steps = if sa.max_steps == 0 { "unlimited".to_string() } else { sa.max_steps.to_string() };

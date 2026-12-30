@@ -13,9 +13,10 @@
 //! work with recent transcript context. Every failure is returned as a plain
 //! `String` suitable for a tool result.
 
-use crate::types::{BusError, BusMessage, Handoff, PeerState, BROADCAST, MAX_PEER_ID_CHARS};
+use crate::types::{BusError, BusMessage, Handoff, PeerState, BROADCAST, DEFAULT_LEASE_MS, MAX_PEER_ID_CHARS};
 use crate::Bus;
 use serde_json::{json, Map, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Names of all model-facing interop bus tools, in definition order.
 pub const TOOL_NAMES: [&str; 7] = ["agent_list", "agent_status", "agent_transcript", "agent_tasks", "agent_send", "agent_inbox", "agent_handoff"];
@@ -47,7 +48,7 @@ pub fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "agent_list",
-            "description": "List every agent peer on the shared interop bus (Tea harness sessions, Claude Code, Codex, ACP agents): peer id, provider, display name, status, current task, current operation and progress. Use agent_status for full details.",
+            "description": "List every agent peer on the shared interop bus (Tea harness sessions, Claude Code, Codex, ACP agents): peer id, provider, display name, status, live/stale lease flags, current task, current operation and progress. Use agent_status for full details.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -56,7 +57,7 @@ pub fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "agent_status",
-            "description": "Read one peer's full state from the interop bus: status, current_task, current operation (tool, summary, resource, since_ms), progress, task list, token usage and timestamps.",
+            "description": "Read one peer's full state from the interop bus: status, current_task, current operation (tool, summary, resource, since_ms), progress, task list, token usage, timestamps and live/stale lease flags.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -235,18 +236,34 @@ fn validate_peer_arg(peer: &str, allow_broadcast: bool) -> Result<String, String
 
 // --- tool implementations --------------------------------------------------
 
+/// Current Unix epoch milliseconds (the bus clock used for liveness checks).
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// `(live, stale)` for a peer at `now_ms` under [`DEFAULT_LEASE_MS`]: a peer
+/// is stale when it is still marked online but its lease has lapsed.
+fn peer_liveness(peer: &PeerState, now_ms: u64) -> (bool, bool) {
+    let live = peer.is_live(now_ms, DEFAULT_LEASE_MS);
+    (live, peer.online && !live)
+}
+
 fn cmd_list(bus: &Bus) -> Result<Value, String> {
     let state = bus.snapshot().map_err(bus_err)?;
+    let now = now_ms();
     let peers: Vec<Value> = state
         .peers
         .into_values()
         .take(MAX_LIST_PEERS)
         .map(|p| {
+            let (live, stale) = peer_liveness(&p, now);
             json!({
                 "peer": p.peer,
                 "provider": p.provider,
                 "name": p.name,
                 "status": p.status,
+                "live": live,
+                "stale": stale,
                 "current_task": p.current_task,
                 "operation": p.operation,
                 "progress": p.progress,
@@ -261,7 +278,13 @@ fn cmd_status(bus: &Bus, args: &Value) -> Result<Value, String> {
     let peer = validate_peer_arg(&require_str(args, "peer")?, false)?;
     let state = bus.snapshot().map_err(bus_err)?;
     let found = state.peers.into_values().find(|p| p.peer == peer).ok_or_else(|| format!("peer `{peer}` not found on the bus"))?;
-    serde_json::to_value(&found).map_err(|e| format!("serialize peer state: {e}"))
+    let (live, stale) = peer_liveness(&found, now_ms());
+    let mut value = serde_json::to_value(&found).map_err(|e| format!("serialize peer state: {e}"))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("live".to_string(), Value::Bool(live));
+        obj.insert("stale".to_string(), Value::Bool(stale));
+    }
+    Ok(value)
 }
 
 fn cmd_transcript(bus: &Bus, args: &Value) -> Result<Value, String> {
@@ -456,14 +479,21 @@ mod tests {
         assert_eq!(arr[0]["progress"]["done"], 1);
         assert_eq!(arr[0]["progress"]["total"], 3);
         assert!(arr[0]["updated_ms"].as_u64().unwrap() > 0);
+        assert_eq!(arr[0]["live"], true);
+        assert_eq!(arr[0]["stale"], false);
         assert_eq!(arr[1]["peer"], "codex:xyz");
         assert_eq!(arr[1]["status"], "idle");
+        assert_eq!(arr[1]["live"], true);
+        assert_eq!(arr[1]["stale"], false);
         // Null args behave like an empty object.
         assert_eq!(call(&bus, "tea:ses_1", "agent_list", Value::Null).as_array().unwrap().len(), 2);
 
-        // agent_status: full state.
+        // agent_status: full state plus live/stale lease flags.
         let status = call(&bus, "tea:ses_1", "agent_status", json!({"peer": "claude:abc"}));
-        assert_eq!(status, serde_json::to_value(&published).unwrap());
+        let mut expected = serde_json::to_value(&published).unwrap();
+        expected["live"] = json!(true);
+        expected["stale"] = json!(false);
+        assert_eq!(status, expected);
         assert_eq!(status["tasks"][0]["title"], "Fix parser");
         assert_eq!(status["usage"]["tokens_in"], 100);
         let err = call_tool(&bus, "tea:ses_1", "agent_status", &json!({"peer": "ghost:none"})).unwrap_err();
@@ -520,6 +550,93 @@ mod tests {
         let (empty_dir, empty_bus) = temp_bus("read-empty");
         assert_eq!(call(&empty_bus, "tea:ses_1", "agent_tasks", Value::Null), json!([]));
         let _ = std::fs::remove_dir_all(&empty_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_list_and_status_expose_live_and_stale_leases() {
+        let (dir, bus) = temp_bus("liveness");
+        let now = now_ms();
+        let old = now.saturating_sub(DEFAULT_LEASE_MS + 60_000);
+        let stale = PeerState {
+            peer: "claude:stale".into(),
+            provider: "claude".into(),
+            name: "Stale Claude".into(),
+            status: PeerStatus::Working,
+            current_task: Some("crashed mid-task".into()),
+            online: true,
+            updated_ms: old,
+            last_seen_ms: old,
+            ..Default::default()
+        };
+        let offline = PeerState {
+            peer: "claude:offline".into(),
+            provider: "claude".into(),
+            name: "Offline Claude".into(),
+            status: PeerStatus::Offline,
+            updated_ms: old,
+            last_seen_ms: old,
+            ..Default::default()
+        };
+        // Seed the log directly so last_seen_ms is older than the lease.
+        let mut log = String::new();
+        log.push_str(
+            &serde_json::to_string(&json!({"seq": 1, "ts": "2026-01-01T00:00:00Z", "actor": "bus", "kind": "bus/created", "data": {"version": 1}})).unwrap(),
+        );
+        log.push('\n');
+        for (i, state) in [&stale, &offline].into_iter().enumerate() {
+            let event = json!({
+                "seq": i as u64 + 2,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": state.peer,
+                "kind": "peer/state",
+                "data": state,
+            });
+            log.push_str(&serde_json::to_string(&event).unwrap());
+            log.push('\n');
+        }
+        std::fs::write(bus.dir().join("bus.jsonl"), log).unwrap();
+
+        let list = call(&bus, "tea:ses_1", "agent_list", json!({}));
+        let arr = list.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["peer"], "claude:offline");
+        assert_eq!(arr[0]["live"], false);
+        assert_eq!(arr[0]["stale"], false, "offline peers are not stale");
+        assert_eq!(arr[1]["peer"], "claude:stale");
+        assert_eq!(arr[1]["live"], false);
+        assert_eq!(arr[1]["stale"], true, "online peer past its lease is stale");
+        assert_eq!(arr[1]["status"], "working", "raw stored status is shown as-is");
+
+        let status = call(&bus, "tea:ses_1", "agent_status", json!({"peer": "claude:stale"}));
+        assert_eq!(status["live"], false);
+        assert_eq!(status["stale"], true);
+        assert_eq!(status["status"], "working");
+        assert_eq!(status["current_task"], "crashed mid-task");
+        assert_eq!(status["last_seen_ms"], json!(old));
+        let offline_status = call(&bus, "tea:ses_1", "agent_status", json!({"peer": "claude:offline"}));
+        assert_eq!(offline_status["live"], false);
+        assert_eq!(offline_status["stale"], false);
+
+        // Freshly published peers are live and not stale.
+        let fresh = bus.publish_state(&peer("claude:fresh", "claude", "Fresh Claude", PeerStatus::Working)).unwrap();
+        let list = call(&bus, "tea:ses_1", "agent_list", json!({}));
+        let fresh_entry = list.as_array().unwrap().iter().find(|p| p["peer"] == "claude:fresh").expect("fresh entry");
+        assert_eq!(fresh_entry["live"], true);
+        assert_eq!(fresh_entry["stale"], false);
+        let fresh_status = call(&bus, "tea:ses_1", "agent_status", json!({"peer": "claude:fresh"}));
+        assert_eq!(fresh_status["live"], true);
+        assert_eq!(fresh_status["stale"], false);
+        assert_eq!(fresh_status["last_seen_ms"], json!(fresh.last_seen_ms));
+
+        // Expiring the stale peer marks it offline, so it is neither live nor stale.
+        let expired = bus.expire_stale(now, DEFAULT_LEASE_MS).unwrap();
+        assert_eq!(expired, vec!["claude:stale".to_string()]);
+        let after = call(&bus, "tea:ses_1", "agent_status", json!({"peer": "claude:stale"}));
+        assert_eq!(after["status"], "offline");
+        assert_eq!(after["online"], false);
+        assert_eq!(after["live"], false);
+        assert_eq!(after["stale"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

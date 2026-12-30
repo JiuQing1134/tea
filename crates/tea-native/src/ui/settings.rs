@@ -2015,6 +2015,36 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
     }) {
         app.toggle_section("Plan");
     };
+    let collapsed_layout = app.settings.collapsed_sections.iter().any(|s| s == "Layout");
+    if section(pal, ui, "Layout", collapsed_layout, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(t("Layout convention")).size(12.0).color(pal.text_2));
+            let cur = app.settings.layout_mode.clone();
+            let label = match cur.as_str() {
+                "off" => t("Off"),
+                "warn" => t("Warn"),
+                "enforce" => t("Enforce"),
+                "fix" => t("Fix automatically"),
+                _ => t("Follow config (default)"),
+            };
+            egui::ComboBox::from_id_salt("sd-layout-mode").selected_text(RichText::new(label).size(12.5).color(pal.text)).width(180.0).show_ui(ui, |ui| {
+                for (val, key) in [("", "Follow config (default)"), ("enforce", "Enforce"), ("warn", "Warn"), ("fix", "Fix automatically"), ("off", "Off")] {
+                    if ui.selectable_label(cur == val, t(key)).clicked() && cur != val {
+                        app.set_layout_mode(val);
+                    }
+                }
+            });
+        });
+        ui.label(
+            RichText::new(t(
+                "New files must follow the workspace layout convention (src/ tests/ docs/ scripts/ layout and naming); scratch files belong under .tea/scratch/. Mode changes apply to subsequent turns.",
+            ))
+            .size(11.0)
+            .color(pal.muted),
+        );
+    }) {
+        app.toggle_section("Layout");
+    };
     let collapsed_reasoning = app.settings.collapsed_sections.iter().any(|s| s == "Reasoning");
     if section(pal, ui, "Reasoning", collapsed_reasoning, |ui| {
         ui.horizontal_wrapped(|ui| {

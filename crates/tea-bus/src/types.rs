@@ -66,6 +66,9 @@ pub const BROADCAST: &str = "*";
 pub const DEFAULT_MESSAGE_KIND: &str = "note";
 /// Kind of the message delivered to the target inbox by [`Bus::handoff`](crate::Bus::handoff).
 pub const HANDOFF_MESSAGE_KIND: &str = "handoff";
+/// Default peer lease in milliseconds (2 minutes): a peer that has not
+/// published or heartbeated within this window is no longer considered live.
+pub const DEFAULT_LEASE_MS: u64 = 120_000;
 
 fn initial_transcript_seq() -> u64 {
     1
@@ -311,6 +314,23 @@ pub struct PeerState {
     pub last_seen_ms: u64,
 }
 
+impl PeerState {
+    /// Whether this peer holds a live lease at `now_ms` with duration `ttl_ms`.
+    ///
+    /// A peer is live when it is `online`, its status is not
+    /// [`PeerStatus::Offline`], and its last report is at most `ttl_ms` old:
+    /// `now_ms.saturating_sub(last_seen_ms) <= ttl_ms`. When `last_seen_ms` is
+    /// zero, `updated_ms` is used as the fallback timestamp; when both are
+    /// zero the peer is not live.
+    pub fn is_live(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        if !self.online || self.status == PeerStatus::Offline {
+            return false;
+        }
+        let seen = if self.last_seen_ms != 0 { self.last_seen_ms } else { self.updated_ms };
+        seen != 0 && now_ms.saturating_sub(seen) <= ttl_ms
+    }
+}
+
 /// One chat transcript entry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TranscriptEntry {
@@ -535,6 +555,46 @@ mod tests {
 
         let state: BusState = serde_json::from_str(r#"{"next_transcript_seq":7}"#).unwrap();
         assert_eq!(state.next_transcript_seq, 7);
+    }
+
+    #[test]
+    fn peer_state_is_live_boundaries() {
+        assert_eq!(DEFAULT_LEASE_MS, 120_000);
+        let mut state = PeerState { peer: "p".into(), status: PeerStatus::Working, online: true, last_seen_ms: 1_000, updated_ms: 900, ..Default::default() };
+        assert!(state.is_live(1_000, 500), "fresh peer is live");
+        assert!(state.is_live(1_200, 500), "peer within the ttl is live");
+        assert!(state.is_live(1_500, 500), "exactly at the ttl boundary is still live");
+        assert!(!state.is_live(1_501, 500), "one ms past the ttl is expired");
+        assert!(state.is_live(0, 500), "a clock before last_seen saturates to zero");
+        assert!(state.is_live(1_000, 0), "zero ttl is live only at the same instant");
+        assert!(!state.is_live(1_001, 0), "zero ttl expires one ms later");
+
+        // Zero last_seen_ms falls back to updated_ms.
+        state.last_seen_ms = 0;
+        assert!(state.is_live(1_400, 500), "fallback to updated_ms");
+        assert!(!state.is_live(1_401, 500), "fallback boundary");
+
+        // Both timestamps zero -> never live.
+        state.updated_ms = 0;
+        assert!(!state.is_live(0, u64::MAX));
+        assert!(!state.is_live(u64::MAX, 500));
+
+        // Offline / non-online peers are never live, even with a fresh timestamp.
+        state.last_seen_ms = 1_000;
+        state.updated_ms = 1_000;
+        state.status = PeerStatus::Offline;
+        assert!(!state.is_live(1_000, 500));
+        state.status = PeerStatus::Idle;
+        state.online = false;
+        assert!(!state.is_live(1_000, 500));
+
+        // Every non-offline status is live while online and within the ttl.
+        state.online = true;
+        for status in [PeerStatus::Idle, PeerStatus::Working, PeerStatus::WaitingApproval, PeerStatus::WaitingInput, PeerStatus::Done] {
+            state.status = status;
+            assert!(state.is_live(1_500, 500), "{status}");
+            assert!(!state.is_live(1_501, 500), "{status}");
+        }
     }
 
     #[test]

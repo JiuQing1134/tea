@@ -49,7 +49,7 @@ fn claude_fake_discovery_adoption_queue_and_guidance() {
     let claude_dir = paths.claude_home.clone();
     std::fs::create_dir_all(&claude_dir).unwrap();
     std::env::set_var("TEA_FAKE_CLAUDE_DIR", &claude_dir);
-    std::env::set_var("TEA_FAKE_CLAUDE_TURN_MS", "350");
+    std::env::set_var("TEA_FAKE_CLAUDE_TURN_MS", "1500");
     std::env::remove_var("TEA_FAKE_CLAUDE_REPLY_SUFFIX");
 
     let ext_sid = "seed0001-1111-4222-8333-000000000001";
@@ -91,7 +91,7 @@ fn claude_fake_discovery_adoption_queue_and_guidance() {
     assert!(!orig.managed && orig.status == AgentStatus::Working);
 
     // After the turn finishes, follow-ups wake the same background session.
-    std::thread::sleep(Duration::from_millis(550));
+    std::thread::sleep(Duration::from_millis(2200));
     let idle = hub.refresh();
     let copy_idle = idle.agents.iter().find(|a| a.key == adopted.key).unwrap();
     assert_eq!(copy_idle.status, AgentStatus::Idle, "{copy_idle:?}");
@@ -102,9 +102,9 @@ fn claude_fake_discovery_adoption_queue_and_guidance() {
     // Sending while busy queues instead of killing the turn.
     let queued = hub.send(&adopted.key, "queued follow up", false).unwrap();
     assert!(queued.queued, "busy Claude background session queues the message: {queued:?}");
-    std::thread::sleep(Duration::from_millis(650));
+    std::thread::sleep(Duration::from_millis(2000));
     hub.refresh(); // flush_queues sends the queued message (stops + wakes)
-    std::thread::sleep(Duration::from_millis(650));
+    std::thread::sleep(Duration::from_millis(2000));
     let after_queue = hub.refresh();
     let tl3 = hub.timeline(&adopted.key).unwrap();
     assert!(
@@ -118,7 +118,7 @@ fn claude_fake_discovery_adoption_queue_and_guidance() {
     let d = hub.set_directive(&adopted.key, "finish the migration", true, 2).unwrap();
     assert!(d.active && d.nudges == 0);
     hub.refresh();
-    std::thread::sleep(Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(2000));
     let guided = hub.refresh();
     let (_, d) = guided.directives.iter().find(|(k, _)| k == &adopted.key).expect("directive persisted");
     assert!(d.completed && !d.active, "marker completes the directive: {d:?}");

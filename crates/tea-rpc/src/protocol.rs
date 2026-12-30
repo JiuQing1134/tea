@@ -131,6 +131,12 @@ pub enum RpcCommand {
     SetPtcMode {
         enabled: bool,
     },
+    /// Live layout-convention mode switch for subsequent turns:
+    /// `off | warn | enforce | fix`. The next turn's system prompt section and
+    /// new-file gate use it; the running turn keeps its starting config.
+    SetLayoutMode {
+        mode: String,
+    },
     /// Explicitly acknowledge untrusted content and keep later turns untainted.
     /// This is rejected while a turn is active so an in-flight tainted result
     /// cannot be "cleared" out from under the kernel.
@@ -613,6 +619,18 @@ mod tests {
         assert_eq!(s, r#"{"type":"set_ptc_mode","enabled":true}"#);
         // Missing `enabled` is rejected (fail-closed parse, no silent default).
         assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"set_ptc_mode"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_and_serializes_set_layout_mode_command() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"l1","type":"set_layout_mode","mode":"fix"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("l1"));
+        assert_eq!(f.command, RpcCommand::SetLayoutMode { mode: "fix".into() });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"set_layout_mode","mode":"off"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::SetLayoutMode { mode: "off".into() });
+        let s = serde_json::to_string(&RpcCommand::SetLayoutMode { mode: "enforce".into() }).unwrap();
+        assert_eq!(s, r#"{"type":"set_layout_mode","mode":"enforce"}"#);
+        assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"set_layout_mode"}"#).is_err());
     }
 
     #[test]

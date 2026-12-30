@@ -23,6 +23,7 @@ tea-dap = { path = "../tea-dap" }
 tea-agents = { path = "../tea-agents" }
 tea-bus = { path = "../tea-bus" }
 tea-team = { path = "../tea-team" }
+tea-layout = { path = "../tea-layout" }
 raw-window-handle = "0.6"
 tokio.workspace = true
 uuid.workspace = true

@@ -650,6 +650,13 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     if let Some(dock) = app.pending_chat_dock.take() {
         app.set_chat_dock(dock, ctx);
     }
+    // Invariant: the chat panel must stay reachable. If the sidebar is collapsed while
+    // the chat is docked in it (a direct assignment that bypassed
+    // `NativeApp::set_sidebar_open`, or an old persisted config), re-dock the chat to
+    // the main column before drawing anything this frame.
+    if app.sync_chat_dock_with_sidebar() {
+        app.save_settings();
+    }
     // Before this frame draws/raises any window: on a pointer press remember whether the
     // settings window was in front. On desktop settings is its own OS window: clicking the
     // main window puts main in front (and takes OS focus), so the rail gear must know the
@@ -718,6 +725,11 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
         }
     }
     app.pump();
+    // Keep the frame loop alive until an armed awaiting-turn-start latch times out, so
+    // a provider that never emits `turn/started` cannot leave the composer queued forever.
+    if let Some(remaining) = app.awaiting_turn_start_remaining() {
+        ctx.request_repaint_after(remaining);
+    }
     // Debug (DAP) worker snapshot: repaint while a launch/continue is pending.
     if app.poll_debug() {
         ctx.request_repaint_after(Duration::from_millis(80));
@@ -807,6 +819,11 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     overlays::draw_approval_modal(app, ctx);
     chat::draw_chat_menu(app, ctx);
     palette::draw(app, ctx);
+    // A sidebar toggle executed from the command palette runs after the layout was drawn;
+    // re-dock the chat now so the invariant holds by the end of this frame too.
+    if app.sync_chat_dock_with_sidebar() {
+        app.save_settings();
+    }
     window_edges(ctx);
 
     // Remember the focused widget so Edit-menu commands can restore it after egui's
@@ -1150,6 +1167,15 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
             app.policy_popup = false;
             app.session_menu = None;
             app.rail_menu = None;
+        } else if !modal_open && app.awaiting_turn_start && !app.connecting {
+            // Esc cancels a prompt that is still waiting for `turn/started`: tell the
+            // connected sidecar to cancel, release the soft busy latch (so the composer
+            // and queue are usable again), and let a queued message proceed.
+            if app.rpc.is_some() {
+                app.cancel_turn();
+            }
+            app.clear_awaiting_turn_start();
+            app.drain_queued();
         } else if !modal_open && app.state.is_busy() && !app.connecting {
             // Esc stops the running turn; anything queued is sent when it ends.
             app.cancel_turn();
@@ -1210,8 +1236,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
         app.save_active_file();
     }
     if h.toggle_sidebar {
-        app.sidebar_open = !app.sidebar_open;
-        app.save_settings();
+        app.set_sidebar_open(!app.sidebar_open, ctx);
     }
     if h.open_files {
         sidebar::select_view(app, crate::app::LeftView::Files, ctx);
@@ -1633,6 +1658,11 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
     ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
         sidebar::draw_rail(app, ui, rail_rect, ctx);
     });
+    // The rail's active-icon click collapses the sidebar directly; re-dock the chat
+    // before laying out columns if it was docked there, so it never blinks out.
+    if app.sync_chat_dock_with_sidebar() {
+        app.save_settings();
+    }
 
     let side_max = sidebar_max_width(avail, rail_w);
     let mut main_left = body.min.x + rail_w;
@@ -1656,6 +1686,7 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
             let started_open = sash_drag_started_open(press_dx, app.sidebar_open);
             let (open, w) = sash_drag_state(started_open, app.side_w, intended, SIDE_MIN_W, side_max);
             app.sidebar_open = open;
+            let _ = app.sync_chat_dock_with_sidebar();
             if open {
                 app.side_w = w;
             }
@@ -1694,10 +1725,8 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
         // last-opened view at that width. A single click does nothing (VS Code); the rail
         // icons / Ctrl+B still toggle the sidebar.
         if resp.double_clicked() {
-            app.sidebar_open = true;
             app.side_w = SIDE_DEFAULT_W.clamp(SIDE_MIN_W, side_max);
-            app.save_settings();
-            ctx.request_repaint();
+            app.set_sidebar_open(true, ctx);
         }
         if resp.drag_stopped() {
             app.save_settings();

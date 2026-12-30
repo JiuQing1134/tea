@@ -1478,6 +1478,54 @@ async fn ptc_program_filters_tools_and_denies_direct_calls() -> Result<String, S
     }
 }
 
+async fn layout_enforces_naming_and_routes_new_files() -> Result<String, String> {
+    let dir = temp_dir("layout_convention");
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let script = vec![
+        MockProvider::tool_call("bad1", "write", serde_json::json!({"path": "helper.rs", "content": "pub fn h() {}\n"})),
+        MockProvider::tool_call("ok1", "write", serde_json::json!({"path": "src/helper.rs", "content": "pub fn h() {}\n"})),
+        MockProvider::text("done"),
+    ];
+    let (r, log) = mock_runner(&dir, script);
+    let rules = tea_layout::LayoutRules::build(&dir, None, Some(tea_layout::LayoutMode::Enforce), None, false);
+    let r = r.with_layout(Arc::new(rules));
+    let mut cfg = RunConfig::new("mock");
+    cfg.verify_gate = false;
+    let out = r.run_turn("add helper", &cfg, CancellationToken::new()).await;
+    let mut problems = Vec::new();
+    if !matches!(out, RunOutcome::Finished { .. }) {
+        problems.push(format!("turn did not finish: {out:?}"));
+    }
+    if dir.join("helper.rs").exists() {
+        problems.push("misplaced root file was written".into());
+    }
+    if !dir.join("src/helper.rs").is_file() {
+        problems.push("suggested path src/helper.rs was not written".into());
+    }
+    let log = log.lock().unwrap();
+    let evs = log.events();
+    match evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "bad1") {
+        Some(e) if e.data["status"] == "error" && e.data["preview"].as_str().unwrap_or("").contains("Suggested path: `src/helper.rs`") => {}
+        other => problems.push(format!("misplaced new file should be rejected with a suggestion, got {other:?}")),
+    }
+    if !evs.iter().any(|e| e.kind == "layout/violation" && e.data["rule"] == "root-file" && e.data["suggestion"] == "src/helper.rs") {
+        problems.push("layout/violation event missing".into());
+    }
+    if !evs.iter().any(|e| e.kind == "tool/result" && e.data["call_id"] == "ok1" && e.data["status"] == "ok") {
+        problems.push("the suggested path was not accepted".into());
+    }
+    let ledger = tea_layout::read_ledger(&dir);
+    if !ledger.iter().any(|e| e.path == "src/helper.rs" && e.action == "created") {
+        problems.push("agent-files ledger missing the created file".into());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if problems.is_empty() {
+        Ok("layout convention rejected a root-level Rust file with Suggested path src/helper.rs, accepted the retry, logged the violation event and recorded the agent-created file".into())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
 pub async fn run_all() -> EvalReport {
     let outcomes: Vec<(&str, Result<String, String>)> = vec![
         ("edit_without_read_rejected", edit_without_read_rejected().await),
@@ -1503,6 +1551,7 @@ pub async fn run_all() -> EvalReport {
         ("background_job_streams_and_waits", background_job_streams_and_waits().await),
         ("auto_verify_runs_by_default_and_fails_back_until_pass", auto_verify_runs_by_default_and_fails_back_until_pass().await),
         ("ptc_program_filters_tools_and_denies_direct_calls", ptc_program_filters_tools_and_denies_direct_calls().await),
+        ("layout_enforces_naming_and_routes_new_files", layout_enforces_naming_and_routes_new_files().await),
     ];
     let mut results = Vec::new();
     for (name, res) in outcomes {
@@ -1523,6 +1572,6 @@ mod tests {
     async fn all_mock_scenarios_pass() {
         let report = run_all().await;
         assert!(report.all_passed(), "{}", report.to_markdown());
-        assert_eq!(report.results.len(), 23);
+        assert_eq!(report.results.len(), 24);
     }
 }

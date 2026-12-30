@@ -47,6 +47,25 @@ impl Headless {
         h.step(vec![]);
         h
     }
+    /// Headless app bound to an explicit config directory so it never reads or writes the
+    /// developer's real `~/.tea` and is independent of `TEA_CONFIG_DIR`.
+    fn with_cfg(w: f32, h: f32, cfg: std::path::PathBuf) -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let app = NativeApp::with_ctx_test(&ctx, cfg);
+        let mut out = Self {
+            ctx,
+            app,
+            time: 0.0,
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(w, h)),
+            commands: Vec::new(),
+            cursor_icon: egui::CursorIcon::Default,
+            shapes: Vec::new(),
+        };
+        out.step(vec![]);
+        out.step(vec![]);
+        out
+    }
     fn step(&mut self, events: Vec<Event>) {
         self.time += 1.0 / 60.0;
         let input = RawInput { screen_rect: Some(self.screen), time: Some(self.time), events, ..Default::default() };
@@ -941,6 +960,16 @@ fn headless_ui_flow() {
     assert!(h.app.settings.ptc, "set_ptc_mode persists in UiSettings");
     h.app.set_ptc_mode(false);
     assert!(!h.app.settings.ptc);
+    // Layout convention mode defaults to follow-config and its setter persists.
+    assert!(h.app.settings.layout_mode.is_empty(), "layout mode defaults to follow config");
+    h.app.set_layout_mode("fix");
+    assert_eq!(h.app.settings.layout_mode, "fix", "set_layout_mode persists in UiSettings");
+    h.app.set_layout_mode("off");
+    assert_eq!(h.app.settings.layout_mode, "off");
+    h.app.set_layout_mode("bogus");
+    assert!(h.app.settings.layout_mode.is_empty(), "unknown layout mode falls back to follow config");
+    h.app.set_layout_mode("enforce");
+    h.app.set_layout_mode("");
     // The permissions popover draws above its chip without panicking.
     h.app.policy_popup = true;
     h.app.policy_anchor = Some(Rect::from_min_size(pos2(620.0, 700.0), vec2(96.0, 24.0)));
@@ -4610,4 +4639,480 @@ fn agents_view_bus_peers_add_operation_line_and_attention_status() {
     h.step(vec![]);
     assert!(h.app.agents.detail_rect.is_some());
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn session_phase_and_ui_snapshot_cover_lifecycle_states() {
+    use crate::app::{ChatDock, CmdPaletteState, QueuedPrompt};
+    use crate::rpc::RpcHandle;
+    use crate::state::{Connection, PendingQuestion};
+    use serde_json::json;
+
+    let cfg = temp_dir("phase_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+
+    // Fresh app: no RPC handle, no start in flight → idle, with the default chrome.
+    assert_eq!(h.app.session_phase(), "idle");
+    let s = h.app.ui_snapshot();
+    assert_eq!(s["session_phase"], "idle");
+    assert_eq!(s["connection"], "disconnected");
+    assert_eq!(s["awaiting_turn_start"], false);
+    assert_eq!(s["busy"], false);
+    assert_eq!(s["queued_prompts"], 0);
+    assert_eq!(s["pending_approvals"], 0);
+    assert_eq!(s["pending_questions"], 0);
+    assert_eq!(s["start_error"], false);
+    assert_eq!(s["sidebar_open"], true);
+    assert_eq!(s["chat_dock"], "main");
+    assert_eq!(s["left_view"], "skills");
+    assert_eq!(s["active_tab"], "agent");
+    assert_eq!(s["dialog"], serde_json::Value::Null);
+    assert_eq!(s["settings_open"], false);
+    assert_eq!(s["cmd_palette"], false);
+    assert_eq!(s["search_open"], false);
+    assert_eq!(s["agents_selected"], serde_json::Value::Null);
+
+    // starting: the connecting flag or in-flight start steps take priority.
+    h.app.connecting = true;
+    assert_eq!(h.app.session_phase(), "starting");
+    assert_eq!(h.app.ui_snapshot()["session_phase"], "starting");
+    h.app.connecting = false;
+    h.app.start_in_flight = 2;
+    assert_eq!(h.app.session_phase(), "starting");
+    h.app.start_in_flight = 0;
+
+    // failed: no RPC handle + a recorded start error (outranks exited / idle).
+    h.app.start_error = "boom".into();
+    assert_eq!(h.app.session_phase(), "failed");
+    let s = h.app.ui_snapshot();
+    assert_eq!(s["session_phase"], "failed");
+    assert_eq!(s["start_error"], true);
+
+    // exited: no RPC handle, no start error, Connection::Exited.
+    h.app.start_error.clear();
+    h.app.state.connection = Connection::Exited;
+    assert_eq!(h.app.session_phase(), "exited");
+    let s = h.app.ui_snapshot();
+    assert_eq!(s["connection"], "exited");
+    assert_eq!(s["session_phase"], "exited");
+
+    // idle again once the connection is merely disconnected.
+    h.app.state.connection = Connection::Disconnected;
+    assert_eq!(h.app.session_phase(), "idle");
+
+    // A live (fake) RPC handle makes the session ready.
+    h.app.rpc = Some(RpcHandle { pid: 4242, stdin: None });
+    h.app.state.connection = Connection::Connected;
+    assert_eq!(h.app.session_phase(), "ready");
+    let s = h.app.ui_snapshot();
+    assert_eq!(s["connection"], "connected");
+    assert_eq!(s["session_phase"], "ready");
+
+    h.app.state.busy = true;
+    assert_eq!(h.app.session_phase(), "running");
+    assert_eq!(h.app.ui_snapshot()["busy"], true);
+    h.app.state.busy = false;
+
+    h.app.awaiting_turn_start = true;
+    h.app.awaiting_since = Some(std::time::Instant::now());
+    assert_eq!(h.app.session_phase(), "turn_pending");
+    assert_eq!(h.app.ui_snapshot()["awaiting_turn_start"], true);
+    h.app.clear_awaiting_turn_start();
+    assert_eq!(h.app.session_phase(), "ready");
+
+    h.app.state.pending_questions.push(PendingQuestion {
+        id: "q1".into(),
+        question: "Pick one?".into(),
+        options: vec![],
+        multi_select: false,
+        mode: "blocking".into(),
+        timeout_secs: None,
+    });
+    assert_eq!(h.app.session_phase(), "waiting_input");
+    assert_eq!(h.app.ui_snapshot()["pending_questions"], 1);
+
+    h.app.state.apply_record(&json!({
+        "type": "approval_request", "id": "apr-1", "call_id": "c1", "tool": "shell",
+        "action": "run", "resource": "cargo test", "rememberable": false
+    }));
+    // Approval beats input in the documented priority order.
+    assert_eq!(h.app.session_phase(), "waiting_approval");
+    let s = h.app.ui_snapshot();
+    assert_eq!(s["pending_approvals"], 1);
+    assert_eq!(s["pending_questions"], 1);
+    h.app.state.pending_approvals.clear();
+    h.app.state.pending_questions.clear();
+    assert_eq!(h.app.session_phase(), "ready");
+
+    h.app.queued_prompts.push(QueuedPrompt { text: "later".into(), images: vec![] });
+    assert_eq!(h.app.ui_snapshot()["queued_prompts"], 1);
+    h.app.queued_prompts.clear();
+
+    // UI chrome fields surface through the snapshot.
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Files, &h.ctx);
+    h.app.set_chat_dock(ChatDock::Float, &h.ctx);
+    h.app.set_sidebar_open(false, &h.ctx);
+    h.app.active_tab = "file:src/lib.rs".into();
+    h.app.dialog = Some(Dialog::Trust);
+    h.app.settings_open = true;
+    h.app.cmd_palette = Some(CmdPaletteState::default());
+    h.app.search.query = "hello".into();
+    h.app.search.hide_dropdown = false;
+    h.app.search.focused = true;
+    h.app.agents.selected = Some("claude:cc1".into());
+    let s = h.app.ui_snapshot();
+    assert_eq!(s["sidebar_open"], false);
+    assert_eq!(s["chat_dock"], "float");
+    assert_eq!(s["left_view"], "files");
+    assert_eq!(s["active_tab"], "file:src/lib.rs");
+    assert_eq!(s["dialog"], json!(Dialog::Trust.title_key()));
+    assert_eq!(s["settings_open"], true);
+    assert_eq!(s["cmd_palette"], true);
+    assert_eq!(s["search_open"], true);
+    assert_eq!(s["agents_selected"], "claude:cc1");
+    // A dismissed dropdown is not "open" even while the query text remains in the box.
+    h.app.search.hide_dropdown = true;
+    h.app.search.focused = false;
+    assert_eq!(h.app.ui_snapshot()["search_open"], false);
+
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn send_prompt_without_rpc_keeps_draft_attachments_and_quote() {
+    use crate::images::PendingImage;
+    use crate::rpc::RpcHandle;
+    use crate::state::Connection;
+
+    let cfg = temp_dir("send_fail_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.settings.provider = "deepseek".into();
+    h.app.state.connection = Connection::Connected;
+    h.app.state.busy = false;
+    h.app.rpc = None;
+    h.app.pending.clear();
+    h.app.composer_history.clear();
+    h.app.queued_prompts.clear();
+    h.app.state.composer_quote = Some("quoted context".into());
+    h.app.pending_images.push(PendingImage { path: "shot.png".into(), media_type: "image/png".into(), width: 2, height: 2 });
+    h.app.state.toasts.clear();
+
+    // No RPC handle: rpc_request fails (and toasts), so the send is rejected.
+    assert!(!h.app.send_prompt("hello".into(), &h.ctx), "a prompt that never reached a sidecar is not accepted");
+    assert_eq!(h.app.pending_images.len(), 1, "attachments stay in the composer when the send fails");
+    assert_eq!(h.app.pending_images[0].path, "shot.png");
+    assert_eq!(h.app.state.composer_quote.as_deref(), Some("quoted context"), "the quote is only consumed by an accepted send");
+    assert!(h.app.composer_history.is_empty(), "a failed send is not remembered for recall");
+    assert!(!h.app.awaiting_turn_start, "a failed send never arms the awaiting-turn-start latch");
+    assert!(h.app.queued_prompts.is_empty(), "a failed send is not queued");
+    assert!(h.app.pending.is_empty(), "a failed send registers no pending RPC request");
+    assert!(
+        h.app.state.toasts.iter().any(|t| t.level == "error"),
+        "the failure is surfaced: {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+
+    // Write failure (handle with closed stdin) behaves identically.
+    h.app.rpc = Some(RpcHandle { pid: 7, stdin: None });
+    h.app.state.connection = Connection::Connected;
+    h.app.state.toasts.clear();
+    assert!(!h.app.send_prompt("second".into(), &h.ctx), "a failed RPC write rejects the prompt");
+    assert_eq!(h.app.pending_images.len(), 1);
+    assert_eq!(h.app.state.composer_quote.as_deref(), Some("quoted context"));
+    assert!(h.app.composer_history.is_empty());
+    assert!(!h.app.awaiting_turn_start);
+    assert!(h.app.queued_prompts.is_empty());
+    assert!(h.app.pending.is_empty());
+    assert!(h.app.state.toasts.iter().any(|t| t.level == "error"));
+
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn awaiting_turn_start_times_out_and_esc_cancels_pending_start() {
+    use crate::rpc::RpcHandle;
+    use crate::state::Connection;
+    use std::time::{Duration, Instant};
+
+    let cfg = temp_dir("awaiting_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.settings.provider = "deepseek".into();
+    h.app.state.connection = Connection::Connected;
+    h.app.state.busy = false;
+    h.app.rpc = Some(RpcHandle { pid: 77, stdin: None });
+    h.app.state.toasts.clear();
+    h.app.composer_history.clear();
+
+    // Inside the 30 s grace period the latch stays armed.
+    h.app.awaiting_turn_start = true;
+    h.app.awaiting_since = Some(Instant::now() - Duration::from_secs(29));
+    assert_eq!(h.app.session_phase(), "turn_pending");
+    h.app.pump();
+    assert!(h.app.awaiting_turn_start, "29 s is still inside the grace period");
+    assert!(h.app.awaiting_since.is_some());
+    assert_eq!(h.app.awaiting_turn_start_remaining().map(|d| d.as_secs() < 30), Some(true));
+
+    // A latch armed without a clock (e.g. a direct test assignment) starts its clock lazily.
+    h.app.clear_awaiting_turn_start();
+    h.app.awaiting_turn_start = true;
+    h.app.awaiting_since = None;
+    h.app.pump();
+    assert!(h.app.awaiting_turn_start);
+    assert!(h.app.awaiting_since.is_some(), "the timeout clock is initialised on the first pump");
+
+    // Past the grace period the latch is released with a warning toast.
+    h.app.awaiting_since = Some(Instant::now() - Duration::from_secs(31));
+    h.app.state.toasts.clear();
+    h.app.pump();
+    assert!(!h.app.awaiting_turn_start, "the timeout releases the soft busy latch");
+    assert!(h.app.awaiting_since.is_none(), "the timeout clears its clock with the latch");
+    assert!(
+        h.app.state.toasts.iter().any(|t| t.level == "warn" && !t.text.is_empty()),
+        "the timeout warns the user: {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    assert_eq!(h.app.session_phase(), "ready");
+    // Composer/queue are usable again: the next send is attempted directly and rejected
+    // by the dead fake handle instead of being queued behind the stale latch.
+    assert!(!h.app.send_prompt("after timeout".into(), &h.ctx));
+    assert!(h.app.queued_prompts.is_empty(), "the timed-out latch no longer forces messages into the queue");
+    assert!(!h.app.awaiting_turn_start);
+
+    // Esc cancels a pending start: Cancel is sent to the sidecar, the latch clears and
+    // the queue is drained.
+    h.app.awaiting_turn_start = true;
+    h.app.awaiting_since = Some(Instant::now());
+    h.app.state.toasts.clear();
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.app.awaiting_turn_start, "Esc clears the awaiting-turn-start latch");
+    assert!(h.app.awaiting_since.is_none(), "Esc clears the timeout clock with the latch");
+    assert!(
+        h.app.state.toasts.iter().any(|t| t.level == "error"),
+        "Esc attempts Cancel on the fake handle (write fails and toasts): {:?}",
+        h.app.state.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+
+    // Without an RPC handle Esc clears the latch locally without a spurious cancel toast.
+    h.app.rpc = None;
+    h.app.awaiting_turn_start = true;
+    h.app.awaiting_since = Some(Instant::now());
+    h.app.state.toasts.clear();
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.app.awaiting_turn_start);
+    assert!(h.app.awaiting_since.is_none());
+    assert!(!h.app.state.toasts.iter().any(|t| t.level == "error"), "no RPC handle: Esc does not toast a cancel failure");
+
+    // Even with `busy` also set, Esc releases the pending-start latch.
+    h.app.state.busy = true;
+    h.app.awaiting_turn_start = true;
+    h.app.awaiting_since = Some(Instant::now());
+    h.app.state.toasts.clear();
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.app.awaiting_turn_start);
+    assert!(h.app.awaiting_since.is_none());
+    h.app.state.busy = false;
+
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn sidebar_toggles_redock_chat_and_persist() {
+    use crate::app::ChatDock;
+
+    let cfg = temp_dir("sidebar_cfg");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+
+    // Dock the chat in the sidebar; the sidebar opens.
+    h.app.set_chat_dock(ChatDock::Sidebar, &h.ctx);
+    assert_eq!(h.app.chat_dock, ChatDock::Sidebar);
+    assert!(h.app.sidebar_open);
+
+    // Ctrl+B collapses the sidebar and re-docks the chat to the main column.
+    h.key(Key::B, Modifiers::COMMAND);
+    assert!(!h.app.sidebar_open, "Ctrl+B collapses the sidebar");
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "collapsing the sidebar re-docks a sidebar-docked chat");
+    assert_eq!(h.app.ui_snapshot()["chat_dock"], "main");
+    let saved = crate::settings::UiSettings::load(&cfg);
+    assert_eq!(saved.chat_dock, "main", "the re-dock is persisted");
+    assert!(!saved.sidebar_open, "the collapsed sidebar is persisted");
+
+    // Ctrl+B reopens the sidebar; the chat stays in the main column.
+    h.key(Key::B, Modifiers::COMMAND);
+    assert!(h.app.sidebar_open);
+    assert_eq!(h.app.chat_dock, ChatDock::Main);
+
+    // The titlebar PanelLeft button collapses and re-docks too.
+    h.app.set_chat_dock(ChatDock::Sidebar, &h.ctx);
+    assert!(h.app.sidebar_open);
+    let toggle_x = titlebar_toggle_x();
+    h.click(toggle_x, 17.5);
+    assert!(!h.app.sidebar_open, "titlebar toggle collapses the sidebar");
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "titlebar toggle re-docks a sidebar-docked chat");
+    assert_eq!(crate::settings::UiSettings::load(&cfg).chat_dock, "main");
+
+    // Clicking the active rail icon (which collapses the sidebar directly) re-docks within
+    // the frame so the chat never disappears.
+    h.app.set_chat_dock(ChatDock::Sidebar, &h.ctx);
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Skills, &h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+    let rail_x = 4.0 + (crate::ui::sidebar::RAIL_W - 8.0) / 2.0;
+    let rail_cy = crate::ui::TITLEBAR_H + 6.0 + 6.0 + 17.0;
+    h.click(rail_x, rail_cy);
+    assert!(!h.app.sidebar_open, "clicking the active rail icon collapses the sidebar");
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "rail collapse re-docks the chat");
+
+    // The helper itself closes the sidebar, re-docks, and persists.
+    h.app.sidebar_open = true;
+    h.app.save_settings();
+    h.app.set_chat_dock(ChatDock::Sidebar, &h.ctx);
+    h.app.set_sidebar_open(false, &h.ctx);
+    assert!(!h.app.sidebar_open);
+    assert_eq!(h.app.chat_dock, ChatDock::Main);
+    assert_eq!(crate::settings::UiSettings::load(&cfg).chat_dock, "main");
+
+    // Toggling the sidebar through the command palette re-docks the chat too.
+    h.app.set_chat_dock(ChatDock::Sidebar, &h.ctx);
+    h.key(Key::P, Modifiers::COMMAND.plus(Modifiers::SHIFT));
+    assert!(h.app.cmd_palette.is_some());
+    h.text("toggle sidebar");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.cmd_palette.is_none());
+    assert!(!h.app.sidebar_open, "the command palette toggle collapses the sidebar");
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "the command palette toggle re-docks the chat");
+    assert_eq!(crate::settings::UiSettings::load(&cfg).chat_dock, "main");
+
+    // A direct field write that bypasses the helper is repaired at the next frame.
+    h.app.set_chat_dock(ChatDock::Sidebar, &h.ctx);
+    h.app.sidebar_open = false;
+    h.step(vec![]);
+    assert_eq!(h.app.chat_dock, ChatDock::Main, "the render pass repairs a collapsed sidebar with a sidebar-docked chat");
+
+    // Persisted legacy state (collapsed sidebar + sidebar dock) is repaired on startup.
+    let legacy_cfg = temp_dir("sidebar_legacy_cfg");
+    let legacy = crate::settings::UiSettings { sidebar_open: false, chat_dock: "sidebar".into(), ..Default::default() };
+    legacy.save(&legacy_cfg).unwrap();
+    let h2 = Headless::with_cfg(1280.0, 800.0, legacy_cfg.clone());
+    assert!(!h2.app.sidebar_open);
+    assert_eq!(h2.app.chat_dock, ChatDock::Main, "a broken persisted dock is repaired on startup");
+    assert_eq!(crate::settings::UiSettings::load(&legacy_cfg).chat_dock, "main", "the startup repair is persisted");
+
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&legacy_cfg);
+}
+
+#[test]
+fn start_failures_clear_armed_prompts_and_approval_latch() {
+    use crate::app::{BackgroundSession, Pending, QueuedPrompt};
+    use crate::rpc::{RpcHandle, UiMsg};
+    use crate::state::Connection;
+    use std::time::Instant;
+
+    let cfg = temp_dir("start_fail_cfg");
+    let ws = temp_dir("start_fail_ws");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    let ws_str = ws.to_string_lossy().to_string();
+    h.app.state.workspace = ws_str.clone();
+    h.app.state.connection = Connection::Disconnected;
+    h.app.rpc = None;
+    h.app.connecting = false;
+
+    // ---- resolve_start failure (unknown profile): armed prompt/dispatch are dropped ----
+    h.app.settings.provider = "profile:missing-profile".into();
+    h.app.pending_prompt = Some(QueuedPrompt { text: "armed".into(), images: vec![] });
+    h.app.pending_dispatch = Some(("task".into(), None));
+    h.app.approval_busy = true;
+    h.app.approval_feedback = "draft feedback".into();
+    h.app.clear_awaiting_turn_start();
+    h.app.start_error.clear();
+    h.app.start_session(None, &h.ctx);
+    assert!(h.app.pending_prompt.is_none(), "resolve_start failure drops the armed prompt");
+    assert!(h.app.pending_dispatch.is_none(), "resolve_start failure drops the armed task dispatch");
+    assert!(!h.app.approval_busy && h.app.approval_feedback.is_empty(), "spawn_session_now resets the approval latch and feedback");
+    assert!(!h.app.connecting);
+    assert!(!h.app.start_error.is_empty());
+    assert_eq!(h.app.session_phase(), "failed");
+    assert_eq!(h.app.ui_snapshot()["start_error"], true);
+
+    // ---- provider empty branch keeps clearing them too (and resets approval state) ----
+    h.app.settings.provider = String::new();
+    h.app.pending_prompt = Some(QueuedPrompt { text: "armed2".into(), images: vec![] });
+    h.app.pending_dispatch = Some(("task2".into(), None));
+    h.app.approval_busy = true;
+    h.app.approval_feedback = "fb2".into();
+    h.app.start_session(None, &h.ctx);
+    assert!(h.app.pending_prompt.is_none() && h.app.pending_dispatch.is_none());
+    assert!(!h.app.approval_busy && h.app.approval_feedback.is_empty());
+    assert!(!h.app.start_error.is_empty());
+    assert_eq!(h.app.session_phase(), "failed");
+
+    // ---- spawn failure (workspace is a file, not a directory) drops them as well ----
+    let not_a_dir = ws.join("not_a_dir.txt");
+    std::fs::write(&not_a_dir, "x").unwrap();
+    h.app.state.workspace = not_a_dir.to_string_lossy().to_string();
+    h.app.settings.provider = "deepseek".into();
+    h.app.pending_prompt = Some(QueuedPrompt { text: "armed3".into(), images: vec![] });
+    h.app.pending_dispatch = Some(("task3".into(), None));
+    h.app.approval_busy = true;
+    h.app.approval_feedback = "fb3".into();
+    h.app.start_session(None, &h.ctx);
+    assert!(h.app.pending_prompt.is_none(), "spawn failure drops the armed prompt");
+    assert!(h.app.pending_dispatch.is_none(), "spawn failure drops the armed task dispatch");
+    assert!(!h.app.approval_busy && h.app.approval_feedback.is_empty());
+    assert!(!h.app.connecting);
+    assert!(!h.app.start_error.is_empty());
+    assert_eq!(h.app.session_phase(), "failed");
+
+    // ---- UiMsg::Exit for the active sidecar clears every latch ----
+    h.app.state.workspace = ws_str.clone();
+    h.app.start_error.clear();
+    h.app.rpc = Some(RpcHandle { pid: 909, stdin: None });
+    h.app.state.connection = Connection::Connected;
+    h.app.connecting = true;
+    h.app.start_in_flight = 2;
+    h.app.awaiting_turn_start = true;
+    h.app.awaiting_since = Some(Instant::now());
+    h.app.approval_busy = true;
+    h.app.approval_feedback = "fb4".into();
+    h.app.pending_prompt = Some(QueuedPrompt { text: "armed4".into(), images: vec![] });
+    h.app.pending_dispatch = Some(("task4".into(), None));
+    h.app.pending.insert("c1".into(), Pending::Other);
+    h.app.handle_msg(UiMsg::Exit { pid: 909, code: Some(1), success: false }, &h.ctx);
+    assert!(h.app.rpc.is_none());
+    assert!(!h.app.awaiting_turn_start && h.app.awaiting_since.is_none(), "Exit clears the awaiting-turn-start latch and clock");
+    assert!(h.app.pending_prompt.is_none() && h.app.pending_dispatch.is_none(), "Exit drops armed prompts so they cannot fire into the next session");
+    assert!(!h.app.approval_busy && h.app.approval_feedback.is_empty(), "Exit resets the approval latch and feedback");
+    assert_eq!(h.app.session_phase(), "exited");
+    assert_eq!(h.app.ui_snapshot()["connection"], "exited");
+
+    // ---- promote_background resets the approval latch / feedback too ----
+    h.app.approval_busy = true;
+    h.app.approval_feedback = "fb5".into();
+    h.app.background.insert(
+        "ses_p".into(),
+        BackgroundSession {
+            handle: RpcHandle { pid: 911, stdin: None },
+            session_id: Some("ses_p".into()),
+            busy: false,
+            queued_prompts: vec![],
+            pending_compact: false,
+            pending_approvals: vec![],
+            pending_consents: vec![],
+        },
+    );
+    h.app.start_session(Some("ses_p".into()), &h.ctx);
+    assert_eq!(h.app.rpc.as_ref().map(|r| r.pid), Some(911), "the detached sidecar was promoted");
+    assert!(!h.app.approval_busy && h.app.approval_feedback.is_empty(), "promote_background resets the approval latch and feedback");
+
+    // ---- a failed approval write releases the busy latch so the card stays answerable ----
+    h.app.rpc = Some(RpcHandle { pid: 910, stdin: None });
+    h.app.state.connection = Connection::Disconnected;
+    h.app.approval_busy = false;
+    h.app.state.toasts.clear();
+    h.app.respond_approval("apr-x", "allow", "");
+    assert!(!h.app.approval_busy, "a failed approval write does not leave the approval card stuck busy");
+    assert!(h.app.state.toasts.iter().any(|t| t.level == "error"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&cfg);
 }

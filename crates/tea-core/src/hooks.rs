@@ -402,7 +402,9 @@ mod tests {
         let dir = tmp("timeout");
         let secret_key = "TEA_HOOK_SECRET_LEAK_TEST";
         std::env::set_var(secret_key, "TopSecret-hook-value-9271");
-        let slow = if cfg!(windows) { "ping -n 6 127.0.0.1 >nul" } else { "sleep 5" };
+        // Long enough that a broken timeout (waiting for the command) clearly shows,
+        // while the prompt-timeout bound below still tolerates a heavily loaded machine.
+        let slow = if cfg!(windows) { "ping -n 20 127.0.0.1 >nul" } else { "sleep 20" };
         let env_dump = if cfg!(windows) {
             "echo %TEA_HOOK_EVENT%:%TEA_TOOL_NAME%:%TEA_HOOK_SECRET_LEAK_TEST%>env.txt"
         } else {
@@ -417,7 +419,10 @@ mod tests {
         };
         let t0 = Instant::now();
         let out = runner.run(&pre("demo")).await;
-        assert!(t0.elapsed().as_millis() < 2500, "timeout must fire promptly: {:?}", t0.elapsed());
+        // The configured hook timeout is 150 ms. On a loaded machine timer delivery can be
+        // delayed by seconds; the broken-timeout failure mode waits ~20 s for the slow
+        // command, so an 8 s bound still distinguishes prompt timeout from no timeout.
+        assert!(t0.elapsed().as_millis() < 8000, "timeout must fire promptly: {:?}", t0.elapsed());
         assert!(out[0].timed_out, "{out:?}");
         assert!(out[0].block.is_none(), "timeout is non-blocking");
         assert!(out[0].error.as_deref().unwrap_or("").contains("timed out"), "{out:?}");

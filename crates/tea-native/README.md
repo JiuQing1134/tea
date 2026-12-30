@@ -167,3 +167,10 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - Agents 视图 bus 信息（`agents.rs` / `ui/agents.rs`）：`AgentMsg::BusPeers(Vec<BusPeerView>)` 经 `tea_bus::Bus` 同步；成员行显示当前操作 + 进度（行高 66→82），等待审批 / 提问状态覆盖状态文字；详情头部显示操作 + 进度 + 当前任务。
 - 欢迎页本地日期时间（`time` crate `now_local`）。
 - i18n `remediation.json` 6 语言各 475 键（键集一致）；无头测试 205 项。
+
+
+## 第五十一轮（2026-12-30）：会话状态显式化（session_phase / ui_snapshot）+ 状态缺陷修复
+
+- `app.rs`：`session_phase()`（starting / failed / exited / idle / waiting_approval / waiting_input / turn_pending / running / ready）与 `ui_snapshot()`（JSON：session_phase、connection、awaiting_turn_start、busy、queued_prompts、pending_*、start_error、sidebar_open、chat_dock、left_view、active_tab、dialog、settings_open、cmd_palette、search_open、agents_selected）——DX 测试与 AX 的单一状态快照。
+- 修复：`send_prompt` 在 `rpc_request` 失败（无 RPC/写失败）时恢复输入并返回 false，不丢消息；`awaiting_turn_start` 增加 `awaiting_since` + 30 s 超时（pump 检查并 `request_repaint_after`，超时后提示并释放输入/队列），Esc 可取消等待中的启动；`approval_busy/approval_feedback` 在 Exit / spawn / promote 复位；启动失败分支清理 `pending_prompt/pending_dispatch`；`set_sidebar_open(false)` 且 `chat_dock == Sidebar` 时自动把聊天停靠回主区域（Ctrl+B 与标题栏开关均经此助手）。
+- 测试：`ui_tests.rs` 新增 5 项（session_phase 各态、ui_snapshot、send_prompt 恢复、awaiting 超时/Esc、dock 自动回主区），共 210 passed。

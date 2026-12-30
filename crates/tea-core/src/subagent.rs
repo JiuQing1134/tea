@@ -153,6 +153,9 @@ pub struct SubagentTool {
     /// Weak self-reference so nested children can re-register the tool when
     /// `max_depth > 1`. Set by [`SubagentTool::into_arc`].
     me: std::sync::OnceLock<std::sync::Weak<SubagentTool>>,
+    /// Workspace layout convention shared with the parent session (the child
+    /// Runner enforces the same rules for its own new files).
+    layout: Option<Arc<tea_layout::LayoutRules>>,
 }
 
 fn sanitize_id(s: &str) -> String {
@@ -170,7 +173,13 @@ impl SubagentTool {
     /// when `config.read_only` is false — the parent's mode.
     pub fn new(provider: Arc<dyn Provider>, tools: Vec<Arc<dyn Tool>>, policy: Arc<PolicyEngine>, model: impl Into<String>, config: SubagentConfig) -> Self {
         let tools = tools.into_iter().filter(|t| t.spec().name != "subagent").collect();
-        Self { provider, tools, policy, model: model.into(), config, me: std::sync::OnceLock::new() }
+        Self { provider, tools, policy, model: model.into(), config, me: std::sync::OnceLock::new(), layout: None }
+    }
+
+    /// Share the parent session's layout convention with the child Runner.
+    pub fn with_layout(mut self, layout: Option<Arc<tea_layout::LayoutRules>>) -> Self {
+        self.layout = layout;
+        self
     }
 
     /// Wrap in an `Arc` and remember a weak self-reference (required for
@@ -279,6 +288,9 @@ impl Tool for SubagentTool {
             Err(e) => return ToolResult::error(&call.id, format!("subagent: cannot create event log: {e}")),
         };
         let mut runner = Runner::new(self.provider.clone(), registry, log.clone(), child_ctx).with_policy(policy);
+        if let Some(layout) = &self.layout {
+            runner = runner.with_layout(layout.clone());
+        }
         // Forward every durable child event to the parent session log as
         // `subagent/event` (one-line summary) so the UI gets subagent progress
         // pushed through the normal event stream instead of polling the file.
@@ -319,6 +331,7 @@ impl Tool for SubagentTool {
             // top-level session feature.
             ptc: false,
             ptc_limits: tea_ptc::PtcLimits::default(),
+            layout_mode: None,
         };
         if let Some(emit) = &ctx.events {
             emit(

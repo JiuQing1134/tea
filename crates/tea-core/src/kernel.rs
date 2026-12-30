@@ -1096,6 +1096,10 @@ pub struct RunConfig {
     /// Resource limits for `run_code` programs (timeout, sub-call count,
     /// parallel overlap, output cap, VM loop budget).
     pub ptc_limits: tea_ptc::PtcLimits,
+    /// Per-turn override of the layout convention mode (`--layout-mode` / RPC
+    /// `set_layout_mode`). `None` uses the rules' resolved default (project
+    /// `.tea/layout.toml` > user `[layout] mode` > `enforce`).
+    pub layout_mode: Option<tea_layout::LayoutMode>,
 }
 
 impl RunConfig {
@@ -1121,6 +1125,7 @@ impl RunConfig {
             team_home: None,
             ptc: false,
             ptc_limits: tea_ptc::PtcLimits::default(),
+            layout_mode: None,
         }
     }
 }
@@ -1528,6 +1533,9 @@ pub struct Runner {
     /// per-step tool event sink so tool-emitted events (`user_question/*`) are
     /// observed too.
     bus_session: Arc<Mutex<Option<BusSession>>>,
+    /// Workspace layout & naming convention rules (`None` = convention inactive;
+    /// hosts attach them with [`Runner::with_layout`]).
+    layout: Option<Arc<tea_layout::LayoutRules>>,
 }
 
 /// Effective context window for a turn. An explicit `RunConfig::context_window`
@@ -1656,6 +1664,7 @@ impl Runner {
             token_meter: Mutex::new(TokenMeter::new()),
             compacting: AtomicBool::new(false),
             bus_session: Arc::new(Mutex::new(None)),
+            layout: None,
         }
     }
 
@@ -1790,6 +1799,15 @@ impl Runner {
         self
     }
 
+    /// Attach the workspace layout & naming convention (from
+    /// [`tea_layout::LayoutRules::resolve_for`]). Hosts (CLI / RPC / TUI)
+    /// attach it; without it the convention is inactive (library / unit-test
+    /// runners keep their previous behavior).
+    pub fn with_layout(mut self, layout: Arc<tea_layout::LayoutRules>) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
     /// Emit `diagnostics/published` (or `diagnostics/unavailable` once per turn).
     fn emit_diagnostics_report(&self, report: &DiagnosticsReport, requested: &[String], round: u32) {
         if !report.available {
@@ -1920,16 +1938,24 @@ impl Runner {
     /// `extra` carries the volatile per-turn tail (team inbox).
     fn build_system_prompt_with(&self, cfg_and_extra: Option<(&RunConfig, Option<String>)>) -> String {
         let cwd = self.ctx.cwd.as_path();
-        let (ptc, limits, extra_volatile) = match cfg_and_extra {
-            Some((cfg, extra)) => (cfg.ptc, cfg.ptc_limits.clone(), extra),
-            None => (false, tea_ptc::PtcLimits::default(), None),
+        let (ptc, limits, extra_volatile, layout_override) = match cfg_and_extra {
+            Some((cfg, extra)) => (cfg.ptc, cfg.ptc_limits.clone(), extra, cfg.layout_mode),
+            None => (false, tea_ptc::PtcLimits::default(), None, None),
         };
-        let base = if ptc {
+        let mut base = if ptc {
             let sdk = tea_ptc::render_sdk(&self.registry.specs(), &limits);
             format!("{SYSTEM_PROMPT}\n\n{sdk}")
         } else {
             SYSTEM_PROMPT.to_string()
         };
+        // Stable layout convention section (deterministic; no workspace paths).
+        if let Some(rules) = &self.layout {
+            let section = tea_layout::render_prompt(rules, rules.effective_mode(layout_override));
+            if !section.is_empty() {
+                base.push_str("\n\n");
+                base.push_str(&section);
+            }
+        }
         let inputs = PromptInputs {
             base,
             project_rules: tea_context::discover_rules(cwd),
@@ -2117,12 +2143,19 @@ impl Runner {
     /// the `context/usage` event does not re-walk the filesystem per step.
     fn system_prompt_breakdown(&self, cfg: &RunConfig) -> SystemPromptBreakdown {
         let cwd = self.ctx.cwd.as_path();
-        let base = if cfg.ptc {
+        let mut base = if cfg.ptc {
             let sdk = tea_ptc::render_sdk(&self.registry.specs(), &cfg.ptc_limits);
             format!("{SYSTEM_PROMPT}\n\n{sdk}")
         } else {
             SYSTEM_PROMPT.to_string()
         };
+        if let Some(rules) = &self.layout {
+            let section = tea_layout::render_prompt(rules, rules.effective_mode(cfg.layout_mode));
+            if !section.is_empty() {
+                base.push_str("\n\n");
+                base.push_str(&section);
+            }
+        }
         let inputs = PromptInputs {
             base,
             project_rules: tea_context::discover_rules(cwd),
@@ -2348,6 +2381,7 @@ impl Runner {
         let untrusted = Arc::new(AtomicBool::new(false));
         let changed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let pre_images: Arc<Mutex<Vec<PreImage>>> = Arc::new(Mutex::new(Vec::new()));
+        let ptc_layout_mode = self.layout.as_ref().map(|r| r.effective_mode(cfg.layout_mode)).unwrap_or(tea_layout::LayoutMode::Off);
         let rw = Arc::new(tokio::sync::RwLock::new(()));
         let sem = Arc::new(tokio::sync::Semaphore::new(limits.max_parallel));
         let mut inflight = FuturesUnordered::new();
@@ -2394,6 +2428,7 @@ impl Runner {
                                     sem.clone(),
                                     changed.clone(),
                                     pre_images.clone(),
+                                    ptc_layout_mode,
                                 ));
                             }
                             None => recv_open = false,
@@ -2527,6 +2562,7 @@ impl Runner {
         sem: Arc<tokio::sync::Semaphore>,
         changed: Arc<Mutex<Vec<String>>>,
         pre_images: Arc<Mutex<Vec<PreImage>>>,
+        layout_mode: tea_layout::LayoutMode,
     ) -> PtcSubcallOutcome {
         let call_id = format!("{}:ptc:{}", parent.id, req.seq);
         let reply_tx = Some(req.reply);
@@ -2562,55 +2598,98 @@ impl Runner {
             }),
         );
         let tainted_now = taint_shared.lock().map(|t| t.is_some()).unwrap_or(false);
-        let result = match self.guard_call(&call, tainted_now).await {
-            Ok(()) => match self.run_pre_tool_hooks(&call).await {
-                Ok(()) => {
-                    let mark = self.events.lock().map(|l| l.events().last().map(|e| e.seq).unwrap_or(0)).unwrap_or(0);
-                    let elapsed = started.elapsed().as_millis() as u64;
-                    let remaining = limits.timeout_ms.saturating_sub(elapsed).max(1);
-                    let mut sub_ctx = ctx.clone();
-                    sub_ctx.cancel = program_cancel.clone();
-                    sub_ctx.step_timeout_ms = match ctx.step_timeout_ms {
-                        0 => remaining,
-                        s => s.min(remaining),
-                    };
-                    let mut r = dispatch_calls(self.registry.clone(), vec![call.clone()], &sub_ctx)
-                        .await
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(|| ToolResult::error(&call_id, "no result produced for tool call"));
-                    r.preview = tea_protocol::redact_secrets(&r.preview);
-                    if let Some(s) = &mut r.stderr_head {
-                        *s = tea_protocol::redact_secrets(s);
+        // Layout convention gate for new files created by this sub-call.
+        let mut layout_notes: Vec<String> = Vec::new();
+        let mut layout_new_files: Vec<String> = Vec::new();
+        let mut layout_denied: Option<ToolResult> = None;
+        let mut effective_call = call.clone();
+        if self.layout.is_some() {
+            match self.layout_gate(&call, layout_mode, &mut layout_notes, &mut layout_new_files) {
+                Ok(Some(rewritten)) => effective_call = rewritten,
+                Ok(None) => {}
+                Err(r) => layout_denied = Some(*r),
+            }
+        }
+        let call = effective_call;
+        let mut result = if let Some(r) = layout_denied {
+            r
+        } else {
+            match self.guard_call(&call, tainted_now).await {
+                Ok(()) => match self.run_pre_tool_hooks(&call).await {
+                    Ok(()) => {
+                        let shell_before = if matches!(call.name.as_str(), "shell" | "verify") && self.layout.is_some() && layout_mode.is_active() {
+                            Some(self.top_level_entries())
+                        } else {
+                            None
+                        };
+                        let mark = self.events.lock().map(|l| l.events().last().map(|e| e.seq).unwrap_or(0)).unwrap_or(0);
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        let remaining = limits.timeout_ms.saturating_sub(elapsed).max(1);
+                        let mut sub_ctx = ctx.clone();
+                        sub_ctx.cancel = program_cancel.clone();
+                        sub_ctx.step_timeout_ms = match ctx.step_timeout_ms {
+                            0 => remaining,
+                            s => s.min(remaining),
+                        };
+                        let mut r = dispatch_calls(self.registry.clone(), vec![call.clone()], &sub_ctx)
+                            .await
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| ToolResult::error(&call_id, "no result produced for tool call"));
+                        if let Some(before) = &shell_before {
+                            let suspicious = self.layout_shell_suspicious(before, &call_id);
+                            if !suspicious.is_empty() {
+                                if let Some(rules) = &self.layout {
+                                    layout_notes.push(format!(
+                                    "[layout] note: new top-level entry `{}` appeared after shell/verify outside the layout convention. Scratch files belong under `{}`.",
+                                    suspicious.join("`, `"),
+                                    rules.scratch_dir
+                                ));
+                                }
+                            }
+                        }
+                        r.preview = tea_protocol::redact_secrets(&r.preview);
+                        if let Some(s) = &mut r.stderr_head {
+                            *s = tea_protocol::redact_secrets(s);
+                        }
+                        // Screenshots taken by this sub-call (e.g. `computer`)
+                        // become side-channel events keyed by the parent run_code
+                        // call so the kernel attaches them to the model-visible
+                        // result and session replay keeps them.
+                        let shots: Vec<serde_json::Value> = self
+                            .events
+                            .lock()
+                            .map(|log| {
+                                log.events()
+                                    .iter()
+                                    .filter(|e| {
+                                        e.seq > mark && e.kind == "cua/screenshot" && e.data.get("call_id").and_then(|v| v.as_str()) == Some(call_id.as_str())
+                                    })
+                                    .map(|e| e.data.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for mut data in shots {
+                            data["call_id"] = serde_json::json!(parent.id);
+                            data["source_call_id"] = serde_json::json!(call_id);
+                            self.emit("cua/screenshot", data);
+                        }
+                        r
                     }
-                    // Screenshots taken by this sub-call (e.g. `computer`)
-                    // become side-channel events keyed by the parent run_code
-                    // call so the kernel attaches them to the model-visible
-                    // result and session replay keeps them.
-                    let shots: Vec<serde_json::Value> = self
-                        .events
-                        .lock()
-                        .map(|log| {
-                            log.events()
-                                .iter()
-                                .filter(|e| {
-                                    e.seq > mark && e.kind == "cua/screenshot" && e.data.get("call_id").and_then(|v| v.as_str()) == Some(call_id.as_str())
-                                })
-                                .map(|e| e.data.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for mut data in shots {
-                        data["call_id"] = serde_json::json!(parent.id);
-                        data["source_call_id"] = serde_json::json!(call_id);
-                        self.emit("cua/screenshot", data);
-                    }
-                    r
-                }
+                    Err(r) => *r,
+                },
                 Err(r) => *r,
-            },
-            Err(r) => *r,
+            }
         };
+        if !layout_notes.is_empty() {
+            for n in &layout_notes {
+                result.preview.push('\n');
+                result.preview.push_str(n);
+            }
+        }
+        if self.layout.is_some() && result.status == ToolStatus::Ok && !layout_new_files.is_empty() {
+            self.record_created_files(&call_id, &req.tool, &layout_new_files);
+        }
 
         // Taint scan: external-content tools and injected file content raise
         // the turn's taint flag (persisted via the `taint/raised` event).
@@ -2676,6 +2755,228 @@ impl Runner {
             tea_ptc::SubcallReply::err(result.content_text(&req.tool))
         };
         PtcSubcallOutcome { reply_tx, reply }
+    }
+
+    // ------------------------------------------------------------ layout gate
+
+    /// Resolve a tool-supplied path to a workspace-relative path (forward
+    /// slashes). `None` when it escapes the workspace.
+    fn layout_rel(&self, raw: &str) -> Option<String> {
+        let norm = tea_layout::normalize_rel(raw);
+        let p = std::path::Path::new(&norm);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { self.ctx.cwd.join(p) };
+        let rel = abs.strip_prefix(self.ctx.cwd.as_path()).ok()?;
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if s.is_empty() || s == "." || s.starts_with("..") {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    /// Top-level workspace entries (files and directories). Used by the
+    /// post-shell scan that catches files created outside the tool gate.
+    fn top_level_entries(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        if let Ok(rd) = std::fs::read_dir(self.ctx.cwd.as_path()) {
+            for e in rd.filter_map(|e| e.ok()) {
+                out.insert(e.file_name().to_string_lossy().to_string());
+            }
+        }
+        out
+    }
+
+    /// Compare the workspace top level before/after `shell`/`verify`: report
+    /// new entries that are not part of the allowed root files/dirs.
+    fn layout_shell_suspicious(&self, before: &std::collections::BTreeSet<String>, call_id: &str) -> Vec<String> {
+        let Some(rules) = &self.layout else { return Vec::new() };
+        let after = self.top_level_entries();
+        let mut suspicious: Vec<String> = Vec::new();
+        for name in after.difference(before) {
+            let allowed = if self.ctx.cwd.join(name).is_dir() { rules.root_dir_allowed(name) } else { rules.root_file_allowed(name) };
+            if !allowed {
+                suspicious.push(name.clone());
+            }
+        }
+        for name in &suspicious {
+            self.emit("layout/suspicious", serde_json::json!({"path": name, "source": "shell", "call_id": call_id}));
+        }
+        suspicious
+    }
+
+    /// Record agent-created files in `.tea/agent-files.jsonl` (SHA-256, tool,
+    /// call id, session, kind). Best effort; never fails the turn.
+    fn record_created_files(&self, call_id: &str, tool: &str, paths: &[String]) {
+        let Some(rules) = &self.layout else { return };
+        let session_id = self.events.lock().map(|l| l.session_id.clone()).unwrap_or_default();
+        for path in paths {
+            let abs = self.ctx.cwd.join(path);
+            if !abs.is_file() {
+                continue;
+            }
+            let entry = tea_layout::LedgerEntry {
+                path: path.clone(),
+                action: "created".into(),
+                tool: tool.to_string(),
+                call_id: call_id.to_string(),
+                session_id: session_id.clone(),
+                at_ms: tea_layout::ledger::now_ms(),
+                kind: tea_layout::classify(rules, path).label().to_string(),
+                sha256: tea_layout::sha256_file(&abs),
+            };
+            let _ = tea_layout::append_entry(self.ctx.cwd.as_path(), &entry);
+        }
+    }
+
+    /// Apply the layout convention to one tool call's new-file targets.
+    ///
+    /// * `Ok(None)` — allowed as-is (including warn-mode notes pushed to `notes`);
+    /// * `Ok(Some(call))` — `fix` mode rewrote the call's arguments to the
+    ///   convention paths (notes explain the move);
+    /// * `Err(result)` — `enforce` (or an unfixable `fix`) rejection.
+    ///
+    /// `new_files` receives the effective (post-fix) new-file paths of an
+    /// allowed call for the agent-files ledger. Events `layout/violation` and
+    /// `layout/fixed` are emitted here.
+    fn layout_gate(
+        &self,
+        call: &ToolCall,
+        mode: tea_layout::LayoutMode,
+        notes: &mut Vec<String>,
+        new_files: &mut Vec<String>,
+    ) -> Result<Option<ToolCall>, Box<ToolResult>> {
+        let Some(rules) = &self.layout else {
+            return Ok(None);
+        };
+        let patch_mode = call.name == "apply_patch";
+        let raws: Vec<String> = match call.name.as_str() {
+            "write" | "office_create" => call.arguments.get("path").and_then(|v| v.as_str()).map(|p| vec![p.to_string()]).unwrap_or_default(),
+            "apply_patch" => {
+                let patch = call.arguments.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+                tea_layout::patch_ops(patch)
+                    .into_iter()
+                    .filter_map(|op| {
+                        if op.kind == "add" {
+                            Some(op.path)
+                        } else if op.kind == "move" {
+                            op.to
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+            _ => return Ok(None),
+        };
+        if raws.is_empty() {
+            return Ok(None);
+        }
+        // Only paths that do not exist yet are checked / ledgered; editing an
+        // existing file is always allowed.
+        let mut new_targets: Vec<String> = Vec::new();
+        for raw in &raws {
+            let Some(rel) = self.layout_rel(raw) else { continue };
+            if self.ctx.cwd.join(&rel).exists() {
+                continue;
+            }
+            if !new_targets.contains(&rel) {
+                new_targets.push(rel);
+            }
+        }
+        if new_targets.is_empty() {
+            return Ok(None);
+        }
+        if !mode.is_active() {
+            new_files.extend(new_targets);
+            return Ok(None);
+        }
+        let mut violations: Vec<(String, tea_layout::Violation)> = Vec::new();
+        for rel in &new_targets {
+            if let Some(v) = tea_layout::check_new_path(rules, &self.ctx.cwd, rel) {
+                violations.push((rel.clone(), v));
+            }
+        }
+        if violations.is_empty() {
+            new_files.extend(new_targets);
+            return Ok(None);
+        }
+        for (rel, v) in &violations {
+            self.emit(
+                "layout/violation",
+                serde_json::json!({
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "path": rel,
+                    "rule": v.rule,
+                    "message": v.message,
+                    "suggestion": v.suggestion,
+                    "mode": mode.as_str(),
+                }),
+            );
+        }
+        let denial_text = |vs: &[(String, tea_layout::Violation)]| -> String {
+            let mut out = String::from("[layout] blocked: ");
+            for (i, (_, v)) in vs.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(v.render().trim_start_matches("[layout] "));
+            }
+            out.push_str(" The workspace layout convention is enforced — fix the path and retry (temporary/scratch files belong under `.tea/scratch/`).");
+            out
+        };
+        match mode {
+            tea_layout::LayoutMode::Warn => {
+                for (_, v) in &violations {
+                    notes.push(format!("[layout] note (not blocked): {}", v.render().trim_start_matches("[layout] ")));
+                }
+                new_files.extend(new_targets);
+                Ok(None)
+            }
+            tea_layout::LayoutMode::Fix => {
+                if violations.iter().any(|(_, v)| v.suggestion.is_none()) {
+                    return Err(Box::new(ToolResult::error(&call.id, denial_text(&violations))));
+                }
+                let mut map: HashMap<String, String> = HashMap::new();
+                for (rel, v) in &violations {
+                    if let Some(to) = &v.suggestion {
+                        map.insert(rel.clone(), to.clone());
+                    }
+                }
+                if patch_mode {
+                    let patch = call.arguments.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+                    let (new_patch, applied) = tea_layout::rewrite_patch(patch, &|p| map.get(p).cloned());
+                    let mut rewritten = call.clone();
+                    if let Some(obj) = rewritten.arguments.as_object_mut() {
+                        obj.insert("patch".into(), serde_json::Value::String(new_patch));
+                    }
+                    for (from, to) in &applied {
+                        self.emit("layout/fixed", serde_json::json!({"call_id": call.id, "tool": call.name, "from": from, "to": to}));
+                        notes.push(format!("[layout] moved `{from}` to `{to}` automatically."));
+                        new_files.push(to.clone());
+                    }
+                    if applied.is_empty() {
+                        return Err(Box::new(ToolResult::error(&call.id, denial_text(&violations))));
+                    }
+                    Ok(Some(rewritten))
+                } else {
+                    let raw = call.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let rel = self.layout_rel(raw).unwrap_or_default();
+                    let Some(to) = map.get(&rel).cloned() else {
+                        return Err(Box::new(ToolResult::error(&call.id, denial_text(&violations))));
+                    };
+                    let mut rewritten = call.clone();
+                    if let Some(obj) = rewritten.arguments.as_object_mut() {
+                        obj.insert("path".into(), serde_json::Value::String(to.clone()));
+                    }
+                    self.emit("layout/fixed", serde_json::json!({"call_id": call.id, "tool": call.name, "from": rel, "to": to}));
+                    notes.push(format!("[layout] wrote `{to}` automatically (moved from `{rel}`)."));
+                    new_files.push(to);
+                    Ok(Some(rewritten))
+                }
+            }
+            tea_layout::LayoutMode::Enforce | tea_layout::LayoutMode::Off => Err(Box::new(ToolResult::error(&call.id, denial_text(&violations)))),
+        }
     }
 
     pub async fn run_turn(&self, input: &str, cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
@@ -4083,6 +4384,11 @@ impl Runner {
             let taint_capable = |name: &str| is_file_content_tool(name) || is_external_content_tool(name) || name == tea_ptc::RUN_CODE_NAME;
             let mixed_taint_batch = taint.is_none() && calls.iter().any(|c| taint_capable(&c.name)) && calls.iter().any(|c| is_taint_side_effect_tool(&c.name));
             let mut early_results: HashMap<String, ToolResult> = HashMap::new();
+            // Layout convention: per-call notes (warn / fix) appended to the
+            // result preview, and the new-file targets created by each call
+            // (recorded in the agent-files ledger after a successful result).
+            let mut layout_notes: HashMap<String, Vec<String>> = HashMap::new();
+            let mut created_candidates: HashMap<String, Vec<String>> = HashMap::new();
             for c in &calls {
                 if denied.contains_key(&c.id) {
                     continue;
@@ -4158,11 +4464,37 @@ impl Runner {
                 if let Some(outcome) = self.storage_failure() {
                     return outcome;
                 }
-                allowed.push(c.clone());
+                // Layout convention gate (write / apply_patch / office_create
+                // new-file targets): enforce rejects with a suggested path,
+                // fix rewrites the arguments, warn adds a note.
+                let mut dispatched = c.clone();
+                if self.layout.is_some() {
+                    let mode = self.layout.as_ref().map(|r| r.effective_mode(cfg.layout_mode)).unwrap_or(tea_layout::LayoutMode::Off);
+                    let mut notes: Vec<String> = Vec::new();
+                    let mut new_files: Vec<String> = Vec::new();
+                    match self.layout_gate(c, mode, &mut notes, &mut new_files) {
+                        Ok(Some(rewritten)) => {
+                            names.insert(rewritten.id.clone(), (rewritten.name.clone(), rewritten.arguments.clone()));
+                            dispatched = rewritten;
+                        }
+                        Ok(None) => {}
+                        Err(r) => {
+                            denied.insert(c.id.clone(), *r);
+                            continue;
+                        }
+                    }
+                    if !notes.is_empty() {
+                        layout_notes.entry(c.id.clone()).or_default().extend(notes);
+                    }
+                    if !new_files.is_empty() {
+                        created_candidates.entry(c.id.clone()).or_default().extend(new_files);
+                    }
+                }
+                allowed.push(dispatched.clone());
                 if mixed_taint_batch {
                     // Sequential mixed-batch path: run this call now and scan
                     // its result for taint before evaluating the next call.
-                    let one = self.dispatch_allowed(vec![c.clone()], &ctx, cfg, &mut taint).await;
+                    let one = self.dispatch_allowed(vec![dispatched], &ctx, cfg, &mut taint).await;
                     for r in one {
                         if taint.is_none() {
                             if let Some((reason, data)) = taint_from_result(&c.name, &c.arguments, &r) {
@@ -4180,6 +4512,13 @@ impl Runner {
             if let Some(outcome) = self.storage_failure() {
                 return outcome;
             }
+            let layout_active = self.layout.as_ref().map(|r| r.effective_mode(cfg.layout_mode).is_active()).unwrap_or(false);
+            let shell_call_ids: Vec<String> = if layout_active {
+                allowed.iter().filter(|c| matches!(c.name.as_str(), "shell" | "verify")).map(|c| c.id.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            let shell_before = if shell_call_ids.is_empty() { None } else { Some(self.top_level_entries()) };
             let mut allowed_results = if allowed.is_empty() {
                 Vec::new()
             } else if mixed_taint_batch {
@@ -4217,6 +4556,41 @@ impl Runner {
                 r.preview = tea_protocol::redact_secrets(&r.preview);
                 if let Some(s) = &mut r.stderr_head {
                     *s = tea_protocol::redact_secrets(s);
+                }
+            }
+            // Layout convention: append warn/fix notes, run the post-shell
+            // suspicious-entry scan, and record agent-created files.
+            if layout_active {
+                if let (Some(before), Some(first)) = (&shell_before, shell_call_ids.first()) {
+                    let suspicious = self.layout_shell_suspicious(before, first);
+                    if !suspicious.is_empty() {
+                        if let Some(rules) = &self.layout {
+                            let note = format!(
+                                "[layout] note: new top-level entry `{}` appeared after shell/verify outside the layout convention. Scratch files belong under `{}`; move project files into the canonical directories.",
+                                suspicious.join("`, `"),
+                                rules.scratch_dir
+                            );
+                            layout_notes.entry(first.clone()).or_default().push(note);
+                        }
+                    }
+                }
+                for r in results.iter_mut() {
+                    if let Some(notes) = layout_notes.get(&r.call_id) {
+                        for n in notes {
+                            r.preview.push('\n');
+                            r.preview.push_str(n);
+                        }
+                    }
+                }
+            }
+            if self.layout.is_some() {
+                for r in &results {
+                    if r.status != ToolStatus::Ok {
+                        continue;
+                    }
+                    let Some(paths) = created_candidates.get(&r.call_id) else { continue };
+                    let tool = names.get(&r.call_id).map(|(n, _)| n.clone()).unwrap_or_default();
+                    self.record_created_files(&r.call_id, &tool, paths);
                 }
             }
             // Environment triage: when a tool result shows a known environment
@@ -9898,5 +10272,270 @@ mod tests {
         assert!(preview.contains("exceeded its limit of 1 tool calls"), "{preview}");
         assert!(evs.iter().any(|e| e.kind == "ptc/finished" && e.data["limit_exceeded"] == true), "ptc/finished records the limit");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------- layout convention
+
+    fn layout_runner(dir: &PathBuf, script: Vec<Vec<StreamEvent>>, mode: tea_layout::LayoutMode) -> (Runner, Arc<MockProvider>, Arc<Mutex<EventLog>>) {
+        let (r, mock, log) = ptc_runner(dir, script);
+        let rules = tea_layout::LayoutRules::build(dir, None, Some(mode), None, false);
+        (r.with_layout(Arc::new(rules)), mock, log)
+    }
+
+    fn layout_cfg() -> RunConfig {
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn layout_enforce_blocks_misplaced_new_file_and_accepts_suggested_path() {
+        let dir = temp_dir("layout_enforce");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("bad1", "write", serde_json::json!({"path": "parser.rs", "content": "pub fn parse() {}\n"})),
+            MockProvider::tool_call("ok1", "write", serde_json::json!({"path": "src/parser.rs", "content": "pub fn parse() {}\n"})),
+            MockProvider::text("done"),
+        ];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Enforce);
+        let out = r.run_turn("add parser", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(!dir.join("parser.rs").exists(), "blocked misplaced file must not be written");
+        assert!(dir.join("src/parser.rs").is_file(), "the suggested path is accepted");
+
+        let evs = log.lock().unwrap().events().to_vec();
+        let bad = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "bad1").expect("bad1 result");
+        assert_eq!(bad.data["status"], "error", "{:?}", bad.data);
+        let preview = bad.data["preview"].as_str().unwrap_or("");
+        assert!(preview.contains("[layout] blocked"), "{preview}");
+        assert!(preview.contains("Suggested path: `src/parser.rs`"), "{preview}");
+        assert!(
+            evs.iter().any(|e| e.kind == "layout/violation"
+                && e.data["call_id"] == "bad1"
+                && e.data["rule"] == "root-file"
+                && e.data["suggestion"] == "src/parser.rs"
+                && e.data["mode"] == "enforce"),
+            "layout/violation event expected"
+        );
+        let ok = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "ok1").expect("ok1 result");
+        assert_eq!(ok.data["status"], "ok", "{:?}", ok.data);
+        assert!(evs.iter().any(|e| e.kind == "file/changed" && e.data["path"] == "src/parser.rs"), "file/changed for the accepted file");
+
+        // Agent-files ledger records the created source file with its hash.
+        let entries = tea_layout::read_ledger(&dir);
+        let created = entries.iter().find(|e| e.path == "src/parser.rs" && e.action == "created").expect("ledger entry for src/parser.rs");
+        assert_eq!(created.tool, "write");
+        assert_eq!(created.call_id, "ok1");
+        assert_eq!(created.kind, "source");
+        assert!(created.sha256.as_deref().map(|h| h.len() == 64).unwrap_or(false), "{created:?}");
+        assert!(!entries.iter().any(|e| e.path == "parser.rs"), "the blocked file is not in the ledger");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_fix_mode_rewrites_write_path_automatically() {
+        let dir = temp_dir("layout_fix");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let script =
+            vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "helper.rs", "content": "pub fn help() {}\n"})), MockProvider::text("done")];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Fix);
+        let out = r.run_turn("add helper", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(!dir.join("helper.rs").exists(), "the misplaced path is not created");
+        assert_eq!(std::fs::read_to_string(dir.join("src/helper.rs")).unwrap(), "pub fn help() {}\n");
+        let evs = log.lock().unwrap().events().to_vec();
+        let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "w1").unwrap();
+        assert_eq!(res.data["status"], "ok", "{:?}", res.data);
+        let preview = res.data["preview"].as_str().unwrap_or("");
+        assert!(preview.contains("[layout] wrote `src/helper.rs` automatically (moved from `helper.rs`)"), "{preview}");
+        assert!(evs.iter().any(|e| e.kind == "layout/fixed" && e.data["from"] == "helper.rs" && e.data["to"] == "src/helper.rs"), "layout/fixed event");
+        assert!(evs.iter().any(|e| e.kind == "file/changed" && e.data["path"] == "src/helper.rs"), "file/changed uses the rewritten path");
+        let entries = tea_layout::read_ledger(&dir);
+        assert!(entries.iter().any(|e| e.path == "src/helper.rs" && e.action == "created"), "ledger records the rewritten path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_warn_mode_allows_with_note_and_event() {
+        let dir = temp_dir("layout_warn");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let script = vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "notes.md", "content": "hi\n"})), MockProvider::text("done")];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Warn);
+        let out = r.run_turn("write notes", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(dir.join("notes.md").is_file(), "warn mode does not block");
+        let evs = log.lock().unwrap().events().to_vec();
+        let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "w1").unwrap();
+        assert_eq!(res.data["status"], "ok", "{:?}", res.data);
+        assert!(res.data["preview"].as_str().unwrap_or("").contains("[layout] note (not blocked):"), "{:?}", res.data);
+        assert!(evs.iter().any(|e| e.kind == "layout/violation" && e.data["mode"] == "warn"), "warn violation event");
+        assert!(!evs.iter().any(|e| e.kind == "layout/fixed"), "warn never rewrites");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_enforce_allows_existing_files_scratch_and_approved_roots() {
+        let dir = temp_dir("layout_allow");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(dir.join("LegacyFile.py"), "old\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("r1", "read", serde_json::json!({"path": "LegacyFile.py"})),
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "LegacyFile.py", "content": "new\n"})),
+            MockProvider::tool_call("w2", "write", serde_json::json!({"path": ".tea/scratch/try.py", "content": "x = 1\n"})),
+            MockProvider::tool_call("w3", "write", serde_json::json!({"path": "README.md", "content": "# demo\n"})),
+            MockProvider::tool_call("w4", "write", serde_json::json!({"path": "docs/guide.md", "content": "# guide\n"})),
+            MockProvider::tool_call("w5", "write", serde_json::json!({"path": "src/lib.rs", "content": "pub fn a() {}\n"})),
+            MockProvider::text("done"),
+        ];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Enforce);
+        let out = r.run_turn("write files", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        let evs = log.lock().unwrap().events().to_vec();
+        for id in ["w1", "w2", "w3", "w4", "w5"] {
+            let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == id).unwrap();
+            assert_eq!(res.data["status"], "ok", "{id}: {:?}", res.data);
+        }
+        assert!(!evs.iter().any(|e| e.kind == "layout/violation"), "no violations for existing / scratch / approved paths");
+        assert_eq!(std::fs::read_to_string(dir.join("LegacyFile.py")).unwrap(), "new\n");
+        assert!(dir.join(".tea/scratch/try.py").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_apply_patch_add_is_gated_and_fix_rewrites_patch_paths() {
+        // Enforce: Add File at the root is rejected with a suggested path.
+        let dir = temp_dir("layout_patch_enforce");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let patch = "*** Begin Patch\n*** Add File: helper.rs\n+pub fn hi() {}\n*** End Patch";
+        let script = vec![MockProvider::tool_call("p1", "apply_patch", serde_json::json!({"patch": patch})), MockProvider::text("done")];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Enforce);
+        let out = r.run_turn("patch", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(!dir.join("helper.rs").exists());
+        let evs = log.lock().unwrap().events().to_vec();
+        let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "p1").unwrap();
+        assert_eq!(res.data["status"], "error", "{:?}", res.data);
+        assert!(res.data["preview"].as_str().unwrap_or("").contains("Suggested path: `src/helper.rs`"), "{:?}", res.data);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Fix: the Add File path is rewritten automatically.
+        let dir = temp_dir("layout_patch_fix");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let script = vec![MockProvider::tool_call("p1", "apply_patch", serde_json::json!({"patch": patch})), MockProvider::text("done")];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Fix);
+        let out = r.run_turn("patch", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(!dir.join("helper.rs").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("src/helper.rs")).unwrap(), "pub fn hi() {}\n");
+        let evs = log.lock().unwrap().events().to_vec();
+        let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "p1").unwrap();
+        assert_eq!(res.data["status"], "ok", "{:?}", res.data);
+        assert!(evs.iter().any(|e| e.kind == "layout/fixed" && e.data["from"] == "helper.rs" && e.data["to"] == "src/helper.rs"), "layout/fixed for patch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_office_create_docx_is_routed_to_docs() {
+        let dir = temp_dir("layout_office");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("o1", "office_create", serde_json::json!({"path": "report.docx", "content": "# Report\nhello\n"})),
+            MockProvider::text("done"),
+        ];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Enforce);
+        let out = r.run_turn("create doc", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(!dir.join("report.docx").exists());
+        let evs = log.lock().unwrap().events().to_vec();
+        let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "o1").unwrap();
+        assert_eq!(res.data["status"], "error", "{:?}", res.data);
+        assert!(res.data["preview"].as_str().unwrap_or("").contains("Suggested path: `docs/report.docx`"), "{:?}", res.data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_shell_post_scan_flags_new_root_entries() {
+        let dir = temp_dir("layout_shell");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let script = vec![MockProvider::tool_call("s1", "shell", serde_json::json!({"command": "echo stray > stray.txt"})), MockProvider::text("done")];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Enforce);
+        let out = r.run_turn("run shell", &layout_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(dir.join("stray.txt").is_file(), "shell output is not deleted");
+        let evs = log.lock().unwrap().events().to_vec();
+        let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "s1").unwrap();
+        assert_eq!(res.data["status"], "ok", "{:?}", res.data);
+        let preview = res.data["preview"].as_str().unwrap_or("");
+        assert!(preview.contains("[layout] note: new top-level entry `stray.txt` appeared after shell/verify"), "{preview}");
+        assert!(
+            evs.iter().any(|e| e.kind == "layout/suspicious" && e.data["path"] == "stray.txt" && e.data["source"] == "shell" && e.data["call_id"] == "s1"),
+            "layout/suspicious event"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_ptc_subcall_write_is_gated_and_can_be_caught() {
+        let dir = temp_dir("layout_ptc");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let code = "let ok = false;\n\
+                    try { await tools.write({ path: 'helper.rs', content: 'x' }); } catch (e) { ok = e.message.includes('src/helper.rs'); inspect('caught:', e.message); }\n\
+                    inspect('ok', ok);";
+        let (r, _mock, log) = layout_runner(&dir, vec![run_code_call("c1", "try write", code), MockProvider::text("done")], tea_layout::LayoutMode::Enforce);
+        let out = r.run_turn("write via ptc", &ptc_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(!dir.join("helper.rs").exists());
+        assert!(!dir.join("src/helper.rs").exists());
+        let evs = log.lock().unwrap().events().to_vec();
+        let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "c1").unwrap();
+        assert_eq!(res.data["status"], "ok", "the program caught the rejection: {:?}", res.data);
+        let preview = res.data["preview"].as_str().unwrap_or("");
+        assert!(preview.contains("caught:") && preview.contains("src/helper.rs") && preview.contains("ok true"), "{preview}");
+        assert!(
+            evs.iter().any(|e| e.kind == "layout/violation" && e.data["call_id"] == "c1:ptc:1" && e.data["rule"] == "root-file"),
+            "layout/violation for the PTC sub-call"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn layout_mode_override_off_allows_root_file() {
+        let dir = temp_dir("layout_override");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let script =
+            vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "helper.rs", "content": "pub fn x() {}\n"})), MockProvider::text("done")];
+        let (r, _mock, log) = layout_runner(&dir, script, tea_layout::LayoutMode::Enforce);
+        let mut cfg = layout_cfg();
+        cfg.layout_mode = Some(tea_layout::LayoutMode::Off);
+        let out = r.run_turn("override off", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(dir.join("helper.rs").is_file(), "per-turn Off override disables the gate");
+        let evs = log.lock().unwrap().events().to_vec();
+        assert!(!evs.iter().any(|e| e.kind == "layout/violation"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_prompt_section_is_stable_and_mode_override_disables_it() {
+        let d1 = temp_dir("layout_prompt_a");
+        let d2 = temp_dir("layout_prompt_b");
+        std::fs::write(d1.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        std::fs::write(d2.join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+        let (r1, _, _) = ptc_runner(&d1, vec![]);
+        let (r2, _, _) = ptc_runner(&d2, vec![]);
+        let r1 = r1.with_layout(Arc::new(tea_layout::LayoutRules::build(&d1, None, Some(tea_layout::LayoutMode::Enforce), None, false)));
+        let r2 = r2.with_layout(Arc::new(tea_layout::LayoutRules::build(&d2, None, Some(tea_layout::LayoutMode::Enforce), None, false)));
+        let cfg = RunConfig::new("mock");
+        let p1 = r1.build_system_prompt_for(&cfg);
+        let p2 = r2.build_system_prompt_for(&cfg);
+        assert_eq!(p1, p2, "layout prompt section must be workspace-independent");
+        assert!(p1.contains("## Workspace layout convention (enforced)"), "{}", &p1[p1.len().saturating_sub(600)..]);
+        assert!(p1.contains("Detected language profile: rust"), "{p1}");
+        assert!(!p1.contains(&d1.display().to_string()), "no absolute workspace path in the prompt");
+        let mut off = cfg.clone();
+        off.layout_mode = Some(tea_layout::LayoutMode::Off);
+        assert!(!r1.build_system_prompt_for(&off).contains("Workspace layout convention"));
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
     }
 }

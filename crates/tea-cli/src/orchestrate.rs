@@ -33,6 +33,8 @@ pub struct ExecOpts {
     pub max_steps: Option<u32>,
     /// PTC mode: the model sees only `run_code` + a generated SDK.
     pub ptc: bool,
+    /// `--layout-mode` override (off | warn | enforce | fix).
+    pub layout_mode: Option<String>,
 }
 
 pub enum ItemAction {
@@ -247,6 +249,7 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         team_home: None,
         ptc: opts.ptc,
         ptc_limits: Default::default(),
+        layout_mode: crate::run::parse_layout_mode_arg(opts.layout_mode.as_deref())?,
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let hooks = hook_specs(&eff);

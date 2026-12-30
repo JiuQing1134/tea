@@ -929,6 +929,7 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
     let provider_for_verifier = provider.clone();
     let mut runner = Runner::new(provider, registry, log.clone(), ctx)
         .with_policy(policy)
+        .with_layout(Arc::new(tea_layout::resolve_for(&cwd)))
         .with_approver(Arc::new(UiApprover { tx: to_ui.clone() }))
         .with_delta_hook(Arc::new(move |_step, kind, delta| {
             if kind == "text" {
@@ -964,6 +965,7 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         team_home: None,
         ptc: args.ptc,
         ptc_limits: Default::default(),
+        layout_mode: crate::run::parse_layout_mode_arg(args.layout_mode.as_deref())?,
     };
     apply_effective_settings(&mut run_cfg, &eff);
     let runner = Arc::new(runner);

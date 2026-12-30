@@ -296,6 +296,131 @@ fn heartbeat_and_remove_peer() {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Lease expiry: expire_stale
+// ---------------------------------------------------------------------------
+
+/// Seed a bus log directly with a `bus/created` marker followed by one
+/// `peer/state` event per state, preserving exact timestamps.
+fn seed_peer_states(bus: &Bus, states: &[PeerState]) {
+    let mut log = String::new();
+    let created = json!({"seq": 1, "ts": "2026-01-01T00:00:00Z", "actor": "bus", "kind": "bus/created", "data": {"version": 1}});
+    log.push_str(&serde_json::to_string(&created).unwrap());
+    log.push('\n');
+    for (i, state) in states.iter().enumerate() {
+        let event = json!({
+            "seq": i as u64 + 2,
+            "ts": "2026-01-01T00:00:00Z",
+            "actor": state.peer,
+            "kind": "peer/state",
+            "data": state,
+        });
+        log.push_str(&serde_json::to_string(&event).unwrap());
+        log.push('\n');
+    }
+    std::fs::write(bus.dir().join("bus.jsonl"), log).unwrap();
+}
+
+#[test]
+fn expire_stale_expires_only_stale_online_peers_once() {
+    // Empty bus: nothing expired, nothing written.
+    let (empty_dir, empty_bus) = temp_bus("expire-empty");
+    assert!(empty_bus.expire_stale(1_000_000, DEFAULT_LEASE_MS).unwrap().is_empty());
+    assert!(!empty_bus.dir().join("bus.jsonl").exists(), "expiring nothing writes nothing");
+    drop(empty_dir);
+
+    let (dir, bus) = temp_bus("expire");
+    let now = 1_000_000u64;
+    let ttl = DEFAULT_LEASE_MS;
+
+    let mut fresh = peer_state("fresh", PeerStatus::Working);
+    fresh.online = true;
+    fresh.updated_ms = now - 10;
+    fresh.last_seen_ms = now - 10;
+
+    // Exactly at the ttl boundary is still live.
+    let mut edge = peer_state("edge", PeerStatus::Idle);
+    edge.online = true;
+    edge.updated_ms = now - ttl;
+    edge.last_seen_ms = now - ttl;
+
+    // One ms past the ttl is stale; all other fields must survive expiry.
+    let mut stale = peer_state("stale", PeerStatus::Working);
+    stale.online = true;
+    stale.updated_ms = 123;
+    stale.last_seen_ms = now - ttl - 1;
+    stale.current_task = Some("doomed work".into());
+    stale.progress = Some(Progress { done: 1, total: 2, step: Some("step".into()) });
+    stale.operation = Some(Operation { tool: "bash".into(), summary: "ls".into(), resource: Some("src".into()), since_ms: 50 });
+    stale.tasks = vec![BusTask { id: "T-1".into(), title: "task".into(), status: "in_progress".into(), owner: Some("stale".into()), updated_ms: 60 }];
+    stale.usage = Some(UsageSummary { tokens_in: 1, tokens_out: 2, cost_cny: Some(0.5) });
+
+    // Already offline: never returned or rewritten.
+    let mut offline = peer_state("offline", PeerStatus::Offline);
+    offline.online = false;
+    offline.updated_ms = 1;
+    offline.last_seen_ms = 1;
+
+    // Zero last_seen_ms falls back to updated_ms.
+    let mut fallback = peer_state("fallback", PeerStatus::Idle);
+    fallback.online = true;
+    fallback.last_seen_ms = 0;
+    fallback.updated_ms = now - 5;
+
+    // Both timestamps zero: never live, so it expires.
+    let mut zero = peer_state("zero", PeerStatus::Idle);
+    zero.online = true;
+    zero.last_seen_ms = 0;
+    zero.updated_ms = 0;
+
+    seed_peer_states(&bus, &[fresh.clone(), edge.clone(), stale.clone(), offline.clone(), fallback.clone(), zero.clone()]);
+    let seeded_lines = bus_line_count(&bus);
+    assert_eq!(seeded_lines, 7);
+
+    let expired = bus.expire_stale(now, ttl).unwrap();
+    assert_eq!(expired, vec!["stale".to_string(), "zero".to_string()]);
+    assert_eq!(bus_line_count(&bus), seeded_lines + 2, "one peer/state event per expired peer");
+
+    let snap = bus.snapshot().unwrap();
+    let got_stale = snap.peers.get("stale").unwrap();
+    assert_eq!(got_stale.status, PeerStatus::Offline);
+    assert!(!got_stale.online);
+    assert_eq!(got_stale.updated_ms, now);
+    assert_eq!(got_stale.last_seen_ms, stale.last_seen_ms, "last_seen_ms is preserved");
+    assert_eq!(got_stale.peer, stale.peer);
+    assert_eq!(got_stale.provider, stale.provider);
+    assert_eq!(got_stale.name, stale.name);
+    assert_eq!(got_stale.current_task, stale.current_task);
+    assert_eq!(got_stale.progress, stale.progress);
+    assert_eq!(got_stale.operation, stale.operation);
+    assert_eq!(got_stale.tasks, stale.tasks);
+    assert_eq!(got_stale.usage, stale.usage);
+
+    let got_zero = snap.peers.get("zero").unwrap();
+    assert_eq!(got_zero.status, PeerStatus::Offline);
+    assert!(!got_zero.online);
+    assert_eq!(got_zero.updated_ms, now);
+    assert_eq!(got_zero.last_seen_ms, 0);
+
+    // Live and already-offline peers are untouched.
+    assert_eq!(snap.peers.get("fresh"), Some(&fresh));
+    assert_eq!(snap.peers.get("edge"), Some(&edge));
+    assert_eq!(snap.peers.get("fallback"), Some(&fallback));
+    assert_eq!(snap.peers.get("offline"), Some(&offline));
+
+    // Idempotent: a second call with the same arguments changes nothing.
+    assert!(bus.expire_stale(now, ttl).unwrap().is_empty());
+    assert_eq!(bus_line_count(&bus), seeded_lines + 2);
+    assert_eq!(bus.snapshot().unwrap(), snap);
+
+    // An expired peer can still be revived by a heartbeat.
+    let revived = bus.heartbeat("stale", now + 10).unwrap();
+    assert!(revived.online);
+    assert_eq!(revived.status, PeerStatus::Idle);
+    assert_eq!(revived.last_seen_ms, now + 10);
+    drop(dir);
+}
+
+// ---------------------------------------------------------------------------
 // 4. Transcripts: global seq, append/read since + limit, roles, truncation
 // ---------------------------------------------------------------------------
 
@@ -1285,4 +1410,31 @@ fn discover_honors_tea_bus_dir_and_project_layout() {
     bus4.send(message("a", "*", "via config dir")).unwrap();
     assert!(bus4.dir().join("bus.jsonl").is_file());
     drop(config);
+}
+
+#[test]
+fn expire_stale_except_keeps_predicate_matched_peers() {
+    let (dir, bus) = temp_bus("expire-except");
+    let now = 1_000_000u64;
+    let ttl = DEFAULT_LEASE_MS;
+    let mut tea = peer_state("tea:1", PeerStatus::Idle);
+    tea.provider = "tea".into();
+    tea.online = true;
+    tea.last_seen_ms = now - ttl - 5;
+    tea.updated_ms = tea.last_seen_ms;
+    let mut claude = peer_state("claude:1", PeerStatus::Working);
+    claude.online = true;
+    claude.last_seen_ms = now - ttl - 5;
+    claude.updated_ms = claude.last_seen_ms;
+    seed_peer_states(&bus, &[tea.clone(), claude.clone()]);
+
+    let expired = bus.expire_stale_except(now, ttl, |p| p.provider == "tea").unwrap();
+    assert_eq!(expired, vec!["claude:1".to_string()], "tea peers owned by the kernel are kept");
+    let after_tea = bus.peer("tea:1").unwrap();
+    assert!(after_tea.online && after_tea.status == PeerStatus::Idle, "tea peer stays live/idle");
+    let after_claude = bus.peer("claude:1").unwrap();
+    assert!(!after_claude.online && after_claude.status == PeerStatus::Offline);
+    // A second sweep does not rewrite anything.
+    assert!(bus.expire_stale_except(now, ttl, |p| p.provider == "tea").unwrap().is_empty());
+    drop(dir);
 }

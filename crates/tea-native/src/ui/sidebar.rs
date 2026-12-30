@@ -810,7 +810,14 @@ fn draw_ai_changes(app: &mut NativeApp, ui: &mut Ui) {
         ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, &chip_label, chip_font.clone(), pal.primary_ink);
         let status_x = rect.right() - 4.0;
         ui.painter().text(pos2(status_x, rect.center().y), Align2::RIGHT_CENTER, &status_label, status_font.clone(), pal.muted);
-        let path_left = chip_rect.right() + 6.0;
+        let mut path_left = chip_rect.right() + 6.0;
+        // A brand-new file created by the agent (no pre-image) gets a "new file" tag.
+        if !change.existed {
+            let new_label = t("new file");
+            let new_w = ui.painter().layout_no_wrap(new_label.clone(), chip_font.clone(), pal.success).size().x;
+            ui.painter().text(pos2(path_left, rect.center().y), Align2::LEFT_CENTER, &new_label, chip_font.clone(), pal.success);
+            path_left += new_w + 6.0;
+        }
         let path_max = (status_x - status_w - 6.0 - path_left).max(24.0);
         let path_show = crate::ui::truncate_width(ui.painter(), &change.path, FontId::proportional(11.5), path_max);
         ui.painter().text(pos2(path_left, rect.center().y), Align2::LEFT_CENTER, &path_show, FontId::proportional(11.5), pal.text);
@@ -871,9 +878,26 @@ fn tree_nodes(app: &mut NativeApp, ui: &mut Ui, rel: &str, depth: usize) {
         );
         let col = if e.is_dir || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 };
         let name_max = (rect.right() - 4.0 - (x + 31.0)).max(24.0);
-        let name_show = crate::ui::truncate_width(ui.painter(), &e.name, FontId::proportional(12.0), name_max);
-        ui.painter().text(pos2(x + 31.0, rect.center().y), egui::Align2::LEFT_CENTER, name_show, FontId::proportional(12.0), col);
-        let r = resp.on_hover_text(e.path.clone());
+        let name_font = FontId::proportional(12.0);
+        let name_show = crate::ui::truncate_width(ui.painter(), &e.name, name_font.clone(), name_max);
+        ui.painter().text(pos2(x + 31.0, rect.center().y), egui::Align2::LEFT_CENTER, name_show.clone(), name_font.clone(), col);
+        // Agent-created files (from `.tea/agent-files.jsonl`) get a small primary dot.
+        let agent_created = !e.is_dir && app.agent_files.contains(&e.path);
+        if agent_created {
+            let w = ui.painter().layout_no_wrap(name_show.clone(), name_font.clone(), col).size().x;
+            let dot = pos2((x + 31.0 + w + 5.0).min(rect.right() - 5.0), rect.center().y);
+            ui.painter().circle_filled(dot, 2.2, pal.primary);
+        }
+        let r = resp.on_hover_text(if agent_created {
+            format!(
+                "{}
+{}",
+                e.path,
+                t("Created by agent")
+            )
+        } else {
+            e.path.clone()
+        });
         if r.clicked() {
             if e.is_dir {
                 app.toggle_dir(&e.path);

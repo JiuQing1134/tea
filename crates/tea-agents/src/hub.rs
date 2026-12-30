@@ -13,7 +13,7 @@ use crate::util::{collapse_ws, now_ms, now_secs, read_json, truncate_chars};
 use crate::worktree;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -709,18 +709,32 @@ impl Hub {
     /// effort; every error is ignored so refresh never fails on it).
     ///
     /// Tea peers discovered from disk publish state only — the Tea kernel
-    /// publishes their transcripts itself. `bus_transcript_seen` remembers how
-    /// many timeline entries were already appended per agent so each refresh
-    /// only appends the delta (at most the last
-    /// [`MAX_BUS_TRANSCRIPT_PER_REFRESH`] entries per refresh).
+    /// publishes their transcripts itself. Once the kernel has published a
+    /// `tea:<session>` peer, the hub is not a writer for it: its richer state
+    /// (tasks, progress, usage, operation) is left untouched and only Tea
+    /// sessions without a bus entry get a minimal hub-published state.
+    /// `bus_transcript_seen` remembers how many timeline entries were already
+    /// appended per agent so each refresh only appends the delta (at most the
+    /// last [`MAX_BUS_TRANSCRIPT_PER_REFRESH`] entries per refresh).
+    ///
+    /// After syncing, every unique agent workspace is swept with
+    /// [`tea_bus::Bus::expire_stale`] so peers that stopped reporting (crashed
+    /// agents) go offline instead of staying "online working" forever.
     fn sync_bus(&mut self) {
         let agents = self.agents.clone();
         let tea_home = self.paths.tea_home.clone();
+        let mut workspaces: BTreeSet<PathBuf> = BTreeSet::new();
         for agent in &agents {
             let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from) else {
                 continue;
             };
+            workspaces.insert(ws.clone());
             let peer = agent.key.clone();
+            let bus = tea_bus::Bus::discover(&ws, &tea_home);
+            // Single writer: the Tea kernel owns its bus peer once it exists.
+            if agent.provider == Provider::Tea && bus.peer(&peer).is_some() {
+                continue;
+            }
             let provider = peer
                 .split_once(':')
                 .map(|(prefix, _)| prefix.trim().to_string())
@@ -759,10 +773,9 @@ impl Hub {
                 status,
                 current_task,
                 operation,
-                updated_ms: crate::util::now_ms() as u64,
+                updated_ms: now_ms() as u64,
                 ..Default::default()
             };
-            let bus = tea_bus::Bus::discover(&ws, &tea_home);
             if !entries.is_empty() {
                 let _ = bus.append_transcript(&peer, &entries);
             }
@@ -770,6 +783,15 @@ impl Hub {
             if let Some(seen) = new_seen {
                 self.bus_transcript_seen.insert(peer, seen);
             }
+        }
+        // Expire peers whose lease lapsed (one sweep per workspace). Tea peers
+        // are owned and published by the Tea kernel itself (it has no periodic
+        // heartbeat while idle), so the hub only expires the external agents it
+        // tracks; expiring tea peers would report an idle live session as offline.
+        let now = now_ms() as u64;
+        for ws in &workspaces {
+            let bus = tea_bus::Bus::discover(ws, &tea_home);
+            let _ = bus.expire_stale_except(now, tea_bus::DEFAULT_LEASE_MS, |p| p.provider == "tea");
         }
     }
 
@@ -2688,16 +2710,18 @@ fn codex_steer_miss(err: &str) -> bool {
         || e.contains("unknown turn")
 }
 
-/// Map a hub agent status to a bus peer status (`Unknown` -> `Idle`; agents
-/// without a live control plane map to `Offline`).
+/// Map a hub agent status to a bus peer status.
+///
+/// `Unknown` (no reliable live signal) and agents without a live control
+/// plane map to `Offline` so they never appear online; `WaitingInput` keeps
+/// its own waiting status instead of being folded into `WaitingApproval`.
 fn bus_status_for(status: AgentStatus) -> tea_bus::PeerStatus {
     match status {
         AgentStatus::Working => tea_bus::PeerStatus::Working,
         AgentStatus::Idle => tea_bus::PeerStatus::Idle,
         AgentStatus::WaitingApproval => tea_bus::PeerStatus::WaitingApproval,
         AgentStatus::WaitingInput => tea_bus::PeerStatus::WaitingInput,
-        AgentStatus::Stopped | AgentStatus::Failed | AgentStatus::Offline => tea_bus::PeerStatus::Offline,
-        AgentStatus::Unknown => tea_bus::PeerStatus::Idle,
+        AgentStatus::Stopped | AgentStatus::Failed | AgentStatus::Offline | AgentStatus::Unknown => tea_bus::PeerStatus::Offline,
     }
 }
 
@@ -2756,6 +2780,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// Seed a bus log with one exact `peer/state` event (plus `bus/created`),
+    /// so lease-expiry tests do not have to wait for time to pass.
+    fn seed_bus_peer(bus: &tea_bus::Bus, state: &tea_bus::PeerState) {
+        let created = serde_json::json!({"seq": 1, "ts": "2026-01-01T00:00:00Z", "actor": "bus", "kind": "bus/created", "data": {"version": 1}});
+        let event = serde_json::json!({
+            "seq": 2,
+            "ts": "2026-01-01T00:00:00Z",
+            "actor": state.peer,
+            "kind": "peer/state",
+            "data": state,
+        });
+        let log = format!("{}\n{}\n", serde_json::to_string(&created).unwrap(), serde_json::to_string(&event).unwrap());
+        std::fs::write(bus.dir().join("bus.jsonl"), log).unwrap();
     }
 
     #[test]
@@ -2878,7 +2917,7 @@ mod tests {
         assert_eq!(bus_status_for(AgentStatus::Stopped), tea_bus::PeerStatus::Offline);
         assert_eq!(bus_status_for(AgentStatus::Failed), tea_bus::PeerStatus::Offline);
         assert_eq!(bus_status_for(AgentStatus::Offline), tea_bus::PeerStatus::Offline);
-        assert_eq!(bus_status_for(AgentStatus::Unknown), tea_bus::PeerStatus::Idle);
+        assert_eq!(bus_status_for(AgentStatus::Unknown), tea_bus::PeerStatus::Offline);
 
         let user = AgentEvent::new("u", AgentEventKind::User, "hello").with_ts(Some(1_700_000_000));
         let e = bus_transcript_entry(&user);
@@ -3056,6 +3095,160 @@ mod tests {
         assert_eq!(entries.len(), first_len + 1, "only the new entry is appended");
         assert_eq!(entries.last().unwrap().role, tea_bus::TranscriptRole::Assistant);
         assert_eq!(entries.last().unwrap().text, "Done.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_bus_keeps_kernel_owned_tea_peer_and_publishes_new_tea_sessions() {
+        let root = tmp("bus-tea-single-writer");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let paths = AgentPaths::for_root(&root);
+        let bus = tea_bus::Bus::discover(&ws, &paths.tea_home);
+        let kernel = bus
+            .publish_state(&tea_bus::PeerState {
+                peer: "tea:ses_1".into(),
+                provider: "tea".into(),
+                name: "Kernel-owned".into(),
+                status: tea_bus::PeerStatus::WaitingInput,
+                current_task: Some("kernel task".into()),
+                progress: Some(tea_bus::Progress { done: 2, total: 5, step: Some("asking user".into()) }),
+                operation: Some(tea_bus::Operation { tool: "read".into(), summary: "read foo.rs".into(), resource: Some("foo.rs".into()), since_ms: 0 }),
+                tasks: vec![tea_bus::BusTask {
+                    id: "T-1".into(),
+                    title: "Kernel task".into(),
+                    status: "in_progress".into(),
+                    owner: Some("tea:ses_1".into()),
+                    updated_ms: 0,
+                }],
+                usage: Some(tea_bus::UsageSummary { tokens_in: 10, tokens_out: 20, cost_cny: Some(0.1) }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut hub = Hub::new(paths.clone());
+        hub.agents = vec![
+            AgentSummary {
+                key: "tea:ses_1".into(),
+                provider: Provider::Tea,
+                native_id: "ses_1".into(),
+                title: "Stale hub title".into(),
+                workspace: Some(ws.display().to_string()),
+                status: AgentStatus::Working,
+                ..Default::default()
+            },
+            AgentSummary {
+                key: "tea:ses_2".into(),
+                provider: Provider::Tea,
+                native_id: "ses_2".into(),
+                title: "Finished session".into(),
+                workspace: Some(ws.display().to_string()),
+                status: AgentStatus::Idle,
+                ..Default::default()
+            },
+        ];
+        hub.sync_bus();
+
+        // The kernel-owned peer is untouched: no hub publish at all.
+        assert_eq!(bus.peer("tea:ses_1").unwrap(), kernel);
+        let events = bus.tail_events(0, 1000).unwrap();
+        let tea_state_events = events.iter().filter(|e| e["actor"] == "tea:ses_1" && e["kind"] == "peer/state").count();
+        assert_eq!(tea_state_events, 1, "hub must not publish over the kernel peer");
+
+        // A Tea session with no bus entry yet still gets a minimal hub state.
+        let fresh = bus.peer("tea:ses_2").expect("unpublished Tea session gets a bus entry");
+        assert_eq!(fresh.provider, "tea");
+        assert_eq!(fresh.name, "Finished session");
+        assert_eq!(fresh.status, tea_bus::PeerStatus::Idle);
+        assert!(fresh.online);
+        assert!(fresh.tasks.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_bus_maps_unknown_status_to_offline_peer() {
+        let root = tmp("bus-unknown");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let paths = AgentPaths::for_root(&root);
+        let mut hub = Hub::new(paths.clone());
+        hub.agents = vec![AgentSummary {
+            key: "claude:unknown".into(),
+            provider: Provider::Claude,
+            native_id: "unknown".into(),
+            workspace: Some(ws.display().to_string()),
+            status: AgentStatus::Unknown,
+            ..Default::default()
+        }];
+        hub.sync_bus();
+
+        let bus = tea_bus::Bus::discover(&ws, &paths.tea_home);
+        let peer = bus.peer("claude:unknown").expect("unknown-status agent is still recorded");
+        assert_eq!(peer.status, tea_bus::PeerStatus::Offline);
+        assert!(!peer.online);
+        assert!(!peer.is_live(crate::util::now_ms() as u64, tea_bus::DEFAULT_LEASE_MS));
+
+        // Tools report it as offline, never as a live idle peer.
+        let listed = tea_bus::tools::call_tool(&bus, "tea:observer", "agent_list", &serde_json::json!({})).unwrap();
+        let entry = listed.as_array().unwrap().iter().find(|p| p["peer"] == "claude:unknown").expect("unknown peer listed");
+        assert_eq!(entry["status"], "offline");
+        assert_eq!(entry["live"], false);
+        assert_eq!(entry["stale"], false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_bus_expires_stale_peers_on_refresh() {
+        let root = tmp("bus-expire");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let paths = AgentPaths::for_root(&root);
+        let bus = tea_bus::Bus::discover(&ws, &paths.tea_home);
+        let now_before = crate::util::now_ms() as u64;
+        let stale_last_seen = now_before.saturating_sub(tea_bus::DEFAULT_LEASE_MS + 60_000);
+        let stale = tea_bus::PeerState {
+            peer: "claude:dead".into(),
+            provider: "claude".into(),
+            name: "Dead Claude".into(),
+            status: tea_bus::PeerStatus::Working,
+            current_task: Some("crashed mid-task".into()),
+            online: true,
+            updated_ms: stale_last_seen,
+            last_seen_ms: stale_last_seen,
+            ..Default::default()
+        };
+        seed_bus_peer(&bus, &stale);
+
+        let mut hub = Hub::new(paths.clone());
+        hub.agents = vec![AgentSummary {
+            key: "claude:alive".into(),
+            provider: Provider::Claude,
+            native_id: "alive".into(),
+            workspace: Some(ws.display().to_string()),
+            status: AgentStatus::Working,
+            ..Default::default()
+        }];
+        hub.sync_bus();
+
+        let state = bus.snapshot().unwrap();
+        let dead = state.peers.get("claude:dead").expect("expired peer is kept");
+        assert_eq!(dead.status, tea_bus::PeerStatus::Offline);
+        assert!(!dead.online);
+        assert!(dead.updated_ms >= now_before, "expiry bumps updated_ms to the refresh clock");
+        assert_eq!(dead.last_seen_ms, stale_last_seen, "last_seen_ms keeps the last report time");
+        assert_eq!(dead.current_task.as_deref(), Some("crashed mid-task"), "other fields are preserved");
+        assert!(!dead.is_live(crate::util::now_ms() as u64, tea_bus::DEFAULT_LEASE_MS));
+
+        let alive = state.peers.get("claude:alive").expect("live peer published");
+        assert_eq!(alive.status, tea_bus::PeerStatus::Working);
+        assert!(alive.online);
+        assert!(alive.is_live(crate::util::now_ms() as u64, tea_bus::DEFAULT_LEASE_MS));
+
+        // A second refresh expires nothing more and does not rewrite the dead peer.
+        hub.sync_bus();
+        let dead_events = bus.tail_events(0, 1000).unwrap().into_iter().filter(|e| e["actor"] == "claude:dead" && e["kind"] == "peer/state").count();
+        assert_eq!(dead_events, 2, "seed state + one expiry event; a second refresh appends nothing for it");
+        assert_eq!(bus.peer("claude:dead").as_ref(), Some(dead));
         let _ = std::fs::remove_dir_all(&root);
     }
 

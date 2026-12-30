@@ -473,6 +473,10 @@ pub struct ChangesState {
 /// Give up on a `GitDiff` worker after this long and surface an error instead of
 /// leaving the Changes panel stuck on "Loading".
 pub const CHANGES_TIMEOUT: Duration = Duration::from_secs(30);
+/// A sent prompt should make the sidecar emit `turn/started` promptly. If it never
+/// does, the soft `awaiting_turn_start` latch is released after this grace period so the
+/// composer and prompt queue cannot stay stuck in queue mode forever.
+pub const AWAITING_TURN_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Clone)]
 pub struct CatalogState {
@@ -1140,6 +1144,11 @@ pub enum Pending {
     SetPtcMode {
         enabled: bool,
     },
+    /// Live layout-convention mode switch (`set_layout_mode`; applies to the
+    /// next turn of the running sidecar).
+    SetLayoutMode {
+        mode: String,
+    },
     ClearTaint,
     ApprovalsList,
     ApprovalRevoke,
@@ -1181,6 +1190,17 @@ struct PendingRpcStart {
     resume: Option<String>,
     since: Instant,
     force_killed: bool,
+}
+
+/// Which "send as soon as the new session is ready" slot the current `start_session`
+/// call armed (`send_prompt` → `Prompt`, `dispatch_task` → `Dispatch`). Any other armed
+/// slot belongs to an earlier start attempt and is dropped when the new session spawns so
+/// it can never fire into an unrelated session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartPending {
+    None,
+    Prompt,
+    Dispatch,
 }
 
 /// A detached sidecar that keeps running while another chat is shown. Created when
@@ -1465,6 +1485,9 @@ pub struct NativeApp {
     pub tree_children: HashMap<String, Vec<fsops::DirEntryInfo>>,
     pub tree_expanded: HashSet<String>,
     pub tree_error: Option<String>,
+    /// Workspace-relative paths recorded in `.tea/agent-files.jsonl` (created by
+    /// the agent) — the explorer shows a small badge for them.
+    pub agent_files: HashSet<String>,
     // sessions
     pub sessions: Vec<Value>,
     pub sessions_error: Option<String>,
@@ -1518,6 +1541,10 @@ pub struct NativeApp {
     /// Soft "turn is about to start" latch between sending a prompt and `turn/started`,
     /// so a second Enter in that window queues instead of racing the sidecar.
     pub awaiting_turn_start: bool,
+    /// When `awaiting_turn_start` was armed; drives the timeout in
+    /// [`Self::check_awaiting_turn_start_timeout`] so a provider that never emits
+    /// `turn/started` cannot leave the composer/queue latched forever.
+    pub awaiting_since: Option<Instant>,
     /// Messages submitted while a turn is running; sent automatically when it ends
     /// (or immediately with Esc when idle).
     pub queued_prompts: Vec<QueuedPrompt>,
@@ -1811,6 +1838,7 @@ impl NativeApp {
             tree_children: HashMap::new(),
             tree_expanded: HashSet::new(),
             tree_error: None,
+            agent_files: HashSet::new(),
             sessions: Vec::new(),
             sessions_error: None,
             session_menu: None,
@@ -1842,6 +1870,7 @@ impl NativeApp {
             composer_cursor_end: false,
             composer_ime_active: false,
             awaiting_turn_start: false,
+            awaiting_since: None,
             queued_prompts: Vec::new(),
             pending_images: Vec::new(),
             image_textures: HashMap::new(),
@@ -1953,6 +1982,11 @@ impl NativeApp {
             settings,
             cfg_dir,
         };
+        // Old / hand-edited settings may pair a collapsed sidebar with the chat docked in
+        // it, which would start with the chat invisible. Re-dock to the main column.
+        if app.sync_chat_dock_with_sidebar() {
+            app.save_settings();
+        }
         app.refresh_profiles();
         app.debug.set_watch(app.settings.debug_watch.clone());
         // Detect the local Claude Code / Codex CLI installs and login state off the UI
@@ -1997,7 +2031,10 @@ impl NativeApp {
             let (key, value) = token.split_once('=').unwrap_or((token, "1"));
             match key {
                 "left" => crate::ui::sidebar::select_view(self, LeftView::from_key(value), ctx),
-                "sidebar" => self.sidebar_open = value != "0",
+                "sidebar" => {
+                    self.sidebar_open = value != "0";
+                    let _ = self.sync_chat_dock_with_sidebar();
+                }
                 "menu" => {
                     self.menu_open = match value {
                         "file" => Some(Menu::File),
@@ -2095,6 +2132,34 @@ impl NativeApp {
         let _ = self.settings.save(&self.cfg_dir);
     }
 
+    /// Keep the chat panel reachable: if the left sidebar is collapsed while the chat is
+    /// docked in it (the chat would vanish from the window), re-dock the chat to the main
+    /// column. Returns `true` when the dock changed; callers that persist the layout save
+    /// afterwards.
+    pub(crate) fn sync_chat_dock_with_sidebar(&mut self) -> bool {
+        if !self.sidebar_open && self.chat_dock == ChatDock::Sidebar {
+            self.chat_dock = ChatDock::Main;
+            self.chat_drag = None;
+            self.chat_menu = None;
+            self.pending_chat_dock = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Open or collapse the left sidebar and persist the choice. Collapsing the sidebar
+    /// while the chat is docked in it re-docks the chat to the main column (see
+    /// [`Self::sync_chat_dock_with_sidebar`]) so the chat panel never disappears with the
+    /// sidebar. Sidebar toggles should route through here; the render pass also repairs
+    /// any direct assignment that bypassed it.
+    pub fn set_sidebar_open(&mut self, open: bool, ctx: &egui::Context) {
+        self.sidebar_open = open;
+        self.sync_chat_dock_with_sidebar();
+        self.save_settings();
+        ctx.request_repaint();
+    }
+
     // ------------------------------------------------------------------ chat dock placement
 
     /// Dock the chat panel to `dock` (main column / bottom of the sidebar / floating),
@@ -2164,6 +2229,7 @@ impl NativeApp {
                     let was_open = self.sidebar_open;
                     crate::ui::sidebar::select_view(self, next, ctx);
                     self.sidebar_open = was_open;
+                    let _ = self.sync_chat_dock_with_sidebar();
                 }
             }
             if self.rail_drag == Some(view) {
@@ -2411,6 +2477,7 @@ impl NativeApp {
         self.file_index = None;
         self.symbol_index = None;
         self.bulk_refresh(&root);
+        self.load_agent_files();
         self.restore_editor_drafts();
         self.refresh_trust();
         self.refresh_sessions(ctx);
@@ -2459,6 +2526,16 @@ impl NativeApp {
             if let Ok(e) = fsops::list_dir(&root, Some(&rel)) {
                 self.tree_children.insert(rel, e);
             }
+        }
+        self.load_agent_files();
+    }
+
+    /// Reload the agent-files ledger (`.tea/agent-files.jsonl`) for the explorer badge.
+    pub fn load_agent_files(&mut self) {
+        self.agent_files.clear();
+        let Some(root) = self.root_path.clone() else { return };
+        for e in tea_layout::agent_created_files(&root) {
+            self.agent_files.insert(e.path);
         }
     }
 
@@ -3330,6 +3407,10 @@ impl NativeApp {
     // ------------------------------------------------------------------ session control
 
     pub fn start_session(&mut self, resume: Option<String>, ctx: &egui::Context) {
+        self.start_session_with_pending(resume, StartPending::None, ctx);
+    }
+
+    fn start_session_with_pending(&mut self, resume: Option<String>, fresh: StartPending, ctx: &egui::Context) {
         self.agents.selected = None;
         // Clicking the chat that is already on screen must never cancel or restart a
         // running / starting conversation: treat it as a no-op.
@@ -3351,6 +3432,9 @@ impl NativeApp {
 
         let ws = self.state.workspace.clone();
         if ws.is_empty() {
+            // A prompt armed for a brand-new session must never leak into a later chat.
+            self.pending_prompt = None;
+            self.pending_dispatch = None;
             self.start_error = t("Open a workspace folder first (use the workspace button in the composer).");
             return;
         }
@@ -3364,7 +3448,7 @@ impl NativeApp {
             self.queued_prompts.clear();
             self.pending_compact = false;
             self.drain_retry_at = None;
-            self.awaiting_turn_start = false;
+            self.clear_awaiting_turn_start();
             self.connecting = true;
             self.shutdown_active_rpc();
             self.pending_rpc_start = Some(PendingRpcStart { resume, since: Instant::now(), force_killed: false });
@@ -3391,7 +3475,7 @@ impl NativeApp {
             self.queued_prompts.clear();
             self.pending_compact = false;
             self.drain_retry_at = None;
-            self.awaiting_turn_start = false;
+            self.clear_awaiting_turn_start();
             if resume.is_some() {
                 // `pending_prompt` / `pending_dispatch` are only armed for a brand-new
                 // session (`send_prompt` / `dispatch_task` → `start_session(None)`);
@@ -3409,13 +3493,25 @@ impl NativeApp {
                 return;
             }
         }
-        self.spawn_session_now(resume, ctx);
+        self.spawn_session_now(resume, fresh, ctx);
     }
 
-    fn spawn_session_now(&mut self, resume: Option<String>, ctx: &egui::Context) {
+    fn spawn_session_now(&mut self, resume: Option<String>, fresh: StartPending, ctx: &egui::Context) {
+        // A prompt / task dispatch left armed by an earlier failed start belongs to that
+        // old chat: drop it before this new session spawns. Only the slot armed by the
+        // current call is kept for `finish_start_step`.
+        if fresh != StartPending::Prompt {
+            self.pending_prompt = None;
+        }
+        if fresh != StartPending::Dispatch {
+            self.pending_dispatch = None;
+        }
         let ws = self.state.workspace.clone();
         self.connecting = true;
         self.start_error.clear();
+        self.clear_awaiting_turn_start();
+        self.approval_busy = false;
+        self.approval_feedback.clear();
         self.focus_chat_tab();
         self.state.reset_timeline();
         // The sidecar's `get_state` response is the source of truth for the
@@ -3462,6 +3558,10 @@ impl NativeApp {
                     self.connecting = false;
                     self.state.connection = Connection::Disconnected;
                     self.start_error = e.clone();
+                    // Starting failed: drop any prompt/task armed for this session so it
+                    // can never fire into the next unrelated session.
+                    self.pending_prompt = None;
+                    self.pending_dispatch = None;
                     self.state.toast("error", tv("Failed to start session: {error}", &[("error", &e)]));
                     return;
                 }
@@ -3500,6 +3600,7 @@ impl NativeApp {
             no_verify: !self.settings.verify_gate,
             no_plan: !self.settings.plan_first,
             ptc: self.settings.ptc,
+            layout_mode: if self.settings.layout_mode.is_empty() { None } else { Some(self.settings.layout_mode.clone()) },
             resume,
             profile_id: None,
         };
@@ -3522,6 +3623,15 @@ impl NativeApp {
                 self.connecting = false;
                 self.state.connection = Connection::Disconnected;
                 self.start_error = e.clone();
+                // Starting failed: drop any task dispatch armed for this session, and a
+                // stale prompt that did not come from this spawn call, so neither can fire
+                // into the next unrelated session. A prompt just armed by `send_prompt`
+                // stays pending because that call already reported the send as accepted;
+                // any later start clears it before spawning (see the top of this fn).
+                if fresh != StartPending::Prompt {
+                    self.pending_prompt = None;
+                }
+                self.pending_dispatch = None;
                 self.state.toast("error", tv("Failed to start session: {error}", &[("error", &e)]));
             }
         }
@@ -3611,7 +3721,7 @@ impl NativeApp {
         self.pending.clear();
         self.connecting = false;
         self.start_in_flight = 0;
-        self.awaiting_turn_start = false;
+        self.clear_awaiting_turn_start();
         self.drain_retry_at = None;
         self.expecting_exit = false;
         self.started_resumed = false;
@@ -3645,7 +3755,7 @@ impl NativeApp {
         self.pending.clear();
         self.pending_prompt = None;
         self.pending_dispatch = None;
-        self.awaiting_turn_start = false;
+        self.clear_awaiting_turn_start();
         self.drain_retry_at = None;
         self.expecting_exit = false;
         self.approval_busy = false;
@@ -3824,8 +3934,10 @@ impl NativeApp {
         self.state.stream.clear();
         self.state.pending_approvals.clear();
         self.connecting = false;
-        self.awaiting_turn_start = false;
+        self.clear_awaiting_turn_start();
         self.queued_prompts.clear();
+        self.pending_prompt = None;
+        self.pending_dispatch = None;
         self.pending_compact = false;
         self.drain_retry_at = None;
         self.started_resumed = false;
@@ -3834,6 +3946,7 @@ impl NativeApp {
         self.pending_approval_restore.clear();
         self.pending_consent_restore.clear();
         self.approval_busy = false;
+        self.approval_feedback.clear();
         self.reset_side_chat();
     }
 
@@ -3854,7 +3967,7 @@ impl NativeApp {
         }
         self.connecting = false;
         self.start_in_flight = 0;
-        self.awaiting_turn_start = false;
+        self.clear_awaiting_turn_start();
         self.pending_compact = false;
         self.drain_retry_at = None;
         self.queued_prompts.clear();
@@ -3876,6 +3989,98 @@ impl NativeApp {
         self.state.session = None;
         self.state.connection = Connection::Disconnected;
         self.focus_chat_tab();
+    }
+
+    // ------------------------------------------------------------------ session observability
+
+    /// Stable key describing what the session lifecycle is doing right now. The first
+    /// matching rule wins:
+    ///
+    /// 1. `"starting"` — a session start / re-attach is in flight (`connecting` is true or
+    ///    `start_in_flight > 0`, i.e. `get_state` / `get_events` are still unanswered).
+    /// 2. `"failed"` — no RPC handle and `start_error` is non-empty (the last start failed).
+    /// 3. `"exited"` — no RPC handle and the connection ended in `Connection::Exited`.
+    /// 4. `"idle"` — no RPC handle and no other condition applies (no session running).
+    /// 5. `"waiting_approval"` — a tool approval request is pending.
+    /// 6. `"waiting_input"` — an `ask_user_question` request is pending.
+    /// 7. `"turn_pending"` — a prompt was sent and `turn/started` has not arrived yet.
+    /// 8. `"running"` — a turn is in flight (`ChatState::is_busy`).
+    /// 9. `"ready"` — connected and idle, ready for the next prompt.
+    ///
+    /// This is a pure view over existing state: it never mutates the app and never
+    /// returns a value outside the documented set.
+    // Observability API consumed by diagnostics and headless tests; the render loop
+    // reads the underlying fields directly.
+    #[allow(dead_code)]
+    pub fn session_phase(&self) -> &'static str {
+        if self.connecting || self.start_in_flight > 0 {
+            "starting"
+        } else if self.rpc.is_none() && !self.start_error.is_empty() {
+            "failed"
+        } else if self.rpc.is_none() && self.state.connection == Connection::Exited {
+            "exited"
+        } else if self.rpc.is_none() {
+            "idle"
+        } else if !self.state.pending_approvals.is_empty() {
+            "waiting_approval"
+        } else if !self.state.pending_questions.is_empty() {
+            "waiting_input"
+        } else if self.awaiting_turn_start {
+            "turn_pending"
+        } else if self.state.is_busy() {
+            "running"
+        } else {
+            "ready"
+        }
+    }
+
+    /// Serializable snapshot of the session lifecycle and UI chrome for observability,
+    /// diagnostics and tests. Keys:
+    ///
+    /// - `session_phase`: [`Self::session_phase`] key.
+    /// - `connection`: `"disconnected"` / `"starting"` / `"connected"` / `"exited"` (the
+    ///   [`Connection`] state, independent of whether an RPC handle is alive).
+    /// - `awaiting_turn_start`, `busy`, `start_error`: booleans.
+    /// - `queued_prompts`, `pending_approvals`, `pending_questions`: counts.
+    /// - `sidebar_open`: left sidebar visibility.
+    /// - `chat_dock`: [`ChatDock::key`] (`"main"` / `"sidebar"` / `"float"`).
+    /// - `left_view`: [`LeftView::key`].
+    /// - `active_tab`: active tab id.
+    /// - `dialog`: [`Dialog::title_key`] of the open dialog, or `null`.
+    /// - `settings_open`, `cmd_palette`: booleans.
+    /// - `search_open`: the title-bar search box is focused, or shows a non-empty query
+    ///   with its dropdown not dismissed.
+    /// - `agents_selected`: selected agent key in the Agents view, or `null`.
+    // Observability API consumed by diagnostics and headless tests.
+    #[allow(dead_code)]
+    pub fn ui_snapshot(&self) -> Value {
+        let connection = match self.state.connection {
+            Connection::Disconnected => "disconnected",
+            Connection::Starting => "starting",
+            Connection::Connected => "connected",
+            Connection::Exited => "exited",
+        };
+        let search_open = self.search.focused || (!self.search.query.trim().is_empty() && !self.search.hide_dropdown);
+        let agents_selected = self.agents.selected.clone();
+        json!({
+            "session_phase": self.session_phase(),
+            "connection": connection,
+            "awaiting_turn_start": self.awaiting_turn_start,
+            "busy": self.state.is_busy(),
+            "queued_prompts": self.queued_prompts.len(),
+            "pending_approvals": self.state.pending_approvals.len(),
+            "pending_questions": self.state.pending_questions.len(),
+            "start_error": !self.start_error.is_empty(),
+            "sidebar_open": self.sidebar_open,
+            "chat_dock": self.chat_dock.key(),
+            "left_view": self.left_view.key(),
+            "active_tab": self.active_tab,
+            "dialog": self.dialog.map(|d| d.title_key()),
+            "settings_open": self.settings_open,
+            "cmd_palette": self.cmd_palette.is_some(),
+            "search_open": search_open,
+            "agents_selected": agents_selected,
+        })
     }
 
     // ------------------------------------------------------------------ image attachments
@@ -4009,6 +4214,37 @@ impl NativeApp {
         false
     }
 
+    /// Arm the soft "turn is about to start" latch and start its timeout clock.
+    fn begin_awaiting_turn_start(&mut self) {
+        self.awaiting_turn_start = true;
+        self.awaiting_since = Some(Instant::now());
+    }
+
+    /// Release the soft "turn is about to start" latch and its timeout clock.
+    pub fn clear_awaiting_turn_start(&mut self) {
+        self.awaiting_turn_start = false;
+        self.awaiting_since = None;
+    }
+
+    /// Time left before an armed `awaiting_turn_start` latch times out, if armed.
+    pub fn awaiting_turn_start_remaining(&self) -> Option<Duration> {
+        self.awaiting_since.map(|since| AWAITING_TURN_START_TIMEOUT.saturating_sub(since.elapsed()))
+    }
+
+    /// Release an `awaiting_turn_start` latch whose prompt never produced `turn/started`
+    /// within [`AWAITING_TURN_START_TIMEOUT`], with a warning toast, so the composer and
+    /// queue are usable again instead of staying queued forever.
+    fn check_awaiting_turn_start_timeout(&mut self) {
+        if !self.awaiting_turn_start {
+            return;
+        }
+        let since = *self.awaiting_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > AWAITING_TURN_START_TIMEOUT {
+            self.clear_awaiting_turn_start();
+            self.state.toast("warn", t("No response from the session — the prompt was not accepted"));
+        }
+    }
+
     pub fn send_prompt(&mut self, text: String, ctx: &egui::Context) -> bool {
         // A pending quote ("引用") is sent as a Markdown blockquote block before the typed
         // draft; an empty draft still sends the quote alone. The quote is only consumed when
@@ -4056,7 +4292,7 @@ impl NativeApp {
                 return true;
             }
             self.pending_prompt = Some(prompt);
-            self.start_session(None, ctx);
+            self.start_session_with_pending(None, StartPending::Prompt, ctx);
             self.remember_prompt(&trimmed);
             self.state.composer_quote = None;
             return true;
@@ -4071,9 +4307,14 @@ impl NativeApp {
         }
         let cmd = prompt.command();
         let pending = Pending::Prompt { text: prompt.text.clone(), images: prompt.images.clone() };
-        if self.rpc_request(cmd, pending).is_some() {
-            self.awaiting_turn_start = true;
+        if self.rpc_request(cmd, pending).is_none() {
+            // The prompt never reached a sidecar (no RPC session or the write failed; the
+            // helper already toasted the reason). Keep the attachments with the draft so
+            // the caller's `false` leaves the whole message in the composer.
+            self.pending_images = prompt.images;
+            return false;
         }
+        self.begin_awaiting_turn_start();
         self.remember_prompt(&trimmed);
         self.state.composer_quote = None;
         true
@@ -4093,7 +4334,7 @@ impl NativeApp {
         let pending = Pending::Prompt { text: item.text.clone(), images: item.images.clone() };
         if self.rpc_request(item.command(), pending).is_some() {
             self.queued_prompts.remove(0);
-            self.awaiting_turn_start = true;
+            self.begin_awaiting_turn_start();
             true
         } else {
             false
@@ -4112,7 +4353,7 @@ impl NativeApp {
     /// After a turn ends: honor a deferred manual compaction / send the next queued chat
     /// message.
     fn on_turn_ended(&mut self) {
-        self.awaiting_turn_start = false;
+        self.clear_awaiting_turn_start();
         // `drain_queued` runs a pending manual compaction first, then the head of the
         // queue, so both happen in the requested order when the session is idle.
         let _ = self.drain_queued();
@@ -4148,7 +4389,11 @@ impl NativeApp {
         self.approval_busy = true;
         let norm = if decision.starts_with("deny") { "deny" } else { decision }.to_string();
         let pending = Pending::Approval { id: id.to_string(), decision: norm, feedback: if fb.is_empty() { None } else { Some(fb) } };
-        self.rpc_request(cmd, pending);
+        if self.rpc_request(cmd, pending).is_none() {
+            // The response never reached a sidecar (no RPC / write failed, already
+            // toasted): release the busy latch so the approval card stays answerable.
+            self.approval_busy = false;
+        }
     }
 
     /// Answer a pending `ask_user_question` request with one or more selected labels.
@@ -4385,6 +4630,23 @@ impl NativeApp {
         }
     }
 
+    /// Persist the layout-convention mode (`""` = follow config, or `off` /
+    /// `warn` / `enforce` / `fix`) and, when a session is connected, switch it
+    /// live for the next turn (`set_layout_mode`).
+    pub fn set_layout_mode(&mut self, mode: &str) {
+        let mode = mode.trim().to_ascii_lowercase();
+        let allowed = matches!(mode.as_str(), "" | "off" | "warn" | "enforce" | "fix");
+        let mode = if allowed { mode } else { String::new() };
+        if self.settings.layout_mode == mode {
+            return;
+        }
+        self.settings.layout_mode = mode.clone();
+        let _ = self.settings.save(&self.cfg_dir);
+        if !mode.is_empty() && self.state.connection == Connection::Connected && self.rpc.is_some() {
+            self.rpc_request(json!({"type": "set_layout_mode", "mode": mode}), Pending::SetLayoutMode { mode });
+        }
+    }
+
     /// Policy mode actually enforced by the running sidecar (server state from
     /// `get_state` / the `set_policy_mode` response). Falls back to the saved
     /// setting when no session is connected.
@@ -4522,7 +4784,7 @@ impl NativeApp {
                 return false;
             }
             self.pending_dispatch = Some((prompt, self.task_item_id.clone()));
-            self.start_session(None, ctx);
+            self.start_session_with_pending(None, StartPending::Dispatch, ctx);
             return true;
         }
         let mut cmd = json!({"type": "task_dispatch", "prompt": prompt});
@@ -4605,8 +4867,15 @@ impl NativeApp {
                     self.expecting_exit = false;
                     // A dead sidecar can never finish the turn that kept these latches
                     // set; release them so the queue / UI are usable again.
-                    self.awaiting_turn_start = false;
+                    self.clear_awaiting_turn_start();
                     self.drain_retry_at = None;
+                    // A prompt / task still waiting for the start handshake belonged to
+                    // the dead sidecar; never arm it for the next session.
+                    self.pending_prompt = None;
+                    self.pending_dispatch = None;
+                    // In-flight approval submissions will never be answered now.
+                    self.approval_busy = false;
+                    self.approval_feedback.clear();
                     self.pending_approval_restore.clear();
                     self.pending_consent_restore.clear();
                     // A dead sidecar can never finish an in-flight side question either:
@@ -4686,7 +4955,7 @@ impl NativeApp {
         if rtype == "event" {
             let etype = record.pointer("/event/type").and_then(|v| v.as_str()).unwrap_or("");
             if etype == "turn/started" {
-                self.awaiting_turn_start = false;
+                self.clear_awaiting_turn_start();
             }
             if etype == "turn/ended" {
                 // Only `finished` is a normal completion; cancelled / error / max_steps /
@@ -4913,7 +5182,7 @@ impl NativeApp {
                 if !ok {
                     // The prompt was rejected: release the soft busy latch so the next
                     // message is not queued forever.
-                    self.awaiting_turn_start = false;
+                    self.clear_awaiting_turn_start();
                     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("");
                     if err.contains("turn already running") {
                         // The sidecar forwarded `turn/ended` before its own turn-end
@@ -4968,6 +5237,16 @@ impl NativeApp {
                 } else {
                     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
                     self.state.toast("error", tv("PTC mode change failed: {error}", &[("error", err)]));
+                }
+            }
+            Pending::SetLayoutMode { mode } => {
+                if ok {
+                    let confirmed = data.get("layout_mode").and_then(|v| v.as_str()).unwrap_or(mode.as_str()).to_string();
+                    self.settings.layout_mode = confirmed;
+                    let _ = self.settings.save(&self.cfg_dir);
+                } else {
+                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
+                    self.state.toast("error", tv("Layout mode change failed: {error}", &[("error", err)]));
                 }
             }
             Pending::Approval { id, decision, feedback } => {
@@ -5155,7 +5434,7 @@ impl NativeApp {
             if let Some(p) = self.pending_prompt.take() {
                 let pending = Pending::Prompt { text: p.text.clone(), images: p.images.clone() };
                 if self.rpc_request(p.command(), pending).is_some() {
-                    self.awaiting_turn_start = true;
+                    self.begin_awaiting_turn_start();
                 }
             }
             if let Some((prompt, item_id)) = self.pending_dispatch.take() {
@@ -6381,11 +6660,13 @@ impl NativeApp {
 
     // ------------------------------------------------------------------ per-frame pump
 
-    /// Called once per frame from `ui::draw`: reaps a stuck Changes spinner and
-    /// force-kills a sidecar that ignored the shutdown grace period.
+    /// Called once per frame from `ui::draw`: reaps a stuck Changes spinner, force-kills a
+    /// sidecar that ignored the shutdown grace period, and releases an awaiting-turn-start
+    /// latch whose prompt never produced `turn/started`.
     pub fn pump(&mut self) {
         self.check_changes_timeout();
         self.check_pending_rpc_shutdown();
+        self.check_awaiting_turn_start_timeout();
     }
 
     // ------------------------------------------------------------------ external terminal / run menu

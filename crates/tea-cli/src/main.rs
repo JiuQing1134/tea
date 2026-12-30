@@ -8,6 +8,7 @@ mod cua_cli;
 mod debug_cli;
 mod export;
 mod ide;
+mod layout_cli;
 mod orchestrate;
 mod run;
 mod team_cli;
@@ -74,6 +75,8 @@ enum Cmd {
     Team(team_cli::TeamCli),
     /// Shared interop bus for Tea / Claude Code / Codex / ACP agents (peers, transcripts, tasks, messages, handoffs).
     Bus(bus_cli::BusCli),
+    /// Workspace layout & naming convention (show the rules, audit the workspace, clean agent files).
+    Layout(layout_cli::LayoutCli),
     /// Audit third-party skills/plugins/MCP servers (ledger status, list, trust, revoke, rescan, deterministic scan).
     Audit(audit_cli::AuditCli),
     /// Direct desktop control via the Computer Use backend (windows, screenshots, keyboard/mouse) for UI testing and automation.
@@ -162,6 +165,9 @@ struct ExecCli {
     /// PTC mode: the model calls tools only through run_code programs
     #[arg(long)]
     ptc: bool,
+    /// Layout convention mode: off | warn | enforce | fix (default: follow config → enforce)
+    #[arg(long)]
+    layout_mode: Option<String>,
 }
 
 impl From<ExecCli> for orchestrate::ExecOpts {
@@ -172,6 +178,7 @@ impl From<ExecCli> for orchestrate::ExecOpts {
             base_url: e.base_url,
             policy_mode: e.policy_mode,
             ptc: e.ptc,
+            layout_mode: e.layout_mode,
             no_verify: e.no_verify,
             no_plan: e.no_plan,
             max_steps: e.max_steps,
@@ -671,6 +678,9 @@ struct RpcCli {
     /// PTC mode: the model calls tools only through run_code programs
     #[arg(long)]
     ptc: bool,
+    /// Layout convention mode: off | warn | enforce | fix (default: follow config → enforce)
+    #[arg(long)]
+    layout_mode: Option<String>,
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// Resume an existing session (id or events.jsonl path); events append to it
@@ -700,6 +710,9 @@ struct TuiCli {
     /// PTC mode: the model calls tools only through run_code programs
     #[arg(long)]
     ptc: bool,
+    /// Layout convention mode: off | warn | enforce | fix (default: follow config → enforce)
+    #[arg(long)]
+    layout_mode: Option<String>,
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// Resume an existing session (id or events.jsonl path); new events append to it
@@ -759,6 +772,9 @@ struct RunCli {
     /// PTC mode: the model calls tools only through run_code programs
     #[arg(long)]
     ptc: bool,
+    /// Layout convention mode: off | warn | enforce | fix (default: follow config → enforce)
+    #[arg(long)]
+    layout_mode: Option<String>,
     #[arg(long)]
     cwd: Option<PathBuf>,
 }
@@ -793,6 +809,7 @@ async fn main() {
                 compact_llm: a.compact_llm,
                 reasoning_effort: a.reasoning_effort,
                 ptc: a.ptc,
+                layout_mode: a.layout_mode,
                 cwd: a.cwd,
             })
             .await
@@ -807,6 +824,7 @@ async fn main() {
                 no_verify: a.no_verify,
                 no_plan: a.no_plan,
                 ptc: a.ptc,
+                layout_mode: a.layout_mode,
                 cwd: a.cwd,
                 resume: a.resume,
                 max_steps: a.max_steps,
@@ -826,6 +844,7 @@ async fn main() {
                 no_plan: a.no_plan,
                 compact_llm: a.compact_llm,
                 ptc: a.ptc,
+                layout_mode: a.layout_mode,
                 cwd: a.cwd,
                 resume: a.resume,
             })
@@ -958,6 +977,7 @@ async fn main() {
         Cmd::Agents(a) => agents_cli::run(a),
         Cmd::Team(a) => team_cli::run(a),
         Cmd::Bus(a) => bus_cli::run(a),
+        Cmd::Layout(a) => layout_cli::run(a),
         Cmd::Cua(a) => cua_cli::run(a),
         Cmd::Audit(a) => audit_cli::run(a),
         Cmd::Doctor => run::doctor(),
@@ -1047,6 +1067,36 @@ mod cli_tests {
         use clap::CommandFactory;
         let help = Cli::command().find_subcommand_mut("run").expect("run subcommand").render_help().to_string();
         assert!(help.contains("--ptc"), "te run --help lists --ptc: {help}");
+    }
+
+    #[test]
+    fn layout_subcommands_and_flag_parse() {
+        let cli = Cli::try_parse_from(["te", "layout", "check", "--json", "--cwd", "/tmp/ws"]).expect("parse layout check");
+        match cli.cmd {
+            Cmd::Layout(a) => {
+                assert_eq!(a.cwd.as_deref(), Some(std::path::Path::new("/tmp/ws")));
+                assert!(matches!(a.cmd, layout_cli::LayoutCmd::Check { json: true }));
+            }
+            _ => panic!("expected layout command"),
+        }
+        let cli = Cli::try_parse_from(["te", "layout", "clean", "--scratch", "--yes"]).expect("parse layout clean");
+        match cli.cmd {
+            Cmd::Layout(a) => assert!(matches!(a.cmd, layout_cli::LayoutCmd::Clean { scratch: true, agent_files: false, yes: true, .. })),
+            _ => panic!("expected layout command"),
+        }
+        let cli = Cli::try_parse_from(["te", "run", "--task", "x", "--layout-mode", "fix"]).expect("parse run --layout-mode");
+        match cli.cmd {
+            Cmd::Run(a) => assert_eq!(a.layout_mode.as_deref(), Some("fix")),
+            _ => panic!("expected run command"),
+        }
+        let cli = Cli::try_parse_from(["te", "task", "dispatch", "x", "--layout-mode", "warn"]).expect("parse task dispatch --layout-mode");
+        match cli.cmd {
+            Cmd::Task(a) => match a.cmd {
+                TaskCmd::Dispatch { exec, .. } => assert_eq!(exec.layout_mode.as_deref(), Some("warn")),
+                _ => panic!("expected task dispatch"),
+            },
+            _ => panic!("expected task command"),
+        }
     }
 
     #[test]

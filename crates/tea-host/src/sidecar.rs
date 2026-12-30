@@ -44,6 +44,10 @@ pub struct RpcStartOptions {
     /// only `run_code` plus a generated TypeScript SDK.
     #[serde(default)]
     pub ptc: bool,
+    /// Layout-convention mode passed as `--layout-mode` (`off | warn | enforce | fix`);
+    /// absent/empty → sidecar follows the project/user config (default `enforce`).
+    #[serde(default)]
+    pub layout_mode: Option<String>,
     #[serde(default)]
     pub resume: Option<String>,
     /// Saved provider profile id (Settings → 模型与 API). When set, the host resolves the
@@ -136,6 +140,14 @@ pub fn build_rpc_args(opts: &RpcStartOptions) -> Result<Vec<String>, String> {
     }
     if opts.ptc {
         args.push("--ptc".into());
+    }
+    if let Some(v) = clean_opt(&opts.layout_mode) {
+        let norm = v.to_ascii_lowercase();
+        if !matches!(norm.as_str(), "off" | "warn" | "enforce" | "fix") {
+            return Err(format!("unknown layout mode `{v}` (use off | warn | enforce | fix)"));
+        }
+        args.push("--layout-mode".into());
+        args.push(norm);
     }
     if let Some(v) = clean_opt(&opts.resume) {
         args.push("--resume".into());
@@ -245,6 +257,7 @@ mod tests {
             no_verify: true,
             no_plan: true,
             ptc: true,
+            layout_mode: Some("fix".into()),
             resume: Some("ses_abc".into()),
             profile_id: Some("prv_test".into()),
         };
@@ -266,12 +279,21 @@ mod tests {
                 "--no-verify",
                 "--no-plan",
                 "--ptc",
+                "--layout-mode",
+                "fix",
                 "--resume",
                 "ses_abc"
             ]
         );
-        // PTC is off by default (no `--ptc` flag).
-        assert!(!build_rpc_args(&RpcStartOptions { cwd: "/w".into(), ..Default::default() }).unwrap().contains(&"--ptc".to_string()));
+        // PTC is off by default (no `--ptc` flag); an absent layout_mode emits no flag.
+        let minimal = build_rpc_args(&RpcStartOptions { cwd: "/w".into(), ..Default::default() }).unwrap();
+        assert!(!minimal.contains(&"--ptc".to_string()));
+        assert!(!minimal.contains(&"--layout-mode".to_string()));
+        // Layout mode is normalized and validated.
+        let layout = build_rpc_args(&RpcStartOptions { cwd: "/w".into(), layout_mode: Some(" FIX ".into()), ..Default::default() }).unwrap();
+        assert_eq!(layout, vec!["rpc", "--cwd", "/w", "--layout-mode", "fix"]);
+        let bad_layout = RpcStartOptions { cwd: "/w".into(), layout_mode: Some("yolo".into()), ..Default::default() };
+        assert!(build_rpc_args(&bad_layout).unwrap_err().contains("unknown layout mode"));
         let bad = RpcStartOptions { cwd: "   ".into(), ..Default::default() };
         assert!(build_rpc_args(&bad).is_err());
         let bad_mode = RpcStartOptions { cwd: "/w".into(), policy_mode: Some("yolo".into()), ..Default::default() };

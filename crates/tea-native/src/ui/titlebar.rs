@@ -398,8 +398,7 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         crate::ui::accessible_button(&resp, t("Collapse sidebar"));
         let resp = resp.on_hover_text(t("Collapse sidebar"));
         if resp.clicked() {
-            app.sidebar_open = !app.sidebar_open;
-            app.save_settings();
+            app.set_sidebar_open(!app.sidebar_open, ctx);
         }
     }
 

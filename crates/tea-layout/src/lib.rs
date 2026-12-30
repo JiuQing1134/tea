@@ -24,9 +24,7 @@ pub mod rules;
 
 pub use audit::{audit_workspace, AuditFinding};
 pub use check::{check_new_path, classify, patch_ops, rewrite_patch, FileKind, PatchOpInfo, Violation};
-pub use ledger::{
-    agent_created_files, append_entry, clean_agent_files, clean_scratch, ledger_path, read_ledger, sha256_file, CleanOutcome, LedgerEntry,
-};
+pub use ledger::{agent_created_files, append_entry, clean_agent_files, clean_scratch, ledger_path, read_ledger, sha256_file, CleanOutcome, LedgerEntry};
 pub use naming::{is_case, normalize_case, Case};
 pub use prompt::render_prompt;
-pub use rules::{normalize_rel, parse_mode, DirMap, LayoutFile, LayoutMode, LayoutRules, ProfileKind};
+pub use rules::{normalize_rel, parse_mode, resolve_for, resolve_for_in, DirMap, LayoutFile, LayoutMode, LayoutRules, ProfileKind};

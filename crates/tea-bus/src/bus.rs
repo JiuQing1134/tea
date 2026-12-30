@@ -188,6 +188,47 @@ impl Bus {
         })
     }
 
+    /// Expire peers whose lease has lapsed at `now_ms` and emit one
+    /// `peer/state` event per expired peer.
+    ///
+    /// Every peer that is `online` but not live at `now_ms` with duration
+    /// `ttl_ms` (see [`PeerState::is_live`]) is marked
+    /// `status = offline, online = false`; its other fields (including
+    /// `last_seen_ms`) are preserved and `updated_ms` becomes `now_ms`. The
+    /// expired peer ids are returned sorted by peer id. Already-offline or
+    /// still-live peers are untouched, so calling this again with the same
+    /// arguments is a no-op returning an empty vector.
+    pub fn expire_stale(&self, now_ms: u64, ttl_ms: u64) -> Result<Vec<String>, BusError> {
+        self.expire_stale_except(now_ms, ttl_ms, |_| false)
+    }
+
+    /// Like [`Bus::expire_stale`], but never expires peers for which `keep`
+    /// returns `true` (e.g. peers whose lifecycle is owned by another writer,
+    /// such as the Tea kernel publishing `provider == "tea"` itself).
+    pub fn expire_stale_except(&self, now_ms: u64, ttl_ms: u64, keep: impl Fn(&PeerState) -> bool) -> Result<Vec<String>, BusError> {
+        self.mutate(|b| {
+            let expired: Vec<(String, PeerState)> = b
+                .state()
+                .peers
+                .iter()
+                .filter(|(_, p)| p.online && !p.is_live(now_ms, ttl_ms) && !keep(p))
+                .map(|(id, p)| {
+                    let mut updated = p.clone();
+                    updated.status = PeerStatus::Offline;
+                    updated.online = false;
+                    updated.updated_ms = now_ms;
+                    (id.clone(), updated)
+                })
+                .collect();
+            let ids: Vec<String> = expired.iter().map(|(id, _)| id.clone()).collect();
+            for (id, updated) in &expired {
+                let data = to_value(updated, kinds::PEER_STATE)?;
+                b.push(id, kinds::PEER_STATE, data);
+            }
+            Ok(ids)
+        })
+    }
+
     /// Mark a peer offline and emit `peer/state` with
     /// `status = offline, online = false`. The record is kept so history and
     /// last-seen time survive. Removing an already-offline peer is a no-op

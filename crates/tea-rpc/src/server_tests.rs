@@ -862,6 +862,51 @@ async fn rpc_set_ptc_mode_switches_tool_surface_and_sdk_live() {
 }
 
 #[tokio::test]
+async fn rpc_set_layout_mode_switches_prompt_section_live() {
+    let (mut cw, mut lines, handle, mock) = start_capturing(vec![MockProvider::text("first"), MockProvider::text("second")], PolicyMode::FullAccess).await;
+
+    // Default: enforce — get_state reports it and the prompt carries the section.
+    send(&mut cw, r#"{"id":"g0","type":"get_state"}"#).await;
+    let s0 = read_response_for(&mut lines, "g0").await;
+    assert_eq!(s0["data"]["layout_mode"], "enforce", "default layout mode is enforce: {s0}");
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"hello"}"#).await;
+    let _ = wait_turn_end(&mut lines).await;
+    let reqs = mock.requests();
+    let sys0: String = reqs[0].messages.iter().filter(|m| m.role == tea_protocol::Role::System).map(|m| m.text()).collect::<Vec<_>>().join("\n");
+    assert!(sys0.contains("Workspace layout convention"), "default prompt carries the layout section: {sys0}");
+    assert!(sys0.contains("naming hygiene"), "a manifest-less workspace gets the lenient generic section: {sys0}");
+
+    // Switch off live: next turn's prompt drops the section; get_state reports off.
+    send(&mut cw, r#"{"id":"m1","type":"set_layout_mode","mode":"off"}"#).await;
+    let off = read_response_for(&mut lines, "m1").await;
+    assert_eq!(off["success"], true, "{off}");
+    assert_eq!(off["data"]["layout_mode"], "off");
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    assert_eq!(read_response_for(&mut lines, "g1").await["data"]["layout_mode"], "off");
+    send(&mut cw, r#"{"id":"p2","type":"prompt","text":"hello again"}"#).await;
+    let _ = wait_turn_end(&mut lines).await;
+    let reqs = mock.requests();
+    let sys1: String = reqs[1].messages.iter().filter(|m| m.role == tea_protocol::Role::System).map(|m| m.text()).collect::<Vec<_>>().join("\n");
+    assert!(!sys1.contains("Workspace layout convention"), "off removes the layout prompt section");
+
+    // Invalid mode is rejected; fix is accepted and reported.
+    send(&mut cw, r#"{"id":"m2","type":"set_layout_mode","mode":"bogus"}"#).await;
+    let bad = read_response_for(&mut lines, "m2").await;
+    assert_eq!(bad["success"], false);
+    assert!(bad["error"].as_str().unwrap_or("").contains("unknown layout mode"), "{bad}");
+    send(&mut cw, r#"{"id":"m3","type":"set_layout_mode","mode":"fix"}"#).await;
+    let fix = read_response_for(&mut lines, "m3").await;
+    assert_eq!(fix["success"], true);
+    assert_eq!(fix["data"]["layout_mode"], "fix");
+    send(&mut cw, r#"{"id":"g2","type":"get_state"}"#).await;
+    assert_eq!(read_response_for(&mut lines, "g2").await["data"]["layout_mode"], "fix");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
 async fn rpc_reasoning_effort_and_max_steps_are_live_and_visible_in_get_state() {
     let (mut cw, mut lines, handle, mock) = start_capturing(vec![MockProvider::text("ok")], PolicyMode::FullAccess).await;
 
@@ -1638,6 +1683,7 @@ async fn rpc_task_approval_roundtrip() {
     let mut saw_waiting = false;
     let mut seen = Vec::new();
     let mut approval_seq = 0u32;
+    let mut first_pending_approval: Option<String> = None;
     let final_task = loop {
         let v = read_json(&mut lines).await;
         seen.push(v.clone());
@@ -1645,10 +1691,23 @@ async fn rpc_task_approval_roundtrip() {
             assert_eq!(v["task_id"], task_id.as_str(), "{v}");
             let rid = v["id"].as_str().unwrap().to_string();
             assert!(rid.starts_with("tapr-"), "{v}");
+            if first_pending_approval.is_none() {
+                first_pending_approval = Some(rid.clone());
+                send(&mut cw, r#"{"id":"gstate","type":"get_state"}"#).await;
+            }
             approved_tools.push(v["tool"].as_str().unwrap_or("").to_string());
             approval_seq += 1;
             let aid = format!("a{approval_seq}");
             send(&mut cw, &format!(r#"{{"id":"{aid}","type":"approval_response","request_id":"{rid}","decision":"allow_once"}}"#)).await;
+        }
+        if v["type"] == "response" && v["id"] == "gstate" {
+            assert_eq!(v["data"]["phase"], "idle", "no main turn is active; the task approval is still listed: {v}");
+            assert_eq!(v["data"]["active_turn"], false, "{v}");
+            let pending = v["data"]["pending_approvals"].as_array().expect("pending_approvals array");
+            assert_eq!(pending.len(), 1, "{v}");
+            assert_eq!(pending[0]["id"], first_pending_approval.as_deref().unwrap(), "{v}");
+            assert_eq!(pending[0]["task_id"], task_id.as_str(), "{v}");
+            assert!(pending[0]["id"].as_str().unwrap().starts_with("tapr-"), "{v}");
         }
         if v["type"] == "response" && v["id"].as_str().map(|s| s.starts_with('a')).unwrap_or(false) {
             assert_eq!(v["success"], true, "{v}");
@@ -2223,6 +2282,8 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
     let replies = ["allow_once", "allow_session", "allow_always", "deny", "definitely-not-a-decision"];
     let mut request_ids: Vec<String> = Vec::new();
     let mut saw_ack = false;
+    let mut saw_waiting_consent = false;
+    let mut saw_stale_rejection = false;
     let mut events: Vec<Value> = Vec::new();
     loop {
         let v = read_json(&mut lines).await;
@@ -2233,13 +2294,26 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
             assert_eq!(v["data"]["app_name"], "demo", "{v}");
             assert_eq!(v["data"]["exe_path"], "c:\\apps\\demo.exe", "{v}");
             assert_eq!(v["data"]["reason"], "test click", "{v}");
-            // A stale/unknown request id is ignored without breaking the session.
             if request_ids.is_empty() {
-                send(&mut cw, r#"{"type":"consent_response","request_id":"consent_missing","decision":"allow_always"}"#).await;
+                // While the prompt is pending, get_state reports waiting_consent
+                // and exposes the pending request as `{id, app}`.
+                send(&mut cw, r#"{"id":"gstate","type":"get_state"}"#).await;
+                // A stale/unknown request id is rejected without breaking the session.
+                send(&mut cw, r#"{"id":"stale","type":"consent_response","request_id":"consent_missing","decision":"allow_always"}"#).await;
             }
             let reply = replies[request_ids.len()];
             send(&mut cw, &format!(r#"{{"type":"consent_response","request_id":"{rid}","decision":"{reply}"}}"#)).await;
             request_ids.push(rid);
+        } else if v["type"] == "response" && v["id"] == "gstate" {
+            assert_eq!(v["success"], true, "{v}");
+            assert_eq!(v["data"]["phase"], "waiting_consent", "{v}");
+            assert_eq!(v["data"]["pending_consents"], serde_json::json!([{"id": "consent_c1", "app": "demo"}]), "{v}");
+            assert_eq!(v["data"]["pending_approvals"], serde_json::json!([]), "{v}");
+            saw_waiting_consent = true;
+        } else if v["type"] == "response" && v["id"] == "stale" {
+            assert_eq!(v["success"], false, "unknown consent id must be rejected: {v}");
+            assert!(v["error"].as_str().unwrap_or("").contains("consent_missing"), "{v}");
+            saw_stale_rejection = true;
         } else if v["type"] == "response" && v["command"] == "consent_response" {
             saw_ack = true;
             assert_eq!(v["success"], true, "{v}");
@@ -2252,6 +2326,8 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
     }
     assert_eq!(request_ids, vec!["consent_c1", "consent_c2", "consent_c3", "consent_c4", "consent_c5"], "request id is derived from the tool call id");
     assert!(saw_ack, "consent_response is acknowledged");
+    assert!(saw_waiting_consent, "get_state reports waiting_consent while the prompt is pending");
+    assert!(saw_stale_rejection, "unknown consent id gets an error response");
     let results: Vec<&Value> = events.iter().filter(|e| e["type"] == "tool/result").collect();
     assert_eq!(results.len(), 5, "{events:?}");
     assert_eq!(results[0]["data"]["preview"], "consent:allow_once", "allow_once -> AllowOnce");
@@ -2262,6 +2338,11 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
     assert_eq!(events.last().unwrap()["data"]["outcome"], "finished");
     assert_eq!(events.last().unwrap()["data"]["text"], "done");
 
+    send(&mut cw, r#"{"id":"gdone","type":"get_state"}"#).await;
+    let done_state = read_response_for(&mut lines, "gdone").await;
+    assert_eq!(done_state["data"]["phase"], "idle", "{done_state}");
+    assert_eq!(done_state["data"]["pending_consents"], serde_json::json!([]), "{done_state}");
+
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let _ = read_until_id(&mut lines, "s1").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -2271,7 +2352,7 @@ async fn rpc_consent_request_roundtrip_maps_decisions() {
 #[tokio::test]
 async fn consent_handler_dedupes_ids_and_denies_when_sender_is_dropped() {
     let (tx, mut rx) = mpsc::unbounded_channel::<RpcOut>();
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<ConsentDecision>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let pending: PendingConsentMap = Arc::new(Mutex::new(HashMap::new()));
     let handler = Arc::new(RpcConsentHandler { out_tx: tx, pending: pending.clone() });
     let make_req = |id: &str| tea_tools::consent::ConsentRequest {
         id: id.into(),
@@ -2299,8 +2380,8 @@ async fn consent_handler_dedupes_ids_and_denies_when_sender_is_dropped() {
     let r2 = next_request_id(&mut rx).await;
     assert_eq!(r1, "consent_c1");
     assert_eq!(r2, "consent_c1_1", "duplicate request ids get a unique suffix");
-    pending.lock().unwrap().remove(&r1).unwrap().send(ConsentDecision::AllowSession).unwrap();
-    pending.lock().unwrap().remove(&r2).unwrap().send(ConsentDecision::AllowAlways).unwrap();
+    pending.lock().unwrap().remove(&r1).unwrap().tx.send(ConsentDecision::AllowSession).unwrap();
+    pending.lock().unwrap().remove(&r2).unwrap().tx.send(ConsentDecision::AllowAlways).unwrap();
     assert_eq!(t1.await.unwrap(), ConsentDecision::AllowSession);
     assert_eq!(t2.await.unwrap(), ConsentDecision::AllowAlways);
     assert!(pending.lock().unwrap().is_empty());
@@ -2963,5 +3044,367 @@ async fn rpc_approval_request_includes_risk_and_diff_preview() {
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let _ = read_response_for(&mut lines, "s1").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_phase_keys_and_serde_match() {
+    let cases = [
+        (SessionPhase::Idle, "idle"),
+        (SessionPhase::Running, "running"),
+        (SessionPhase::WaitingApproval, "waiting_approval"),
+        (SessionPhase::WaitingInput, "waiting_input"),
+        (SessionPhase::WaitingConsent, "waiting_consent"),
+        (SessionPhase::Cancelling, "cancelling"),
+    ];
+    for (phase, key) in cases {
+        assert_eq!(phase.key(), key);
+        assert_eq!(serde_json::to_string(&phase).unwrap(), format!("\"{key}\""));
+    }
+}
+
+#[tokio::test]
+async fn rpc_get_state_fresh_server_reports_idle_phase_and_empty_pending() {
+    let (mut cw, mut lines, handle) = start(vec![]).await;
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let g1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(g1["success"], true, "{g1}");
+    assert_eq!(g1["data"]["phase"], "idle", "{g1}");
+    assert_eq!(g1["data"]["active_turn"], false, "{g1}");
+    assert_eq!(g1["data"]["pending_approvals"], serde_json::json!([]), "{g1}");
+    assert_eq!(g1["data"]["pending_questions"], serde_json::json!([]), "{g1}");
+    assert_eq!(g1["data"]["pending_consents"], serde_json::json!([]), "{g1}");
+    // Existing fields stay compatible.
+    assert_eq!(g1["data"]["model"], "mock", "{g1}");
+    assert_eq!(g1["data"]["provider"], "mock", "{g1}");
+    assert!(g1["data"]["session_id"].is_string(), "{g1}");
+    assert!(g1["data"]["last_seq"].is_number(), "{g1}");
+    assert!(g1["data"]["max_concurrent_tasks"].is_number(), "{g1}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_get_state_tracks_waiting_approval_until_answered() {
+    let shell = "echo phase-approval";
+    let script = vec![MockProvider::tool_call("c1", "shell", serde_json::json!({"command": shell})), MockProvider::text("done")];
+    let (mut cw, mut lines, handle) = start_with(script, PolicyMode::WorkspaceWrite).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"run"}"#).await;
+    let approval = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "approval_request" {
+            break v;
+        }
+    };
+    let approval_id = approval["id"].as_str().unwrap().to_string();
+    assert!(approval_id.starts_with("apr-"), "{approval}");
+
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let g1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(g1["success"], true, "{g1}");
+    assert_eq!(g1["data"]["phase"], "waiting_approval", "{g1}");
+    assert_eq!(g1["data"]["active_turn"], true, "{g1}");
+    let pending = g1["data"]["pending_approvals"].as_array().expect("pending_approvals array");
+    assert_eq!(pending.len(), 1, "{g1}");
+    let entry = &pending[0];
+    assert_eq!(entry["id"], approval_id.as_str(), "{g1}");
+    assert_eq!(entry["call_id"], "c1", "{g1}");
+    assert_eq!(entry["tool"], "shell", "{g1}");
+    assert_eq!(entry["action"], "shell.exec", "{g1}");
+    assert_eq!(entry["resource"], shell, "{g1}");
+    assert_eq!(entry["reason"], approval["reason"], "{g1}");
+    assert_eq!(entry["risk"], approval["risk"], "{g1}");
+    assert_eq!(entry["rememberable"], approval["rememberable"], "{g1}");
+    assert!(entry["task_id"].is_null(), "{g1}");
+    assert_eq!(g1["data"]["pending_questions"], serde_json::json!([]), "{g1}");
+    assert_eq!(g1["data"]["pending_consents"], serde_json::json!([]), "{g1}");
+
+    send(&mut cw, &format!(r#"{{"id":"a1","type":"approval_response","request_id":"{approval_id}","decision":"allow_once"}}"#)).await;
+    let mut saw_ack = false;
+    let mut phase_after: Option<String> = None;
+    let mut turn_done = false;
+    loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["id"] == "a1" {
+            assert_eq!(v["success"], true, "{v}");
+            saw_ack = true;
+            send(&mut cw, r#"{"id":"g2","type":"get_state"}"#).await;
+        } else if v["type"] == "response" && v["id"] == "g2" {
+            assert_eq!(v["data"]["pending_approvals"], serde_json::json!([]), "{v}");
+            assert_ne!(v["data"]["phase"], "waiting_approval", "phase must leave waiting_approval: {v}");
+            phase_after = Some(v["data"]["phase"].as_str().unwrap_or("").to_string());
+        } else if v["type"] == "event" && v["event"]["type"] == "turn/ended" {
+            turn_done = true;
+        }
+        if saw_ack && phase_after.is_some() && turn_done {
+            break;
+        }
+    }
+    assert!(matches!(phase_after.as_deref(), Some("running" | "idle")), "unexpected phase after approval: {phase_after:?}");
+    send(&mut cw, r#"{"id":"g3","type":"get_state"}"#).await;
+    let g3 = read_response_for(&mut lines, "g3").await;
+    assert_eq!(g3["data"]["phase"], "idle", "{g3}");
+    assert_eq!(g3["data"]["pending_approvals"], serde_json::json!([]), "{g3}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_get_state_reports_waiting_input_for_pending_question() {
+    let script = vec![
+        MockProvider::tool_call(
+            "q1",
+            "ask_user_question",
+            serde_json::json!({"question": "Which mode?", "options": [{"label": "a"}, {"label": "b"}], "mode": "blocking"}),
+        ),
+        MockProvider::text("done"),
+    ];
+    let (mut cw, mut lines, handle) = start(script).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"ask"}"#).await;
+    let qid = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["command"] == "user_question_request" {
+            break v["data"]["id"].as_str().unwrap().to_string();
+        }
+    };
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let g1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(g1["data"]["phase"], "waiting_input", "{g1}");
+    assert_eq!(g1["data"]["pending_questions"], serde_json::json!([{"id": qid, "question": "Which mode?"}]), "{g1}");
+    assert_eq!(g1["data"]["pending_approvals"], serde_json::json!([]), "{g1}");
+    assert_eq!(g1["data"]["pending_consents"], serde_json::json!([]), "{g1}");
+
+    send(&mut cw, &format!(r#"{{"type":"user_question_response","id":"{qid}","selected":["a"]}}"#)).await;
+    loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "event" && v["event"]["type"] == "turn/ended" {
+            break;
+        }
+    }
+    send(&mut cw, r#"{"id":"g2","type":"get_state"}"#).await;
+    let g2 = read_response_for(&mut lines, "g2").await;
+    assert_eq!(g2["data"]["phase"], "idle", "{g2}");
+    assert_eq!(g2["data"]["pending_questions"], serde_json::json!([]), "{g2}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_cancel_while_approval_pending_clears_pending_and_reports_cancelling() {
+    let script = vec![MockProvider::tool_call("c1", "shell", serde_json::json!({"command": "echo cancel-me"})), MockProvider::text("done")];
+    let (mut cw, mut lines, handle) = start_with(script, PolicyMode::WorkspaceWrite).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"run"}"#).await;
+    let approval_id = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "approval_request" {
+            break v["id"].as_str().unwrap().to_string();
+        }
+    };
+    assert!(approval_id.starts_with("apr-"), "{approval_id}");
+
+    send(&mut cw, r#"{"id":"c1","type":"cancel"}"#).await;
+    let mut saw_cancel = false;
+    let mut state_after_cancel: Option<Value> = None;
+    let mut outcome: Option<String> = None;
+    loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["id"] == "c1" {
+            assert_eq!(v["success"], true, "{v}");
+            assert_eq!(v["data"]["cancelled"], true, "{v}");
+            saw_cancel = true;
+            send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+        } else if v["type"] == "response" && v["id"] == "g1" {
+            state_after_cancel = Some(v["data"].clone());
+        } else if v["type"] == "event" && v["event"]["type"] == "turn/ended" {
+            outcome = v["event"]["data"]["outcome"].as_str().map(str::to_string);
+        }
+        if saw_cancel && state_after_cancel.is_some() && outcome.is_some() {
+            break;
+        }
+    }
+    let state = state_after_cancel.unwrap();
+    assert_eq!(state["pending_approvals"], serde_json::json!([]), "cancel must drop the pending approval: {state}");
+    assert!(matches!(state["phase"].as_str(), Some("cancelling" | "idle")), "phase after cancel should be cancelling or idle: {state}");
+    assert_eq!(outcome.as_deref(), Some("cancelled"), "cancelled turn ends as cancelled");
+
+    send(&mut cw, r#"{"id":"g2","type":"get_state"}"#).await;
+    let g2 = read_response_for(&mut lines, "g2").await;
+    assert_eq!(g2["data"]["phase"], "idle", "{g2}");
+    assert_eq!(g2["data"]["pending_approvals"], serde_json::json!([]), "{g2}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_unknown_approval_and_consent_responses_are_rejected() {
+    let (mut cw, mut lines, handle) = start(vec![]).await;
+
+    send(&mut cw, r#"{"id":"a1","type":"approval_response","request_id":"apr-missing","decision":"allow_once"}"#).await;
+    let a1 = read_response_for(&mut lines, "a1").await;
+    assert_eq!(a1["success"], false, "unknown approval id must be rejected: {a1}");
+    assert!(a1["error"].as_str().unwrap_or("").contains("apr-missing"), "{a1}");
+
+    send(&mut cw, r#"{"id":"c1","type":"consent_response","request_id":"consent_missing","decision":"allow_once"}"#).await;
+    let c1 = read_response_for(&mut lines, "c1").await;
+    assert_eq!(c1["success"], false, "unknown consent id must be rejected: {c1}");
+    assert!(c1["error"].as_str().unwrap_or("").contains("consent_missing"), "{c1}");
+
+    send(&mut cw, r#"{"id":"g1","type":"get_state"}"#).await;
+    let g1 = read_response_for(&mut lines, "g1").await;
+    assert_eq!(g1["success"], true, "server stays alive after stale answers: {g1}");
+    assert_eq!(g1["data"]["phase"], "idle", "{g1}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+fn test_approval_request(call_id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        call_id: call_id.into(),
+        tool: "shell".into(),
+        action: "shell.exec".into(),
+        resource: "echo hi".into(),
+        reason: "needs approval".into(),
+        preview: "shell(..)".into(),
+        rememberable: true,
+        risk: Some("low".into()),
+        diff: None,
+    }
+}
+
+#[tokio::test]
+async fn approval_handlers_guard_removes_pending_when_future_is_dropped() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<RpcOut>();
+    let pending: PendingApprovalMap = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(0));
+    let handler = Arc::new(RpcApprovalHandler { out_tx: tx.clone(), pending: pending.clone(), next_id: next_id.clone() });
+    let task_handler = Arc::new(RpcTaskApprovalHandler { out_tx: tx, pending: pending.clone(), next_id });
+
+    // Aborting the waiting `approve` future drops its PendingApprovalGuard.
+    let h = handler.clone();
+    let waiting = tokio::spawn(async move { h.approve(test_approval_request("c1")).await });
+    let id = loop {
+        if let Some(RpcOut::ApprovalRequest { id, task_id, .. }) = rx.recv().await {
+            assert!(task_id.is_none());
+            break id;
+        }
+    };
+    assert_eq!(id, "apr-1");
+    assert!(pending.lock().unwrap().contains_key("apr-1"));
+    waiting.abort();
+    let _ = waiting.await;
+    assert!(pending.lock().unwrap().is_empty(), "aborting approve must remove the pending entry and its info");
+
+    // Same guard for orchestrated-task approvals (`tapr-N`, task_id set).
+    let t = task_handler.clone();
+    let waiting_task = tokio::spawn(async move { t.approve_task("task-7", test_approval_request("c2")).await });
+    let id = loop {
+        if let Some(RpcOut::ApprovalRequest { id, task_id, .. }) = rx.recv().await {
+            assert_eq!(task_id.as_deref(), Some("task-7"));
+            break id;
+        }
+    };
+    assert_eq!(id, "tapr-2");
+    assert!(pending.lock().unwrap().contains_key("tapr-2"));
+    waiting_task.abort();
+    let _ = waiting_task.await;
+    assert!(pending.lock().unwrap().is_empty(), "aborting approve_task must remove the pending entry and its info");
+
+    // Send-error path: the client channel is gone when the request is emitted.
+    let (dead_tx, dead_rx) = mpsc::unbounded_channel::<RpcOut>();
+    drop(dead_rx);
+    let dead_handler = RpcApprovalHandler { out_tx: dead_tx, pending: pending.clone(), next_id: Arc::new(AtomicU64::new(0)) };
+    let dec = dead_handler.approve(test_approval_request("c3")).await;
+    assert!(matches!(dec, ApprovalDecision::Deny { .. }), "disconnected client fails closed: {dec:?}");
+    assert!(pending.lock().unwrap().is_empty(), "send-error path must remove the pending entry");
+}
+
+#[tokio::test]
+async fn drain_helpers_clear_all_pending_maps_and_resolve_waiters() {
+    let approvals: PendingApprovalMap = Arc::new(Mutex::new(HashMap::new()));
+    let consents: PendingConsentMap = Arc::new(Mutex::new(HashMap::new()));
+    let questions: PendingQuestionMap = Arc::new(Mutex::new(HashMap::new()));
+    let (a_tx, a_rx) = oneshot::channel();
+    approvals.lock().unwrap().insert("apr-1".into(), PendingApprovalEntry { tx: a_tx, info: serde_json::json!({"id": "apr-1"}) });
+    let (c_tx, c_rx) = oneshot::channel();
+    consents.lock().unwrap().insert("consent_1".into(), PendingConsentEntry { tx: c_tx, info: serde_json::json!({"id": "consent_1"}) });
+    let (q_tx, q_rx) = oneshot::channel();
+    questions.lock().unwrap().insert("q_1".into(), PendingQuestionEntry { tx: q_tx, info: serde_json::json!({"id": "q_1"}) });
+
+    drain_pending_approvals(&approvals, "eof");
+    drain_pending_consents(&consents);
+    drain_pending_questions(&questions);
+
+    assert!(approvals.lock().unwrap().is_empty(), "approval map must be drained");
+    assert!(consents.lock().unwrap().is_empty(), "consent map must be drained");
+    assert!(questions.lock().unwrap().is_empty(), "question map must be drained");
+    assert!(matches!(a_rx.await.unwrap(), ApprovalDecision::Deny { feedback: Some(f) } if f == "eof"));
+    assert_eq!(c_rx.await.unwrap(), ConsentDecision::Deny);
+    assert_eq!(q_rx.await.unwrap(), QuestionAnswer::Cancelled);
+}
+
+#[tokio::test]
+async fn rpc_eof_drains_pending_approval_and_exits() {
+    let dir = temp_ws("eof_drain");
+    let script = vec![MockProvider::tool_call("c1", "shell", serde_json::json!({"command": "echo eof"})), MockProvider::text("done")];
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_eof")));
+    let cfg = RpcConfig {
+        config_dir: dir.join("config"),
+        workspace: dir.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::WorkspaceWrite,
+        run_cfg: RunConfig::new("mock"),
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let pending_approvals = server.pending_approvals.clone();
+    let pending_consents = server.pending_consents.clone();
+    let pending_questions = server.pending_questions.clone();
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = BufReader::new(cr).lines();
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"run"}"#).await;
+    let approval_id = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "approval_request" {
+            break v["id"].as_str().unwrap().to_string();
+        }
+    };
+    assert_eq!(approval_id, "apr-1");
+    assert_eq!(pending_approvals.lock().unwrap().len(), 1, "the approval must be pending before EOF");
+
+    // Closing the client's input (both halves drop the duplex client) is EOF on
+    // server stdin. The server must drain pending interactions (releasing the
+    // blocked approval waiter) and exit promptly instead of waiting for the
+    // approval timeout.
+    drop(cw);
+    drop(lines);
+    tokio::time::timeout(Duration::from_secs(5), handle).await.expect("server must stop on EOF without waiting for approval timeout").unwrap();
+    assert!(pending_approvals.lock().unwrap().is_empty(), "EOF must drain pending approvals and their info");
+    assert!(pending_consents.lock().unwrap().is_empty(), "EOF must drain pending consents");
+    assert!(pending_questions.lock().unwrap().is_empty(), "EOF must drain pending questions");
     let _ = std::fs::remove_dir_all(&dir);
 }

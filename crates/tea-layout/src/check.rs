@@ -67,11 +67,12 @@ const ASSET_EXTS: &[&str] = &[
 /// Widely used languages without a dedicated profile: treated as source code
 /// (lower-case words, suggested into the src directory when configured).
 const OTHER_CODE_EXTS: &[&str] = &[
-    "java", "kt", "kts", "scala", "cs", "rb", "php", "swift", "m", "mm", "lua", "pl", "pm", "r", "jl", "dart", "ex", "exs", "erl", "hrl", "hs", "ml", "mli", "fs",
-    "fsx", "clj", "cljs", "sql", "vue", "svelte", "astro", "zig", "nim", "v", "d", "elm", "rkt", "scm",
+    "java", "kt", "kts", "scala", "cs", "rb", "php", "swift", "m", "mm", "lua", "pl", "pm", "r", "jl", "dart", "ex", "exs", "erl", "hrl", "hs", "ml", "mli",
+    "fs", "fsx", "clj", "cljs", "sql", "vue", "svelte", "astro", "zig", "nim", "v", "d", "elm", "rkt", "scm",
 ];
 
-const JUNK_EXACT: &[&str] = &["untitled", "tmp", "temp", "tempfile", "new", "copy", "file", "misc", "stuff", "asdf", "foo", "bar", "baz", "test1", "test2", "file1", "file2"];
+const JUNK_EXACT: &[&str] =
+    &["untitled", "tmp", "temp", "tempfile", "new", "copy", "file", "misc", "stuff", "asdf", "foo", "bar", "baz", "test1", "test2", "file1", "file2"];
 const JUNK_PREFIX: &[&str] = &["untitled", "tempfile", "tmp_", "temp_", "newfile", "new_file"];
 const JUNK_SUFFIX: &[&str] = &["_copy", "-copy", "副本"];
 
@@ -87,18 +88,14 @@ fn split_ext(fname: &str) -> (&str, &str) {
 }
 
 fn valid_name_chars(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-        && !name.starts_with('-')
-        && !name.ends_with('-')
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') && !name.starts_with('-') && !name.ends_with('-')
 }
 
 /// Every source extension the convention knows about (all built-in profiles
 /// plus the common other languages), so a `.py` file in a Rust workspace is
 /// still classified as source code.
-const KNOWN_CODE_EXTS: &[&str] = &[
-    "rs", "py", "pyi", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "go", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "inl",
-];
+const KNOWN_CODE_EXTS: &[&str] =
+    &["rs", "py", "pyi", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "go", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "inl"];
 
 fn is_code_ext(rules: &LayoutRules, ext: &str) -> bool {
     rules.profile_for_ext(ext).is_some() || KNOWN_CODE_EXTS.contains(&ext) || OTHER_CODE_EXTS.contains(&ext)
@@ -191,7 +188,13 @@ fn junk_reason(stem: &str, strict: bool) -> Option<&'static str> {
 
 fn is_tempish_stem(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
-    lower.starts_with("tmp") || lower.starts_with("temp") || lower.starts_with("untitled") || lower == "scratch" || lower == "junk" || lower == "trash" || lower == "garbage"
+    lower.starts_with("tmp")
+        || lower.starts_with("temp")
+        || lower.starts_with("untitled")
+        || lower == "scratch"
+        || lower == "junk"
+        || lower == "trash"
+        || lower == "garbage"
 }
 
 /// Preferred case for a profile's source files. `.tsx`/`.jsx` components are
@@ -434,15 +437,14 @@ fn check_inner(rules: &LayoutRules, rel: &str, grandfather_existing_dirs: bool) 
     //        hygiene and scratch/junk rules apply; the location is free. ---
     if rules.lenient() {
         if let Some(reason) = junk_reason(stem, false) {
-            let suggestion = if is_tempish_stem(stem) || kind == FileKind::Scratch {
-                Some(format!("{}/{}", rules.scratch_dir, scratch_safe_name(fname)))
-            } else {
-                None
-            };
+            let suggestion =
+                if is_tempish_stem(stem) || kind == FileKind::Scratch { Some(format!("{}/{}", rules.scratch_dir, scratch_safe_name(fname))) } else { None };
             return Some(Violation {
                 rule: "junk".into(),
                 path: rel.to_string(),
-                message: format!("`{fname}` looks like a placeholder name ({reason}); use a descriptive lower-case ASCII name (words separated by `-` or `_`)."),
+                message: format!(
+                    "`{fname}` looks like a placeholder name ({reason}); use a descriptive lower-case ASCII name (words separated by `-` or `_`)."
+                ),
                 suggestion,
             });
         }
@@ -494,18 +496,24 @@ fn check_inner(rules: &LayoutRules, rel: &str, grandfather_existing_dirs: bool) 
             return Some(Violation {
                 rule: "naming".into(),
                 path: rel.to_string(),
-                message: format!("Go tests must be named `<module>_test.go` (e.g. `parser_test.go`)"),
+                message: "Go tests must be named `<module>_test.go` (e.g. `parser_test.go`)".to_string(),
                 suggestion: normalized_file_name(rules, FileKind::Test, fname),
             });
         }
         // Junk / temp names at the root get a scratch suggestion, everything
         // else is relocated by kind.
         let suggestion = suggest_destination(rules, dirs, fname, kind);
-        let what = if kind == FileKind::Scratch { "temporary files belong in the scratch directory".to_string() } else { format!("{} files do not belong at the workspace root", kind.label()) };
+        let what = if kind == FileKind::Scratch {
+            "temporary files belong in the scratch directory".to_string()
+        } else {
+            format!("{} files do not belong at the workspace root", kind.label())
+        };
         return Some(Violation {
             rule: "root-file".into(),
             path: rel.to_string(),
-            message: format!("new file `{fname}` at the workspace root is not allowed ({what}; allowed root files are README/LICENSE/manifests and project config)."),
+            message: format!(
+                "new file `{fname}` at the workspace root is not allowed ({what}; allowed root files are README/LICENSE/manifests and project config)."
+            ),
             suggestion,
         });
     }
@@ -584,7 +592,7 @@ fn check_inner(rules: &LayoutRules, rel: &str, grandfather_existing_dirs: bool) 
 
     // --- 5. Junk / temp checks before style checks ---
     if let Some(reason) = junk_reason(stem, strict) {
-        let suggestion = if is_tempish_stem(stem) || kind == FileKind::Scratch || ext_lower == "" && is_temp_ext(&ext_lower) {
+        let suggestion = if is_tempish_stem(stem) || kind == FileKind::Scratch || (ext_lower.is_empty() && is_temp_ext(&ext_lower)) {
             Some(format!("{}/{}", rules.scratch_dir, scratch_safe_name(fname)))
         } else {
             None
@@ -592,7 +600,10 @@ fn check_inner(rules: &LayoutRules, rel: &str, grandfather_existing_dirs: bool) 
         return Some(Violation {
             rule: "junk".into(),
             path: rel.to_string(),
-            message: format!("`{fname}` looks like a placeholder name ({reason}); name files after the module they contain (e.g. `parser.{}`).", if ext_lower.is_empty() { "txt" } else { &ext_lower }),
+            message: format!(
+                "`{fname}` looks like a placeholder name ({reason}); name files after the module they contain (e.g. `parser.{}`).",
+                if ext_lower.is_empty() { "txt" } else { &ext_lower }
+            ),
             suggestion,
         });
     }
@@ -623,10 +634,15 @@ fn check_inner(rules: &LayoutRules, rel: &str, grandfather_existing_dirs: bool) 
         } else {
             match test_style {
                 TestStyle::Python => stem.starts_with("test_") && is_case(&stem[5..], Case::Snake),
-                TestStyle::Js => (stem.ends_with(".test") || stem.ends_with(".spec")) && is_case(stem.trim_end_matches(".test").trim_end_matches(".spec"), Case::Kebab)
-                    || (stem.ends_with(".test") || stem.ends_with(".spec")) && is_case(stem.trim_end_matches(".test").trim_end_matches(".spec"), Case::Camel),
+                TestStyle::Js => {
+                    (stem.ends_with(".test") || stem.ends_with(".spec")) && is_case(stem.trim_end_matches(".test").trim_end_matches(".spec"), Case::Kebab)
+                        || (stem.ends_with(".test") || stem.ends_with(".spec"))
+                            && is_case(stem.trim_end_matches(".test").trim_end_matches(".spec"), Case::Camel)
+                }
                 TestStyle::Go | TestStyle::C => stem.ends_with("_test") && is_case(&stem[..stem.len() - 5], Case::Snake),
-                TestStyle::Rust => stem.ends_with("_test") && is_case(&stem[..stem.len() - 5], Case::Snake) || stem.starts_with("test_") && is_case(&stem[5..], Case::Snake),
+                TestStyle::Rust => {
+                    stem.ends_with("_test") && is_case(&stem[..stem.len() - 5], Case::Snake) || stem.starts_with("test_") && is_case(&stem[5..], Case::Snake)
+                }
                 TestStyle::Any => is_lower_words(stem),
             }
         };
@@ -635,7 +651,11 @@ fn check_inner(rules: &LayoutRules, rel: &str, grandfather_existing_dirs: bool) 
             return Some(Violation {
                 rule: "naming".into(),
                 path: rel.to_string(),
-                message: format!("test file `{fname}` does not follow the {}-test naming convention ({})", profile.map(|p| p.label()).unwrap_or("generic"), test_pattern_hint(test_style)),
+                message: format!(
+                    "test file `{fname}` does not follow the {}-test naming convention ({})",
+                    profile.map(|p| p.label()).unwrap_or("generic"),
+                    test_pattern_hint(test_style)
+                ),
                 suggestion,
             });
         }
@@ -1035,7 +1055,15 @@ mod tests {
         assert_eq!(ops[1].path, "src/a.rs");
         assert_eq!(ops[1].to.as_deref(), Some("src/b.rs"));
         assert!(ops[1].is_new);
-        let (new_patch, applied) = rewrite_patch(patch, &|p: &str| if p == "helper.rs" { Some("src/helper.rs".into()) } else if p == "src/b.rs" { Some("src/c.rs".into()) } else { None });
+        let (new_patch, applied) = rewrite_patch(patch, &|p: &str| {
+            if p == "helper.rs" {
+                Some("src/helper.rs".into())
+            } else if p == "src/b.rs" {
+                Some("src/c.rs".into())
+            } else {
+                None
+            }
+        });
         assert!(new_patch.contains("*** Add File: src/helper.rs"));
         assert!(new_patch.contains("*** Move to: src/c.rs"));
         assert_eq!(applied.len(), 2);

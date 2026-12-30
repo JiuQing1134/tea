@@ -302,18 +302,7 @@ impl Default for DirMap {
 
 impl DirMap {
     pub fn values(&self) -> [&str; 10] {
-        [
-            &self.src,
-            &self.tests,
-            &self.docs,
-            &self.scripts,
-            &self.examples,
-            &self.benches,
-            &self.fixtures,
-            &self.assets,
-            &self.config,
-            &self.data,
-        ]
+        [&self.src, &self.tests, &self.docs, &self.scripts, &self.examples, &self.benches, &self.fixtures, &self.assets, &self.config, &self.data]
     }
 }
 
@@ -433,16 +422,11 @@ fn forced_profiles(language: &str) -> Result<Vec<ProfileKind>, String> {
 /// C / C++, root source files). Empty result = generic workspace.
 pub fn detect_profiles(root: &Path) -> Vec<ProfileKind> {
     let names: Vec<(String, bool)> = std::fs::read_dir(root)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir())).collect()
-        })
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().to_string(), e.path().is_dir())).collect())
         .unwrap_or_default();
     let has_file = |n: &str| names.iter().any(|(name, is_dir)| !is_dir && name == n);
-    let exts: Vec<String> = names
-        .iter()
-        .filter(|(_, is_dir)| !is_dir)
-        .filter_map(|(name, _)| name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()))
-        .collect();
+    let exts: Vec<String> =
+        names.iter().filter(|(_, is_dir)| !is_dir).filter_map(|(name, _)| name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())).collect();
     let mut out: Vec<ProfileKind> = Vec::new();
     if has_file("Cargo.toml") {
         out.push(ProfileKind::Rust);
@@ -469,6 +453,18 @@ pub fn detect_profiles(root: &Path) -> Vec<ProfileKind> {
         }
     }
     out
+}
+
+/// Resolve the effective layout rules for a workspace: user config `[layout]`,
+/// trust-gated project `.tea/layout.toml`, and manifest detection. This is
+/// the entry point hosts (CLI / RPC / TUI / orchestrator) call.
+pub fn resolve_for(workspace: &Path) -> LayoutRules {
+    LayoutRules::resolve_for(workspace)
+}
+
+/// Like [`resolve_for`] with an explicit config directory.
+pub fn resolve_for_in(workspace: &Path, config_dir: &Path) -> LayoutRules {
+    LayoutRules::resolve_for_in(workspace, config_dir)
 }
 
 /// Effective rules for one workspace (deterministic: derived only from the
@@ -533,11 +529,7 @@ impl LayoutRules {
 
         let language = project.language.as_deref().unwrap_or("auto");
         let forced = forced_profiles(language).unwrap_or_default();
-        let profiles = if language.eq_ignore_ascii_case("auto") || language.trim().is_empty() {
-            detect_profiles(root)
-        } else {
-            forced
-        };
+        let profiles = if language.eq_ignore_ascii_case("auto") || language.trim().is_empty() { detect_profiles(root) } else { forced };
         let configured = configured_file || !language.trim().is_empty() && !language.eq_ignore_ascii_case("auto");
 
         let project_mode = project.mode.as_deref().and_then(|m| LayoutMode::parse(m).ok());
@@ -609,7 +601,13 @@ impl LayoutRules {
     /// Resolve rules for a real workspace: user config `[layout]`, trust-gated
     /// project `.tea/layout.toml`, and manifest detection.
     pub fn resolve_for(workspace: &Path) -> Self {
-        let eff = tea_config::load_effective(workspace);
+        Self::resolve_for_in(workspace, &tea_config::default_config_dir())
+    }
+
+    /// Like [`LayoutRules::resolve_for`] with an explicit config directory
+    /// (hosts with an isolated config dir, e.g. RPC tests, pass their own).
+    pub fn resolve_for_in(workspace: &Path, config_dir: &Path) -> Self {
+        let eff = tea_config::load_effective_in(workspace, config_dir);
         let project = if eff.trusted {
             let path = workspace.join(".tea").join("layout.toml");
             std::fs::read_to_string(path).ok().and_then(|s| toml::from_str::<LayoutFile>(&s).ok())
@@ -642,7 +640,10 @@ impl LayoutRules {
     }
 
     pub fn root_dir_allowed(&self, name: &str) -> bool {
-        name.starts_with('.') || self.declared_root_dirs.contains(name) || self.existing_root_dirs.contains(name) || self.scratch_dir.split('/').next() == Some(name)
+        name.starts_with('.')
+            || self.declared_root_dirs.contains(name)
+            || self.existing_root_dirs.contains(name)
+            || self.scratch_dir.split('/').next() == Some(name)
     }
 
     /// Which profile owns a code extension (first match in detection order).
@@ -664,16 +665,15 @@ impl LayoutRules {
 
     /// Print the effective rule summary (used by `te layout show`).
     pub fn summarize(&self) -> String {
-        let profiles = if self.profiles.is_empty() {
-            "generic".to_string()
-        } else {
-            self.profiles.iter().map(|p| p.label()).collect::<Vec<_>>().join(", ")
-        };
+        let profiles = if self.profiles.is_empty() { "generic".to_string() } else { self.profiles.iter().map(|p| p.label()).collect::<Vec<_>>().join(", ") };
         let mut out = String::new();
         out.push_str(&format!("mode: {}\n", self.mode.as_str()));
         out.push_str(&format!("profiles: {profiles}{}\n", if self.lenient() { " (naming hygiene only — no manifest detected)" } else { "" }));
         out.push_str(&format!("scratch: {}\n", self.scratch_dir));
-        out.push_str(&format!("directories: src={} tests={} docs={} scripts={} fixtures={}\n", self.dirs.src, self.dirs.tests, self.dirs.docs, self.dirs.scripts, self.dirs.fixtures));
+        out.push_str(&format!(
+            "directories: src={} tests={} docs={} scripts={} fixtures={}\n",
+            self.dirs.src, self.dirs.tests, self.dirs.docs, self.dirs.scripts, self.dirs.fixtures
+        ));
         out.push_str(&format!("allowed root dirs: {}\n", self.declared_root_dirs.iter().cloned().collect::<Vec<_>>().join(", ")));
         if !self.existing_root_dirs.is_empty() {
             out.push_str(&format!("existing (grandfathered) root dirs: {}\n", self.existing_root_dirs.iter().cloned().collect::<Vec<_>>().join(", ")));
@@ -877,7 +877,7 @@ mod tests {
         assert!(r.root_dir_allowed("legacy_stuff"), "existing dirs are grandfathered");
         assert!(r.root_dir_allowed(".github"), "dot dirs are allowed");
         assert!(!r.root_dir_allowed("random_new_dir"));
-        assert!(r.ignore_match("vendor/a/b.rs") == false, "no ignore configured");
+        assert!(!r.ignore_match("vendor/a/b.rs"), "no ignore configured");
         let _ = std::fs::remove_dir_all(&d);
     }
 
