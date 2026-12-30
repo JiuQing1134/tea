@@ -321,6 +321,49 @@ pub fn normalize_change_path(path: &str) -> String {
     s.to_string()
 }
 
+/// Fingerprint/hash helper for the `ai_changes` cache key (FNV-1a 64-bit; keys are compared
+/// for exact equality of the cheap summaries below, not used for security).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn events_signature(list: &[Value]) -> (usize, Option<u64>, Option<u64>) {
+    let seq = |v: &Value| v.get("seq").and_then(Value::as_u64);
+    (list.len(), list.first().and_then(seq), list.last().and_then(seq))
+}
+
+/// O(1) signature of every input of [`fold_ai_changes`]. Within a session `state.events`
+/// only grows by appending and shrinking from the front (plus explicit cache
+/// invalidation on hydration/reset in this file), so `(len, first seq, last seq)` changes
+/// on every mutation; `history_events` is only appended/prepended/cleared in the same
+/// places. `session_fp`, the event-id set size and `last_seq` guard against a replaced
+/// list coincidentally having the same shape.
+#[derive(Clone, PartialEq, Eq)]
+struct AiChangesKey {
+    hist: (usize, Option<u64>, Option<u64>),
+    live: (usize, Option<u64>, Option<u64>),
+    session_fp: u64,
+    known_seqs: usize,
+    last_seq: u64,
+}
+
+impl AiChangesKey {
+    fn new(history: &[Value], live: &[Value], session_id: Option<&str>, known_seqs: usize, last_seq: u64) -> Self {
+        Self { hist: events_signature(history), live: events_signature(live), session_fp: fnv1a64(session_id.unwrap_or("").as_bytes()), known_seqs, last_seq }
+    }
+}
+
+#[derive(Default)]
+struct AiChangesCache {
+    key: Option<AiChangesKey>,
+    changes: Vec<AiChange>,
+}
+
 /// Fold history + live session events (both lists of `{seq, type, data}` envelopes) into
 /// the pending AI changes: dedupe by `seq`, sort by `seq`, upsert on `file/changed`, and
 /// drop the path on `change/accepted` / `change/reverted`. Newest change first.
@@ -1306,6 +1349,9 @@ pub struct NativeApp {
     /// any older pages paged in). Kept separate from `state.events`, which is
     /// capped at `MAX_EVENTS` and also holds live events.
     pub history_events: Vec<Value>,
+    /// Memoized [`NativeApp::ai_changes`] fold (invalidated automatically via its event
+    /// signature and explicitly on hydration / reset / session switch).
+    ai_changes_cache: std::sync::Mutex<AiChangesCache>,
     pub started_resumed: bool,
     pub connecting: bool,
     pub start_error: String,
@@ -1947,6 +1993,7 @@ impl NativeApp {
             pending_prompt: None,
             pending_dispatch: None,
             history_events: Vec::new(),
+            ai_changes_cache: std::sync::Mutex::new(AiChangesCache::default()),
             started_resumed: false,
             connecting: false,
             start_error: String::new(),
@@ -2597,11 +2644,32 @@ impl NativeApp {
 
     // ------------------------------------------------------------------ AI change review
 
+    /// Drop the memoized `ai_changes` fold. Called whenever the event sources are replaced
+    /// or reset (session start / background promote / detach / hydration / older-page load).
+    fn invalidate_ai_changes(&self) {
+        if let Ok(mut cache) = self.ai_changes_cache.lock() {
+            cache.key = None;
+        }
+    }
+
     /// Pending AI file changes for the active session, newest first: every `file/changed`
     /// event not yet followed by `change/accepted` or `change/reverted` for the same path.
     /// Walks loaded history first, then live events, deduping by `seq` and folding in
     /// sequence order so both sources agree regardless of arrival interleaving.
+    /// The fold is memoized by an O(1) event-list signature: at most one fold per event
+    /// change instead of one per frame (Diff tab / Source Control are drawn every frame).
     pub fn ai_changes(&self) -> Vec<AiChange> {
+        let key =
+            AiChangesKey::new(&self.history_events, &self.state.events, self.state.session_id.as_deref(), self.state.event_seqs.len(), self.state.last_seq);
+        if let Ok(mut cache) = self.ai_changes_cache.lock() {
+            if cache.key.as_ref() == Some(&key) {
+                return cache.changes.clone();
+            }
+            let changes = fold_ai_changes(&self.history_events, &self.state.events);
+            cache.key = Some(key);
+            cache.changes = changes.clone();
+            return changes;
+        }
         fold_ai_changes(&self.history_events, &self.state.events)
     }
 
@@ -3422,6 +3490,7 @@ impl NativeApp {
         // policy label; until it arrives, fall back to the saved setting.
         self.state.policy_mode.clear();
         self.history_events.clear();
+        self.invalidate_ai_changes();
         self.pending_approval_restore.clear();
         self.pending_consent_restore.clear();
         self.pending.clear();
@@ -3642,6 +3711,7 @@ impl NativeApp {
         // policy label; until it arrives, fall back to the saved setting.
         self.state.policy_mode.clear();
         self.history_events.clear();
+        self.invalidate_ai_changes();
         self.pending.clear();
         self.pending_prompt = None;
         self.pending_dispatch = None;
@@ -3872,6 +3942,7 @@ impl NativeApp {
         self.reset_side_chat();
         self.state.reset_timeline();
         self.history_events.clear();
+        self.invalidate_ai_changes();
         self.state.session_id = None;
         self.state.session = None;
         self.state.connection = Connection::Disconnected;
@@ -4791,6 +4862,7 @@ impl NativeApp {
                     if let Some(events) = data.get("events").and_then(|v| v.as_array()) {
                         let has_older = data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
                         self.history_events = events.clone();
+                        self.invalidate_ai_changes();
                         if !events.is_empty() {
                             // Only the newest window was fetched; `has_older` drives the
                             // "older events omitted" strip above the timeline.
@@ -4847,6 +4919,7 @@ impl NativeApp {
                         all.extend(older);
                         all.append(&mut self.history_events);
                         self.history_events = all.clone();
+                        self.invalidate_ai_changes();
                         all.extend(self.state.events.iter().cloned());
                         self.state.hydrate_window(&all, more);
                     } else if !more {
