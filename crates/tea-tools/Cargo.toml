@@ -34,3 +34,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+
+[[bench]]
+name = "glob"
+path = "benches/glob.rs"
+harness = false
