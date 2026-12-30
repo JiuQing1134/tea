@@ -6,9 +6,9 @@ use tea_llm::anthropic::AnthropicStreamState;
 use tea_llm::models::validate_base_url;
 use tea_llm::openai_compat::OpenAiStreamState;
 use tea_llm::provider::StreamEvent;
-use tea_protocol::FinishReason;
 use tea_llm::sse::{strict_tool_arguments, SseReader, INVALID_TOOL_ARGUMENTS_KEY};
 use tea_llm::utf8::Utf8Stream;
+use tea_protocol::FinishReason;
 
 fn prop_cfg() -> ProptestConfig {
     ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
@@ -193,8 +193,14 @@ fn inv_r_02_anthropic_split_usage_events_and_stop_reason_mapping() {
         "message_start",
         r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":8,"cache_creation_input_tokens":2}}}"#,
     );
-    evs.extend(st.feed_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"write","input":{}}}"#));
-    evs.extend(st.feed_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#));
+    evs.extend(st.feed_event(
+        "content_block_start",
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"write","input":{}}}"#,
+    ));
+    evs.extend(st.feed_event(
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#,
+    ));
     evs.extend(st.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#));
     evs.extend(st.feed_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":7}}"#));
     let usages: Vec<_> = evs
@@ -240,7 +246,10 @@ fn inv_r_01_openai_length_call_is_dropped_by_adapter() {
     // Anthropic cannot know the stop reason at content_block_stop; it emits
     // the tool call first (see inv_r_02 test above), so the kernel must drop it.
     let mut an = AnthropicStreamState::new();
-    let mut aevs = an.feed_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"write","input":{}}}"#);
+    let mut aevs = an.feed_event(
+        "content_block_start",
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"write","input":{}}}"#,
+    );
     aevs.extend(an.feed_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#));
     aevs.extend(an.feed_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}"#));
     assert!(aevs.iter().any(|e| matches!(e, StreamEvent::ToolCallDone { .. })));

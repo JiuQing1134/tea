@@ -126,7 +126,7 @@ fn synth_diff(n: usize, changed: &[(usize, &str)]) -> String {
     for i in 1..=n {
         let line: String = match changed.iter().find(|(at, _)| *at == i) {
             Some((_, text)) => (*text).to_string(),
-            None if i % 7 == 0 => format!("    // context comment {i:04}: keep the surrounding block untouched while editing line {i}"),
+            None if i.is_multiple_of(7) => format!("    // context comment {i:04}: keep the surrounding block untouched while editing line {i}"),
             None => format!("    let value_{i:04}: usize = compute_something({i}) + {}; // context line {i}", i % 97),
         };
         out.push_str(&line);
@@ -230,7 +230,7 @@ fn numbered_preview(lines: &[String]) -> String {
 fn rust_source_lines(n: usize) -> Vec<String> {
     (0..n)
         .map(|i| {
-            if i % 9 == 0 {
+            if i.is_multiple_of(9) {
                 format!("pub fn handler_{i:04}(ctx: &mut Context, value: usize) -> Result<usize, Error> {{")
             } else if i % 9 == 8 {
                 "}".to_string()
@@ -482,7 +482,7 @@ fn big_rust_source(target_bytes: usize) -> String {
     let mut out = String::with_capacity(target_bytes + 256);
     let mut i = 0usize;
     while out.len() < target_bytes {
-        if i % 11 == 0 {
+        if i.is_multiple_of(11) {
             out.push_str(&format!("/// Documentation for the {i}-th generated handler in this module.\n"));
         }
         out.push_str(&format!("pub fn handler_{i:05}(ctx: &mut Context, value: usize) -> Result<usize, Error> {{\n"));
@@ -556,7 +556,7 @@ fn time_truncate(ctx: &egui::Context, name: &str, label: &str, font: egui::FontI
 fn bench_truncate_width() {
     let ctx = egui::Context::default();
     ctx.set_pixels_per_point(1.0);
-    let ascii: String = (0..1000).map(|i| if i % 9 == 0 { ' ' } else { (b'a' + (i % 26) as u8) as char }).collect();
+    let ascii: String = (0..1000usize).map(|i| if i.is_multiple_of(9) { ' ' } else { (b'a' + (i % 26) as u8) as char }).collect();
     let cjk: String = (0..1000).map(|i| char::from_u32(0x4e00 + (i % 500) as u32).unwrap_or('文')).collect();
     time_truncate(&ctx, "ascii_1000_w300", &ascii, egui::FontId::proportional(12.0), 300.0);
     time_truncate(&ctx, "ascii_1000_w1200", &ascii, egui::FontId::proportional(12.0), 1200.0);

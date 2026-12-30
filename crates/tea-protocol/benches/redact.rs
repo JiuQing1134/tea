@@ -132,7 +132,7 @@ fn build_log_doc(target: usize) -> String {
     while out.len() < target {
         if i % 8000 == 4000 {
             out.push_str("  GITHUB_TOKEN=ghp_1234567890abcdefXYZ0123456789abcdef\n");
-        } else if i % 3 == 0 {
+        } else if i.is_multiple_of(3) {
             out.push_str(warn);
         } else {
             out.push_str(line);

@@ -187,8 +187,8 @@ pub fn cfg_no_verify() -> RunConfig {
     cfg
 }
 
-/// First assistant ToolCall not answered inside the contiguous run of
-/// result-bearing user messages that immediately follows its message.
+/// First assistant ToolCall not answered inside the single result-bearing
+/// user message immediately following its message (INV-R-42).
 pub fn first_unanswered(msgs: &[Message]) -> Option<String> {
     let is_result_user = |m: &Message| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
     for (i, m) in msgs.iter().enumerate() {
@@ -204,14 +204,14 @@ pub fn first_unanswered(msgs: &[Message]) -> Option<String> {
             continue;
         }
         let mut results: HashSet<&str> = HashSet::new();
-        let mut j = i + 1;
-        while j < msgs.len() && is_result_user(&msgs[j]) {
-            for b in &msgs[j].content {
-                if let Block::ToolResult { call_id, .. } = b {
-                    results.insert(call_id.as_str());
+        if let Some(next) = msgs.get(i + 1) {
+            if is_result_user(next) {
+                for b in &next.content {
+                    if let Block::ToolResult { call_id, .. } = b {
+                        results.insert(call_id.as_str());
+                    }
                 }
             }
-            j += 1;
         }
         for id in calls {
             if !results.contains(id) {
@@ -245,14 +245,14 @@ pub fn expected_missing_results(messages: &[Message]) -> usize {
             continue;
         }
         let mut present: HashSet<&str> = HashSet::new();
-        let mut j = i + 1;
-        while j < messages.len() && messages[j].role == Role::User && messages[j].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-            for b in &messages[j].content {
-                if let Block::ToolResult { call_id, .. } = b {
-                    present.insert(call_id.as_str());
+        if let Some(next) = messages.get(i + 1) {
+            if next.role == Role::User && next.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+                for b in &next.content {
+                    if let Block::ToolResult { call_id, .. } = b {
+                        present.insert(call_id.as_str());
+                    }
                 }
             }
-            j += 1;
         }
         total += calls.iter().filter(|id| !present.contains(*id)).count();
         i += 1;

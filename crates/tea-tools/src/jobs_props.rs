@@ -104,7 +104,7 @@ proptest! {
         let mut decoder = IncrementalUtf8::default();
         let mut out = String::new();
         for (i, chunk) in chunks.iter().enumerate() {
-            if i % 3 == 0 {
+            if i.is_multiple_of(3) {
                 out.push_str(&decoder.push(&[]));
             }
             out.push_str(&decoder.push(chunk));

@@ -19,7 +19,7 @@ use tea_tools::artifact::ArtifactStore;
 use tea_tools::edit::{apply_eol, detect_eol, normalize_newlines, Eol};
 use tea_tools::lock::{acquire_workspace_lock, acquire_workspace_locks, lock_file_path, normalize_lock_target};
 use tea_tools::patch::{apply_hunks, Hunk, PatchLine};
-use tea_tools::tool::{ToolCtx, Tool};
+use tea_tools::tool::{Tool, ToolCtx};
 use tea_tools::truncate::{collapse_carriage_returns, truncate_middle};
 
 struct TempDir {
@@ -235,11 +235,8 @@ proptest! {
 // ---- INV-B-30 / B-31: truncate_middle & collapse_carriage_returns ---------
 
 fn any_text() -> impl Strategy<Value = String> {
-    prop::collection::vec(
-        prop_oneof![Just('a'), Just('b'), Just('\n'), Just('\r'), Just(' '), Just('中'), Just('😀'), Just('\t')],
-        0..300,
-    )
-    .prop_map(|v| v.into_iter().collect())
+    prop::collection::vec(prop_oneof![Just('a'), Just('b'), Just('\n'), Just('\r'), Just(' '), Just('中'), Just('😀'), Just('\t')], 0..300)
+        .prop_map(|v| v.into_iter().collect())
 }
 
 proptest! {
@@ -316,7 +313,8 @@ fn inv_b37_lock_key_normalization_and_alias_dedup() {
     assert_ne!(k1, normalize_lock_target(&ws, &ws.join("a/c.txt")));
 
     // Multi-lock over aliases deduplicates to one guard.
-    let guards = acquire_workspace_locks(&ws, &[ws.join("a/b.txt"), ws.join("a/./b.txt"), ws.join("a/c.txt")], "owner1", "test", Duration::from_secs(2)).unwrap();
+    let guards =
+        acquire_workspace_locks(&ws, &[ws.join("a/b.txt"), ws.join("a/./b.txt"), ws.join("a/c.txt")], "owner1", "test", Duration::from_secs(2)).unwrap();
     assert_eq!(guards.len(), 2, "alias targets must be deduplicated and locks sorted");
     drop(guards);
 }

@@ -34,6 +34,7 @@ fn hermetic_hub() -> Hub {
 thread_local! {
     /// One hermetic `Hub` per test thread, reset before every property case so the
     /// expensive `Hub::new` (fsynced state file) is paid once instead of 64 times.
+    #[allow(clippy::missing_const_for_thread_local)]
     static REUSABLE_HUB: std::cell::RefCell<Option<Hub>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -190,10 +191,10 @@ proptest! {
 
                 // Invariant 3: a paused conflict's later writer is always the most recent writer
                 // seen on that path (never a stale earlier writer).
-                for pi in 0..2usize {
+                for (pi, latest) in last_writer.iter().enumerate() {
                     if let Some(c) = hub.conflicts.values().find(|c| c.kind == "shared_write" && c.path == path_of(pi as u8)) {
                         if c.paused {
-                            let want_later = last_writer[pi].map(writer_key);
+                            let want_later = latest.map(writer_key);
                             prop_assert_eq!(c.later.as_deref(), want_later.as_deref(), "step {}: paused writer is not the most recent on {}", i, path_of(pi as u8));
                         }
                     }

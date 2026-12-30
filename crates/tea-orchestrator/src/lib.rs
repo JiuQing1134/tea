@@ -2921,7 +2921,9 @@ mod tests {
         std::fs::remove_file(&events_path).unwrap();
         std::fs::create_dir_all(&events_path).unwrap();
 
-        orch.steer(&task.id, "continue after corruption").unwrap();
+        // A terminal task is reopened through `follow_up` (T3 FSM: `steer` only accepts
+        // Running/WaitingApproval); reopening must fail on the unreadable session log.
+        orch.follow_up(&task.id, "continue after corruption").unwrap();
         let failed = wait_for(&orch, &task.id, "failed", |t| matches!(t.status, TaskStatus::Failed | TaskStatus::Done)).await;
         assert_eq!(failed.status, TaskStatus::Failed, "a replay failure must fail the task, not run an in-memory fallback: {failed:?}");
         let err = failed.error.clone().unwrap_or_default();

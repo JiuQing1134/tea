@@ -39,16 +39,7 @@ impl Drop for TempDir {
 }
 
 fn ev(seq: u64, kind: &str, data: serde_json::Value) -> Event {
-    Event {
-        v: 1,
-        id: format!("e{seq}"),
-        seq,
-        ts: "2026-01-01T00:00:00Z".into(),
-        session_id: "ses_prop".into(),
-        parent_id: None,
-        kind: kind.into(),
-        data,
-    }
+    Event { v: 1, id: format!("e{seq}"), seq, ts: "2026-01-01T00:00:00Z".into(), session_id: "ses_prop".into(), parent_id: None, kind: kind.into(), data }
 }
 
 /// Assert every assistant `ToolCall` is answered by a `ToolResult` for the
@@ -255,10 +246,8 @@ fn build_events(ops: &[EvOp]) -> Vec<Event> {
                 EvOp::User => ev(seq, "message/user", serde_json::json!({"content": "hi"})),
                 EvOp::AssistantText => ev(seq, "message/assistant", serde_json::json!({"blocks": [{"type": "text", "text": "ok"}]})),
                 EvOp::AssistantCalls(ids) => {
-                    let blocks: Vec<serde_json::Value> = ids
-                        .iter()
-                        .map(|i| serde_json::json!({"type": "tool_call", "id": format!("c{i}"), "name": "read", "arguments": {}}))
-                        .collect();
+                    let blocks: Vec<serde_json::Value> =
+                        ids.iter().map(|i| serde_json::json!({"type": "tool_call", "id": format!("c{i}"), "name": "read", "arguments": {}})).collect();
                     ev(seq, "message/assistant", serde_json::json!({"blocks": blocks}))
                 }
                 EvOp::ToolCall(i) => ev(seq, "tool/call", serde_json::json!({"call_id": format!("c{i}"), "name": "read", "args": {}})),
@@ -311,11 +300,7 @@ fn inv_r_05b_derive_messages_rereads_image_files_from_disk() {
     let dir = TempDir::new("image_reload");
     let png = dir.path().join("shot.png");
     std::fs::write(&png, TINY_PNG).unwrap();
-    let events = vec![ev(
-        1,
-        "message/user",
-        serde_json::json!({"content": "look", "images": [{"path": png.to_string_lossy(), "media_type": "image/png"}]}),
-    )];
+    let events = vec![ev(1, "message/user", serde_json::json!({"content": "look", "images": [{"path": png.to_string_lossy(), "media_type": "image/png"}]}))];
     let with_file = derive_messages(&events);
     assert!(
         with_file[0].content.iter().any(|b| matches!(b, Block::Image { media_type, .. } if media_type == "image/png")),
@@ -338,11 +323,7 @@ fn inv_r_05c_derive_messages_uses_placeholder_name_without_tool_call_event() {
     let tr = ToolResult::error("c1", "not executed: budget");
     let events = vec![
         ev(1, "message/user", serde_json::json!({"content": "run"})),
-        ev(
-            2,
-            "message/assistant",
-            serde_json::json!({"blocks": [{"type": "tool_call", "id": "c1", "name": "shell", "arguments": {"command": "echo hi"}}]}),
-        ),
+        ev(2, "message/assistant", serde_json::json!({"blocks": [{"type": "tool_call", "id": "c1", "name": "shell", "arguments": {"command": "echo hi"}}]})),
         ev(3, "tool/result", serde_json::to_value(tr).unwrap()),
     ];
     let msgs = derive_messages(&events);
@@ -370,7 +351,11 @@ fn inv_r_42_normalize_repairs_call_when_result_sits_only_in_a_later_user_message
     // following the tool_call. normalize_tool_results must not treat the later
     // message as answering c1.
     let mut msgs = vec![
-        Message { role: Role::Assistant, content: vec![Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: serde_json::json!({}) }], usage: None },
+        Message {
+            role: Role::Assistant,
+            content: vec![Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: serde_json::json!({}) }],
+            usage: None,
+        },
         Message::user_blocks(vec![Block::ToolResult { call_id: "c0".into(), content: vec![Block::text("stale")], is_error: false }]),
         Message::user_blocks(vec![Block::ToolResult { call_id: "c1".into(), content: vec![Block::text("real")], is_error: false }]),
     ];

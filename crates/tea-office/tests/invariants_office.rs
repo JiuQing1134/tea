@@ -150,11 +150,7 @@ proptest! {
 
 #[test]
 fn inv_b48_docx_roundtrip_escapes_xml_and_preserves_text() {
-    let lines = [
-        "Tom & Jerry <3 \"quotes\" 'apos'",
-        "中文 😀 café",
-        "a > b and 5 < 6",
-    ];
+    let lines = ["Tom & Jerry <3 \"quotes\" 'apos'", "中文 😀 café", "a > b and 5 < 6"];
     let markdown = format!("{}\n{}\n{}", lines[0], lines[1], lines[2]);
     let bytes = docx_bytes_from_markdown_with_title(&markdown, "Title & <Co>").unwrap();
     let report = check_office_bytes(&bytes, OfficeFormat::Docx);

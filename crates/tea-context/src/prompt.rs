@@ -249,10 +249,24 @@ struct Stamp {
     modified: Option<std::time::SystemTime>,
     is_file: bool,
     is_dir: bool,
+    /// Sorted direct child names for directories. Directory mtime has coarse
+    /// kernel granularity on Windows (~15 ms), so a file/dir created right
+    /// after the scan can share the recorded mtime; the child-name list makes
+    /// additions/removals observable regardless of timestamp resolution.
+    children: Option<Vec<String>>,
 }
 
 fn stamp_of(path: &Path) -> Option<Stamp> {
-    std::fs::metadata(path).ok().map(|m| Stamp { len: m.len(), modified: m.modified().ok(), is_file: m.is_file(), is_dir: m.is_dir() })
+    let m = std::fs::metadata(path).ok()?;
+    let is_dir = m.is_dir();
+    let children = if is_dir {
+        let mut names: Vec<String> = std::fs::read_dir(path).ok()?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        Some(names)
+    } else {
+        None
+    };
+    Some(Stamp { len: m.len(), modified: m.modified().ok(), is_file: m.is_file(), is_dir, children })
 }
 
 /// Paths touched while computing a discovery result, with the stamps observed.

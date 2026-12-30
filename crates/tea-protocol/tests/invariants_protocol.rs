@@ -40,16 +40,7 @@ impl Drop for TempDir {
 }
 
 fn ev(seq: u64, kind: &str, data: serde_json::Value) -> Event {
-    Event {
-        v: 1,
-        id: format!("evt_{seq}"),
-        seq,
-        ts: "2026-01-01T00:00:00Z".into(),
-        session_id: "ses_prop".into(),
-        parent_id: None,
-        kind: kind.into(),
-        data,
-    }
+    Event { v: 1, id: format!("evt_{seq}"), seq, ts: "2026-01-01T00:00:00Z".into(), session_id: "ses_prop".into(), parent_id: None, kind: kind.into(), data }
 }
 
 // ---------------------------------------------------------------------------
@@ -97,13 +88,8 @@ fn inv_r_04_replay_any_byte_prefix_yields_contiguous_event_prefix() {
 
 #[test]
 fn inv_r_25_event_log_framing_roundtrips_tricky_content() {
-    let tricky = [
-        "line1\nline2",
-        "cr\r\nlf\rmid",
-        "separators \u{2028} \u{2029} \u{0085}",
-        "emoji 🚀 中文 ط العربية",
-        "quote \" backslash \\ tab \t nul-ish \\u0000",
-    ];
+    let tricky =
+        ["line1\nline2", "cr\r\nlf\rmid", "separators \u{2028} \u{2029} \u{0085}", "emoji 🚀 中文 ط العربية", "quote \" backslash \\ tab \t nul-ish \\u0000"];
     let dir = TempDir::new("framing");
     let path = dir.path().join("events.jsonl");
     {
@@ -160,10 +146,8 @@ fn build_events(ops: &[EvOp]) -> Vec<Event> {
             match op {
                 EvOp::User => ev(seq, "message/user", serde_json::json!({"content": "hi"})),
                 EvOp::AssistantCalls(ids) => {
-                    let blocks: Vec<serde_json::Value> = ids
-                        .iter()
-                        .map(|i| serde_json::json!({"type": "tool_call", "id": format!("c{i}"), "name": "read", "arguments": {}}))
-                        .collect();
+                    let blocks: Vec<serde_json::Value> =
+                        ids.iter().map(|i| serde_json::json!({"type": "tool_call", "id": format!("c{i}"), "name": "read", "arguments": {}})).collect();
                     ev(seq, "message/assistant", serde_json::json!({"blocks": blocks}))
                 }
                 EvOp::ToolCall(i) => ev(seq, "tool/call", serde_json::json!({"call_id": format!("c{i}"), "name": "read", "args": {}})),
@@ -259,14 +243,13 @@ proptest! {
         // Appending one synthetic `unknown` tool/result per orphan (the
         // `mark_orphans_unknown` shape) resolves every orphan.
         let mut repaired = events.clone();
-        let mut seq = repaired.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
-        for id in &got {
+        let base_seq = repaired.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+        for (seq, id) in (base_seq..).zip(got.iter()) {
             repaired.push(ev(seq, "tool/result", serde_json::json!({
                 "call_id": id,
                 "status": "unknown",
                 "preview": tea_protocol::UNKNOWN_RESULT_PREVIEW,
             })));
-            seq += 1;
         }
         prop_assert!(orphan_calls(&repaired).is_empty());
     }
@@ -431,9 +414,8 @@ fn inv_r_32_user_message_with_images_caps_image_count() {
     let png = dir.path().join("tiny.png");
     std::fs::write(&png, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
     let path = png.to_string_lossy().into_owned();
-    let refs: Vec<tea_protocol::ImageRef> = (0..tea_protocol::MAX_IMAGES_PER_PROMPT + 1)
-        .map(|_| tea_protocol::ImageRef::new(path.clone(), "image/png"))
-        .collect();
+    let refs: Vec<tea_protocol::ImageRef> =
+        (0..tea_protocol::MAX_IMAGES_PER_PROMPT + 1).map(|_| tea_protocol::ImageRef::new(path.clone(), "image/png")).collect();
     let msg = tea_protocol::user_message_with_images("look", &refs);
     let images = msg.content.iter().filter(|b| matches!(b, Block::Image { .. })).count();
     assert!(images <= tea_protocol::MAX_IMAGES_PER_PROMPT, "user_message_with_images produced {images} images for {} attachments", refs.len());

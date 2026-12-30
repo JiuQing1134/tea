@@ -562,7 +562,7 @@ fn file_config_strategy() -> impl Strategy<Value = FileConfig> {
                 .into_iter()
                 .enumerate()
                 .map(|(i, command)| HookConfig {
-                    event: if i % 2 == 0 { "pre_tool".into() } else { "turn_end".into() },
+                    event: if i.is_multiple_of(2) { "pre_tool".into() } else { "turn_end".into() },
                     command,
                     timeout_ms: if i == 0 { Some(3000) } else { None },
                     matcher: None,

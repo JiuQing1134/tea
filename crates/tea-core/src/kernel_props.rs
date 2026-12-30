@@ -71,8 +71,9 @@ fn message_strategy() -> impl Strategy<Value = Message> {
 }
 
 /// Independent count of results `repair_dangling_tool_calls` must synthesize:
-/// for each assistant with calls, ids missing from the contiguous run of
-/// result-bearing user messages that immediately follows it.
+/// for each assistant with calls, ids missing from the result-bearing user
+/// message immediately following it (INV-R-42: a result in a later user
+/// message does not answer the call).
 fn missing_results(messages: &[Message]) -> usize {
     let mut total = 0usize;
     let mut i = 0usize;
@@ -94,14 +95,14 @@ fn missing_results(messages: &[Message]) -> usize {
             continue;
         }
         let mut present: HashSet<&str> = HashSet::new();
-        let mut j = i + 1;
-        while j < messages.len() && messages[j].role == Role::User && messages[j].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-            for b in &messages[j].content {
-                if let Block::ToolResult { call_id, .. } = b {
-                    present.insert(call_id.as_str());
+        if let Some(next) = messages.get(i + 1) {
+            if next.role == Role::User && next.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+                for b in &next.content {
+                    if let Block::ToolResult { call_id, .. } = b {
+                        present.insert(call_id.as_str());
+                    }
                 }
             }
-            j += 1;
         }
         total += calls.iter().filter(|id| !present.contains(*id)).count();
         i += 1;
@@ -109,8 +110,8 @@ fn missing_results(messages: &[Message]) -> usize {
     total
 }
 
-/// Every assistant ToolCall is answered by a ToolResult inside the contiguous
-/// run of result-bearing user messages immediately after the assistant message.
+/// Every assistant ToolCall is answered by a ToolResult inside the single
+/// user message immediately after the assistant message (INV-R-42).
 fn first_unanswered(messages: &[Message]) -> Option<String> {
     let is_result_user = |m: &Message| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
     for (i, m) in messages.iter().enumerate() {
@@ -126,14 +127,14 @@ fn first_unanswered(messages: &[Message]) -> Option<String> {
             continue;
         }
         let mut results: HashSet<&str> = HashSet::new();
-        let mut j = i + 1;
-        while j < messages.len() && is_result_user(&messages[j]) {
-            for b in &messages[j].content {
-                if let Block::ToolResult { call_id, .. } = b {
-                    results.insert(call_id.as_str());
+        if let Some(next) = messages.get(i + 1) {
+            if is_result_user(next) {
+                for b in &next.content {
+                    if let Block::ToolResult { call_id, .. } = b {
+                        results.insert(call_id.as_str());
+                    }
                 }
             }
-            j += 1;
         }
         for id in calls {
             if !results.contains(id) {

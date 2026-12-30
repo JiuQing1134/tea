@@ -371,14 +371,24 @@ pub struct LayoutFile {
 /// Normalize a relative path: forward slashes, no leading `./`, no trailing `/`.
 pub fn normalize_rel(path: &str) -> String {
     let mut s = path.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
+    // Trimming and stripping a trailing `/` can expose more of either
+    // ("a /" -> "a ", "// /" -> "//" -> "/"), so iterate to a fixed point to
+    // keep the result canonical and idempotent (INV-R-45).
+    loop {
+        let before = s.len();
+        let before_first = s.bytes().next();
+        let before_last = s.bytes().last();
+        s = s.trim().to_string();
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest.to_string();
+        }
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        if s.len() == before && s.bytes().next() == before_first && s.bytes().last() == before_last {
+            break;
+        }
     }
-    while s.len() > 1 && s.ends_with('/') {
-        s.pop();
-    }
-    // Stripping a trailing `/` can expose trailing whitespace ("a /" -> "a ");
-    // trim again so the result is canonical and normalization is idempotent.
     s.trim().to_string()
 }
 

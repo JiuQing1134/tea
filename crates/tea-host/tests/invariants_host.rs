@@ -11,9 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tea_host::fsops::{
-    list_dir, normalize_rel, read_text, resolve_under, write_text, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES,
-};
+use tea_host::fsops::{list_dir, normalize_rel, read_text, resolve_under, write_text, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES};
 use tea_host::providers::{validate_base_url, ProviderProfile};
 use tea_host::sidecar::{build_rpc_args, RpcStartOptions};
 
@@ -230,8 +228,11 @@ proptest! {
     #![proptest_config(prop_cfg())]
 
     /// INV-B-46: for any non-empty key made of ordinary characters,
-    /// `public_view` never contains the raw key; `key_hint` is either `••••`
-    /// (short keys) or `head3…tail4` (long keys).
+    /// `public_view`'s key material (`key_hint`) never contains the full raw
+    /// key; `key_hint` is either `••••` (short keys) or `head3…tail4` (long
+    /// keys). (Check the serialized hint value, not the whole JSON: generated
+    /// keys like "_" or "key" are substrings of JSON field names such as
+    /// `key_hint` / `has_key` and would otherwise false-positive.)
     #[test]
     fn prop_inv_b46_public_view_never_leaks_key(key in "[A-Za-z0-9_-]{1,64}") {
         let p = ProviderProfile {
@@ -246,9 +247,21 @@ proptest! {
             model: String::new(),
             models: vec![],
         };
-        let json = serde_json::to_string(&p.public_view()).unwrap();
-        prop_assert!(!json.contains(&key), "raw key leaked into public view: {}", json);
-        prop_assert!(json.contains("\"has_key\":true"));
+        let view = p.public_view();
+        let hint = view["key_hint"].as_str().unwrap_or_default().to_string();
+        prop_assert!(!hint.contains(&key), "raw key leaked into key_hint: {} for key {:?}", hint, key);
+        prop_assert_eq!(view["has_key"].as_bool(), Some(true));
+        // The public view is a strict allowlist schema: raw key fields are
+        // never present, and only `key_hint` carries key-derived material.
+        let obj = view.as_object().unwrap();
+        prop_assert!(obj.get("api_key").is_none() && obj.get("key").is_none(), "raw key field in public view: {:?}", obj.keys().collect::<Vec<_>>());
+        for field in obj.keys() {
+            prop_assert!(
+                matches!(field.as_str(), "id" | "name" | "note" | "website" | "kind" | "base_url" | "auth" | "model" | "models" | "has_key" | "key_hint"),
+                "unexpected public-view field {}",
+                field
+            );
+        }
         let chars: Vec<char> = key.chars().collect();
         if chars.len() <= 8 {
             prop_assert_eq!(p.key_hint(), "••••");

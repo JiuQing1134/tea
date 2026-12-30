@@ -301,7 +301,7 @@ proptest! {
         let ws = guard_workspace();
         let script = format!("{}.py", segs.join("/"));
         let cmd = match kind {
-            0 => format!("{interp} /{}", format!("{}.py", segs.join("/"))),
+            0 => format!("{interp} /{script}"),
             1 => format!("{interp} {drive}:{sep}{}.py", segs.join(&sep.to_string())),
             2 => format!("{interp} \\\\server\\share\\{}.py", segs.join("\\")),
             3 => format!("{interp} ../{script}"),

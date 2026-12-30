@@ -189,9 +189,11 @@ fn check_state_against_lines(state: &BoardState, lines: &[serde_json::Value]) {
             let kind = line["kind"].as_str().unwrap();
             assert!(matches!(kind, "task/comment" | "task/updated"), "comment seq {} points at {kind}", c.seq);
             assert_eq!(line["data"]["id"], id.as_str());
-            let carries = line["data"]["comments"].as_array().unwrap().iter().any(|x| {
-                x["seq"].as_u64() == Some(c.seq) && x["text"] == c.text.as_str() && x["actor"] == c.actor.as_str()
-            });
+            let carries = line["data"]["comments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["seq"].as_u64() == Some(c.seq) && x["text"] == c.text.as_str() && x["actor"] == c.actor.as_str());
             assert!(carries, "comment {c:?} is carried by line seq {}: {line}", c.seq);
         }
     }

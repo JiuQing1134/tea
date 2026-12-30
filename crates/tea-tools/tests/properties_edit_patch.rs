@@ -366,8 +366,11 @@ proptest! {
         if case.raw.contains('\n') && case.raw.matches('\n').count() == case.raw.matches("\r\n").count() {
             prop_assert_eq!(out.matches('\n').count(), out.matches("\r\n").count(), "CRLF file gained bare LF: {:?}", out);
         }
-        // Missing trailing newline is preserved.
-        prop_assert_eq!(out.ends_with('\n'), case.raw.ends_with('\n'), "trailing newline changed: raw={:?} out={:?}", case.raw, out);
+        // Missing trailing newline is preserved. Removing every line yields
+        // the empty file, which has no trailing newline by definition.
+        if !out.is_empty() {
+            prop_assert_eq!(out.ends_with('\n'), case.raw.ends_with('\n'), "trailing newline changed: raw={:?} out={:?}", case.raw, out);
+        }
     }
 }
 
@@ -504,7 +507,7 @@ proptest! {
                     PatchOpSpec::Add { path, .. } | PatchOpSpec::Delete { path } | PatchOpSpec::Update { path, .. } => path.as_str(),
                 });
             }
-            let mixed: String = lf_text.lines().enumerate().map(|(i, l)| if i % 2 == 0 { format!("{l}\n") } else { format!("{l}\r\n") }).collect();
+            let mixed: String = lf_text.lines().enumerate().map(|(i, l)| if i.is_multiple_of(2) { format!("{l}\n") } else { format!("{l}\r\n") }).collect();
             prop_assert_eq!(parse_patch(&mixed), parsed_lf, "mixed-EOL patch text must parse identically");
         } else {
             // If our random paths collided, both forms must still fail the same way.

@@ -111,6 +111,7 @@ proptest! {
         patch_word in one_word(),
         inside_name in prop::sample::select(vec!["inside.txt", "sub dir/inside.txt", "src/inside.rs"]),
     ) {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = TempDir::new("contain");
         let ws = base.path.join("ws");
         let outside = base.path.join("outside");
@@ -298,6 +299,7 @@ proptest! {
 
     #[test]
     fn prop_bug_032_write_and_patch_refuse_symlink_traversal(kind in 0usize..6, payload in one_word()) {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = TempDir::new("symlink");
         let ws = base.path.join("ws");
         let outside = base.path.join("outside");
@@ -412,6 +414,7 @@ proptest! {
 
     #[test]
     fn prop_bug_066_multi_lock_is_canonical_sorted_and_deduped(specs in target_spec()) {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new("multilock");
         let targets: Vec<PathBuf> = specs.iter().map(PathBuf::from).collect();
         let mut expected_keys: Vec<PathBuf> = targets.iter().map(|t| normalize_lock_target(&dir.path, t)).collect();
@@ -460,6 +463,7 @@ proptest! {
 
     #[test]
     fn prop_bug_066_failed_multi_lock_releases_earlier_guards_and_never_deadlocks(specs in target_spec(), deadlock_trials in 1usize..=3) {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new("multilock2");
         let targets: Vec<PathBuf> = specs.iter().map(PathBuf::from).collect();
         // Pick the last distinct normalized target as the held one so at least one
@@ -553,6 +557,7 @@ proptest! {
 
     #[test]
     fn prop_bug_130_lowbox_helper_args_pass_explicit_tmp_and_hex_roundtrip(ws in workspace_strategy(), cmdline in cmdline_strategy()) {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ws_path = Path::new(&ws);
         let tmp = lowbox_tmp_dir(ws_path);
         let tmp_s = tmp.to_string_lossy().into_owned();
@@ -645,6 +650,7 @@ fn prop_bug_130_lowbox_tmp_derivation_ignores_changed_temp_env() {
 #[cfg(windows)]
 #[test]
 fn prop_bug_130_lowbox_helper_uses_passed_tmp_even_when_env_temp_differs() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let probe = std::process::Command::new("icacls").arg(".").output();
     match probe {
         Ok(o) if o.status.success() && !o.stdout.is_empty() => {}

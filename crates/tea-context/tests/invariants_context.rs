@@ -16,15 +16,17 @@ enum Step {
     AssistantText,
     /// Assistant message with 1-3 tool calls followed by the single user
     /// message carrying all matching results (kernel history shape).
-    ToolStep { ids: Vec<u8>, error_idx: Option<u8> },
+    ToolCalls {
+        ids: Vec<u8>,
+        error_idx: Option<u8>,
+    },
 }
 
 fn step_strategy() -> impl Strategy<Value = Step> {
     prop_oneof![
         Just(Step::UserText),
         Just(Step::AssistantText),
-        (prop::collection::vec(0u8..6, 1..4), prop::option::of(0u8..6))
-            .prop_map(|(ids, error_idx)| Step::ToolStep { ids, error_idx }),
+        (prop::collection::vec(0u8..6, 1..4), prop::option::of(0u8..6)).prop_map(|(ids, error_idx)| Step::ToolCalls { ids, error_idx }),
     ]
 }
 
@@ -40,10 +42,14 @@ fn build_history(system: bool, steps: &[Step]) -> Vec<Message> {
         match step {
             Step::UserText => msgs.push(Message::user(format!("follow-up {si}"))),
             Step::AssistantText => msgs.push(Message::assistant(vec![Block::text(format!("working on step {si}"))])),
-            Step::ToolStep { ids, error_idx } => {
+            Step::ToolCalls { ids, error_idx } => {
                 let mut blocks: Vec<Block> = vec![Block::text(format!("running tools {si}"))];
                 for id in ids {
-                    blocks.push(Block::ToolCall { id: format!("c{si}_{id}"), name: "shell".into(), arguments: serde_json::json!({"command": format!("echo {id}")}) });
+                    blocks.push(Block::ToolCall {
+                        id: format!("c{si}_{id}"),
+                        name: "shell".into(),
+                        arguments: serde_json::json!({"command": format!("echo {id}")}),
+                    });
                 }
                 msgs.push(Message { role: Role::Assistant, content: blocks, usage: None });
                 let mut results: Vec<Block> = Vec::new();
@@ -56,11 +62,7 @@ fn build_history(system: bool, steps: &[Step]) -> Vec<Message> {
                         preview: format!("output for {id}"),
                         ..ToolResult::ok(format!("c{si}_{id}"), "")
                     };
-                    results.push(Block::ToolResult {
-                        call_id: tr.call_id.clone(),
-                        content: vec![Block::text(tr.content_text("shell"))],
-                        is_error,
-                    });
+                    results.push(Block::ToolResult { call_id: tr.call_id.clone(), content: vec![Block::text(tr.content_text("shell"))], is_error });
                 }
                 msgs.push(Message::user_blocks(results));
             }
@@ -204,12 +206,7 @@ proptest! {
 
 #[test]
 fn inv_r_43_compact_with_zero_keep_recent_does_not_panic() {
-    let msgs = vec![
-        Message::system("sys"),
-        Message::user("fix the build"),
-        Message::user("follow-up"),
-        Message::assistant(vec![Block::text("ok")]),
-    ];
+    let msgs = vec![Message::system("sys"), Message::user("fix the build"), Message::user("follow-up"), Message::assistant(vec![Block::text("ok")])];
     let r = compact(&msgs, 0);
     assert!(r.changed);
     assert_eq!(r.dropped_messages, 2, "all messages after the task message are folded");

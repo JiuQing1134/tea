@@ -41,7 +41,15 @@ impl Drop for TempDir {
 const PEERS: [&str; 3] = ["alice", "bob", "carol"];
 
 fn peer_state(peer: &str) -> PeerState {
-    PeerState { peer: peer.into(), provider: "claude".into(), name: format!("Peer {peer}"), status: PeerStatus::Working, updated_ms: 1000, last_seen_ms: 1000, ..Default::default() }
+    PeerState {
+        peer: peer.into(),
+        provider: "claude".into(),
+        name: format!("Peer {peer}"),
+        status: PeerStatus::Working,
+        updated_ms: 1000,
+        last_seen_ms: 1000,
+        ..Default::default()
+    }
 }
 
 fn message(from: &str, to: &str, text: &str) -> BusMessage {
@@ -160,14 +168,7 @@ fn scratch_bus(tag: &str, bytes: &[u8]) -> (TempDir, PathBuf) {
 fn inv_r_25_crash_at_every_byte_offset_keeps_committed_prefix_and_next_write_repairs() {
     let dir = TempDir::new("crash");
     let bus = Bus::open(dir.path().join("bus")).unwrap();
-    for op in [
-        Op::Publish(0),
-        Op::Transcript(0, 1),
-        Op::Send(0, 1, 2),
-        Op::Handoff(1, 2),
-        Op::MarkRead(0, 2),
-        Op::Transcript(1, 3),
-    ] {
+    for op in [Op::Publish(0), Op::Transcript(0, 1), Op::Send(0, 1, 2), Op::Handoff(1, 2), Op::MarkRead(0, 2), Op::Transcript(1, 3)] {
         apply_op(&bus, &op);
     }
     let log = bus.dir().join("bus.jsonl");

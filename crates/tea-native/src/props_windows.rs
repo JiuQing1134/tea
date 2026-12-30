@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::app::{ActivityTab, BranchDraft, CloseConfirm, CloseIntent, Dialog, ItemDraft, NativeApp, PromptDraft, SessionMenu};
 use crate::state::ApprovalRequest;
-use crate::ui::overlays::{main_window_layer_id, raise_window, window_layer_id};
+use crate::ui::overlays::{main_window_layer_id, raise_window, window_layer_id, window_order};
 
 fn prop_cfg() -> ProptestConfig {
     ProptestConfig { cases: 6, max_shrink_iters: 256, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
@@ -224,8 +224,13 @@ fn prop_bug_106_drawn_window_area_ids_match_window_layer_ids() {
             .unwrap_or_else(|| panic!("window `{id}` rect was not recorded (have {:?})", h.app.window_rects.keys().collect::<Vec<_>>()));
         assert!(rect.width() > 20.0 && rect.height() > 20.0, "{id}: window rect too small: {rect:?}");
         let layer = window_layer_id(id);
-        assert_eq!(layer.order, Order::Middle, "{id}: floating windows live in Order::Middle");
-        assert_ne!(layer.id, main_window_layer_id().id, "{id}: must not share the main window's layer");
+        // T8: blocking confirmations live in the top-most Order::Foreground stack;
+        // every other floating window stays in the reorderable Order::Middle stack.
+        assert_eq!(layer.order, window_order(id), "{id}: layer order must match window_order");
+        assert_eq!(layer.order, expected_order(id), "{id}: blocking confirmations are Foreground, other windows Middle");
+        if layer.order == Order::Middle {
+            assert_ne!(layer.id, main_window_layer_id().id, "{id}: must not share the main window's layer");
+        }
         assert_eq!(h.ctx.layer_id_at(rect.center()), Some(layer), "{id}: layer at window centre {rect:?}");
     }
 }
@@ -254,10 +259,26 @@ fn window_ids() -> Vec<&'static str> {
     ]
 }
 
+
+/// T8 explicit overlay stack: these blocking confirmations/modal prompts sit in the
+/// top-most `Order::Foreground` stack; everything else is a reorderable `Order::Middle`
+/// window next to the main surface.
+fn expected_order(id: &str) -> Order {
+    if matches!(id, "approval" | "question" | "consent" | "delete-session-confirm" | "close-confirm") {
+        Order::Foreground
+    } else {
+        Order::Middle
+    }
+}
+
 proptest! {
     #![proptest_config(prop_cfg())]
 
-    /// BUG-085: the layer table is a total order with consistent ids: every floating
+    /// BUG-085: T8 explicit overlay stack — non-blocking floating windows and the main
+    /// surface live in Order::Middle, blocking prompts/confirmations in Order::Foreground
+    /// (above menus/palette), toasts in Order::Tooltip; dialog-* windows share the single
+    /// tea-dialog area; the approval card / backdrop have distinct Foreground layers.
+    /// (Old pre-T8 contract: every window in Middle.) is a total order with consistent ids: every floating
     /// window and the main surface live in Order::Middle; menu/dropdown layers are
     /// Foreground (above Middle); toasts are Tooltip (above Foreground); dialog-* windows
     /// share the single tea-dialog area; the approval card / backdrop have distinct
@@ -270,8 +291,8 @@ proptest! {
         let b = ids[idx2 % ids.len()];
         let la = window_layer_id(a);
         let lb = window_layer_id(b);
-        assert_eq!(la.order, Order::Middle, "{a}");
-        assert_eq!(lb.order, Order::Middle, "{b}");
+        assert_eq!(la.order, expected_order(a), "{a}");
+        assert_eq!(lb.order, expected_order(b), "{b}");
         assert_eq!(main_window_layer_id(), egui::LayerId::new(Order::Middle, egui::Id::new("main-window")));
         assert_eq!(main_window_layer_id().order, Order::Middle);
         if a == b {
@@ -303,22 +324,22 @@ fn prop_bug_085_floating_windows_raise_and_approval_stays_on_top() {
             let tmp = TempDir::new("zorder");
             let mut h = Headless::new(&tmp);
             h.app.floating_positions.insert("catalog-detail".into(), pos2(120.0, 80.0));
-            h.app.floating_positions.insert("delete-session-confirm".into(), pos2(620.0, 120.0));
+            h.app.floating_positions.insert("item".into(), pos2(620.0, 120.0));
             let item = serde_json::json!({"name": "demo"});
             h.step_extra(vec![], 0.0, |ctx, app| app.open_catalog_detail(ctx, item, true));
-            h.app.delete_session_confirm = Some("ses_x".into());
+            h.app.item_modal = Some(ItemDraft { editing_id: None, title: "t".into(), goal: String::new(), brief: String::new(), project: String::new() });
             h.step(vec![]);
             h.step(vec![]);
             let c = h.app.window_rects.get("catalog-detail").copied().expect("catalog rect");
-            let d = h.app.window_rects.get("delete-session-confirm").copied().expect("delete rect");
+            let d = h.app.window_rects.get("item").copied().expect("item rect");
             let inter = c.intersect(d);
-            assert!(inter.width() > 10.0 && inter.height() > 10.0, "windows must overlap: catalog {c:?}, delete {d:?}");
+            assert!(inter.width() > 10.0 && inter.height() > 10.0, "windows must overlap: catalog {c:?}, item {d:?}");
             let common = inter.center();
             let unique_d = pos2(d.center().x.max(c.right() + 15.0).min(d.right() - 8.0), d.center().y);
-            assert!(d.contains(unique_d) && !c.contains(unique_d), "unique delete point {unique_d:?} inside {d:?} outside {c:?}");
+            assert!(d.contains(unique_d) && !c.contains(unique_d), "unique item point {unique_d:?} inside {d:?} outside {c:?}");
 
-            let first = if reverse { "delete-session-confirm" } else { "catalog-detail" };
-            let second = if reverse { "catalog-detail" } else { "delete-session-confirm" };
+            let first = if reverse { "item" } else { "catalog-detail" };
+            let second = if reverse { "catalog-detail" } else { "item" };
             // Entry-point raise: the target comes to the front at the windows' overlap.
             h.step_extra(vec![], 0.0, |ctx, _| raise_window(ctx, first));
             h.step(vec![]);
@@ -336,11 +357,11 @@ fn prop_bug_085_floating_windows_raise_and_approval_stays_on_top() {
                 h.step(vec![]);
                 assert_eq!(
                     h.ctx.layer_id_at(common),
-                    Some(window_layer_id("delete-session-confirm")),
+                    Some(window_layer_id("item")),
                     "egui Middle areas raise the clicked floating window above the others"
                 );
             }
-            let top_floater = if click_to_raise { "delete-session-confirm" } else { second };
+            let top_floater = if click_to_raise { "item" } else { second };
 
             // Approval is fail-closed: its backdrop + card sit on top of every Middle window.
             h.app.state.pending_approvals.push(approval_req());
@@ -348,12 +369,12 @@ fn prop_bug_085_floating_windows_raise_and_approval_stays_on_top() {
             h.step(vec![]);
             let approval_rect = h.app.window_rects.get("approval").copied().expect("approval card rect recorded");
             assert_eq!(h.ctx.layer_id_at(approval_rect.center()), Some(window_layer_id("approval")), "approval card above its backdrop");
-            let backdrop = egui::LayerId::new(Order::Middle, egui::Id::new("approval-backdrop"));
+            let backdrop = egui::LayerId::new(Order::Foreground, egui::Id::new("approval-backdrop"));
             assert_eq!(h.ctx.layer_id_at(pos2(3.0, 797.0)), Some(backdrop), "approval backdrop covers the screen corner above main/floaters");
             assert_eq!(h.ctx.layer_id_at(pos2(640.0, 60.0)), Some(backdrop), "approval backdrop covers the upper main area");
             let at_common = h.ctx.layer_id_at(common);
             assert_ne!(at_common, Some(window_layer_id("catalog-detail")), "no floater draws above the approval gate");
-            assert_ne!(at_common, Some(window_layer_id("delete-session-confirm")));
+            assert_ne!(at_common, Some(window_layer_id("item")));
             assert_ne!(at_common, Some(main_window_layer_id()), "main window is below the approval gate");
             assert!(at_common == Some(window_layer_id("approval")) || at_common == Some(backdrop), "overlap lies on approval/backdrop, got {at_common:?}");
 

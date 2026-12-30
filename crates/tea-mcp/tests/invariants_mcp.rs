@@ -2,8 +2,8 @@
 //! helpers. No proptest-regressions files persisted.
 
 use proptest::prelude::*;
-use tea_mcp::oauth::{base64url, pkce_challenge};
 use tea_mcp::full_tool_name;
+use tea_mcp::oauth::{base64url, pkce_challenge};
 
 fn prop_cfg() -> ProptestConfig {
     ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }

@@ -200,16 +200,7 @@ fn reference_check(engine: &PolicyEngine, action: &str, resource: &str) -> (Effe
 
 fn rule_strategy() -> impl Strategy<Value = Rule> {
     (
-        prop_oneof![
-            Just("fs.write"),
-            Just("fs.read"),
-            Just("shell.exec"),
-            Just("*"),
-            Just("fs.*"),
-            Just("tool.*"),
-            Just("shell*"),
-            Just("other"),
-        ],
+        prop_oneof![Just("fs.write"), Just("fs.read"), Just("shell.exec"), Just("*"), Just("fs.*"), Just("tool.*"), Just("shell*"), Just("other"),],
         prop_oneof![Just("a"), Just("b"), Just("a*"), Just("*"), Just("*b"), Just("a/b"), Just("?b"), Just("x*")],
         prop_oneof![Just(Effect::Allow), Just(Effect::Ask), Just(Effect::Deny)],
         prop_oneof![Just(Scope::Managed), Just(Scope::Project), Just(Scope::User), Just(Scope::Session), Just(Scope::Agent)],
@@ -220,15 +211,7 @@ fn rule_strategy() -> impl Strategy<Value = Rule> {
 
 fn request_strategy() -> impl Strategy<Value = (String, String)> {
     (
-        prop_oneof![
-            Just("fs.write"),
-            Just("fs.read"),
-            Just("shell.exec"),
-            Just("fs.delete"),
-            Just("tool.read"),
-            Just("other"),
-            Just("shell"),
-        ],
+        prop_oneof![Just("fs.write"), Just("fs.read"), Just("shell.exec"), Just("fs.delete"), Just("tool.read"), Just("other"), Just("shell"),],
         prop_oneof![Just("a"), Just("b"), Just("ab"), Just("a/b"), Just("xb"), Just("abc"), Just("a/bc"), Just(""), Just("aa")],
     )
         .prop_map(|(a, r)| (a.to_string(), r.to_string()))

@@ -168,14 +168,16 @@ fn unbalanced_pair(msgs: &[Message]) -> Option<String> {
             continue;
         }
         let mut results: HashSet<&str> = HashSet::new();
-        let mut j = i + 1;
-        while j < msgs.len() && is_result_user(&msgs[j]) {
-            for b in &msgs[j].content {
-                if let Block::ToolResult { call_id, .. } = b {
-                    results.insert(call_id.as_str());
+        // INV-R-42: only the message immediately following the assistant
+        // message may answer its tool calls.
+        if let Some(next) = msgs.get(i + 1) {
+            if is_result_user(next) {
+                for b in &next.content {
+                    if let Block::ToolResult { call_id, .. } = b {
+                        results.insert(call_id.as_str());
+                    }
                 }
             }
-            j += 1;
         }
         if results.is_empty() {
             return Some(format!("assistant #{i} tool calls {calls:?} without following tool results"));
@@ -194,8 +196,8 @@ fn count_tool_results(msgs: &[Message]) -> usize {
 }
 
 /// Reference count of results `normalize_tool_results` must synthesize: for
-/// each assistant message with calls, the call ids missing from the run of
-/// immediately following result-bearing user messages.
+/// each assistant message with calls, the call ids missing from the single
+/// result-bearing user message immediately following it (INV-R-42).
 fn expected_synthesized(msgs: &[Message]) -> usize {
     let mut total = 0usize;
     let mut i = 0usize;
@@ -217,14 +219,14 @@ fn expected_synthesized(msgs: &[Message]) -> usize {
             continue;
         }
         let mut present: HashSet<&str> = HashSet::new();
-        let mut j = i + 1;
-        while j < msgs.len() && msgs[j].role == Role::User && msgs[j].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-            for b in &msgs[j].content {
-                if let Block::ToolResult { call_id, .. } = b {
-                    present.insert(call_id.as_str());
+        if let Some(next) = msgs.get(i + 1) {
+            if next.role == Role::User && next.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+                for b in &next.content {
+                    if let Block::ToolResult { call_id, .. } = b {
+                        present.insert(call_id.as_str());
+                    }
                 }
             }
-            j += 1;
         }
         total += calls.iter().filter(|id| !present.contains(*id)).count();
         i += 1;
@@ -330,7 +332,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => text().prop_map(Step::User),
         1 => text().prop_map(Step::AssistantText),
         4 => (prop::collection::vec(pool_id(), 1..4), any::<bool>()).prop_map(|(ids, ok)| {
-            let ok: Vec<bool> = ids.iter().enumerate().map(|(i, _)| if i == 0 { ok } else { i % 2 == 0 }).collect();
+            let ok: Vec<bool> = ids.iter().enumerate().map(|(i, _)| if i == 0 { ok } else { i.is_multiple_of(2) }).collect();
             Step::ToolRound { ids, ok }
         }),
     ]
@@ -564,7 +566,7 @@ proptest! {
             text.push_str(&serde_json::to_string(ev).unwrap());
             text.push('\n');
         }
-        if garbage_seed % 3 == 0 {
+        if garbage_seed.is_multiple_of(3) {
             text.push_str(garbage[0]);
             text.push('\n');
         }
