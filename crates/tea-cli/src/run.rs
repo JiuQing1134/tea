@@ -3519,3 +3519,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+#[path = "run_props.rs"]
+mod props;

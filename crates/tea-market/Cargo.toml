@@ -11,3 +11,6 @@ tea-workspace = { path = "../tea-workspace" }
 tea-runner = { path = "../tea-runner" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

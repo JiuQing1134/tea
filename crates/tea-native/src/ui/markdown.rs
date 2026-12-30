@@ -1169,3 +1169,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
+
+#[cfg(test)]
+#[path = "props_markdown.rs"]
+mod props;

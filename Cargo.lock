@@ -216,7 +216,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -227,7 +227,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -261,7 +261,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -1048,6 +1048,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "core_maths"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1568,7 +1574,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3967,6 +3973,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chacha20",
+ "core_detect",
+ "num-traits",
+ "rand",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4018,6 +4040,15 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
+dependencies = [
+ "rand_core",
+]
 
 [[package]]
 name = "ratatui"
@@ -4245,7 +4276,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4717,6 +4748,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 name = "tea-agents"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "tea-bus",
@@ -4731,6 +4763,7 @@ name = "tea-bus"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "proptest",
  "serde",
  "serde_json",
  "tea-config",
@@ -4757,6 +4790,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures-util",
+ "proptest",
  "ratatui",
  "serde",
  "serde_json",
@@ -4789,6 +4823,7 @@ dependencies = [
 name = "tea-config"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "toml",
@@ -4798,6 +4833,7 @@ dependencies = [
 name = "tea-context"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "tea-config",
@@ -4810,6 +4846,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "proptest",
  "serde",
  "serde_json",
  "tea-bus",
@@ -4832,6 +4869,7 @@ name = "tea-cua"
 version = "0.1.0"
 dependencies = [
  "image",
+ "proptest",
  "serde",
  "serde_json",
  "windows",
@@ -4841,6 +4879,7 @@ dependencies = [
 name = "tea-dap"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde_json",
  "tokio",
 ]
@@ -4851,6 +4890,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
+ "proptest",
  "serde",
  "serde_json",
  "tea-context",
@@ -4868,6 +4908,7 @@ dependencies = [
 name = "tea-host"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "tea-config",
@@ -4878,6 +4919,7 @@ dependencies = [
 name = "tea-layout"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
@@ -4891,6 +4933,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -4906,6 +4949,7 @@ name = "tea-lsp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "proptest",
  "serde",
  "serde_json",
  "tea-core",
@@ -4921,6 +4965,7 @@ dependencies = [
 name = "tea-market"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "tea-config",
@@ -4934,6 +4979,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -4957,6 +5003,7 @@ dependencies = [
  "clipboard-win",
  "eframe",
  "image",
+ "proptest",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4982,6 +5029,7 @@ dependencies = [
 name = "tea-office"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "quick-xml",
  "serde",
  "serde_json",
@@ -4995,6 +5043,7 @@ dependencies = [
  "async-trait",
  "fs2",
  "futures-util",
+ "proptest",
  "serde",
  "serde_json",
  "tea-core",
@@ -5014,6 +5063,7 @@ dependencies = [
 name = "tea-policy"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
 ]
 
@@ -5023,6 +5073,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "fs2",
+ "proptest",
  "serde",
  "serde_json",
  "time",
@@ -5035,6 +5086,7 @@ version = "0.1.0"
 dependencies = [
  "boa_engine",
  "oxc",
+ "proptest",
  "serde_json",
  "tea-protocol",
  "tokio",
@@ -5047,6 +5099,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "proptest",
  "serde",
  "serde_json",
  "tea-config",
@@ -5070,6 +5123,7 @@ dependencies = [
 name = "tea-runner"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
 ]
 
@@ -5077,6 +5131,7 @@ dependencies = [
 name = "tea-search"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "tea-config",
@@ -5088,6 +5143,7 @@ dependencies = [
 name = "tea-session"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "tea-protocol",
@@ -5098,6 +5154,7 @@ name = "tea-team"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "proptest",
  "serde",
  "serde_json",
  "tea-config",
@@ -5111,6 +5168,7 @@ dependencies = [
  "async-trait",
  "fs2",
  "landlock",
+ "proptest",
  "regex",
  "reqwest",
  "serde",
@@ -5151,6 +5209,7 @@ dependencies = [
  "ignore",
  "memchr",
  "notify",
+ "proptest",
  "regex",
  "reqwest",
  "serde",
@@ -5176,6 +5235,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "image",
+ "proptest",
  "serde_json",
  "sha2",
 ]
@@ -5190,7 +5250,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5663,6 +5723,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicode-id-start"
@@ -6159,7 +6225,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

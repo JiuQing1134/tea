@@ -751,3 +751,7 @@ mod tests {
         assert!(elapsed.as_secs_f64() < 5.0, "pathological pattern took {elapsed:?} for 100 calls");
     }
 }
+
+#[cfg(test)]
+#[path = "glob_props.rs"]
+mod props;

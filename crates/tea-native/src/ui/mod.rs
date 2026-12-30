@@ -3169,3 +3169,7 @@ mod truncate_width_tests {
         assert!(checked >= 80, "checked {checked} truncation cases");
     }
 }
+
+#[cfg(test)]
+#[path = "props_ui.rs"]
+mod props;

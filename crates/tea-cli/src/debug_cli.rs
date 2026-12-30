@@ -217,3 +217,7 @@ mod tests {
         assert!(parse_breakpoint("a.py:3,hit=", base).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "debug_cli_props.rs"]
+mod props;

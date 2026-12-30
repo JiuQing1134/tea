@@ -1900,3 +1900,7 @@ mod tests {
         println!("shell-output 8KB input: median={:.4} ms", t.elapsed().as_secs_f64() * 1e3 / f64::from(reps));
     }
 }
+
+#[cfg(test)]
+#[path = "shell_props.rs"]
+mod props;

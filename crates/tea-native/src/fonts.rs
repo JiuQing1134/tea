@@ -247,3 +247,7 @@ pub fn install(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
+
+#[cfg(test)]
+#[path = "props_fonts.rs"]
+mod props;

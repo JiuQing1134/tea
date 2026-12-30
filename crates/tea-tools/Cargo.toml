@@ -38,3 +38,6 @@ landlock = "0.4"
 name = "glob"
 path = "benches/glob.rs"
 harness = false
+
+[dev-dependencies]
+proptest.workspace = true

@@ -11,3 +11,6 @@ serde_json.workspace = true
 fs2.workspace = true
 time.workspace = true
 tea-config = { path = "../tea-config" }
+
+[dev-dependencies]
+proptest.workspace = true

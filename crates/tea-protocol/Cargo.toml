@@ -16,3 +16,6 @@ fs2.workspace = true
 name = "redact"
 path = "benches/redact.rs"
 harness = false
+
+[dev-dependencies]
+proptest.workspace = true

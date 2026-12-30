@@ -633,3 +633,7 @@ mod tests {
         assert!(s.ends_with(&t));
     }
 }
+
+#[cfg(test)]
+#[path = "props_xtask.rs"]
+mod props_xtask;

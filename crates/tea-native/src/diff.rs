@@ -757,3 +757,7 @@ mod tests {
         assert_eq!(side_stats(&[changed(1, "a", 1, "b")]), (1, 1));
     }
 }
+
+#[cfg(test)]
+#[path = "props_diff.rs"]
+mod props;

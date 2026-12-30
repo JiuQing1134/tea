@@ -438,3 +438,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "hooks_props.rs"]
+mod props;

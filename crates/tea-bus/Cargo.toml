@@ -12,3 +12,6 @@ fs2.workspace = true
 time.workspace = true
 tea-config = { path = "../tea-config" }
 tea-team = { path = "../tea-team" }
+
+[dev-dependencies]
+proptest.workspace = true

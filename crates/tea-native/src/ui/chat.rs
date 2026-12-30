@@ -4762,3 +4762,7 @@ mod tests {
         assert!(h3 > h1 + 100.0, "in-place preview mutation (same id/seq) re-renders with the new content: {h1} -> {h3}");
     }
 }
+
+#[cfg(test)]
+#[path = "props_chat.rs"]
+mod props;

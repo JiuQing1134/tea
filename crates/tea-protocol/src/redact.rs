@@ -2099,3 +2099,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "redact_props.rs"]
+mod props;
