@@ -6251,6 +6251,7 @@ impl NativeApp {
                 "remove" => tea_workspace::plugins::remove(&root, &cfg, &name).map(|_| json!({})),
                 "enable" => tea_workspace::plugins::set_enabled(&cfg, &name, true).map(|_| json!({})),
                 "disable" => tea_workspace::plugins::set_enabled(&cfg, &name, false).map(|_| json!({})),
+                "build" => tea_workspace::plugins::build_audit_plugin_binary(&cfg).map(|p| json!({"built": p.display().to_string()})),
                 _ => tea_workspace::plugins::install(&root, &cfg, Some(&name), None, None).map(|_| json!({})),
             };
             CliResult::PluginsChanged(res.map_err(|e| e.to_string()))

@@ -14,7 +14,6 @@ tea-runner = { path = "../tea-runner" }
 tea-office = { path = "../tea-office" }
 tea-dap = { path = "../tea-dap" }
 tea-cua = { path = "../tea-cua" }
-tea-audit = { path = "../tea-audit" }
 tea-market = { path = "../tea-market" }
 tea-workspace = { path = "../tea-workspace" }
 tokio.workspace = true

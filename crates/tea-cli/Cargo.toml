@@ -28,7 +28,6 @@ tea-dap = { path = "../tea-dap" }
 tea-agents = { path = "../tea-agents" }
 tea-team = { path = "../tea-team" }
 tea-bus = { path = "../tea-bus" }
-tea-audit = { path = "../tea-audit" }
 tea-cua = { path = "../tea-cua" }
 tokio.workspace = true
 tokio-util.workspace = true

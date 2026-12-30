@@ -77,12 +77,14 @@ fn repositories_entry(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, sco
 
 /// Opt-in security audit plugin (`tea-audit`) card on Settings → Plugins.
 ///
-/// The audit gates (`plugin_market` install/enable, `skill` first-use, CLI
-/// install gates) are dormant unless the plugin is installed **and** enabled.
-/// This card is the explicit opt-in surface: "Install audit plugin" downloads
-/// `plugins/tea-audit` from the Tea GitHub repository on demand (never bundled,
-/// never installed by default); "Enable audit" / "Disable audit" toggles the
-/// gate; the risk warning is always visible beside those controls.
+/// The audit engine is not compiled into Tea: the gates (`plugin_market`
+/// install/enable, `skill` first-use, CLI install gates, `te audit ...`) are
+/// dormant unless the plugin is installed, its engine binary was compiled and
+/// it is enabled. This card is the explicit opt-in surface: "Install audit
+/// plugin" downloads `plugins/tea-audit` from the Tea GitHub repository on
+/// demand and compiles its standalone Rust engine with cargo; "Enable audit" /
+/// "Disable audit" toggles the gate; the risk warning is always visible beside
+/// those controls.
 fn audit_plugin_card(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     let status = tea_workspace::plugins::audit_plugin_status(&tea_workspace::config_dir());
@@ -97,7 +99,8 @@ fn audit_plugin_card(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(egui::Label::new(RichText::new(t("Security audit plugin")).size(12.5).color(pal.text).strong()).selectable(false));
-                    let (label, fg, bg) = if status.enabled {
+                    let active = status.enabled && status.ready;
+                    let (label, fg, bg) = if active {
                         (t("Enabled"), pal.success, pal.success_soft)
                     } else if status.installed {
                         (t("Installed · disabled"), pal.warning, pal.warning_soft)
@@ -110,6 +113,14 @@ fn audit_plugin_card(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 ui.add(
                     egui::Label::new(
                         RichText::new(t("Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit)."))
+                            .size(11.0)
+                            .color(pal.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t("Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required)."))
                             .size(11.0)
                             .color(pal.muted),
                     )
@@ -145,12 +156,22 @@ fn audit_plugin_card(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 let busy = app.plugins.loading;
                 ui.horizontal_wrapped(|ui| {
                     if status.installed {
-                        let verb = if status.enabled { "disable" } else { "enable" };
-                        let label = t(if status.enabled { "Disable audit" } else { "Enable audit" });
-                        let resp = crate::ui::text_button(ui, pal, &label, if status.enabled { Btn::Ghost } else { Btn::Soft }, !busy);
-                        app.audit_plugin_rects.insert(verb.to_string(), resp.rect);
-                        if resp.clicked() {
-                            app.plugin_action(verb, &status.name, ctx);
+                        if status.ready {
+                            let verb = if status.enabled { "disable" } else { "enable" };
+                            let label = t(if status.enabled { "Disable audit" } else { "Enable audit" });
+                            let resp = crate::ui::text_button(ui, pal, &label, if status.enabled { Btn::Ghost } else { Btn::Soft }, !busy);
+                            app.audit_plugin_rects.insert(verb.to_string(), resp.rect);
+                            if resp.clicked() {
+                                app.plugin_action(verb, &status.name, ctx);
+                            }
+                        } else {
+                            // Source installed (e.g. from a plugin repository) but the
+                            // engine binary was never compiled: offer an explicit build.
+                            let build = crate::ui::text_button(ui, pal, &t("Build audit plugin"), Btn::Soft, !busy);
+                            app.audit_plugin_rects.insert("build".to_string(), build.rect);
+                            if build.clicked() {
+                                app.plugin_action("build", &status.name, ctx);
+                            }
                         }
                         let rm = crate::ui::text_button(ui, pal, &t("Remove audit plugin"), Btn::DangerGhost, !busy);
                         app.audit_plugin_rects.insert("remove".to_string(), rm.rect);

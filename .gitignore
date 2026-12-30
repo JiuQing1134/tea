@@ -12,3 +12,7 @@
 Thumbs.db
 .DS_Store
 *.swp
+
+# Standalone audit plugin build outputs (compiled on install)
+/plugins/tea-audit/target/
+/plugins/tea-audit/bin/

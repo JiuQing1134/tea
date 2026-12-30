@@ -4727,17 +4727,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tea-audit"
-version = "0.1.0"
-dependencies = [
- "fs2",
- "serde",
- "serde_json",
- "sha2",
- "time",
-]
-
-[[package]]
 name = "tea-bus"
 version = "0.1.0"
 dependencies = [
@@ -4761,7 +4750,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tea-agents",
- "tea-audit",
  "tea-bus",
  "tea-config",
  "tea-core",
@@ -5113,7 +5101,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tea-audit",
  "tea-bus",
  "tea-config",
  "tea-context",

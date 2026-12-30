@@ -5137,6 +5137,19 @@ fn settings_plugins_audit_plugin_card_installs_enables_and_warns() {
     .unwrap();
     std::fs::write(src.join("skills/audit/SKILL.md"), "---\nname: audit\ndescription: audit\n---\n# Audit\n").unwrap();
     std::fs::write(src.join("prompts/audit_system.md"), "audit prompt\n").unwrap();
+    // Prebuilt engine stub: install_audit_plugin skips the local cargo build
+    // when `bin/` already contains the engine binary (keeps the UI test fast).
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    let stub = r#"{"blocked":false,"from_cache":false,"verdict":"safe","summary":"ok","model":"stub","kind":"skill","id":"demo"}"#;
+    #[cfg(windows)]
+    std::fs::write(src.join("bin/tea-audit-plugin.cmd"), format!("@echo off\r\nmore >nul\r\necho {}\r\n", stub)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let p = src.join("bin/tea-audit-plugin");
+        std::fs::write(&p, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", stub)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::env::set_var("TEA_AUDIT_PLUGIN_PATH", &src);
 
     let mut h = Headless::new(1280.0, 800.0);

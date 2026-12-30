@@ -33,7 +33,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 - **Agent Team（跨厂商协作）**：每 workspace 一个共享 Team 板（`~/.tea/projects/<project_key>/team/board.jsonl`，fs2 锁 + 追加事件 + 任务 `rev` 乐观锁；worktree 归并主仓库 key，`TEA_TEAM_DIR` 可覆盖）；13 个 `team_*` 工具（status / task_list / task_get / task_create / task_update / task_comment / message_send / inbox / read / member_read / join / set_status / publish_context）。Tea 会话以 `tea:<session_id>` 自动登记、回合起止发布状态与摘要（≤2000 字）、未读 inbox 注入 L3 系统提示；受管 Claude/Codex/ACP 会话由 capability 注入 `tea_team` stdio MCP（`tea-mcp-bridge team`，任何 MCP 客户端也可手动接入：`te team setup` 打印片段 / `te team mcp` 前台运行），Hub 刷新时把受管与非受管 Claude/Codex 转录成员状态同步到板，`[team] auto_nudge = true` 时自动把未读通过 Hub::send 投递；`te team status|board|members|tasks|task …|message|inbox|member-read|setup|mcp`、RPC `team_*`、桌面 Team 视图（Activity bar 或 Agents 内 Tab，Settings → Agent & session 选择位置；新建/认领/评论/完成/消息/已读）。
 - **Agent 互通总线（`crates/tea-bus`）**：每 workspace 一个 append-only JSONL 总线（`<tea_home>/projects/<project_key>/bus/bus.jsonl`，fs2 锁）；每个 Agent 发布 **PeerState**（状态 / 当前任务 / 进度 / 正在进行的操作 / 任务列表 / 用量）与规范化 **transcript** 条目（user / assistant / reasoning / tool_call / tool_result / notice），另有点对点消息（inbox / read）与 **handoff** 交接包。Tea 内核每回合 / 每步发布；7 个 `agent_*` 工具（`agent_list` / `agent_status` / `agent_transcript` / `agent_tasks` / `agent_send` / `agent_inbox` / `agent_handoff`）注册进默认 ToolRegistry；Hub 把 Claude Code / Codex / ACP / Tea 会话同步进总线；`tea-mcp-bridge team` 把同一组工具暴露给外部 Agent（Claude / Codex / ACP）；`te bus list|status|transcript|tasks|send|inbox|handoff` 可手动读写。
 - **Computer Use（CUA，Windows 先行，默认关闭）**：`<配置目录>/cua_config.json`（`enabled` / `allow_system_input` / `app_grants` 按 **exe 路径** 授权，exe 变更 stamp 不匹配则重新授权）；`computer`（list_apps / list_windows / screenshot / read_tree）与 `computer_act`（invoke / set_value / select / click / type / press_key / scroll / drag / mouse_move / show / activate / launch）；按应用 consent（once / session / always / deny，独立于权限档）经 RPC `consent_request` → `consent_response` 与桌面授权卡；系统输入默认关；事件 `cua/action`、`cua/dispatched`、`cua/consent`、`cua/denied`；**截图进模型**：`cua/screenshot` 事件 → kernel 把 `Block::Image` 附到工具结果、resume 由 `derive_messages` 还原；Anthropic 走 `tool_result` 内容块数组，OpenAI-compat 追加带 `image_url` 的 user 消息；内置 `computer-use` skill；桌面 Settings → Tools → Computer Use（开关、系统输入开关、已授权应用列表/撤销）。
-- **安全审计插件（`tea-audit`，可选，默认不安装）**：第三方 skill / plugin / MCP 定义在**安装时**、**首次使用时**（skill 加载、plugin/mcp 启用与连接）与**内容哈希变化后**的投毒审计门禁——确定性扫描 A–H 规则（指令劫持 / 数据外泄 / 危险执行 / 隐藏内容 / 越权 / 混淆 / 表里不一 / MCP 配置）+ summarizer 角色模型按版本化审计提示词与审计 skill 复核 + 台账 `<配置目录>/audit_config.json`；`safe` 或用户 `te audit trust`（记 `user_override`）后再次使用不再审计/审批；`suspicious`/`malicious` 阻断并给出原因 + 证据与「允许本次 / 信任并记录 / 取消」。**审计内容（提示词 + `audit` 技能）现在作为本 GitHub 仓库中的可选插件 `plugins/tea-audit/` 发布：默认不安装也不启用，未安装/未启用时门禁完全休眠**；请在 **设置 → Plugins → Security audit plugin** 卡片里显式 **Install audit plugin → Enable audit**（启用风险见[安全审计插件（tea-audit）](#安全审计插件tea-audit)）。启用后 `te skills/plugins install`、`te mcp add`、`plugin_market` 安装/启用、`skill` 首次加载走同一门禁（mock provider 跳过）；`te audit status|list|revoke|trust|rescan|scan` 照常可用。
+- **安全审计插件（`tea-audit`，可选，默认不安装、不编译进 Tea）**：第三方 skill / plugin / MCP 定义在**安装时**、**首次使用时**（skill 加载、plugin/mcp 启用与连接）与**内容哈希变化后**的投毒审计门禁——确定性扫描 A–H 规则（指令劫持 / 数据外泄 / 危险执行 / 隐藏内容 / 越权 / 混淆 / 表里不一 / MCP 配置）+ summarizer 角色模型按版本化审计提示词与审计 skill 复核 + 台账 `<配置目录>/audit_config.json`；`safe` 或用户 `te audit trust`（记 `user_override`）后再次使用不再审计/审批；`suspicious`/`malicious` 阻断并给出原因 + 证据与「允许本次 / 信任并记录 / 取消」。**审计引擎（独立 Rust crate）与提示词、`audit` 技能全部位于本 GitHub 仓库的 `plugins/tea-audit/`，不编入 `te.exe` / `tea-native.exe`**；Tea 默认既不安装也不启用，**只有在 设置 → Plugins → Security audit plugin 卡片里显式 Install audit plugin（下载源码并用本机 `cargo` 编译引擎 `bin/tea-audit-plugin[.exe]`）并 Enable audit 后才生效**（需要 Rust 工具链；启用风险见[安全审计插件（tea-audit）](#安全审计插件tea-audit)）。未安装/未编译/未启用时门禁完全休眠；启用后 `te skills/plugins install`、`te mcp add`、`plugin_market` 安装/启用、`skill` 首次加载与 `te audit status|list|revoke|trust|rescan|scan` 走同一插件引擎（模型调用经隐藏命令 `te __llm_complete` 复用 Tea 的 provider 配置；mock provider 跳过）。
 - **模型缺陷对冲（自适应，零多余轮次）**：L0 静态规则（证据优先 / 先查 lockfile 版本 / 最小改动 / 不削弱测试 / 反迎合）；**自适应风险分层**（小改动一遍过；多文件、改 manifest/测试、验证失败或出现可疑改动才升格为一次性提醒；`guard/*` 事件与 `turn/ended` 字段 `verified` / `pending_todos` / `suspicious_changes` / `claim_warning` 供 UI/CLI 呈现真相）；`[env hint]` **环境故障分诊**（Rust/Python/C/C++/Node 常见缺工具链/缺包/缺库错误 → 直接给出官方安装/修复命令，如 `rustup target add`、`pip install`、`build-essential`/`xcode-select`/`winget`、`npm install`；`workspace_dependencies` 额外报告 rustup 活动/已装工具链）；`guard/incomplete`（todo 未完成）、`guard/suspicious_change`（`#[ignore]`/`.skip(`/`xit(`/`@ts-ignore`/`# type: ignore`/`--no-verify` 等削弱检查标记）、`guard/unverified_claim`（声称验证通过但 `verified` 非 `passed`）。
 - **权限与审批**：`full-access` / `workspace-write` / `read-only` 三档策略（**Full access**：无内置授权提示、无工作区包含约束，仅保留灾难性/提权 shell 命令 Deny 与显式配置的 deny/ask 规则；**Smart authorization** `workspace-write` 保留全部内置守卫；**Read only** 拒绝写与副作用）；`[[permissions]]` 规则（allow / ask / deny、`exact`、优先级）；shell 静态解析（危险命令 Deny、动态 / 不可逆 Ask）；测试 / 断言文件写入强制审批；交互审批（once / session / always / deny + feedback）；`approvals_config.toml` 持久化授权与 TTL；不可记忆请求降级。桌面设置可查看/逐项撤销/清空持久授权，撤销立即替换运行中策略并清除 session grant。
 - **安全（prompt injection 防护）**：外部内容（`web_fetch`、MCP、命中注入特征的文件读取）包裹不可信信封并触发 **taint**，后续副作用工具在 `workspace-write` / `read-only` 升级为一次性审批（Full access 仍包裹信封、记录 `taint/raised` 并支持清除，但不弹审批）；注入检测覆盖覆盖式短语、Unicode 双向 / 标签 / 零宽字符与 base64 混淆；桌面可在无活动回合时明确清理 taint；工具结果写入日志 / 上下文前做 secret 脱敏。
@@ -136,7 +136,7 @@ cargo run -p tea-cli -- balance --provider deepseek
 
 ## 安全审计插件（tea-audit）
 
-> 安全审计门禁（防投毒）**不再随 Tea 默认安装**。它的内容（审计提示词 + `audit` 技能）作为可选插件发布在 GitHub 仓库的 [`plugins/tea-audit/`](plugins/tea-audit/)，只有用户在 **设置 → Plugins → Security audit plugin** 里亲自安装并启用后才会生效。本节记录原因、插件位置、启用方式、风险与误报排查结论。
+> 安全审计门禁（防投毒）**不再随 Tea 默认安装，也不编入 Tea 的二进制**：审计引擎（独立 Rust crate）与提示词、`audit` 技能全部放在 GitHub 仓库的 [`plugins/tea-audit/`](plugins/tea-audit/)，只有用户在 **设置 → Plugins → Security audit plugin** 里亲自安装（下载源码并用本机 `cargo` 编译插件引擎）并启用后才会生效。本节记录原因、插件位置、启用方式、风险与误报排查结论。
 
 ### 为什么是插件（2026-12-29 杀毒软件误报事件）
 
@@ -150,12 +150,13 @@ cargo run -p tea-cli -- balance --provider deepseek
 
 排查结论（对应探针结果）：只嵌入 `iex (New-Object Net.WebClient).DownloadString(payload)` 这一行的 `zb_cradle_wh` / `zb_h_r` 就被删；只嵌 `powershell -EncodedCommand` 等其它片段的 `zb_a_a`…`zb_a_g` 不触发。即这是一个**基于文本特征的误报**，文件里没有任何真实 Meterpreter 代码或恶意行为。
 
-已保留的修复：
+已保留的修复（在此基础上，审计引擎已整体移出 Tea 主程序）：
 
-- 规范源文件移到 `plugins/tea-audit/`（审计提示词 + `audit` 技能），不再随 Tea 默认安装；
-- `crates/tea-audit/build.rs` 在构建期读取插件目录里的提示词与 skill，做 XOR 编码后嵌入（`src/prompt.rs` 运行时解码）——正式二进制 `te.exe` / `tea-native.exe` 中不含这些字面量文本（`grep -c DownloadString te.exe` = 0）；
-- `crates/tea-audit/tests/*` 的恶意夹具改为运行时 hex 解码，测试二进制同样不再嵌入字面量攻击命令；
-- 审计门禁改为**仅在 `tea-audit` 插件安装并启用后生效**（见下）。
+- 审计引擎（原 `crates/tea-audit` crate：确定性扫描 / 闸门 / 台账 / runner / 提示词）整体移到 `plugins/tea-audit/`，成为脱离主 workspace 的独立 crate（`[workspace]`、自带 `Cargo.lock`，含 `src/main.rs` JSON 协议入口 `tea-audit-plugin`）——**Tea 的 workspace 不再包含、也不编译它**；`te.exe` / `tea-native.exe` 里没有任何审计引擎代码、提示词或扫描规则（`grep -c DownloadString te.exe` = 0）；
+- `plugins/tea-audit/build.rs` 在**编译插件引擎时**读取同目录的提示词与 skill，做 XOR 编码后嵌入插件引擎二进制（`src/prompt.rs` 运行时解码）——字面量攻击示例文本只存在于插件目录的 Markdown 源文件中；
+- `plugins/tea-audit/tests/*` 的恶意夹具保持运行时 hex 解码，插件 crate 的测试二进制同样不含字面量攻击命令；
+- 主干只保留薄桥接：`tea_workspace::plugins::call_audit_plugin` 以 JSON-over-stdin/stdout 调用插件引擎（`gate` 判定 + `audit_cli` 子命令），`plugin_market` / `skill` / CLI 安装门禁只判断「插件已安装 + 引擎已编译 + 已启用」并转发请求；提示词模板与 verdict 合并逻辑在引擎内完成；模型调用由引擎回调隐藏命令 `te __llm_complete`（复用 Tea 的 provider 配置 / 角色模型 / 30 s 超时）；
+- 审计门禁改为**仅在 `tea-audit` 插件安装、引擎编译完成并启用后生效**（见下）。
 
 ### 插件在哪、包含什么
 
@@ -166,30 +167,35 @@ GitHub 仓库 `JiuQing1134/tea` 的 `plugins/tea-audit/` 目录：
 | `plugins/tea-audit/plugin.json` | 插件清单（`name: tea-audit`、`version: 1.0.0`、`skills: ["skills/audit"]`） |
 | `plugins/tea-audit/skills/audit/SKILL.md` | 审计技能；启用后以 `audit` 技能进入模型技能索引 |
 | `plugins/tea-audit/prompts/audit_system.md` | 版本化审计系统提示词（`tea-audit/build.rs` 构建时读取并 XOR 嵌入） |
+| `plugins/tea-audit/Cargo.toml`、`Cargo.lock`、`build.rs` | 独立审计引擎 crate 清单（`[workspace]` 脱离主 workspace、自带锁文件）/ 构建脚本（XOR 嵌入提示词与 skill） |
+| `plugins/tea-audit/src/` | 引擎源码：`lib.rs`（扫描 / 闸门 / 台账 / runner / 提示词）+ `main.rs`（JSON 协议入口 `tea-audit-plugin`）+ `protocol.rs`（`gate` / `audit_cli` ops） |
+| `plugins/tea-audit/tests/` | 插件自身的 61 个集成测试（随 crate 移出主 workspace） |
 | `plugins/tea-audit/README.md` | 插件说明与风险（与本节同步） |
 | `.claude-plugin/marketplace.json`（仓库根） | 声明 `tea-audit` 条目指向 `./plugins/tea-audit`，本仓库可直接作为插件仓库接入（`te sources add JiuQing1134/tea --scope plugins`） |
 
-安装时只按需通过 GitHub API / raw 下载 `plugins/tea-audit/` 下这几个文件到 `<配置目录>/plugins/tea-audit/`（不 clone 整个仓库）；本地开发 / 离线可用环境变量 `TEA_AUDIT_PLUGIN_PATH` 指向本地插件目录代替 GitHub。
+安装时按需通过 GitHub API / raw 下载 `plugins/tea-audit/` 下的源码文件到 `<配置目录>/plugins/tea-audit/`（不 clone 整个仓库），随后用本机 `cargo` 编译出引擎二进制 `bin/tea-audit-plugin[.exe]`（先尝试 `--offline` 使用本机已缓存依赖，失败再联网拉取 crates.io；源码会复制到 ASCII 临时构建目录编译后清理）。本地开发 / 离线可用环境变量 `TEA_AUDIT_PLUGIN_PATH` 指向本地插件目录代替 GitHub。
 
 ### 安装 / 启用 / 停用 / 移除
 
 桌面端：**设置 → Plugins → Security audit plugin** 卡片（卡片始终显示启用风险）：
 
-1. **Install audit plugin** —— 从 GitHub 下载并安装；**安装后默认停用，不会自动启用**；
+1. **Install audit plugin** —— 从 GitHub 下载源码并用本机 `cargo` 编译插件引擎（`bin/tea-audit-plugin[.exe]`，首次编译约几十秒；需要 Rust 工具链）；**安装后默认停用，不会自动启用**；
 2. **Enable audit** —— 显式启用：审计门禁生效，`audit` 技能可用；
-3. **Disable audit** / **Remove audit plugin** —— 停用或彻底移除（删除 `<配置目录>/plugins/tea-audit/` 与启用状态）。
+3. **Disable audit** / **Remove audit plugin** —— 停用或彻底移除（删除 `<配置目录>/plugins/tea-audit/` 与启用状态）；
+4. 若插件源码是通过其它途径（如通用插件仓库）安装、尚无编译好的引擎，卡片会显示 **Build audit plugin** 按钮补编译。
 
-命令行等价：`te plugins install --name tea-audit` → `te plugins enable tea-audit`（`te plugins disable tea-audit` / `te plugins remove tea-audit`）；`te audit status` 报告审计门禁插件状态（`not-installed` / `disabled` / `enabled`）。
+命令行等价：`te plugins install --name tea-audit`（下载 + 编译）→ `te plugins enable tea-audit`（`te plugins disable tea-audit` / `te plugins remove tea-audit`）；`te audit status` 报告审计门禁插件状态（`not-installed` / `disabled` / `enabled`）。
 
-**门禁只在插件「已安装 + 已启用」时运行**（`tea_workspace::plugins::audit_plugin_active`）：
+**门禁只在插件「已安装 + 引擎已编译 + 已启用」时运行**（`tea_workspace::plugins::audit_plugin_active`；引擎文件位于 `<配置目录>/plugins/tea-audit/bin/tea-audit-plugin[.exe]`）：
 
-- 未启用时：`te skills install` / `te plugins install` / `te mcp add` 在 stderr 打印 `audit skipped (tea-audit plugin is not installed/enabled …)` 后直接放行；`plugin_market` 工具返回 `audit.enabled=false`；`skill` 工具首次加载不审计；不写审计台账；
-- 启用后：上述入口都走原有的审计门禁（确定性扫描 + 模型复核 + 台账；mock provider 跳过；`te audit trust` 放行指定内容哈希）；
-- `te audit scan` 等手动命令与台账只读操作始终可用（不受插件状态影响）。
+- 未安装 / 未编译引擎 / 未启用时：`te skills install` / `te plugins install` / `te mcp add` 在 stderr 打印 `audit skipped (tea-audit plugin is not installed/enabled …)` 后直接放行；`plugin_market` 工具返回 `audit.enabled=false`；`skill` 工具首次加载不审计；不写审计台账；
+- 启用后：上述入口都走插件引擎的审计门禁（确定性扫描 + 模型复核 + 台账；mock provider 跳过；`te audit trust` 放行指定内容哈希）；
+- `te audit status|list|revoke|trust|rescan|scan` 由插件引擎执行，需要插件已安装 / 已编译 / 已启用（未启用时报错并提示去设置安装）；
+- 插件引擎与 Tea 主程序通过 JSON 协议通信：`gate`（一次安装 / 首次使用门禁判定）与 `audit_cli`（`te audit` 子命令）；模型调用统一走 `te __llm_complete`。
 
 ### 启用风险（设置卡片中同样展示）
 
-1. **杀毒软件误报**：插件文件包含上述攻击命令样例文本。安装 / 启用后，`<配置目录>/plugins/tea-audit/skills/audit/SKILL.md`、`prompts/audit_system.md` 等文件，以及重新构建的 `tea-audit` 测试二进制，可能被火绒等杀毒软件判为 `Backdoor/Meterpreter.bd` 并删除（2026-12-29 已实际发生）。缓解：把 `<配置目录>/plugins/tea-audit` 与构建目录（如 `E:\tea-build\target`）加入杀毒软件信任区 / 白名单；被删的文件重新安装或重新编译即可恢复。
+1. **杀毒软件误报**：插件源文件包含上述攻击命令样例文本（`<配置目录>/plugins/tea-audit/skills/audit/SKILL.md`、`prompts/audit_system.md` 以明文落盘；引擎二进制与测试二进制经 XOR / hex 处理不含字面量）。安装后这些源码文件，以及 `cargo test` 在 `plugins/tea-audit/target` 下产生的测试二进制，可能被火绒等杀毒软件判为 `Backdoor/Meterpreter.bd` 并删除（2026-12-29 已实际发生）。缓解：把 `<配置目录>/plugins/tea-audit` 与构建目录（如 `E:\tea-build\target`、`plugins/tea-audit/target`）加入杀毒软件信任区 / 白名单；被删的文件重新安装或重新编译即可恢复。
 2. **模型数据流**：启用后，安装或首次使用第三方 skill / plugin / MCP 时，其内容（文件文本；MCP 配置的 command / args / url 与环境变量**名称**，不含变量值）会发送给当前配置的模型（summarizer 角色，未配置则主模型）做审计。
 3. **安装可能被阻断**：审计未通过（模型不可用 / 超时 / 输出无法解析 / suspicious / malicious）会按默认阻止，并给出证据与「允许本次 / 信任并记录 / 取消」，需显式 `te audit trust <kind> <id>` 放行该版本。
 
@@ -298,7 +304,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 - 模型与 API：服务商档案保存在本机 `providers_config.json`（原子写、Unix 0600；尚未接系统凭据库，文件本身仍含密钥）；API Key 不经 IPC 回传，也不在编辑时回显；公网明文 HTTP 与重定向被拒绝，只有 loopback/RFC1918/显式 `.local` 地址允许 HTTP；Anthropic Bearer 认证经环境变量传给 sidecar。
 - 模型自管上下文 `context` 工具只编辑模型可见的消息范围（系统提示不可改；当前回合受保护；每步最多一次编辑；节省 tokens 为估算；被删消息仍留在事件日志中，仅通过 `context/snapshot` 改变后续投影）；桌面模型选择器的参考价为手工维护的 CNY 参考值（未知模型不显示价格）；「应用到此会话」以同一会话 id 重启 sidecar 恢复（历史保留，旧进程内后台 job / 调试会话不保留，运行中的回合会拒绝切换）；`sessions export` 为静态页面（不含子代理子日志）。
 - CUA：仅 Windows 实现（Linux/macOS 无后端）；`cua_config.json` 的 `enabled` 在会话 registry 构建时生效（对新会话生效）；系统输入路径与 UIA 元素调用未做自动化实测；无 consent handler（headless）时未预授权应用一律拒绝。
-- 审计：审计门禁是**可选插件 `tea-audit`**（托管在 GitHub 仓库 `plugins/tea-audit/`，默认不安装也不启用；未安装/未启用时 `te skills/plugins install`、`te mcp add`、`plugin_market`、`skill` 首次加载全部不经审计；安装后默认停用，需在设置 → Plugins → Security audit plugin 显式启用，卡片展示启用风险）。启用后默认审计模型是 summarizer 角色（否则主模型），能力偏弱故以清单化提示词 + skill 兜底；mock provider 时安装审计跳过；`te audit allow-once` 仅进程内有效（持久放行用 `trust`）；`te mcp update` 未单独门禁（add / rescan 覆盖）。插件内容（提示词 + skill）含真实攻击命令样例，**存在杀毒软件误报风险**（2026-12-29 火绒 `Backdoor/Meterpreter.bd` 误删测试/探针二进制，详见[安全审计插件（tea-audit）](#安全审计插件tea-audit)）；`TEA_AUDIT_PLUGIN_PATH` 可让安装改用本地插件目录（开发/离线/测试）。
+- 审计：审计门禁是**可选插件 `tea-audit`**（独立 Rust crate + 提示词 + skill，全部在 GitHub 仓库 `plugins/tea-audit/`；**不编入 Tea 主程序、默认不安装也不启用**；安装时在本机用 `cargo` 编译引擎，需要 Rust 工具链，首次编译依赖来自 crates.io 或本机缓存；未安装/未编译/未启用时 `te skills/plugins install`、`te mcp add`、`plugin_market`、`skill` 首次加载全部不经审计，`te audit` 也需插件已启用；安装后默认停用，需在设置 → Plugins → Security audit plugin 显式启用，卡片展示启用风险）。启用后默认审计模型是 summarizer 角色（否则主模型），能力偏弱故以清单化提示词 + skill 兜底；mock provider 时安装审计跳过；`te audit allow-once` 仅进程内有效（持久放行用 `trust`）；`te mcp update` 未单独门禁（add / rescan 覆盖）。插件源码（提示词 + skill）含真实攻击命令样例，**存在杀毒软件误报风险**（2026-12-29 火绒 `Backdoor/Meterpreter.bd` 误删测试/探针二进制，详见[安全审计插件（tea-audit）](#安全审计插件tea-audit)）；`TEA_AUDIT_PLUGIN_PATH` 可让安装改用本地插件目录，`TEA_AUDIT_PLUGIN_BIN` 可指定引擎二进制位置（开发/离线/测试）。
 - Team：每 workspace 一个 Team 板（不支持命名多板）；`auto_nudge` 仅对受管且 live 的 Agent 生效；orchestrator/agents-state 级联对其它进程中运行的任务只写取消标记、不打断其进程；搜索索引在查询时 sync（非常驻后台索引）；桌面 Team 视图手动刷新（进入视图/按钮/变更后），无后台轮询。
 - 原生桌面暂未渲染 `deliverable` 卡片、审计徽标与搜索结果高亮（事件/导出/CLI 已有数据）；fresh-eyes critic 仅以可选 verifier 角色体现（默认关）。
 - 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [crates/tea-native/README.md](crates/tea-native/README.md)。

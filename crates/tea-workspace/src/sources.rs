@@ -5255,10 +5255,19 @@ mod tests {
         let requested = mock.requests();
         assert!(!requested.iter().any(|r| r.contains("crates/tea-cli") || r.contains("plugins/other")), "{requested:?}");
 
-        // Status helpers see the installed-but-disabled plugin; enabling activates it.
-        assert!(crate::plugins::audit_plugin_status(&cfg).installed);
+        // Status helpers see the installed-but-disabled plugin; enabling alone is not
+        // enough — the compiled engine binary must exist too.
+        let st = crate::plugins::audit_plugin_status(&cfg);
+        assert!(st.installed && !st.enabled && !st.ready, "{st:?}");
         assert!(!crate::plugins::audit_plugin_active(&cfg));
         crate::plugins::set_enabled(&cfg, "tea-audit", true).unwrap();
+        assert!(!crate::plugins::audit_plugin_active(&cfg), "enabled without a compiled engine stays dormant");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        #[cfg(windows)]
+        std::fs::write(dir.join("bin/tea-audit-plugin.cmd"), "@echo off\r\n").unwrap();
+        #[cfg(unix)]
+        std::fs::write(dir.join("bin/tea-audit-plugin"), "#!/bin/sh\n").unwrap();
+        assert!(crate::plugins::audit_plugin_status(&cfg).ready);
         assert!(crate::plugins::audit_plugin_active(&cfg));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5314,13 +5323,14 @@ mod tests {
         let installed_json = std::fs::read_to_string(dir.join("plugin.json")).unwrap();
         assert!(installed_json.contains("skills/audit"), "{installed_json}");
 
-        // Gate dormant + audit skill hidden until the user enables the plugin.
+        // Gate dormant + audit skill hidden until the user enables the plugin; a
+        // source-only install has no compiled engine yet, so the gate stays dormant.
         let st = crate::plugins::audit_plugin_status(&cfg);
-        assert!(st.installed && !st.enabled, "{st:?}");
+        assert!(st.installed && !st.enabled && !st.ready, "{st:?}");
         assert!(!crate::plugins::audit_plugin_active(&cfg));
         assert!(tea_context::discover_skills_in(&ws, &cfg).iter().all(|(n, _)| n != "audit"));
         crate::plugins::set_enabled(&cfg, "tea-audit", true).unwrap();
-        assert!(crate::plugins::audit_plugin_active(&cfg));
+        assert!(!crate::plugins::audit_plugin_active(&cfg), "no compiled engine yet → gate dormant");
         assert!(tea_context::discover_skills_in(&ws, &cfg).iter().any(|(n, _)| n == "audit"), "audit skill discoverable after opt-in");
         let _ = std::fs::remove_dir_all(&base);
     }

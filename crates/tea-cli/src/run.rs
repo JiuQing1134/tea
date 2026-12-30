@@ -2182,8 +2182,7 @@ fn mcp_add(config_dir: &std::path::Path, name: Option<&str>, fields: &McpServerF
     let saved = tea_config::mcp_config::upsert_mcp_server(config_dir, &entry).map_err(anyhow::Error::msg)?;
     // Audit gate for the newly added MCP server definition (skipped for the
     // offline mock provider; `TEA_AUDIT_ALLOW_ONCE=1` allows a blocked add once).
-    let artifact = crate::audit_gate::mcp_artifact_for_entry(&entry);
-    let gate = crate::audit_gate::gate_install_artifact(&artifact);
+    let gate = crate::audit_gate::gate_install_mcp(&entry);
     let gate_code = crate::audit_gate::report_install_gate(&gate, json);
     if gate_code != 0 {
         if json {

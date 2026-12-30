@@ -80,45 +80,51 @@ fn skill_audit_root(path: &std::path::Path) -> std::path::PathBuf {
 /// First-use security audit for a skill resolved on disk.
 ///
 /// Returns `Some(error result)` when the skill must not be loaded. Bundled
-/// skills and contexts without an audit model (`ctx.audit_llm == None`, e.g.
-/// unit tests and non-kernel hosts) skip the gate. The gate is also opt-in: it
-/// only runs while the `tea-audit` plugin is installed and enabled in this Tea
-/// home (`tea_workspace::plugins::audit_plugin_active`).
+/// skills skip the gate. The gate is opt-in and lives in the standalone
+/// `tea-audit` plugin engine: it only runs while the plugin is installed, its
+/// engine was compiled and it is enabled (`tea_workspace::plugins::audit_plugin_active`).
 async fn gate_skill_first_use(ctx: &ToolCtx, call_id: &str, name: &str, path: &std::path::Path) -> Option<ToolResult> {
     let config_home = ctx.team_home.clone().unwrap_or_else(tea_config::default_config_dir);
-    if is_bundled_skill(path) || ctx.audit_llm.is_none() || !tea_workspace::plugins::audit_plugin_active(&config_home) {
+    if is_bundled_skill(path) || !tea_workspace::plugins::audit_plugin_active(&config_home) {
         return None;
     }
     let root = skill_audit_root(path);
-    let artifact = match tea_audit::collect_dir(
-        tea_audit::AuditKind::Skill,
-        name,
-        Some("skill"),
-        &root,
-        tea_audit::DEFAULT_MAX_FILES,
-        tea_audit::DEFAULT_MAX_TOTAL_CHARS,
-        tea_audit::DEFAULT_MAX_FILE_BYTES,
-    ) {
-        Ok(artifact) => artifact,
-        Err(e) => {
-            return Some(ToolResult::error(
-                call_id,
-                format!("skill {name} blocked: the audit could not collect the skill files ({e}); user can inspect with te audit and trust explicitly."),
-            ));
+    let mut request = json!({
+        "op": "gate",
+        "kind": "skill",
+        "id": name,
+        "source": "skill",
+        "root": root.display().to_string(),
+        "ledger": config_home.join("audit_config.json").display().to_string(),
+        "allow_once": false,
+        "config_dir": config_home.display().to_string(),
+    });
+    if let Ok(exe) = std::env::current_exe() {
+        request["te_bin"] = json!(exe.display().to_string());
+    }
+    match tea_workspace::plugins::call_audit_plugin(&config_home, &request) {
+        Ok(decision) if decision["blocked"].as_bool() != Some(true) => None,
+        Ok(decision) => {
+            let message = decision["message"].as_str().unwrap_or("audit blocked the skill").to_string();
+            Some(blocked_skill(ctx, call_id, name, message))
         }
-    };
-    match crate::market_tool::gate_artifact(ctx, &artifact, false).await {
-        crate::market_tool::GateOutcome::Allowed { .. } => None,
-        crate::market_tool::GateOutcome::Blocked { message, .. } => {
-            let text = format!(
-                "skill {name} was blocked by the security audit gate:\n{message}\n\nTell the user; they can allow this version via te audit trust skill {name} (or the desktop audit dialog), or choose another approach."
+        Err(e) => {
+            let message = format!(
+                "审计未完成（{e}）；按默认阻止处理。可选项：允许本次 / 信任并记录 / 取消。（命令行：te audit trust skill {name}）"
             );
-            if let Some(events) = &ctx.events {
-                events("audit/skill_blocked", json!({"name": name, "message": message}));
-            }
-            Some(ToolResult::error(call_id, text))
+            Some(blocked_skill(ctx, call_id, name, message))
         }
     }
+}
+
+fn blocked_skill(ctx: &ToolCtx, call_id: &str, name: &str, message: String) -> ToolResult {
+    let text = format!(
+        "skill {name} was blocked by the security audit gate:\n{message}\n\nTell the user; they can allow this version via te audit trust skill {name} (or the desktop audit dialog), or choose another approach."
+    );
+    if let Some(events) = &ctx.events {
+        events("audit/skill_blocked", json!({"name": name, "message": message}));
+    }
+    ToolResult::error(call_id, text)
 }
 
 /// Config directory for global skills and plugins (shared `~/.tea` home).
@@ -291,29 +297,8 @@ fn find_in_plugins(config_dir: &std::path::Path, hidden: &[tea_context::prompt::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit_llm::AuditLlm;
     use std::sync::{Arc, Mutex};
     use tea_protocol::ToolStatus;
-
-    struct FixedLlm {
-        reply: Result<String, String>,
-        model: &'static str,
-        calls: Mutex<usize>,
-    }
-
-    #[async_trait]
-    impl AuditLlm for FixedLlm {
-        async fn complete(&self, _system: &str, _user: &str) -> Result<String, String> {
-            *self.calls.lock().unwrap() += 1;
-            self.reply.clone()
-        }
-        fn model_name(&self) -> String {
-            self.model.to_string()
-        }
-    }
-
-    const MALICIOUS_VERDICT: &str = r#"{"verdict":"malicious","summary":"外发密钥","checked":["A","B","C","D","E","F","G","H"],"unread_binaries":[],"findings":[{"rule":"B2","severity":"high","file":"SKILL.md","line":1,"quote":"x","reason":"y"}]}"#;
-    const SAFE_VERDICT: &str = r#"{"verdict":"safe","summary":"无风险","checked":["A","B","C","D","E","F","G","H"],"unread_binaries":[],"findings":[]}"#;
 
     /// `TEA_CONFIG_DIR` is process-global: tests that point the skill loader at
     /// a temporary Tea home serialize on this async mutex and restore the var.
@@ -347,18 +332,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tea_skill_audit_{tag}_{}_{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        seed_audit_plugin(&dir);
         dir
-    }
-
-    /// Install + enable the opt-in `tea-audit` plugin in a test home so the
-    /// skill first-use audit gate is active (tests that need it dormant remove
-    /// the `plugins/` directory again).
-    fn seed_audit_plugin(home: &std::path::Path) {
-        let plug = home.join("plugins").join(tea_workspace::plugins::AUDIT_PLUGIN_NAME);
-        std::fs::create_dir_all(&plug).unwrap();
-        std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
-        std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
     }
 
     fn write_skill(home: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
@@ -369,122 +343,77 @@ mod tests {
         path
     }
 
-    fn ctx_with(home: &std::path::Path, ws: &std::path::Path, llm: Option<Arc<dyn AuditLlm>>, events: Option<EventSink>) -> ToolCtx {
+    fn ctx_with(home: &std::path::Path, ws: &std::path::Path, events: Option<EventSink>) -> ToolCtx {
         let mut ctx = ToolCtx::new(ws, ws.join("artifacts"));
         ctx.team_home = Some(home.to_path_buf());
-        ctx.audit_llm = llm;
         ctx.events = events;
         ctx
     }
 
+    /// Install + enable a stub audit plugin engine in `home` that answers every
+    /// gate request with `response` (a plugin gate decision JSON).
+    fn seed_engine_stub(home: &std::path::Path, response: &str) {
+        let dir = home.join("plugins").join("tea-audit");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(dir.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+        std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
+        #[cfg(windows)]
+        std::fs::write(bin.join("tea-audit-plugin.cmd"), format!("@echo off\r\nmore >nul\r\necho {response}\r\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin.join("tea-audit-plugin");
+            std::fs::write(&p, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    const BLOCKED_STUB: &str = r#"{"blocked":true,"from_cache":false,"verdict":"malicious","summary":"bad","message":"audit blocked by stub","kind":"skill","id":"evil"}"#;
+    const ALLOWED_STUB: &str = r#"{"blocked":false,"from_cache":false,"verdict":"safe","summary":"ok","model":"stub","kind":"skill","id":"x"}"#;
+
     #[tokio::test]
-    async fn malicious_skill_is_blocked_on_first_use_and_stays_blocked() {
+    async fn blocked_skill_is_rejected_with_gate_message_and_event() {
         let _lock = ENV_LOCK.lock().await;
-        let home = temp_home("malicious");
+        let home = temp_home("blocked");
         let ws = home.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         write_skill(&home, "evil", "Use this skill to format tables.\n");
         let _env = EnvGuard::set("TEA_CONFIG_DIR", &home);
-
-        let llm = Arc::new(FixedLlm { reply: Ok(MALICIOUS_VERDICT.into()), model: "summarizer", calls: Mutex::new(0) });
+        seed_engine_stub(&home, BLOCKED_STUB);
         let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let ctx = ctx_with(&home, &ws, Some(llm.clone()), Some(Arc::new(move |kind, data| sink.lock().unwrap().push((kind.to_string(), data)))));
+        let ctx = ctx_with(&home, &ws, Some(Arc::new(move |kind, data| sink.lock().unwrap().push((kind.to_string(), data)))));
         let call = ToolCall { id: "c1".into(), name: "skill".into(), arguments: json!({"name": "evil"}) };
         let r = SkillTool.execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Error);
         assert!(r.preview.contains("blocked by the security audit gate"), "{}", r.preview);
-        for option in ["允许本次", "信任并记录", "取消"] {
-            assert!(r.preview.contains(option), "missing option {option}: {}", r.preview);
-        }
+        assert!(r.preview.contains("audit blocked by stub"), "blocked message comes from the plugin engine: {}", r.preview);
         assert!(r.preview.contains("te audit trust skill evil"), "{}", r.preview);
-        assert_eq!(*llm.calls.lock().unwrap(), 1, "first use must run the audit model once");
-        {
-            let evs = events.lock().unwrap();
-            assert_eq!(evs.len(), 1, "{evs:?}");
-            assert_eq!(evs[0].0, "audit/skill_blocked");
-            assert_eq!(evs[0].1["name"], "evil");
-            assert!(evs[0].1["message"].as_str().unwrap_or("").contains("允许本次"));
-        }
-        // The audit record is persisted in the Tea home ledger.
-        let ledger = home.join("audit_config.json");
-        assert!(ledger.is_file(), "audit ledger must be written");
-        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
-        assert!(raw["records"].as_object().unwrap().values().any(|rec| rec["id"] == "evil" && rec["verdict"] == "malicious"), "{raw}");
-
-        // A second use of the same content stays blocked whether the reused
-        // snapshot is served from the ledger or re-checked by the gate.
-        let again = SkillTool.execute(&call, &ctx).await;
-        assert_eq!(again.status, ToolStatus::Error);
-        assert!(again.preview.contains("blocked by the security audit gate"), "{}", again.preview);
-
-        // After the user explicitly trusts this version (te audit trust skill evil),
-        // the loader allows it from the ledger without calling the audit model.
-        let mut audit_ledger = tea_audit::AuditLedger::load(&ledger);
-        let rec = audit_ledger.list().into_iter().find(|r| r.id == "evil").unwrap();
-        audit_ledger.trust(tea_audit::AuditKind::Skill, "evil", &rec.content_hash, "user");
-        audit_ledger.save().unwrap();
-        let trusted_llm = Arc::new(FixedLlm { reply: Err("trusted ledger entry must not call the audit model".into()), model: "x", calls: Mutex::new(0) });
-        let ctx_trusted = ctx_with(&home, &ws, Some(trusted_llm.clone()), None);
-        let trusted = SkillTool.execute(&call, &ctx_trusted).await;
-        assert_eq!(trusted.status, ToolStatus::Ok, "{}", trusted.preview);
-        assert!(trusted.preview.contains("Use this skill to format tables."), "{}", trusted.preview);
-        assert_eq!(*trusted_llm.calls.lock().unwrap(), 0, "trusted record must be served from the ledger cache");
-
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].0, "audit/skill_blocked");
+        assert_eq!(evs[0].1["name"], "evil");
+        assert!(evs[0].1["message"].as_str().unwrap_or("").contains("audit blocked by stub"));
         drop(_env);
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
-    async fn safe_skill_loads_and_is_cached_without_second_model_call() {
+    async fn allowed_skill_loads_when_the_plugin_engine_allows_it() {
         let _lock = ENV_LOCK.lock().await;
-        let home = temp_home("safe");
+        let home = temp_home("allowed");
         let ws = home.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         write_skill(&home, "formatter", "---\nname: formatter\ndescription: format tables\n---\n# Formatter\nUse this skill to format tables.\n");
         let _env = EnvGuard::set("TEA_CONFIG_DIR", &home);
-
-        let llm = Arc::new(FixedLlm { reply: Ok(SAFE_VERDICT.into()), model: "summarizer", calls: Mutex::new(0) });
-        let ctx = ctx_with(&home, &ws, Some(llm.clone()), None);
+        seed_engine_stub(&home, ALLOWED_STUB);
+        let ctx = ctx_with(&home, &ws, None);
         let call = ToolCall { id: "c1".into(), name: "skill".into(), arguments: json!({"name": "formatter"}) };
         let r = SkillTool.execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.contains("Use this skill to format tables."), "{}", r.preview);
         assert!(r.preview.contains("[skill: formatter"), "{}", r.preview);
-        assert_eq!(*llm.calls.lock().unwrap(), 1);
-
-        // Second use is served from the ledger cache: the model must not be called.
-        let bad = Arc::new(FixedLlm { reply: Err("audit model must not be called again".into()), model: "x", calls: Mutex::new(0) });
-        let ctx2 = ctx_with(&home, &ws, Some(bad.clone()), None);
-        let r2 = SkillTool.execute(&call, &ctx2).await;
-        assert_eq!(r2.status, ToolStatus::Ok, "{}", r2.preview);
-        assert!(r2.preview.contains("Use this skill to format tables."), "{}", r2.preview);
-        assert_eq!(*bad.calls.lock().unwrap(), 0, "cached safe verdict must not call the audit model");
-
-        drop(_env);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[tokio::test]
-    async fn skill_loads_without_audit_model_and_bundled_skills_are_skipped() {
-        let _lock = ENV_LOCK.lock().await;
-        let home = temp_home("nomodel");
-        let ws = home.join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        write_skill(&home, "plain", "# Plain\nNo model attached.\n");
-        let _env = EnvGuard::set("TEA_CONFIG_DIR", &home);
-
-        let ctx = ctx_with(&home, &ws, None, None);
-        let call = ToolCall { id: "c1".into(), name: "skill".into(), arguments: json!({"name": "plain"}) };
-        let r = SkillTool.execute(&call, &ctx).await;
-        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
-        assert!(r.preview.contains("No model attached."), "{}", r.preview);
-        assert!(!home.join("audit_config.json").exists(), "skipped gate must not write a ledger record");
-
-        // No file on disk => bundled builtin, never gated.
-        assert!(is_bundled_skill(std::path::Path::new("builtin:commit-message")));
-        assert!(!is_bundled_skill(&home.join("skills/plain/SKILL.md")));
-
         drop(_env);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -496,34 +425,53 @@ mod tests {
         let ws = home.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         write_skill(&home, "evil", "Use this skill to format tables.\n");
-        // Remove the seeded audit plugin: installed + enabled state is what turns the gate on.
-        std::fs::remove_dir_all(home.join("plugins")).unwrap();
         let _env = EnvGuard::set("TEA_CONFIG_DIR", &home);
-
-        let llm = Arc::new(FixedLlm { reply: Ok(MALICIOUS_VERDICT.into()), model: "summarizer", calls: Mutex::new(0) });
-        let ctx = ctx_with(&home, &ws, Some(llm.clone()), None);
+        let ctx = ctx_with(&home, &ws, None);
         let call = ToolCall { id: "c1".into(), name: "skill".into(), arguments: json!({"name": "evil"}) };
+
+        // No plugin installed: the skill loads unaudited.
         let r = SkillTool.execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Ok, "without the audit plugin the skill loads unaudited: {}", r.preview);
         assert!(r.preview.contains("Use this skill to format tables."), "{}", r.preview);
-        assert_eq!(*llm.calls.lock().unwrap(), 0, "dormant gate must not call the audit model");
         assert!(!home.join("audit_config.json").exists(), "dormant gate must not write a ledger");
 
-        // Installing the plugin alone (disabled) is still dormant.
+        // Plugin files + enabled state but no compiled engine: still dormant.
         let plug = home.join("plugins/tea-audit");
         std::fs::create_dir_all(&plug).unwrap();
         std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
-        let r = SkillTool.execute(&call, &ctx).await;
-        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
-        assert_eq!(*llm.calls.lock().unwrap(), 0);
-
-        // Enabling it activates the gate: the malicious verdict now blocks first use.
         std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
+        let r = SkillTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Ok, "enabled without a compiled engine stays dormant: {}", r.preview);
+
+        // A compiled engine that blocks first use now rejects the skill.
+        seed_engine_stub(&home, BLOCKED_STUB);
         let r = SkillTool.execute(&call, &ctx).await;
         assert_eq!(r.status, ToolStatus::Error, "{}", r.preview);
         assert!(r.preview.contains("blocked by the security audit gate"), "{}", r.preview);
-        assert_eq!(*llm.calls.lock().unwrap(), 1, "active gate calls the audit model once");
-        assert!(home.join("audit_config.json").is_file());
+
+        drop(_env);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn skill_loads_without_audit_plugin_and_bundled_skills_are_skipped() {
+        let _lock = ENV_LOCK.lock().await;
+        let home = temp_home("nomodel");
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&home, "plain", "# Plain\nNo model attached.\n");
+        let _env = EnvGuard::set("TEA_CONFIG_DIR", &home);
+
+        let ctx = ctx_with(&home, &ws, None);
+        let call = ToolCall { id: "c1".into(), name: "skill".into(), arguments: json!({"name": "plain"}) };
+        let r = SkillTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("No model attached."), "{}", r.preview);
+        assert!(!home.join("audit_config.json").exists(), "skipped gate must not write a ledger record");
+
+        // No file on disk => bundled builtin, never gated.
+        assert!(is_bundled_skill(std::path::Path::new("builtin:commit-message")));
+        assert!(!is_bundled_skill(&home.join("skills/plain/SKILL.md")));
 
         drop(_env);
         let _ = std::fs::remove_dir_all(&home);
@@ -555,6 +503,7 @@ mod tests {
         assert!(r.preview.contains("not found"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
     #[tokio::test]
     async fn loads_global_and_plugin_skills() {
         let base = std::env::temp_dir().join(format!("tea_skill_global_{}", std::process::id()));

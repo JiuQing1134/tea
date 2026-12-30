@@ -70,9 +70,6 @@ pub struct ToolCtx {
     /// Optional Tea home directory override used to locate the Team board
     /// (`None` uses the user's Tea config dir at call time).
     pub team_home: Option<PathBuf>,
-    /// Kernel-supplied LLM bridge used by the audit gate (`plugin_market`
-    /// installs / enables). `None` in unit tests and non-kernel contexts.
-    pub audit_llm: Option<Arc<dyn crate::audit_llm::AuditLlm>>,
 }
 
 impl ToolCtx {
@@ -97,7 +94,6 @@ impl ToolCtx {
             cua_config_dir: None,
             team_member: None,
             team_home: None,
-            audit_llm: None,
         }
     }
 

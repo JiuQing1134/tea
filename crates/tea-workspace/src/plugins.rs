@@ -792,18 +792,22 @@ pub fn set_enabled(config_dir: &Path, name: &str, enabled: bool) -> Result<Plugi
 }
 
 // ---------------------------------------------------------------------------
-// Opt-in security audit plugin (`tea-audit`)
+// Opt-in security audit plugin (`tea-audit`, engine compiled on install)
 // ---------------------------------------------------------------------------
 
-/// Name of the opt-in security-audit plugin. Its canonical source lives in the
-/// Tea GitHub repository under [`AUDIT_PLUGIN_DIR`]; the audit gate in
-/// `tea-tools` / `tea-cli` only runs when this plugin is installed in
-/// `<config_dir>/plugins/tea-audit/` **and** enabled in `plugins/state.json`.
+/// Name of the opt-in security-audit plugin. Its canonical source — including
+/// the standalone Rust crate that builds the `tea-audit-plugin` engine — lives
+/// in the Tea GitHub repository under [`AUDIT_PLUGIN_DIR`]. Tea's own binaries
+/// compile none of it; the audit gate in `tea-tools` / `tea-cli` only runs when
+/// the plugin is installed, its engine binary has been compiled and it is
+/// enabled.
 pub const AUDIT_PLUGIN_NAME: &str = "tea-audit";
 /// GitHub repository hosting the audit plugin.
 pub const AUDIT_PLUGIN_REPO: &str = "https://github.com/JiuQing1134/tea";
 /// Directory of the audit plugin inside [`AUDIT_PLUGIN_REPO`].
 pub const AUDIT_PLUGIN_DIR: &str = "plugins/tea-audit";
+/// File name of the compiled plugin engine inside `<plugin>/bin/`.
+pub const AUDIT_PLUGIN_BIN: &str = "tea-audit-plugin";
 
 /// Installation / activation state of the opt-in audit plugin.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -812,6 +816,9 @@ pub struct AuditPluginStatus {
     pub installed: bool,
     /// True only when installed **and** explicitly enabled in `plugins/state.json`.
     pub enabled: bool,
+    /// True when the compiled plugin engine exists (`bin/tea-audit-plugin[.exe]`).
+    #[serde(default)]
+    pub ready: bool,
     pub version: String,
     pub path: String,
 }
@@ -821,48 +828,259 @@ pub fn audit_plugin_dir(config_dir: &Path) -> PathBuf {
     plugins_root(config_dir).join(AUDIT_PLUGIN_NAME)
 }
 
+/// Hidden-console command builder (Windows GUI hosts must not flash a console
+/// for the plugin engine / cargo).
+fn quiet_command(program: &std::ffi::OsStr) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn audit_plugin_bin_in(plugin_dir: &Path) -> Option<PathBuf> {
+    let bin_dir = plugin_dir.join("bin");
+    let exe = if cfg!(windows) { format!("{AUDIT_PLUGIN_BIN}.exe") } else { AUDIT_PLUGIN_BIN.to_string() };
+    let p = bin_dir.join(exe);
+    if p.is_file() {
+        return Some(p);
+    }
+    // Test / scripting fallback: a `.cmd` wrapper on Windows (run through cmd /C).
+    #[cfg(windows)]
+    {
+        let cmd = bin_dir.join(format!("{AUDIT_PLUGIN_BIN}.cmd"));
+        if cmd.is_file() {
+            return Some(cmd);
+        }
+    }
+    None
+}
+
+/// Path of the compiled audit plugin engine for `config_dir`, if installed.
+/// `TEA_AUDIT_PLUGIN_BIN` overrides the location (development / tests).
+pub fn audit_plugin_bin(config_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TEA_AUDIT_PLUGIN_BIN").filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    audit_plugin_bin_in(&audit_plugin_dir(config_dir))
+}
+
 /// Current state of the opt-in audit plugin. A plugin directory only counts as
 /// installed when its `plugin.json` parses and names `tea-audit`; enabled
 /// requires an explicit `true` entry in `plugins/state.json` (installing a
-/// plugin always writes `false`, so a fresh install never activates the gate).
+/// plugin always writes `false`); `ready` means the compiled plugin engine is
+/// present.
 pub fn audit_plugin_status(config_dir: &Path) -> AuditPluginStatus {
     let dir = audit_plugin_dir(config_dir);
     let manifest = read_manifest(&dir).ok().filter(|m| m.name == AUDIT_PLUGIN_NAME);
     let installed = manifest.is_some();
     let enabled = installed && load_state(config_dir).get(AUDIT_PLUGIN_NAME).copied().unwrap_or(false);
+    let ready = installed && audit_plugin_bin_in(&dir).is_some();
     AuditPluginStatus {
         name: AUDIT_PLUGIN_NAME.to_string(),
         installed,
         enabled,
+        ready,
         version: manifest.map(|m| m.version).unwrap_or_default(),
         path: if installed { dir.display().to_string() } else { String::new() },
     }
 }
 
-/// True when the audit gate should run: the `tea-audit` plugin is installed and
-/// enabled. Every audit call site (the `plugin_market` tool, the `skill`
-/// first-use gate, the CLI install gates) checks this; without the plugin the
-/// gates are dormant and installs/enables proceed unaudited.
+/// True when the audit gate should run: the `tea-audit` plugin is installed,
+/// its compiled engine binary is present and it is enabled. Every audit call
+/// site (the `plugin_market` tool, the `skill` first-use gate, the CLI install
+/// gates and `te audit ...`) checks this; without it the gates are dormant.
 pub fn audit_plugin_active(config_dir: &Path) -> bool {
-    audit_plugin_status(config_dir).enabled
+    let st = audit_plugin_status(config_dir);
+    st.enabled && st.ready
+}
+
+/// Invoke the compiled audit plugin engine with one JSON request (written to
+/// stdin) and parse its single-JSON-object reply (stdout). See
+/// `plugins/tea-audit/src/protocol.rs`.
+pub fn call_audit_plugin(config_dir: &Path, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let bin = audit_plugin_bin(config_dir)
+        .ok_or_else(|| "tea-audit plugin engine is not installed (install the audit plugin in Settings → Plugins)".to_string())?;
+    let mut cmd = if cfg!(windows) && matches!(bin.extension().and_then(|e| e.to_str()), Some("cmd") | Some("bat")) {
+        let mut c = quiet_command(std::ffi::OsStr::new("cmd"));
+        c.arg("/C").arg(&bin);
+        c
+    } else {
+        quiet_command(bin.as_os_str())
+    };
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("failed to start audit plugin `{}`: {e}", bin.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(request.to_string().as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("audit plugin failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+        let mut detail = stdout.trim().chars().take(300).collect::<String>();
+        if !stderr.trim().is_empty() {
+            detail.push_str(&format!(" [stderr: {}]", stderr.trim().chars().take(300).collect::<String>()));
+        }
+        format!("audit plugin returned invalid JSON ({e}): {detail}")
+    })?;
+    if let Some(err) = value.get("error").and_then(|e| e.as_str()) {
+        return Err(err.to_string());
+    }
+    Ok(value)
+}
+
+/// Find `cargo` for building the plugin engine: `CARGO` env → `cargo` on PATH
+/// → `<home>/.cargo/bin/cargo[.exe]`.
+fn find_cargo() -> Option<PathBuf> {
+    if let Some(c) = std::env::var_os("CARGO").filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if quiet_command(std::ffi::OsStr::new("cargo"))
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return Some(PathBuf::from("cargo"));
+    }
+    if let Some(home) = tea_context::prompt::default_home_dir() {
+        let exe = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let p = home.join(".cargo").join("bin").join(exe);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn copy_plugin_source_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s == "target" || name_s == "bin" || name_s.starts_with('.') {
+            continue;
+        }
+        let target = dst.join(&name);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_plugin_source_tree(&path, &target)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &target).map_err(|e| format!("copy {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Compile the standalone `plugins/tea-audit` crate (`tea-audit-plugin` engine)
+/// and place the result at `<plugin_dir>/bin/tea-audit-plugin[.exe]`.
+///
+/// The source is copied to an ASCII-only build directory (Windows `%PUBLIC%`,
+/// else the temp dir) so non-ASCII user-profile paths never reach the toolchain.
+/// Dependencies come from the plugin's own `Cargo.lock`; the first attempt is
+/// offline (crates already cached by a Tea build), falling back to online.
+/// Returns the installed binary path.
+pub fn build_audit_plugin_binary(config_dir: &Path) -> Result<PathBuf, String> {
+    let plugin_dir = audit_plugin_dir(config_dir);
+    if !plugin_dir.join("Cargo.toml").is_file() {
+        return Err(format!("audit plugin source is missing in {} (reinstall the plugin)", plugin_dir.display()));
+    }
+    if let Some(existing) = audit_plugin_bin_in(&plugin_dir) {
+        return Ok(existing);
+    }
+    let cargo = find_cargo().ok_or_else(|| {
+        "Rust toolchain not found: installing the audit plugin compiles its engine and needs `cargo` (install Rust or add `~/.cargo/bin` to PATH)".to_string()
+    })?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = if cfg!(windows) {
+        std::env::var_os("PUBLIC").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::temp_dir()
+    };
+    let build_dir = base.join(format!("tea-audit-build-{}-{stamp}", std::process::id()));
+    let result = (|| -> Result<PathBuf, String> {
+        copy_plugin_source_tree(&plugin_dir, &build_dir)?;
+        let target_dir = build_dir.join("target");
+        let manifest = build_dir.join("Cargo.toml");
+        let mut last_err = String::new();
+        let mut built = false;
+        for offline in [true, false] {
+            let mut cmd = quiet_command(cargo.as_os_str());
+            cmd.arg("build").arg("--release").arg("--locked").arg("--manifest-path").arg(&manifest);
+            if offline {
+                cmd.arg("--offline");
+            }
+            cmd.env("CARGO_TARGET_DIR", &target_dir);
+            let output = cmd.output().map_err(|e| format!("failed to run cargo: {e}"))?;
+            if output.status.success() {
+                built = true;
+                break;
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            last_err = format!("cargo build failed: {}", tail.trim());
+        }
+        if !built {
+            return Err(format!("failed to compile the audit plugin engine ({last_err})"));
+        }
+        let exe = if cfg!(windows) { format!("{AUDIT_PLUGIN_BIN}.exe") } else { AUDIT_PLUGIN_BIN.to_string() };
+        let built_bin = target_dir.join("release").join(&exe);
+        if !built_bin.is_file() {
+            return Err(format!("cargo build succeeded but {} is missing", built_bin.display()));
+        }
+        let bin_dir = plugin_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
+        let dest = bin_dir.join(&exe);
+        std::fs::copy(&built_bin, &dest).map_err(|e| format!("install {}: {e}", dest.display()))?;
+        Ok(dest)
+    })();
+    let _ = std::fs::remove_dir_all(&build_dir);
+    result
 }
 
 /// Install the opt-in `tea-audit` plugin on explicit user request (Settings →
 /// Plugins → security audit plugin, or `te plugins install --name tea-audit`).
 ///
-/// Downloads only `plugins/tea-audit/` from [`AUDIT_PLUGIN_REPO`] via the
-/// GitHub API (no full-repository clone) and installs it **disabled** —
-/// enabling is a separate explicit step. `TEA_AUDIT_PLUGIN_PATH` overrides the
-/// source with a local plugin directory (development / offline / tests).
+/// 1. Downloads only `plugins/tea-audit/` from [`AUDIT_PLUGIN_REPO`] via the
+///    GitHub API (no full-repository clone) and installs it **disabled**;
+/// 2. compiles its standalone Rust crate into `<plugin>/bin/tea-audit-plugin[.exe]`
+///    (Tea's own binaries contain no audit engine);
+/// 3. leaves enabling to a separate explicit user step.
+/// `TEA_AUDIT_PLUGIN_PATH` overrides the source with a local plugin directory
+/// (development / offline / tests).
 pub fn install_audit_plugin(config_dir: &Path) -> Result<PluginInfo, String> {
-    if let Some(path) = std::env::var_os("TEA_AUDIT_PLUGIN_PATH").filter(|p| !p.is_empty()) {
+    let info = if let Some(path) = std::env::var_os("TEA_AUDIT_PLUGIN_PATH").filter(|p| !p.is_empty()) {
         let dir = PathBuf::from(path);
         if !dir.join("plugin.json").is_file() {
             return Err(format!("TEA_AUDIT_PLUGIN_PATH is not a plugin directory (missing plugin.json): {}", dir.display()));
         }
-        return install(Path::new("."), config_dir, None, Some(&dir.to_string_lossy()), None);
+        install(Path::new("."), config_dir, None, Some(&dir.to_string_lossy()), None)?
+    } else {
+        crate::sources::install_github_plugin_dir(config_dir, AUDIT_PLUGIN_REPO, AUDIT_PLUGIN_DIR, AUDIT_PLUGIN_NAME)?
+    };
+    let plugin_dir = audit_plugin_dir(config_dir);
+    if audit_plugin_bin_in(&plugin_dir).is_none() {
+        build_audit_plugin_binary(config_dir)?;
     }
-    crate::sources::install_github_plugin_dir(config_dir, AUDIT_PLUGIN_REPO, AUDIT_PLUGIN_DIR, AUDIT_PLUGIN_NAME)
+    Ok(info)
 }
 
 fn enabled_manifests(config_dir: &Path) -> Vec<(PathBuf, PluginManifest)> {
@@ -1357,6 +1575,24 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("prompts/audit_system.md"), "audit prompt fixture\n").unwrap();
+        // Prebuilt engine stub: install_audit_plugin skips compilation when
+        // `bin/` already contains the engine binary (tests / scripting).
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let stub = r#"{"blocked":false,"from_cache":false,"verdict":"safe","summary":"ok","model":"stub","kind":"skill","id":"demo"}"#;
+        #[cfg(windows)]
+        std::fs::write(
+            bin_dir.join("tea-audit-plugin.cmd"),
+            format!("@echo off\r\nmore >nul\r\necho {}\r\n", stub),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin_dir.join("tea-audit-plugin");
+            std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", stub)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         dir
     }
 
@@ -1384,8 +1620,14 @@ mod tests {
         std::fs::write(cfg.join("plugins/tea-audit/plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
         std::fs::remove_file(cfg.join("plugins/state.json")).unwrap();
         let st = audit_plugin_status(&cfg);
-        assert!(st.installed && !st.enabled, "{st:?}");
+        assert!(st.installed && !st.enabled && !st.ready, "{st:?}");
         assert!(!audit_plugin_active(&cfg));
+        // Enabled + files present but no compiled engine → still dormant.
+        std::fs::write(cfg.join("plugins/state.json"), r#"{"tea-audit": true}"#).unwrap();
+        let st = audit_plugin_status(&cfg);
+        assert!(st.installed && st.enabled && !st.ready, "{st:?}");
+        assert!(!audit_plugin_active(&cfg), "enabled without the compiled engine must stay dormant");
+        std::fs::remove_file(cfg.join("plugins/state.json")).unwrap();
         std::fs::remove_dir_all(cfg.join("plugins/tea-audit")).unwrap();
 
         // Explicit install (Settings / `te plugins install --name tea-audit`) routes the
@@ -1399,7 +1641,7 @@ mod tests {
         assert!(cfg.join("plugins/tea-audit/skills/audit/SKILL.md").is_file());
         assert!(cfg.join("plugins/tea-audit/prompts/audit_system.md").is_file());
         let st = audit_plugin_status(&cfg);
-        assert!(st.installed && !st.enabled && st.version == "1.0.0", "{st:?}");
+        assert!(st.installed && !st.enabled && st.ready && st.version == "1.0.0", "{st:?}");
         assert!(!audit_plugin_active(&cfg));
         assert!(tea_context::discover_skills_in(&cwd, &cfg).is_empty(), "disabled plugin skills stay hidden");
 
@@ -1408,6 +1650,10 @@ mod tests {
         assert!(audit_plugin_active(&cfg));
         let skills = tea_context::discover_skills_in(&cwd, &cfg);
         assert!(skills.iter().any(|(n, _)| n == "audit"), "{skills:?}");
+        // The compiled engine is reachable through the generic JSON bridge.
+        let reply = call_audit_plugin(&cfg, &serde_json::json!({"op": "gate", "kind": "skill", "id": "demo", "ledger": "x"})).expect("stub engine replies");
+        assert_eq!(reply["blocked"], false, "{reply}");
+        assert_eq!(reply["verdict"], "safe", "{reply}");
 
         // Disable → dormant again; remove → gone entirely.
         set_enabled(&cfg, "tea-audit", false).unwrap();

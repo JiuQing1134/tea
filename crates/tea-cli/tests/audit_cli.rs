@@ -25,6 +25,69 @@ fn nanos() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
+/// Built engine binary of the standalone `plugins/tea-audit` crate. The audit
+/// engine is not compiled into Tea; these end-to-end tests build it once with
+/// its own target dir (separate from the outer cargo target dir, so there is no
+/// lock conflict) and install it into each isolated config dir like Settings does.
+fn plugin_engine() -> PathBuf {
+    static ENGINE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            if let Ok(p) = std::env::var("TEA_AUDIT_PLUGIN_BIN") {
+                let p = PathBuf::from(p);
+                if p.is_file() {
+                    return p;
+                }
+            }
+            let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("repo root");
+            let plugin_dir = repo.join("plugins/tea-audit");
+            let exe = if cfg!(windows) { "tea-audit-plugin.exe" } else { "tea-audit-plugin" };
+            // The MinGW linker breaks on target paths containing spaces (e.g. the
+            // repo checkout under "My agent"), so build into a space-free cache dir
+            // (Windows `%PUBLIC%`, else the temp dir) — same approach as
+            // `tea_workspace::plugins::build_audit_plugin_binary`.
+            let cache_base = if cfg!(windows) {
+                std::env::var_os("PUBLIC").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(std::env::temp_dir)
+            } else {
+                std::env::temp_dir()
+            };
+            let target_dir = cache_base.join("tea-audit-plugin-test-target");
+            let target = target_dir.join("release").join(exe);
+            if target.is_file() {
+                return target;
+            }
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let build = |extra: &[&str]| -> std::process::Output {
+                let mut cmd = std::process::Command::new(&cargo);
+                cmd.args(["build", "--release", "--locked", "--manifest-path"]).arg(plugin_dir.join("Cargo.toml"));
+                cmd.args(extra);
+                cmd.env("CARGO_TARGET_DIR", &target_dir);
+                cmd.output().expect("run cargo to build the audit plugin engine")
+            };
+            // Offline first (deps already cached by a Tea build), then online.
+            let mut out = build(&["--offline"]);
+            if !out.status.success() {
+                out = build(&[]);
+            }
+            assert!(out.status.success(), "audit plugin engine build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(target.is_file(), "plugin engine binary missing at {}", target.display());
+            target
+        })
+        .clone()
+}
+
+/// Install the compiled audit plugin engine into an isolated config dir
+/// (same layout as Settings → Plugins → Install audit plugin produces).
+fn seed_plugin_engine(cfg: &std::path::Path, enabled: bool) {
+    let plug = cfg.join("plugins").join("tea-audit");
+    std::fs::create_dir_all(plug.join("bin")).unwrap();
+    std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0","skills":["skills/audit"]}"#).unwrap();
+    let exe = if cfg!(windows) { "tea-audit-plugin.exe" } else { "tea-audit-plugin" };
+    std::fs::copy(plugin_engine(), plug.join("bin").join(exe)).unwrap();
+    let state = if enabled { r#"{"tea-audit": true}"# } else { r#"{"tea-audit": false}"# };
+    std::fs::write(cfg.join("plugins").join("state.json"), state).unwrap();
+}
+
 fn setup(name: &str) -> Env {
     let root = std::env::temp_dir().join(format!("tea_cli_audit_{name}_{}_{}", std::process::id(), nanos()));
     let _ = std::fs::remove_dir_all(&root);
@@ -34,12 +97,9 @@ fn setup(name: &str) -> Env {
     for d in [&ws, &cfg, &home] {
         std::fs::create_dir_all(d).unwrap();
     }
-    // Seed the opt-in `tea-audit` plugin as installed + enabled in the isolated
-    // config dir: the audit gate is dormant without it (see the dormant test).
-    let plug = cfg.join("plugins").join("tea-audit");
-    std::fs::create_dir_all(&plug).unwrap();
-    std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0","skills":["skills/audit"]}"#).unwrap();
-    std::fs::write(cfg.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
+    // Seed the opt-in `tea-audit` plugin (compiled engine + enabled state) in the
+    // isolated config dir: the audit gate is dormant without it (see the dormant test).
+    seed_plugin_engine(&cfg, true);
     Env { root, ws, cfg, home }
 }
 
@@ -543,18 +603,15 @@ fn install_gates_are_dormant_without_the_opt_in_audit_plugin() {
     assert_eq!(json_stdout(&out)["ok"], true, "{out}");
     assert!(!env.cfg.join("audit_config.json").exists(), "dormant gates must not write a ledger");
 
-    // Installing the plugin alone (disabled) is still dormant.
-    let plug = env.cfg.join("plugins/tea-audit");
-    std::fs::create_dir_all(&plug).unwrap();
-    std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
-    std::fs::write(env.cfg.join("plugins/state.json"), r#"{"tea-audit": false}"#).unwrap();
+    // Installing the plugin alone (disabled, engine compiled) is still dormant.
+    seed_plugin_engine(&env.cfg, false);
     let (code, out, err) = run_with_env(&env, NO_KEY_PROVIDER, &["skills", "install", "--name", "code-review-checklist"]);
     assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
     assert!(combined(&out, &err).contains("installed skill `code-review-checklist`"), "{out}\n{err}");
     assert!(!env.cfg.join("audit_config.json").exists());
 
     // Enabling the plugin activates the gate: the no-key provider now blocks.
-    std::fs::write(env.cfg.join("plugins/state.json"), r#"{"tea-audit": true}"#).unwrap();
+    seed_plugin_engine(&env.cfg, true);
     let (code, out, err) = run_with_env(&env, NO_KEY_PROVIDER, &["skills", "install", "--name", "systematic-debugging"]);
     assert_eq!(code, 2, "stdout: {out}\nstderr: {err}");
     assert!(combined(&out, &err).contains("审计未通过"), "{out}\n{err}");

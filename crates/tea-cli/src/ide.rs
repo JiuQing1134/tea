@@ -362,7 +362,7 @@ pub fn skills_cmd(a: SkillsCli) -> anyhow::Result<i32> {
                 // success (skipped for the offline mock provider).
                 let dir = cfg.join("skills").join(&info.name);
                 let source = install_source_label(&name, &path, &url);
-                let gate = crate::audit_gate::gate_install(tea_audit::AuditKind::Skill, &info.name, source.as_deref(), &dir);
+                let gate = crate::audit_gate::gate_install("skill", &info.name, source.as_deref(), &dir);
                 let gate_code = crate::audit_gate::report_install_gate(&gate, a.json);
                 if gate_code != 0 {
                     if a.json {
@@ -497,7 +497,7 @@ pub fn plugins_cmd(a: PluginsCli) -> anyhow::Result<i32> {
                     }
                 };
                 let source = install_source_label(&name, &path, &url);
-                let gate = crate::audit_gate::gate_install(tea_audit::AuditKind::Plugin, &info.name, source.as_deref(), &dir);
+                let gate = crate::audit_gate::gate_install("plugin", &info.name, source.as_deref(), &dir);
                 let gate_code = crate::audit_gate::report_install_gate(&gate, a.json);
                 if gate_code != 0 {
                     // Third-party plugins stay disabled until the user reviews the

@@ -79,6 +79,9 @@ enum Cmd {
     Layout(layout_cli::LayoutCli),
     /// Audit third-party skills/plugins/MCP servers (ledger status, list, trust, revoke, rescan, deterministic scan).
     Audit(audit_cli::AuditCli),
+    /// Internal helper for the standalone audit plugin engine: one-shot model completion (JSON stdin/stdout)
+    #[command(name = "__llm_complete", hide = true)]
+    LlmComplete,
     /// Direct desktop control via the Computer Use backend (windows, screenshots, keyboard/mouse) for UI testing and automation.
     Cua(cua_cli::CuaCli),
     /// Print environment probe (config, keys, sandbox availability).
@@ -980,6 +983,7 @@ async fn main() {
         Cmd::Layout(a) => layout_cli::run(a),
         Cmd::Cua(a) => cua_cli::run(a),
         Cmd::Audit(a) => audit_cli::run(a),
+        Cmd::LlmComplete => crate::audit_gate::run_llm_complete(),
         Cmd::Doctor => run::doctor(),
     };
     match code {

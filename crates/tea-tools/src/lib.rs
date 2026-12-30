@@ -1,6 +1,5 @@
 pub mod artifact;
 pub mod ask_user;
-pub mod audit_llm;
 pub mod bus_tools;
 pub mod computer;
 pub mod consent;

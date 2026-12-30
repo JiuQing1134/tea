@@ -1,0 +1,25 @@
+[package]
+name = "tea-audit"
+version = "1.0.0"
+edition = "2021"
+description = "Tea security audit plugin: standalone audit engine + CLI spoken to by Tea over JSON"
+publish = false
+
+[lib]
+name = "tea_audit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tea-audit-plugin"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+fs2 = "0.4"
+
+# Standalone crate: compiled & installed on demand when the user installs this
+# plugin (Tea's workspace does not compile it).
+[workspace]

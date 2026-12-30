@@ -494,7 +494,9 @@
     "Remove audit plugin": "移除审计插件",
     "Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit).": "在安装或首次使用前审计第三方技能、插件与 MCP 服务器。可选功能——默认不安装；安装时按需从 Tea GitHub 仓库下载（plugins/tea-audit）。",
     "Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29).": "启用风险：审计插件包含用于识别恶意行为的真实攻击命令示例（PowerShell 下载命令 / 编码命令等），杀毒软件（如火绒）可能把包含这些文本的文件或二进制误判为病毒并删除（2026-12-29 的 Backdoor/Meterpreter.bd 误报）。",
-    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "启用后，Tea 会把第三方技能、插件与 MCP 配置的内容发送给你配置的模型进行审查，并可能在安装或首次使用前阻止，直到你信任该版本。"
+    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "启用后，Tea 会把第三方技能、插件与 MCP 配置的内容发送给你配置的模型进行审查，并可能在安装或首次使用前阻止，直到你信任该版本。",
+    "Build audit plugin": "编译审计插件",
+    "Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required).": "安装会下载源码并用本机 cargo 编译插件引擎（需要 Rust 工具链）。"
   },
   "ja": {
     "No taint flag is set.": "taint フラグは設定されていません。",
@@ -991,7 +993,9 @@
     "Remove audit plugin": "監査プラグインを削除",
     "Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit).": "サードパーティのスキル・プラグイン・MCP サーバーをインストール前または初回使用前に監査します。任意機能——既定ではインストールされず、必要時に Tea の GitHub リポジトリ（plugins/tea-audit）からダウンロードされます。",
     "Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29).": "有効化のリスク：監査プラグインには検出シグネチャとして使われる現実的な攻撃コマンド例（PowerShell のダウンロード／エンコードコマンドなど）が含まれています。ウイルス対策ソフト（火绒など）が、これらのテキストを含むファイルやバイナリを誤検出して削除する可能性があります（2026-12-29 の Backdoor/Meterpreter.bd 誤検出）。",
-    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "有効にすると、Tea はサードパーティのスキル・プラグイン・MCP 設定の内容を設定済みのモデルに送信してレビューし、そのバージョンを信頼するまでインストールや初回使用をブロックすることがあります。"
+    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "有効にすると、Tea はサードパーティのスキル・プラグイン・MCP 設定の内容を設定済みのモデルに送信してレビューし、そのバージョンを信頼するまでインストールや初回使用をブロックすることがあります。",
+    "Build audit plugin": "監査プラグインをビルド",
+    "Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required).": "インストール時はソースをダウンロードし、ローカルの cargo でプラグインエンジンをビルドします（Rust ツールチェーンが必要です）。"
   },
   "ko": {
     "No taint flag is set.": "taint 플래그가 설정되어 있지 않습니다.",
@@ -1488,7 +1492,9 @@
     "Remove audit plugin": "감사 플러그인 제거",
     "Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit).": "설치 또는 첫 사용 전에 서드파티 스킬·플러그인·MCP 서버를 감사합니다. 선택 기능 — 기본적으로 설치되지 않으며, 설치 시 Tea GitHub 저장소(plugins/tea-audit)에서 필요할 때 내려받습니다.",
     "Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29).": "활성화 위험: 감사 플러그인에는 탐지 시그니처로 쓰이는 실제 공격 명령 예시(PowerShell 다운로드/인코딩 명령 등)가 포함되어 있습니다. 백신(예: Huorong)이 이 텍스트가 들어간 파일이나 바이너리를 오탐하여 삭제할 수 있습니다(2026-12-29 Backdoor/Meterpreter.bd 오탐).",
-    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "활성화하면 Tea가 서드파티 스킬·플러그인·MCP 설정의 내용을 설정한 모델로 보내 검토하며, 해당 버전을 신뢰할 때까지 설치나 첫 사용을 차단할 수 있습니다."
+    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "활성화하면 Tea가 서드파티 스킬·플러그인·MCP 설정의 내용을 설정한 모델로 보내 검토하며, 해당 버전을 신뢰할 때까지 설치나 첫 사용을 차단할 수 있습니다.",
+    "Build audit plugin": "감사 플러그인 빌드",
+    "Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required).": "설치 시 소스를 내려받아 로컬 cargo 로 플러그인 엔진을 컴파일합니다(Rust 도구 체인이 필요합니다)."
   },
   "ru": {
     "No taint flag is set.": "Флаг taint не установлен.",
@@ -1985,7 +1991,9 @@
     "Remove audit plugin": "Удалить плагин аудита",
     "Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit).": "Проверяет сторонние навыки, плагины и MCP-серверы перед установкой или первым использованием. Необязательно — по умолчанию не устанавливается; загружается по запросу из репозитория Tea на GitHub (plugins/tea-audit).",
     "Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29).": "Риск включения: плагин аудита содержит реалистичные примеры атакующих команд (загрузка / кодированные команды PowerShell), используемые как сигнатуры обнаружения. Антивирус (например, Huorong) может ложно определить и удалить эти файлы или бинарники с ними (ложное срабатывание Backdoor/Meterpreter.bd 2026-12-29).",
-    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "После включения Tea отправляет содержимое сторонних навыков, плагинов и конфигураций MCP настроенной модели для проверки и может блокировать установку или первое использование, пока вы не доверитесь этой версии."
+    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "После включения Tea отправляет содержимое сторонних навыков, плагинов и конфигураций MCP настроенной модели для проверки и может блокировать установку или первое использование, пока вы не доверитесь этой версии.",
+    "Build audit plugin": "Собрать плагин аудита",
+    "Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required).": "При установке исходники загружаются и движок плагина компилируется локальным cargo (требуется Rust toolchain)."
   },
   "fr": {
     "No taint flag is set.": "Aucun indicateur taint n’est défini.",
@@ -2482,7 +2490,9 @@
     "Remove audit plugin": "Supprimer le plugin d'audit",
     "Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit).": "Audite les compétences, plugins et serveurs MCP tiers avant l'installation ou la première utilisation. Facultatif — non installé par défaut ; téléchargé à la demande depuis le dépôt GitHub de Tea (plugins/tea-audit).",
     "Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29).": "Risque d'activation : le plugin d'audit contient des exemples réalistes de commandes d'attaque (téléchargement / commandes encodées PowerShell) utilisés comme signatures de détection. Un antivirus (ex. Huorong) peut signaler à tort et supprimer ces fichiers ou les binaires qui les contiennent (faux positif Backdoor/Meterpreter.bd du 2026-12-29).",
-    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "Une fois activé, Tea envoie le contenu des compétences, plugins et configurations MCP tiers au modèle configuré pour examen, et peut bloquer les installations ou premières utilisations jusqu'à ce que vous fassiez confiance à cette version."
+    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "Une fois activé, Tea envoie le contenu des compétences, plugins et configurations MCP tiers au modèle configuré pour examen, et peut bloquer les installations ou premières utilisations jusqu'à ce que vous fassiez confiance à cette version.",
+    "Build audit plugin": "Compiler le plugin d'audit",
+    "Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required).": "L'installation télécharge les sources et compile le moteur du plugin localement avec cargo (une chaîne d'outils Rust est requise)."
   },
   "de": {
     "No taint flag is set.": "Kein taint-Flag ist gesetzt.",
@@ -2979,6 +2989,8 @@
     "Remove audit plugin": "Audit-Plugin entfernen",
     "Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit).": "Prüft Skills, Plugins und MCP-Server von Drittanbietern vor der Installation oder ersten Nutzung. Optional — standardmäßig nicht installiert; wird bei Bedarf aus dem Tea-GitHub-Repository (plugins/tea-audit) geladen.",
     "Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29).": "Aktivierungsrisiko: Das Audit-Plugin enthält realistische Angriffsbefehls-Beispiele (PowerShell-Download-/kodierte Befehle) als Erkennungssignaturen. Virenscanner (z. B. Huorong) können diese Dateien oder Binärdateien mit diesen Texten fälschlich melden und löschen (Backdoor/Meterpreter.bd-Fehlalarm am 2026-12-29).",
-    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "Wenn aktiviert, sendet Tea die Inhalte von Skills, Plugins und MCP-Konfigurationen Dritter zur Prüfung an das konfigurierte Modell und kann Installationen oder die erste Nutzung blockieren, bis Sie dieser Version vertrauen."
+    "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "Wenn aktiviert, sendet Tea die Inhalte von Skills, Plugins und MCP-Konfigurationen Dritter zur Prüfung an das konfigurierte Modell und kann Installationen oder die erste Nutzung blockieren, bis Sie dieser Version vertrauen.",
+    "Build audit plugin": "Audit-Plugin bauen",
+    "Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required).": "Bei der Installation werden die Quellen geladen und die Plugin-Engine lokal mit cargo kompiliert (Rust-Toolchain erforderlich)."
   }
 }

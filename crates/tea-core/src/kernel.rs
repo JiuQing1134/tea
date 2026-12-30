@@ -1749,14 +1749,6 @@ impl Runner {
         self
     }
 
-    /// Kernel-supplied audit LLM for the audit gate (`plugin_market` installs /
-    /// enables, first-use checks). Uses the summarizer-role model when the
-    /// host configured one, otherwise the main model.
-    fn audit_llm(&self, cfg: &RunConfig) -> Option<Arc<dyn tea_tools::audit_llm::AuditLlm>> {
-        let model = cfg.role_models.summarizer.clone().unwrap_or_else(|| cfg.model.clone());
-        Some(Arc::new(crate::audit_llm::ProviderAuditLlm { provider: self.provider.clone(), model }))
-    }
-
     /// Install a transient streaming-delta hook (RPC `stream_delta`).
     pub fn with_delta_hook(mut self, hook: DeltaHook) -> Self {
         self.delta_hook = Some(hook);
@@ -4052,7 +4044,6 @@ impl Runner {
                             step_timeout_ms: cfg.step_timeout_ms,
                             team_member: self.team_member_id(),
                             team_home: cfg.team_home.clone(),
-                            audit_llm: self.audit_llm(cfg),
                             ..self.ctx.clone()
                         };
                         // Same per-step timeout as normal dispatch so a hung
@@ -4354,7 +4345,6 @@ impl Runner {
                 step_timeout_ms: cfg.step_timeout_ms,
                 team_member: self.team_member_id(),
                 team_home: cfg.team_home.clone(),
-                audit_llm: self.audit_llm(cfg),
                 ..self.ctx.clone()
             };
             // Mark the event-log position before any tool in this step runs so
