@@ -5283,3 +5283,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+#[path = "sources_props.rs"]
+mod props;

@@ -3092,3 +3092,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+#[path = "hub_props.rs"]
+mod props;

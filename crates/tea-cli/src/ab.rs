@@ -2749,3 +2749,7 @@ mod tests {
         assert!(md.contains("guard: off"), "{md}");
     }
 }
+
+#[cfg(test)]
+#[path = "ab_props.rs"]
+mod props;
