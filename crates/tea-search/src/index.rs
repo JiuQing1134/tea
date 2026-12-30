@@ -524,8 +524,8 @@ fn sync_one(index_dir: &Path, manifest: &mut Manifest, src: &SessionSource, stat
         return rebuild_one(index_dir, manifest, src, &seg_path, &path_str, size, mtime, &updated_at, stats);
     }
     let e = existing.expect("need_rebuild handled None");
-    if size == e.size && mtime == e.mtime_ns && seg_path.is_file() {
-        return Ok(()); // unchanged
+    if size == e.size && mtime == e.mtime_ns && seg_path.is_file() && segment_consistent(&seg_path, e.docs) {
+        return Ok(()); // unchanged and the segment still decodes to the committed doc count
     }
     if !seg_path.is_file() {
         // Segment file lost: rebuild it from the event log.
@@ -846,6 +846,49 @@ mod tests {
         // (frames have binary length/CRC headers, so decode lossily).
         let raw = String::from_utf8_lossy(&std::fs::read(index_dir.join(segment_file_name("ses_big"))).unwrap()).into_owned();
         assert!(!raw.contains("\"content\""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// INV-B-14: a corrupt segment whose event log is unchanged must be
+    /// detected and rebuilt by `sync` (previously the size/mtime fast path
+    /// returned Ok forever and search fell back to a full scan).
+    #[test]
+    fn regression_inv_b14_corrupt_segment_with_unchanged_log_is_healed_by_sync() {
+        let root = tmp("inv_b14");
+        let events_dir = root.join("sessions");
+        let index_dir = root.join("index");
+        let lines = vec![
+            ev_line("ses_h", 1, "message/user", json!({"content": "needle alpha"})),
+            ev_line("ses_h", 2, "message/assistant", json!({"blocks": [{"type": "text", "text": "needle beta"}]})),
+        ];
+        let src = write_session(&events_dir, "ses_h", &lines);
+        let idx = SessionSearch::open(&index_dir).unwrap();
+        idx.sync(std::slice::from_ref(&src)).unwrap();
+        let seg_path = index_dir.join(segment_file_name("ses_h"));
+        let original = std::fs::read(&seg_path).unwrap();
+        assert!(original.len() > 16, "segment has a frame");
+        // Flip a byte inside the frame payload (CRC mismatch) without touching
+        // the event log, so its size and mtime are unchanged.
+        let mut corrupt = original.clone();
+        let mid = 8 + (corrupt.len() - 8) / 2;
+        corrupt[mid] ^= 0xFF;
+        std::fs::write(&seg_path, &corrupt).unwrap();
+        // Search results stay correct via the full-scan fallback.
+        let frames = idx.search_blocking(&SearchRequest::new("needle"), std::slice::from_ref(&src)).unwrap();
+        assert_eq!(first_hits(&frames).len(), 1);
+        // A sync with an unchanged event log must detect the inconsistency and
+        // rebuild the segment.
+        let stats = idx.sync(std::slice::from_ref(&src)).unwrap();
+        assert_eq!(stats.sessions_rebuilt, 1, "corrupt segment must be rebuilt even when log size/mtime are unchanged");
+        let healed = std::fs::read(&seg_path).unwrap();
+        assert_eq!(healed, original, "rebuilt segment is byte-identical to the healthy one");
+        let seg = read_segment(&seg_path).unwrap();
+        assert!(!seg.torn);
+        assert_eq!(seg.total_docs, 3);
+        // Idempotent: the next sync with no changes is a no-op.
+        let stats = idx.sync(std::slice::from_ref(&src)).unwrap();
+        assert_eq!(stats.sessions_rebuilt, 0);
+        assert_eq!(stats.sessions_updated, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

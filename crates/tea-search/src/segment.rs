@@ -281,4 +281,74 @@ mod tests {
         let long = segment_file_name(&"a".repeat(300));
         assert!(long.len() <= 4 + 48 + 1 + 16 + 4, "{}", long.len());
     }
+
+    mod inv_b36_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            /// INV-B-36: decoding arbitrary/truncated/corrupt segment bytes never
+            /// panics; the reported valid prefix is bounded, frame ends are
+            /// strictly increasing and agree with `valid_end`; a non-torn decode
+            /// consumed the whole input.
+            #[test]
+            fn prop_inv_b36_decode_segment_bounds_and_ordering(
+                payload in prop::collection::vec(any::<u8>(), 0..96),
+                prefix_len in 0usize..96,
+                flip in prop::option::of((0usize..96, 1u8..=255)),
+            ) {
+                let seg = decode_segment(&payload);
+                prop_assert!(seg.valid_end as usize <= payload.len());
+                prop_assert_eq!(seg.ends.len(), seg.chunks.len());
+                prop_assert!(seg.ends.windows(2).all(|w| w[0] < w[1]));
+                prop_assert_eq!(seg.ends.last().copied().unwrap_or(0), seg.valid_end);
+                if !seg.torn {
+                    prop_assert_eq!(seg.valid_end as usize, payload.len());
+                }
+                let mut corrupted = payload.clone();
+                if let Some((p, mask)) = flip {
+                    if !corrupted.is_empty() {
+                        let pos = p % corrupted.len();
+                        corrupted[pos] ^= mask;
+                    }
+                }
+                let c = decode_segment(&corrupted);
+                prop_assert!(c.valid_end as usize <= corrupted.len());
+                prop_assert_eq!(c.ends.len(), c.chunks.len());
+
+                // Truncating a valid two-frame stream yields a prefix of its chunks.
+                let mut bytes = encode_frame(&sample_chunk()).unwrap();
+                bytes.extend_from_slice(&encode_frame(&Chunk { cursor_after: 456, docs: vec![], postings: BTreeMap::new() }).unwrap());
+                let full = decode_segment(&bytes);
+                prop_assert_eq!(full.total_docs, 2);
+                prop_assert!(!full.torn);
+                let cut = prefix_len.min(bytes.len());
+                let partial = decode_segment(&bytes[..cut]);
+                prop_assert!(partial.chunks.len() <= full.chunks.len());
+                prop_assert!(partial.valid_end as usize <= cut);
+                if cut == bytes.len() {
+                    prop_assert_eq!(partial.total_docs, 2);
+                    prop_assert!(!partial.torn);
+                }
+            }
+
+            /// INV-B-36: flipping one byte of a valid frame never decodes into a
+            /// chunk with MORE docs than the original frame (CRC rejects it).
+            #[test]
+            fn prop_inv_b36_bit_flip_never_creates_docs(pos in 0usize..512, mask in 1u8..=255) {
+                let mut bytes = encode_frame(&sample_chunk()).unwrap();
+                let idx = pos % bytes.len();
+                bytes[idx] ^= mask;
+                let seg = decode_segment(&bytes);
+                prop_assert!(seg.total_docs <= 2);
+                prop_assert!(seg.valid_end as usize <= bytes.len());
+            }
+        }
+    }
 }

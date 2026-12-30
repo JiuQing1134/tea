@@ -294,10 +294,15 @@ fn score_bytes(lower: &[u8], raw: &[u8], q: &[u8]) -> Option<i64> {
     }
     let name_start = lower.iter().rposition(|&b| b == b'/').map(|p| p + 1).unwrap_or(0);
     let name = &lower[name_start..];
-    let matched_in_name = subsequence_score(name, &raw[name_start..], q, true);
+    // Lowercasing can change byte length (`İ` U+0130 -> `i` + U+0307), so byte
+    // offsets computed on `lower` are not valid indices into `raw`. Only use
+    // `raw` for camelCase boundary detection when both have the same length;
+    // otherwise score against `lower` itself (no camel bonus, never panics).
+    let raw_aligned: &[u8] = if raw.len() == lower.len() { raw } else { lower };
+    let matched_in_name = subsequence_score(name, &raw_aligned[name_start..], q, true);
     let (base, score) = match matched_in_name {
         Some(s) => (SCORE_BASENAME, s),
-        None => (0, subsequence_score(lower, raw, q, false)?),
+        None => (0, subsequence_score(lower, raw_aligned, q, false)?),
     };
     let mut total = base + score;
     if name == q {
@@ -1058,5 +1063,82 @@ mod tests {
         idx.stop_watch();
         assert!(!idx.is_watching());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// INV-B-12: `score_bytes` must not index `raw` with byte offsets derived
+    /// from the lowercased string when `to_lowercase()` changes byte length
+    /// (`İ` U+0130 is 2 bytes -> `i` + U+0307 is 3 bytes).
+    #[test]
+    fn regression_inv_b12_search_handles_byte_expanding_lowercase() {
+        // Direct scorer check: raw = "İİ/x" (6 bytes), lower = "i\u{307}i\u{307}/x" (8 bytes).
+        let raw = "İİ/x";
+        let lower = raw.to_lowercase();
+        assert!(lower.len() > raw.len());
+        assert!(score_bytes(lower.as_bytes(), raw.as_bytes(), b"a").is_none());
+        assert!(score_bytes(lower.as_bytes(), raw.as_bytes(), b"x").is_some());
+
+        // End-to-end FileIndex::search with an ASCII query used to panic:
+        // `&raw[name_start..]` with name_start=7 > raw.len()=6.
+        let root = tmp("inv_b12");
+        std::fs::create_dir_all(root.join("İİ")).unwrap();
+        std::fs::write(root.join("İİ").join("x"), "").unwrap();
+        std::fs::write(root.join("plain.txt"), "").unwrap();
+        let idx = FileIndex::build(&root);
+        let hits = idx.search("a", 10);
+        assert!(hits.len() <= 2);
+        // Camel-case scoring on an aligned ASCII path still works.
+        let ascii = idx.search("pt", 10);
+        assert!(ascii.iter().any(|m| m.path == "plain.txt"), "{:?}", ascii.iter().map(|m| &m.path).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    mod inv_b12_props {
+        use super::super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            /// INV-B-12: scoring arbitrary Unicode paths with arbitrary Unicode
+            /// queries never panics and returns highlight indices that are
+            /// valid char boundaries of the path.
+            #[test]
+            fn prop_inv_b12_scoring_never_panics(
+                path in prop::collection::vec(
+                    prop_oneof![
+                        Just('/'), Just('.'), Just('_'), Just('-'),
+                        any::<char>(),
+                    ],
+                    0..16,
+                ).prop_map(|v| v.into_iter().collect::<String>()),
+                query in prop::collection::vec(any::<char>(), 0..5).prop_map(|v| v.into_iter().collect::<String>()),
+            ) {
+                let q = query.trim().to_lowercase();
+                prop_assume!(!q.is_empty());
+                let lower = path.to_lowercase();
+                if q.is_ascii() {
+                    let _ = score_bytes(lower.as_bytes(), path.as_bytes(), q.as_bytes());
+                    if path.is_ascii() {
+                        for i in match_indices_bytes(&path, q.as_bytes()) {
+                            prop_assert!(i < path.len());
+                        }
+                    }
+                } else {
+                    let qc: Vec<char> = q.chars().collect();
+                    let _ = score_chars(&lower, &path, &qc);
+                }
+                if !q.is_ascii() || !path.is_ascii() {
+                    let qc: Vec<char> = q.chars().collect();
+                    for i in match_indices_chars(&path, &qc) {
+                        prop_assert!(i < path.len());
+                        prop_assert!(path.is_char_boundary(i));
+                    }
+                }
+            }
+        }
     }
 }
