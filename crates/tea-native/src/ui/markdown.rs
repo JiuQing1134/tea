@@ -292,6 +292,7 @@ fn inline_job_links(text: &str, font: FontId, pal: &Palette, resolver: Option<&F
     inline_job_links_sized(text, font, pal, resolver, INLINE_CODE_SIZE)
 }
 
+#[cfg(test)]
 fn inline_job_links_sized(text: &str, font: FontId, pal: &Palette, resolver: Option<&FileLinkResolver>, code_size: f32) -> (LayoutJob, Vec<LinkSpan>) {
     inline_job_links_sized_cached(text, font, pal, resolver, code_size, None)
 }
