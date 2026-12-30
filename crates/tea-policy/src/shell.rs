@@ -96,6 +96,9 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
     }
 
     for (idx, raw) in segments.iter().enumerate() {
+        // Output redirections are inspected for every segment, including
+        // redirect-only ones (`echo a; > ../outside.txt`).
+        check_redirects(raw, root, out);
         let parsed = parse_segment(raw);
         let program = parsed.program.as_str();
         if program.is_empty() {
@@ -165,6 +168,21 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
                 }
                 push_finding(out, FindingKind::Dynamic, "Start-Process launches detached processes that cannot be tracked", false);
                 continue;
+            }
+            // POSIX process/command wrappers: unwrap so catastrophic/privileged
+            // commands (`env rm -rf /`, `command sudo …`, `xargs rm -rf`, …)
+            // cannot hide their findings behind a harmless-looking wrapper.
+            "env" | "command" | "exec" | "nohup" | "nice" | "time" | "stdbuf" | "setsid" | "timeout" | "busybox" | "xargs" => {
+                if let Some(inner) = wrapper_inner(program, &parsed.args) {
+                    push_finding(out, FindingKind::Dynamic, format!("`{program}` wrapper hides the effective command"), false);
+                    analyze_into(&inner, root, out, depth + 1);
+                    continue;
+                }
+                if matches!(program, "env" | "xargs" | "busybox") {
+                    // No identifiable inner command: still never silently allow.
+                    push_finding(out, FindingKind::Dynamic, format!("`{program}` wrapper cannot be verified before running"), false);
+                    continue;
+                }
             }
             _ => {}
         }
@@ -237,6 +255,64 @@ fn shell_wrapper_inner(lower_args: &[String], args: &[String]) -> Option<String>
     None
 }
 
+/// Extract the wrapped command line of a POSIX process/command wrapper
+/// (`env`, `command`, `exec`, `nohup`, `nice`, `time`, `stdbuf`, `setsid`,
+/// `timeout`, `busybox`, `xargs`), skipping the wrapper's own options (and
+/// `NAME=value` assignments for `env`, the duration for `timeout`).
+fn wrapper_inner(program: &str, args: &[String]) -> Option<String> {
+    let mut i = 0usize;
+    let value_flags: &[&str] = match program {
+        "env" => &["-u", "--unset", "-c", "--chdir", "-s", "--split-string"],
+        "nice" => &["-n", "--adjustment"],
+        "time" => &["-f", "--format", "-o", "--output"],
+        "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+        "timeout" => &["-s", "--signal", "-k", "--kill-after"],
+        "xargs" => &["-n", "-p", "-i", "-l", "-d", "-e", "-s", "-a", "--max-args", "--max-procs", "--replace", "--delimiter"],
+        _ => &[],
+    };
+    while i < args.len() {
+        let a = &args[i];
+        let al = a.to_lowercase();
+        if program == "command" {
+            // `command -v name` / `-V name` only report how a name resolves.
+            if al == "-v" || al == "-V" || (al.starts_with('-') && !al.starts_with("--") && (al.contains('v') || al.contains('V'))) {
+                return None;
+            }
+        }
+        if program == "exec" && al == "-a" {
+            i += 2;
+            continue;
+        }
+        if al == "--" {
+            i += 1;
+            break;
+        }
+        if al.starts_with('-') && al.len() > 1 {
+            if value_flags.contains(&al.as_str()) {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if program == "env" && a.contains('=') && !a.starts_with('=') {
+            i += 1;
+            continue;
+        }
+        if program == "timeout" {
+            // First positional argument is the duration; the command follows.
+            i += 1;
+            break;
+        }
+        break;
+    }
+    let rest = args.get(i..)?;
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.join(" "))
+    }
+}
+
 /// Split a command into top-level segments (ignoring separators inside quotes).
 fn split_segments(input: &str) -> (Vec<String>, bool) {
     let chars: Vec<char> = input.chars().collect();
@@ -279,6 +355,11 @@ fn split_segments(input: &str) -> (Vec<String>, bool) {
                 push_segment(&mut segments, &mut cur);
                 i += 1;
             }
+            '|' if i > 0 && chars[i - 1] == '>' => {
+                // `>|` (noclobber override redirect), not a pipe.
+                cur.push(c);
+                i += 1;
+            }
             '|' => {
                 push_segment(&mut segments, &mut cur);
                 if i + 1 < chars.len() && chars[i + 1] == '|' {
@@ -288,7 +369,11 @@ fn split_segments(input: &str) -> (Vec<String>, bool) {
                 }
             }
             '&' => {
-                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                if i + 2 < chars.len() && chars[i + 1] == '&' && chars[i + 2] == '>' {
+                    // `&>>` append redirect, not `&&` + redirect.
+                    cur.push(c);
+                    i += 1;
+                } else if i + 1 < chars.len() && chars[i + 1] == '&' {
                     push_segment(&mut segments, &mut cur);
                     i += 2;
                 } else if i + 1 < chars.len() && chars[i + 1] == '>' {
@@ -417,6 +502,9 @@ fn redirect_prefix(tok: &str) -> Option<(bool, Option<String>)> {
     } else if let Some(r) = head.strip_prefix("&>>") {
         (true, Some(r))
     } else if let Some(r) = head.strip_prefix("&>") {
+        (true, Some(r))
+    } else if let Some(r) = head.strip_prefix(">|") {
+        // `>|` / `>|target`: bash noclobber override output redirection.
         (true, Some(r))
     } else if let Some(r) = head.strip_prefix('>') {
         (true, Some(r))
@@ -666,7 +754,16 @@ fn check_command(program: &str, args: &[String], lower_args: &[String], raw: &st
         }
         _ => {}
     }
-    // --- output redirections: escaping the workspace / protected targets
+    let _ = raw;
+}
+
+/// Flag output redirections that escape the workspace, target a protected path,
+/// or use a variable / home-relative (`~`) target. Applied to every segment,
+/// including redirect-only segments.
+fn check_redirects(raw: &str, root: &Path, out: &mut ShellAnalysis) {
+    if !raw.contains('>') {
+        return;
+    }
     for (is_output, target) in &redirect_targets(raw) {
         if !is_output {
             continue;
@@ -686,6 +783,11 @@ fn check_command(program: &str, args: &[String], lower_args: &[String], raw: &st
             push_finding(out, FindingKind::RedirectEscape, format!("output redirection to a variable target cannot be verified: {t}"), false);
             continue;
         }
+        if t.starts_with('~') {
+            // `~` / `~user` expand to a home directory outside the workspace.
+            push_finding(out, FindingKind::RedirectEscape, format!("output redirection escapes the workspace: {t}"), false);
+            continue;
+        }
         let resolved = resolve_lexical(root, t);
         let root_norm = normalize_for_compare(root);
         if !resolved.starts_with(&root_norm) {
@@ -698,9 +800,63 @@ fn check_command(program: &str, args: &[String], lower_args: &[String], raw: &st
     }
 }
 
+/// Index of the git subcommand in `lower_args`, skipping global options such
+/// as `-C <dir>`, `-c <key>=<val>`, `--git-dir[=…]`, `--no-pager`, `-p`.
+fn git_subcommand_index(lower_args: &[String]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < lower_args.len() {
+        let a = lower_args[i].as_str();
+        if a == "--" {
+            return None;
+        }
+        if matches!(a, "-c" | "--config-env" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            // `--no-pager`, `--bare`, attached `-cK=V` / `-Cdir`, …
+            i += 1;
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+/// True when a `-c key=value` / `--config-env=key=env` override names a key
+/// that can make git run an external program.
+fn git_config_override_risky(key_value: &str) -> bool {
+    let key = key_value.split('=').next().unwrap_or("").to_lowercase();
+    ["fsmonitor", "textconv", "pager", "sshcommand", "hookspath", "external", "askpass", "filter.", ".command"].iter().any(|k| key.contains(k))
+}
+
 fn check_git(lower_args: &[String], raw: &str, out: &mut ShellAnalysis) {
-    let sub = lower_args.first().map(String::as_str).unwrap_or("");
-    let rest: Vec<&str> = lower_args.iter().skip(1).map(String::as_str).collect();
+    let Some(idx) = git_subcommand_index(lower_args) else { return };
+    // `git -c <key>=<value>` overrides can point git at an external program
+    // (`core.fsmonitor`, `core.pager`, `diff.*.textconv`, …): never rememberable.
+    let mut i = 0usize;
+    while i < idx {
+        let a = lower_args[i].as_str();
+        let value = if a == "-c" || a == "--config-env" {
+            lower_args.get(i + 1).map(String::as_str)
+        } else if let Some(v) = a.strip_prefix("-c") {
+            if a.len() > 2 {
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            a.strip_prefix("--config-env=")
+        };
+        if let Some(v) = value {
+            if git_config_override_risky(v) {
+                push_finding(out, FindingKind::Dynamic, "git config override can run an external program", false);
+            }
+        }
+        i += 1;
+    }
+    let sub = lower_args[idx].as_str();
+    let rest: Vec<&str> = lower_args.iter().skip(idx + 1).map(String::as_str).collect();
     match sub {
         "reset" if rest.contains(&"--hard") => {
             push_finding(out, FindingKind::Destructive, "git reset --hard discards uncommitted changes", true);
@@ -716,11 +872,11 @@ fn check_git(lower_args: &[String], raw: &str, out: &mut ShellAnalysis) {
                 push_finding(out, FindingKind::Irreversible, "git push publishes commits to a remote (requires approval, not rememberable)", false);
             }
         }
-        "branch" if rest.iter().any(|a| *a == "-d" || *a == "-D" || a.starts_with("--delete")) => {
-            let force = rest.iter().any(|a| *a == "-D" || *a == "-f" || *a == "--force");
-            if force {
-                push_finding(out, FindingKind::Destructive, "git branch -D force-deletes a branch", true);
-            }
+        // `lower_args` is already lowercased, so `-D` and `-d` both arrive as
+        // `-d`; treat every branch deletion as destructive (previously `-D`
+        // produced no finding at all).
+        "branch" if rest.iter().any(|a| *a == "-d" || a.starts_with("--delete")) => {
+            push_finding(out, FindingKind::Destructive, "git branch deletion requires approval", true);
         }
         "stash" if rest.first() == Some(&"clear") => {
             push_finding(out, FindingKind::Destructive, "git stash clear drops all stashes", true);
@@ -733,27 +889,152 @@ fn check_git(lower_args: &[String], raw: &str, out: &mut ShellAnalysis) {
     let _ = raw;
 }
 
-/// Extract (is_output, target) pairs from the raw segment using the same
-/// tokenization as `parse_segment` (attached and detached forms).
+/// Tokenize `segment` like [`tokenize`] but keep a per-character mask saying
+/// whether the character appeared outside quotes. Redirect operators inside
+/// quotes are literal text, not redirections.
+fn tokenize_masked(segment: &str, escape_backslash: bool) -> Vec<(String, Vec<bool>)> {
+    let mut out: Vec<(String, Vec<bool>)> = Vec::new();
+    let mut cur = String::new();
+    let mut mask: Vec<bool> = Vec::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = segment.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && escape_backslash && c == '\\' && i + 1 < chars.len() {
+                i += 1;
+                cur.push(chars[i]);
+                mask.push(false);
+            } else {
+                cur.push(c);
+                mask.push(false);
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                in_token = true;
+                i += 1;
+            }
+            '^' if cfg!(windows) && i + 1 < chars.len() => {
+                // cmd.exe escape: the next character is literal text.
+                cur.push(chars[i + 1]);
+                mask.push(false);
+                in_token = true;
+                i += 2;
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    out.push((std::mem::take(&mut cur), std::mem::take(&mut mask)));
+                    in_token = false;
+                }
+                i += 1;
+            }
+            _ => {
+                cur.push(c);
+                mask.push(true);
+                in_token = true;
+                i += 1;
+            }
+        }
+    }
+    if in_token {
+        out.push((cur, mask));
+    }
+    out
+}
+
+/// Find an output redirect operator anywhere in a token at an unquoted
+/// position (`>f`, `x>f`, `2>>f`, `&>f`, `&>>f`, `>|f`) and return its target
+/// (`None` = detached target in the next token; `Some("")` = fd duplication
+/// like `2>&1`).
+fn redirect_in_token(tok: &str, mask: &[bool]) -> Option<(bool, Option<String>)> {
+    let chars: Vec<char> = tok.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !mask.get(i).copied().unwrap_or(false) {
+            i += 1;
+            continue;
+        }
+        let c = chars[i];
+        if c == '&' && i + 1 < chars.len() && mask.get(i + 1).copied().unwrap_or(false) && chars[i + 1] == '>' {
+            let mut rest: String = chars[i + 2..].iter().collect();
+            if let Some(r) = rest.strip_prefix('>') {
+                rest = r.to_string();
+            }
+            if let Some(r) = rest.strip_prefix('|') {
+                rest = r.to_string();
+            }
+            let rest = rest.trim_start();
+            if rest.is_empty() {
+                return Some((true, None));
+            }
+            if rest.starts_with('&') {
+                return Some((true, Some(String::new())));
+            }
+            return Some((true, Some(rest.to_string())));
+        }
+        if c == '>' {
+            let mut j = i + 1;
+            if j < chars.len() && (chars[j] == '>' || chars[j] == '|') {
+                j += 1;
+            }
+            let rest: String = chars[j..].iter().collect();
+            if rest.starts_with('&') {
+                // fd duplication (`2>&1`, `>&2`) — no path target.
+                return Some((true, Some(String::new())));
+            }
+            let rest = rest.trim_start();
+            if rest.is_empty() {
+                return Some((true, None));
+            }
+            return Some((true, Some(rest.to_string())));
+        }
+        if c == '<' && i == 0 {
+            let j = if i + 1 < chars.len() && chars[i + 1] == '<' { 2 } else { 1 };
+            let rest: String = chars[j..].iter().collect();
+            if rest.starts_with('&') {
+                return Some((false, Some(String::new())));
+            }
+            let rest = rest.trim_start();
+            return Some((false, if rest.is_empty() { None } else { Some(rest.to_string()) }));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract (is_output, target) pairs from the raw segment. Handles detached
+/// (`> f`), attached (`>f`, `2>f`, `x>f`, `&>f`, `&>>f`, `>|f`) and quoted
+/// forms; operators inside quotes are ignored.
 fn redirect_targets(segment: &str) -> Vec<(bool, String)> {
-    let tokens = tokenize(segment);
+    let escape_backslash = !cfg!(windows);
+    let tokens = tokenize_masked(segment, escape_backslash);
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
-        let tok = &tokens[i];
-        if let Some((is_out, inline)) = redirect_prefix(tok) {
-            match inline {
-                Some(t) if t.is_empty() || t.starts_with('&') => { /* fd duplication, no path */ }
-                Some(t) => out.push((is_out, t)),
-                None => {
-                    if let Some(next) = tokens.get(i + 1) {
-                        if !next.starts_with('&') {
-                            out.push((is_out, next.clone()));
-                        }
-                        i += 1;
-                    }
+        let (tok, mask) = &tokens[i];
+        match redirect_in_token(tok, mask) {
+            Some((_is_out, Some(t))) => {
+                if !t.is_empty() && !t.starts_with('&') {
+                    out.push((_is_out, t));
                 }
             }
+            Some((is_out, None)) => {
+                if let Some((next, _)) = tokens.get(i + 1) {
+                    if !next.starts_with('&') {
+                        out.push((is_out, next.clone()));
+                    }
+                    i += 1;
+                }
+            }
+            None => {}
         }
         i += 1;
     }
@@ -791,16 +1072,7 @@ fn resolve_lexical(root: &Path, target: &str) -> PathBuf {
 
 fn is_protected_rel(target: &Path, root: &Path) -> bool {
     let rel = target.strip_prefix(root).unwrap_or(target);
-    for comp in rel.components() {
-        let name = comp.as_os_str().to_string_lossy().to_lowercase();
-        if matches!(name.as_str(), ".git" | ".tea" | ".ssh" | ".aws" | ".gnupg") {
-            return true;
-        }
-        if name == ".env" || name.starts_with(".env.") || name == "id_rsa" || name == "id_ed25519" || name.ends_with(".pem") {
-            return true;
-        }
-    }
-    false
+    rel.components().any(|comp| crate::is_protected_name(&comp.as_os_str().to_string_lossy()))
 }
 
 /// Convert raw user-supplied command/path text into a lowercased target list
@@ -921,5 +1193,108 @@ mod tests {
         assert!(a.findings.is_empty(), "{:?}", a.findings);
         let a = ShellAnalysis::analyze("cmd /c \"echo hi 2>&1\"", &root);
         assert!(!a.has(FindingKind::RedirectEscape), "{:?}", a.findings);
+    }
+
+    /// INV-B-13: attached `>target`, `&>>`, `>|`, `~`, attached `2>>` and
+    /// redirect-only segments must all yield a non-rememberable RedirectEscape.
+    #[test]
+    fn regression_inv_b13_redirect_syntax_variants_are_flagged() {
+        let root = ws();
+        let cases = [
+            "echo x>.git/config",
+            "echo x>../outside.txt",
+            "echo hi &>>../outside.txt",
+            "echo hi &>> ../outside.txt",
+            "echo hi >|../outside.txt",
+            "echo hi >| ../outside.txt",
+            "echo hi > ~/.bashrc",
+            "echo hi >>~/.bashrc",
+            "echo hi 2>../err.txt",
+            "echo hi 2>>../err.txt",
+            "echo a; > ../outside.txt",
+            "cat < in.txt > ../outside.txt",
+            "echo x>.env",
+        ];
+        for cmd in cases {
+            let a = ShellAnalysis::analyze(cmd, &root);
+            let f = a.findings.iter().find(|f| f.kind == FindingKind::RedirectEscape);
+            assert!(f.is_some(), "{cmd}: {:?}", a.findings);
+            assert!(!f.unwrap().rememberable, "{cmd}: {:?}", a.findings);
+        }
+        // In-workspace / /dev/null / quoted-argument redirects stay clean.
+        for cmd in ["echo hi > out.txt", "echo hi >nul", "echo hi 2>&1", "echo hi >&2", "echo \"a > ../b\"", "echo 'x >> .git/config'"] {
+            let a = ShellAnalysis::analyze(cmd, &root);
+            assert!(!a.has(FindingKind::RedirectEscape), "{cmd}: {:?}", a.findings);
+        }
+    }
+
+    /// INV-B-18: git global options (`-C`, `--no-pager`, `-c`, `--git-dir`)
+    /// must not defeat destructive/irreversible classification; risky `-c`
+    /// config overrides are dynamic/not rememberable.
+    #[test]
+    fn regression_inv_b18_git_global_options_do_not_hide_findings() {
+        let root = ws();
+        for (cmd, kind) in [
+            ("git -C . push origin main", FindingKind::Irreversible),
+            ("git --no-pager push origin main", FindingKind::Irreversible),
+            ("git --no-pager reset --hard HEAD", FindingKind::Destructive),
+            ("git -C sub clean -fd", FindingKind::Destructive),
+            ("git --git-dir=.git branch -D feature", FindingKind::Destructive),
+            ("git -c user.name=x push origin main", FindingKind::Irreversible),
+            ("git -C . -c core.pager=cat stash clear", FindingKind::Destructive),
+        ] {
+            let a = ShellAnalysis::analyze(cmd, &root);
+            assert!(a.has(kind), "{cmd}: {:?}", a.findings);
+        }
+        let a = ShellAnalysis::analyze("git -c core.fsmonitor=evil status", &root);
+        assert!(a.has(FindingKind::Dynamic), "{:?}", a.findings);
+        assert!(a.findings.iter().all(|f| !f.rememberable), "{:?}", a.findings);
+        let a = ShellAnalysis::analyze("git -c core.pager=sh log", &root);
+        assert!(a.has(FindingKind::Dynamic), "{:?}", a.findings);
+        // Benign global-option forms stay finding-free.
+        let a = ShellAnalysis::analyze("git --no-pager status --short", &root);
+        assert!(a.findings.is_empty(), "{:?}", a.findings);
+    }
+
+    /// INV-B-08: POSIX command wrappers must not hide catastrophic/privileged
+    /// findings.
+    #[test]
+    fn regression_inv_b08_posix_wrappers_unwrap_inner_command() {
+        let root = ws();
+        for cmd in [
+            "env rm -rf /",
+            "env FOO=bar sudo rm -rf build",
+            "command rm -rf /",
+            "exec rm -rf /",
+            "nohup rm -rf /",
+            "nice -n 10 rm -rf /",
+            "time rm -rf /",
+            "stdbuf -oL rm -rf /",
+            "setsid rm -rf /",
+            "xargs rm -rf",
+            "timeout 5 rm -rf /",
+            "busybox rm -rf /",
+            "nohup sudo rm -rf build",
+        ] {
+            let a = ShellAnalysis::analyze(cmd, &root);
+            assert!(
+                a.has(FindingKind::Critical) || a.has(FindingKind::Privileged),
+                "{cmd} must be critical/privileged, got {:?}",
+                a.findings
+            );
+        }
+        for cmd in ["env rm -rf build", "xargs rm -rf build", "nice rm -rf build"] {
+            let a = ShellAnalysis::analyze(cmd, &root);
+            assert!(a.has(FindingKind::Destructive), "{cmd}: {:?}", a.findings);
+            assert!(a.has(FindingKind::Dynamic), "{cmd}: {:?}", a.findings);
+            assert!(a.findings.iter().filter(|f| f.kind == FindingKind::Dynamic).all(|f| !f.rememberable));
+        }
+        // Non-destructive wrapped commands still parse the inner program.
+        let a = ShellAnalysis::analyze("env FOO=bar cargo test", &root);
+        assert!(a.programs.contains(&"cargo".to_string()), "{:?}", a.programs);
+        assert!(a.has(FindingKind::Dynamic));
+        // `command -v` only queries resolution: no dynamic finding.
+        let a = ShellAnalysis::analyze("command -v git", &root);
+        assert!(a.findings.is_empty(), "{:?}", a.findings);
     }
 }
