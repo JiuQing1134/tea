@@ -867,4 +867,105 @@ mod tests {
         });
         assert!(rendered_h > 40.0, "compact Markdown rendered content (height {rendered_h})");
     }
+
+    /// INV-B-33: the inline Markdown parser terminates on arbitrary input,
+    /// never panics on UTF-8, covers the produced text exactly once, keeps link
+    /// spans as non-empty char ranges into `job.text`, and only links files
+    /// resolved inside the workspace.
+    mod inv_b33_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        fn input_units() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![
+                    Just("`README.md`".to_string()),
+                    Just("[x](docs/HELP.md)".to_string()),
+                    Just("[wiki](src/lib.rs:3:7)".to_string()),
+                    Just("[web](https://example.test)".to_string()),
+                    Just("**bold**".to_string()),
+                    Just("\\`".to_string()),
+                    Just("``".to_string()),
+                    Just("[]()".to_string()),
+                    Just("`".to_string()),
+                    Just("*".to_string()),
+                    Just("\\".to_string()),
+                    Just("[".to_string()),
+                    Just("](".to_string()),
+                    Just(")".to_string()),
+                    Just("中".to_string()),
+                    Just("😀".to_string()),
+                    Just("\n".to_string()),
+                    Just("<b>".to_string()),
+                    Just("a b ".to_string()),
+                ],
+                0..14,
+            )
+            .prop_map(|v| v.concat())
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b33_inline_parser_terminates_covers_and_links_inside_workspace(text in input_units()) {
+                let ws = temp_ws("b33prop");
+                let resolver = FileLinkResolver::new(Some(&ws));
+                let pal = ThemeId::Light.palette();
+                let font = FontId::proportional(BODY_SIZE);
+                let (job, links) = inline_job_links_sized(&text, font.clone(), pal, Some(&resolver), INLINE_CODE_SIZE);
+                // Sections cover job.text exactly once (ordered, contiguous).
+                let mut cursor = 0usize;
+                for s in &job.sections {
+                    prop_assert_eq!(s.byte_range.start, cursor, "text={:?}", text);
+                    prop_assert!(job.text.is_char_boundary(s.byte_range.start));
+                    prop_assert!(job.text.is_char_boundary(s.byte_range.end));
+                    cursor = s.byte_range.end;
+                }
+                prop_assert_eq!(cursor, job.text.len(), "text={:?}", text);
+                // Link spans are non-empty, ordered, non-overlapping char ranges.
+                let total_chars = job.text.chars().count();
+                let mut prev_end = 0usize;
+                for l in &links {
+                    prop_assert!(l.range.start < l.range.end, "empty link span {:?} for {:?}", l.range, text);
+                    prop_assert!(l.range.end <= total_chars, "span {:?} out of char bounds {total_chars}", l.range);
+                    prop_assert!(l.range.start >= prev_end, "link spans must be ordered and non-overlapping");
+                    prev_end = l.range.end;
+                    let label: String = job.text.chars().skip(l.range.start).take(l.range.end - l.range.start).collect();
+                    prop_assert!(!label.is_empty());
+                    // The resolver only returns workspace-relative, normalized paths.
+                    prop_assert!(!l.link.path.is_empty());
+                    prop_assert!(!l.link.path.starts_with('/') && !l.link.path.contains('\\') && !l.link.path.contains(".."), "link path escaped workspace: {}", l.link.path);
+                }
+                let _ = std::fs::remove_dir_all(&ws);
+
+                // Without a resolver no link spans are produced.
+                let (job2, links2) = inline_job_links_sized(&text, font.clone(), pal, None, INLINE_CODE_SIZE);
+                prop_assert!(links2.is_empty());
+                let mut cur2 = 0usize;
+                for s in &job2.sections {
+                    prop_assert_eq!(s.byte_range.start, cur2);
+                    cur2 = s.byte_range.end;
+                }
+                prop_assert_eq!(cur2, job2.text.len());
+            }
+
+            #[test]
+            fn prop_inv_b33_plain_text_is_preserved(
+                text in prop::collection::vec(
+                    prop_oneof![Just('a'), Just(' '), Just('\n'), Just('中'), Just('😀'), Just('<'), Just('!'), Just('\t')],
+                    0..40,
+                ).prop_map(|v| v.into_iter().collect::<String>()),
+            ) {
+                let pal = ThemeId::Light.palette();
+                let (job, links) = inline_job_links_sized(&text, FontId::proportional(BODY_SIZE), pal, None, INLINE_CODE_SIZE);
+                prop_assert!(links.is_empty());
+                prop_assert_eq!(&job.text, &text);
+            }
+        }
+    }
 }

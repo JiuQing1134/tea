@@ -606,4 +606,44 @@ mod tests {
         // Wrapped visual rows are one continuous string: no '\n' in the middle of the sentence.
         assert!(!text.contains("alpha\n"), "wrapped line break must not become a newline: {text:?}");
     }
+
+    /// INV-B-34: selection offsets are char indices; `slice_by_chars` slices on
+    /// char boundaries, matches `chars[start..end]`, clamps out-of-range ends
+    /// and returns "" for empty/inverted/past-the-end ranges (never panics).
+    mod inv_b34_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b34_slice_by_chars_uses_char_indices(
+                s in prop::collection::vec(any::<char>(), 0..40).prop_map(|v| v.into_iter().collect::<String>()),
+                a in 0usize..50,
+                b in 0usize..50,
+            ) {
+                let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                let chars: Vec<char> = s.chars().collect();
+                let expected: String = if start >= chars.len() {
+                    String::new()
+                } else {
+                    chars[start..end.min(chars.len())].iter().collect()
+                };
+                let got = slice_by_chars(&s, start, end);
+                prop_assert_eq!(got, expected);
+                // Inverted/empty ranges are empty; past-the-end never panics.
+                prop_assert_eq!(slice_by_chars(&s, end, start), "");
+                prop_assert_eq!(slice_by_chars(&s, start, start), "");
+                let _ = slice_by_chars(&s, usize::MAX / 2, usize::MAX);
+                // Every returned slice is a valid UTF-8 borrow (by type) and a
+                // substring of the input.
+                prop_assert!(s.contains(got));
+            }
+        }
+    }
 }

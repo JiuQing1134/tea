@@ -28,6 +28,8 @@ mod syntax;
 mod theme;
 mod ui;
 #[cfg(test)]
+mod inv_props;
+#[cfg(test)]
 mod ui_tests;
 
 use eframe::egui;
