@@ -522,6 +522,12 @@ pub struct CatalogRowHit {
 /// One compact catalog list row: a clickable name on the left and either a small Install
 /// button (`label`, `kind`, `enabled`, `tip`) or a small gear icon on the right.
 pub fn catalog_row(ui: &mut Ui, pal: &Palette, name: &str, action: CatalogRowAction<'_>) -> CatalogRowHit {
+    catalog_row_with_badge(ui, pal, name, None, action)
+}
+
+/// Like [`catalog_row`] but paints an optional small source/state badge before the trailing
+/// action button (e.g. `VS Code` for importable IDE extensions, `Disabled` for stopped ones).
+pub fn catalog_row_with_badge(ui: &mut Ui, pal: &Palette, name: &str, badge: Option<&str>, action: CatalogRowAction<'_>) -> CatalogRowHit {
     let mut opened = false;
     let mut button_clicked = false;
     let mut button_rect = None;
@@ -556,9 +562,18 @@ pub fn catalog_row(ui: &mut Ui, pal: &Palette, name: &str, action: CatalogRowAct
                     }
                     let max_w = ui.available_width().max(24.0);
                     let (rect, resp) = ui.allocate_exact_size(vec2(max_w, 20.0), Sense::click());
-                    let shown = truncate_width(ui.painter(), name, FontId::proportional(12.5), (rect.width() - 2.0).max(8.0));
+                    let badge_font = FontId::proportional(10.0);
+                    let badge_w =
+                        badge.map(|b| ui.painter().layout_no_wrap(b.to_string(), badge_font.clone(), Color32::PLACEHOLDER).size().x + 10.0).unwrap_or(0.0);
+                    let name_w = (rect.width() - 2.0 - if badge.is_some() { badge_w + 4.0 } else { 0.0 }).max(8.0);
+                    let shown = truncate_width(ui.painter(), name, FontId::proportional(12.5), name_w);
                     let col = if resp.hovered() || resp.is_pointer_button_down_on() { pal.primary_ink } else { pal.text };
                     ui.painter().text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, &shown, FontId::proportional(12.5), col);
+                    if let Some(b) = badge {
+                        let b_rect = Rect::from_min_size(pos2(rect.right() - badge_w, rect.center().y - 8.0), vec2(badge_w, 16.0));
+                        ui.painter().rect_filled(b_rect, CornerRadius::same(R_XS), pal.primary_soft);
+                        ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, b, badge_font, pal.primary_ink);
+                    }
                     accessible_button(&resp, name);
                     let resp = if shown != name { resp.on_hover_text(name) } else { resp };
                     hand_cursor(ui, &resp);
@@ -990,6 +1005,7 @@ fn draw_inner(app: &mut NativeApp, ctx: &egui::Context) {
     // Per-frame hit-test rects: cleared before anything is drawn this frame.
     app.catalog_row_rects.clear();
     app.catalog_action_rects.clear();
+    app.plugins_tab_rects.clear();
     app.ai_change_rects.clear();
     app.diff_button_rects.clear();
     app.diff_view_rect = None;

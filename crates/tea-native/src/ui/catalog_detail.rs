@@ -11,6 +11,8 @@ use crate::i18n::t;
 fn kind_from_key(key: &str) -> CatalogKind {
     if key.starts_with("catalog:plugin:") {
         CatalogKind::Plugin
+    } else if key.starts_with("catalog:ide-ext:") {
+        CatalogKind::IdeExtension
     } else if key.starts_with("catalog:mcp-market:") {
         CatalogKind::McpMarket
     } else if key.starts_with("catalog:mcp-installed:") {
@@ -25,6 +27,7 @@ fn kind_label(kind: CatalogKind) -> String {
         CatalogKind::Skill => t("Skill"),
         CatalogKind::Plugin => t("Plugin"),
         CatalogKind::McpInstalled | CatalogKind::McpMarket => t("MCP server"),
+        CatalogKind::IdeExtension => t("IDE extension"),
     }
 }
 
@@ -54,6 +57,11 @@ fn meta_rows(kind: CatalogKind, item: &Value) -> Vec<(String, String)> {
                 rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
             }
         }
+        if kind == CatalogKind::IdeExtension && b("installed") == Some(true) {
+            if let Some(v) = b("enabled") {
+                rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
+            }
+        }
         if let Some(v) = b("managed") {
             rows.push((t("Managed"), if v { t("Yes") } else { t("No") }));
         }
@@ -75,6 +83,53 @@ fn meta_rows(kind: CatalogKind, item: &Value) -> Vec<(String, String)> {
     for (key, label) in [("skills", t("Skills")), ("hooks", t("Hooks")), ("mcp", t("MCP servers"))] {
         if let Some(n) = item.get(key).and_then(|v| v.as_u64()) {
             rows.push((label, n.to_string()));
+        }
+    }
+    if kind == CatalogKind::IdeExtension {
+        for (key, label) in [("engine", t("VS Code engine")), ("runtime", t("Runtime"))] {
+            let v = s(key);
+            if !v.is_empty() {
+                rows.push((label, v));
+            }
+        }
+        if let Some(ok) = b("compatibility_ok") {
+            rows.push((t("Compatibility"), if ok { t("Compatible") } else { t("Needs Node.js or Bun") }));
+        }
+        if let Some(acts) = item.get("activation_events").and_then(|v| v.as_array()) {
+            let joined: Vec<&str> = acts.iter().filter_map(|v| v.as_str()).filter(|x| !x.trim().is_empty()).collect();
+            if !joined.is_empty() {
+                rows.push((t("Activation events"), joined.join(", ")));
+            }
+        }
+        if let Some(cs) = item.get("contributes_summary") {
+            if let Some(cmds) = cs.get("commands").and_then(|v| v.as_array()) {
+                let joined: Vec<&str> = cmds.iter().filter_map(|v| v.as_str()).collect();
+                if !joined.is_empty() {
+                    rows.push((t("Commands"), joined.join(", ")));
+                }
+            }
+            for (key, label) in [
+                ("menus", "Menus"),
+                ("keybindings", "Keybindings"),
+                ("configuration", "Configuration"),
+                ("languages", "Languages"),
+                ("grammars", "Grammars"),
+                ("snippets", "Snippets"),
+                ("themes", "Themes"),
+                ("views", "Views"),
+            ] {
+                if let Some(n) = cs.get(key).and_then(|v| v.as_u64()) {
+                    if n > 0 {
+                        rows.push((t(label), n.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(cats) = item.get("categories").and_then(|v| v.as_array()) {
+            let joined: Vec<&str> = cats.iter().filter_map(|v| v.as_str()).collect();
+            if !joined.is_empty() {
+                rows.push((t("Categories"), joined.join(", ")));
+            }
         }
     }
     rows

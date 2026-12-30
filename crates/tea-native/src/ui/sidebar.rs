@@ -11,7 +11,7 @@
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{ActivityTab, CatalogKind, CatalogMenu, Dialog, ItemDraft, LeftView, NativeApp, RailMenu, SessionMenu, SettingsPage};
+use crate::app::{ActivityTab, CatalogKind, CatalogMenu, Dialog, ItemDraft, LeftView, NativeApp, PluginsTab, RailMenu, SessionMenu, SettingsPage};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
@@ -1119,29 +1119,194 @@ fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 /// while only the result cards scroll beneath it. Changing the query changes the list's id
 /// salt, which resets the scroll position to the top.
 pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
-    plugins_toolbar(app, ui, ctx, true);
-    let query = app.plugins.query.clone();
-    let list_h = ui.available_height().max(24.0);
-    let out = ui
-        .scope(|ui| {
-            crate::ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical()
-                .scroll_source(crate::ui::wheel_scroll())
-                .id_salt(("plugins-list", query.as_str()))
-                .max_height(list_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| plugins_results(app, ui, ctx))
-        })
-        .inner;
-    app.plugins_list_rect = Some(out.inner_rect);
-    app.plugins_scroll_offset = out.state.offset.y;
+    draw_plugins_tabs(app, ui, ctx);
+    match app.plugins_tab {
+        PluginsTab::Agent => {
+            plugins_toolbar(app, ui, ctx, true);
+            let query = app.plugins.query.clone();
+            let list_h = ui.available_height().max(24.0);
+            let out = ui
+                .scope(|ui| {
+                    crate::ui::solid_scroll_style(ui);
+                    egui::ScrollArea::vertical()
+                        .scroll_source(crate::ui::wheel_scroll())
+                        .id_salt(("plugins-list", query.as_str()))
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| plugins_results(app, ui, ctx))
+                })
+                .inner;
+            app.plugins_list_rect = Some(out.inner_rect);
+            app.plugins_scroll_offset = out.state.offset.y;
+        }
+        PluginsTab::Ide => {
+            ide_ext_toolbar(app, ui);
+            let query = app.ide_ext.query.clone();
+            let list_h = ui.available_height().max(24.0);
+            let out = ui
+                .scope(|ui| {
+                    crate::ui::solid_scroll_style(ui);
+                    egui::ScrollArea::vertical()
+                        .scroll_source(crate::ui::wheel_scroll())
+                        .id_salt(("ide-ext-list", query.as_str()))
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| ide_ext_results(app, ui, ctx))
+                })
+                .inner;
+            app.plugins_list_rect = Some(out.inner_rect);
+            app.plugins_scroll_offset = out.state.offset.y;
+        }
+    }
 }
 
 /// Plugins view rendered inline (toolbar + list, no inner scroll area) for the Settings
-/// sheet, whose page body already scrolls.
+/// sheet, whose page body already scrolls. Caller draws `draw_plugins_tabs` above this and
+/// only calls this for the Agent plugins tab.
 pub(crate) fn draw_plugins_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     plugins_toolbar(app, ui, ctx, false);
     plugins_results(app, ui, ctx);
+}
+
+// ------------------------------------------------------------------ IDE extensions (VS Code)
+
+/// Top-level segmented control of the Plugins page: Agent plugins (`plugin.json`) and
+/// IDE extensions (VS Code `package.json` + `vscode` API). Both share the same compact
+/// row/detail-tab UX but load from completely separate stores, searches and actions.
+pub(crate) fn draw_plugins_tabs(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    let mut switch: Option<PluginsTab> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (tab, label, key) in [(PluginsTab::Agent, "Agent plugins", "plugins_tab_agent"), (PluginsTab::Ide, "IDE extensions", "plugins_tab_ide")] {
+            let active = app.plugins_tab == tab;
+            let resp = crate::ui::mcp::seg_chip(ui, pal, &t(label), active);
+            app.plugins_tab_rects.push((key.to_string(), resp.rect));
+            if resp.clicked() && !active {
+                switch = Some(tab);
+            }
+        }
+    });
+    if let Some(tab) = switch {
+        app.plugins_tab = tab;
+        app.catalog_menu = None;
+        if tab == PluginsTab::Ide && !app.ide_ext.loaded {
+            app.load_ide_extensions();
+        }
+        let _ = ctx;
+    }
+    ui.add_space(4.0);
+}
+
+/// Toolbar of the IDE extensions tab: client-side search box + runtime availability line.
+fn ide_ext_toolbar(app: &mut NativeApp, ui: &mut Ui) {
+    let pal = app.theme.palette();
+    let (_, _rect) = search_input(ui, pal, &mut app.ide_ext.query, &t("Search IDE extensions…"));
+    ui.add_space(2.0);
+    match app.ide_ext_runtime.clone() {
+        Some(rt) => {
+            ui.add(egui::Label::new(RichText::new(format!("{}: {rt}", t("JavaScript runtime"))).size(11.0).color(pal.muted)).selectable(false));
+        }
+        None => {
+            ui.add(egui::Label::new(RichText::new(t("No JavaScript runtime found (install Node.js or Bun)")).size(11.0).color(pal.warning)).wrap());
+        }
+    }
+    ui.add(egui::Label::new(RichText::new(t("Extensions stay disabled until enabled from the gear menu")).size(10.5).color(pal.muted)).wrap());
+    ui.add_space(4.0);
+}
+
+/// IDE extension list body: compact rows with a small Install button for candidates found
+/// in local VS Code installs, or a small gear menu (Enable/Disable/Uninstall) for installed
+/// extensions. Clicking the name opens the detail tab in the main column.
+fn ide_ext_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    if let Some(e) = &app.ide_ext.error {
+        ui.label(RichText::new(e).size(11.5).color(pal.danger));
+    }
+    if !app.ide_ext.loaded {
+        app.load_ide_extensions();
+    }
+    let query = app.ide_ext.query.trim().to_ascii_lowercase();
+    let rows: Vec<Value> = app
+        .ide_ext
+        .results
+        .iter()
+        .filter(|r| {
+            if query.is_empty() {
+                return true;
+            }
+            let hay = format!(
+                "{} {} {} {}",
+                r.get("id").and_then(Value::as_str).unwrap_or(""),
+                r.get("name").and_then(Value::as_str).unwrap_or(""),
+                r.get("description").and_then(Value::as_str).unwrap_or(""),
+                r.get("author").and_then(Value::as_str).unwrap_or(""),
+            );
+            hay.to_ascii_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect();
+    let empty = rows.is_empty();
+    let mut open: Option<Value> = None;
+    let mut install: Option<String> = None;
+    let mut menu: Option<CatalogMenu> = None;
+    for r in rows {
+        let id = r.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let display = r.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let installed = r.get("installed").and_then(Value::as_bool).unwrap_or(false);
+        let enabled = r.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let install_label = t("Install");
+        let gear_tip = t("Settings");
+        let badge: Option<String> = if !installed {
+            Some(t("VS Code"))
+        } else if !enabled {
+            Some(t("Disabled"))
+        } else {
+            None
+        };
+        let action = if installed {
+            CatalogRowAction::Gear { enabled: true, tip: &gear_tip }
+        } else {
+            CatalogRowAction::Button { label: &install_label, kind: BtnStyle::Soft, enabled: true, tip: "" }
+        };
+        let row = crate::ui::catalog_row_with_badge(ui, pal, &display, badge.as_deref(), action);
+        app.catalog_row_rects.push((format!("ide-ext:{id}"), row.row_rect));
+        if row.opened {
+            open = Some(r.clone());
+        }
+        if row.button_clicked {
+            if installed {
+                if let Some(anchor) = row.button_rect {
+                    menu = Some(CatalogMenu { kind: CatalogKind::IdeExtension, item: r.clone(), anchor });
+                }
+            } else {
+                install = Some(id.clone());
+            }
+        }
+        ui.add_space(3.0);
+    }
+    if let Some(item) = open {
+        app.open_catalog_tab(CatalogKind::IdeExtension, item);
+    }
+    if let Some(id) = install {
+        app.ide_ext_install(&id, ctx);
+    }
+    if let Some(m) = menu {
+        app.catalog_menu = Some(m);
+    }
+    crate::ui::overlays::draw_catalog_menu(app, ctx);
+    if empty && app.ide_ext.loaded {
+        ui.label(RichText::new(t("No IDE extensions found")).size(11.5).color(pal.muted));
+    }
+}
+
+/// IDE extensions tab rendered inline for the Settings sheet (page body scrolls).
+pub(crate) fn draw_ide_extensions_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    if !app.ide_ext.loaded {
+        app.load_ide_extensions();
+    }
+    ide_ext_toolbar(app, ui);
+    ide_ext_results(app, ui, ctx);
 }
 
 // ------------------------------------------------------------------ Items & Tasks (moved from the old right sidebar)

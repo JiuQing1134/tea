@@ -934,3 +934,194 @@ fn compact_catalog_rows_open_detail_tabs_and_gear_menu() {
     assert!(h.app.catalog_action_rects.iter().any(|(k, _)| k == "plugin_remove:plug"), "gear menu owns Uninstall");
     h.app.catalog_menu = None;
 }
+
+#[test]
+fn plugins_tabs_separate_agent_plugins_and_ide_extensions() {
+    let cfg = temp_dir("plugins-tabs-cfg");
+    let store = tea_ext::ExtensionsStore::new(cfg.clone());
+    let src = temp_dir("plugins-tabs-src");
+    std::fs::create_dir_all(src.join("out")).unwrap();
+    std::fs::write(
+        src.join("package.json"),
+        serde_json::json!({
+            "publisher": "test",
+            "name": "ide-ext",
+            "version": "1.2.3",
+            "displayName": "IDE Demo",
+            "description": "IDE extension demo",
+            "main": "./out/extension.js",
+            "engines": {"vscode": "^1.90.0"},
+            "homepage": "https://example.com/ide-demo",
+            "repository": {"type": "git", "url": "https://github.com/acme/ide-demo"},
+            "contributes": {
+                "commands": [{"command": "ide.demo.hello", "title": "Hello"}],
+                "menus": {"commandPalette": [{"command": "ide.demo.hello"}]},
+                "keybindings": [{"command": "ide.demo.hello", "key": "ctrl+alt+h"}],
+                "configuration": {"title": "Demo", "properties": {"ide.demo.enabled": {"type": "boolean"}}},
+                "languages": [{"id": "demo"}],
+                "grammars": [{"language": "demo", "scopeName": "source.demo", "path": "./syntaxes/demo.tmLanguage.json"}],
+                "snippets": [{"language": "demo", "path": "./snippets/demo.json"}],
+                "themes": [{"label": "Demo Theme", "uiTheme": "vs-dark", "path": "./themes/demo.json"}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(src.join("out/extension.js"), "exports.activate = () => {};").unwrap();
+    let info = store.install_dir(&src).unwrap();
+    assert!(!info.enabled, "IDE extensions are installed disabled by default");
+    // An Agent plugin in `<cfg>/plugins` must never leak into the IDE extensions tab.
+    std::fs::create_dir_all(cfg.join("plugins/agent-only")).unwrap();
+    std::fs::write(cfg.join("plugins/agent-only/plugin.json"), r#"{"name":"agent-only","version":"0.1.0","description":"Agent plugin only"}"#).unwrap();
+
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.left_view = LeftView::Plugins;
+    h.app.plugins.loading = false;
+    h.app.plugins.loaded = true;
+    h.app.plugins.error = None;
+    h.app.plugins.results = vec![serde_json::json!({
+        "name": "agent-only",
+        "description": "Agent plugin only",
+        "installed": true,
+        "enabled": true,
+        "removable": true,
+        "content": "# agent-only"
+    })];
+    h.step(vec![]);
+    h.step(vec![]);
+
+    let row_keys = |h: &Headless| -> Vec<String> { h.app.catalog_row_rects.iter().map(|(k, _)| k.clone()).collect() };
+    let tab_rect = |h: &Headless, key: &str| -> Rect {
+        h.app.plugins_tab_rects.iter().find(|(k, _)| k == key).map(|(_, r)| *r).unwrap_or_else(|| panic!("missing tab {key}: {:?}", h.app.plugins_tab_rects))
+    };
+    // Default tab is Agent plugins: only Agent plugin rows are listed.
+    assert!(row_keys(&h).iter().any(|k| k == "plugin:agent-only"), "agent rows: {:?}", row_keys(&h));
+    assert!(!row_keys(&h).iter().any(|k| k.starts_with("ide-ext:")), "IDE rows hidden on Agent tab: {:?}", row_keys(&h));
+    assert!(tab_rect(&h, "plugins_tab_agent").is_positive());
+    assert!(tab_rect(&h, "plugins_tab_ide").is_positive());
+
+    // Switch to the IDE extensions tab: installed IDE extension appears with a gear + Disabled badge.
+    let ide_tab = tab_rect(&h, "plugins_tab_ide");
+    h.click(ide_tab.center().x, ide_tab.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.plugins_tab, crate::app::PluginsTab::Ide);
+    assert!(row_keys(&h).iter().any(|k| k == "ide-ext:test.ide-ext"), "ide rows: {:?}", row_keys(&h));
+    assert!(!row_keys(&h).iter().any(|k| k == "plugin:agent-only"), "agent rows must not appear in IDE tab: {:?}", row_keys(&h));
+    let ide_row = h.app.catalog_row_rects.iter().find(|(k, _)| k == "ide-ext:test.ide-ext").map(|(_, r)| *r).unwrap();
+    assert!(ide_row.height() <= 36.0, "compact IDE row: {ide_row:?}");
+    assert!(find_text_rect(&h.shapes, "IDE Demo").is_some());
+    assert!(find_text_rect(&h.shapes, "Disabled").or_else(|| find_text_rect(&h.shapes, "停用")).is_some(), "disabled extensions carry a Disabled badge");
+
+    // Clicking the name opens the detail tab with contributes / compatibility / links.
+    h.click(ide_row.left() + 20.0, ide_row.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.active_tab, "catalog:ide-ext:test.ide-ext");
+    assert!(h.app.tabs.iter().any(|t| t.id == "catalog:ide-ext:test.ide-ext" && t.kind == crate::app::TabKind::Catalog));
+    let detail = h.app.catalog_details.get("catalog:ide-ext:test.ide-ext").cloned().unwrap();
+    assert_eq!(detail["contributes_summary"]["commands"][0], "ide.demo.hello");
+    assert_eq!(detail["engine"], "^1.90.0");
+    assert!(detail["activation_events"].is_array());
+    let content = detail["content"].as_str().unwrap();
+    assert!(content.contains("ide.demo.hello") && content.contains("engines.vscode: ^1.90.0"), "detail content: {content}");
+    assert!(find_text_rect(&h.shapes, "ide.demo.hello").is_some(), "detail tab renders contributed commands");
+    assert!(find_text_rect(&h.shapes, "https://github.com/acme/ide-demo").is_some(), "repository link shown");
+
+    // Gear menu: Enable toggles the store; menu closes; badge disappears.
+    h.app.state.toasts.clear();
+    let gear = pos2(ide_row.right() - 18.0, ide_row.center().y);
+    h.click(gear.x, gear.y);
+    h.step(vec![]);
+    assert!(h.app.catalog_menu.is_some(), "gear opens IDE extension menu");
+    assert!(h.app.catalog_action_rects.iter().any(|(k, _)| k == "ide_ext_toggle:test.ide-ext"), "menu: {:?}", h.app.catalog_action_rects);
+    assert!(h.app.catalog_action_rects.iter().any(|(k, _)| k == "ide_ext_remove:test.ide-ext"), "menu owns Uninstall");
+    let enable_rect = h.app.catalog_action_rects.iter().find(|(k, _)| k == "ide_ext_toggle:test.ide-ext").map(|(_, r)| *r).unwrap();
+    h.click(enable_rect.center().x, enable_rect.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.catalog_menu.is_none());
+    assert!(store.get("test.ide-ext").unwrap().enabled, "gear Enable persisted to the extensions store");
+    assert!(h.app.ide_ext.results.iter().any(|r| r["id"] == "test.ide-ext" && r["enabled"] == true));
+
+    // Gear menu now offers Disable + Uninstall; Uninstall removes it and closes its detail tab.
+    h.step(vec![]);
+    let ide_row = h.app.catalog_row_rects.iter().find(|(k, _)| k == "ide-ext:test.ide-ext").map(|(_, r)| *r).unwrap();
+    h.click(ide_row.right() - 18.0, ide_row.center().y);
+    h.step(vec![]);
+    assert!(h.app.catalog_action_rects.iter().any(|(k, _)| k == "ide_ext_toggle:test.ide-ext"));
+    let remove_rect = h.app.catalog_action_rects.iter().find(|(k, _)| k == "ide_ext_remove:test.ide-ext").map(|(_, r)| *r).unwrap();
+    h.click(remove_rect.center().x, remove_rect.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(store.get("test.ide-ext").is_none(), "Uninstall deleted the installed extension");
+    assert!(!h.app.tabs.iter().any(|t| t.id == "catalog:ide-ext:test.ide-ext"), "detail tab closed on uninstall");
+    assert!(cfg.join("plugins/agent-only/plugin.json").is_file(), "Agent plugin store untouched");
+
+    // Candidate row from a local VS Code directory: small Install button imports it (disabled).
+    let cand = temp_dir("plugins-tabs-cand");
+    std::fs::create_dir_all(cand.join("out")).unwrap();
+    std::fs::write(
+        cand.join("package.json"),
+        serde_json::json!({
+            "publisher": "test", "name": "cand-ext", "version": "0.3.0",
+            "displayName": "Candidate Ext", "description": "From local VS Code",
+            "main": "./out/extension.js", "engines": {"vscode": "^1.85.0"},
+            "contributes": {"commands": [{"command": "cand.hello", "title": "Cand"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(cand.join("out/extension.js"), "exports.activate = () => {};").unwrap();
+    h.app.ide_ext.results.push(serde_json::json!({
+        "id": "test.cand-ext", "name": "Candidate Ext", "description": "From local VS Code",
+        "installed": false, "enabled": false, "removable": false, "candidate": true,
+        "origin": cand.display().to_string(), "author": "test", "version": "0.3.0",
+        "source": "VS Code (local)", "ecosystem": "VS Code", "content": "# Candidate Ext"
+    }));
+    h.app.ide_ext.query.clear();
+    h.step(vec![]);
+    let crow = h
+        .app
+        .catalog_row_rects
+        .iter()
+        .find(|(k, _)| k == "ide-ext:test.cand-ext")
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("candidate row missing: {:?}", row_keys(&h)));
+    assert!(find_text_rect(&h.shapes, "VS Code").is_some(), "candidate carries a VS Code badge");
+    h.click(crow.right() - 22.0, crow.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(store.get("test.cand-ext").is_some(), "Install button imported the candidate into the extensions store");
+    assert!(!store.get("test.cand-ext").unwrap().enabled, "imported extensions stay disabled until enabled");
+    assert!(h.app.ide_ext.results.iter().any(|r| r["id"] == "test.cand-ext" && r["installed"] == true && r["enabled"] == false));
+
+    // Search filters client-side on the IDE tab only.
+    h.app.ide_ext.query = "zzz-no-match".into();
+    h.step(vec![]);
+    assert!(!row_keys(&h).iter().any(|k| k.starts_with("ide-ext:")));
+    assert!(find_text_rect(&h.shapes, "No IDE extensions found").or_else(|| find_text_rect(&h.shapes, "未找到 IDE 扩展")).is_some());
+    h.app.ide_ext.query.clear();
+    h.step(vec![]);
+
+    // Settings → Plugins page exposes the same two primary tabs; Agent tab still shows only plugins.
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Plugins;
+    h.app.plugins_tab = crate::app::PluginsTab::Agent;
+    crate::ui::overlays::raise_window(&h.ctx, "settings");
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(crate::ui::overlays::window_is_front(&h.app, &h.ctx, "settings"), "settings sheet must be front");
+    assert!(row_keys(&h).iter().any(|k| k == "plugin:agent-only"), "settings agent rows: {:?}", row_keys(&h));
+    assert!(!row_keys(&h).iter().any(|k| k.starts_with("ide-ext:")));
+    let ide_tab = h.app.plugins_tab_rects.iter().rev().find(|(k, _)| k == "plugins_tab_ide").map(|(_, r)| *r).expect("settings ide tab");
+    h.click(ide_tab.center().x, ide_tab.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.plugins_tab, crate::app::PluginsTab::Ide);
+    assert!(row_keys(&h).iter().any(|k| k == "ide-ext:test.cand-ext"), "settings IDE tab lists installed extensions: {:?}", row_keys(&h));
+    assert!(!row_keys(&h).iter().any(|k| k == "plugin:agent-only"));
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&cand);
+}

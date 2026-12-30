@@ -7,6 +7,7 @@ mod config;
 mod cua_cli;
 mod debug_cli;
 mod export;
+mod ext_cli;
 mod ide;
 mod layout_cli;
 mod orchestrate;
@@ -57,6 +58,8 @@ enum Cmd {
     Mcp(McpCli),
     /// Run the real-model A/B benchmark (bare loop vs full harness).
     Ab(AbCli),
+    /// VS Code-compatible IDE extensions (list/install/enable/run in an isolated Node/Bun host; separate from Agent plugins)
+    Ext(ext_cli::ExtCli),
     /// Manage orchestration items (durable work themes: goal, brief, projects).
     Item(ItemCli),
     /// Manage orchestrated tasks (dispatch/list/show/cancel/pause/steer) and materials.
@@ -982,6 +985,7 @@ async fn main() {
         Cmd::Search(a) => ide::search(a),
         Cmd::Skills(a) => ide::skills_cmd(a),
         Cmd::Plugins(a) => ide::plugins_cmd(a),
+        Cmd::Ext(a) => ext_cli::run(a),
         Cmd::Sources(a) => ide::sources_cmd(a),
         Cmd::Debug(a) => debug_cli::run(a).await,
         Cmd::Agents(a) => agents_cli::run(a),

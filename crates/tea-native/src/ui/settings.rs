@@ -496,7 +496,14 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                     crate::ui::markdown::invalidate_link_cache(ctx);
                     match page {
                         SettingsPage::Skills => app.load_skills(ctx),
-                        SettingsPage::Plugins => app.load_plugins(ctx),
+                        SettingsPage::Plugins => {
+                            if app.plugins_tab == crate::app::PluginsTab::Ide {
+                                app.ide_ext.loaded = false;
+                                app.load_ide_extensions();
+                            } else {
+                                app.load_plugins(ctx);
+                            }
+                        }
                         SettingsPage::Mcp => app.refresh_mcp(ctx),
                         SettingsPage::AgentTrace => app.reload_trace_sessions(),
                         SettingsPage::Agents => {
@@ -536,12 +543,23 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                     crate::ui::sidebar::draw_skills_embedded(app, ui, ctx);
                 }
                 SettingsPage::Plugins => {
-                    if !app.plugins.loaded && !app.plugins.loading {
-                        app.load_plugins(ctx);
+                    crate::ui::sidebar::draw_plugins_tabs(app, ui, ctx);
+                    match app.plugins_tab {
+                        crate::app::PluginsTab::Agent => {
+                            if !app.plugins.loaded && !app.plugins.loading {
+                                app.load_plugins(ctx);
+                            }
+                            audit_plugin_card(app, ui, ctx);
+                            repositories_entry(app, ui, ctx, "plugins");
+                            crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
+                        }
+                        crate::app::PluginsTab::Ide => {
+                            if !app.ide_ext.loaded {
+                                app.load_ide_extensions();
+                            }
+                            crate::ui::sidebar::draw_ide_extensions_embedded(app, ui, ctx);
+                        }
                     }
-                    audit_plugin_card(app, ui, ctx);
-                    repositories_entry(app, ui, ctx, "plugins");
-                    crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
                 }
                 SettingsPage::Mcp => {
                     if !app.mcp.installed_loaded || app.mcp.installed_workspace != app.root_path {

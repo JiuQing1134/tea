@@ -20,6 +20,7 @@ tea-trace = { path = "../tea-trace" }
 tea-host = { path = "../tea-host" }
 tea-office = { path = "../tea-office" }
 tea-workspace = { path = "../tea-workspace" }
+tea-ext = { path = "../tea-ext" }
 tea-search = { path = "../tea-search" }
 tea-mcp = { path = "../tea-mcp" }
 tea-dap = { path = "../tea-dap" }

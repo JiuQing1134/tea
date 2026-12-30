@@ -4831,6 +4831,7 @@ dependencies = [
  "tea-core",
  "tea-cua",
  "tea-dap",
+ "tea-ext",
  "tea-host",
  "tea-layout",
  "tea-llm",
@@ -4935,6 +4936,16 @@ dependencies = [
  "tea-tools",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "tea-ext"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "zip",
 ]
 
 [[package]]
@@ -5045,6 +5056,7 @@ dependencies = [
  "tea-capture",
  "tea-config",
  "tea-dap",
+ "tea-ext",
  "tea-host",
  "tea-layout",
  "tea-mcp",

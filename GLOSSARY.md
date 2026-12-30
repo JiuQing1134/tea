@@ -26,6 +26,11 @@
 - **Task / Item**：`tea-orchestrator` 的持久化编排单元：**Item** 是工作主题（标题 / 目标 / 简报），**Task** 是独立会话 + 审批 + 验证报告的执行单元（dispatch / steer / pause / cancel / diff / apply / cleanup）；状态迁移受 Task FSM 约束。
 - **worktree isolation**：git 仓库中的隔离执行：orchestrator 任务使用 `.tea/worktrees/<task_id>`；`te agents spawn` 的每个新 Agent 使用 `.tea/worktrees/agents/<agent_key>` 与分支 `tea/agent-<id>`；由 `te task diff|apply|cleanup`、`te agents diff|apply|merge|cleanup` 查看、应用、合并与清理。
 
+## 扩展
+
+- **Agent 插件（Plugin）**：Tea 原生扩展清单 `plugin.json`（`<配置目录>/plugins/<name>/`），可打包 skills / hooks / MCP servers / prompts；安装后默认停用，需显式启用。由 `te plugins` 与桌面 Plugins 页「Agent 插件」标签管理。
+- **IDE 扩展（IDE extension）**：VS Code 兼容扩展（`package.json` 的 `contributes` + `vscode` API；目录或 `.vsix`），由 `tea-ext` 管理，独立存储于 `<配置目录>/extensions/` + `state.json`（与 Agent 插件完全分开），默认停用；仅当 `te ext run` / `activate` 或宿主触发时懒启动独立 Node/Bun 子进程（`TEA_EXT_RUNTIME` 可覆盖运行时）运行 JS/TS，内置 `vscode` API shim（不含 Webview 完整渲染 / LSP）。
+
 ## 追踪与数据位置
 
 - **Agent Trace**：调用追踪子系统（`tea-trace` + `tea-core::trace` + 桌面 Trace 窗口）：记录每次模型调用的完整请求与响应（system prompt、消息、工具 schema、思考、工具调用与结果、finish_reason、usage），可按角色筛选与跨字段搜索。默认开启；`TEA_TRACE=0` 关闭 Tea 自身记录。

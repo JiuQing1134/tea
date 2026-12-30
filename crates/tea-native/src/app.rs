@@ -568,6 +568,8 @@ pub enum CatalogKind {
     Plugin,
     McpInstalled,
     McpMarket,
+    /// VS Code-compatible IDE extension (package.json contributes + JS/TS host).
+    IdeExtension,
 }
 
 impl CatalogKind {
@@ -577,8 +579,19 @@ impl CatalogKind {
             CatalogKind::Plugin => "plugin",
             CatalogKind::McpInstalled => "mcp-installed",
             CatalogKind::McpMarket => "mcp-market",
+            CatalogKind::IdeExtension => "ide-ext",
         }
     }
+}
+
+/// Primary tab of the Plugins page: Agent plugins (`plugin.json`: skills/hooks/MCP/prompts)
+/// and IDE extensions (VS Code `package.json` contributes + `vscode` API) are completely
+/// separate catalogs with separate directories, state and loaders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PluginsTab {
+    #[default]
+    Agent,
+    Ide,
 }
 
 /// Open gear menu anchored to a compact list row.
@@ -589,6 +602,31 @@ pub struct CatalogMenu {
     pub item: Value,
     /// Anchor position of the gear button; used for outside-click detection.
     pub anchor: egui::Rect,
+}
+
+/// Build the catalog row / detail payload for one IDE extension (installed or candidate).
+/// `installed == false` marks an importable extension discovered in a local VS Code-family
+/// extension directory; its `origin` is the source directory the UI installs from.
+fn ide_ext_item(info: &tea_ext::ExtInfo, installed: bool, runtime: Option<&str>) -> Value {
+    let mut item = info.detail_value();
+    item["installed"] = json!(installed);
+    item["enabled"] = json!(installed && info.enabled);
+    item["removable"] = json!(installed);
+    item["candidate"] = json!(!installed);
+    item["source"] = json!(if installed { "VS Code" } else { "VS Code (local)" });
+    item["ecosystem"] = json!("VS Code");
+    item["author"] = json!(info.publisher);
+    item["origin"] = json!(info.dir);
+    item["runtime"] = json!(runtime.unwrap_or(""));
+    item["compatibility_ok"] = json!(runtime.is_some());
+    if let Some(existing) = item.get("content").and_then(|v| v.as_str()).map(str::to_string) {
+        let mut content = existing;
+        content.push_str("\n## Tea\n");
+        content.push_str(&format!("- runtime: {}\n", runtime.unwrap_or("none (install Node.js or Bun, or set TEA_EXT_RUNTIME)")));
+        content.push_str(&format!("- compatibility: {}\n", if runtime.is_some() { "compatible" } else { "requires a JavaScript runtime" }));
+        item["content"] = json!(content);
+    }
+    item
 }
 
 /// A prompt queued client-side (sent while a turn is running / connecting, or
@@ -1760,6 +1798,12 @@ pub struct NativeApp {
     // catalogs
     pub skills: CatalogState,
     pub plugins: CatalogState,
+    /// Active primary tab of the Plugins page (Agent plugins vs IDE extensions).
+    pub plugins_tab: PluginsTab,
+    /// Installed + locally importable VS Code IDE extensions (separate from `plugins`).
+    pub ide_ext: CatalogState,
+    /// Detected external JS runtime (cached; `None` when Node/Bun is missing).
+    pub ide_ext_runtime: Option<String>,
     /// Catalog detail tab payloads keyed by tab id (`catalog:<kind>:<name>`).
     pub catalog_details: HashMap<String, Value>,
     /// Open gear menu on a Skills / Plugins / MCP row.
@@ -1768,6 +1812,8 @@ pub struct NativeApp {
     pub catalog_row_rects: Vec<(String, egui::Rect)>,
     /// Per-frame gear menu item rects: `(action key, rect)`.
     pub catalog_action_rects: Vec<(String, egui::Rect)>,
+    /// Per-frame Plugins primary tab rects: `(tab key, rect)`.
+    pub plugins_tab_rects: Vec<(String, egui::Rect)>,
     // MCP services (Settings → MCP services)
     pub mcp: McpUiState,
     // items & tasks (left sidebar Items view)
@@ -2095,10 +2141,14 @@ impl NativeApp {
             symbol_index: None,
             skills: CatalogState::default(),
             plugins: CatalogState::default(),
+            plugins_tab: PluginsTab::default(),
+            ide_ext: CatalogState::default(),
+            ide_ext_runtime: None,
             catalog_details: HashMap::new(),
             catalog_menu: None,
             catalog_row_rects: Vec::new(),
             catalog_action_rects: Vec::new(),
+            plugins_tab_rects: Vec::new(),
             mcp: McpUiState::default(),
             item_search: String::new(),
             item_modal: None,
@@ -2718,7 +2768,7 @@ impl NativeApp {
     pub fn open_catalog_tab(&mut self, kind: CatalogKind, item: Value) {
         let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let raw_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let suffix = if kind == CatalogKind::McpMarket && !raw_id.is_empty() { raw_id } else { raw_name.clone() };
+        let suffix = if matches!(kind, CatalogKind::McpMarket | CatalogKind::IdeExtension) && !raw_id.is_empty() { raw_id } else { raw_name.clone() };
         let id = format!("catalog:{}:{}", kind.key_prefix(), suffix);
         let title = if raw_name.is_empty() { suffix.clone() } else { raw_name };
         self.catalog_details.insert(id.clone(), item);
@@ -6725,6 +6775,87 @@ impl NativeApp {
             };
             CliResult::PluginsChanged(res.map_err(|e| e.to_string()))
         });
+    }
+
+    // ------------------------------------------------------------------ IDE extensions (VS Code-compatible)
+
+    /// Load installed IDE extensions plus importable ones found in local VS Code-family
+    /// extension directories. Runs synchronously (manifest reads are small) and stays
+    /// completely separate from the Agent plugin catalog (`self.plugins`).
+    pub fn load_ide_extensions(&mut self) {
+        let store = tea_ext::ExtensionsStore::new(self.cfg_dir.clone());
+        let runtime = tea_ext::runtime_info();
+        self.ide_ext_runtime = runtime.clone();
+        let mut rows: Vec<Value> = Vec::new();
+        for e in store.list() {
+            rows.push(ide_ext_item(&e, true, runtime.as_deref()));
+        }
+        // Never scan the developer's real VS Code installs in unit tests.
+        let home = if cfg!(test) { None } else { tea_workspace::home_dir() };
+        for c in store.scan_vscode_installed(home.as_deref()) {
+            if c.installed {
+                continue;
+            }
+            let info = tea_ext::ExtInfo::from_manifest(&c.manifest, &c.dir, false, "vscode");
+            rows.push(ide_ext_item(&info, false, runtime.as_deref()));
+        }
+        rows.sort_by(|a, b| {
+            let ka = (!a["installed"].as_bool().unwrap_or(false), a["name"].as_str().unwrap_or("").to_ascii_lowercase());
+            let kb = (!b["installed"].as_bool().unwrap_or(false), b["name"].as_str().unwrap_or("").to_ascii_lowercase());
+            ka.cmp(&kb)
+        });
+        self.ide_ext.results = rows;
+        self.ide_ext.error = None;
+        self.ide_ext.loaded = true;
+        self.ide_ext.loading = false;
+    }
+
+    /// Install a candidate IDE extension found in a local VS Code-family directory. New
+    /// extensions stay disabled (and never execute) until explicitly enabled via the gear menu.
+    pub fn ide_ext_install(&mut self, id: &str, _ctx: &egui::Context) {
+        let store = tea_ext::ExtensionsStore::new(self.cfg_dir.clone());
+        let dir = self
+            .ide_ext
+            .results
+            .iter()
+            .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(id))
+            .and_then(|r| r.get("origin").and_then(|v| v.as_str()))
+            .map(std::path::PathBuf::from);
+        let res = match dir {
+            Some(d) => store.install_dir(&d).map(|i| i.id),
+            None => Err(format!("extension not found: {id}")),
+        };
+        match res {
+            Ok(installed_id) => {
+                self.state.toast("success", format!("{} {installed_id}", t("Installed")));
+                self.load_ide_extensions();
+            }
+            Err(e) => self.state.toast("error", e),
+        }
+    }
+
+    /// Enable / disable / uninstall an installed IDE extension from its gear menu.
+    pub fn ide_ext_action(&mut self, verb: &str, id: &str, _ctx: &egui::Context) {
+        let store = tea_ext::ExtensionsStore::new(self.cfg_dir.clone());
+        let res = match verb {
+            "enable" => store.set_enabled(id, true).map(|_| ()),
+            "disable" => store.set_enabled(id, false).map(|_| ()),
+            "remove" => store.remove(id).map(|_| ()),
+            _ => Err(format!("unknown extension action: {verb}")),
+        };
+        match res {
+            Ok(()) => {
+                if verb == "remove" {
+                    let key = format!("catalog:{}:{}", CatalogKind::IdeExtension.key_prefix(), id.to_ascii_lowercase());
+                    if self.tabs.iter().any(|t| t.id == key) {
+                        self.close_tab(&key);
+                    }
+                }
+                self.state.toast("success", t("Done"));
+                self.load_ide_extensions();
+            }
+            Err(e) => self.state.toast("error", e),
+        }
     }
 
     // ------------------------------------------------------------------ MCP services

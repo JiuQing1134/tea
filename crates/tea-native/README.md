@@ -39,7 +39,7 @@ Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL
 | `src/ui/editor.rs` | 文本编辑器（行号、语法高亮、断点 gutter 点击切换、跳转 / 保存）与 Office 结构预览（docx / pptx / xlsx） |
 | `src/ui/settings.rs` | 设置中心 8 页（外观与语言 / 模型与 API / 提示词 / Skills / Plugins / Agent & session / Workspace trust / Host, balance & session）及可复用的安全区（taint 清除、持久授权撤销与两步清空）；卡片折叠持久化 |
 | `src/ui/overlays.rs` | Toast（Tooltip）、审批模态框（每帧置顶 fail-closed）、全部浮窗（`Order::Middle`，与主界面同层点击置前，`raise_window` / `window_is_front`；拖动条覆盖卡片顶部 20px 内边距）：会话菜单、Fork/Rewind、Item/Prompt 编辑、Task Diff/Steer、未保存关闭确认，以及新会话设置 / 工作区信任与安全区 / Host / Problems / Events & Output 小对话框 |
-| `src/ui_tests.rs` | 无头 UI 测试（实际数量以测试输出为准）：自绘控件、菜单与搜索/快捷键、窄窗抽屉、设置 8 页与安全区、编辑器保存/冲突/草稿恢复、Composer（入队 / Esc / 推理 / 权限 / 拖拽调整大小）、模型与独立调试窗口、窗口层叠与顶边拖动（`ViewportCommand` 捕获）、按模型推理挡位 |
+| `src/ui_tests/` | 无头 UI 测试目录模块（`mod.rs` + 11 个功能子模块，实际数量以测试输出为准）：自绘控件、菜单与搜索/快捷键、窄窗抽屉、设置 8 页与安全区、编辑器保存/冲突/草稿恢复、Composer（入队 / Esc / 推理 / 权限 / 拖拽调整大小）、模型与独立调试窗口、窗口层叠与顶边拖动（`ViewportCommand` 捕获）、按模型推理挡位 |
 | `build.rs` + `tea.rc` | Windows 下用 `windres` 把 `icons/icon.ico` 编译为 exe 资源（图标）；找不到 windres 时跳过并警告 |
 
 ## 跨平台与窗口行为
@@ -195,3 +195,9 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - 新 `src/ui/trace.rs`：独立 viewport 窗口 `tea-trace-window`（1040×700、最小 720×480、可缩放、非 DAP 调试窗口；`TEA_UI_STATE=trace=1` 启动即打开）；左侧会话列表（Tea / Claude Code / Codex / Captured 来源徽标 + 记录数），右侧记录列表（角色 chips：main / planner / verifier / compaction / subagent / side_query / other；关键字搜索经 `tea_trace::search` 显示命中片段）与完整详情（用户输入、请求的 model / params / system / messages / tools、思考 + signature、回答、工具调用名称 + 参数、工具结果、finish_reason、usage、note），全部只读可选中并带 Copy 按钮。
 - `src/ui/settings.rs`：Data 组新增 **Agent Trace / 调用追踪** 页（捕获代理开关、运行状态/路由 URL/错误、**Open Agent Trace window** 按钮）；i18n `remediation.json` 6 语言各 +34 键（共 531，键集一致）。
 - 测试：`trace_service` 13 项（上游解析、代理启动与环境变量、回环假上游捕获、交换→记录转换、会话列表/加载）+ `ui_tests.rs` 4 项（设置页开关与打开窗口、列表/加载/搜索/角色筛选/详情、TEA_UI_STATE、原生 viewport 关闭重开）；`cargo test -p tea-native` **234 passed**。
+
+## 第五十六轮（2026-12-31）：Plugins 页 IDE 扩展标签（VS Code 兼容）
+
+- `src/app.rs` 新增 `PluginsTab::{Agent, Ide}` 与 `ide_ext: CatalogState`、`ide_ext_runtime`，`load_ide_extensions` 同步读取 `tea_ext::ExtensionsStore`（`<config_dir>/extensions` 已安装 + 本机 VS Code 系候选），`ide_ext_install` / `ide_ext_action` 负责导入与启用/停用/卸载（均保持与 `<config_dir>/plugins` 的 Agent 插件隔离）。
+- `src/ui/sidebar.rs`：`draw_plugins_tabs`（`Agent plugins` / `IDE extensions` 分段标签）、IDE 扩展工具栏（搜索 + 运行时状态 + 默认停用提示）与列表（紧凑行 + `VS Code`/`Disabled` 徽标 + 小「安装」按钮或齿轮菜单）；`src/ui/settings.rs` 的 Plugins 页同样切换两个标签；`src/ui/catalog_detail.rs` / `src/ui/overlays.rs` / `src/ui/mod.rs` 增加 `CatalogKind::IdeExtension` 详情元数据（contributes、引擎、运行时、兼容性、官网/仓库）与齿轮动作（启用/停用、卸载）。
+- 测试：`ui_tests/settings.rs` 新增 `plugins_tabs_separate_agent_plugins_and_ide_extensions`（标签隔离、紧凑行徽标、详情标签、齿轮启用/卸载、候选导入默认停用、搜索过滤、设置页同标签）。

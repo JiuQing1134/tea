@@ -1273,6 +1273,7 @@ enum CatalogMenuAct {
     McpEdit(String),
     McpTest(String),
     McpDelete(String),
+    IdeExtVerb(&'static str, String),
 }
 
 pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
@@ -1318,6 +1319,21 @@ pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
                 if row.is_user() {
                     entries.push((format!("mcp_delete:{name}"), t("Uninstall"), CatalogMenuAct::McpDelete(name.clone())));
                 }
+            }
+        }
+        CatalogKind::IdeExtension => {
+            let id = menu.item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let live =
+                app.ide_ext.results.iter().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(id.as_str())).cloned().unwrap_or_else(|| menu.item.clone());
+            let installed = live.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
+            if installed && !id.is_empty() {
+                let enabled = live.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                entries.push((
+                    format!("ide_ext_toggle:{id}"),
+                    t(if enabled { "Disable" } else { "Enable" }),
+                    CatalogMenuAct::IdeExtVerb(if enabled { "disable" } else { "enable" }, id.clone()),
+                ));
+                entries.push((format!("ide_ext_remove:{id}"), t("Uninstall"), CatalogMenuAct::IdeExtVerb("remove", id.clone())));
             }
         }
         CatalogKind::McpMarket => {
@@ -1385,6 +1401,7 @@ pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
             CatalogMenuAct::McpEdit(name) => app.start_edit_mcp(&name),
             CatalogMenuAct::McpTest(name) => app.test_mcp_server(&name, ctx),
             CatalogMenuAct::McpDelete(name) => app.delete_mcp_server(&name),
+            CatalogMenuAct::IdeExtVerb(verb, id) => app.ide_ext_action(verb, &id, ctx),
         }
         app.catalog_menu = None;
     } else if clicked_outside {

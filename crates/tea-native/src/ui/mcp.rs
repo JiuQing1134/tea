@@ -25,7 +25,7 @@ fn record(rects: &mut Vec<(String, Rect)>, key: impl Into<String>, rect: Rect) {
 }
 
 /// Rounded chip used for tabs / transport / ecosystem selectors and form choice rows.
-fn seg_chip(ui: &mut Ui, pal: &Palette, label: &str, active: bool) -> egui::Response {
+pub(crate) fn seg_chip(ui: &mut Ui, pal: &Palette, label: &str, active: bool) -> egui::Response {
     let font = FontId::proportional(12.5);
     let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER).size().x;
     let w = 14.0 + text_w + 14.0;

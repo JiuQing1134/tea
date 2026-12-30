@@ -24,6 +24,7 @@ tea-host = { path = "../tea-host" }
 tea-mcp = { path = "../tea-mcp" }
 tea-orchestrator = { path = "../tea-orchestrator" }
 tea-workspace = { path = "../tea-workspace" }
+tea-ext = { path = "../tea-ext" }
 tea-search = { path = "../tea-search" }
 tea-dap = { path = "../tea-dap" }
 tea-agents = { path = "../tea-agents" }
