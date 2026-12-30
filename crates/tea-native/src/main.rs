@@ -16,6 +16,8 @@ mod fonts;
 mod i18n;
 mod icons;
 mod images;
+#[cfg(test)]
+mod perf_bench;
 mod platform;
 mod pricing;
 mod reasoning;

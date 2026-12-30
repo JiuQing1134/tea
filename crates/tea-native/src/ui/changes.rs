@@ -3,7 +3,10 @@
 //! `crate::diff::side_by_side`; the pre-image is fetched through `artifact_read`, the
 //! current content is read from disk when the tab opens.
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Sense, Ui, UiBuilder};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Galley, Layout, Pos2, Rect, Response, RichText, Sense, Ui, UiBuilder};
 
 use crate::app::NativeApp;
 use crate::diff::{side_by_side, side_stats, SideKind, SideRow};
@@ -28,6 +31,118 @@ enum Body {
     Loading,
     Error(String),
     Ready { rows: Vec<SideRow>, stats: Option<(u32, u32)>, before_unknown: bool, truncated: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextFp {
+    len: usize,
+    hash: u64,
+}
+
+fn text_fp(s: &str) -> TextFp {
+    TextFp { len: s.len(), hash: crate::ui::hash_bytes(s.as_bytes()) }
+}
+
+/// Every input that determines [`Body`] for one path. Hashing the before/after text (plus
+/// length) means any in-place refresh (`read_diff_after`, artifact_read answer, revert) is
+/// picked up on the very next frame without extra invalidation hooks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DiffBodyKey {
+    before: Option<TextFp>,
+    after: Option<TextFp>,
+    before_err: Option<TextFp>,
+    after_err: Option<TextFp>,
+    loading: bool,
+}
+
+/// Cached per-row painters for the visible Diff-tab rows: truncated cell texts and line
+/// numbers laid out once into `Arc<Galley>` (keyed by row/side and cell width), so steady
+/// frames paint cached galleys instead of re-truncating and re-laying out every cell.
+#[derive(Default)]
+struct RowCache {
+    valid: bool,
+    pal_hash: u64,
+    left_w_bits: u32,
+    right_w_bits: u32,
+    cells: HashMap<(u32, u8), Arc<Galley>>,
+    numbers: HashMap<u32, Arc<Galley>>,
+}
+
+const ROW_CACHE_MAX: usize = 10_000;
+
+struct DiffBodyEntry {
+    key: DiffBodyKey,
+    body: Body,
+    rows: Mutex<RowCache>,
+}
+
+#[derive(Default)]
+struct DiffBodyCache {
+    entries: HashMap<String, Arc<DiffBodyEntry>>,
+}
+
+fn paint_cached_text(p: &egui::Painter, pos: Pos2, align: Align2, galley: &Arc<Galley>, color: Color32) {
+    let rect = align.anchor_size(pos, galley.size());
+    p.galley(rect.min, Arc::clone(galley), color);
+}
+
+fn build_diff_body(before: Option<&str>, after: Option<&str>, before_err: Option<&str>, after_err: Option<&str>, loading: bool) -> Body {
+    if loading && before.is_none() {
+        Body::Loading
+    } else if before.is_none() {
+        match (before_err, after) {
+            (Some(e), _) => Body::Error(e.to_string()),
+            (None, None) => match after_err {
+                Some(e) => Body::Error(e.to_string()),
+                None => Body::Loading,
+            },
+            (None, Some(after_text)) => {
+                let (rows, truncated) = capped_rows(side_by_side("", after_text));
+                Body::Ready { rows, stats: None, before_unknown: true, truncated }
+            }
+        }
+    } else if after.is_none() {
+        match after_err {
+            Some(e) => Body::Error(e.to_string()),
+            None => {
+                let (rows, truncated) = capped_rows(side_by_side(before.unwrap_or(""), ""));
+                Body::Ready { rows, stats: None, before_unknown: false, truncated }
+            }
+        }
+    } else {
+        let (rows, truncated) = capped_rows(side_by_side(before.unwrap_or(""), after.unwrap_or("")));
+        let stats = Some(side_stats(&rows));
+        Body::Ready { rows, stats, before_unknown: false, truncated }
+    }
+}
+
+/// Memoize the side-by-side LCS + stats per `(path, before, after, errors, loading)`; the
+/// row rendering itself is already viewport-virtualised, so this removes the only O(n·m)
+/// per-frame work in the Diff tab.
+fn cached_diff_body(
+    ctx: &egui::Context,
+    path: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    before_err: Option<&str>,
+    after_err: Option<&str>,
+    loading: bool,
+) -> Arc<DiffBodyEntry> {
+    let key =
+        DiffBodyKey { before: before.map(text_fp), after: after.map(text_fp), before_err: before_err.map(text_fp), after_err: after_err.map(text_fp), loading };
+    let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<DiffBodyCache>>>(egui::Id::new("tea-diff-body-cache")).clone());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = guard.entries.get(path) {
+        if hit.key == key {
+            return Arc::clone(hit);
+        }
+    }
+    let entry = Arc::new(DiffBodyEntry { key, body: build_diff_body(before, after, before_err, after_err, loading), rows: Mutex::new(RowCache::default()) });
+    if guard.entries.len() >= 8 && !guard.entries.contains_key(path) {
+        guard.entries.clear();
+    }
+    guard.entries.insert(path.to_string(), Arc::clone(&entry));
+    entry
 }
 
 /// Compact uppercase tool label shown in the header chip.
@@ -85,39 +200,13 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
     let decision = app.diff_decisions.get(path).cloned();
     let tool = change.as_ref().map(|c| c.tool.clone()).or_else(|| app.diff_tool.get(path).cloned()).unwrap_or_default();
     let loading = app.diff_loading.contains(path);
-    let before_err = app.diff_before_error.get(path).cloned();
-    let after_err = app.diff_after_error.get(path).cloned();
+    let before_err = app.diff_before_error.get(path).map(String::as_str);
+    let after_err = app.diff_after_error.get(path).map(String::as_str);
 
-    let body = {
+    let entry = {
         let before = app.diff_before.get(path).map(String::as_str);
         let after = app.diff_after.get(path).map(String::as_str);
-        if loading && before.is_none() {
-            Body::Loading
-        } else if before.is_none() {
-            match (before_err, after) {
-                (Some(e), _) => Body::Error(e),
-                (None, None) => match after_err {
-                    Some(e) => Body::Error(e),
-                    None => Body::Loading,
-                },
-                (None, Some(after_text)) => {
-                    let (rows, truncated) = capped_rows(side_by_side("", after_text));
-                    Body::Ready { rows, stats: None, before_unknown: true, truncated }
-                }
-            }
-        } else if after.is_none() {
-            match after_err {
-                Some(e) => Body::Error(e),
-                None => {
-                    let (rows, truncated) = capped_rows(side_by_side(before.unwrap_or(""), ""));
-                    Body::Ready { rows, stats: None, before_unknown: false, truncated }
-                }
-            }
-        } else {
-            let (rows, truncated) = capped_rows(side_by_side(before.unwrap_or(""), after.unwrap_or("")));
-            let stats = Some(side_stats(&rows));
-            Body::Ready { rows, stats, before_unknown: false, truncated }
-        }
+        cached_diff_body(ctx, path, before, after, before_err, after_err, loading)
     };
 
     // Pending = still in the event log and no local decision yet. Once the path leaves
@@ -201,7 +290,7 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
     let chip_font = FontId::proportional(9.5);
     let chip_w = if chip_label.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(chip_label.clone(), chip_font.clone(), pal.primary_ink).size().x + 12.0 };
     let stats_font = FontId::monospace(11.0);
-    let stats = match &body {
+    let stats = match &entry.body {
         Body::Ready { stats, .. } => *stats,
         _ => None,
     };
@@ -255,17 +344,17 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
 
     let rows_area = Rect::from_min_max(pos2(body_rect.left(), col_rect.bottom()), body_rect.max);
 
-    match body {
+    match &entry.body {
         Body::Loading => {
             painter.text(rows_area.center(), Align2::CENTER_CENTER, t("Reading pre-image…"), FontId::proportional(12.0), pal.muted);
         }
         Body::Error(e) => {
-            let galley = painter.layout(e, FontId::proportional(12.0), pal.danger, (rows_area.width() - 32.0).max(80.0));
+            let galley = painter.layout(e.clone(), FontId::proportional(12.0), pal.danger, (rows_area.width() - 32.0).max(80.0));
             painter.galley(pos2(rows_area.left() + 16.0, rows_area.top() + 14.0), galley, pal.danger);
         }
         Body::Ready { rows, before_unknown, truncated, .. } => {
-            let note_prefix = usize::from(before_unknown);
-            let note_suffix = usize::from(truncated);
+            let note_prefix = usize::from(*before_unknown);
+            let note_suffix = usize::from(*truncated);
             let total_rows = note_prefix + rows.len() + note_suffix;
             if total_rows == 0 {
                 painter.text(rows_area.center(), Align2::CENTER_CENTER, t("No changes"), FontId::proportional(12.0), pal.muted);
@@ -292,6 +381,20 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
                             let right_edge = content_left + width;
                             let line_font = FontId::monospace(11.0);
                             let no_font = FontId::monospace(10.0);
+                            // Cell widths match `left_cell.width()` / `right_cell.width()` below
+                            // bit-for-bit (same expressions, evaluated once per frame).
+                            let left_max_w = ((cell_mid - 0.5 - content_left) - GUTTER_W - 6.0).max(20.0);
+                            let right_max_w = ((right_edge - (cell_mid + 0.5)) - GUTTER_W - 6.0).max(20.0);
+                            let pal_hash = crate::ui::palette_hash(pal);
+                            let mut rc = entry.rows.lock().unwrap_or_else(|e| e.into_inner());
+                            if !rc.valid || rc.pal_hash != pal_hash || rc.left_w_bits != left_max_w.to_bits() || rc.right_w_bits != right_max_w.to_bits() {
+                                rc.cells.clear();
+                                rc.numbers.clear();
+                                rc.pal_hash = pal_hash;
+                                rc.left_w_bits = left_max_w.to_bits();
+                                rc.right_w_bits = right_max_w.to_bits();
+                                rc.valid = true;
+                            }
                             for idx in first..last {
                                 let y = content_top + idx as f32 * ROW_H;
                                 let cy = y + ROW_H / 2.0;
@@ -325,20 +428,40 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
                                 }
                                 let fg = if row.kind == SideKind::Context { pal.text_2 } else { pal.text };
                                 if let Some(no) = row.old_no {
-                                    p.text(pos2(left_cell.left() + GUTTER_W - 2.0, cy), Align2::RIGHT_CENTER, no.to_string(), no_font.clone(), pal.muted);
+                                    if rc.numbers.len() >= ROW_CACHE_MAX {
+                                        rc.numbers.clear();
+                                    }
+                                    let gal = rc.numbers.entry(no).or_insert_with(|| p.layout_no_wrap(no.to_string(), no_font.clone(), pal.muted));
+                                    paint_cached_text(p, pos2(left_cell.left() + GUTTER_W - 2.0, cy), Align2::RIGHT_CENTER, gal, pal.muted);
                                 }
                                 if !row.old.is_empty() {
-                                    let max_w = (left_cell.width() - GUTTER_W - 6.0).max(20.0);
-                                    let shown = crate::ui::truncate_width(p, &row.old, line_font.clone(), max_w);
-                                    p.text(pos2(left_cell.left() + GUTTER_W + 2.0, cy), Align2::LEFT_CENTER, shown, line_font.clone(), fg);
+                                    if rc.cells.len() >= ROW_CACHE_MAX {
+                                        rc.cells.clear();
+                                    }
+                                    let row_idx = row_idx as u32;
+                                    let gal = rc.cells.entry((row_idx, 0)).or_insert_with(|| {
+                                        let shown = crate::ui::truncate_width(p, &row.old, line_font.clone(), left_max_w);
+                                        p.layout_no_wrap(shown, line_font.clone(), fg)
+                                    });
+                                    paint_cached_text(p, pos2(left_cell.left() + GUTTER_W + 2.0, cy), Align2::LEFT_CENTER, gal, fg);
                                 }
                                 if let Some(no) = row.new_no {
-                                    p.text(pos2(right_cell.left() + GUTTER_W - 2.0, cy), Align2::RIGHT_CENTER, no.to_string(), no_font.clone(), pal.muted);
+                                    if rc.numbers.len() >= ROW_CACHE_MAX {
+                                        rc.numbers.clear();
+                                    }
+                                    let gal = rc.numbers.entry(no).or_insert_with(|| p.layout_no_wrap(no.to_string(), no_font.clone(), pal.muted));
+                                    paint_cached_text(p, pos2(right_cell.left() + GUTTER_W - 2.0, cy), Align2::RIGHT_CENTER, gal, pal.muted);
                                 }
                                 if !row.new.is_empty() {
-                                    let max_w = (right_cell.width() - GUTTER_W - 6.0).max(20.0);
-                                    let shown = crate::ui::truncate_width(p, &row.new, line_font.clone(), max_w);
-                                    p.text(pos2(right_cell.left() + GUTTER_W + 2.0, cy), Align2::LEFT_CENTER, shown, line_font.clone(), fg);
+                                    if rc.cells.len() >= ROW_CACHE_MAX {
+                                        rc.cells.clear();
+                                    }
+                                    let row_idx = row_idx as u32;
+                                    let gal = rc.cells.entry((row_idx, 1)).or_insert_with(|| {
+                                        let shown = crate::ui::truncate_width(p, &row.new, line_font.clone(), right_max_w);
+                                        p.layout_no_wrap(shown, line_font.clone(), fg)
+                                    });
+                                    paint_cached_text(p, pos2(right_cell.left() + GUTTER_W + 2.0, cy), Align2::LEFT_CENTER, gal, fg);
                                 }
                             }
                         });
@@ -362,4 +485,34 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
         }
     }
     let _ = ctx;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_body_cache_reuses_identical_inputs_and_invalidates_on_change() {
+        let ctx = egui::Context::default();
+        let a = cached_diff_body(&ctx, "src/a.rs", Some("a\nb\n"), Some("a\nc\n"), None, None, false);
+        let b = cached_diff_body(&ctx, "src/a.rs", Some("a\nb\n"), Some("a\nc\n"), None, None, false);
+        assert!(Arc::ptr_eq(&a, &b), "identical inputs reuse the cached diff body");
+        // Same lengths, different content: the text hash in the key must invalidate.
+        let c = cached_diff_body(&ctx, "src/a.rs", Some("a\nb\n"), Some("a\nd\n"), None, None, false);
+        assert!(!Arc::ptr_eq(&a, &c), "changed after-text invalidates the cache");
+        let rows_of = |e: &Arc<DiffBodyEntry>| -> (Vec<SideRow>, Option<(u32, u32)>) {
+            match &e.body {
+                Body::Ready { rows, stats, .. } => (rows.clone(), *stats),
+                _ => panic!("expected a ready body"),
+            }
+        };
+        let (rows_a, stats_a) = rows_of(&a);
+        let (rows_c, stats_c) = rows_of(&c);
+        assert!(rows_a.iter().any(|r| r.new == "c") && !rows_a.iter().any(|r| r.new == "d"));
+        assert!(rows_c.iter().any(|r| r.new == "d") && !rows_c.iter().any(|r| r.new == "c"));
+        assert_eq!(stats_a, Some((1, 1)));
+        assert_eq!(stats_c, Some((1, 1)));
+        let err = cached_diff_body(&ctx, "src/a.rs", None, None, Some("boom"), None, false);
+        assert!(matches!(&err.body, Body::Error(e) if e == "boom"));
+    }
 }

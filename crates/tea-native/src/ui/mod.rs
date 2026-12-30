@@ -33,6 +33,8 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui,
     UiBuilder, Vec2,
 };
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::app::{ChatDock, MainSurface, NativeApp};
@@ -61,6 +63,111 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 pub fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+// ------------------------------------------------------------------ render-cache fingerprints
+
+/// Fast 64-bit content hash (four parallel FNV-1a lanes over 32-byte blocks) used by
+/// per-frame render caches to detect unchanged text without re-running expensive
+/// transforms. Not cryptographic; always pair it with the byte length, and prefer comparing
+/// the full input where that is cheap.
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x243f_6a88_85a3_08d3;
+    let mut h1: u64 = 0x243f_6a88_85a3_08d3;
+    let mut h2: u64 = 0x1319_8a2e_0370_7344;
+    let mut h3: u64 = 0xa409_3822_299f_31d0;
+    let mut chunks = bytes.chunks_exact(32);
+    for c in &mut chunks {
+        let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        let w2 = u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+        let w3 = u64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+        h0 = (h0 ^ w0).wrapping_mul(PRIME);
+        h1 = (h1 ^ w1).wrapping_mul(PRIME);
+        h2 = (h2 ^ w2).wrapping_mul(PRIME);
+        h3 = (h3 ^ w3).wrapping_mul(PRIME);
+    }
+    for (i, chunk) in chunks.remainder().chunks(8).enumerate() {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let w = u64::from_le_bytes(buf);
+        match i & 3 {
+            0 => h0 = (h0 ^ w).wrapping_mul(PRIME),
+            1 => h1 = (h1 ^ w).wrapping_mul(PRIME),
+            2 => h2 = (h2 ^ w).wrapping_mul(PRIME),
+            _ => h3 = (h3 ^ w).wrapping_mul(PRIME),
+        }
+    }
+    let mut h = h0 ^ h1.rotate_left(17) ^ h2.rotate_left(31) ^ h3.rotate_left(47);
+    h = (h ^ (bytes.len() as u64)).wrapping_mul(MIX);
+    h ^ (h >> 29)
+}
+
+/// Palette identity for render caches: hashes every colour the UI paints with. Any theme
+/// or custom-palette change produces a different hash, invalidating cached `LayoutJob`s
+/// whose section formats embed colours.
+pub(crate) fn palette_hash(pal: &Palette) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |c: Color32| {
+        let word = u64::from(u32::from_le_bytes([c.r(), c.g(), c.b(), c.a()]));
+        h = (h ^ word).wrapping_mul(PRIME);
+        h ^= h >> 27;
+    };
+    for c in [
+        pal.canvas,
+        pal.canvas_top,
+        pal.surface,
+        pal.surface_2,
+        pal.surface_3,
+        pal.border,
+        pal.border_strong,
+        pal.text,
+        pal.text_2,
+        pal.muted,
+        pal.placeholder,
+        pal.primary,
+        pal.primary_soft,
+        pal.primary_soft_2,
+        pal.primary_ink,
+        pal.success,
+        pal.success_soft,
+        pal.warning,
+        pal.warning_soft,
+        pal.danger,
+        pal.danger_soft,
+        pal.violet,
+        pal.violet_soft,
+        pal.user_bubble,
+        pal.assistant_bubble,
+        pal.brand_ink,
+        pal.titlebar,
+        pal.titlebar_hover,
+        pal.titlebar_text,
+        pal.titlebar_muted,
+        pal.command_center,
+        pal.command_center_border,
+        pal.command_center_hover,
+        pal.rail,
+        pal.sidebar,
+        pal.selected,
+        pal.code_bg,
+        pal.syn_keyword,
+        pal.syn_string,
+        pal.syn_number,
+        pal.syn_comment,
+        pal.syn_function,
+        pal.syn_type,
+        pal.syn_def,
+        pal.syn_operator,
+        Color32::from_rgba_unmultiplied(pal.shadow[0], pal.shadow[1], pal.shadow[2], pal.shadow[3]),
+    ] {
+        mix(c);
+    }
+    h ^= u64::from(pal.dark);
+    h.wrapping_mul(PRIME) ^ (h >> 33)
 }
 
 /// Darken or lighten a filled colour by mixing it toward black (light themes) or white
@@ -485,31 +592,178 @@ pub fn pill_width(ui: &Ui, text: &str) -> f32 {
     ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.0), Color32::WHITE).size().x + 18.0
 }
 
+/// Small non-cryptographic FNV-1a hasher for cache key maps (integer/char keys only).
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write(&[i]);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write(&i.to_le_bytes());
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        self.0 = (h ^ i).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FnvHasher>>;
+
+/// Font identity components shared by the width/result caches: `(ppp, size, family kind,
+/// family-name hash)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FontKey {
+    ppp_bits: u32,
+    size_bits: u32,
+    family_kind: u8,
+    family_hash: u64,
+}
+
+fn font_key(font: &FontId, ppp_bits: u32) -> FontKey {
+    let (family_kind, family_hash) = match &font.family {
+        egui::FontFamily::Proportional => (0u8, 0u64),
+        egui::FontFamily::Monospace => (1u8, 0u64),
+        egui::FontFamily::Name(name) => (2u8, hash_bytes(name.as_bytes())),
+    };
+    FontKey { ppp_bits, size_bits: font.size.to_bits(), family_kind, family_hash }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CharWidthKey {
+    font: FontKey,
+    ch: char,
+}
+
+type CharWidthCache = Arc<Mutex<FastMap<CharWidthKey, f32>>>;
+
+/// Per-`egui::Context` cache of single-character advances measured with
+/// `Painter::layout_no_wrap` (the same call the glyph loop used), keyed by font identity and
+/// pixels-per-point. Characters repeat heavily across labels, so only the first occurrence
+/// of each (font, char) pays a text layout.
+fn char_width_cache(ctx: &egui::Context) -> CharWidthCache {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<CharWidthCache>(egui::Id::new("tea-ui-char-width-cache")).clone())
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TruncateKey {
+    font: FontKey,
+    max_w_bits: u32,
+    text_len: usize,
+    text_hash: u64,
+}
+
+struct TruncateEntry {
+    /// Normalized input text (control chars flattened to spaces) for exact hit validation.
+    normalized: Box<str>,
+    shown: String,
+    overflow: bool,
+}
+
+#[derive(Default)]
+struct TruncateCache {
+    entries: FastMap<TruncateKey, TruncateEntry>,
+}
+
+type TruncateCacheHandle = Arc<Mutex<TruncateCache>>;
+
+const TRUNCATE_CACHE_MAX: usize = 1024;
+/// Long inputs are not stored in the result cache (they are rare and would dominate the
+/// cache's memory); they still use the per-character advance cache.
+const TRUNCATE_CACHE_MAX_CHARS: usize = 4096;
+
+fn truncate_cache(ctx: &egui::Context) -> TruncateCacheHandle {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<TruncateCacheHandle>(egui::Id::new("tea-ui-truncate-cache")).clone())
+}
+
 /// Truncate a single-line string so its rendered width fits `max_w` pixels (adds `…`),
 /// measured with the same font the caller paints with — prevents text running under
 /// neighbouring right-aligned controls.
+///
+/// The cut-off uses the exact glyph-by-glyph rule (`w + cw + ell_w > max_w` with advances
+/// summed in character order). Two per-context caches keep repeated labels cheap: the full
+/// result is memoized on `(font, max_w, exact text)` (validated byte-for-byte), and on a
+/// result-cache miss the per-character advances are cached per `(font, char)` so an
+/// overflowing label does not lay out one glyph string per character on every paint.
 pub fn truncate_width(painter: &egui::Painter, s: &str, font: FontId, max_w: f32) -> String {
-    let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
     if max_w <= 0.0 {
         return String::new();
     }
-    let full = painter.layout_no_wrap(flat.clone(), font.clone(), Color32::WHITE);
-    if full.size().x <= max_w {
-        return flat;
-    }
-    let ell_w = painter.layout_no_wrap("…".to_string(), font.clone(), Color32::WHITE).size().x;
-    let mut out = String::new();
-    let mut w = 0.0_f32;
-    for ch in flat.chars() {
-        let cw = painter.layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE).size().x;
-        if w + cw + ell_w > max_w {
-            break;
+    let flat: std::borrow::Cow<'_, str> = if s.bytes().any(|b| b == b'\n' || b == b'\r' || b == b'\t') {
+        std::borrow::Cow::Owned(s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    let ppp_bits = painter.ctx().pixels_per_point().to_bits();
+    let fk = font_key(&font, ppp_bits);
+    let cacheable = flat.len() <= TRUNCATE_CACHE_MAX_CHARS;
+    let key = if cacheable {
+        Some(TruncateKey { font: fk, max_w_bits: max_w.to_bits(), text_len: flat.len(), text_hash: hash_bytes(flat.as_bytes()) })
+    } else {
+        None
+    };
+    let result_cache = truncate_cache(painter.ctx());
+    if let Some(key) = &key {
+        let cache = result_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.entries.get(key) {
+            if hit.normalized.as_bytes() == flat.as_bytes() {
+                return if hit.overflow { hit.shown.clone() } else { flat.into_owned() };
+            }
         }
-        out.push(ch);
-        w += cw;
     }
-    out.push('…');
-    out
+    let full = painter.layout_no_wrap(flat.to_string(), font.clone(), Color32::WHITE);
+    let (shown, overflow) = if full.size().x <= max_w {
+        (flat.to_string(), false)
+    } else {
+        let widths_cache = char_width_cache(painter.ctx());
+        let mut widths = widths_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut width_of = |ch: char| -> f32 {
+            let key = CharWidthKey { font: fk, ch };
+            *widths.entry(key).or_insert_with(|| painter.layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE).size().x)
+        };
+        let ell_w = width_of('…');
+        let mut out = String::new();
+        let mut w = 0.0_f32;
+        for ch in flat.chars() {
+            let cw = width_of(ch);
+            if w + cw + ell_w > max_w {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        out.push('…');
+        (out, true)
+    };
+    if let Some(key) = key {
+        let mut cache = result_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.entries.len() >= TRUNCATE_CACHE_MAX {
+            cache.entries.clear();
+        }
+        cache.entries.insert(key, TruncateEntry { normalized: Box::from(&*flat), shown: shown.clone(), overflow });
+    }
+    shown
 }
 
 /// Truncate a single-line string to at most `max_chars` characters (adds …).
@@ -2848,5 +3102,70 @@ mod viewport_selection_tests {
         });
         assert!(ctx.plugin::<LabelSelectionState>().lock().has_selection(), "main selection survives the nested child viewport pass");
         ctx.set_embed_viewports(true);
+    }
+}
+
+#[cfg(test)]
+mod truncate_width_tests {
+    use super::*;
+
+    /// The original glyph-by-glyph implementation, kept verbatim as the equivalence oracle.
+    fn reference_truncate_width(painter: &egui::Painter, s: &str, font: FontId, max_w: f32) -> String {
+        let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
+        if max_w <= 0.0 {
+            return String::new();
+        }
+        let full = painter.layout_no_wrap(flat.clone(), font.clone(), Color32::WHITE);
+        if full.size().x <= max_w {
+            return flat;
+        }
+        let ell_w = painter.layout_no_wrap("…".to_string(), font.clone(), Color32::WHITE).size().x;
+        let mut out = String::new();
+        let mut w = 0.0_f32;
+        for ch in flat.chars() {
+            let cw = painter.layout_no_wrap(ch.to_string(), font.clone(), Color32::WHITE).size().x;
+            if w + cw + ell_w > max_w {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        out.push('…');
+        out
+    }
+
+    #[test]
+    fn cached_truncate_width_matches_the_glyph_by_glyph_reference() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let samples = [
+            "src/very/long/path/to/some/module/file_name_that_overflows.rs",
+            "短いテキストと長いファイル名のテスト — 中文混排 with ASCII tail 1234567890",
+            "a\tb\nc\rd",
+            "simple",
+            "uniform_width_monospace_label_0123456789_0123456789_0123456789",
+        ];
+        let fonts = [FontId::proportional(12.0), FontId::monospace(11.0), FontId::proportional(10.5)];
+        let widths = [0.0_f32, 12.0, 40.0, 120.0, 240.0, 600.0];
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+        let mut checked = 0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                for font in &fonts {
+                    for s in samples {
+                        for &max_w in &widths {
+                            let want = reference_truncate_width(painter, s, font.clone(), max_w);
+                            let got = truncate_width(painter, s, font.clone(), max_w);
+                            assert_eq!(got, want, "first call font={font:?} max_w={max_w} text={s:?}");
+                            let again = truncate_width(painter, s, font.clone(), max_w);
+                            assert_eq!(again, want, "cached call font={font:?} max_w={max_w} text={s:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            });
+        });
+        assert!(checked >= 80, "checked {checked} truncation cases");
     }
 }

@@ -8,6 +8,6 @@ pub mod usage;
 pub use diagnostics::*;
 pub use event::*;
 pub use message::*;
-pub use redact::{redact_json, redact_secrets, REDACTED};
+pub use redact::{redact_json, redact_secrets, redact_secrets_cow, REDACTED};
 pub use tool::*;
 pub use usage::*;

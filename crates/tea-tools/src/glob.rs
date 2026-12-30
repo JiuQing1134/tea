@@ -1,7 +1,10 @@
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use tea_protocol::{ToolCall, ToolResult, ToolSpec};
 
 pub const WALK_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".tea", ".venv", "__pycache__"];
@@ -30,10 +33,12 @@ impl GlobTool {
         }
         let display_root = display_root(&cwd_canon, &base_canon);
         let (files, walk_truncated) = walk_files(&base_canon, max_walk_files);
+        // Compile the pattern once for the whole walk (no per-path parsing).
+        let compiled = CompiledGlob::compile(&pattern);
         let mut matches: Vec<String> = Vec::new();
         for f in files {
             let rel = relative_display(display_root, &f);
-            if glob_match(&pattern, &rel) {
+            if compiled.matches(&rel) {
                 matches.push(rel);
             }
         }
@@ -138,54 +143,311 @@ pub fn display_root<'a>(cwd_canon: &'a Path, base_canon: &'a Path) -> &'a Path {
     }
 }
 
-/// Supports `*`, `?`, `**` across path segments. A pattern without `/` also
-/// matches the basename at any depth (e.g. `*.rs`).
-pub fn glob_match(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.replace('\\', "/");
-    let path = path.replace('\\', "/");
-    let pat = pattern.trim_start_matches("./").trim_start_matches('/');
-    let p = path.trim_start_matches("./").trim_start_matches('/');
-    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
-    if match_segments(&pat_segs, &path_segs) {
-        return true;
-    }
-    if !pat.contains('/') {
-        if let Some(name) = path_segs.last() {
-            return match_segment(pat, name);
-        }
-    }
-    false
+// ------------------------------------------------------------------ compiled glob matcher
+
+/// One `/`-separated pattern segment, compiled once.
+#[derive(Debug, Clone)]
+enum SegPat {
+    /// `**`: matches zero or more whole path segments.
+    DoubleStar,
+    /// Literal segment without wildcards (fast equality compare).
+    Literal(String),
+    /// Segment with `*` / `?` wildcards (matched char-by-char, no allocation).
+    Wildcard(String),
 }
 
-fn match_segments(pat: &[&str], seg: &[&str]) -> bool {
-    match (pat.first(), seg.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => match_segments(&pat[1..], seg) || (!seg.is_empty() && match_segments(pat, &seg[1..])),
-        (Some(p), Some(s)) => match_segment(p, s) && match_segments(&pat[1..], &seg[1..]),
-        _ => false,
-    }
+/// A glob pattern compiled once and matched against many paths with no
+/// per-path heap allocations and linear (non-backtracking-exponential) time.
+///
+/// Semantics are identical to the historical recursive implementation:
+/// `*` and `?` match within a segment (Unicode scalar values), `**` matches
+/// zero or more whole segments, backslashes are normalized to `/`, leading
+/// `./` and `/` are trimmed, and a pattern without `/` also matches the
+/// basename at any depth.
+#[derive(Debug, Clone)]
+pub struct CompiledGlob {
+    segs: Vec<SegPat>,
+    /// Whole trimmed pattern for the basename fallback (only set when the
+    /// pattern contains no `/`).
+    basename: Option<SegPat>,
 }
 
-fn match_segment(p: &str, s: &str) -> bool {
-    let p: Vec<char> = p.chars().collect();
-    let s: Vec<char> = s.chars().collect();
-    let (n, m) = (p.len(), s.len());
-    let mut dp = vec![vec![false; m + 1]; n + 1];
-    dp[0][0] = true;
-    for i in 1..=n {
-        if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
+impl CompiledGlob {
+    /// Compile `pattern` once for repeated [`CompiledGlob::matches`] calls.
+    pub fn compile(pattern: &str) -> Self {
+        let normalized = pattern.replace('\\', "/");
+        let pat = normalized.trim_start_matches("./").trim_start_matches('/');
+        let segs: Vec<SegPat> = pat.split('/').filter(|s| !s.is_empty()).map(compile_segment).collect();
+        let basename = if pat.contains('/') { None } else { Some(compile_segment(pat)) };
+        Self { segs, basename }
+    }
+
+    /// Whether `path` matches this pattern.
+    pub fn matches(&self, path: &str) -> bool {
+        // Backslashes are normalized to `/` without allocating for the common
+        // already-forward-slash case.
+        let norm: Cow<'_, str> = if path.contains('\\') { Cow::Owned(path.replace('\\', "/")) } else { Cow::Borrowed(path) };
+        let p = norm.trim_start_matches("./").trim_start_matches('/');
+        fn last_segment(p: &str) -> Option<&str> {
+            let mut last: Option<&str> = None;
+            let mut it = SegIter { rest: p };
+            while let Some(seg) = it.next() {
+                last = Some(seg);
+            }
+            last
         }
-        for j in 1..=m {
-            dp[i][j] = match p[i - 1] {
-                '*' => dp[i - 1][j] || dp[i][j - 1],
-                '?' => dp[i - 1][j - 1],
-                c => dp[i - 1][j - 1] && c == s[j - 1],
+        // Fast paths for the overwhelmingly common pattern shapes:
+        if self.basename.is_some() {
+            // Pattern has no '/': `match_segments` only adds the single-segment
+            // case, so the result is "the last path segment matches" (with the
+            // empty-pattern / `**` edge cases handled exactly).
+            return match self.segs.len() {
+                0 => last_segment(p).is_none(),
+                1 if matches!(self.segs[0], SegPat::DoubleStar) => true,
+                1 => last_segment(p).map(|s| self.segs[0].matches(s)).unwrap_or(false),
+                _ => {
+                    let mut last: Option<&str> = None;
+                    match_segments(&self.segs, p, &mut last) || (self.basename.as_ref().zip(last)).map(|(b, n)| b.matches(n)).unwrap_or(false)
+                }
             };
         }
+        if self.segs.len() == 2 && matches!(self.segs[0], SegPat::DoubleStar) {
+            return match &self.segs[1] {
+                // `**/**` matches every path (including the empty one).
+                SegPat::DoubleStar => true,
+                tail => last_segment(p).map(|s| tail.matches(s)).unwrap_or(false),
+            };
+        }
+        let mut last: Option<&str> = None;
+        if match_segments(&self.segs, p, &mut last) {
+            return true;
+        }
+        if let (Some(base), Some(name)) = (&self.basename, last) {
+            return base.matches(name);
+        }
+        false
     }
-    dp[n][m]
+
+    /// Alias for [`CompiledGlob::matches`].
+    pub fn is_match(&self, path: &str) -> bool {
+        self.matches(path)
+    }
+}
+
+fn compile_segment(seg: &str) -> SegPat {
+    if seg == "**" {
+        SegPat::DoubleStar
+    } else if seg.as_bytes().iter().any(|&b| b == b'*' || b == b'?') {
+        SegPat::Wildcard(seg.to_string())
+    } else {
+        SegPat::Literal(seg.to_string())
+    }
+}
+
+impl SegPat {
+    #[inline]
+    fn matches(&self, s: &str) -> bool {
+        match self {
+            SegPat::DoubleStar => false, // handled by the segment DP
+            SegPat::Literal(p) => p == s,
+            SegPat::Wildcard(p) => match_segment_wild(p, s),
+        }
+    }
+}
+
+/// Iterator over the non-empty `/`-separated segments of a normalized path.
+#[derive(Clone, Copy)]
+struct SegIter<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for SegIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        loop {
+            if self.rest.is_empty() {
+                return None;
+            }
+            match self.rest.as_bytes().iter().position(|&b| b == b'/') {
+                Some(i) => {
+                    let seg = &self.rest[..i];
+                    self.rest = &self.rest[i + 1..];
+                    if !seg.is_empty() {
+                        return Some(seg);
+                    }
+                }
+                None => {
+                    let seg = self.rest;
+                    self.rest = "";
+                    if !seg.is_empty() {
+                        return Some(seg);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Segment-level `**` DP: bit `k` of `dp` = first `k` pattern segments match
+/// the path prefix consumed so far. Linear in (pattern segments × path
+/// segments); bit-parallel for the common case of < 64 pattern segments.
+fn match_segments<'a>(segs: &[SegPat], path: &'a str, last_seg: &mut Option<&'a str>) -> bool {
+    let m = segs.len();
+    if m < 64 {
+        let mut dp: u64 = 1;
+        for k in 1..=m {
+            if matches!(segs[k - 1], SegPat::DoubleStar) && (dp >> (k - 1)) & 1 == 1 {
+                dp |= 1u64 << k;
+            }
+        }
+        let mut it = SegIter { rest: path };
+        while let Some(seg) = it.next() {
+            *last_seg = Some(seg);
+            let mut new: u64 = 0;
+            let mut k = 1usize;
+            while k <= m {
+                let bit = match &segs[k - 1] {
+                    SegPat::DoubleStar => ((new >> (k - 1)) & 1) | ((dp >> k) & 1),
+                    pat => ((dp >> (k - 1)) & 1) & (pat.matches(seg) as u64),
+                };
+                new |= bit << k;
+                k += 1;
+            }
+            dp = new;
+        }
+        return (dp >> m) & 1 == 1;
+    }
+    // Rare path for patterns with 64+ segments: bool-array DP.
+    let mut dp = vec![false; m + 1];
+    let mut new = vec![false; m + 1];
+    dp[0] = true;
+    for k in 1..=m {
+        dp[k] = matches!(segs[k - 1], SegPat::DoubleStar) && dp[k - 1];
+    }
+    let mut it = SegIter { rest: path };
+    while let Some(seg) = it.next() {
+        *last_seg = Some(seg);
+        new[0] = false;
+        for k in 1..=m {
+            new[k] = match &segs[k - 1] {
+                SegPat::DoubleStar => new[k - 1] || dp[k],
+                pat => dp[k - 1] && pat.matches(seg),
+            };
+        }
+        dp.copy_from_slice(&new);
+    }
+    dp[m]
+}
+
+#[inline]
+fn next_char(s: &str, i: usize) -> (char, usize) {
+    let b = s.as_bytes()[i];
+    if b < 0x80 {
+        (b as char, i + 1)
+    } else {
+        let c = s[i..].chars().next().unwrap_or('\u{FFFD}');
+        (c, i + c.len_utf8())
+    }
+}
+
+/// Match one path segment against a pattern segment containing `*` (any run
+/// of chars) and `?` (one char). Greedy with single-star backtrack, O(n·m)
+/// worst case, no allocation; equivalent to the classic DP.
+fn match_segment_wild(pattern: &str, text: &str) -> bool {
+    let pb = pattern.as_bytes();
+    let sb = text.as_bytes();
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    loop {
+        if pi < pb.len() {
+            let (pc, next_pi) = next_char(pattern, pi);
+            if pc == '*' {
+                // Collapse consecutive stars.
+                let mut np = next_pi;
+                while np < pb.len() && pb[np] == b'*' {
+                    np += 1;
+                }
+                star_pi = Some(np);
+                star_si = si;
+                pi = np;
+                continue;
+            }
+            if si < sb.len() {
+                let (sc, next_si) = next_char(text, si);
+                if pc == '?' || pc == sc {
+                    pi = next_pi;
+                    si = next_si;
+                    continue;
+                }
+            }
+        } else if si >= sb.len() {
+            return true;
+        }
+        // Mismatch (or pattern ended with text remaining): let the last `*`
+        // absorb one more character and retry.
+        match star_pi {
+            Some(sp) if si < sb.len() => {
+                let (_, next_si) = next_char(text, star_si);
+                star_si = next_si;
+                si = next_si;
+                pi = sp;
+            }
+            _ => return false,
+        }
+    }
+}
+
+const GLOB_CACHE_CAPACITY: usize = 16;
+
+thread_local! {
+    /// Per-thread cache of recently used compiled patterns. `glob_match` is a
+    /// pure function of `(pattern, path)`, so caching compiled patterns is
+    /// always valid; callers that match many paths against one pattern should
+    /// compile once with [`CompiledGlob::compile`] instead.
+    static GLOB_CACHE: RefCell<Vec<(String, Rc<CompiledGlob>)>> = const { RefCell::new(Vec::new()) };
+    /// Most recently used pattern (one-entry fast path: no vector scan).
+    static LAST_GLOB: RefCell<Option<(String, Rc<CompiledGlob>)>> = const { RefCell::new(None) };
+}
+
+/// Supports `*`, `?`, `**` across path segments. A pattern without `/` also
+/// matches the basename at any depth (e.g. `*.rs`).
+///
+/// Compiles `pattern` once and caches it in a small per-thread table; hot
+/// callers matching many paths against one pattern should call
+/// [`CompiledGlob::compile`] directly.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let hit_last = LAST_GLOB.with(|last| {
+        let cached = last.borrow();
+        match cached.as_ref() {
+            Some((p, compiled)) if p == pattern => Some(compiled.matches(path)),
+            _ => None,
+        }
+    });
+    if let Some(ok) = hit_last {
+        return ok;
+    }
+    GLOB_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let (pstr, compiled) = match cache.iter().find(|(p, _)| p == pattern) {
+            Some((p, c)) => (p.clone(), c.clone()),
+            None => {
+                let c = Rc::new(CompiledGlob::compile(pattern));
+                let p = pattern.to_string();
+                if cache.len() >= GLOB_CACHE_CAPACITY {
+                    cache.remove(0);
+                }
+                cache.push((p.clone(), c.clone()));
+                (p, c)
+            }
+        };
+        let ok = compiled.matches(path);
+        LAST_GLOB.with(|last| *last.borrow_mut() = Some((pstr, compiled)));
+        ok
+    })
 }
 
 #[cfg(test)]
@@ -323,5 +585,169 @@ mod tests {
         assert!(r.preview.contains("showing 1 of 3 matches"), "{}", r.preview);
         assert!(!r.preview.contains("walk truncated"), "{}", r.preview);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Pre-optimization reference implementation (verbatim algorithm) used to
+    /// prove `CompiledGlob`/`glob_match` are semantically identical.
+    fn glob_match_reference(pattern: &str, path: &str) -> bool {
+        fn match_segments(pat: &[&str], seg: &[&str]) -> bool {
+            match (pat.first(), seg.first()) {
+                (None, None) => true,
+                (Some(&"**"), _) => match_segments(&pat[1..], seg) || (!seg.is_empty() && match_segments(pat, &seg[1..])),
+                (Some(p), Some(s)) => match_segment(p, s) && match_segments(&pat[1..], &seg[1..]),
+                _ => false,
+            }
+        }
+        fn match_segment(p: &str, s: &str) -> bool {
+            let p: Vec<char> = p.chars().collect();
+            let s: Vec<char> = s.chars().collect();
+            let (n, m) = (p.len(), s.len());
+            let mut dp = vec![vec![false; m + 1]; n + 1];
+            dp[0][0] = true;
+            for i in 1..=n {
+                if p[i - 1] == '*' {
+                    dp[i][0] = dp[i - 1][0];
+                }
+                for j in 1..=m {
+                    dp[i][j] = match p[i - 1] {
+                        '*' => dp[i - 1][j] || dp[i][j - 1],
+                        '?' => dp[i - 1][j - 1],
+                        c => dp[i - 1][j - 1] && c == s[j - 1],
+                    };
+                }
+            }
+            dp[n][m]
+        }
+        let pattern = pattern.replace('\\', "/");
+        let path = path.replace('\\', "/");
+        let pat = pattern.trim_start_matches("./").trim_start_matches('/');
+        let p = path.trim_start_matches("./").trim_start_matches('/');
+        let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        let path_segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+        if match_segments(&pat_segs, &path_segs) {
+            return true;
+        }
+        if !pat.contains('/') {
+            if let Some(name) = path_segs.last() {
+                return match_segment(pat, name);
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn compiled_glob_matches_reference_on_corpus_and_generated_patterns() {
+        let patterns = [
+            "**/*.rs",
+            "src/*.rs",
+            "*.rs",
+            "src/**/test_*.rs",
+            "a?c.txt",
+            "",
+            "/",
+            "./",
+            "**",
+            "**/**",
+            "a/**/b/**/c",
+            "**/a/**",
+            "src/",
+            "src\\*.rs",
+            "./src/*.rs",
+            "a/*/b",
+            "**/**/**/**/**/*.rs",
+            "é?中*",
+            "*.RS",
+            "...",
+            "**/../x",
+            "a//b",
+            "/a/b/",
+            "?.txt",
+            "***",
+            "a**b",
+            "*?*",
+        ];
+        let paths = [
+            "src/main.rs",
+            "main.rs",
+            "src/a/test_x.rs",
+            "src/test_a.rs",
+            "abc.txt",
+            "axc.txt",
+            "a/b/c",
+            "a/x/b/y/c",
+            "é中中.txt",
+            "src\\main.rs",
+            "./src/main.rs",
+            "/src/main.rs",
+            "src//main.rs",
+            "a/b",
+            "",
+            "/",
+            "./",
+            "a/b/c/d/e/f/g.rs",
+            "SRC/main.RS",
+            "src/module_1/test_1.rs",
+            "x.rs",
+            "foo/bar/x.rs",
+            "中文/文件.rs",
+            "a\\.rs",
+            "..",
+            "a/../x",
+            "aabb",
+            "a/bb",
+            ".txt",
+        ];
+        for pat in patterns {
+            for path in paths {
+                let want = glob_match_reference(pat, path);
+                assert_eq!(CompiledGlob::compile(pat).matches(path), want, "compiled mismatch pattern={pat:?} path={path:?}");
+                assert_eq!(glob_match(pat, path), want, "glob_match mismatch pattern={pat:?} path={path:?}");
+            }
+        }
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+        let mut rng = Rng(0x600D_5EED_1234_5678);
+        let alpha: Vec<&str> = vec!["a", "b", "ab", "*", "?", "**", "/", "\\", ".", "./", "é", "中", "", "x", " ", "A"];
+        let path_alpha: Vec<&str> = vec!["a", "b", "ab", "/", "\\", ".", "é", "中", "x", "", " ", "A", "src"];
+        for _ in 0..3000 {
+            let plen = 1 + rng.below(6);
+            let mut pat = String::new();
+            for _ in 0..plen {
+                pat.push_str(alpha[rng.below(alpha.len())]);
+            }
+            let tlen = 1 + rng.below(6);
+            let mut path = String::new();
+            for _ in 0..tlen {
+                path.push_str(path_alpha[rng.below(path_alpha.len())]);
+            }
+            let want = glob_match_reference(&pat, &path);
+            assert_eq!(CompiledGlob::compile(&pat).matches(&path), want, "generated mismatch pattern={pat:?} path={path:?}");
+            assert_eq!(glob_match(&pat, &path), want, "generated glob_match mismatch pattern={pat:?} path={path:?}");
+        }
+    }
+
+    #[test]
+    fn pathological_double_star_patterns_stay_linear() {
+        // 14 `**` segments over a deep non-matching path: the recursive
+        // backtracking algorithm explores C(depth+k, k) branches (~10^9 here);
+        // the segment DP is O(k * depth).
+        let pat = CompiledGlob::compile("**/**/**/**/**/**/**/**/**/**/**/**/**/**/*.rs");
+        let path = (0..60).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/") + "/file.txt";
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(!pat.matches(&path));
+        }
+        let elapsed = t.elapsed();
+        assert!(elapsed.as_secs_f64() < 5.0, "pathological pattern took {elapsed:?} for 100 calls");
     }
 }

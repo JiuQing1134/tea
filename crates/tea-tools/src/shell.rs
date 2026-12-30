@@ -2,11 +2,12 @@ use crate::artifact::ArtifactStore;
 use crate::jobs::{JobHandle, JobState, JobStatus, DEFAULT_BG_TIMEOUT_MS, MAX_BG_TIMEOUT_MS};
 use crate::sandbox::ProcessSandbox;
 use crate::tool::*;
-use crate::truncate::{collapse_carriage_returns, truncate_middle};
+use crate::truncate::{collapse_carriage_returns, truncate_middle, Truncated};
 use async_trait::async_trait;
 use serde_json::json;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
-use tea_protocol::{redact_secrets, ToolCall, ToolResult, ToolSpec, ToolStatus};
+use tea_protocol::{redact_secrets_cow, ToolCall, ToolResult, ToolSpec, ToolStatus};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
@@ -593,30 +594,13 @@ impl Tool for ShellTool {
         let exit_code = capture.exit_code;
         // Redact secrets before the output is shown, spilled to an artifact,
         // or written to events.
-        let stdout = redact_secrets(&collapse_carriage_returns(&decode_console_output(&capture.stdout)));
-        let stderr = redact_secrets(&collapse_carriage_returns(&decode_console_output(&capture.stderr)));
-        let stderr_head = stderr.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
-        let mut combined = String::new();
-        combined.push_str(&stdout);
-        if !stderr.trim().is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-            combined.push_str("[stderr]\n");
-            combined.push_str(&stderr);
-        }
-        if capture.truncated {
-            combined.push_str(&format!(
-                "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
-                MAX_FOREGROUND_CAPTURE_PER_STREAM, capture.stdout_bytes, capture.stderr_bytes
-            ));
-        }
-        let truncated = truncate_middle(&combined, MAX_INLINE_CHARS);
-        let mut preview = truncated.text;
+        let assembled = assemble_foreground_output(&capture.stdout, &capture.stderr, capture.truncated, capture.stdout_bytes, capture.stderr_bytes);
+        let stderr_head = assembled.stderr_head;
+        let mut preview = assembled.preview;
         let mut handle = None;
-        if truncated.truncated || capture.truncated {
+        if assembled.truncated {
             let store = ArtifactStore::new(&ctx.artifact_dir);
-            if let Ok(h) = store.save(&combined) {
+            if let Ok(h) = store.save(&assembled.combined) {
                 preview.push_str(&format!("\n[captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
                 handle = Some(h);
             }
@@ -629,7 +613,7 @@ impl Tool for ShellTool {
             preview: if preview.trim().is_empty() { format!("exit_code={exit_code:?}") } else { preview },
             stdout_handle: handle,
             stderr_head,
-            truncated: truncated.truncated || capture.truncated,
+            truncated: assembled.truncated,
             artifact: None,
             duration_ms: capture.duration_ms,
             changed_paths: Vec::new(),
@@ -640,6 +624,293 @@ impl Tool for ShellTool {
         }
         r
     }
+}
+
+/// Fully processed foreground output: the redacted, CR-collapsed combined text
+/// (spilled to an artifact when truncated), the bounded inline preview and the
+/// first non-empty redacted stderr line.
+struct AssembledForegroundOutput {
+    combined: String,
+    preview: String,
+    truncated: bool,
+    stderr_head: Option<String>,
+}
+
+/// Decode captured bytes without copying when they are already valid UTF-8
+/// (the common case for native tools); legacy code pages fall back to
+/// [`decode_console_output`].
+fn decode_console_cow<'a>(bytes: &'a [u8]) -> Cow<'a, str> {
+    if bytes.is_empty() {
+        return Cow::Borrowed("");
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(decode_console_output(bytes)),
+    }
+}
+
+/// True when every `\r` is either the last byte of the input or immediately
+/// followed by `\n` (the CRLF-only case where collapse is plain CR removal).
+#[inline]
+fn crlf_only(s: &str) -> bool {
+    let b = s.as_bytes();
+    let n = b.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of the x86_64 baseline target and the loop only
+        // loads 16-byte windows while `i + 17 <= n`.
+        unsafe {
+            use core::arch::x86_64::*;
+            let cr = _mm_set1_epi8(b'\r' as i8);
+            let nl = _mm_set1_epi8(b'\n' as i8);
+            let mut i = 0usize;
+            while i + 17 <= n {
+                let v0 = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
+                let v1 = _mm_loadu_si128(b.as_ptr().add(i + 1) as *const __m128i);
+                let crs = _mm_movemask_epi8(_mm_cmpeq_epi8(v0, cr)) as u32;
+                if crs != 0 {
+                    let nls = _mm_movemask_epi8(_mm_cmpeq_epi8(v1, nl)) as u32;
+                    if (crs & nls) != crs {
+                        return false;
+                    }
+                }
+                i += 16;
+            }
+            while i < n {
+                if b[i] == b'\r' && !(i + 1 == n || b[i + 1] == b'\n') {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (i, &c) in b.iter().enumerate() {
+            if c == b'\r' && !(i + 1 == n || b[i + 1] == b'\n') {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Copy `s` without its `\r` bytes (valid UTF-8 is preserved: 0x0D can only
+/// appear as a standalone ASCII character).
+fn remove_cr(s: &str) -> String {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut last = 0usize;
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 baseline; 16-byte loads stay inside `b` (`i + 16 <= n`).
+        unsafe {
+            use core::arch::x86_64::*;
+            let cr = _mm_set1_epi8(b'\r' as i8);
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
+                let mut m = _mm_movemask_epi8(_mm_cmpeq_epi8(v, cr)) as u32;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let pos = i + k;
+                    out.extend_from_slice(&b[last..pos]);
+                    last = pos + 1;
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < n {
+        if b[i] == b'\r' {
+            out.extend_from_slice(&b[last..i]);
+            last = i + 1;
+        }
+        i += 1;
+    }
+    out.extend_from_slice(&b[last..]);
+    // SAFETY: removing ASCII 0x0D bytes from valid UTF-8 cannot break a
+    // multi-byte sequence (continuation bytes are >= 0x80).
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// Borrow-returning equivalent of
+/// [`crate::truncate::collapse_carriage_returns`]: per line keep only the text
+/// after the last `\r` (progress-bar frames) after stripping one trailing
+/// CRLF `\r`. Byte-identical to the original; borrows when there is no `\r`,
+/// and uses a vectorised CR-removal fast path for CRLF-only output (the
+/// common Windows case).
+fn collapse_carriage_returns_cow(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(s);
+    }
+    if crlf_only(s) {
+        return Cow::Owned(remove_cr(s));
+    }
+    // Progress-bar frames / stray CRs: use the exact reference implementation.
+    Cow::Owned(collapse_carriage_returns(s))
+}
+
+/// Returns `(is_ascii, newline_count)` in one vectorised pass (x86_64 SSE2).
+fn ascii_and_newlines(bytes: &[u8]) -> (bool, usize) {
+    let n = bytes.len();
+    let mut ascii = true;
+    let mut newlines = 0usize;
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 baseline; loads stay inside `bytes`.
+        unsafe {
+            use core::arch::x86_64::*;
+            let nl = _mm_set1_epi8(b'\n' as i8);
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(bytes.as_ptr().add(i) as *const __m128i);
+                if _mm_movemask_epi8(v) != 0 {
+                    ascii = false;
+                }
+                newlines += (_mm_movemask_epi8(_mm_cmpeq_epi8(v, nl)) as u32).count_ones() as usize;
+                i += 16;
+            }
+        }
+    }
+    while i < n {
+        let b = bytes[i];
+        if b >= 0x80 {
+            ascii = false;
+        }
+        if b == b'\n' {
+            newlines += 1;
+        }
+        i += 1;
+    }
+    (ascii, newlines)
+}
+
+/// Byte offset of char index `idx` (or `s.len()` when past the end), walking
+/// from the start (only used for the head boundary: a few thousand chars).
+fn byte_at_char_idx_forward(s: &str, idx: usize) -> usize {
+    s.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(s.len())
+}
+
+/// Byte offset of char index `idx`, walking backwards from the end (used for
+/// the tail boundary: bounded by the tail budget, not the text length).
+fn byte_at_char_idx_from_end(s: &str, idx: usize, total: usize) -> usize {
+    if idx >= total {
+        return s.len();
+    }
+    let from_end = total - 1 - idx;
+    s.char_indices().rev().nth(from_end).map(|(b, _)| b).unwrap_or(0)
+}
+
+/// Equivalent of [`crate::truncate::truncate_middle`] without O(n) random
+/// `char_indices().nth()` walks from the start for the tail boundary. Produces
+/// byte-identical output and metadata.
+fn truncate_middle_fast(s: &str, max_chars: usize) -> Truncated {
+    let (is_ascii, nl_total) = ascii_and_newlines(s.as_bytes());
+    let total = if is_ascii { s.len() } else { s.chars().count() };
+    if total <= max_chars || max_chars < 32 {
+        return Truncated { text: s.to_string(), truncated: false, omitted_chars: 0, omitted_lines: 0 };
+    }
+    let head_budget = max_chars / 3;
+    let tail_budget = max_chars - head_budget;
+
+    let head_bytes = byte_at_char_idx_forward(s, head_budget);
+    let head_end = match s[..head_bytes].rfind('\n') {
+        Some(i) if i > 0 => i + 1,
+        _ => head_bytes,
+    };
+    let head = &s[..head_end];
+
+    let start_char = total - tail_budget;
+    let tail_bytes = byte_at_char_idx_from_end(s, start_char, total);
+    let tail_start = match s[tail_bytes..].find('\n') {
+        Some(i) => tail_bytes + i + 1,
+        None => tail_bytes,
+    };
+    let tail = &s[tail_start..];
+
+    let omitted = total.saturating_sub(head.chars().count()).saturating_sub(tail.chars().count());
+    let omitted_lines = if is_ascii {
+        // `lines().count()` over a str equals its newline count, plus one when
+        // the slice is non-empty and does not end with a newline.
+        let (_, head_nl) = ascii_and_newlines(&s.as_bytes()[..head_end]);
+        let (_, tail_nl) = ascii_and_newlines(&s.as_bytes()[tail_start..]);
+        let nl_mid = nl_total.saturating_sub(head_nl).saturating_sub(tail_nl);
+        let unterminated = tail_start > head_end && s.as_bytes()[tail_start - 1] != b'\n';
+        nl_mid + usize::from(unterminated)
+    } else {
+        s[head_end..tail_start].lines().count()
+    };
+    let marker = format!("\n[... {omitted} chars / {omitted_lines} lines omitted ...]\n");
+    let mut text = String::with_capacity(head.len() + tail.len() + marker.len());
+    text.push_str(head);
+    text.push_str(&marker);
+    text.push_str(tail);
+    Truncated { text, truncated: true, omitted_chars: omitted, omitted_lines }
+}
+
+/// Pure foreground-output pipeline: decode both captured streams, collapse
+/// progress-bar carriage returns, redact secrets, combine stdout with the
+/// `[stderr]` section and capture-limit notice, and truncate to the inline
+/// preview budget. No I/O happens here; artifacts are saved by the caller from
+/// `combined`, so the full spilled text is always redacted.
+fn assemble_foreground_output(
+    stdout_raw: &[u8],
+    stderr_raw: &[u8],
+    capture_truncated: bool,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+) -> AssembledForegroundOutput {
+    // Decode + CR-collapse borrow the captured buffers when nothing changes;
+    // redaction borrows the collapsed text when no secret matches, so benign
+    // output is copied into `combined` exactly once.
+    let stdout_decoded = decode_console_cow(stdout_raw);
+    let stderr_decoded = decode_console_cow(stderr_raw);
+    let stdout_collapsed = collapse_carriage_returns_cow(&stdout_decoded);
+    let stderr_collapsed = collapse_carriage_returns_cow(&stderr_decoded);
+    let stdout_red = redact_secrets_cow(&stdout_collapsed);
+    let stderr_red = redact_secrets_cow(&stderr_collapsed);
+    let stderr_head = stderr_red.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
+
+    let stderr_section = !stderr_red.trim().is_empty();
+    let need_nl = stderr_section && !stdout_red.is_empty() && !stdout_red.ends_with('\n');
+    let notice_len = if capture_truncated {
+        format!(
+            "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
+            MAX_FOREGROUND_CAPTURE_PER_STREAM, stdout_bytes, stderr_bytes
+        )
+        .len()
+    } else {
+        0
+    };
+    let extra = (need_nl as usize) + if stderr_section { "[stderr]\n".len() + stderr_red.len() } else { 0 } + notice_len;
+    let mut combined = match stdout_red {
+        Cow::Owned(s) => s,
+        Cow::Borrowed(s) if s.is_empty() => String::with_capacity(extra),
+        Cow::Borrowed(s) => {
+            let mut o = String::with_capacity(s.len() + extra);
+            o.push_str(s);
+            o
+        }
+    };
+    if stderr_section {
+        if need_nl {
+            combined.push('\n');
+        }
+        combined.push_str("[stderr]\n");
+        combined.push_str(&stderr_red);
+    }
+    if capture_truncated {
+        combined.push_str(&format!(
+            "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
+            MAX_FOREGROUND_CAPTURE_PER_STREAM, stdout_bytes, stderr_bytes
+        ));
+    }
+    let truncated = truncate_middle_fast(&combined, MAX_INLINE_CHARS);
+    AssembledForegroundOutput { combined, preview: truncated.text, truncated: truncated.truncated || capture_truncated, stderr_head }
 }
 
 /// Format a millisecond budget as a compact seconds label ("120s", "0.3s").
@@ -834,6 +1105,7 @@ async fn run_foreground_with_step_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tea_protocol::redact_secrets;
 
     fn ctx() -> ToolCtx {
         let dir = std::env::temp_dir().join(format!("tea_shell_test_{}", std::process::id()));
@@ -1423,5 +1695,208 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(3600)).await;
         assert!(!dir.join("marker.txt").exists(), "grandchild process survived the timeout (process tree was not killed)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reference foreground pipeline (pre-optimization composition) used to
+    /// prove `assemble_foreground_output` stays byte-identical.
+    fn reference_foreground_output(
+        stdout_raw: &[u8],
+        stderr_raw: &[u8],
+        capture_truncated: bool,
+        stdout_bytes: u64,
+        stderr_bytes: u64,
+    ) -> (String, String, bool, Option<String>) {
+        let stdout = redact_secrets(&collapse_carriage_returns(&decode_console_output(stdout_raw)));
+        let stderr = redact_secrets(&collapse_carriage_returns(&decode_console_output(stderr_raw)));
+        let stderr_head = stderr.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
+        let mut combined = String::new();
+        combined.push_str(&stdout);
+        if !stderr.trim().is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str("[stderr]\n");
+            combined.push_str(&stderr);
+        }
+        if capture_truncated {
+            combined.push_str(&format!(
+                "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
+                MAX_FOREGROUND_CAPTURE_PER_STREAM, stdout_bytes, stderr_bytes
+            ));
+        }
+        let truncated = truncate_middle(&combined, MAX_INLINE_CHARS);
+        (combined, truncated.text, truncated.truncated || capture_truncated, stderr_head)
+    }
+
+    #[test]
+    fn collapse_and_truncate_fast_paths_match_reference() {
+        let samples = [
+            "",
+            "plain ascii text\nwith lines\n",
+            "a\r\nb\r\nc\r\n",
+            "10%\r20%\r100%\ndone\n50%\r75%\n",
+            "before \r\nboom  \r\n",
+            "lone\rcr\rinside\nand trail\r",
+            "cr at eof\r",
+            "\r",
+            "\r\n",
+            "\n\n\n",
+            "a\r\r\nb\r\r\n",
+            "中文\r\n日本語\r\nпрогресс 50%\r100%\r\n",
+            "emoji 😀\r\nline\rsecond\r\n",
+            "mixed\r\n\rprogress\r\nendd",
+        ];
+        for s in samples {
+            assert_eq!(collapse_carriage_returns_cow(s).as_ref(), collapse_carriage_returns(s).as_str(), "collapse mismatch for {s:?}");
+        }
+        // Truncation equivalence over short/medium/unicode/many-line inputs and budgets.
+        let mut long_lines = String::new();
+        for i in 0..400 {
+            long_lines.push_str(&format!("line {i:03} content with some words here\n"));
+        }
+        let one_line = "x".repeat(30_000);
+        let unicode = "中文行内容测试abc😀".repeat(500);
+        let mixed = format!("{long_lines}{unicode}\r\n{one_line}\n{unicode}");
+        for (name, text) in [("lines", &long_lines), ("one", &one_line), ("unicode", &unicode), ("mixed", &mixed), ("short", &"hello".to_string())] {
+            for budget in [0usize, 31, 32, 33, 100, 120, 1000, 5000, 12000, 50_000] {
+                let got = truncate_middle_fast(text, budget);
+                let want = truncate_middle(text, budget);
+                assert_eq!(got, want, "truncate mismatch for {name} budget={budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn assemble_foreground_output_matches_reference_pipeline() {
+        let cases: Vec<(Vec<u8>, Vec<u8>, bool, u64, u64)> = vec![
+            (b"hello\n".to_vec(), b"".to_vec(), false, 6, 0),
+            (b"".to_vec(), b"warn: something\n".to_vec(), false, 0, 16),
+            (b"no newline".to_vec(), b"err line\n".to_vec(), false, 11, 9),
+            (b"out\r\nwith crlf\r\n".to_vec(), b"err\r\n".to_vec(), false, 18, 5),
+            (b"10%\r20%\r100%\ndone\n".to_vec(), b"".to_vec(), false, 19, 0),
+            (b"api_key=sk-abcdef0123456789ABCDEF\nok\n".to_vec(), b"Authorization: Bearer abcdef1234567890\n".to_vec(), false, 40, 37),
+            (b"\xff\xfe invalid utf8 bytes \x80".to_vec(), b"ok\n".to_vec(), false, 26, 3),
+            (b"line\n".repeat(4000), b"err\n".repeat(50), false, 20_000, 200),
+            (b"out\n".repeat(100), b"err\n".to_vec(), true, 2 * 1024 * 1024 + 5, 7),
+            (b"progress\rfinal\r\n".repeat(3000), b"e\rf\r\n".to_vec(), false, 100_000, 30),
+            (b"x".repeat(40_000), b"y".repeat(40_000), false, 40_000, 40_000),
+            (vec![], vec![], false, 0, 0),
+        ];
+        for (i, (stdout, stderr, cap, sb, eb)) in cases.iter().enumerate() {
+            let got = assemble_foreground_output(stdout, stderr, *cap, *sb, *eb);
+            let (combined, preview, truncated, stderr_head) = reference_foreground_output(stdout, stderr, *cap, *sb, *eb);
+            assert_eq!(got.combined, combined, "case {i} combined mismatch");
+            assert_eq!(got.preview, preview, "case {i} preview mismatch");
+            assert_eq!(got.truncated, truncated, "case {i} truncated mismatch");
+            assert_eq!(got.stderr_head, stderr_head, "case {i} stderr_head mismatch");
+        }
+    }
+
+    #[test]
+    #[ignore = "perf bench: run explicitly"]
+    fn perf_bench_shell_phases() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let line = "stdout: src/module_042/file_017.rs:128:5: warning: unused variable `config_value` in function `handle_request` [warn(unused)]\r\n";
+        let mut out = String::new();
+        let mut i = 0usize;
+        while out.len() < 2 * 1024 * 1024 {
+            if i % 20_000 == 0 {
+                out.push_str("  env: OPENAI_API_KEY=sk-abcdef0123456789ABCDEF0000 token=Zx9Qw8Er7Ty6Ui5Op4As3Df2\r\n");
+            } else {
+                out.push_str(line);
+            }
+            i += 1;
+        }
+        let bytes = out.into_bytes();
+        let time = |name: &str, iters: u32, mut f: Box<dyn FnMut() -> usize>| {
+            for _ in 0..2 {
+                black_box(f());
+            }
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let t = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(black_box(f()));
+                }
+                samples.push(t.elapsed() / iters);
+                black_box(acc);
+            }
+            samples.sort();
+            println!("{name:38} median={:?}", samples[samples.len() / 2]);
+        };
+        time("decode valid utf8 borrow", 5, Box::new(|| decode_console_cow(&bytes).len()));
+        time("decode owned (from_utf8+to_string)", 5, Box::new(|| decode_console_output(&bytes).len()));
+        let decoded = decode_console_cow(&bytes);
+        time("collapse_cr cow", 5, Box::new(|| collapse_carriage_returns_cow(&decoded).len()));
+        time("collapse_cr old", 5, Box::new(|| collapse_carriage_returns(&decoded).len()));
+        let collapsed = collapse_carriage_returns_cow(&decoded);
+        time("redact_secrets_cow (2MB)", 5, Box::new(|| redact_secrets_cow(&collapsed).len()));
+        time("redact_secrets (2MB String)", 5, Box::new(|| redact_secrets(&collapsed).len()));
+        let red = redact_secrets_cow(&collapsed);
+        let mut combined = String::new();
+        combined.push_str(&red);
+        combined.push_str(red.as_ref());
+        time("truncate_middle_fast (4MB)", 5, Box::new(|| truncate_middle_fast(&combined, MAX_INLINE_CHARS).text.len()));
+        time("truncate_middle old (4MB)", 5, Box::new(|| truncate_middle(&combined, MAX_INLINE_CHARS).text.len()));
+        time("full assemble (4MB)", 5, Box::new(|| assemble_foreground_output(&bytes, &bytes, false, 0, 0).preview.len()));
+    }
+
+    #[test]
+    #[ignore = "perf bench: run explicitly"]
+    fn perf_bench_foreground_output() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        fn make_stream(prefix: &str, bytes: usize, secret_every: usize) -> Vec<u8> {
+            let line =
+                format!("{prefix}: src/module_042/file_017.rs:128:5: warning: unused variable `config_value` in function `handle_request` [warn(unused)]\r\n");
+            let mut out = String::with_capacity(bytes + 512);
+            let mut i = 0usize;
+            while out.len() < bytes {
+                if secret_every > 0 && i % secret_every == 0 {
+                    out.push_str(&format!("  env: OPENAI_API_KEY=sk-abcdef0123456789ABCDEF{i:04} token=Zx9Qw8Er7Ty6Ui5Op4As3Df2\r\n"));
+                } else {
+                    out.push_str(&line);
+                }
+                i += 1;
+            }
+            out.into_bytes()
+        }
+        // 2 MiB stdout + 2 MiB stderr (CRLF build-log style, a few fake secrets).
+        let stdout = make_stream("stdout", 2 * 1024 * 1024, 20_000);
+        let stderr = make_stream("stderr", 2 * 1024 * 1024, 50_000);
+        let first = assemble_foreground_output(&stdout, &stderr, false, 0, 0);
+        println!(
+            "shell-output 4MB: combined_bytes={} preview_chars={} truncated={} stderr_head_len={}",
+            first.combined.len(),
+            first.preview.chars().count(),
+            first.truncated,
+            first.stderr_head.as_deref().map(|s| s.len()).unwrap_or(0)
+        );
+        let mut samples: Vec<Duration> = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            let r = assemble_foreground_output(black_box(&stdout), black_box(&stderr), false, 0, 0);
+            samples.push(t.elapsed());
+            black_box(r.combined.len());
+        }
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        println!("shell-output 4MB input: median={:.3} ms n={}", median.as_secs_f64() * 1e3, samples.len());
+
+        // Representative small command output (6 KiB stdout + 2 KiB stderr).
+        let small_out = make_stream("stdout", 6 * 1024, 0);
+        let small_err = make_stream("stderr", 2 * 1024, 0);
+        for _ in 0..3 {
+            black_box(assemble_foreground_output(&small_out, &small_err, false, 0, 0).combined.len());
+        }
+        let reps = 50u32;
+        let t = Instant::now();
+        for _ in 0..reps {
+            let r = assemble_foreground_output(black_box(&small_out), black_box(&small_err), false, 0, 0);
+            black_box(r.combined.len());
+        }
+        println!("shell-output 8KB input: median={:.4} ms", t.elapsed().as_secs_f64() * 1e3 / f64::from(reps));
     }
 }

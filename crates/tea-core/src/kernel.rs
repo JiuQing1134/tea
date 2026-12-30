@@ -1889,6 +1889,15 @@ struct SystemPromptBreakdown {
     volatile: u64,
 }
 
+/// Filesystem-derived prompt inputs discovered once per turn and shared by
+/// the system-prompt assembly and the token breakdown (no second walk).
+#[derive(Debug, Clone, Default)]
+struct PromptDiscovery {
+    project_rules: Vec<(String, String)>,
+    memory: Vec<(String, String)>,
+    skills: Vec<(String, String)>,
+}
+
 /// RAII compaction guard and `context/compaction_started` /
 /// `context/compaction_finished` bracket. Acquiring it flips the Runner's
 /// `compacting` flag (a second concurrent attempt gets `None`); the bracket is
@@ -2327,12 +2336,27 @@ impl Runner {
         self.build_system_prompt_with(Some((cfg, None)))
     }
 
+    /// Discover the filesystem-derived prompt inputs (project rules, curated
+    /// memory, skills index) once for a turn.
+    fn discover_prompt_inputs(&self) -> PromptDiscovery {
+        let cwd = self.ctx.cwd.as_path();
+        PromptDiscovery {
+            project_rules: tea_context::discover_rules(cwd),
+            memory: tea_context::discover_memory(cwd),
+            skills: tea_context::discover_skills(cwd),
+        }
+    }
+
     /// Shared prompt assembly for every caller. With `cfg` in PTC mode the
     /// static `SYSTEM_PROMPT` is extended with the generated TypeScript SDK
     /// section (deterministic, sorted, no workspace paths — cache-stable);
     /// `extra` carries the volatile per-turn tail (team inbox).
     fn build_system_prompt_with(&self, cfg_and_extra: Option<(&RunConfig, Option<String>)>) -> String {
-        let cwd = self.ctx.cwd.as_path();
+        let discovery = self.discover_prompt_inputs();
+        self.build_system_prompt_with_discovery(cfg_and_extra, &discovery)
+    }
+
+    fn build_system_prompt_with_discovery(&self, cfg_and_extra: Option<(&RunConfig, Option<String>)>, discovery: &PromptDiscovery) -> String {
         let (ptc, limits, extra_volatile, layout_override) = match cfg_and_extra {
             Some((cfg, extra)) => (cfg.ptc, cfg.ptc_limits.clone(), extra, cfg.layout_mode),
             None => (false, tea_ptc::PtcLimits::default(), None, None),
@@ -2353,9 +2377,9 @@ impl Runner {
         }
         let inputs = PromptInputs {
             base,
-            project_rules: tea_context::discover_rules(cwd),
-            memory: tea_context::discover_memory(cwd),
-            skills: tea_context::discover_skills(cwd),
+            project_rules: discovery.project_rules.clone(),
+            memory: discovery.memory.clone(),
+            skills: discovery.skills.clone(),
             cwd: None,
             date: None,
             extra_volatile,
@@ -2526,18 +2550,18 @@ impl Runner {
 
     /// System prompt for one turn: the cache-stable [`build_system_prompt`]
     /// inputs (including the PTC SDK section when PTC mode is on) plus the
-    /// volatile Team inbox section when team integration is enabled.
-    fn build_system_prompt_for_turn(&self, cfg: &RunConfig) -> String {
-        self.build_system_prompt_with(Some((cfg, self.team_inbox_prompt_section(cfg))))
+    /// volatile Team inbox section when team integration is enabled. Reuses the
+    /// turn's single discovery snapshot.
+    fn build_system_prompt_for_turn_with(&self, cfg: &RunConfig, discovery: &PromptDiscovery) -> String {
+        self.build_system_prompt_with_discovery(Some((cfg, self.team_inbox_prompt_section(cfg))), discovery)
     }
 
     /// Raw token estimates of the system-prompt segments (L0 base, L1 project
     /// rules, L1.5 memory, L2 skills index, L3 volatile footer). Mirrors
     /// `build_system_prompt_for_turn`'s inputs (including the PTC SDK text in
-    /// the system segment) and is computed ONCE per turn (before the loop) so
-    /// the `context/usage` event does not re-walk the filesystem per step.
-    fn system_prompt_breakdown(&self, cfg: &RunConfig) -> SystemPromptBreakdown {
-        let cwd = self.ctx.cwd.as_path();
+    /// the system segment) and reuses the turn's discovery snapshot instead of
+    /// re-walking the filesystem.
+    fn system_prompt_breakdown_with(&self, cfg: &RunConfig, discovery: &PromptDiscovery) -> SystemPromptBreakdown {
         let mut base = if cfg.ptc {
             let sdk = tea_ptc::render_sdk(&self.registry.specs(), &cfg.ptc_limits);
             format!("{SYSTEM_PROMPT}\n\n{sdk}")
@@ -2553,9 +2577,9 @@ impl Runner {
         }
         let inputs = PromptInputs {
             base,
-            project_rules: tea_context::discover_rules(cwd),
-            memory: tea_context::discover_memory(cwd),
-            skills: tea_context::discover_skills(cwd),
+            project_rules: discovery.project_rules.clone(),
+            memory: discovery.memory.clone(),
+            skills: discovery.skills.clone(),
             cwd: None,
             date: None,
             extra_volatile: None,
@@ -3376,8 +3400,9 @@ impl Runner {
     /// Like [`Runner::run_turn`], with image attachments on the user message
     /// (`images` reference files on disk; they are read and inlined here).
     pub async fn run_turn_with_images(&self, input: &str, images: &[ImageRef], cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
-        let messages = vec![Message::system(self.build_system_prompt_for_turn(cfg)), tea_protocol::user_message_with_images(input, images)];
-        self.run_loop(messages, input, images, cfg, cancel).await
+        let discovery = self.discover_prompt_inputs();
+        let messages = vec![Message::system(self.build_system_prompt_for_turn_with(cfg, &discovery)), tea_protocol::user_message_with_images(input, images)];
+        self.run_loop(messages, input, images, cfg, cancel, discovery).await
     }
 
     /// Continue a resumed session from a projected message history (see
@@ -3400,11 +3425,12 @@ impl Runner {
         // older logs) may still carry assistant tool_calls without results;
         // synthesize `unknown` results so the request is protocol-valid.
         repair_dangling_tool_calls(&mut history);
+        let discovery = self.discover_prompt_inputs();
         let mut messages: Vec<Message> = Vec::with_capacity(history.len() + 2);
-        messages.push(Message::system(self.build_system_prompt_for_turn(cfg)));
+        messages.push(Message::system(self.build_system_prompt_for_turn_with(cfg, &discovery)));
         messages.extend(history.into_iter().filter(|m| m.role != Role::System));
         messages.push(tea_protocol::user_message_with_images(input, images));
-        self.run_loop(messages, input, images, cfg, cancel).await
+        self.run_loop(messages, input, images, cfg, cancel, discovery).await
     }
 
     /// Emit a hook outcome as a `hook/result` event with extra context fields.
@@ -3851,13 +3877,21 @@ impl Runner {
 
     /// Run the loop and then the `turn_end` hooks (observational). All return
     /// paths of the inner loop funnel through here.
-    async fn run_loop(&self, messages: Vec<Message>, input: &str, images: &[ImageRef], cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
+    async fn run_loop(
+        &self,
+        messages: Vec<Message>,
+        input: &str,
+        images: &[ImageRef],
+        cfg: &RunConfig,
+        cancel: CancellationToken,
+        prompt_discovery: PromptDiscovery,
+    ) -> RunOutcome {
         let team_member = if cfg.team_enabled { self.team_member_id() } else { None };
         if let Some(member) = &team_member {
             self.team_publish_start(cfg, member, input);
             self.bus_publish_start(cfg, member, input);
         }
-        let outcome = self.run_loop_inner(messages, input, images, cfg, cancel).await;
+        let outcome = self.run_loop_inner(messages, input, images, cfg, cancel, prompt_discovery).await;
         if let Some(member) = &team_member {
             self.team_publish_end(cfg, member, &outcome);
         }
@@ -3875,7 +3909,15 @@ impl Runner {
         outcome
     }
 
-    async fn run_loop_inner(&self, mut messages: Vec<Message>, input: &str, images: &[ImageRef], cfg: &RunConfig, cancel: CancellationToken) -> RunOutcome {
+    async fn run_loop_inner(
+        &self,
+        mut messages: Vec<Message>,
+        input: &str,
+        images: &[ImageRef],
+        cfg: &RunConfig,
+        cancel: CancellationToken,
+        prompt_discovery: PromptDiscovery,
+    ) -> RunOutcome {
         // Crash recovery before the new turn writes events: close any turn left
         // open by an earlier process (synthetic interrupted `turn/ended`), then
         // surface a compaction that was interrupted mid-bracket.
@@ -3910,7 +3952,7 @@ impl Runner {
         // Load the session's calibration (persisted on the Runner across turns).
         let mut meter = self.token_meter.lock().map(|m| *m).unwrap_or_default();
         let context_window = resolve_context_window(cfg, self.provider.as_ref());
-        let system_breakdown = self.system_prompt_breakdown(cfg);
+        let system_breakdown = self.system_prompt_breakdown_with(cfg, &prompt_discovery);
         // Same reserve/safety formula as the compaction check below; surfaced in `context/usage`.
         let (reserve_tokens, safety_tokens) = match context_window {
             Some(window) => (Some(output_reserve_tokens(cfg, window)), Some((window / 10).min(2048))),
@@ -11408,5 +11450,86 @@ mod tests {
         assert_eq!(verified_label(true, true, 0, V::Skipped), "not_applicable");
         assert_eq!(verified_label(true, true, 0, V::NotRun), "missing");
         assert_eq!(verified_label(true, true, 2, V::Passed), "failed");
+    }
+
+    /// Synthetic skill home for the prompt-assembly benchmark: 34 external
+    /// skills, 5 global, 3 project and 3 enabled plugins x 4 skills.
+    fn perf_bench_skill_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let ws = root.join("ws");
+        let cfg_dir = root.join("cfg");
+        let home = root.join("home");
+        let write_skill = |dir: &Path, name: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let body = "Follow the checklist carefully and verify every step.\n".repeat(24);
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: skill {name} for bench\n---\n# {name}\n\n{body}")).unwrap();
+        };
+        for i in 0..16 {
+            write_skill(&home.join(format!(".claude/skills/claude-{i:02}")), &format!("claude-{i:02}"));
+        }
+        for i in 0..6 {
+            write_skill(&home.join(format!(".agents/skills/agents-{i:02}")), &format!("agents-{i:02}"));
+            write_skill(&home.join(format!(".codex/skills/codex-{i:02}")), &format!("codex-{i:02}"));
+            write_skill(&home.join(format!(".dsh/skills/dsh-{i:02}")), &format!("dsh-{i:02}"));
+        }
+        for i in 0..5 {
+            write_skill(&cfg_dir.join(format!("skills/global-{i:02}")), &format!("global-{i:02}"));
+        }
+        for i in 0..3 {
+            write_skill(&ws.join(format!(".tea/skills/proj-{i:02}")), &format!("proj-{i:02}"));
+        }
+        for p in 0..3 {
+            let pdir = cfg_dir.join(format!("plugins/plug{p}"));
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("plugin.json"), format!(r#"{{"name":"plug{p}","version":"1.0.0","description":"bench plugin","author":""}}"#)).unwrap();
+            for k in 0..4 {
+                write_skill(&pdir.join(format!("skills/pskill-{p}-{k}")), &format!("pskill-{p}-{k}"));
+            }
+        }
+        std::fs::write(cfg_dir.join("plugins/state.json"), r#"{"plug0":true,"plug1":true,"plug2":true}"#).unwrap();
+        (ws, cfg_dir, home)
+    }
+
+    #[tokio::test]
+    #[ignore = "perf bench: run explicitly"]
+    async fn perf_bench_prompt_turn() {
+        use std::time::Instant;
+        let root = temp_dir("perf_prompt_turn");
+        let (ws, cfg_dir, home) = perf_bench_skill_fixture(&root);
+        let old_home = std::env::var_os("HOME");
+        let old_cfg = std::env::var_os("TEA_CONFIG_DIR");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("TEA_CONFIG_DIR", &cfg_dir);
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new((0..12).map(|_| MockProvider::text("ok")).collect()));
+        let registry = Arc::new(tea_tools::default_registry(ws.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_bench")));
+        let ctx = ToolCtx::new(&ws, ws.join("artifacts"));
+        let runner = Runner::new(provider, registry, log, ctx);
+        let cfg = RunConfig::new("mock");
+        let mut times = Vec::new();
+        for _ in 0..12 {
+            let t = Instant::now();
+            let out = runner.run_turn("hello", &cfg, CancellationToken::new()).await;
+            times.push(t.elapsed());
+            assert!(matches!(out, RunOutcome::Finished { .. }), "turn must finish: {out:?}");
+        }
+        let prompt_len = runner.build_system_prompt_for(&cfg).len();
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match old_cfg {
+            Some(v) => std::env::set_var("TEA_CONFIG_DIR", v),
+            None => std::env::remove_var("TEA_CONFIG_DIR"),
+        }
+        let first = times.remove(0);
+        times.sort();
+        println!(
+            "kernel prompt turn: prompt_bytes={} first={:.3} ms warm_median={:.3} ms n={}",
+            prompt_len,
+            first.as_secs_f64() * 1e3,
+            times[times.len() / 2].as_secs_f64() * 1e3,
+            times.len()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

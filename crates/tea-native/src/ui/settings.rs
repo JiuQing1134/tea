@@ -232,6 +232,7 @@ pub(crate) fn close_settings(app: &mut NativeApp, ctx: &egui::Context) {
         return;
     }
     app.settings_open = false;
+    crate::ui::catalog::invalidate_agent_detection(ctx);
     if !ctx.embed_viewports() {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -299,6 +300,9 @@ fn viewport_builder(title: String, pos: Option<egui::Pos2>) -> egui::ViewportBui
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     if !app.settings_open {
+        // Leaving the settings sheet drops the cached Agents detection so the next entry
+        // re-probes once (and Refresh re-probes explicitly).
+        crate::ui::catalog::invalidate_agent_detection(ctx);
         set_window_live(ctx, false);
         app.settings_window_pos = None;
         app.settings_window_front = false;
@@ -432,6 +436,11 @@ fn drag_window_header(ui: &mut Ui, ctx: &egui::Context, rect: Rect) {
 /// for the embedded in-main rounded card and false for the full-bleed OS window.
 fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: SettingsPage, total: Rect, floating: bool) {
     let pal = app.theme.palette();
+    // Entering another page drops the cached Agents detection: switching back to Agents
+    // recomputes once, matching the pre-cache per-frame result for freshly installed CLIs.
+    if page != SettingsPage::Agents {
+        crate::ui::catalog::invalidate_agent_detection(ctx);
+    }
     // Left nav column (settings categories, like a sidebar).
     let nav_w = 224.0_f32.min(total.width() * 0.38);
     let nav_rect = Rect::from_min_max(total.min, pos2(total.left() + nav_w, total.bottom()));
@@ -483,11 +492,19 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                     close_settings(app, ctx);
                 }
                 if crate::ui::icon_button(ui, pal, Icon::Refresh, 26.0, false, t("Refresh")).clicked() {
+                    // Refresh re-validates external state: let chat file links re-resolve.
+                    crate::ui::markdown::invalidate_link_cache(ctx);
                     match page {
                         SettingsPage::Skills => app.load_skills(ctx),
                         SettingsPage::Plugins => app.load_plugins(ctx),
                         SettingsPage::Mcp => app.refresh_mcp(ctx),
                         SettingsPage::AgentTrace => app.reload_trace_sessions(),
+                        SettingsPage::Agents => {
+                            crate::ui::catalog::invalidate_agent_detection(ctx);
+                            app.refresh_profiles();
+                            app.refresh_trust();
+                            app.refresh_persisted_approvals();
+                        }
                         _ => {
                             app.refresh_profiles();
                             app.refresh_trust();
