@@ -1194,13 +1194,40 @@ impl Inner {
             self.policy.clone()
         };
         let events_path = self.session_events_path(&task_snapshot.session_id);
+        // A session log that cannot be replayed (or created) fails the task
+        // loudly. Silently falling back to an in-memory log would drop all
+        // persistence for the task and, on resume, restart the conversation
+        // from an empty history while the on-disk log stays stale.
+        let fail_log = |message: String| {
+            let now = now_unix();
+            self.update_task(&task_id, |t| {
+                t.status = TaskStatus::Failed;
+                t.error = Some(message.clone());
+                t.finished_at = Some(now);
+                if let Some(st) = t.started_at {
+                    t.duration_ms = Some(now.saturating_sub(st).saturating_mul(1000));
+                }
+            });
+            self.cleanup_handle(&task_id, &handle);
+        };
         let log = if events_path.exists() {
             match EventLog::replay(&events_path) {
                 Ok(l) => l,
-                Err(_) => EventLog::new(task_snapshot.session_id.clone()),
+                Err(error) => {
+                    fail_log(format!("cannot replay session log {}: {error}", events_path.display()));
+                    drop(permit);
+                    return;
+                }
             }
         } else {
-            let mut l = EventLog::with_file(&task_snapshot.session_id, &events_path).unwrap_or_else(|_| EventLog::new(task_snapshot.session_id.clone()));
+            let mut l = match EventLog::with_file(&task_snapshot.session_id, &events_path) {
+                Ok(l) => l,
+                Err(error) => {
+                    fail_log(format!("cannot create session log {}: {error}", events_path.display()));
+                    drop(permit);
+                    return;
+                }
+            };
             l.emit(
                 "session/created",
                 json!({
@@ -2041,6 +2068,31 @@ mod tests {
         assert!(PathBuf::from(&wt_ww.path).join("tests/live.rs").is_file());
         let _ = orch_ww.cleanup(&task_ww.id, true, true);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inv_r_40_unreplayable_session_log_fails_task_instead_of_silent_in_memory_fallback() {
+        let dir = temp_dir("inv_r_40");
+        let script = vec![MockProvider::text("first answer"), MockProvider::text("second answer")];
+        let orch = build(&dir, Arc::new(MockProvider::new(script)), PolicyMode::FullAccess, 2, Arc::new(DenyAllApprover));
+        let task = orch.dispatch(None, Some("Replay"), "start work", None).unwrap();
+        let done = wait_for(&orch, &task.id, "done", |t| t.status == TaskStatus::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("first answer"));
+
+        // Make the session log unreadable for `EventLog::replay` (a directory
+        // at the events path fails the file read on every OS).
+        let events_path = tea_workspace::sessions::session_events_path(&dir, &done.session_id);
+        std::fs::remove_file(&events_path).unwrap();
+        std::fs::create_dir_all(&events_path).unwrap();
+
+        orch.steer(&task.id, "continue after corruption").unwrap();
+        let failed = wait_for(&orch, &task.id, "failed", |t| matches!(t.status, TaskStatus::Failed | TaskStatus::Done)).await;
+        assert_eq!(failed.status, TaskStatus::Failed, "a replay failure must fail the task, not run an in-memory fallback: {failed:?}");
+        let err = failed.error.clone().unwrap_or_default();
+        assert!(err.contains("cannot replay session log"), "{err}");
+        assert_ne!(failed.summary.as_deref(), Some("second answer"), "the model must not run on a fresh in-memory history: {failed:?}");
+        assert!(events_path.is_dir(), "the unreadable session log must not be silently replaced");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
