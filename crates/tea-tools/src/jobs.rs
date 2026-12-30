@@ -1003,4 +1003,72 @@ mod tests {
         assert_eq!(bytes, "后台任务：中文测试".len());
         assert!(!truncated);
     }
+
+    /// INV-B-43: stream capture is bounded by MAX_CAPTURE_PER_STREAM while the
+    /// raw byte accounting still counts every byte drained.
+    #[tokio::test]
+    async fn inv_b43_capture_is_bounded_and_byte_accounting_exact() {
+        let data = vec![b'x'; MAX_CAPTURE_PER_STREAM + 1234];
+        let chunks: Vec<Vec<u8>> = data.chunks(4096).map(|c| c.to_vec()).collect();
+        let output = Arc::new(Mutex::new(JobOutput::default()));
+        read_loop(Some(ChunkedReader::new(chunks)), output.clone(), true).await;
+        let o = output.lock().unwrap();
+        assert!(o.truncated, "overflowing the capture buffer must set truncated");
+        assert_eq!(o.stdout.len(), MAX_CAPTURE_PER_STREAM);
+        assert_eq!(o.stdout_bytes, data.len(), "raw byte counter counts drained bytes, not retained bytes");
+        assert!(!o.stderr.contains('x'));
+    }
+
+    /// INV-B-43: incremental UTF-8 decoding is split-invariant — feeding any
+    /// valid UTF-8 stream in arbitrary byte-sized chunks yields the exact text
+    /// (no U+FFFD); arbitrary bytes never panic and always produce valid UTF-8.
+    mod inv_b43_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b43_incremental_utf8_split_invariant(
+                text in ".*",
+                splits in prop::collection::vec(1usize..8, 0..8),
+            ) {
+                let bytes = text.as_bytes();
+                let mut pos = 0usize;
+                let mut si = 0usize;
+                let mut dec = IncrementalUtf8::default();
+                let mut out = String::new();
+                while pos < bytes.len() {
+                    let step = splits.get(si).copied().unwrap_or(3);
+                    si += 1;
+                    let end = (pos + step).min(bytes.len());
+                    out.push_str(&dec.push(&bytes[pos..end]));
+                    pos = end;
+                }
+                out.push_str(&dec.finish());
+                prop_assert_eq!(out, text);
+            }
+
+            #[test]
+            fn prop_inv_b43_incremental_utf8_arbitrary_bytes_never_panic(
+                data in prop::collection::vec(any::<u8>(), 0..96),
+                chunk in 1usize..9,
+            ) {
+                let mut dec = IncrementalUtf8::default();
+                let mut out = String::new();
+                for c in data.chunks(chunk) {
+                    out.push_str(&dec.push(c));
+                }
+                out.push_str(&dec.finish());
+                // Every input byte yields at most one output char (replacement
+                // chars are single-char), so output is bounded and valid UTF-8.
+                prop_assert!(out.chars().count() <= data.len() + 1, "{} chars from {} bytes", out.chars().count(), data.len());
+            }
+        }
+    }
 }

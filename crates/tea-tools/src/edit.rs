@@ -526,4 +526,110 @@ mod tests {
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "head\nX\nmiddle\nmiddle2\nX\ntail\n");
     }
+
+    /// INV-B-28: `splice_replacements` over the LF-normalized view must
+    /// produce exactly `raw[..start] + apply_eol(new) + raw[end..]` for every
+    /// occurrence, keep all bytes outside matches untouched, and its
+    /// normalized view must equal `norm.replace(old, new)`.
+    mod inv_b28_props {
+        use super::super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        fn chars_strategy() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('\r'), Just('中'), Just('😀'), Just('\t')],
+                0..30,
+            )
+            .prop_map(|v| v.into_iter().collect())
+        }
+
+        fn lf_strategy() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('中'), Just('😀'), Just('\t')],
+                0..10,
+            )
+            .prop_map(|v| v.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b28_splice_preserves_bytes_and_matches_normalized_replace(
+                raw in chars_strategy(),
+                start_frac in 0usize..100,
+                len_frac in 1usize..30,
+                replacement in lf_strategy(),
+            ) {
+                let (norm, map) = normalize_for_match(&raw);
+                let total_chars = norm.chars().count();
+                prop_assume!(total_chars > 0);
+                let start_char = start_frac % total_chars;
+                let old_chars = (len_frac % (total_chars - start_char).max(1)).max(1).min(total_chars - start_char);
+                let byte_start = norm.char_indices().nth(start_char).map(|(b, _)| b).unwrap_or(norm.len());
+                let byte_end = norm.char_indices().nth(start_char + old_chars).map(|(b, _)| b).unwrap_or(norm.len());
+                prop_assume!(byte_start < byte_end);
+                let old = &norm[byte_start..byte_end];
+                let positions: Vec<usize> = norm.match_indices(old).map(|(i, _)| i).collect();
+                prop_assume!(!positions.is_empty());
+                let file_eol = detect_eol(&raw);
+                let out = splice_replacements(&raw, &map, &positions, old.len(), &replacement, file_eol);
+
+                // 1. Independent byte-exact reconstruction from the match ranges.
+                let mut expected = String::new();
+                let mut cursor = 0usize;
+                for &pos in &positions {
+                    let raw_start = map[pos];
+                    let raw_end = map[pos + old.len()];
+                    prop_assert!(raw_start >= cursor && raw_end >= raw_start && raw_end <= raw.len());
+                    prop_assert!(raw.is_char_boundary(raw_start) && raw.is_char_boundary(raw_end));
+                    expected.push_str(&raw[cursor..raw_start]);
+                    let eol = replacement_eol(&raw[raw_start..raw_end], file_eol);
+                    expected.push_str(&apply_eol(&replacement, eol));
+                    cursor = raw_end;
+                }
+                expected.push_str(&raw[cursor..]);
+                prop_assert_eq!(&out, &expected);
+
+                // 2. On the normalized view the splice is a plain replace_all.
+                let expected_norm = norm.replace(old, &replacement);
+                prop_assert_eq!(normalize_newlines(&out), expected_norm);
+
+                // 3. Prefix before the first match and suffix after the last
+                // match are byte-identical to the original raw bytes.
+                let first = map[positions[0]];
+                let last = map[positions[positions.len() - 1] + old.len()];
+                prop_assert_eq!(&out[..first], &raw[..first]);
+                prop_assert!(out.ends_with(&raw[last..]));
+
+                // 4. `old`→`old` with identical text is the identity on
+                //    uniform-EOL files. (Documented caveat: a match spanning
+                //    mixed EOLs is re-encoded in the EOL of its first newline.)
+                let crlf_count = raw.matches("\r\n").count();
+                let bare_lf = raw.replace("\r\n", "").matches('\n').count();
+                if crlf_count == 0 || bare_lf == 0 {
+                    let ident = splice_replacements(&raw, &map, &positions, old.len(), old, file_eol);
+                    prop_assert_eq!(&ident, &raw);
+                }
+
+            }
+
+            #[test]
+            fn prop_inv_b28_normalize_for_match_map_is_bounded_monotone(raw in chars_strategy()) {
+                let (norm, map) = normalize_for_match(&raw);
+                prop_assert_eq!(map.len(), norm.len() + 1);
+                prop_assert_eq!(*map.last().unwrap(), raw.len());
+                prop_assert!(map.windows(2).all(|w| w[0] <= w[1]));
+                for &m in &map {
+                    prop_assert!(m <= raw.len());
+                    prop_assert!(raw.is_char_boundary(m));
+                }
+                prop_assert_eq!(normalize_newlines(&raw), norm);
+            }
+        }
+    }
 }

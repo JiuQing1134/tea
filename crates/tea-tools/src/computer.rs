@@ -1811,4 +1811,32 @@ mod tests {
         assert!(backend.recorded_calls().iter().all(|c| !c.contains(THIRD_WIN)), "never-consented app must not be driven: {:?}", backend.recorded_calls());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// INV-B-21 (documented counterexample): the executable fingerprint is
+    /// `size:mtime_seconds`, not content — replacing an approved binary with a
+    /// same-size different binary and restoring its mtime keeps the stamp, so
+    /// the persisted `AllowAlways` grant still matches. The test asserts the
+    /// TRUE invariant and fails until the fingerprint includes content.
+    #[test]
+    #[ignore = "counterexample INV-B-21: executable fingerprint is size:mtime_seconds, not content"]
+    fn counterexample_inv_b21_grant_survives_same_size_same_mtime_replacement() {
+        let root = temp_root("inv_b21");
+        let exe = root.join("approved.exe");
+        std::fs::write(&exe, b"GOOD-BINARY-0000").unwrap();
+        let mtime = std::fs::metadata(&exe).unwrap().modified().unwrap();
+        let before = file_stamp(&exe);
+        assert!(!before.is_empty());
+        // Replace with different content of the same size and restore mtime.
+        std::fs::write(&exe, b"EVIL-BINARY-0000").unwrap();
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&exe).unwrap();
+            f.set_modified(mtime).unwrap();
+        }
+        let after = file_stamp(&exe);
+        assert_ne!(before, after, "fingerprint must change when the binary content changes");
+        let mut cfg = CuaConfig { enabled: true, allow_system_input: false, app_grants: Default::default() };
+        grant_app(&mut cfg, "c:\\approved\\app.exe", "app", &before, "allow");
+        assert_eq!(effective_grant(&cfg, "c:\\approved\\app.exe", &after), None, "stale grant must not apply to a replaced binary");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
