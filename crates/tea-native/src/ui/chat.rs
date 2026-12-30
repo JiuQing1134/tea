@@ -2,9 +2,12 @@
 //! cards, plan, notices, streaming), composer with its popovers (workspace, context,
 //! model picker).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui,
-    UiBuilder,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense,
+    Stroke, Ui, UiBuilder,
 };
 use serde_json::Value;
 
@@ -2150,16 +2153,12 @@ fn cap_preview_chars(body: &str, max: usize) -> (String, usize) {
     }
 }
 
-fn draw_preview_caption(ui: &mut Ui, pal: &Palette, label: &str, cleaned: &CleanedPreview) {
+fn draw_preview_caption(ui: &mut Ui, pal: &Palette, label: &str, numbered: bool, first_line: u64, last_line: u64) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(10.5).color(pal.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if cleaned.numbered && cleaned.first_line > 0 {
-                let range = if cleaned.last_line > cleaned.first_line {
-                    format!("L{}–{}", cleaned.first_line, cleaned.last_line)
-                } else {
-                    format!("L{}", cleaned.first_line)
-                };
+            if numbered && first_line > 0 {
+                let range = if last_line > first_line { format!("L{}–{}", first_line, last_line) } else { format!("L{}", first_line) };
                 ui.label(RichText::new(range).size(10.5).color(pal.muted));
             }
         });
@@ -2202,9 +2201,7 @@ fn plain_text_format(font: &FontId, color: Color32) -> egui::text::TextFormat {
     egui::text::TextFormat { font_id: font.clone(), color, ..Default::default() }
 }
 
-fn diff_line_job(line: &str, pal: &Palette, font: &FontId) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
+fn append_diff_line(job: &mut egui::text::LayoutJob, line: &str, pal: &Palette, font: &FontId) {
     let base = plain_text_format(font, pal.text);
     match classify_diff_line(line) {
         DiffLineKind::Add | DiffLineKind::Del => {
@@ -2238,43 +2235,164 @@ fn diff_line_job(line: &str, pal: &Palette, font: &FontId) -> egui::text::Layout
         }
         DiffLineKind::Context => job.append(line, 0.0, base),
     }
+}
+
+/// All non-empty diff preview lines in one unwrapped job (one row per line, same formats as
+/// the previous per-line labels). Rendering a single galley instead of one `Label` per line
+/// keeps the per-frame cost independent of the line count while producing the same rows.
+fn diff_preview_job(diff: &str, pal: &Palette, font: &FontId) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let mut first = true;
+    for line in diff.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if !first {
+            job.append("\n", 0.0, plain_text_format(font, pal.text));
+        }
+        first = false;
+        append_diff_line(&mut job, line, pal, font);
+    }
     job
 }
 
-fn draw_diff_preview(ui: &mut Ui, pal: &Palette, diff: &str, id_salt: Id) {
+/// Paint a cached, fully laid-out preview galley inside the preview's horizontal scroll
+/// area (replaces `Label::new(job)` + per-frame job hashing/galley lookup). The manual
+/// allocate + paint is equivalent to `Label::new(job).selectable(false)` with an unwrapped
+/// `LayoutJob` in a vertical layout.
+fn draw_preview_galley(ui: &mut Ui, id_salt: Id, salt: &'static str, galley: &Arc<Galley>) {
     ui.add_space(3.0);
     crate::ui::solid_scroll_style(ui);
-    let font = FontId::monospace(11.4);
-    egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("tool-diff-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt((salt, id_salt)).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for line in diff.split('\n') {
-            if line.is_empty() {
-                continue;
-            }
-            let job = diff_line_job(line, pal, &font);
-            ui.add(egui::Label::new(job).selectable(false));
+        let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+        ui.painter().galley(rect.min, Arc::clone(galley), ui.visuals().text_color());
+    });
+}
+
+/// Pre-built render payload for a processed tool preview. Galleys embed palette colours
+/// and are laid out with the context fonts, so the cache key includes the palette hash and
+/// pixels-per-point.
+enum PreviewRender {
+    Markdown,
+    Code(Arc<Galley>),
+    Diff(Arc<Galley>),
+    Text(Arc<Galley>),
+}
+
+/// Everything derived from `(name, args path, preview, ok, palette)` that the per-frame
+/// draw path needs: cleaned/capped body, classification, notes, caption and the pre-built
+/// highlighted galley(s). Rebuilt only when its key changes; streaming tool previews mutate
+/// the preview in place between `tool/call` and `tool/result` (same seq), which the content
+/// hash + length in the key detects.
+struct ProcessedPreview {
+    key: PreviewCacheKey,
+    label: String,
+    numbered: bool,
+    first_line: u64,
+    last_line: u64,
+    notes: Vec<String>,
+    body: String,
+    dropped_chars: usize,
+    empty: bool,
+    render: PreviewRender,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewCacheKey {
+    name: String,
+    path: Option<String>,
+    ok: bool,
+    pal_hash: u64,
+    ppp_bits: u32,
+    preview_len: usize,
+    preview_hash: u64,
+}
+
+impl PreviewCacheKey {
+    fn matches(&self, name: &str, path: Option<&str>, ok: bool, pal_hash: u64, ppp_bits: u32, preview_len: usize, preview_hash: u64) -> bool {
+        self.name == name
+            && self.path.as_deref() == path
+            && self.ok == ok
+            && self.pal_hash == pal_hash
+            && self.ppp_bits == ppp_bits
+            && self.preview_len == preview_len
+            && self.preview_hash == preview_hash
+    }
+}
+
+#[derive(Default)]
+struct ToolPreviewCache {
+    entries: HashMap<Id, Arc<ProcessedPreview>>,
+}
+
+/// Bound on cached tool cards (a long chat can scroll through many; entries are small
+/// once bounded to the latest frame's working set).
+const TOOL_PREVIEW_CACHE_MAX: usize = 32;
+
+fn build_processed_preview(ui: &Ui, key: PreviewCacheKey, name: &str, preview: &str, ok: bool, pal: &Palette, path: Option<&str>) -> ProcessedPreview {
+    let cleaned = clean_tool_preview(preview);
+    let kind = classify_preview(name, path, &cleaned, ok);
+    let (body, dropped_chars) = cap_preview_chars(&cleaned.body, TOOL_PREVIEW_MAX_CHARS);
+    let label = preview_lang_label(path, kind, &body);
+    let empty = body.trim().is_empty();
+    let render = match kind {
+        PreviewKind::Markdown => PreviewRender::Markdown,
+        PreviewKind::Code => {
+            let highlight_path = match path {
+                Some(p) => p.to_string(),
+                None if looks_like_json(&body) => "preview.json".to_string(),
+                None => "preview.txt".to_string(),
+            };
+            let job = crate::syntax::highlight(&highlight_path, &body, &FontId::monospace(11.6), pal);
+            PreviewRender::Code(ui.fonts_mut(|f| f.layout_job(job)))
         }
-    });
+        PreviewKind::Diff => {
+            let font = FontId::monospace(11.4);
+            let job = diff_preview_job(&body, pal, &font);
+            PreviewRender::Diff(ui.fonts_mut(|f| f.layout_job(job)))
+        }
+        PreviewKind::Text => {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            job.append(&body, 0.0, plain_text_format(&FontId::monospace(11.6), pal.text));
+            PreviewRender::Text(ui.fonts_mut(|f| f.layout_job(job)))
+        }
+    };
+    ProcessedPreview {
+        key,
+        label,
+        numbered: cleaned.numbered,
+        first_line: cleaned.first_line,
+        last_line: cleaned.last_line,
+        notes: cleaned.notes,
+        body,
+        dropped_chars,
+        empty,
+        render,
+    }
 }
 
-fn draw_code_preview(ui: &mut Ui, pal: &Palette, path: &str, code: &str, id_salt: Id) {
-    ui.add_space(3.0);
-    crate::ui::solid_scroll_style(ui);
-    egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("tool-code-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
-        let job = crate::syntax::highlight(path, code, &FontId::monospace(11.6), pal);
-        ui.add(egui::Label::new(job).selectable(false));
-    });
-}
-
-fn draw_text_preview(ui: &mut Ui, pal: &Palette, text: &str, id_salt: Id) {
-    ui.add_space(3.0);
-    crate::ui::solid_scroll_style(ui);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    job.append(text, 0.0, plain_text_format(&FontId::monospace(11.6), pal.text));
-    egui::ScrollArea::horizontal().scroll_source(crate::ui::wheel_scroll()).id_salt(("tool-text-scroll", id_salt)).auto_shrink([false, true]).show(ui, |ui| {
-        ui.add(egui::Label::new(job).selectable(false));
-    });
+fn cached_processed_preview(ui: &Ui, pal: &Palette, name: &str, args: &Value, preview: &str, id_salt: Id, ok: bool) -> Arc<ProcessedPreview> {
+    let pal_hash = crate::ui::palette_hash(pal);
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let path = args_file_path(args);
+    let preview_hash = crate::ui::hash_bytes(preview.as_bytes());
+    let cache = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<ToolPreviewCache>>>(Id::new("tea-tool-preview-cache")).clone());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = guard.entries.get(&id_salt) {
+        if hit.key.matches(name, path.as_deref(), ok, pal_hash, ppp_bits, preview.len(), preview_hash) {
+            return Arc::clone(hit);
+        }
+    }
+    let key = PreviewCacheKey { name: name.to_string(), path: path.clone(), ok, pal_hash, ppp_bits, preview_len: preview.len(), preview_hash };
+    let built = Arc::new(build_processed_preview(ui, key, name, preview, ok, pal, path.as_deref()));
+    if guard.entries.len() >= TOOL_PREVIEW_CACHE_MAX && !guard.entries.contains_key(&id_salt) {
+        guard.entries.clear();
+    }
+    guard.entries.insert(id_salt, Arc::clone(&built));
+    built
 }
 
 /// Render a tool result preview according to the tool call's file type: Markdown files are
@@ -2282,14 +2400,10 @@ fn draw_text_preview(ui: &mut Ui, pal: &Palette, text: &str, id_salt: Id) {
 /// tints, and everything else as preformatted text.
 #[allow(clippy::too_many_arguments)]
 fn draw_tool_preview(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, preview: &str, id_salt: Id, ok: bool, links: &mut markdown::LinkCtx<'_>) {
-    let cleaned = clean_tool_preview(preview);
-    let path = args_file_path(args);
-    let kind = classify_preview(name, path.as_deref(), &cleaned, ok);
-    let (body, dropped_chars) = cap_preview_chars(&cleaned.body, TOOL_PREVIEW_MAX_CHARS);
-    let body = body.as_str();
-    if !body.trim().is_empty() {
-        let fill = match kind {
-            PreviewKind::Markdown => pal.surface_2,
+    let processed = cached_processed_preview(ui, pal, name, args, preview, id_salt, ok);
+    if !processed.empty {
+        let fill = match &processed.render {
+            PreviewRender::Markdown => pal.surface_2,
             _ => pal.code_bg,
         };
         egui::Frame::new()
@@ -2299,36 +2413,36 @@ fn draw_tool_preview(ui: &mut Ui, pal: &Palette, name: &str, args: &Value, previ
             .inner_margin(Margin::symmetric(11, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let label = preview_lang_label(path.as_deref(), kind, body);
-                draw_preview_caption(ui, pal, &label, &cleaned);
-                match kind {
-                    PreviewKind::Markdown => {
+                draw_preview_caption(ui, pal, &processed.label, processed.numbered, processed.first_line, processed.last_line);
+                match &processed.render {
+                    PreviewRender::Markdown => {
                         ui.add_space(4.0);
                         if links.resolver.is_some() {
-                            markdown::draw_with_links_sized(ui, pal, body, links.resolver, &mut *links.on_open, links.rects.as_deref_mut(), TOOL_MARKDOWN_SIZE);
+                            markdown::draw_with_links_sized(
+                                ui,
+                                pal,
+                                &processed.body,
+                                links.resolver,
+                                &mut *links.on_open,
+                                links.rects.as_deref_mut(),
+                                TOOL_MARKDOWN_SIZE,
+                            );
                         } else {
-                            markdown::draw_sized(ui, pal, body, TOOL_MARKDOWN_SIZE);
+                            markdown::draw_sized(ui, pal, &processed.body, TOOL_MARKDOWN_SIZE);
                         }
                     }
-                    PreviewKind::Code => {
-                        let highlight_path = match path.as_deref() {
-                            Some(p) => p.to_string(),
-                            None if looks_like_json(body) => "preview.json".to_string(),
-                            None => "preview.txt".to_string(),
-                        };
-                        draw_code_preview(ui, pal, &highlight_path, body, id_salt);
-                    }
-                    PreviewKind::Diff => draw_diff_preview(ui, pal, body, id_salt),
-                    PreviewKind::Text => draw_text_preview(ui, pal, body, id_salt),
+                    PreviewRender::Code(galley) => draw_preview_galley(ui, id_salt, "tool-code-scroll", galley),
+                    PreviewRender::Diff(galley) => draw_preview_galley(ui, id_salt, "tool-diff-scroll", galley),
+                    PreviewRender::Text(galley) => draw_preview_galley(ui, id_salt, "tool-text-scroll", galley),
                 }
             });
     }
-    if dropped_chars > 0 {
-        let note = tv("Preview truncated ({n} more characters)", &[("n", &dropped_chars.to_string())]);
+    if processed.dropped_chars > 0 {
+        let note = tv("Preview truncated ({n} more characters)", &[("n", &processed.dropped_chars.to_string())]);
         draw_preview_notes(ui, pal, &[note]);
     }
-    if !cleaned.notes.is_empty() {
-        draw_preview_notes(ui, pal, &cleaned.notes);
+    if !processed.notes.is_empty() {
+        draw_preview_notes(ui, pal, &processed.notes);
     }
 }
 
@@ -4617,5 +4731,34 @@ mod tests {
         } else {
             assert!(text.contains('-'), "ISO-like year-month-day format expected: {text}");
         }
+    }
+    #[test]
+    fn tool_preview_cache_tracks_in_place_preview_mutation() {
+        let pal = crate::theme::ThemeId::Light.palette();
+        let ctx = egui::Context::default();
+        let id_salt = Id::new(("tool-open", "", 42u64, "call-42"));
+        let args = serde_json::json!({"path": "src/main.rs"});
+        let mut on_open = |_: markdown::FileLink| {};
+        let mut links = markdown::LinkCtx { resolver: None, on_open: &mut on_open, rects: None };
+        let mut render = |ctx: &egui::Context, preview: &str| -> f32 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 900.0))), ..Default::default() };
+            let mut height = 0.0f32;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(600.0);
+                    let top = ui.cursor().top();
+                    draw_tool_preview(ui, pal, "read", &args, preview, id_salt, true, &mut links);
+                    height = ui.cursor().top() - top;
+                });
+            });
+            height
+        };
+        let short = "   1| fn main() {\n   2| }\n";
+        let long: String = (1..=40).map(|i| format!("{i:>4}| let x_{i} = {i};\n")).collect();
+        let h1 = render(&ctx, short);
+        let h2 = render(&ctx, short);
+        assert!((h1 - h2).abs() < 0.5, "unchanged preview reuses the cache with identical height ({h1} vs {h2})");
+        let h3 = render(&ctx, &long);
+        assert!(h3 > h1 + 100.0, "in-place preview mutation (same id/seq) re-renders with the new content: {h1} -> {h3}");
     }
 }
