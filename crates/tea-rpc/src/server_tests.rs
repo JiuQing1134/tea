@@ -2965,3 +2965,151 @@ async fn rpc_approval_request_includes_risk_and_diff_preview() {
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Send one `get_events` query and wait for its response.
+async fn get_events_query(
+    cw: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    lines: &mut Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    id: &str,
+    after: u64,
+    limit: usize,
+    latest: bool,
+    before: Option<u64>,
+) -> Value {
+    let mut payload = serde_json::json!({"id": id, "type": "get_events", "after_seq": after, "limit": limit});
+    if latest {
+        payload["latest"] = serde_json::json!(true);
+    }
+    if let Some(b) = before {
+        payload["before_seq"] = serde_json::json!(b);
+    }
+    send(cw, &serde_json::to_string(&payload).unwrap()).await;
+    read_response_for(lines, id).await
+}
+
+/// Model-based test for the `get_events` window parameters (legacy, `latest`,
+/// `before_seq`, `after_seq`, `limit`): every response must equal the
+/// documented slice model, and backward paging with `before_seq` must
+/// reconstruct the whole log exactly once (BUG-050 / INV-R-31).
+#[tokio::test]
+async fn inv_r_31_get_events_windows_match_the_slice_model_and_reconstruct_log() {
+    let dir = std::env::temp_dir().join(format!(
+        "tea_rpc_events_model_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let n: u64 = 23;
+    let mut log = EventLog::new("ses_events_model");
+    for i in 1..=n {
+        log.emit("history/note", serde_json::json!({"n": i}));
+    }
+    let log = Arc::new(Mutex::new(log));
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![]));
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let cfg = RpcConfig {
+        config_dir: dir.join("config"),
+        workspace: dir.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg: RunConfig::new("mock"),
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let (client, server_io) = tokio::io::duplex(256 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = BufReader::new(cr).lines();
+
+    // Documented model: `matching = seq > after_seq && (before_seq ? seq < before_seq)`;
+    // `latest || before_seq` takes the LAST `limit` of `matching`, otherwise
+    // the FIRST `limit`.
+    let model = |after: u64, limit: usize, latest: bool, before: Option<u64>| -> (Vec<u64>, bool, u64, Option<u64>) {
+        let matching: Vec<u64> = (1..=n).filter(|s| *s > after && before.is_none_or(|b| *s < b)).collect();
+        let total = matching.len();
+        let (slice, has_more, omitted) = if latest || before.is_some() {
+            let skip = total.saturating_sub(limit);
+            (matching[skip..].to_vec(), skip > 0, skip as u64)
+        } else {
+            let take = total.min(limit);
+            (matching[..take].to_vec(), total > take, 0u64)
+        };
+        let first = slice.first().copied();
+        (slice, has_more, omitted, first)
+    };
+
+    let after_options = [0u64, 5, 23];
+    let limit_options = [1usize, 4, 23, 100];
+    let before_options: [Option<u64>; 4] = [None, Some(1), Some(6), Some(24)];
+    let mut req_id = 0u32;
+    for &after in &after_options {
+        for &limit in &limit_options {
+            for &before in &before_options {
+                for &latest in &[false, true] {
+                    req_id += 1;
+                    let id = format!("q{req_id}");
+                    let v = get_events_query(&mut cw, &mut lines, &id, after, limit, latest, before).await;
+                    assert_eq!(v["success"], true, "query {id} failed: {v}");
+                    let got: Vec<u64> = v["data"]["events"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+                    let (want, has_more, omitted, first) = model(after, limit, latest, before);
+                    let ctx = format!("after={after} limit={limit} latest={latest} before={before:?}");
+                    assert_eq!(got, want, "events slice mismatch for {ctx}");
+                    assert_eq!(v["data"]["count"], want.len(), "count for {ctx}");
+                    assert_eq!(v["data"]["has_more"], has_more, "has_more for {ctx}");
+                    assert_eq!(v["data"]["omitted"], omitted, "omitted for {ctx}");
+                    let first_json = first.map(|s| serde_json::json!(s)).unwrap_or(Value::Null);
+                    assert_eq!(v["data"]["first_seq"], first_json, "first_seq for {ctx}");
+                    assert_eq!(v["data"]["last_seq"], n, "last_seq for {ctx}");
+                    assert!(got.windows(2).all(|w| w[0] < w[1]), "ascending order for {ctx}");
+                    for e in v["data"]["events"].as_array().unwrap() {
+                        let seq = e["seq"].as_u64().unwrap();
+                        assert_eq!(e["data"]["n"], seq, "event payload preserved for {ctx}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Backward paging with `before_seq` reconstructs the log exactly once.
+    let mut cursor = n + 1;
+    let mut pages: Vec<Vec<u64>> = Vec::new();
+    loop {
+        req_id += 1;
+        let id = format!("b{req_id}");
+        let v = get_events_query(&mut cw, &mut lines, &id, 0, 4, false, Some(cursor)).await;
+        assert_eq!(v["success"], true, "{v}");
+        let page: Vec<u64> = v["data"]["events"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        assert!(!page.is_empty(), "page must not be empty for {id}");
+        let first = page[0];
+        let has_more = v["data"]["has_more"].as_bool().unwrap();
+        assert_eq!(has_more, first > 1, "has_more must mean older events remain");
+        cursor = first;
+        pages.push(page);
+        if !has_more {
+            break;
+        }
+    }
+    let mut reconstructed: Vec<u64> = Vec::new();
+    for page in pages.iter().rev() {
+        reconstructed.extend_from_slice(page);
+    }
+    assert_eq!(reconstructed, (1..=n).collect::<Vec<u64>>(), "backward paging reconstructs the log exactly once");
+    let total: usize = pages.iter().map(Vec::len).sum();
+    assert_eq!(total, n as usize, "no event appears in two pages");
+
+    send(&mut cw, r#"{"id":"sd","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "sd").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
