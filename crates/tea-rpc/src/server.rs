@@ -1513,20 +1513,41 @@ impl RpcServer {
                                 ));
                                 continue;
                             }
-                            if let Some(err) = images.iter().find_map(|img| {
+                            let mut total_image_bytes: u64 = 0;
+                            let mut image_error: Option<String> = None;
+                            for img in &images {
                                 let path = std::path::Path::new(&img.path);
                                 if !path.is_file() {
-                                    Some(format!("image not found: {}", img.path))
-                                } else {
-                                    match std::fs::metadata(path) {
-                                        Ok(m) if m.len() as usize > tea_protocol::MAX_IMAGE_BYTES => {
-                                            Some(format!("image is larger than {} MiB: {}", tea_protocol::MAX_IMAGE_BYTES / (1024 * 1024), img.path))
-                                        }
-                                        Ok(m) if m.len() == 0 => Some(format!("image is empty: {}", img.path)),
-                                        _ => None,
-                                    }
+                                    image_error = Some(format!("image not found: {}", img.path));
+                                    break;
                                 }
-                            }) {
+                                match std::fs::metadata(path) {
+                                    Ok(m) if m.len() as usize > tea_protocol::MAX_IMAGE_BYTES => {
+                                        image_error = Some(format!(
+                                            "image is larger than {} MiB: {}",
+                                            tea_protocol::MAX_IMAGE_BYTES / (1024 * 1024),
+                                            img.path
+                                        ));
+                                        break;
+                                    }
+                                    Ok(m) if m.len() == 0 => {
+                                        image_error = Some(format!("image is empty: {}", img.path));
+                                        break;
+                                    }
+                                    Ok(m) => {
+                                        total_image_bytes = total_image_bytes.saturating_add(m.len());
+                                        if total_image_bytes as usize > tea_protocol::MAX_TOTAL_IMAGE_BYTES {
+                                            image_error = Some(format!(
+                                                "images exceed the {} MiB total limit per prompt",
+                                                tea_protocol::MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(err) = image_error {
                                 let _ = out_tx.send(RpcOut::err(id, "prompt", err));
                                 continue;
                             }

@@ -5017,6 +5017,7 @@ dependencies = [
  "tea-layout",
  "tea-mcp",
  "tea-office",
+ "tea-protocol",
  "tea-search",
  "tea-team",
  "tea-trace",

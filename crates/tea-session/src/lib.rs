@@ -110,32 +110,10 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                 flush_pending(&mut messages, &mut pending);
                 if let Some(content) = e.data.get("content").and_then(|v| v.as_str()) {
                     let images: Vec<tea_protocol::ImageRef> = e.data.get("images").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-                    if images.is_empty() {
-                        messages.push(Message::user(content));
-                    } else {
-                        // Reconstruct the multimodal user message: text first, then each
-                        // attached image read back from its file (missing files become a
-                        // short text note so resumed history stays valid).
-                        let mut blocks: Vec<Block> = Vec::new();
-                        if !content.is_empty() {
-                            blocks.push(Block::text(content));
-                        }
-                        let accepted = images.len().min(tea_protocol::MAX_IMAGES_PER_PROMPT);
-                        for img in &images[..accepted] {
-                            match Block::image_from_file(std::path::Path::new(&img.path)) {
-                                Ok(b) => blocks.push(b),
-                                Err(err) => blocks.push(Block::text(format!("[image unavailable: {err}]"))),
-                            }
-                        }
-                        if images.len() > accepted {
-                            blocks.push(Block::text(format!(
-                                "[{} image(s) omitted: at most {} images per prompt]",
-                                images.len() - accepted,
-                                tea_protocol::MAX_IMAGES_PER_PROMPT
-                            )));
-                        }
-                        messages.push(Message::user_blocks(blocks));
-                    }
+                    // Reconstruct the multimodal user message through the shared protocol
+                    // helper so count/total-byte caps and omission notes stay in lockstep
+                    // with the live request.
+                    messages.push(tea_protocol::user_message_with_images(content, &images));
                 }
             }
             "message/assistant" => {

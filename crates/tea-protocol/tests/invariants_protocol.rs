@@ -351,8 +351,9 @@ fn inv_r_38_emitted_event_data_is_redacted_in_memory_and_on_disk() {
 
 #[test]
 fn inv_r_32_message_helpers_expose_image_limits() {
-    assert_eq!(tea_protocol::MAX_IMAGES_PER_PROMPT, 8);
+    assert_eq!(tea_protocol::MAX_IMAGES_PER_PROMPT, 16);
     assert_eq!(tea_protocol::MAX_IMAGE_BYTES, 20 * 1024 * 1024);
+    assert_eq!(tea_protocol::MAX_TOTAL_IMAGE_BYTES, 40 * 1024 * 1024);
     // ImageRef round-trips through JSON (used in message/user events).
     let r = tea_protocol::ImageRef::new("a/b.png", "image/png");
     let v = serde_json::to_value(&r).unwrap();

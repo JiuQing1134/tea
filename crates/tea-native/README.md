@@ -82,7 +82,7 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 ## 第三十三轮（2026-12-28）：生态仓库接入 + 对话框粘贴图片
 
 - **Sources 对话框**（`src/ui/sources.rs`）：Skills / Plugins 面板顶部「Repositories」按钮打开 `Dialog::Sources`：接入 Claude Code / Codex / DeepSeek 技能与插件仓库（官方预设一键接入、自定义 URL / `owner/repo` / 本地文件夹、已接入列表刷新 / 移除、Working… 与错误提示）；列表卡片显示生态徽标（`eco_label`: Claude Code / Codex / DeepSeek / Generic）；外部已安装技能只读（`managed:false` 不显示 Remove）。
-- **图片附件**（`src/images.rs` + `ui/chat.rs` + `app.rs`）：`arboard` + `image`（png）依赖；输入框 Ctrl+V 读剪贴板图片（PNG 存 `.tea/attachments/`）、拖放图片文件、48px 缩略图条（✕ 移除并删文件）、可空文本只发图、`QueuedPrompt{text,images}` 队列与重试保留、用户气泡缩略图（纹理按路径缓存）、`Item::User.images` 从 `turn/started.images` 解析；每条消息最多 8 张。
+- **图片附件**（`src/images.rs` + `ui/chat.rs` + `app.rs`）：`arboard` + `image`（png）依赖；输入框 Ctrl+V 读剪贴板图片（PNG 存 `.tea/attachments/`）、拖放图片文件、48px 缩略图条（✕ 移除并删文件）、可空文本只发图、`QueuedPrompt{text,images}` 队列与重试保留、用户气泡缩略图（纹理按路径缓存）、`Item::User.images` 从 `turn/started.images` 解析；每条消息最多 16 张、合计不超过 40 MiB。
 - **i18n**：remediation overlay 各语言 77 → 99 键。
 - **测试**：native 41 passed（images 2 + 无头流程追加图片与 Sources 两段）。
 

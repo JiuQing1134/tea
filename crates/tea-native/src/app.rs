@@ -4429,11 +4429,29 @@ impl NativeApp {
 
     // ------------------------------------------------------------------ image attachments
 
+    fn pending_image_bytes(&self) -> usize {
+        self.pending_images.iter().filter_map(|img| std::fs::metadata(&img.path).ok()).map(|m| m.len() as usize).fold(0usize, usize::saturating_add)
+    }
+
+    /// Refuse an attachment that would push the message's total image bytes over
+    /// the shared protocol budget, with a warning toast.
+    fn image_budget_exceeded(&mut self, new_bytes: usize) -> bool {
+        if self.pending_image_bytes().saturating_add(new_bytes) > crate::images::MAX_PENDING_IMAGE_BYTES {
+            let mib = (crate::images::MAX_PENDING_IMAGE_BYTES / (1024 * 1024)).to_string();
+            self.state.toast("warn", tv("Image attachments exceed the {n} MiB total limit.", &[("n", &mib)]));
+            return true;
+        }
+        false
+    }
+
     /// Save PNG bytes into the workspace attachment folder and add it to the composer's
     /// pending images. Returns true when attached.
     pub fn attach_image_png(&mut self, png: &[u8], width: u32, height: u32, ctx: &egui::Context) -> bool {
         if self.pending_images.len() >= crate::images::MAX_PENDING_IMAGES {
             self.state.toast("warn", tv("Up to {n} images per message.", &[("n", &crate::images::MAX_PENDING_IMAGES.to_string())]));
+            return false;
+        }
+        if self.image_budget_exceeded(png.len()) {
             return false;
         }
         let ws = self.root_path.clone();
@@ -4494,6 +4512,10 @@ impl NativeApp {
             return false;
         }
         if self.pending_images.iter().any(|i| Path::new(&i.path) == path) {
+            return false;
+        }
+        let file_bytes = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+        if self.image_budget_exceeded(file_bytes) {
             return false;
         }
         let media_type = crate::images::media_type_for(path).to_string();

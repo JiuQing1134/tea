@@ -5,7 +5,11 @@ use std::path::Path;
 /// Maximum raw image size accepted as a chat attachment (20 MiB).
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum number of images attached to one prompt.
-pub const MAX_IMAGES_PER_PROMPT: usize = 8;
+pub const MAX_IMAGES_PER_PROMPT: usize = 16;
+/// Maximum total raw size of all images attached to one prompt (40 MiB). Keeps
+/// base64-expanded requests bounded (~54 MiB) even when many large images are
+/// attached, and applies at every entry point (protocol, RPC, session replay).
+pub const MAX_TOTAL_IMAGE_BYTES: usize = 40 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,23 +140,48 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// Build the user message for a prompt carrying optional image attachments.
-/// Text comes first, then one [`Block::Image`] per readable attachment. An
-/// attachment that cannot be read is replaced by a short text note instead of
-/// failing the whole turn.
+/// Text comes first, then one [`Block::Image`] per readable attachment within
+/// [`MAX_IMAGES_PER_PROMPT`] and [`MAX_TOTAL_IMAGE_BYTES`]; attachments beyond
+/// the limits are skipped and summarized by one omission note. An attachment
+/// that cannot be read is replaced by a short text note instead of failing the
+/// whole turn.
 pub fn user_message_with_images(text: &str, images: &[ImageRef]) -> Message {
+    user_message_with_images_limits(text, images, MAX_IMAGES_PER_PROMPT, MAX_TOTAL_IMAGE_BYTES)
+}
+
+fn user_message_with_images_limits(text: &str, images: &[ImageRef], max_images: usize, max_total_bytes: usize) -> Message {
     let mut blocks: Vec<Block> = Vec::new();
     if !text.is_empty() || images.is_empty() {
         blocks.push(Block::text(text));
     }
-    let accepted = images.len().min(MAX_IMAGES_PER_PROMPT);
-    for img in &images[..accepted] {
-        match Block::image_from_file(Path::new(&img.path)) {
-            Ok(b) => blocks.push(b),
+    let mut accepted = 0usize;
+    let mut total_bytes = 0usize;
+    let mut omitted = 0usize;
+    for img in images {
+        if accepted >= max_images {
+            omitted += 1;
+            continue;
+        }
+        let path = Path::new(&img.path);
+        let size = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+        if size > 0 && total_bytes.saturating_add(size) > max_total_bytes {
+            omitted += 1;
+            continue;
+        }
+        accepted += 1;
+        match Block::image_from_file(path) {
+            Ok(b) => {
+                total_bytes = total_bytes.saturating_add(size);
+                blocks.push(b);
+            }
             Err(e) => blocks.push(Block::text(format!("[image unavailable: {e}]"))),
         }
     }
-    if images.len() > accepted {
-        blocks.push(Block::text(format!("[{} image(s) omitted: at most {MAX_IMAGES_PER_PROMPT} images per prompt]", images.len() - accepted)));
+    if omitted > 0 {
+        blocks.push(Block::text(format!(
+            "[{omitted} image(s) omitted: at most {max_images} images and {} MiB total per prompt]",
+            max_total_bytes / (1024 * 1024)
+        )));
     }
     Message::user_blocks(blocks)
 }
@@ -257,6 +286,32 @@ mod tests {
         assert!(matches!(msg.content[0], Block::Image { .. }));
         let msg = user_message_with_images("", &[]);
         assert_eq!(msg.content, vec![Block::text("")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_limits_apply_count_and_total_bytes() {
+        let dir = std::env::temp_dir().join(format!("tea_msg_limits_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        std::fs::write(&a, b"AAAA").unwrap();
+        std::fs::write(&b, b"BBBB").unwrap();
+        let refs = vec![ImageRef::new(a.to_string_lossy(), "image/png"), ImageRef::new(b.to_string_lossy(), "image/png")];
+
+        let count_capped = user_message_with_images_limits("look", &refs, 1, 1024);
+        assert_eq!(count_capped.content.iter().filter(|b| matches!(b, Block::Image { .. })).count(), 1);
+        assert!(count_capped.text().contains("1 image(s) omitted: at most 1 images"));
+
+        // First 4-byte image fits in a 5-byte budget; the second would exceed it.
+        let byte_capped = user_message_with_images_limits("look", &refs, 8, 5);
+        assert_eq!(byte_capped.content.iter().filter(|b| matches!(b, Block::Image { .. })).count(), 1);
+        assert!(byte_capped.text().contains("1 image(s) omitted: at most 8 images and 0 MiB total"));
+
+        let both = user_message_with_images_limits("look", &refs, 8, 8);
+        assert_eq!(both.content.iter().filter(|b| matches!(b, Block::Image { .. })).count(), 2);
+        assert!(!both.text().contains("omitted"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

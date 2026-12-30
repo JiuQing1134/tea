@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 /// Maximum clipboard image edge length we accept (pixels). Larger screenshots are
 /// rejected with a toast rather than exhausting memory.
 pub const MAX_CLIPBOARD_DIM: u32 = 12_000;
-/// Maximum number of images attached to one message (mirrors tea-protocol).
-pub const MAX_PENDING_IMAGES: usize = 8;
+/// Maximum number of images attached to one message (shared with tea-protocol).
+pub const MAX_PENDING_IMAGES: usize = tea_protocol::MAX_IMAGES_PER_PROMPT;
+/// Maximum total raw size of images attached to one message (shared with tea-protocol).
+pub const MAX_PENDING_IMAGE_BYTES: usize = tea_protocol::MAX_TOTAL_IMAGE_BYTES;
 
 /// One image attached to the composer (or referenced by a timeline item).
 #[derive(Debug, Clone, PartialEq, Eq)]
