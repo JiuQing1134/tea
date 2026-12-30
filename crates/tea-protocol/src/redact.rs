@@ -672,3 +672,7 @@ mod tests {
         assert_eq!(out3, format!("leaked {REDACTED} end"));
     }
 }
+
+#[cfg(test)]
+#[path = "redact_props.rs"]
+mod props;
