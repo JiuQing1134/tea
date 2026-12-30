@@ -231,13 +231,153 @@ pub fn skills_config_dir() -> PathBuf {
     tea_config::default_config_dir()
 }
 
+// ------------------------------------------------------------------ discovery cache
+//
+// Skill discovery walks the project/config/home roots and reads every SKILL.md
+// frontmatter (and plugin manifests / hidden registry). The kernel assembles the
+// system prompt and its token breakdown every turn; without a cache both re-walk
+// the same unchanged tree. Each cache entry records the metadata stamp
+// (len + mtime + kind) of every path the scan actually touched: directory stamps
+// catch added/removed entries, file stamps catch in-place edits, and explicit
+// hidden-registry writes bump a generation counter. A lookup therefore costs one
+// `metadata` call per touched path instead of re-reading all files, while any
+// observable change to the tree invalidates the entry immediately.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    is_file: bool,
+    is_dir: bool,
+}
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|m| Stamp { len: m.len(), modified: m.modified().ok(), is_file: m.is_file(), is_dir: m.is_dir() })
+}
+
+/// Paths touched while computing a discovery result, with the stamps observed.
+#[derive(Default)]
+struct Trace {
+    entries: Vec<(PathBuf, Option<Stamp>)>,
+}
+
+impl Trace {
+    /// Stat `path`, record its current stamp and return it (so callers can
+    /// reuse the metadata instead of stat-ing twice).
+    fn record(&mut self, path: &Path) -> Option<Stamp> {
+        let stamp = stamp_of(path);
+        self.entries.push((path.to_path_buf(), stamp.clone()));
+        stamp
+    }
+
+    fn matches(&self) -> bool {
+        self.entries.iter().all(|(path, stamp)| stamp_of(path) == *stamp)
+    }
+}
+
+static DISCOVERY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const DISCOVERY_CACHE_CAPACITY: usize = 32;
+
+fn bump_discovery_generation() {
+    DISCOVERY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+struct SkillsCacheEntry {
+    generation: u64,
+    cwd: PathBuf,
+    config_dir: PathBuf,
+    trace: Trace,
+    value: Vec<(String, String)>,
+}
+
+static SKILLS_CACHE: std::sync::Mutex<Vec<SkillsCacheEntry>> = std::sync::Mutex::new(Vec::new());
+
+struct ExternalCacheEntry {
+    generation: u64,
+    cwd: PathBuf,
+    home: PathBuf,
+    config_dir: PathBuf,
+    trace: Trace,
+    value: Vec<ExternalSkill>,
+}
+
+static EXTERNAL_CACHE: std::sync::Mutex<Vec<ExternalCacheEntry>> = std::sync::Mutex::new(Vec::new());
+
+fn cache_lookup_skills(cwd: &Path, config_dir: &Path) -> Option<Vec<(String, String)>> {
+    if !cwd.is_absolute() || !config_dir.is_absolute() {
+        return None;
+    }
+    let generation = DISCOVERY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let cache = SKILLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in cache.iter().rev() {
+        if entry.generation == generation && entry.cwd == cwd && entry.config_dir == config_dir && entry.trace.matches() {
+            return Some(entry.value.clone());
+        }
+    }
+    None
+}
+
+fn cache_store_skills(cwd: &Path, config_dir: &Path, trace: Trace, value: Vec<(String, String)>) {
+    if !cwd.is_absolute() || !config_dir.is_absolute() {
+        return;
+    }
+    let entry = SkillsCacheEntry {
+        generation: DISCOVERY_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
+        cwd: cwd.to_path_buf(),
+        config_dir: config_dir.to_path_buf(),
+        trace,
+        value,
+    };
+    let mut cache = SKILLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| !(e.cwd == entry.cwd && e.config_dir == entry.config_dir));
+    if cache.len() >= DISCOVERY_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push(entry);
+}
+
+fn cache_lookup_external(cwd: &Path, home: &Path, config_dir: &Path) -> Option<Vec<ExternalSkill>> {
+    if !cwd.is_absolute() || !home.is_absolute() || !config_dir.is_absolute() {
+        return None;
+    }
+    let generation = DISCOVERY_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let cache = EXTERNAL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in cache.iter().rev() {
+        if entry.generation == generation && entry.cwd == cwd && entry.home == home && entry.config_dir == config_dir && entry.trace.matches() {
+            return Some(entry.value.clone());
+        }
+    }
+    None
+}
+
+fn cache_store_external(cwd: &Path, home: &Path, config_dir: &Path, trace: Trace, value: Vec<ExternalSkill>) {
+    if !cwd.is_absolute() || !home.is_absolute() || !config_dir.is_absolute() {
+        return;
+    }
+    let entry = ExternalCacheEntry {
+        generation: DISCOVERY_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
+        cwd: cwd.to_path_buf(),
+        home: home.to_path_buf(),
+        config_dir: config_dir.to_path_buf(),
+        trace,
+        value,
+    };
+    let mut cache = EXTERNAL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| !(e.cwd == entry.cwd && e.home == entry.home && e.config_dir == entry.config_dir));
+    if cache.len() >= DISCOVERY_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push(entry);
+}
+
 fn read_skill_in_dir(dir: &Path) -> Option<(String, String)> {
     let content = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
     let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
     Some(parse_skill_md(&content, fallback))
 }
 
-fn scan_skill_root_where<F: Fn(&Path, &str) -> bool>(root: &Path, out: &mut Vec<(String, String)>, skip: F) {
+fn scan_skill_root_where<F: Fn(&Path, &str) -> bool>(root: &Path, out: &mut Vec<(String, String)>, skip: F, trace: &mut Trace) {
+    trace.record(root);
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -245,7 +385,8 @@ fn scan_skill_root_where<F: Fn(&Path, &str) -> bool>(root: &Path, out: &mut Vec<
     dirs.sort();
     for dir in dirs {
         let skill_file = dir.join("SKILL.md");
-        if !skill_file.is_file() {
+        let present = trace.record(&skill_file).map(|s| s.is_file).unwrap_or(false);
+        if !present {
             continue;
         }
         if let Some((name, desc)) = read_skill_in_dir(&dir) {
@@ -259,8 +400,8 @@ fn scan_skill_root_where<F: Fn(&Path, &str) -> bool>(root: &Path, out: &mut Vec<
     }
 }
 
-fn scan_skill_root(root: &Path, out: &mut Vec<(String, String)>) {
-    scan_skill_root_where(root, out, |_, _| false);
+fn scan_skill_root(root: &Path, out: &mut Vec<(String, String)>, trace: &mut Trace) {
+    scan_skill_root_where(root, out, |_, _| false, trace);
 }
 
 fn plugin_skill_hidden(hidden: &[HiddenEntry], plugin: &str, skill_file: &Path, skill_name: &str) -> bool {
@@ -286,8 +427,10 @@ fn plugin_enabled_map(config_dir: &Path) -> std::collections::BTreeMap<String, b
 /// Skills contributed by enabled plugins: each plugin may list explicit
 /// `skills` directories in `plugin.json`, otherwise `skills/*/SKILL.md` is
 /// scanned. Disabled plugins are skipped.
-fn scan_plugin_skills(config_dir: &Path, hidden: &[HiddenEntry], out: &mut Vec<(String, String)>) {
+fn scan_plugin_skills(config_dir: &Path, hidden: &[HiddenEntry], out: &mut Vec<(String, String)>, trace: &mut Trace) {
     let plugins_root = config_dir.join("plugins");
+    trace.record(&plugins_root);
+    trace.record(&config_dir.join("plugins").join("state.json"));
     let Ok(entries) = std::fs::read_dir(&plugins_root) else {
         return;
     };
@@ -300,7 +443,12 @@ fn scan_plugin_skills(config_dir: &Path, hidden: &[HiddenEntry], out: &mut Vec<(
     dirs.sort();
     for dir in dirs {
         let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        trace.record(&dir);
         let manifest_path = dir.join("plugin.json");
+        let manifest_present = trace.record(&manifest_path).map(|s| s.is_file).unwrap_or(false);
+        if !manifest_present {
+            continue;
+        }
         let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
             continue;
         };
@@ -319,6 +467,7 @@ fn scan_plugin_skills(config_dir: &Path, hidden: &[HiddenEntry], out: &mut Vec<(
                 let safe = !rel_path.is_absolute() && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
                 if safe {
                     let skill_dir = dir.join(rel_path);
+                    trace.record(&skill_dir.join("SKILL.md"));
                     if let Some((n, d)) = read_skill_in_dir(&skill_dir) {
                         if plugin_skill_hidden(hidden, &name, &skill_dir.join("SKILL.md"), &n) {
                             continue;
@@ -330,7 +479,7 @@ fn scan_plugin_skills(config_dir: &Path, hidden: &[HiddenEntry], out: &mut Vec<(
                 }
             }
         } else {
-            scan_skill_root_where(&dir.join("skills"), out, |skill_file, skill_name| plugin_skill_hidden(hidden, &name, skill_file, skill_name));
+            scan_skill_root_where(&dir.join("skills"), out, |skill_file, skill_name| plugin_skill_hidden(hidden, &name, skill_file, skill_name), trace);
         }
     }
 }
@@ -343,6 +492,18 @@ fn scan_plugin_skills(config_dir: &Path, hidden: &[HiddenEntry], out: &mut Vec<(
 /// `name` + `description` are read here; the body is loaded later by the
 /// `skill` tool. Project skills override global/plugin skills with the same name.
 pub fn discover_skills_in(cwd: &Path, config_dir: &Path) -> Vec<(String, String)> {
+    if let Some(hit) = cache_lookup_skills(cwd, config_dir) {
+        return hit;
+    }
+    let mut trace = Trace::default();
+    let value = discover_skills_in_uncached(cwd, config_dir, &mut trace);
+    cache_store_skills(cwd, config_dir, trace, value.clone());
+    value
+}
+
+fn discover_skills_in_uncached(cwd: &Path, config_dir: &Path, trace: &mut Trace) -> Vec<(String, String)> {
+    trace.record(&hidden_registry_path(config_dir));
+    trace.record(&legacy_hidden_registry_path(config_dir));
     let hidden = load_hidden(config_dir);
     let mut out: Vec<(String, String)> = Vec::new();
     for (root, origin) in [
@@ -352,21 +513,26 @@ pub fn discover_skills_in(cwd: &Path, config_dir: &Path) -> Vec<(String, String)
         (cwd.join(".dsh").join("skills"), ".dsh/skills"),
     ] {
         let ecosystem = project_skill_ecosystem(origin);
-        scan_skill_root_where(&root, &mut out, |skill_file, skill_name| {
-            hidden_contains(
-                &hidden.skills,
-                &HiddenEntry {
-                    name: skill_name.to_string(),
-                    ecosystem: ecosystem.to_string(),
-                    origin: origin.to_string(),
-                    path: Some(skill_file.display().to_string()),
-                    scope: "project".to_string(),
-                },
-            )
-        });
+        scan_skill_root_where(
+            &root,
+            &mut out,
+            |skill_file, skill_name| {
+                hidden_contains(
+                    &hidden.skills,
+                    &HiddenEntry {
+                        name: skill_name.to_string(),
+                        ecosystem: ecosystem.to_string(),
+                        origin: origin.to_string(),
+                        path: Some(skill_file.display().to_string()),
+                        scope: "project".to_string(),
+                    },
+                )
+            },
+            trace,
+        );
     }
-    scan_skill_root(&config_dir.join("skills"), &mut out);
-    scan_plugin_skills(config_dir, &hidden.skills, &mut out);
+    scan_skill_root(&config_dir.join("skills"), &mut out, trace);
+    scan_plugin_skills(config_dir, &hidden.skills, &mut out, trace);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -532,6 +698,7 @@ fn save_hidden(config_dir: &Path, reg: &HiddenRegistry) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("rename to {}: {e}", path.display()));
     }
+    bump_discovery_generation();
     Ok(())
 }
 
@@ -638,7 +805,16 @@ pub fn external_skill_roots(cwd: &Path, home: &Path) -> Vec<(PathBuf, &'static s
     ]
 }
 
-fn scan_external_root(root: &Path, ecosystem: &'static str, origin: &str, skip_dot_dirs: bool, hidden: &[HiddenEntry], out: &mut Vec<ExternalSkill>) {
+fn scan_external_root(
+    root: &Path,
+    ecosystem: &'static str,
+    origin: &str,
+    skip_dot_dirs: bool,
+    hidden: &[HiddenEntry],
+    out: &mut Vec<ExternalSkill>,
+    trace: &mut Trace,
+) {
+    trace.record(root);
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -649,8 +825,12 @@ fn scan_external_root(root: &Path, ecosystem: &'static str, origin: &str, skip_d
             continue;
         }
         let skill = dir.join("SKILL.md");
-        let Some((name, description)) = read_skill_in_dir(&dir) else {
+        let present = trace.record(&skill).map(|s| s.is_file).unwrap_or(false);
+        if !present {
             // Claude plugin layout: skills/<group>/<name>/SKILL.md — keep looking one level down.
+            continue;
+        }
+        let Some((name, description)) = read_skill_in_dir(&dir) else {
             continue;
         };
         let probe = HiddenEntry {
@@ -672,14 +852,17 @@ fn scan_external_root(root: &Path, ecosystem: &'static str, origin: &str, skip_d
 
 /// Skill directories contributed by one plugin root: explicit manifest
 /// `skills` entries (string or array) when present, otherwise `skills/*/SKILL.md`.
-fn plugin_skill_dirs_loose(root: &Path) -> Vec<PathBuf> {
+fn plugin_skill_dirs_loose(root: &Path, trace: &mut Trace) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let manifest = ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"]
-        .iter()
-        .map(|rel| root.join(rel))
-        .find(|p| p.is_file())
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    trace.record(root);
+    let mut manifest = None;
+    for rel in ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"] {
+        let p = root.join(rel);
+        if trace.record(&p).map(|s| s.is_file).unwrap_or(false) {
+            manifest = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            break;
+        }
+    }
     if let Some(v) = &manifest {
         let listed: Vec<String> = match v.get("skills") {
             Some(serde_json::Value::String(s)) => vec![s.clone()],
@@ -694,14 +877,14 @@ fn plugin_skill_dirs_loose(root: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let dir = root.join(rel_path);
-            if dir.join("SKILL.md").is_file() {
+            if trace.record(&dir.join("SKILL.md")).map(|s| s.is_file).unwrap_or(false) {
                 out.push(dir);
-            } else if dir.is_dir() {
+            } else if trace.record(&dir).map(|s| s.is_dir).unwrap_or(false) {
                 if let Ok(rd) = std::fs::read_dir(&dir) {
                     let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
                     kids.sort();
                     for kid in kids {
-                        if kid.join("SKILL.md").is_file() {
+                        if trace.record(&kid.join("SKILL.md")).map(|s| s.is_file).unwrap_or(false) {
                             out.push(kid);
                         }
                     }
@@ -710,12 +893,15 @@ fn plugin_skill_dirs_loose(root: &Path) -> Vec<PathBuf> {
         }
     }
     if out.is_empty() {
-        if let Ok(rd) = std::fs::read_dir(root.join("skills")) {
-            let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
-            kids.sort();
-            for kid in kids {
-                if kid.join("SKILL.md").is_file() {
-                    out.push(kid);
+        let skills_dir = root.join("skills");
+        if trace.record(&skills_dir).map(|s| s.is_dir).unwrap_or(false) {
+            if let Ok(rd) = std::fs::read_dir(&skills_dir) {
+                let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+                kids.sort();
+                for kid in kids {
+                    if trace.record(&kid.join("SKILL.md")).map(|s| s.is_file).unwrap_or(false) {
+                        out.push(kid);
+                    }
                 }
             }
         }
@@ -723,10 +909,19 @@ fn plugin_skill_dirs_loose(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn scan_plugin_root_skills(plugin_root: &Path, plugin_name: &str, ecosystem: &'static str, origin: &str, hidden: &[HiddenEntry], out: &mut Vec<ExternalSkill>) {
-    for dir in plugin_skill_dirs_loose(plugin_root) {
-        let Some((name, description)) = read_skill_in_dir(&dir) else { continue };
+fn scan_plugin_root_skills(
+    plugin_root: &Path,
+    plugin_name: &str,
+    ecosystem: &'static str,
+    origin: &str,
+    hidden: &[HiddenEntry],
+    out: &mut Vec<ExternalSkill>,
+    trace: &mut Trace,
+) {
+    for dir in plugin_skill_dirs_loose(plugin_root, trace) {
         let skill_file = dir.join("SKILL.md");
+        trace.record(&skill_file);
+        let Some((name, description)) = read_skill_in_dir(&dir) else { continue };
         let probe = HiddenEntry {
             name: name.clone(),
             ecosystem: ecosystem.to_string(),
@@ -744,29 +939,32 @@ fn scan_plugin_root_skills(plugin_root: &Path, plugin_name: &str, ecosystem: &'s
     }
 }
 
-fn walk_plugin_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn walk_plugin_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, trace: &mut Trace) {
     if depth == 0 || out.len() > 200 {
         return;
     }
+    trace.record(dir);
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     kids.sort();
     for kid in kids {
-        let hidden = kid.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false);
-        if hidden && kid.file_name().and_then(|n| n.to_str()) != Some(".claude-plugin") && kid.file_name().and_then(|n| n.to_str()) != Some(".codex-plugin") {
+        let name = kid.file_name().and_then(|n| n.to_str());
+        let hidden = name.map(|n| n.starts_with('.')).unwrap_or(false);
+        if hidden && name != Some(".claude-plugin") && name != Some(".codex-plugin") {
             continue;
         }
-        if kid.file_name().and_then(|n| n.to_str()) == Some("skills") || kid.join("SKILL.md").is_file() {
+        if name == Some("skills") || trace.record(&kid.join("SKILL.md")).map(|s| s.is_file).unwrap_or(false) {
             continue;
         }
-        let is_plugin =
-            ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"].iter().any(|rel| kid.join(rel).is_file());
+        let is_plugin = ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"]
+            .iter()
+            .any(|rel| trace.record(&kid.join(rel)).map(|s| s.is_file).unwrap_or(false));
         if is_plugin {
             out.push(kid);
         } else {
-            walk_plugin_roots(&kid, depth - 1, out);
+            walk_plugin_roots(&kid, depth - 1, out, trace);
         }
     }
 }
@@ -774,10 +972,12 @@ fn walk_plugin_roots(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 /// Claude Code plugins installed on this machine: `<home>/.claude/plugins/installed_plugins.json`
 /// (`plugins: {"name@marketplace": [{installPath}, ...]}`), with a scan of
 /// `<home>/.claude/plugins/cache/<marketplace>/<plugin>/<version>` as fallback.
-fn claude_installed_plugin_dirs(home: &Path) -> Vec<(String, PathBuf)> {
+fn claude_installed_plugin_dirs(home: &Path, trace: &mut Trace) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let root = home.join(".claude").join("plugins");
-    let raw = std::fs::read_to_string(root.join("installed_plugins.json")).ok();
+    trace.record(&root);
+    let manifest = root.join("installed_plugins.json");
+    let raw = if trace.record(&manifest).map(|s| s.is_file).unwrap_or(false) { std::fs::read_to_string(&manifest).ok() } else { None };
     if let Some(v) = raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
         if let Some(plugins) = v.get("plugins").and_then(|p| p.as_object()) {
             for (key, val) in plugins {
@@ -786,7 +986,7 @@ fn claude_installed_plugin_dirs(home: &Path) -> Vec<(String, PathBuf)> {
                 for inst in installs {
                     if let Some(path) = inst.get("installPath").and_then(|p| p.as_str()) {
                         let p = PathBuf::from(path);
-                        if p.is_dir() && !out.iter().any(|(_, existing)| existing == &p) {
+                        if trace.record(&p).map(|s| s.is_dir).unwrap_or(false) && !out.iter().any(|(_, existing)| existing == &p) {
                             out.push((name.clone(), p));
                         }
                     }
@@ -797,14 +997,30 @@ fn claude_installed_plugin_dirs(home: &Path) -> Vec<(String, PathBuf)> {
     if out.is_empty() {
         // Fallback: cache/<marketplace>/<plugin>/<version>/ with a plugin manifest.
         let cache = root.join("cache");
-        if let Ok(markets) = std::fs::read_dir(&cache) {
-            for market in markets.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
-                for plugin in std::fs::read_dir(&market).into_iter().flatten().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
-                    let pname = plugin.file_name().and_then(|n| n.to_str()).unwrap_or("plugin").to_string();
-                    for ver in std::fs::read_dir(&plugin).into_iter().flatten().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
-                        let has_manifest = [".claude-plugin/plugin.json", "plugin.json", "skills"].iter().any(|rel| ver.join(rel).exists());
-                        if has_manifest {
-                            out.push((pname.clone(), ver));
+        if trace.record(&cache).map(|s| s.is_dir).unwrap_or(false) {
+            if let Ok(markets) = std::fs::read_dir(&cache) {
+                for market in markets.filter_map(|e| e.ok().map(|e| e.path())) {
+                    if !trace.record(&market).map(|s| s.is_dir).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Ok(plugins) = std::fs::read_dir(&market) {
+                        for plugin in plugins.filter_map(|e| e.ok().map(|e| e.path())) {
+                            if !trace.record(&plugin).map(|s| s.is_dir).unwrap_or(false) {
+                                continue;
+                            }
+                            let pname = plugin.file_name().and_then(|n| n.to_str()).unwrap_or("plugin").to_string();
+                            if let Ok(vers) = std::fs::read_dir(&plugin) {
+                                for ver in vers.filter_map(|e| e.ok().map(|e| e.path())) {
+                                    if !trace.record(&ver).map(|s| s.is_dir).unwrap_or(false) {
+                                        continue;
+                                    }
+                                    let has_manifest =
+                                        [".claude-plugin/plugin.json", "plugin.json", "skills"].iter().any(|rel| trace.record(&ver.join(rel)).is_some());
+                                    if has_manifest {
+                                        out.push((pname.clone(), ver));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -827,6 +1043,18 @@ pub fn discover_external_skills(cwd: &Path, home: &Path) -> Vec<ExternalSkill> {
 /// Like [`discover_external_skills`], reading the hidden registry from an
 /// explicit `config_dir` (used by the workspace catalog and tests).
 pub fn discover_external_skills_in(cwd: &Path, home: &Path, config_dir: &Path) -> Vec<ExternalSkill> {
+    if let Some(hit) = cache_lookup_external(cwd, home, config_dir) {
+        return hit;
+    }
+    let mut trace = Trace::default();
+    let value = discover_external_skills_in_uncached(cwd, home, config_dir, &mut trace);
+    cache_store_external(cwd, home, config_dir, trace, value.clone());
+    value
+}
+
+fn discover_external_skills_in_uncached(cwd: &Path, home: &Path, config_dir: &Path, trace: &mut Trace) -> Vec<ExternalSkill> {
+    trace.record(&hidden_registry_path(config_dir));
+    trace.record(&legacy_hidden_registry_path(config_dir));
     let hidden = load_hidden(config_dir);
     let mut out: Vec<ExternalSkill> = Vec::new();
     // User + project roots, ordered Claude → Codex → DeepSeek.
@@ -837,24 +1065,24 @@ pub fn discover_external_skills_in(cwd: &Path, home: &Path, config_dir: &Path) -
         _ => 2,
     });
     for (root, eco, origin, skip_dot_dirs) in &roots {
-        scan_external_root(root, eco, origin, *skip_dot_dirs, &hidden.skills, &mut out);
+        scan_external_root(root, eco, origin, *skip_dot_dirs, &hidden.skills, &mut out, trace);
     }
     // Claude Code installed plugins (skipped entirely when the user removed the plugin).
-    for (name, dir) in claude_installed_plugin_dirs(home) {
+    for (name, dir) in claude_installed_plugin_dirs(home, trace) {
         if external_plugin_hidden(&hidden.plugins, &name, "claude") {
             continue;
         }
-        scan_plugin_root_skills(&dir, &name, "claude", &format!("Claude Code plugin: {name}"), &hidden.skills, &mut out);
+        scan_plugin_root_skills(&dir, &name, "claude", &format!("Claude Code plugin: {name}"), &hidden.skills, &mut out, trace);
     }
     // Codex installed plugins (~/.codex/plugins/<...>).
     let mut codex_roots = Vec::new();
-    walk_plugin_roots(&home.join(".codex").join("plugins"), 4, &mut codex_roots);
+    walk_plugin_roots(&home.join(".codex").join("plugins"), 4, &mut codex_roots, trace);
     for dir in codex_roots {
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("plugin").to_string();
         if external_plugin_hidden(&hidden.plugins, &name, "codex") {
             continue;
         }
-        scan_plugin_root_skills(&dir, &name, "codex", &format!("Codex plugin: {name}"), &hidden.skills, &mut out);
+        scan_plugin_root_skills(&dir, &name, "codex", &format!("Codex plugin: {name}"), &hidden.skills, &mut out, trace);
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
@@ -1259,6 +1487,212 @@ mod tests {
         std::fs::write(cfg3.join(LEGACY_HIDDEN_CONFIG_FILE), "{broken").unwrap();
         assert_eq!(load_hidden(&cfg3), HiddenRegistry::default());
         assert!(!hidden_registry_path(&cfg3).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Synthetic discoverable tree: 34 external skills across the four ecosystem
+    /// homes, 5 global skills, 3 project skills, 3 plugins with 4 skills each and
+    /// one installed Claude Code plugin with 2 skills (resolution/precedence work
+    /// for every discovery branch). Returns `(root, cwd, cfg, home)`.
+    fn perf_bench_fixture() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("tea_prompt_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        let home = root.join("home");
+        let write_skill = |dir: &Path, name: &str, desc: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let body = "Follow the checklist carefully and verify every step.\n".repeat(24);
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\n\n{body}")).unwrap();
+        };
+        for i in 0..16 {
+            write_skill(&home.join(format!(".claude/skills/claude-{i:02}")), &format!("claude-{i:02}"), "Claude Code skill for document workflows");
+        }
+        for i in 0..6 {
+            write_skill(&home.join(format!(".agents/skills/agents-{i:02}")), &format!("agents-{i:02}"), "Agents shared skill for repository analysis");
+        }
+        for i in 0..6 {
+            write_skill(&home.join(format!(".codex/skills/codex-{i:02}")), &format!("codex-{i:02}"), "Codex skill for build and release tasks");
+        }
+        for i in 0..6 {
+            write_skill(&home.join(format!(".dsh/skills/dsh-{i:02}")), &format!("dsh-{i:02}"), "DeepSeek Harness skill for data exploration");
+        }
+        for i in 0..5 {
+            write_skill(&cfg.join(format!("skills/global-{i:02}")), &format!("global-{i:02}"), "Globally installed Tea skill");
+        }
+        for i in 0..3 {
+            write_skill(&cwd.join(format!(".tea/skills/proj-{i:02}")), &format!("proj-{i:02}"), "Project-specific Tea skill");
+        }
+        let mut state = serde_json::Map::new();
+        for p in 0..3 {
+            let pdir = cfg.join(format!("plugins/plug{p}"));
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("plugin.json"), format!(r#"{{"name":"plug{p}","version":"1.0.0","description":"bench plugin","author":""}}"#)).unwrap();
+            for k in 0..4 {
+                write_skill(&pdir.join(format!("skills/pskill-{p}-{k}")), &format!("pskill-{p}-{k}"), "Plugin-provided skill");
+            }
+            state.insert(format!("plug{p}"), serde_json::Value::Bool(p != 2));
+        }
+        std::fs::create_dir_all(cfg.join("plugins")).unwrap();
+        std::fs::write(cfg.join("plugins/state.json"), serde_json::Value::Object(state).to_string()).unwrap();
+        std::fs::write(
+            hidden_registry_path(&cfg),
+            r#"{"version":1,"skills":[{"name":"claude-15","ecosystem":"claude","origin":"~/.claude/skills","scope":"external"}],"plugins":[]}"#,
+        )
+        .unwrap();
+        let inst = home.join(".claude/plugins/cache/market/demo-plugin/1.2.0");
+        std::fs::create_dir_all(inst.join(".claude-plugin")).unwrap();
+        std::fs::write(inst.join(".claude-plugin/plugin.json"), r#"{"name":"demo-plugin","skills":["./skills/plug-a","./skills/plug-b"]}"#).unwrap();
+        write_skill(&inst.join("skills/plug-a"), "plug-a", "Installed Claude plugin skill A");
+        write_skill(&inst.join("skills/plug-b"), "plug-b", "Installed Claude plugin skill B");
+        std::fs::write(
+            home.join(".claude/plugins/installed_plugins.json"),
+            format!(r#"{{"version":2,"plugins":{{"demo-plugin@market":[{{"installPath":{:?}}}]}}}}"#, inst.to_string_lossy()),
+        )
+        .unwrap();
+        (root, cwd, cfg, home)
+    }
+
+    /// One full per-turn prompt assembly over the `_in` discovery APIs: rules,
+    /// memory, project/global/plugin skills + external skills, then
+    /// `build_segments` + `render_system` (mirrors `discover_skills` +
+    /// `build_system_prompt_with`).
+    fn bench_prompt_assembly(cwd: &Path, cfg: &Path, home: &Path) -> String {
+        let mut skills = discover_skills_in(cwd, cfg);
+        for s in discover_external_skills_in(cwd, home, cfg) {
+            if !skills.iter().any(|(n, _)| *n == s.name) {
+                skills.push((s.name, s.description));
+            }
+        }
+        skills.sort_by(|a, b| a.0.cmp(&b.0));
+        let inputs = PromptInputs {
+            base: "BASE".into(),
+            project_rules: discover_rules(cwd),
+            memory: discover_memory(cwd),
+            skills,
+            cwd: None,
+            date: None,
+            extra_volatile: None,
+        };
+        render_system(&build_segments(&inputs))
+    }
+
+    #[test]
+    #[ignore = "perf bench: run explicitly"]
+    fn perf_bench_prompt_assembly() {
+        use std::time::Instant;
+        let (root, cwd, cfg, home) = perf_bench_fixture();
+        let t0 = Instant::now();
+        let first = bench_prompt_assembly(&cwd, &cfg, &home);
+        let cold = t0.elapsed();
+        assert_eq!(first, bench_prompt_assembly(&cwd, &cfg, &home), "warm assembly must be byte-identical");
+        let skills = discover_skills_in(&cwd, &cfg);
+        let external = discover_external_skills_in(&cwd, &home, &cfg);
+        println!("prompt fixture: local_skills={} external_skills={} prompt_bytes={}", skills.len(), external.len(), first.len());
+        let mut warm: Vec<std::time::Duration> = Vec::new();
+        let mut turn: Vec<std::time::Duration> = Vec::new();
+        for _ in 0..15 {
+            let t = Instant::now();
+            let out = bench_prompt_assembly(&cwd, &cfg, &home);
+            warm.push(t.elapsed());
+            std::hint::black_box(out);
+            // Kernel shape: build_system_prompt_for_turn + system_prompt_breakdown.
+            let t = Instant::now();
+            let a = bench_prompt_assembly(&cwd, &cfg, &home);
+            let b = bench_prompt_assembly(&cwd, &cfg, &home);
+            turn.push(t.elapsed());
+            std::hint::black_box(a.len() + b.len());
+        }
+        warm.sort();
+        turn.sort();
+        println!("prompt assembly first-call: {:.3} ms", cold.as_secs_f64() * 1e3);
+        println!("prompt assembly warm: median={:.3} ms n={}", warm[warm.len() / 2].as_secs_f64() * 1e3, warm.len());
+        println!("prompt per-turn (x2 assemblies) warm: median={:.3} ms n={}", turn[turn.len() / 2].as_secs_f64() * 1e3, turn.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn discovery_cache_observes_filesystem_and_hidden_registry_changes() {
+        let root = tmp("cache_inv");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let write_skill = |dir: &Path, name: &str, desc: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {desc}\n---\nbody\n")).unwrap();
+        };
+        write_skill(&cwd.join(".tea/skills/alpha"), "alpha", "first description");
+
+        let v1 = discover_skills_in(&cwd, &cfg);
+        assert_eq!(v1, vec![("alpha".to_string(), "first description".to_string())]);
+        // Cache hit returns the same value.
+        assert_eq!(discover_skills_in(&cwd, &cfg), v1);
+
+        // Adding a skill directory changes the root dir mtime → invalidated.
+        write_skill(&cwd.join(".tea/skills/beta"), "beta", "second");
+        let v2 = discover_skills_in(&cwd, &cfg);
+        assert_eq!(v2.len(), 2, "{v2:?}");
+        assert!(v2.iter().any(|(n, d)| n == "beta" && d == "second"));
+
+        // Editing a SKILL.md in place changes its own mtime/len → invalidated.
+        write_skill(&cwd.join(".tea/skills/alpha"), "alpha", "edited description with different length");
+        let v3 = discover_skills_in(&cwd, &cfg);
+        assert!(v3.iter().any(|(n, d)| n == "alpha" && d == "edited description with different length"), "{v3:?}");
+
+        // Removing a skill directory is observed.
+        std::fs::remove_dir_all(cwd.join(".tea/skills/beta")).unwrap();
+        let v4 = discover_skills_in(&cwd, &cfg);
+        assert_eq!(v4.len(), 1, "{v4:?}");
+
+        // Plugin enable/disable via plugins/state.json is observed.
+        write_skill(&cfg.join("plugins/p1/skills/ps"), "ps", "from plugin");
+        std::fs::write(cfg.join("plugins/p1/plugin.json"), r#"{"name":"p1","version":"1.0.0","description":"","author":""}"#).unwrap();
+        assert!(discover_skills_in(&cwd, &cfg).iter().any(|(n, _)| n == "ps"));
+        std::fs::write(cfg.join("plugins/state.json"), r#"{"p1": false}"#).unwrap();
+        assert!(!discover_skills_in(&cwd, &cfg).iter().any(|(n, _)| n == "ps"));
+        std::fs::write(cfg.join("plugins/state.json"), r#"{"p1": true}"#).unwrap();
+        assert!(discover_skills_in(&cwd, &cfg).iter().any(|(n, _)| n == "ps"));
+
+        // Hiding a skill through the registry API invalidates immediately.
+        let probe = HiddenEntry {
+            name: "alpha".into(),
+            ecosystem: "tea".into(),
+            origin: ".tea/skills".into(),
+            path: Some(cwd.join(".tea/skills/alpha/SKILL.md").display().to_string()),
+            scope: "project".into(),
+        };
+        hide_skill(&cfg, &probe).unwrap();
+        assert!(!discover_skills_in(&cwd, &cfg).iter().any(|(n, _)| n == "alpha"));
+        assert!(clear_hidden_skill(&cfg, "alpha").unwrap());
+        assert!(discover_skills_in(&cwd, &cfg).iter().any(|(n, _)| n == "alpha"));
+
+        // Distinct (cwd, config_dir) keys never share cache entries.
+        let other_cfg = root.join("cfg2");
+        std::fs::create_dir_all(&other_cfg).unwrap();
+        assert!(discover_skills_in(&cwd, &other_cfg).iter().all(|(n, _)| n != "ps"));
+
+        // External discovery: add/edit/hide an external skill and change the hidden registry.
+        let ext_home = root.join("home2");
+        let ext_cwd = root.join("ws2");
+        std::fs::create_dir_all(&ext_cwd).unwrap();
+        write_skill(&ext_home.join(".claude/skills/ext"), "ext", "external v1");
+        let e1 = discover_external_skills_in(&ext_cwd, &ext_home, &cfg);
+        assert_eq!(e1.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["ext"]);
+        write_skill(&ext_home.join(".claude/skills/ext2"), "ext2", "external two");
+        let e2 = discover_external_skills_in(&ext_cwd, &ext_home, &cfg);
+        assert_eq!(e2.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["ext", "ext2"]);
+        let ext_probe = HiddenEntry {
+            name: "ext".into(),
+            ecosystem: "claude".into(),
+            origin: "~/.claude/skills".into(),
+            path: Some(ext_home.join(".claude/skills/ext/SKILL.md").display().to_string()),
+            scope: "external".into(),
+        };
+        hide_skill(&cfg, &ext_probe).unwrap();
+        let e3 = discover_external_skills_in(&ext_cwd, &ext_home, &cfg);
+        assert_eq!(e3.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["ext2"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
