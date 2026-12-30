@@ -475,7 +475,11 @@ mod tests {
     /// and `create_dir_all` later materialises the prefix.
     #[test]
     fn regression_inv_b01_reject_unsafe_write_path_checks_traversal_after_missing_component() {
-        let base = std::env::temp_dir().join(format!("tea_toolctx_inv_b01_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let base = std::env::temp_dir().join(format!(
+            "tea_toolctx_inv_b01_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
         let ws = base.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let ctx = ToolCtx::new(&ws, ws.join("artifacts"));

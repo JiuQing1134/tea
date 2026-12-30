@@ -1,3 +1,4 @@
+#![allow(clippy::missing_const_for_thread_local)]
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -199,8 +200,8 @@ impl CompiledGlob {
         let p = norm.trim_start_matches("./").trim_start_matches('/');
         fn last_segment(p: &str) -> Option<&str> {
             let mut last: Option<&str> = None;
-            let mut it = SegIter { rest: p };
-            while let Some(seg) = it.next() {
+            let it = SegIter { rest: p };
+            for seg in it {
                 last = Some(seg);
             }
             last
@@ -311,8 +312,8 @@ fn match_segments<'a>(segs: &[SegPat], path: &'a str, last_seg: &mut Option<&'a 
                 dp |= 1u64 << k;
             }
         }
-        let mut it = SegIter { rest: path };
-        while let Some(seg) = it.next() {
+        let it = SegIter { rest: path };
+        for seg in it {
             *last_seg = Some(seg);
             let mut new: u64 = 0;
             let mut k = 1usize;
@@ -335,8 +336,8 @@ fn match_segments<'a>(segs: &[SegPat], path: &'a str, last_seg: &mut Option<&'a 
     for k in 1..=m {
         dp[k] = matches!(segs[k - 1], SegPat::DoubleStar) && dp[k - 1];
     }
-    let mut it = SegIter { rest: path };
-    while let Some(seg) = it.next() {
+    let it = SegIter { rest: path };
+    for seg in it {
         *last_seg = Some(seg);
         new[0] = false;
         for k in 1..=m {
@@ -759,7 +760,6 @@ mod tests {
         let elapsed = t.elapsed();
         assert!(elapsed.as_secs_f64() < 5.0, "pathological pattern took {elapsed:?} for 100 calls");
     }
-
 
     /// INV-B-06: glob/grep must not follow symlinks out of the workspace (or
     /// loop on a symlink cycle). Skipped when the host refuses symlink creation

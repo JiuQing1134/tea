@@ -112,7 +112,7 @@ impl Tool for EditTool {
 
         // Pre-image is the exact original bytes on disk (including CRLF), so
         // `revert` restores the file byte-for-byte.
-        let pre_image = crate::artifact::ArtifactStore::new(&ctx.artifact_dir).save(&content).ok();
+        let pre_image = crate::artifact::ArtifactStore::new(&ctx.artifact_dir).save_for_path(&content, &path).ok();
         let new_content = splice_replacements(&content, &norm_map, &positions, old_norm.len(), &new_norm, file_eol);
         if let Err(e) = std::fs::write(&path, &new_content) {
             if let Ok(mut ledger) = ctx.ledger.lock() {
@@ -540,19 +540,13 @@ mod tests {
         }
 
         fn chars_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(
-                prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('\r'), Just('中'), Just('😀'), Just('\t')],
-                0..30,
-            )
-            .prop_map(|v| v.into_iter().collect())
+            prop::collection::vec(prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('\r'), Just('中'), Just('😀'), Just('\t')], 0..30)
+                .prop_map(|v| v.into_iter().collect())
         }
 
         fn lf_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(
-                prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('中'), Just('😀'), Just('\t')],
-                0..10,
-            )
-            .prop_map(|v| v.into_iter().collect())
+            prop::collection::vec(prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('中'), Just('😀'), Just('\t')], 0..10)
+                .prop_map(|v| v.into_iter().collect())
         }
 
         proptest! {

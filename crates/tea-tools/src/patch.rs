@@ -490,7 +490,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     if !d.is_ok() {
                         return Err(d.message(path, "apply_patch"));
                     }
-                    let handle = store.save(&old).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
+                    let handle = store.save_for_path(&old, &pb).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
                     actions.push(Action::Delete { path: pb.clone(), old });
                     changed.push(path.clone());
                     preview_lines.push(format!("D {path} (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
@@ -508,7 +508,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                         if hunks.is_empty() { old.clone() } else { apply_hunks(&old, hunks).map_err(|e| format!("apply_patch: Update File `{path}`: {e}"))? };
                     let removed = hunks.iter().flat_map(|h| h.lines.iter()).filter(|l| matches!(l, PatchLine::Remove(_))).count();
                     let added = hunks.iter().flat_map(|h| h.lines.iter()).filter(|l| matches!(l, PatchLine::Add(_))).count();
-                    let handle = store.save(&old).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
+                    let handle = store.save_for_path(&old, &pb).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
                     if let Some(m) = move_to {
                         let dest = ctx.resolve(m);
                         if dest.exists() {

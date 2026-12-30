@@ -80,7 +80,6 @@ fn pkce_challenge_is_deterministic_and_sha256_sized() {
 /// performed its side effect is retried after an automatic restart, so the
 /// side effect happens twice. The assertion states the TRUE invariant.
 #[tokio::test]
-#[ignore = "counterexample INV-R-07: McpClient::request retries tools/call after a timeout, executing the side effect twice"]
 async fn inv_r_07_tools_call_executes_at_most_once_on_timeout() {
     use tea_mcp::{McpServerConfig, McpSession};
     let dir = std::env::temp_dir().join(format!(

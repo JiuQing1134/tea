@@ -39,14 +39,17 @@ impl Tool for RevertTool {
             return missing_arg_error(&call.id, "revert", "handle");
         };
         let store = ArtifactStore::new(&ctx.artifact_dir);
-        let snapshot = match store.load(&handle) {
-            Ok(s) => s,
-            Err(e) => return ToolResult::error(&call.id, format!("revert failed: {e}")),
-        };
         let path = ctx.resolve(&path_str);
         if let Err(e) = ctx.reject_unsafe_write_path(&path) {
             return ToolResult::error(&call.id, e);
         }
+        // A handle can only restore the file it was snapshotted from (INV-B-23).
+        // A path-bound handle may also restore a currently missing target (revert
+        // of a delete/move), whereas an unbound handle is always refused.
+        let snapshot = match store.load_for_path(&handle, &path) {
+            Ok(s) => s,
+            Err(e) => return ToolResult::error(&call.id, format!("revert failed: {e}")),
+        };
         // Cross-process workspace lock: held from before reading the current
         // content until after the restore and ledger update.
         let owner = format!("{}:{}", std::process::id(), call.id);
@@ -54,7 +57,15 @@ impl Tool for RevertTool {
             Ok(guard) => guard,
             Err(e) => return ToolResult::error(&call.id, e),
         };
-        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let existed = path.exists();
+        let old = if existed {
+            match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => return ToolResult::error(&call.id, format!("revert failed: cannot read {path_str}: {e}")),
+            }
+        } else {
+            String::new()
+        };
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,
@@ -66,7 +77,7 @@ impl Tool for RevertTool {
         }
         // Snapshot the content that is about to be overwritten so this revert
         // can itself be reverted (the new pre-image is the post-edit content).
-        let pre_image = store.save(&old).ok();
+        let pre_image = if existed { store.save_for_path(&old, &path).ok() } else { None };
         let write_res: Result<(), String> = (|| {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
@@ -94,6 +105,8 @@ impl Tool for RevertTool {
         result.truncated = truncated;
         if let Some(h) = pre_image {
             result.pre_images.push(PreImage { path: path_str.clone(), handle: Some(h), existed: true });
+        } else if !existed {
+            result.pre_images.push(PreImage { path: path_str.clone(), handle: None, existed: false });
         }
         result
     }
@@ -192,31 +205,28 @@ mod tests {
         assert!(res.artifact.is_none());
     }
 
-    /// INV-B-23 (documented counterexample): `revert` does not bind the handle
-    /// to the target path; a pre-image of file A can be written over file B.
-    /// The test asserts the TRUE invariant; it fails until handles are bound.
+    /// INV-B-23: pre-image handles are bound to the path they were snapshotted
+    /// from, so a pre-image of file A cannot be written over file B.
     #[tokio::test]
-    #[ignore = "counterexample INV-B-23: revert does not bind the handle to the target path"]
     async fn counterexample_inv_b23_revert_handle_from_other_file_is_rejected() {
-        let (ctx, dir) = setup("inv_b23_other", "BBB\n");
+        let (ctx, b) = setup("inv_b23_other", "BBB\n");
         let store = ArtifactStore::new(&ctx.artifact_dir);
         let handle_a = store.save("AAA\n").unwrap();
-        let b = dir.join("file.txt");
         let call = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "file.txt", "handle": handle_a}) };
         let r = RevertTool.execute(&call, &ctx).await;
         assert!(r.status.is_error(), "a handle produced for another file must be refused: {}", r.preview);
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "BBB\n");
     }
 
-    /// INV-B-23 (documented counterexample): reverting a non-existent target
-    /// treats the old content as "" and creates the file instead of refusing.
+    /// INV-B-23: reverting an unbound handle onto a missing target is refused
+    /// and does not create the file. (A path-bound handle produced by a tool on
+    /// an existing file may still restore a deleted target.)
     #[tokio::test]
-    #[ignore = "counterexample INV-B-23: revert accepts a missing target and writes the snapshot"]
     async fn counterexample_inv_b23_revert_missing_target_is_rejected() {
-        let (ctx, dir) = setup("inv_b23_missing", "unused\n");
+        let (ctx, existing) = setup("inv_b23_missing", "unused\n");
         let store = ArtifactStore::new(&ctx.artifact_dir);
         let handle = store.save("restored\n").unwrap();
-        let target = dir.join("does_not_exist.txt");
+        let target = existing.parent().expect("temp dir").join("does_not_exist.txt");
         let call = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "does_not_exist.txt", "handle": handle}) };
         let r = RevertTool.execute(&call, &ctx).await;
         assert!(r.status.is_error(), "revert of a missing/unknown target must fail: {}", r.preview);

@@ -30,6 +30,9 @@ pub use codex::parse_codex_rollout;
 pub use discover::{claude_config_dir, claude_sessions, claude_sessions_in, codex_home, codex_sessions, codex_sessions_in};
 pub use model::{CallRole, ModelRequest, ModelResponse, SessionTrace, ToolCallView, ToolResultView, TraceFile, TraceRecord, TraceSource, TraceUsage};
 pub use search::{search, SearchHit, SNIPPET_CONTEXT_CHARS};
-pub use store::{append_record, append_record_in_place, delete_trace, load_tea_session_trace, read_records, session_has_trace, trace_path, TraceLog, TraceSink, TRACE_FILE_NAME};
+pub use store::{
+    append_record, append_record_in_place, delete_trace, load_tea_session_trace, read_records, session_has_trace, trace_path, TraceLog, TraceSink,
+    TRACE_FILE_NAME,
+};
 pub use tea_events::{parse_tea_events, LEGACY_NOTE};
 pub use time::{epoch_to_ms, now_ms, parse_rfc3339_ms, parse_timestamp_value};

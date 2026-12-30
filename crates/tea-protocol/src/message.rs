@@ -144,11 +144,15 @@ pub fn user_message_with_images(text: &str, images: &[ImageRef]) -> Message {
     if !text.is_empty() || images.is_empty() {
         blocks.push(Block::text(text));
     }
-    for img in images {
+    let accepted = images.len().min(MAX_IMAGES_PER_PROMPT);
+    for img in &images[..accepted] {
         match Block::image_from_file(Path::new(&img.path)) {
             Ok(b) => blocks.push(b),
             Err(e) => blocks.push(Block::text(format!("[image unavailable: {e}]"))),
         }
+    }
+    if images.len() > accepted {
+        blocks.push(Block::text(format!("[{} image(s) omitted: at most {MAX_IMAGES_PER_PROMPT} images per prompt]", images.len() - accepted)));
     }
     Message::user_blocks(blocks)
 }

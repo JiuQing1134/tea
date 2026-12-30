@@ -41,6 +41,62 @@ impl ArtifactStore {
         let path = self.path_for(handle)?;
         std::fs::read_to_string(&path).map_err(|e| format!("load artifact {handle}: {e}"))
     }
+
+    fn sidecar_for(&self, handle: &str) -> Result<PathBuf, String> {
+        self.path_for(handle)?;
+        Ok(self.dir.join(format!("{handle}.paths")))
+    }
+
+    fn read_bound(sidecar: &std::path::Path) -> Vec<String> {
+        std::fs::read(sidecar).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).unwrap_or_default()
+    }
+
+    fn canonical_path_string(path: &std::path::Path) -> String {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
+    }
+
+    /// Save a pre-image snapshot and bind its handle to `path`, so `revert`
+    /// can only restore the snapshot onto the file it was taken from (INV-B-23).
+    pub fn save_for_path(&self, content: &str, path: &std::path::Path) -> Result<String, String> {
+        let handle = self.save(content)?;
+        self.bind_path(&handle, path)?;
+        Ok(handle)
+    }
+
+    /// Record that `handle` is a valid pre-image for `path`. Content-addressed
+    /// handles can legitimately be bound to several paths holding equal content.
+    pub fn bind_path(&self, handle: &str, path: &std::path::Path) -> Result<(), String> {
+        static BIND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let sidecar = self.sidecar_for(handle)?;
+        let normalized = Self::canonical_path_string(path);
+        let _guard = BIND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bound = Self::read_bound(&sidecar);
+        if !bound.contains(&normalized) {
+            bound.push(normalized);
+            let bytes = serde_json::to_vec(&bound).map_err(|e| format!("encode artifact binding: {e}"))?;
+            std::fs::write(&sidecar, bytes).map_err(|e| format!("write artifact binding: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Paths a pre-image handle is bound to (empty when the handle has no
+    /// `.paths` sidecar, e.g. a spill artifact or a legacy snapshot).
+    pub fn bound_paths(&self, handle: &str) -> Result<Vec<PathBuf>, String> {
+        let sidecar = self.sidecar_for(handle)?;
+        Ok(Self::read_bound(&sidecar).into_iter().map(PathBuf::from).collect())
+    }
+
+    /// Load a pre-image handle only if it is bound to `path` (INV-B-23).
+    pub fn load_for_path(&self, handle: &str, path: &std::path::Path) -> Result<String, String> {
+        let content = self.load(handle)?;
+        let normalized = Self::canonical_path_string(path);
+        let bound = Self::read_bound(&self.sidecar_for(handle)?);
+        let matches = bound.iter().any(|p| *p == normalized || (cfg!(windows) && p.eq_ignore_ascii_case(&normalized)));
+        if !matches {
+            return Err(format!("artifact {handle} is not bound to {}", path.display()));
+        }
+        Ok(content)
+    }
 }
 
 /// `read_handle`: read spilled artifact content by handle (bounded range, §13).

@@ -166,7 +166,7 @@ fn count_newlines(bytes: &[u8]) -> usize {
                 count += (bytes[i] == b'\n') as usize;
                 i += 1;
             }
-            return count;
+            count
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -513,7 +513,7 @@ mod tests {
         let mut text = String::with_capacity(2 * 1024 * 1024 + 4096);
         let mut lines = 0usize;
         while lines < 50_000 {
-            if lines % 1000 == 0 {
+            if lines.is_multiple_of(1000) {
                 text.push_str(&format!("fn f_{lines:05}() {{ let x = NEEDLE_VALUE; }}\n"));
             } else {
                 text.push_str(&format!("fn f_{lines:05}(c: &Ctx) -> Res {{ compute(c) }}\n"));
@@ -630,7 +630,7 @@ mod tests {
         let content = "needle 1\nmiss\nneedle 2\nneedle 3\n";
         let matcher = Matcher::Literal { needle: "needle".into(), case_sensitive: true };
         let mut seen = Vec::new();
-        let stopped = scan_lines(&content, &matcher, |i, l| {
+        let stopped = scan_lines(content, &matcher, |i, l| {
             if seen.len() >= 2 {
                 return false;
             }
@@ -644,7 +644,7 @@ mod tests {
         // Exactly the limit with no further match: scan completes normally.
         let exact = "needle 1\nneedle 2\n";
         let mut seen2 = Vec::new();
-        let stopped2 = scan_lines(&exact, &matcher, |i, l| {
+        let stopped2 = scan_lines(exact, &matcher, |i, l| {
             if seen2.len() >= 2 {
                 return false;
             }

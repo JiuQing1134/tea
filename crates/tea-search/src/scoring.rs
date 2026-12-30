@@ -436,10 +436,7 @@ mod tests {
 
         fn doc_text() -> impl Strategy<Value = String> {
             prop::collection::vec(
-                prop_oneof![
-                    Just('a'), Just('b'), Just('A'), Just('B'), Just(' '), Just('\n'),
-                    Just('.'), Just('İ'), Just('中'), Just('😀'),
-                ],
+                prop_oneof![Just('a'), Just('b'), Just('A'), Just('B'), Just(' '), Just('\n'), Just('.'), Just('İ'), Just('中'), Just('😀'),],
                 0..160,
             )
             .prop_map(|v| v.into_iter().collect())

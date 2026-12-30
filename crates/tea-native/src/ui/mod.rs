@@ -78,8 +78,8 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h1: u64 = 0x243f_6a88_85a3_08d3;
     let mut h2: u64 = 0x1319_8a2e_0370_7344;
     let mut h3: u64 = 0xa409_3822_299f_31d0;
-    let mut chunks = bytes.chunks_exact(32);
-    for c in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<32>();
+    for c in chunks {
         let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
         let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
         let w2 = u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
@@ -89,7 +89,7 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
         h2 = (h2 ^ w2).wrapping_mul(PRIME);
         h3 = (h3 ^ w3).wrapping_mul(PRIME);
     }
-    for (i, chunk) in chunks.remainder().chunks(8).enumerate() {
+    for (i, chunk) in remainder.chunks(8).enumerate() {
         let mut buf = [0u8; 8];
         buf[..chunk.len()].copy_from_slice(chunk);
         let w = u64::from_le_bytes(buf);

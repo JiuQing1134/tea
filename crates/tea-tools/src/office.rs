@@ -170,7 +170,7 @@ impl Tool for OfficeCreateTool {
         let existing = std::fs::read(&path).ok();
         let current_fp = FileFingerprint::read(&path);
         let pre_image: Option<String> =
-            existing.as_ref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| ArtifactStore::new(&ctx.artifact_dir).save(s).ok());
+            existing.as_ref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| ArtifactStore::new(&ctx.artifact_dir).save_for_path(s, &path).ok());
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,

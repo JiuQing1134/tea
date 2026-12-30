@@ -48,7 +48,12 @@ fn medium_record(i: usize, messages: usize) -> TraceRecord {
             finish_reason: Some("tool_calls".into()),
             usage: Some(TraceUsage { input_tokens: 1200, output_tokens: 180, cache_read_tokens: 900, cache_write_tokens: 50 }),
         }),
-        tool_results: vec![ToolResultView { call_id: format!("call_{i}"), name: Some("read".into()), output: "file contents line\n".repeat(200), is_error: false }],
+        tool_results: vec![ToolResultView {
+            call_id: format!("call_{i}"),
+            name: Some("read".into()),
+            output: "file contents line\n".repeat(200),
+            is_error: false,
+        }],
         note: None,
     }
 }
@@ -113,7 +118,12 @@ fn main() {
             println!("  growing append #{:2}: cumulative {:.2} ms", i + 1, t0.elapsed().as_secs_f64() * 1e3);
         }
     }
-    println!("append 40 growing records: total={:.2} ms first={:.2} ms last={:.2} ms", t0.elapsed().as_secs_f64() * 1e3, g_marks[0], g_marks[g_marks.len() - 1]);
+    println!(
+        "append 40 growing records: total={:.2} ms first={:.2} ms last={:.2} ms",
+        t0.elapsed().as_secs_f64() * 1e3,
+        g_marks[0],
+        g_marks[g_marks.len() - 1]
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

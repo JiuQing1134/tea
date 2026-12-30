@@ -397,7 +397,9 @@ pub fn check_new_path(rules: &LayoutRules, root: &Path, rel_path: &str) -> Optio
     // Traversal-looking or platform-aliased paths are rejected outright
     // instead of being treated as "no opinion": `.tea/../x` or `C:/x` must
     // never slip past the convention as an allowed path.
-    if rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') || seg.contains('\0') || seg.ends_with(' ') || seg.ends_with('.'))
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') || seg.contains('\0') || seg.ends_with(' ') || seg.ends_with('.'))
     {
         return Some(Violation {
             rule: "path".to_string(),

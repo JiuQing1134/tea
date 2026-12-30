@@ -412,17 +412,20 @@ proptest! {
                 assert!(h.app.close_confirm.is_none(), "Esc cancels the close confirmation first");
                 assert_eq!(h.app.pending.len(), pending_before, "cancelling the close confirmation sends no RPC");
                 assert_eq!(h.app.queued_prompts.iter().map(|p| p.text.clone()).collect::<Vec<_>>(), queue_before.clone());
-            } else if popup_open {
-                assert!(!h.app.model_popup, "Esc closes the open popup before touching the turn");
-                assert_eq!(h.app.pending.len(), pending_before, "closing a popup sends no RPC");
-                assert_eq!(h.app.queued_prompts.iter().map(|p| p.text.clone()).collect::<Vec<_>>(), queue_before.clone());
-                assert_eq!(h.app.state.pending_approvals.len(), usize::from(modal == 1), "approval modal remains");
             } else if modal == 1 {
+                // T8 overlay order: fail-closed pending prompts sit above every
+                // popup and block Esc entirely (even a model popup stays open).
                 assert!(modal_open);
+                assert_eq!(h.app.model_popup, popup_open, "Esc must not dismiss a popup underneath an approval modal");
                 assert_eq!(h.app.pending.len(), pending_before, "Esc is blocked by the approval modal: no cancel/drain");
                 assert_eq!(h.app.state.pending_approvals.len(), 1, "the approval request stays pending");
                 assert_eq!(h.app.queued_prompts.iter().map(|p| p.text.clone()).collect::<Vec<_>>(), queue_before.clone());
                 assert_eq!(h.app.state.busy, busy, "turn state unchanged");
+            } else if popup_open {
+                assert!(!h.app.model_popup, "Esc closes the open popup before touching the turn");
+                assert_eq!(h.app.pending.len(), pending_before, "closing a popup sends no RPC");
+                assert_eq!(h.app.queued_prompts.iter().map(|p| p.text.clone()).collect::<Vec<_>>(), queue_before.clone());
+                assert_eq!(h.app.state.pending_approvals.len(), 0, "no approval modal in this branch");
             } else if busy {
                 assert_eq!(h.app.pending.len(), pending_before + 1, "Esc during a running turn sends exactly one cancel");
                 assert_eq!(count_pending(&h.app, |p| matches!(p, Pending::Other)), 1, "the request is the cancel command");

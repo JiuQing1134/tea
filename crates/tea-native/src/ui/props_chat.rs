@@ -383,7 +383,9 @@ proptest! {
         let p1 = Plan { goal: format!("g{a}"), done_criteria: vec!["c".into()], steps: vec!["s".into()] };
         let p2 = Plan { goal: format!("g{a}{suffix}"), ..p1.clone() };
         let p3 = Plan { steps: vec!["s".into(), suffix.clone()], ..p1.clone() };
-        let p4 = Plan { done_criteria: vec![suffix.clone()], ..p1.clone() };
+        // Suffix alone can equal the default criterion "c"; add a suffix to it
+        // so the criterion is guaranteed to differ from `p1`.
+        let p4 = Plan { done_criteria: vec![format!("{suffix}-extra")], ..p1.clone() };
         assert_eq!(plan_signature(None), 0);
         assert_ne!(plan_signature(Some(&p1)), 0);
         assert_eq!(plan_signature(Some(&p1.clone())), plan_signature(Some(&p1)));

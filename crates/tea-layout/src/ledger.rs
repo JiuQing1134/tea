@@ -83,10 +83,7 @@ pub fn agent_created_files(root: &Path) -> Vec<LedgerEntry> {
     for e in read_ledger(root) {
         latest.insert(e.path.clone(), e);
     }
-    latest
-        .into_values()
-        .filter(|e| e.action == "created" && contained_rel(root, &e.path).map(|p| p.is_file()).unwrap_or(false))
-        .collect()
+    latest.into_values().filter(|e| e.action == "created" && contained_rel(root, &e.path).map(|p| p.is_file()).unwrap_or(false)).collect()
 }
 
 /// SHA-256 hex digest of a file, or `None` when it cannot be read.

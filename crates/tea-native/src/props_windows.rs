@@ -259,7 +259,6 @@ fn window_ids() -> Vec<&'static str> {
     ]
 }
 
-
 /// T8 explicit overlay stack: these blocking confirmations/modal prompts sit in the
 /// top-most `Order::Foreground` stack; everything else is a reorderable `Order::Middle`
 /// window next to the main surface.
@@ -355,11 +354,7 @@ fn prop_bug_085_floating_windows_raise_and_approval_stays_on_top() {
                 assert_eq!(h.ctx.layer_id_at(common), Some(window_layer_id("catalog-detail")));
                 h.click(unique_d);
                 h.step(vec![]);
-                assert_eq!(
-                    h.ctx.layer_id_at(common),
-                    Some(window_layer_id("item")),
-                    "egui Middle areas raise the clicked floating window above the others"
-                );
+                assert_eq!(h.ctx.layer_id_at(common), Some(window_layer_id("item")), "egui Middle areas raise the clicked floating window above the others");
             }
             let top_floater = if click_to_raise { "item" } else { second };
 

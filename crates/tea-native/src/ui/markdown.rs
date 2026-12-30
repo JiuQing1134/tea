@@ -1169,7 +1169,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-
     /// INV-B-33: the inline Markdown parser terminates on arbitrary input,
     /// never panics on UTF-8, covers the produced text exactly once, keeps link
     /// spans as non-empty char ranges into `job.text`, and only links files

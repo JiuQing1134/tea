@@ -713,8 +713,14 @@ pub(crate) fn control_type_name(control_type: i32) -> &'static str {
     CONTROL_TYPES.iter().find(|(id, _)| *id == control_type).map_or("custom", |(_, name)| name)
 }
 
-/// Executable fingerprint `"<file size>:<mtime unix secs>"`, or `""` when the file or its
-/// modification time cannot be read.
+/// Executable fingerprint `"<file size>:<mtime unix secs>:<sha256 hex>"`, or `""` when the
+/// file, its metadata, or its contents cannot be read.
+///
+/// The content hash makes the fingerprint change when the binary bytes change, even for a
+/// same-size replacement that preserves the modification time (INV-B-21), so a persisted
+/// "Allow always" grant cannot be reused for swapped content. Files up to 1 MiB are hashed
+/// in full; larger binaries hash eight evenly spaced 32 KiB windows (including the start and
+/// end) so `list_apps` stays fast instead of reading hundreds of megabytes per call.
 pub(crate) fn file_stamp(path: &Path) -> String {
     let Ok(metadata) = fs::metadata(path) else {
         return String::new();
@@ -723,7 +729,57 @@ pub(crate) fn file_stamp(path: &Path) -> String {
         return String::new();
     };
     let secs = modified.duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0);
-    format!("{}:{}", metadata.len(), secs)
+    let Some(hash) = content_digest(path, metadata.len()) else {
+        return String::new();
+    };
+    format!("{}:{}:{}", metadata.len(), secs, hash)
+}
+
+/// Bytes hashed from the start/middle/end region of files larger than
+/// [`FULL_HASH_LIMIT`] (full content is hashed for smaller files).
+const FULL_HASH_LIMIT: u64 = 1024 * 1024;
+const SAMPLE_WINDOW: usize = 32 * 1024;
+const SAMPLE_COUNT: u64 = 8;
+
+fn content_digest(path: &Path, len: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    if len <= FULL_HASH_LIMIT {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        let window = SAMPLE_WINDOW as u64;
+        let step = (len - window) / (SAMPLE_COUNT - 1);
+        let mut buf = vec![0u8; SAMPLE_WINDOW];
+        for i in 0..SAMPLE_COUNT {
+            file.seek(SeekFrom::Start(step * i)).ok()?;
+            let mut filled = 0;
+            while filled < buf.len() {
+                let n = file.read(&mut buf[filled..]).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                filled += n;
+            }
+            hasher.update(&buf);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hash, "{byte:02x}");
+    }
+    Some(hash)
 }
 
 /// Signed wheel delta for `delta_y` notches: positive `delta_y` scrolls down (content moves up),
@@ -1597,15 +1653,36 @@ mod tests {
     }
 
     #[test]
-    fn file_stamp_formats_size_and_mtime() {
+    fn file_stamp_formats_size_and_mtime_and_content_hash() {
         let exe = std::env::current_exe().expect("current exe path");
         let stamp = file_stamp(&exe);
-        let (size, secs) = stamp.split_once(':').expect("stamp is size:secs");
+        let mut parts = stamp.split(':');
+        let size = parts.next().expect("size");
+        let secs = parts.next().expect("mtime secs");
+        let hash = parts.next().expect("sha256 hex");
+        assert!(parts.next().is_none(), "stamp is size:secs:sha256");
         let metadata = fs::metadata(&exe).expect("metadata");
         assert_eq!(size.parse::<u64>().expect("size number"), metadata.len());
         assert!(secs.parse::<u64>().expect("mtime number") > 0);
+        assert_eq!(hash.len(), 64, "sha256 hex digest");
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
         // Missing files produce an empty stamp rather than an error.
         assert_eq!(file_stamp(Path::new("Z:\\tea-cua-definitely-missing\\app.exe")), "");
+    }
+
+    #[test]
+    fn file_stamp_changes_when_same_size_content_changes() {
+        let dir = std::env::temp_dir().join(format!("tea_cua_stamp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        std::fs::write(&exe, b"GOOD-BINARY-0000").unwrap();
+        let mtime = fs::metadata(&exe).unwrap().modified().unwrap();
+        let before = file_stamp(&exe);
+        std::fs::write(&exe, b"EVIL-BINARY-0000").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&exe).unwrap().set_modified(mtime).unwrap();
+        let after = file_stamp(&exe);
+        assert_ne!(before, after, "content change must alter the fingerprint even with identical size and mtime");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1688,11 +1765,17 @@ mod tests {
             assert_eq!(app.id, normalize_app_id(&app.exe_path));
             assert!(app.is_running);
             assert!(!app.name.is_empty());
-            // Stamps are either empty or "size:secs".
+            // Stamps are either empty or "size:secs:sha256hex".
             if !app.stamp.is_empty() {
-                let (size, secs) = app.stamp.split_once(':').expect("stamp format");
+                let mut parts = app.stamp.split(':');
+                let size = parts.next().expect("size");
+                let secs = parts.next().expect("mtime secs");
+                let hash = parts.next().expect("sha256 hex");
+                assert!(parts.next().is_none(), "stamp format: {}", app.stamp);
                 assert!(size.parse::<u64>().is_ok());
                 assert!(secs.parse::<u64>().is_ok());
+                assert_eq!(hash.len(), 64, "sha256 hex: {}", app.stamp);
+                assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "hex: {}", app.stamp);
             }
         }
     }

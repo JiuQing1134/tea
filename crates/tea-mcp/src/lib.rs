@@ -272,6 +272,18 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// True only for failures where the request provably never reached the tool
+/// handler: the stdio server was already dead before the write, or the HTTP
+/// session was rejected with 404/410 before dispatch. Any other transport
+/// failure (timeout, closed pipe after send, 5xx) is ambiguous for
+/// non-idempotent methods such as `tools/call`.
+fn request_definitely_not_sent(e: &str) -> bool {
+    e.contains("not running (exited)")
+        || e.contains("not running (stdin closed)")
+        || e.contains("session expired (HTTP 404")
+        || e.contains("session expired (HTTP 410")
+}
+
 fn is_transport_failure(e: &str) -> bool {
     e.contains("exited")
         || e.contains("not running")
@@ -1008,17 +1020,29 @@ impl McpClient {
         };
         if let Err(e) = &res {
             if is_transport_failure(e) && !self.shutdown_flag.load(Ordering::SeqCst) {
-                match self.restart().await {
-                    Ok(Some(new_proc)) => {
-                        res = self.raw_request_on(&new_proc, method, params).await;
-                    }
-                    Ok(None) => {
-                        if let Some(http) = &self.http {
-                            res = http.request(method, params).await;
+                if method == "tools/call" && !request_definitely_not_sent(e) {
+                    // INV-R-07: a tool call whose transport failed ambiguously
+                    // (timeout, closed pipe, 5xx, dropped response) may already
+                    // have executed its side effect. Never replay it: restart
+                    // so later calls get a healthy server, but return an
+                    // explicit outcome-unknown error for this one.
+                    res = match self.restart().await {
+                        Ok(_) => Err(format!("{e}; server restarted; tool result is unknown (outcome may have occurred, call was not retried)")),
+                        Err(re) => Err(format!("{e}; automatic restart failed: {re}; tool result is unknown (call was not retried)")),
+                    };
+                } else {
+                    match self.restart().await {
+                        Ok(Some(new_proc)) => {
+                            res = self.raw_request_on(&new_proc, method, params).await;
                         }
-                    }
-                    Err(re) => {
-                        res = Err(format!("{e}; automatic restart failed: {re}"));
+                        Ok(None) => {
+                            if let Some(http) = &self.http {
+                                res = http.request(method, params).await;
+                            }
+                        }
+                        Err(re) => {
+                            res = Err(format!("{e}; automatic restart failed: {re}"));
+                        }
                     }
                 }
             }

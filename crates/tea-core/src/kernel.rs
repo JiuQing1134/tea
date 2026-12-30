@@ -790,10 +790,8 @@ fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
         // Results must be in the message immediately after the assistant
         // message; an id appearing only in a later user message does not
         // satisfy the call (same rule as `tea_session::normalize_tool_results`).
-        let next_is_result_msg = messages
-            .get(i + 1)
-            .map(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })))
-            .unwrap_or(false);
+        let next_is_result_msg =
+            messages.get(i + 1).map(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }))).unwrap_or(false);
         let mut present: HashSet<String> = HashSet::new();
         if next_is_result_msg {
             for b in &messages[i + 1].content {
@@ -2621,7 +2619,14 @@ impl Runner {
     /// `approval/requested`, `approval/decided`, `approval/grant_persisted`).
     /// `Ok(())` = the call may execute; `Err(result)` = the denied result to
     /// record (status `Denied`).
-    async fn guard_call(&self, c: &ToolCall, tainted: bool) -> Result<(), Box<ToolResult>> {
+    async fn guard_call(&self, c: &ToolCall, tainted: bool, cancel: &CancellationToken) -> Result<(), Box<ToolResult>> {
+        // INV-R-29: once the turn is cancelled, never start or wait on a tool
+        // call (including a pending approval) — fail closed as Denied.
+        if cancel.is_cancelled() {
+            let mut r = ToolResult::error(&c.id, "[approval: cancelled] turn cancelled");
+            r.status = ToolStatus::Denied;
+            return Err(Box::new(r));
+        }
         let Some(policy) = &self.policy else {
             return Ok(());
         };
@@ -2663,7 +2668,27 @@ impl Runner {
             }
             if let Some(approver) = &self.approver {
                 self.emit("approval/requested", serde_json::to_value(&req).unwrap_or_else(|_| serde_json::json!({})));
-                let dec = approver.approve(req.clone()).await;
+                // INV-R-29: Stop while an approval prompt is pending must end the
+                // turn promptly instead of waiting for the approver to resolve.
+                let dec = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        self.emit(
+                            "approval/decided",
+                            serde_json::json!({
+                                "call_id": c.id,
+                                "tool": c.name,
+                                "decision": "cancelled",
+                                "action": req.action,
+                                "resource": req.resource,
+                            }),
+                        );
+                        let mut r = ToolResult::error(&c.id, "[approval: cancelled] turn cancelled while waiting for approval");
+                        r.status = ToolStatus::Denied;
+                        return Err(Box::new(r));
+                    }
+                    dec = approver.approve(req.clone()) => dec,
+                };
                 // Non-rememberable requests degrade session/always grants to a
                 // one-time allow.
                 let (effective, downgraded) = match (&dec, decision.rememberable) {
@@ -3046,7 +3071,7 @@ impl Runner {
         let mut result = if let Some(r) = layout_denied {
             r
         } else {
-            match self.guard_call(&call, tainted_now).await {
+            match self.guard_call(&call, tainted_now, program_cancel).await {
                 Ok(()) => match self.run_pre_tool_hooks(&call).await {
                     Ok(()) => {
                         let shell_before = if matches!(call.name.as_str(), "shell" | "verify") && self.layout.is_some() && layout_mode.is_active() {
@@ -4574,7 +4599,7 @@ impl Runner {
                         // would execute in WorkspaceWrite without the one-time
                         // approval a manual `verify` call needs, and pre_tool
                         // hooks could not block it.
-                        let gate: Result<(), Box<ToolResult>> = match self.guard_call(&call, taint.is_tainted()).await {
+                        let gate: Result<(), Box<ToolResult>> = match self.guard_call(&call, taint.is_tainted(), &cancel).await {
                             Ok(()) => self.run_pre_tool_hooks(&call).await,
                             Err(r) => Err(r),
                         };
@@ -4775,9 +4800,7 @@ impl Runner {
                         // like every other model call: a stalled verifier
                         // provider must not wedge the turn (or a host's
                         // active-turn slot) forever.
-                        let timeout = self
-                            .verifier_timeout
-                            .unwrap_or_else(|| std::time::Duration::from_secs(crate::verifier::VERIFIER_TIMEOUT_SECS));
+                        let timeout = self.verifier_timeout.unwrap_or_else(|| std::time::Duration::from_secs(crate::verifier::VERIFIER_TIMEOUT_SECS));
                         let verdict = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return self.finish_cancelled(&mut turn, &text, &reasoning, reasoning_signature.as_deref()),
@@ -5037,7 +5060,7 @@ impl Runner {
                     denied.insert(c.id.clone(), r);
                     continue;
                 }
-                if let Err(r) = self.guard_call(c, taint.is_tainted()).await {
+                if let Err(r) = self.guard_call(c, taint.is_tainted(), &cancel).await {
                     denied.insert(c.id.clone(), *r);
                     continue;
                 }
@@ -11545,10 +11568,7 @@ mod tests {
     #[tokio::test]
     async fn inv_r_03_verifier_call_observes_cancellation() {
         let dir = temp_dir("inv_r_03_cancel");
-        let script = vec![
-            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "x\n"})),
-            MockProvider::text("done"),
-        ];
+        let script = vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "x\n"})), MockProvider::text("done")];
         let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
         let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
         let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_03_cancel")));
@@ -11566,10 +11586,8 @@ mod tests {
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("verifier call started").expect("channel open");
         cancel.cancel();
-        let out = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
-            .await
-            .expect("cancellation must abort a pending verifier call promptly")
-            .unwrap();
+        let out =
+            tokio::time::timeout(std::time::Duration::from_secs(5), handle).await.expect("cancellation must abort a pending verifier call promptly").unwrap();
         assert!(matches!(out, RunOutcome::Cancelled), "{out:?}");
         let events = log.lock().unwrap().events().to_vec();
         let ended = events.iter().rev().find(|e| e.kind == "turn/ended").expect("turn/ended emitted");
@@ -11591,9 +11609,7 @@ mod tests {
         let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_03_timeout")));
         let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
         let verifier: Arc<dyn Verifier> = Arc::new(HangingVerifier { entered: None });
-        let runner = Runner::new(provider, registry, log.clone(), ctx)
-            .with_verifier(verifier)
-            .with_verifier_timeout(std::time::Duration::from_millis(60));
+        let runner = Runner::new(provider, registry, log.clone(), ctx).with_verifier(verifier).with_verifier_timeout(std::time::Duration::from_millis(60));
         let mut cfg = RunConfig::new("mock");
         cfg.verify_gate = false;
         let started = std::time::Instant::now();
@@ -11944,8 +11960,7 @@ mod tests {
         let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
         let (action, resource) = policy_action_resource(&multi, &policy);
         assert!(resource.contains(", "), "joined resource expected: {resource}");
-        let rule =
-            tea_policy::Rule { action, resource, effect: Effect::Allow, scope: tea_policy::Scope::User, reason: None, exact: true };
+        let rule = tea_policy::Rule { action, resource, effect: Effect::Allow, scope: tea_policy::Scope::User, reason: None, exact: true };
         let granted = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![rule]);
         let after = evaluate_call_base(&granted, &multi);
         assert_eq!(after.effect, Effect::Ask, "multi-file apply_patch persisted grant does not match per-path checks: {after:?}");
@@ -11967,13 +11982,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "counterexample INV-R-29: Cancel is not observed while a tool call awaits approval; the turn stays active until the approval resolves or times out"]
     async fn inv_r_29_cancel_during_pending_approval_cancels_promptly() {
         let dir = temp_dir("inv_r_29");
-        let script = vec![
-            MockProvider::tool_call("m1", "memory", serde_json::json!({"action": "write", "content": "x"})),
-            MockProvider::text("done"),
-        ];
+        let script = vec![MockProvider::tool_call("m1", "memory", serde_json::json!({"action": "write", "content": "x"})), MockProvider::text("done")];
         let (r, _log) = runner(script, &dir);
         let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -11990,10 +12001,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("approval requested").expect("channel open");
         cancel.cancel();
         // TRUE invariant: cancelling ends the turn promptly.
-        let out = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
-            .await
-            .expect("cancellation must end a turn blocked on approval")
-            .unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await.expect("cancellation must end a turn blocked on approval").unwrap();
         assert!(matches!(out, RunOutcome::Cancelled), "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

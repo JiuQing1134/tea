@@ -691,7 +691,7 @@ fn crlf_only(s: &str) -> bool {
                 }
                 i += 1;
             }
-            return true;
+            true
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -898,7 +898,7 @@ fn assemble_foreground_output(
     let extra = (need_nl as usize) + if stderr_section { "[stderr]\n".len() + stderr_red.len() } else { 0 } + notice_len;
     let mut combined = match stdout_red {
         Cow::Owned(s) => s,
-        Cow::Borrowed(s) if s.is_empty() => String::with_capacity(extra),
+        Cow::Borrowed("") => String::with_capacity(extra),
         Cow::Borrowed(s) => {
             let mut o = String::with_capacity(s.len() + extra);
             o.push_str(s);
@@ -1810,7 +1810,7 @@ mod tests {
         let mut out = String::new();
         let mut i = 0usize;
         while out.len() < 2 * 1024 * 1024 {
-            if i % 20_000 == 0 {
+            if i.is_multiple_of(20_000) {
                 out.push_str("  env: OPENAI_API_KEY=sk-abcdef0123456789ABCDEF0000 token=Zx9Qw8Er7Ty6Ui5Op4As3Df2\r\n");
             } else {
                 out.push_str(line);
@@ -1863,7 +1863,7 @@ mod tests {
             let mut out = String::with_capacity(bytes + 512);
             let mut i = 0usize;
             while out.len() < bytes {
-                if secret_every > 0 && i % secret_every == 0 {
+                if secret_every > 0 && i.is_multiple_of(secret_every) {
                     out.push_str(&format!("  env: OPENAI_API_KEY=sk-abcdef0123456789ABCDEF{i:04} token=Zx9Qw8Er7Ty6Ui5Op4As3Df2\r\n"));
                 } else {
                     out.push_str(&line);

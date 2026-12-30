@@ -12,6 +12,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # Windows 11 Computer Use: Win32 window/GDI/input APIs plus UI Automation (COM).
 # The feature list is intentionally minimal: each entry is one Win32 module we call into.
 [target.'cfg(windows)'.dependencies]
+sha2 = { workspace = true }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

@@ -64,10 +64,8 @@ pub fn normalize_tool_results(messages: &mut Vec<Message>) -> usize {
         // A result sitting in a later user message does not answer the call:
         // the provider would reject the request even though the id appears
         // somewhere later in the history.
-        let next_is_result_msg = messages
-            .get(i + 1)
-            .map(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })))
-            .unwrap_or(false);
+        let next_is_result_msg =
+            messages.get(i + 1).map(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }))).unwrap_or(false);
         let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
         if next_is_result_msg {
             for b in &messages[i + 1].content {
@@ -122,11 +120,19 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                         if !content.is_empty() {
                             blocks.push(Block::text(content));
                         }
-                        for img in &images {
+                        let accepted = images.len().min(tea_protocol::MAX_IMAGES_PER_PROMPT);
+                        for img in &images[..accepted] {
                             match Block::image_from_file(std::path::Path::new(&img.path)) {
                                 Ok(b) => blocks.push(b),
                                 Err(err) => blocks.push(Block::text(format!("[image unavailable: {err}]"))),
                             }
+                        }
+                        if images.len() > accepted {
+                            blocks.push(Block::text(format!(
+                                "[{} image(s) omitted: at most {} images per prompt]",
+                                images.len() - accepted,
+                                tea_protocol::MAX_IMAGES_PER_PROMPT
+                            )));
                         }
                         messages.push(Message::user_blocks(blocks));
                     }

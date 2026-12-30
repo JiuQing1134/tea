@@ -1295,11 +1295,7 @@ mod tests {
             "nohup sudo rm -rf build",
         ] {
             let a = ShellAnalysis::analyze(cmd, &root);
-            assert!(
-                a.has(FindingKind::Critical) || a.has(FindingKind::Privileged),
-                "{cmd} must be critical/privileged, got {:?}",
-                a.findings
-            );
+            assert!(a.has(FindingKind::Critical) || a.has(FindingKind::Privileged), "{cmd} must be critical/privileged, got {:?}", a.findings);
         }
         for cmd in ["env rm -rf build", "xargs rm -rf build", "nice rm -rf build"] {
             let a = ShellAnalysis::analyze(cmd, &root);

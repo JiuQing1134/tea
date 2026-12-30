@@ -17,9 +17,17 @@ mod i18n;
 mod icons;
 mod images;
 #[cfg(test)]
+mod inv_props;
+#[cfg(test)]
 mod perf_bench;
 mod platform;
 mod pricing;
+#[cfg(test)]
+mod props_headless;
+#[cfg(test)]
+mod props_tests;
+#[cfg(test)]
+mod props_windows;
 mod reasoning;
 mod rpc;
 mod selection;
@@ -31,15 +39,7 @@ mod theme;
 mod trace_service;
 mod ui;
 #[cfg(test)]
-mod inv_props;
-#[cfg(test)]
 mod ui_tests;
-#[cfg(test)]
-mod props_tests;
-#[cfg(test)]
-mod props_headless;
-#[cfg(test)]
-mod props_windows;
 
 use eframe::egui;
 

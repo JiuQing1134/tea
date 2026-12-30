@@ -157,8 +157,9 @@ async fn http_session_expiry_reinitializes_and_circuit_breaker_opens() {
     session.shutdown().await;
 
     // Circuit breaker over HTTP: every `slow` call exceeds the 250 ms request
-    // timeout (each request: timeout → re-init → retry → timeout). After 3
-    // consecutive failures the next request fails fast with "circuit open".
+    // timeout (each request: timeout → re-init, no replay because tools/call
+    // is non-idempotent). After 3 consecutive failures the next request fails
+    // fast with "circuit open".
     let session2 = McpSession::connect(&server.cfg("breaker", 250, None)).await.expect("connect breaker");
     let mut last_err = String::new();
     for i in 0..tea_mcp::BREAKER_THRESHOLD {

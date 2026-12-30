@@ -116,9 +116,10 @@ proptest! {
                     prop_assert_eq!(session.client.restart_count(), restarts, "open breaker must not restart");
                     break;
                 }
-                // A dead replacement process forces a restart before the next
-                // request; a `die` op always ends with the retried process dead.
-                let restarted_before = !proc_alive || matches!(op, ReqOp::Die);
+                // A dead process forces a restart before the next request. A `die`
+                // op restarts immediately (without replaying the failed call) and
+                // leaves a fresh live process behind.
+                let restarted_before = !proc_alive;
                 match op {
                     ReqOp::Echo => {
                         let r = session.client.call_tool("echo", json!({"text": format!("m{i}")})).await;
@@ -158,7 +159,7 @@ proptest! {
                             e
                         );
                         restarts += 1;
-                        proc_alive = false;
+                        proc_alive = true;
                         consec += 1;
                         if consec >= BREAKER_THRESHOLD {
                             breaker_open = true;

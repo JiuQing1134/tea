@@ -46,8 +46,11 @@ impl Tool for WriteTool {
             Err(e) => return ToolResult::error(&call.id, e),
         };
         let current_fp = FileFingerprint::read(&path);
-        let pre_image: Option<String> =
-            if current_fp.exists { std::fs::read_to_string(&path).ok().and_then(|old| ArtifactStore::new(&ctx.artifact_dir).save(&old).ok()) } else { None };
+        let pre_image: Option<String> = if current_fp.exists {
+            std::fs::read_to_string(&path).ok().and_then(|old| ArtifactStore::new(&ctx.artifact_dir).save_for_path(&old, &path).ok())
+        } else {
+            None
+        };
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,

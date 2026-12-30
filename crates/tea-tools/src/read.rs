@@ -100,14 +100,10 @@ impl Tool for ReadTool {
             result.truncated = true;
             if more_lines || end < total || byte_limited {
                 let next = if last_line == 0 { offset } else { last_line + 1 };
-                result
-                    .preview
-                    .push_str(&format!("\n[truncated: showing lines {}..{} of {}; next offset={next}]", offset.min(total.max(1)), last_line, total));
+                result.preview.push_str(&format!("\n[truncated: showing lines {}..{} of {}; next offset={next}]", offset.min(total.max(1)), last_line, total));
             }
             if any_line_truncated {
-                result
-                    .preview
-                    .push_str("\n[note: at least one line exceeded 2000 chars and was display-truncated; the file was NOT recorded as fully read]");
+                result.preview.push_str("\n[note: at least one line exceeded 2000 chars and was display-truncated; the file was NOT recorded as fully read]");
             }
         }
         result

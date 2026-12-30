@@ -447,9 +447,12 @@ fn draw_records(app: &mut NativeApp, ui: &mut Ui, pal: &Palette, filtered: &[usi
         let h = ui.available_height().max(40.0);
         let total_h = cache.offsets.last().copied().unwrap_or(0.0);
         crate::ui::solid_scroll_style(ui);
-        ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("trace-records-scroll").max_height(h).auto_shrink([false, false]).show_viewport(
-            ui,
-            |ui, viewport| {
+        ScrollArea::vertical()
+            .scroll_source(crate::ui::wheel_scroll())
+            .id_salt("trace-records-scroll")
+            .max_height(h)
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
                 let width = ui.available_width();
                 let content_left = ui.max_rect().left();
                 let content_top = ui.max_rect().top();
@@ -499,8 +502,7 @@ fn draw_records(app: &mut NativeApp, ui: &mut Ui, pal: &Palette, filtered: &[usi
                         );
                     }
                 }
-            },
-        );
+            });
     }
     app.trace_role_rects = role_rects;
     app.trace_record_rects = record_rects;
@@ -593,11 +595,8 @@ fn draw_detail_pane(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, pal: 
             let params = record.request.as_ref().map(|request| pretty(&request.params)).unwrap_or_default();
             let messages = record.request.as_ref().map(|request| pretty(&request.messages)).unwrap_or_default();
             let tools = record.request.as_ref().map(|request| pretty(&request.tools)).unwrap_or_default();
-            let tool_args = record
-                .response
-                .as_ref()
-                .map(|response| response.tool_calls.iter().map(|call| pretty(&call.arguments)).collect())
-                .unwrap_or_default();
+            let tool_args =
+                record.response.as_ref().map(|response| response.tool_calls.iter().map(|call| pretty(&call.arguments)).collect()).unwrap_or_default();
             let hits = if query.is_empty() {
                 Vec::new()
             } else {

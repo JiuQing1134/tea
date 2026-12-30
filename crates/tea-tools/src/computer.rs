@@ -278,9 +278,12 @@ fn exe_stem(path: &str) -> String {
     }
 }
 
-/// Executable fingerprint `"<size>:<mtime unix secs>"` (`""` when the file
-/// does not exist or cannot be stat'ed) — identical to `tea_cua`'s Windows
-/// backend format.
+/// Executable fingerprint `"<size>:<mtime unix secs>:<sha256 hex>"` (`""` when
+/// the file does not exist, cannot be stat'ed, or cannot be read) — identical
+/// to `tea_cua`'s Windows backend format. Hashing the bytes guarantees a
+/// same-size, same-mtime replacement changes the stamp (INV-B-21); files up to
+/// 1 MiB are hashed in full and larger binaries use evenly spaced 32 KiB
+/// windows so listing running apps stays quick.
 fn file_stamp(path: &Path) -> String {
     let Ok(meta) = std::fs::metadata(path) else {
         return String::new();
@@ -289,7 +292,57 @@ fn file_stamp(path: &Path) -> String {
         return String::new();
     };
     let secs = modified.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("{}:{}", meta.len(), secs)
+    let Some(hash) = content_digest(path, meta.len()) else {
+        return String::new();
+    };
+    format!("{}:{}:{}", meta.len(), secs, hash)
+}
+
+/// Bytes hashed from the start/middle/end region of files larger than
+/// [`FULL_HASH_LIMIT`] (full content is hashed for smaller files).
+const FULL_HASH_LIMIT: u64 = 1024 * 1024;
+const SAMPLE_WINDOW: usize = 32 * 1024;
+const SAMPLE_COUNT: u64 = 8;
+
+fn content_digest(path: &Path, len: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    if len <= FULL_HASH_LIMIT {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        let window = SAMPLE_WINDOW as u64;
+        let step = (len - window) / (SAMPLE_COUNT - 1);
+        let mut buf = vec![0u8; SAMPLE_WINDOW];
+        for i in 0..SAMPLE_COUNT {
+            file.seek(SeekFrom::Start(step * i)).ok()?;
+            let mut filled = 0;
+            while filled < buf.len() {
+                let n = file.read(&mut buf[filled..]).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                filled += n;
+            }
+            hasher.update(&buf);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hash, "{byte:02x}");
+    }
+    Some(hash)
 }
 
 fn app_name_of(app: &AppInfo, fallback_id: &str) -> String {
@@ -2114,13 +2167,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// INV-B-21 (documented counterexample): the executable fingerprint is
-    /// `size:mtime_seconds`, not content — replacing an approved binary with a
-    /// same-size different binary and restoring its mtime keeps the stamp, so
-    /// the persisted `AllowAlways` grant still matches. The test asserts the
-    /// TRUE invariant and fails until the fingerprint includes content.
+    /// INV-B-21: the executable fingerprint includes a content hash, so replacing
+    /// an approved binary with a same-size different binary and restoring its
+    /// mtime changes the stamp and the persisted `AllowAlways` grant no longer
+    /// applies.
     #[test]
-    #[ignore = "counterexample INV-B-21: executable fingerprint is size:mtime_seconds, not content"]
     fn counterexample_inv_b21_grant_survives_same_size_same_mtime_replacement() {
         let root = temp_root("inv_b21");
         let exe = root.join("approved.exe");

@@ -403,12 +403,11 @@ fn inv_r_08_concurrent_writers_can_emit_duplicate_seq_values() {
     assert_eq!(ev.seq, 3);
 }
 
-/// INV-R-32 (PARTIAL): `MAX_IMAGES_PER_PROMPT` is enforced only by the RPC
-/// `Prompt` handler; `user_message_with_images` accepts any number of images.
-/// The assertion states the TRUE invariant (must not exceed the documented
-/// limit).
+/// INV-R-32: `MAX_IMAGES_PER_PROMPT` is enforced at every entry point — the RPC
+/// `Prompt` handler rejects overflow, `user_message_with_images` attaches at
+/// most the limit and records one omission note, and `derive_messages` applies
+/// the same cap when replaying persisted `message/user` events.
 #[test]
-#[ignore = "counterexample INV-R-32: MAX_IMAGES_PER_PROMPT is only enforced in the RPC handler; user_message_with_images accepts unbounded images"]
 fn inv_r_32_user_message_with_images_caps_image_count() {
     let dir = TempDir::new("img_cap");
     let png = dir.path().join("tiny.png");
@@ -419,4 +418,7 @@ fn inv_r_32_user_message_with_images_caps_image_count() {
     let msg = tea_protocol::user_message_with_images("look", &refs);
     let images = msg.content.iter().filter(|b| matches!(b, Block::Image { .. })).count();
     assert!(images <= tea_protocol::MAX_IMAGES_PER_PROMPT, "user_message_with_images produced {images} images for {} attachments", refs.len());
+    assert_eq!(images, tea_protocol::MAX_IMAGES_PER_PROMPT);
+    let notes: usize = msg.content.iter().filter(|b| matches!(b, Block::Text { text } if text.contains("omitted"))).count();
+    assert_eq!(notes, 1, "overflow attachments are replaced by one explicit omission note");
 }

@@ -768,20 +768,8 @@ fn git_local_config_files(root: &Path) -> Vec<PathBuf> {
 /// `git diff/log/show`, `core.pager`, `include.path` side config, filters).
 /// Any such key disables the built-in allowlist (the call falls back to Ask).
 fn git_local_config_risky(root: &Path) -> bool {
-    const RISKY: &[&str] = &[
-        "fsmonitor",
-        "textconv",
-        "pager",
-        "sshcommand",
-        "hookspath",
-        "include",
-        "askpass",
-        "external",
-        "filter",
-        "attributesfile",
-        "gitproxy",
-        "command",
-    ];
+    const RISKY: &[&str] =
+        &["fsmonitor", "textconv", "pager", "sshcommand", "hookspath", "include", "askpass", "external", "filter", "attributesfile", "gitproxy", "command"];
     for file in git_local_config_files(root) {
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
         let lower = text.to_lowercase();
@@ -897,8 +885,7 @@ fn is_absolute_redirect_target(target: &str) -> bool {
 /// Files that look like tests or assertions (edits to them need approval).
 fn is_test_file(target: &Path, root: &Path) -> bool {
     let rel = target.strip_prefix(root).unwrap_or(target);
-    let parts: Vec<String> =
-        rel.components().filter_map(|c| c.as_os_str().to_str()).map(normalized_component_name).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<String> = rel.components().filter_map(|c| c.as_os_str().to_str()).map(normalized_component_name).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return false;
     }
