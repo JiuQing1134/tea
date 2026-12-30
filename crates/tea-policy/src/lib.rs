@@ -474,6 +474,27 @@ impl PolicyEngine {
                 cands.push(Candidate { priority, effect, reason: format!("shell cwd escapes workspace: {resource}"), rule: None, rememberable: false });
             }
         }
+        // Protected-path parity with `check_path`: a shell command whose
+        // path-like arguments name `.env*`, `.git`, `.ssh`, `id_rsa`, `*.pem`,
+        // … requires a non-rememberable approval whenever `fs.read`/`fs.write`
+        // on the same path would (i.e. outside FullAccess). Checked per
+        // top-level segment so compound commands (`cat .env && ls`) are covered
+        // too. Keep this after the findings loop so catastrophic/privileged
+        // findings (priority 80 deny) still win.
+        if mode != PolicyMode::FullAccess {
+            let touches = shell::command_segments(command)
+                .into_iter()
+                .any(|(program, args)| !program.is_empty() && args_touch_protected(&program, &args, &self.workspace_root));
+            if touches {
+                cands.push(Candidate {
+                    priority: 70,
+                    effect: Effect::Ask,
+                    reason: format!("shell command touches a protected path: {command}"),
+                    rule: None,
+                    rememberable: false,
+                });
+            }
+        }
         // Built-in allowlist for standard read-only / dev commands in
         // WorkspaceWrite: simple single commands with no `ShellAnalysis`
         // findings (critical/privileged/destructive/irreversible/dynamic/
@@ -1869,9 +1890,13 @@ mod tests {
             "ls .ssh",
             "git diff .env",
             "find src -path ./.env",
+            "cat .env && ls",
+            "ls; cat .git/config",
+            "env cat .env",
         ] {
             let d = ww.check_shell(cmd);
             assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
+            assert!(!d.rememberable, "protected-path shell ask must not be rememberable: {cmd}: {d:?}");
         }
         for cmd in ["cat src/lib.rs", "cat .gitignore", "grep -rn foo src", "ls -la src", "git status"] {
             let d = ww.check_shell(cmd);

@@ -630,7 +630,7 @@ fn has_shell_var(s: &str) -> bool {
     s.contains('$') || s.contains('%')
 }
 
-fn check_command(program: &str, args: &[String], lower_args: &[String], raw: &str, root: &Path, out: &mut ShellAnalysis) {
+fn check_command(program: &str, args: &[String], lower_args: &[String], raw: &str, _root: &Path, out: &mut ShellAnalysis) {
     let targets: Vec<&String> = args.iter().filter(|a| !a.starts_with('-') && !a.starts_with('/')).collect();
     let _ = &targets;
     // All args including `/x` switches for cmd builtins.
@@ -1079,6 +1079,24 @@ fn is_protected_rel(target: &Path, root: &Path) -> bool {
 /// for tests/debugging of the analyzer.
 pub fn program_of(segment: &str) -> String {
     parse_segment(segment).program
+}
+
+/// Parsed `(program, args)` for every top-level segment of `command` (after
+/// redirection stripping and wrapper program normalization). Used by the
+/// policy engine to apply protected-path checks to compound commands.
+pub(crate) fn command_segments(command: &str) -> Vec<(String, Vec<String>)> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let (segments, _) = split_segments(trimmed);
+    segments
+        .iter()
+        .map(|raw| {
+            let p = parse_segment(raw);
+            (p.program, p.args)
+        })
+        .collect()
 }
 
 #[cfg(test)]
