@@ -207,8 +207,13 @@ impl Tool for SubagentTool {
                 }),
                 &["task"],
             ),
-            read_only: true,
-            parallel_safe: true,
+            // A child configured with `read_only = false` inherits the parent's
+            // policy and can mutate the workspace, so it must not be
+            // advertised as read-only / safe to run concurrently with sibling
+            // calls (`dispatch_calls` runs only read_only && parallel_safe
+            // calls in parallel).
+            read_only: self.config.read_only,
+            parallel_safe: self.config.read_only,
             irreversible: false,
         }
     }
@@ -735,5 +740,21 @@ mod tests {
         assert!(preview.starts_with("[subagent finished:"), "{preview}");
         // Child tool calls (read of notes.txt) never appear in the parent log.
         assert!(!log.events().iter().any(|e| e.kind == "tool/call" && e.data["name"] == "read"), "child's read call must not leak into the parent event log");
+    }
+
+    #[test]
+    fn inv_r_10_subagent_spec_reflects_configured_read_only() {
+        let dir = temp_dir("spec_readonly");
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![]));
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let reg = tea_tools::default_registry(dir.join("artifacts"));
+        let ro = SubagentTool::new(provider.clone(), reg.tools(), policy.clone(), "mock", SubagentConfig::default());
+        let spec = ro.spec();
+        assert!(spec.read_only && spec.parallel_safe, "default read-only child may run in parallel: {spec:?}");
+        let rw = SubagentTool::new(provider, reg.tools(), policy, "mock", SubagentConfig { read_only: false, ..SubagentConfig::default() });
+        let spec = rw.spec();
+        assert!(!spec.read_only, "a child that inherits the parent's write policy must not advertise read_only: {spec:?}");
+        assert!(!spec.parallel_safe, "a mutating child must run serially: {spec:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
