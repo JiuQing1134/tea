@@ -541,19 +541,20 @@ fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
             i += 1;
             continue;
         }
-        let mut result_idx: Option<usize> = None;
+        // Results must be in the message immediately after the assistant
+        // message; an id appearing only in a later user message does not
+        // satisfy the call (same rule as `tea_session::normalize_tool_results`).
+        let next_is_result_msg = messages
+            .get(i + 1)
+            .map(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+            .unwrap_or(false);
         let mut present: HashSet<String> = HashSet::new();
-        let mut j = i + 1;
-        while j < messages.len() && messages[j].role == Role::User && messages[j].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-            if result_idx.is_none() {
-                result_idx = Some(j);
-            }
-            for b in &messages[j].content {
+        if next_is_result_msg {
+            for b in &messages[i + 1].content {
                 if let Block::ToolResult { call_id, .. } = b {
                     present.insert(call_id.clone());
                 }
             }
-            j += 1;
         }
         let missing: Vec<(String, String)> = calls.into_iter().filter(|(id, _)| !present.contains(id)).collect();
         if missing.is_empty() {
@@ -569,9 +570,10 @@ fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
                 is_error: true,
             })
             .collect();
-        match result_idx {
-            Some(idx) => messages[idx].content.extend(synthetic),
-            None => messages.insert(i + 1, Message::user_blocks(synthetic)),
+        if next_is_result_msg {
+            messages[i + 1].content.extend(synthetic);
+        } else {
+            messages.insert(i + 1, Message::user_blocks(synthetic));
         }
         i += 1;
     }
