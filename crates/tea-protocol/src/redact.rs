@@ -25,6 +25,19 @@ fn redact_pem(input: &str) -> String {
     while let Some(begin) = rest.find("-----BEGIN ") {
         let after_begin = &rest[begin..];
         let Some(line_end_rel) = after_begin.find('\n') else {
+            // No newline anywhere after the BEGIN marker. A single-line
+            // `-----BEGIN ... PRIVATE KEY----- <body>` blob still carries a
+            // private key: redact everything after the header instead of
+            // copying it verbatim.
+            if let Some(close_rel) = after_begin[5..].find("-----").map(|i| i + 5) {
+                let header = &after_begin[..close_rel + 5];
+                if header.contains("PRIVATE KEY") {
+                    out.push_str(&rest[..begin]);
+                    out.push_str(header);
+                    out.push_str(REDACTED);
+                    return out;
+                }
+            }
             out.push_str(rest);
             return out;
         };
@@ -483,6 +496,18 @@ mod tests {
         assert!(out.contains("key openai") && out.contains(" end;"), "{out}");
         // Short/non-secret words are untouched.
         assert_eq!(redact_secrets("task-management and disk-usage"), "task-management and disk-usage");
+    }
+
+    #[test]
+    fn redacts_single_line_pem_blob_without_newline() {
+        let blob = "-----BEGIN PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let out = redact_secrets(&format!("leaked: {blob}"));
+        assert!(out.contains("-----BEGIN PRIVATE KEY-----"), "{out}");
+        assert!(out.contains(REDACTED), "{out}");
+        assert!(!out.contains("MIIEvQIBADAN"), "single-line PEM body must not survive redaction: {out}");
+        // A non-private certificate line without a newline is left as-is.
+        let cert = "-----BEGIN CERTIFICATE----- MIIB";
+        assert_eq!(redact_secrets(cert), cert);
     }
 
     #[test]
