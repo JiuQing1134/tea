@@ -10,25 +10,262 @@ const MAX_WALK_FILES: usize = 20_000;
 
 pub struct GrepTool;
 
-/// How a grep query is matched against each line.
+/// ASCII lowercase mapping used by the allocation-free case-insensitive
+/// literal fast path (identical to `char::to_ascii_lowercase` per byte).
+static ASCII_LOWER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = if i >= b'A' as usize && i <= b'Z' as usize { (i + 32) as u8 } else { i as u8 };
+        i += 1;
+    }
+    t
+};
+
+/// How a grep query is matched against lines.
 enum Matcher {
-    /// Literal substring. Case-insensitive mode lowercases both sides.
+    /// Literal substring. Case-insensitive mode compares Unicode-lowercased
+    /// text (with an ASCII fast path that is byte-identical for ASCII).
     Literal { needle: String, case_sensitive: bool },
     /// Regular expression in Rust `regex` syntax (linear-time engine).
     Regex(regex::Regex),
 }
 
-impl Matcher {
-    fn is_match(&self, line: &str) -> bool {
-        match self {
-            Matcher::Literal { needle, case_sensitive } => {
-                if *case_sensitive {
-                    line.contains(needle)
-                } else {
-                    line.to_lowercase().contains(needle)
+/// Allocation-free ASCII case-insensitive substring test. `needle` must
+/// already be ASCII-lowercase (as produced by `str::to_lowercase` on an ASCII
+/// query); for ASCII text this is identical to
+/// `haystack.to_lowercase().contains(&needle)`.
+fn ascii_ci_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if n > haystack.len() {
+        return false;
+    }
+    let first = needle[0];
+    let rest = &needle[1..];
+    let last = haystack.len() - n;
+    let mut i = 0usize;
+    while i <= last {
+        if ASCII_LOWER[haystack[i] as usize] == first && haystack[i + 1..i + n].iter().zip(rest).all(|(&b, &nb)| ASCII_LOWER[b as usize] == nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Approximate rarity score for a byte, used to anchor the case-insensitive
+/// search on the rarest byte of the needle.
+fn byte_rarity(b: u8) -> u8 {
+    if !b.is_ascii_alphanumeric() {
+        0
+    } else if b.is_ascii_digit() {
+        1
+    } else {
+        let l = b.to_ascii_lowercase();
+        let rank = b"etaoinshrdlucmfwypvbgkjqxz".iter().position(|&c| c == l).unwrap_or(12) as u8;
+        2 + rank
+    }
+}
+
+/// Allocation-free ASCII case-insensitive substring search (needle must be
+/// ASCII-lowercase). Anchors on the rarest needle byte and scans the haystack
+/// 16 bytes at a time with SSE2 on x86_64, verifying each candidate in full.
+fn find_ascii_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let m = needle.len();
+    if m == 0 {
+        return Some(from);
+    }
+    let n = hay.len();
+    if from + m > n {
+        return None;
+    }
+    let mut anchor = 0usize;
+    let mut best = 255u8;
+    for (i, &b) in needle.iter().enumerate() {
+        let r = byte_rarity(b);
+        if r < best {
+            best = r;
+            anchor = i;
+        }
+    }
+    let ab = needle[anchor];
+    let ab_up = if ab.is_ascii_lowercase() { ab - 32 } else { ab };
+    let mut i = from + anchor;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of the x86_64 baseline target; loads stay within hay.
+        unsafe {
+            use core::arch::x86_64::*;
+            let lo = _mm_set1_epi8(ab as i8);
+            let up = _mm_set1_epi8(ab_up as i8);
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(hay.as_ptr().add(i) as *const __m128i);
+                let eq = if ab == ab_up { _mm_cmpeq_epi8(v, lo) } else { _mm_or_si128(_mm_cmpeq_epi8(v, lo), _mm_cmpeq_epi8(v, up)) };
+                let mut bits = _mm_movemask_epi8(eq) as u32;
+                while bits != 0 {
+                    let q = i + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let start = q - anchor;
+                    if candidate_ascii_ci(hay, needle, start) {
+                        return Some(start);
+                    }
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < n {
+        let b = hay[i];
+        if (b == ab || b == ab_up) && candidate_ascii_ci(hay, needle, i - anchor) {
+            return Some(i - anchor);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn candidate_ascii_ci(hay: &[u8], needle: &[u8], start: usize) -> bool {
+    let m = needle.len();
+    if start + m > hay.len() {
+        return false;
+    }
+    let mut j = 0usize;
+    while j < m {
+        if ASCII_LOWER[hay[start + j] as usize] != needle[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Count `\n` bytes in `bytes` (used for line numbers between matches):
+/// SSE2 on x86_64, otherwise a byte loop.
+#[inline]
+fn count_newlines(bytes: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of the x86_64 baseline target.
+        unsafe {
+            use core::arch::x86_64::*;
+            let nl = _mm_set1_epi8(b'\n' as i8);
+            let n = bytes.len();
+            let mut i = 0usize;
+            let mut count = 0usize;
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(bytes.as_ptr().add(i) as *const __m128i);
+                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(v, nl)) as u32;
+                count += m.count_ones() as usize;
+                i += 16;
+            }
+            while i < n {
+                count += (bytes[i] == b'\n') as usize;
+                i += 1;
+            }
+            return count;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        bytes.iter().filter(|&&b| b == b'\n').count()
+    }
+}
+
+/// Line text for the byte range `line_start..line_end`, stripping the `\r` of
+/// a CRLF terminator exactly like `str::lines()` (a `\r` at EOF is kept).
+fn line_text(content: &str, line_start: usize, nl: Option<usize>) -> &str {
+    match nl {
+        Some(nl) => {
+            let line = &content[line_start..nl];
+            line.strip_suffix('\r').unwrap_or(line)
+        }
+        None => &content[line_start..],
+    }
+}
+
+/// Visit each matching line in `content` (0-based index, line text without the
+/// line terminator). Stops and returns `true` as soon as `on_match` returns
+/// `false`; returns `false` when the whole content was scanned.
+fn scan_lines<F: FnMut(usize, &str) -> bool>(content: &str, matcher: &Matcher, mut on_match: F) -> bool {
+    if content.is_empty() {
+        // `str::lines()` yields nothing for empty input (not even one empty line).
+        return false;
+    }
+    match matcher {
+        Matcher::Regex(re) => {
+            for (i, line) in content.lines().enumerate() {
+                if re.is_match(line) && !on_match(i, line) {
+                    return true;
                 }
             }
-            Matcher::Regex(re) => re.is_match(line),
+            false
+        }
+        Matcher::Literal { needle, case_sensitive } => {
+            // A needle containing a line terminator can never match a single
+            // line (or must respect CRLF stripping): use the per-line path.
+            if needle.contains(['\n', '\r']) {
+                for (i, line) in content.lines().enumerate() {
+                    let hit = if *case_sensitive { line.contains(needle.as_str()) } else { line.to_lowercase().contains(needle.as_str()) };
+                    if hit && !on_match(i, line) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let content_ascii = content.is_ascii();
+            let needle_ascii = needle.is_ascii();
+            if *case_sensitive || (content_ascii && needle_ascii) {
+                // Whole-file, single-pass search. A needle without line
+                // terminators cannot cross a line boundary; ASCII lowering is
+                // offset-preserving and matches `str::to_lowercase` for ASCII.
+                let len = content.len();
+                let mut search_from = 0usize;
+                let mut counted_to = 0usize;
+                let mut line_idx = 0usize;
+                loop {
+                    let found = if *case_sensitive {
+                        content[search_from..].find(needle.as_str()).map(|rel| search_from + rel)
+                    } else {
+                        find_ascii_ci(content.as_bytes(), needle.as_bytes(), search_from)
+                    };
+                    let Some(pos) = found else { return false };
+                    line_idx += count_newlines(&content.as_bytes()[counted_to..pos]);
+                    counted_to = pos;
+                    let line_start = content[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    let nl = content[pos..].find('\n').map(|i| pos + i);
+                    let line = line_text(content, line_start, nl);
+                    if !on_match(line_idx, line) {
+                        return true;
+                    }
+                    match nl {
+                        Some(nl) => {
+                            search_from = nl + 1;
+                            if search_from >= len {
+                                return false;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+            }
+            if content_ascii && !needle_ascii {
+                // ASCII text can never contain a non-ASCII lowered needle.
+                return false;
+            }
+            // Non-ASCII content: ASCII lines use the allocation-free compare;
+            // lines with non-ASCII characters use full Unicode `to_lowercase`
+            // so exotic case mappings stay identical.
+            for (i, line) in content.lines().enumerate() {
+                let hit = if line.is_ascii() { ascii_ci_contains(line.as_bytes(), needle.as_bytes()) } else { line.to_lowercase().contains(needle.as_str()) };
+                if hit && !on_match(i, line) {
+                    return true;
+                }
+            }
+            false
         }
     }
 }
@@ -86,15 +323,17 @@ impl GrepTool {
                 continue; // binary or non-UTF8
             };
             let rel = relative_display(display_root, &f);
-            for (i, line) in content.lines().enumerate() {
-                if matcher.is_match(line) {
-                    if matches.len() >= max_matches {
-                        hit_cap = true;
-                        break 'files;
-                    }
-                    let snippet: String = line.chars().take(MAX_LINE_CHARS).collect();
-                    matches.push(format!("{rel}:{}: {snippet}", i + 1));
+            let stopped = scan_lines(&content, &matcher, |i, line| {
+                if matches.len() >= max_matches {
+                    hit_cap = true;
+                    return false;
                 }
+                let snippet: String = line.chars().take(MAX_LINE_CHARS).collect();
+                matches.push(format!("{rel}:{}: {snippet}", i + 1));
+                true
+            });
+            if stopped {
+                break 'files;
             }
         }
         let mut out = if matches.is_empty() { format!("no matches for `{query}` under {base}") } else { matches.join("\n") };
@@ -260,6 +499,178 @@ mod tests {
         assert_eq!(capped.status, tea_protocol::ToolStatus::Ok, "{}", capped.preview);
         assert!(capped.truncated, "walk truncation must set ToolResult.truncated: {}", capped.preview);
         assert!(capped.preview.contains("walk truncated at 2 files"), "{}", capped.preview);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "perf bench: run explicitly"]
+    fn perf_bench_grep_case_insensitive_2mb() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("tea_grep_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::with_capacity(2 * 1024 * 1024 + 4096);
+        let mut lines = 0usize;
+        while lines < 50_000 {
+            if lines % 1000 == 0 {
+                text.push_str(&format!("fn f_{lines:05}() {{ let x = NEEDLE_VALUE; }}\n"));
+            } else {
+                text.push_str(&format!("fn f_{lines:05}(c: &Ctx) -> Res {{ compute(c) }}\n"));
+            }
+            lines += 1;
+        }
+        std::fs::write(dir.join("big.rs"), &text).unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        for (label, query, expect_matches) in [("no-match", "zzneedle_absent_zz", 0usize), ("50-matches", "needle_value", 50usize)] {
+            let call = ToolCall { id: "g1".into(), name: "grep".into(), arguments: json!({"query": query, "case_sensitive": false, "max_matches": 1000}) };
+            let first = GrepTool.run(&call, &ctx, 20_000);
+            assert_eq!(first.status, tea_protocol::ToolStatus::Ok, "{}", first.preview);
+            let found = if first.preview.starts_with("no matches") { 0 } else { first.preview.lines().count() };
+            assert_eq!(found, expect_matches, "unexpected match count for {label}");
+            let mut samples: Vec<std::time::Duration> = Vec::new();
+            for _ in 0..7 {
+                let t = Instant::now();
+                let r = GrepTool.run(black_box(&call), &ctx, 20_000);
+                samples.push(t.elapsed());
+                black_box(r.preview.len());
+            }
+            samples.sort();
+            let median = samples[samples.len() / 2];
+            println!("grep ci {label}: file_bytes={} lines={} median={:.3} ms n={}", text.len(), lines, median.as_secs_f64() * 1e3, samples.len());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Pre-optimization per-line matcher used as the differential oracle.
+    fn reference_grep_lines(content: &str, query: &str, case_sensitive: bool) -> Vec<(usize, String)> {
+        let needle = if case_sensitive { query.to_string() } else { query.to_lowercase() };
+        let mut out = Vec::new();
+        for (i, line) in content.lines().enumerate() {
+            let hit = if case_sensitive { line.contains(query) } else { line.to_lowercase().contains(&needle) };
+            if hit {
+                out.push((i, line.to_string()));
+            }
+        }
+        out
+    }
+
+    fn scan_collect(content: &str, matcher: &Matcher) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        scan_lines(content, matcher, |i, line| {
+            out.push((i, line.to_string()));
+            true
+        });
+        out
+    }
+
+    #[test]
+    fn fast_literal_scan_matches_reference_on_corpus_and_generated_inputs() {
+        let contents = [
+            "fn Needle() {}\nlet x = 1;\nneedle again\n",
+            "a\r\nb\r\nNEEDLE\r\n",
+            "trail\r",
+            "no newline needle",
+            "line1\n\n\nneedle\n",
+            "",
+            "\n",
+            "\r\n",
+            "mixed é Needle 中\nKELVIN K\nİstanbul\nＡＢＣ needle\n",
+            "needle\rCR inside\r\nnext",
+            "a\rb\nneedle\r\n",
+        ];
+        let queries = ["needle", "Needle", "NEEDLE", "zzz", "é", "İ", "k", "K", "Ａ", "abc", "line", "\n", "needle\r", "\r", "中", "a", " ", ""];
+        for content in contents {
+            for q in queries {
+                for cs in [true, false] {
+                    let needle = if cs { q.to_string() } else { q.to_lowercase() };
+                    let matcher = Matcher::Literal { needle, case_sensitive: cs };
+                    let want = reference_grep_lines(content, q, cs);
+                    let got = scan_collect(content, &matcher);
+                    assert_eq!(got, want, "content={content:?} query={q:?} cs={cs}");
+                }
+            }
+        }
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+        let mut rng = Rng(0x6EED_1234_ABCD_0001);
+        let content_frags = ["a", "b", "Needle", "needle", "NEEDLE", "é", "É", "İ", "i", "K", "Ａ", "中", "\r\n", "\n", "\r", " ", ".", "0", "_"];
+        let query_frags = ["a", "b", "needle", "Needle", "é", "İ", "k", "Ａ", "中", "\n", "\r", " ", ".", "_", "0"];
+        for case in 0..3000 {
+            let mut content = String::new();
+            for _ in 0..(1 + rng.below(12)) {
+                content.push_str(content_frags[rng.below(content_frags.len())]);
+            }
+            let mut query = String::new();
+            for _ in 0..(1 + rng.below(3)) {
+                query.push_str(query_frags[rng.below(query_frags.len())]);
+            }
+            for cs in [true, false] {
+                let needle = if cs { query.clone() } else { query.to_lowercase() };
+                let matcher = Matcher::Literal { needle, case_sensitive: cs };
+                let got = scan_collect(&content, &matcher);
+                let want = reference_grep_lines(&content, &query, cs);
+                assert_eq!(got, want, "generated case {case}: content={content:?} query={query:?} cs={cs}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_lines_stops_at_limit_and_reports_more() {
+        let content = "needle 1\nmiss\nneedle 2\nneedle 3\n";
+        let matcher = Matcher::Literal { needle: "needle".into(), case_sensitive: true };
+        let mut seen = Vec::new();
+        let stopped = scan_lines(&content, &matcher, |i, l| {
+            if seen.len() >= 2 {
+                return false;
+            }
+            seen.push((i, l.to_string()));
+            true
+        });
+        assert!(stopped, "a further match beyond the limit must stop the scan");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, 0);
+        assert_eq!(seen[1].0, 2);
+        // Exactly the limit with no further match: scan completes normally.
+        let exact = "needle 1\nneedle 2\n";
+        let mut seen2 = Vec::new();
+        let stopped2 = scan_lines(&exact, &matcher, |i, l| {
+            if seen2.len() >= 2 {
+                return false;
+            }
+            seen2.push((i, l.to_string()));
+            true
+        });
+        assert!(!stopped2, "no match beyond the limit means not truncated");
+        assert_eq!(seen2.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn grep_cap_is_not_truncated_at_exact_match_count() {
+        let dir = std::env::temp_dir().join(format!("tea_grep_cap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "needle one\nmiss\nneedle two\nneedle three\n").unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let exact = ToolCall { id: "g1".into(), name: "grep".into(), arguments: json!({"query": "needle", "max_matches": 3}) };
+        let r = GrepTool.execute(&exact, &ctx).await;
+        assert_eq!(r.preview.lines().count(), 3, "{}", r.preview);
+        assert!(!r.truncated, "exactly max_matches matches is not truncated: {}", r.preview);
+        let capped = ToolCall { id: "g2".into(), name: "grep".into(), arguments: json!({"query": "needle", "max_matches": 2}) };
+        let r = GrepTool.execute(&capped, &ctx).await;
+        assert!(r.truncated, "{}", r.preview);
+        assert!(r.preview.contains("stopped at 2 matches"), "{}", r.preview);
+        assert!(r.preview.contains("a.txt:1: needle one") && r.preview.contains("a.txt:3: needle two"), "{}", r.preview);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
