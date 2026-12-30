@@ -5421,4 +5421,88 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "a");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// INV-B-40: tar extraction never writes outside `dest`: traversal,
+    /// absolute, drive-prefixed entries are skipped and symlink/hardlink/special
+    /// typeflags are never materialised, for arbitrary entry names.
+    mod inv_b40_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 24, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_files(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b40_tar_entries_never_escape_dest(
+                comps in prop::collection::vec(
+                    prop_oneof![Just("a"), Just("b"), Just("sub"), Just(".."), Just("."), Just(""), Just("C:"), Just("/etc")],
+                    1..5,
+                ),
+                typeflag in prop_oneof![Just(b'0'), Just(b'5'), Just(b'2'), Just(b'1')],
+                data in prop::collection::vec(any::<u8>(), 0..16),
+            ) {
+                use std::io::Write;
+                let rel = comps.join("/");
+                let name = format!("repo-main/{rel}");
+                let mut tar = Vec::new();
+                tar.extend(tar_entry(&name, typeflag, &data));
+                tar.extend(vec![0u8; 1024]);
+                let mut gz = Vec::new();
+                {
+                    let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+                    enc.write_all(&tar).unwrap();
+                    enc.finish().unwrap();
+                }
+                let base = tmp("tar_prop_dest");
+                let dest = base.join("dest");
+                let res = extract_tar_gz(&gz, &dest);
+                prop_assert!(res.is_ok(), "extraction must not fail: {:?}", res);
+                let n = res.unwrap();
+                // Nothing outside `dest` was created inside `base`.
+                let mut base_entries: Vec<String> = std::fs::read_dir(&base).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+                base_entries.sort();
+                prop_assert_eq!(base_entries, vec!["dest".to_string()], "extraction escaped dest");
+
+                // Expected safe target: strip top component, trim ./ and trailing /,
+                // keep only Normal-component paths of regular files.
+                let mut expected: Vec<PathBuf> = Vec::new();
+                if let Some((_, r)) = name.split_once('/') {
+                    let clean = r.trim_start_matches("./").trim_end_matches('/');
+                    let p = Path::new(clean);
+                    let safe = !clean.is_empty() && !p.is_absolute() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                    if safe && typeflag == b'0' {
+                        expected.push(dest.join(p));
+                    }
+                }
+                let mut found = Vec::new();
+                walk_files(&dest, &mut found);
+                found.sort();
+                expected.sort();
+                prop_assert_eq!(&found, &expected);
+                prop_assert_eq!(n, expected.len());
+                // Every extracted file has only Normal components relative to dest.
+                for f in &found {
+                    let r = f.strip_prefix(&dest).unwrap();
+                    prop_assert!(r.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+                }
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        }
+    }
 }

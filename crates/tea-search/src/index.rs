@@ -901,4 +901,129 @@ mod tests {
         }
         out
     }
+
+    /// INV-B-36: incremental sync keeps `cursor` monotonic and pinned to the
+    /// last complete newline, is idempotent, and ends in the same state as a
+    /// fresh index (docs count and search hits == scan fallback).
+    mod inv_b36_sync_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 12, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b36_sync_cursor_monotonic_idempotent_and_fresh_equal(
+                event_kinds in prop::collection::vec(any::<u8>(), 1..10),
+                cut in prop::collection::vec(any::<u8>(), 1..5),
+            ) {
+                let root = tmp("inv_b36_sync");
+                let events_dir = root.join("sessions");
+                let index_dir = root.join("index");
+                let session_dir = events_dir.join("ses_p");
+                std::fs::create_dir_all(&session_dir).unwrap();
+                let events_path = session_dir.join("events.jsonl");
+                std::fs::write(&events_path, b"").unwrap();
+                let src = SessionSource { session_id: "ses_p".to_string(), events_path: events_path.clone() };
+                let idx = SessionSearch::open(&index_dir).unwrap();
+
+                let all_lines: Vec<String> = event_kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| match k % 3 {
+                        0 => ev_line("ses_p", i as u64 + 1, "message/user", json!({"content": format!("needle alpha {i}")})),
+                        1 => ev_line("ses_p", i as u64 + 1, "message/assistant", json!({"blocks": [{"type": "text", "text": format!("needle beta {i}")}]})),
+                        _ => ev_line("ses_p", i as u64 + 1, "tool/result", json!({"content": format!("other {i}")})),
+                    })
+                    .collect();
+
+                let mut last_cursor = 0u64;
+                let mut next_line = 0usize;
+                let mut expected_cursor = 0u64;
+                for step in 0..=cut.len() {
+                    let take = cut.get(step).map(|c| (*c as usize) % 3).unwrap_or(0);
+                    let end = (next_line + take).min(all_lines.len());
+                    if end > next_line {
+                        let mut add = String::new();
+                        for line in &all_lines[next_line..end] {
+                            add.push_str(line);
+                            add.push('\n');
+                        }
+                        expected_cursor += add.len() as u64;
+                        let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
+                        f.write_all(add.as_bytes()).unwrap();
+                        drop(f);
+                        next_line = end;
+                    }
+                    // On odd steps append a torn (half-written, no newline) copy
+                    // of the next event line, then truncate it after syncing.
+                    let torn_len: u64 = if step % 2 == 1 && next_line < all_lines.len() {
+                        let half: String = all_lines[next_line].chars().take(all_lines[next_line].chars().count() / 2).collect();
+                        let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
+                        f.write_all(half.as_bytes()).unwrap();
+                        half.len() as u64
+                    } else {
+                        0
+                    };
+                    idx.sync(std::slice::from_ref(&src)).unwrap();
+                    let m = load_manifest(&index_dir);
+                    let e = m.sessions.get("ses_p").expect("manifest entry present");
+                    prop_assert!(e.cursor >= last_cursor, "cursor must be monotonic");
+                    prop_assert_eq!(e.cursor, expected_cursor, "cursor stops at the last complete newline");
+                    last_cursor = e.cursor;
+
+                    // Idempotent: an immediate second sync changes nothing.
+                    let stats2 = idx.sync(std::slice::from_ref(&src)).unwrap();
+                    prop_assert_eq!(stats2.sessions_updated, 0, "idempotent sync must not update");
+                    prop_assert_eq!(stats2.sessions_rebuilt, 0, "idempotent sync must not rebuild");
+                    prop_assert_eq!(stats2.sessions_removed, 0);
+                    prop_assert_eq!(stats2.bytes_written, 0, "idempotent sync writes nothing");
+
+                    if torn_len > 0 {
+                        let f = OpenOptions::new().write(true).open(&events_path).unwrap();
+                        f.set_len(expected_cursor).unwrap();
+                    }
+                }
+                if next_line < all_lines.len() {
+                    let mut add = String::new();
+                    for line in &all_lines[next_line..] {
+                        add.push_str(line);
+                        add.push('\n');
+                    }
+                    expected_cursor += add.len() as u64;
+                    let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
+                    f.write_all(add.as_bytes()).unwrap();
+                    drop(f);
+                    idx.sync(std::slice::from_ref(&src)).unwrap();
+                }
+                // Fresh index from the same final log must agree.
+                let fresh = SessionSearch::open(&root.join("index_fresh")).unwrap();
+                let fresh_stats = fresh.sync(std::slice::from_ref(&src)).unwrap();
+                let m_inc = load_manifest(&index_dir);
+                let inc_entry = m_inc.sessions.get("ses_p").unwrap();
+                prop_assert_eq!(inc_entry.cursor, expected_cursor);
+                prop_assert_eq!(inc_entry.docs, fresh_stats.docs_total);
+                let req = SearchRequest::new("needle");
+                let inc_hits = first_hits(&idx.search_blocking(&req, std::slice::from_ref(&src)).unwrap());
+                let fresh_hits = first_hits(&fresh.search_blocking(&req, std::slice::from_ref(&src)).unwrap());
+                prop_assert_eq!(inc_hits.len(), fresh_hits.len());
+                if let (Some(a), Some(b)) = (inc_hits.first(), fresh_hits.first()) {
+                    prop_assert_eq!(a.match_count, b.match_count);
+                }
+                // Indexed search agrees with the pure scan path.
+                let mut scan_frames = Vec::new();
+                crate::scan_search(std::slice::from_ref(&src), &req, &mut |f| scan_frames.push(f)).unwrap();
+                let scan_hits = first_hits(&scan_frames);
+                prop_assert_eq!(inc_hits.len(), scan_hits.len());
+                if let (Some(a), Some(b)) = (inc_hits.first(), scan_hits.first()) {
+                    prop_assert_eq!(a.match_count, b.match_count);
+                }
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+    }
 }

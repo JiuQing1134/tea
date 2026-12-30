@@ -422,4 +422,75 @@ mod tests {
         let o3 = find_occurrences(&hay, &"gamma".chars().collect::<Vec<_>>());
         assert_eq!(min_cover_span(&[o3]), 5);
     }
+
+    /// INV-B-35: snippets and spans use char offsets into the document text
+    /// (never byte or UTF-16 offsets), stay within the snippet bounds, and
+    /// survive Unicode lowercase expansions (`İ`) without mis-aligned spans.
+    mod inv_b35_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        fn doc_text() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![
+                    Just('a'), Just('b'), Just('A'), Just('B'), Just(' '), Just('\n'),
+                    Just('.'), Just('İ'), Just('中'), Just('😀'),
+                ],
+                0..160,
+            )
+            .prop_map(|v| v.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b35_snippet_and_spans_are_char_bounded(text in doc_text(), token in prop_oneof![Just("a"), Just("ab"), Just("b"), Just("i"), Just("中"), Just("😀"), Just("a b"), Just("A")]) {
+                let tokens: Vec<String> = token.split_whitespace().map(|s| s.to_lowercase()).collect();
+                let res = score_and_snippet(&text, &tokens, Field::User, None, 0);
+                let lowered = text.to_lowercase();
+                let all_present = tokens.iter().all(|t| lowered.contains(t.as_str()));
+                prop_assert_eq!(res.is_some(), all_present, "text={:?} token={:?}", text, token);
+                if let Some(m) = res {
+                    let snippet_chars: Vec<char> = m.snippet.chars().collect();
+                    prop_assert!(snippet_chars.len() <= SNIPPET_MAX_CHARS, "snippet too long: {}", snippet_chars.len());
+                    // Reconstruct the snippet body from the document using char offsets.
+                    let prefix = usize::from(snippet_chars.first() == Some(&'…'));
+                    let suffix = usize::from(snippet_chars.len() > prefix && snippet_chars.last() == Some(&'…'));
+                    let body: String = snippet_chars[prefix..snippet_chars.len() - suffix].iter().collect();
+                    let orig: Vec<char> = text.chars().collect();
+                    let start = m.snippet_start as usize;
+                    let end = start + body.chars().count();
+                    prop_assert!(end <= orig.len());
+                    let slice: String = orig[start..end].iter().collect();
+                    prop_assert_eq!(&body, &slice, "snippet must be the document slice at snippet_start");
+                    // Spans are sorted, deduped, non-empty and inside the snippet body.
+                    let mut prev_start = 0u32;
+                    for (i, sp) in m.spans.iter().enumerate() {
+                        prop_assert!(sp.start < sp.end, "empty span {:?}", sp);
+                        prop_assert!(sp.end as usize <= snippet_chars.len() - suffix, "span past snippet body: {:?}", sp);
+                        prop_assert!(sp.start as usize >= prefix, "span before snippet body: {:?}", sp);
+                        if i > 0 {
+                            prop_assert!(m.spans[i - 1].start <= sp.start, "spans must be sorted");
+                        }
+                        prev_start = sp.start;
+                        // The spanned text lowercases to a prefix of some token
+                        // (or equals it; `İ` lowercases to `i` + combining dot).
+                        let seg: String = snippet_chars[sp.start as usize..sp.end as usize].iter().collect();
+                        let seg_lower = seg.to_lowercase();
+                        prop_assert!(
+                            tokens.iter().any(|t| seg_lower == *t || seg_lower.starts_with(t.as_str()) || t.starts_with(&seg_lower)),
+                            "span {:?} text {:?} does not match tokens {:?}", sp, seg, tokens
+                        );
+                    }
+                    let _ = prev_start;
+                    prop_assert!(m.score.is_finite());
+                }
+            }
+        }
+    }
 }
