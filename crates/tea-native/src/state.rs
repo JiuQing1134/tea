@@ -44,6 +44,16 @@ pub struct StreamBuf {
     pub reasoning: String,
 }
 
+/// Cached character count for a streamed buffer. Validated against the current
+/// byte lengths before use, so buffers replaced or cleared directly by other
+/// code are reconciled on the next delta.
+#[derive(Clone, Copy, Debug, Default)]
+struct StreamCount {
+    chars: usize,
+    text_len: usize,
+    reasoning_len: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoticeLevel {
     Info,
@@ -509,6 +519,10 @@ pub struct ChatState {
     /// `get_events` + `before_seq`). Drives the "older events omitted" strip.
     pub has_older: bool,
     pub stream: HashMap<String, StreamBuf>,
+    /// O(1) character counters for `stream` and `orch.streams` (incremental
+    /// deltas must not re-scan the whole accumulated stream per chunk).
+    stream_counts: HashMap<String, StreamCount>,
+    task_stream_counts: HashMap<String, StreamCount>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub approval_history: Vec<Value>,
     /// Pending `ask_user_question` requests (drawn as a question card).
@@ -567,6 +581,8 @@ impl ChatState {
             turn_seq: 0,
             has_older: false,
             stream: HashMap::new(),
+            stream_counts: HashMap::new(),
+            task_stream_counts: HashMap::new(),
             pending_approvals: Vec::new(),
             approval_history: Vec::new(),
             pending_questions: Vec::new(),
@@ -674,6 +690,7 @@ impl ChatState {
         self.connection = Connection::Exited;
         self.busy = false;
         self.stream.clear();
+        self.stream_counts.clear();
         self.pending_approvals.clear();
         self.pending_questions.clear();
         self.pending_consents.clear();
@@ -771,19 +788,52 @@ impl ChatState {
         match rtype {
             "stream_delta" => {
                 let Some(delta) = obj.get("delta").and_then(|v| v.as_str()) else { return };
-                let item_id = obj.get("item_id").and_then(|v| v.as_str()).unwrap_or("stream").to_string();
+                let item_id = obj.get("item_id").and_then(|v| v.as_str()).unwrap_or("stream");
                 let reasoning = obj.get("kind").and_then(|v| v.as_str()) == Some("reasoning");
-                let entry = self.stream.entry(item_id).or_default();
-                let used = entry.text.chars().count() + entry.reasoning.chars().count();
+                if !self.stream.contains_key(item_id) {
+                    self.stream.insert(item_id.to_string(), StreamBuf::default());
+                }
+                let entry = self.stream.get_mut(item_id).expect("stream entry present");
+                // Cached per-stream char count, reconciled when the buffer was
+                // replaced/cleared outside this loop (byte lengths differ).
+                let mut used = match self.stream_counts.get(item_id) {
+                    Some(c) if c.text_len == entry.text.len() && c.reasoning_len == entry.reasoning.len() => c.chars,
+                    _ => entry.text.chars().count() + entry.reasoning.chars().count(),
+                };
                 if used >= MAX_STREAM_CHARS {
                     return;
                 }
                 let room = MAX_STREAM_CHARS - used;
-                let chunk: String = delta.chars().take(room).collect();
-                if reasoning {
-                    entry.reasoning.push_str(&chunk);
+                let delta_chars = delta.chars().count();
+                if delta_chars <= room {
+                    // Common case: the whole chunk fits; no per-delta allocation.
+                    if reasoning {
+                        entry.reasoning.push_str(delta);
+                    } else {
+                        entry.text.push_str(delta);
+                    }
+                    used += delta_chars;
                 } else {
-                    entry.text.push_str(&chunk);
+                    let chunk: String = delta.chars().take(room).collect();
+                    let added = chunk.chars().count();
+                    if reasoning {
+                        entry.reasoning.push_str(&chunk);
+                    } else {
+                        entry.text.push_str(&chunk);
+                    }
+                    used += added;
+                }
+                let text_len = entry.text.len();
+                let reasoning_len = entry.reasoning.len();
+                match self.stream_counts.get_mut(item_id) {
+                    Some(c) => {
+                        c.chars = used;
+                        c.text_len = text_len;
+                        c.reasoning_len = reasoning_len;
+                    }
+                    None => {
+                        self.stream_counts.insert(item_id.to_string(), StreamCount { chars: used, text_len, reasoning_len });
+                    }
                 }
             }
             "approval_request" => {
@@ -808,14 +858,45 @@ impl ChatState {
             "task_update" => {
                 if let Some(task) = obj.get("task") {
                     upsert_task(&mut self.orch, task);
+                    if let Some(id) = task.get("id").and_then(|v| v.as_str()) {
+                        if !self.orch.streams.contains_key(id) {
+                            self.task_stream_counts.remove(id);
+                        }
+                    }
                 }
             }
             "task_delta" => {
                 if let (Some(delta), Some(tid)) = (obj.get("delta").and_then(|v| v.as_str()), obj.get("task_id").and_then(|v| v.as_str())) {
-                    let entry = self.orch.streams.entry(tid.to_string()).or_default();
-                    let room = MAX_TASK_STREAM_CHARS.saturating_sub(entry.chars().count());
-                    let chunk: String = delta.chars().take(room).collect();
-                    entry.push_str(&chunk);
+                    if !self.orch.streams.contains_key(tid) {
+                        self.orch.streams.insert(tid.to_string(), String::new());
+                    }
+                    let entry = self.orch.streams.get_mut(tid).expect("task stream present");
+                    let mut used = match self.task_stream_counts.get(tid) {
+                        Some(c) if c.text_len == entry.len() => c.chars,
+                        _ => entry.chars().count(),
+                    };
+                    let room = MAX_TASK_STREAM_CHARS.saturating_sub(used);
+                    let delta_chars = delta.chars().count();
+                    if delta_chars <= room {
+                        entry.push_str(delta);
+                        used += delta_chars;
+                    } else {
+                        let chunk: String = delta.chars().take(room).collect();
+                        let added = chunk.chars().count();
+                        entry.push_str(&chunk);
+                        used += added;
+                    }
+                    let len = entry.len();
+                    match self.task_stream_counts.get_mut(tid) {
+                        Some(c) => {
+                            c.chars = used;
+                            c.text_len = len;
+                            c.reasoning_len = 0;
+                        }
+                        None => {
+                            self.task_stream_counts.insert(tid.to_string(), StreamCount { chars: used, text_len: len, reasoning_len: 0 });
+                        }
+                    }
                 }
             }
             "event" => {
@@ -905,6 +986,7 @@ impl ChatState {
                 self.outcome = None;
                 self.verify = None;
                 self.stream.clear();
+                self.stream_counts.clear();
                 self.last_item_at = Some(std::time::Instant::now());
                 let images: Vec<UserImage> = d
                     .get("images")
@@ -967,6 +1049,7 @@ impl ChatState {
                     });
                 }
                 self.stream.clear();
+                self.stream_counts.clear();
             }
             "tool/call" => {
                 let call_id = get("call_id");
@@ -1150,6 +1233,7 @@ impl ChatState {
                     s.insert("active_turn".into(), Value::Bool(false));
                 }
                 self.stream.clear();
+                self.stream_counts.clear();
                 self.pending_approvals.clear();
                 self.pending_questions.clear();
                 self.pending_consents.clear();
@@ -1763,5 +1847,47 @@ mod tests {
         // Normal command failures still toast.
         s.apply_record(&json!({"type": "response", "command": "prompt", "success": false, "error": "turn already running"}));
         assert_eq!(s.toasts.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "perf bench: run explicitly"]
+    fn perf_bench_stream_delta_quadratic() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let delta = "0123456789";
+        let rounds = 5usize;
+        // 5000 stream deltas x 10 chars = 50k accumulated chars.
+        let records: Vec<Value> = (0..5000)
+            .map(|i| json!({"type": "stream_delta", "item_id": "a1", "kind": if i % 5 == 4 { "reasoning" } else { "text" }, "delta": delta}))
+            .collect();
+        let mut stream_times: Vec<std::time::Duration> = Vec::new();
+        let mut chars = 0usize;
+        for _ in 0..rounds {
+            let mut s = ChatState::new();
+            let t = Instant::now();
+            for r in &records {
+                s.apply_record(black_box(r));
+            }
+            stream_times.push(t.elapsed());
+            let buf = &s.stream["a1"];
+            chars = buf.text.chars().count() + buf.reasoning.chars().count();
+        }
+        stream_times.sort();
+        println!("stream_delta 5000x10 chars: total_chars={} median={:.3} ms n={}", chars, stream_times[rounds / 2].as_secs_f64() * 1e3, rounds);
+        // 5000 task deltas x 10 chars = 50k accumulated chars (cap 120k).
+        let trecords: Vec<Value> = (0..5000).map(|_| json!({"type": "task_delta", "task_id": "t1", "delta": delta})).collect();
+        let mut task_times: Vec<std::time::Duration> = Vec::new();
+        let mut tchars = 0usize;
+        for _ in 0..rounds {
+            let mut s = ChatState::new();
+            let t = Instant::now();
+            for r in &trecords {
+                s.apply_record(black_box(r));
+            }
+            task_times.push(t.elapsed());
+            tchars = s.orch.streams.get("t1").map(|x| x.chars().count()).unwrap_or(0);
+        }
+        task_times.sort();
+        println!("task_delta 5000x10 chars: total_chars={} median={:.3} ms n={}", tchars, task_times[rounds / 2].as_secs_f64() * 1e3, rounds);
     }
 }
