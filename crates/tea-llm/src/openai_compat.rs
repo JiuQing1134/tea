@@ -19,7 +19,9 @@ pub fn build_request(req: &ModelRequest) -> Value {
 
 /// True when a `Role::User` message produces a `"user"` message on the OpenAI
 /// wire. A user message that carries only tool results serializes as `"tool"`
-/// message(s) and therefore belongs to the current turn, not a new one.
+/// message(s) and therefore belongs to the current turn, not a new one (the
+/// synthetic user message emitted after a tool result that carried images is
+/// part of that same tool-result message, so it does not start a new turn).
 fn emits_wire_user(m: &Message) -> bool {
     if m.role != Role::User {
         return false;
@@ -45,12 +47,36 @@ pub fn build_request_with_caps(req: &ModelRequest, caps: &ModelCaps) -> Value {
             Role::User => {
                 let tool_results: Vec<&Block> = m.content.iter().filter(|b| matches!(b, Block::ToolResult { .. })).collect();
                 if !tool_results.is_empty() {
+                    // Images inside a ToolResult cannot live in the text-only `role:
+                    // "tool"` message. Keep every tool message byte-identical, then
+                    // follow the (contiguous) tool-message run with one user message
+                    // per result that carried images, before any remaining user text.
+                    let mut image_followups: Vec<Value> = Vec::new();
                     for b in tool_results {
                         if let Block::ToolResult { call_id, content, .. } = b {
                             let c = content.iter().filter_map(|x| x.as_text()).collect::<Vec<_>>().join("");
                             messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": c}));
+                            let images: Vec<(&str, &str)> = content
+                                .iter()
+                                .filter_map(|b| match b {
+                                    Block::Image { media_type, data } if !data.is_empty() => Some((media_type.as_str(), data.as_str())),
+                                    _ => None,
+                                })
+                                .collect();
+                            if !images.is_empty() {
+                                let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+                                parts.push(json!({"type": "text", "text": format!("[images attached from tool result {call_id}]")}));
+                                for (media_type, data) in images {
+                                    parts.push(json!({
+                                        "type": "image_url",
+                                        "image_url": {"url": format!("data:{media_type};base64,{data}")}
+                                    }));
+                                }
+                                image_followups.push(json!({"role": "user", "content": parts}));
+                            }
                         }
                     }
+                    messages.extend(image_followups);
                     let rest = m.text();
                     if !rest.trim().is_empty() {
                         messages.push(json!({"role": "user", "content": rest}));
@@ -553,6 +579,97 @@ mod tests {
         let only = body["messages"][3]["content"].as_array().unwrap();
         assert_eq!(only.len(), 1);
         assert_eq!(only[0]["type"], "image_url");
+    }
+
+    #[test]
+    fn tool_result_images_produce_followup_user_message() {
+        let req = ModelRequest {
+            model: "deepseek-chat".into(),
+            messages: vec![
+                Message::system("sys"),
+                Message::user("look at the screen"),
+                Message::assistant(vec![Block::ToolCall { id: "c1".into(), name: "computer".into(), arguments: json!({"action": "screenshot"}) }]),
+                Message::user_blocks(vec![Block::ToolResult {
+                    call_id: "c1".into(),
+                    content: vec![Block::text("screenshot saved"), Block::Image { media_type: "image/png".into(), data: "QUJD".into() }],
+                    is_error: false,
+                }]),
+            ],
+            tools: vec![],
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let body = build_request(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        // system, user, assistant, tool (text-only), follow-up user with the image.
+        assert_eq!(msgs.len(), 5, "{body}");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "c1");
+        assert_eq!(msgs[3]["content"], "screenshot saved");
+        assert_eq!(msgs[4]["role"], "user");
+        let parts = msgs[4]["content"].as_array().expect("follow-up user content parts");
+        assert_eq!(parts.len(), 2, "{:?}", msgs[4]);
+        assert_eq!(parts[0], json!({"type": "text", "text": "[images attached from tool result c1]"}));
+        assert_eq!(parts[1], json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}));
+
+        // Text-only tool results keep the exact same wire shape: no follow-up message.
+        let req_plain = ModelRequest {
+            model: "deepseek-chat".into(),
+            messages: vec![
+                Message::user("hi"),
+                Message::assistant(vec![Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({"path": "a"}) }]),
+                Message::user_blocks(vec![Block::ToolResult { call_id: "c1".into(), content: vec![Block::text("ok")], is_error: false }]),
+            ],
+            tools: vec![],
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let plain = build_request(&req_plain);
+        assert_eq!(plain["messages"].as_array().unwrap().len(), 3, "{plain}");
+        assert_eq!(plain["messages"][2], json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}));
+
+        // Batch of two tool results with images plus trailing user text: all tool
+        // messages stay contiguous, then one image follow-up per result, then text.
+        let req_batch = ModelRequest {
+            model: "deepseek-chat".into(),
+            messages: vec![
+                Message::user("hi"),
+                Message::assistant(vec![
+                    Block::ToolCall { id: "c1".into(), name: "computer".into(), arguments: json!({}) },
+                    Block::ToolCall { id: "c2".into(), name: "computer".into(), arguments: json!({}) },
+                ]),
+                Message::user_blocks(vec![
+                    Block::ToolResult {
+                        call_id: "c1".into(),
+                        content: vec![Block::text("one"), Block::Image { media_type: "image/png".into(), data: "QUJD".into() }],
+                        is_error: false,
+                    },
+                    Block::ToolResult {
+                        call_id: "c2".into(),
+                        content: vec![Block::text("two"), Block::Image { media_type: "image/jpeg".into(), data: "REVG".into() }],
+                        is_error: false,
+                    },
+                    Block::text("extra note"),
+                ]),
+            ],
+            tools: vec![],
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let body = build_request(&req_batch);
+        let msgs = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "tool", "user", "user", "user"], "{body}");
+        assert_eq!(msgs[2]["content"], "one");
+        assert_eq!(msgs[3]["content"], "two");
+        assert_eq!(msgs[4]["content"][0]["text"], "[images attached from tool result c1]");
+        assert_eq!(msgs[4]["content"][1]["image_url"]["url"], "data:image/png;base64,QUJD");
+        assert_eq!(msgs[5]["content"][0]["text"], "[images attached from tool result c2]");
+        assert_eq!(msgs[5]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,REVG");
+        assert_eq!(msgs[6]["content"], "extra note");
     }
 
     #[test]

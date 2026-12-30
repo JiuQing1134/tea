@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod cua;
 pub mod mcp_config;
 
 pub use mcp_config::{
@@ -204,8 +205,12 @@ pub struct McpOAuthEntry {
     pub token_file: Option<String>,
 }
 
-fn default_enabled() -> bool {
+fn default_true() -> bool {
     true
+}
+
+fn default_enabled() -> bool {
+    default_true()
 }
 
 /// One MCP server (`[[servers]]` in `mcp_config.toml`; legacy `[[mcp.servers]]`
@@ -364,7 +369,57 @@ fn overlay_subagent(base: &mut Option<SubagentFileConfig>, top: &Option<Subagent
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Compaction tuning (`[compaction]`). Merged field-by-field from user config
+/// then trusted project config; an unset option keeps the kernel default
+/// (threshold ratio 0.9, headroom 32 768 tokens, summary 2048 tokens). The CLI
+/// clamps values before applying them to `RunConfig`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionSettings {
+    /// Proactive-compaction threshold as a fraction of the context window
+    /// (`RunConfig::compaction_threshold_ratio`; clamped to 0.5..=0.95).
+    #[serde(default)]
+    pub threshold_ratio: Option<f64>,
+    /// Tokens kept free above the compaction threshold
+    /// (`RunConfig::compaction_headroom_tokens`; clamped to 1024..=1 000 000).
+    #[serde(default)]
+    pub headroom_tokens: Option<u64>,
+    /// Maximum output tokens requested from the summarizer LLM during
+    /// compaction (`RunConfig::compaction_summary_max_tokens`; clamped to
+    /// 256..=16 384).
+    #[serde(default)]
+    pub summary_max_tokens: Option<u64>,
+}
+
+/// Team board integration (`[team]`). Both switches default to `true`, which
+/// preserves the historical behavior when no `[team]` section is present.
+///
+/// Merge note: because both fields have serde defaults, a project config that
+/// omits `[team]` (or omits one key) deserializes to the same values as an
+/// explicit `true`. `load_effective_in` therefore inspects the raw project
+/// TOML for keys actually present in `[team]` and only overlays those keys
+/// onto the user layer (see [`TeamKeyPresence`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TeamSettings {
+    /// Publish this session on the shared Team board and receive inbox
+    /// messages (`RunConfig::team_enabled`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Automatically nudge active teammates when they go idle. Parsed and
+    /// merged now for forward compatibility; the current CLI `RunConfig` has
+    /// no field for it yet.
+    #[serde(default = "default_true")]
+    pub auto_nudge: bool,
+}
+
+impl Default for TeamSettings {
+    fn default() -> Self {
+        Self { enabled: true, auto_nudge: true }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
     #[serde(default)]
@@ -419,6 +474,12 @@ pub struct FileConfig {
     /// Subagent tool settings (`[subagent]`).
     #[serde(default)]
     pub subagent: Option<SubagentFileConfig>,
+    /// Compaction tuning (`[compaction]`).
+    #[serde(default)]
+    pub compaction: CompactionSettings,
+    /// Team board integration (`[team]`).
+    #[serde(default)]
+    pub team: TeamSettings,
     /// Lifetime in days for persisted "always allow" grants created from now
     /// on (`None` = never expire). Existing grants keep their `expires_at`.
     #[serde(default)]
@@ -488,8 +549,52 @@ impl EffectiveConfig {
     }
 }
 
+/// Which `[team]` keys a config file explicitly sets.
+///
+/// `TeamSettings` defaults both booleans to `true`, so after deserializing
+/// into `FileConfig` an omitted key is indistinguishable from an explicit
+/// `true`. The overlay probes the raw TOML of the project config to honor
+/// "project layer wins when the key is present" in both directions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TeamKeyPresence {
+    pub enabled: bool,
+    pub auto_nudge: bool,
+}
+
+/// Inspect the raw TOML of a config file for keys explicitly present under
+/// `[team]`. Unreadable/unparsable files report no keys.
+fn team_key_presence(path: &Path) -> TeamKeyPresence {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default)]
+        team: Option<TeamProbe>,
+    }
+    #[derive(Deserialize)]
+    struct TeamProbe {
+        #[serde(default)]
+        enabled: Option<toml::Value>,
+        #[serde(default)]
+        auto_nudge: Option<toml::Value>,
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return TeamKeyPresence::default();
+    };
+    let Ok(probe) = toml::from_str::<Probe>(&text) else {
+        return TeamKeyPresence::default();
+    };
+    match probe.team {
+        Some(t) => TeamKeyPresence { enabled: t.enabled.is_some(), auto_nudge: t.auto_nudge.is_some() },
+        None => TeamKeyPresence::default(),
+    }
+}
+
 /// Overlay `top` (higher precedence) onto `base`; `top`'s trusted list is ignored.
-fn overlay(base: &mut FileConfig, top: &FileConfig) {
+///
+/// Compaction options merge field-by-field (`Some` overrides, `None` keeps
+/// the lower layer). Team booleans override only for keys listed in
+/// `top_team_presence`; a `[team]` section that is absent (or a key omitted)
+/// leaves the user layer untouched.
+fn overlay(base: &mut FileConfig, top: &FileConfig, top_team_presence: TeamKeyPresence) {
     if top.preset.is_some() {
         base.preset = top.preset.clone();
     }
@@ -518,6 +623,21 @@ fn overlay(base: &mut FileConfig, top: &FileConfig) {
         base.verifier_enabled = top.verifier_enabled;
     }
     overlay_subagent(&mut base.subagent, &top.subagent);
+    if top.compaction.threshold_ratio.is_some() {
+        base.compaction.threshold_ratio = top.compaction.threshold_ratio;
+    }
+    if top.compaction.headroom_tokens.is_some() {
+        base.compaction.headroom_tokens = top.compaction.headroom_tokens;
+    }
+    if top.compaction.summary_max_tokens.is_some() {
+        base.compaction.summary_max_tokens = top.compaction.summary_max_tokens;
+    }
+    if top_team_presence.enabled {
+        base.team.enabled = top.team.enabled;
+    }
+    if top_team_presence.auto_nudge {
+        base.team.auto_nudge = top.team.auto_nudge;
+    }
     if top.approval_grant_ttl_days.is_some() {
         base.approval_grant_ttl_days = top.approval_grant_ttl_days;
     }
@@ -1018,12 +1138,14 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
     let mut project_mcp_loaded = false;
     if trusted {
         let mut proj_cfg: Option<FileConfig> = None;
+        let mut proj_team_presence = TeamKeyPresence::default();
         if let Some(path) = &proj_found {
             if let Some(proj) = parse_config_file(path, &mut warnings) {
                 if !proj.trusted_workspaces.is_empty() {
                     warnings.push(format!("ignored trusted_workspaces in project config {}", path.display()));
                 }
                 project_loaded = true;
+                proj_team_presence = team_key_presence(path);
                 proj_cfg = Some(proj);
             }
         }
@@ -1047,12 +1169,12 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
         match proj_cfg {
             Some(mut proj) => {
                 proj.mcp = project_mcp;
-                overlay(&mut merged, &proj);
+                overlay(&mut merged, &proj, proj_team_presence);
             }
             None => {
                 if let Some(mcp) = project_mcp {
                     let proj = FileConfig { mcp: Some(mcp), ..Default::default() };
-                    overlay(&mut merged, &proj);
+                    overlay(&mut merged, &proj, TeamKeyPresence::default());
                 }
             }
         }
@@ -2313,6 +2435,78 @@ mod tests {
         assert!(eff.mcp_servers().is_empty());
         assert!(eff.warnings.iter().any(|w| w.contains("`badhdr`") && w.contains("invalid header entry")), "{:?}", eff.warnings);
         assert!(eff.warnings.iter().all(|w| !w.contains("a\r\nb")), "{:?}", eff.warnings);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compaction_and_team_defaults_roundtrip_and_overlay() {
+        // Missing [compaction]/[team] → documented defaults.
+        let bare: FileConfig = toml::from_str("model = \"m\"\n").unwrap();
+        assert_eq!(bare.compaction, CompactionSettings::default());
+        assert_eq!(bare.compaction.threshold_ratio, None);
+        assert_eq!(bare.compaction.headroom_tokens, None);
+        assert_eq!(bare.compaction.summary_max_tokens, None);
+        assert!(bare.team.enabled);
+        assert!(bare.team.auto_nudge);
+        assert_eq!(bare.team, TeamSettings::default());
+
+        // Explicit values parse; serde roundtrip preserves them.
+        let explicit: FileConfig = toml::from_str(
+            "[compaction]\nthreshold_ratio = 0.75\nheadroom_tokens = 12000\nsummary_max_tokens = 4096\n[team]\nenabled = false\nauto_nudge = false\n",
+        )
+        .unwrap();
+        assert_eq!(explicit.compaction.threshold_ratio, Some(0.75));
+        assert_eq!(explicit.compaction.headroom_tokens, Some(12_000));
+        assert_eq!(explicit.compaction.summary_max_tokens, Some(4096));
+        assert!(!explicit.team.enabled && !explicit.team.auto_nudge);
+        let back: FileConfig = toml::from_str(&toml::to_string_pretty(&explicit).unwrap()).unwrap();
+        assert_eq!(back, explicit);
+
+        // Unknown keys inside the new tables are rejected (same strictness as top-level).
+        assert!(toml::from_str::<FileConfig>("[compaction]\nratio = 0.5\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[team]\nauto = true\n").is_err());
+
+        // Layer merge: user config then trusted project config.
+        let root = tmp("compaction_team_overlay");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            user_config_path(&cfg_dir),
+            "[compaction]\nthreshold_ratio = 0.8\nheadroom_tokens = 4096\n[team]\nenabled = false\nauto_nudge = false\n",
+        )
+        .unwrap();
+        // Project: compaction fields merge per key; team keys override only when present.
+        std::fs::write(project_config_path(&ws), "[compaction]\nheadroom_tokens = 8192\nsummary_max_tokens = 3000\n[team]\nauto_nudge = true\n").unwrap();
+
+        // Untrusted: project layer ignored entirely.
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert_eq!(eff.config.compaction.threshold_ratio, Some(0.8));
+        assert_eq!(eff.config.compaction.headroom_tokens, Some(4096));
+        assert_eq!(eff.config.compaction.summary_max_tokens, None);
+        assert_eq!(eff.config.team, TeamSettings { enabled: false, auto_nudge: false });
+
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.project_config_loaded);
+        assert_eq!(eff.config.compaction.threshold_ratio, Some(0.8), "user threshold kept (project omits it)");
+        assert_eq!(eff.config.compaction.headroom_tokens, Some(8192), "project headroom overrides");
+        assert_eq!(eff.config.compaction.summary_max_tokens, Some(3000), "project summary fills unset");
+        assert!(!eff.config.team.enabled, "project omits enabled → user false kept");
+        assert!(eff.config.team.auto_nudge, "project explicitly sets auto_nudge = true → overrides user false");
+
+        // Project without [team] or [compaction]: user values survive untouched.
+        std::fs::write(project_config_path(&ws), "model = \"m\"\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert_eq!(eff.config.compaction, CompactionSettings { threshold_ratio: Some(0.8), headroom_tokens: Some(4096), summary_max_tokens: None });
+        assert_eq!(eff.config.team, TeamSettings { enabled: false, auto_nudge: false });
+
+        // Project explicitly enabling team overrides a user-level disable.
+        std::fs::write(project_config_path(&ws), "[team]\nenabled = true\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.config.team.enabled, "explicit project enabled = true wins over user false");
+        assert!(!eff.config.team.auto_nudge, "project omits auto_nudge → user false kept");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

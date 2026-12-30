@@ -1,4 +1,8 @@
 pub mod artifact;
+pub mod ask_user;
+pub mod audit_llm;
+pub mod computer;
+pub mod consent;
 pub mod context;
 pub mod debug;
 pub mod edit;
@@ -6,14 +10,18 @@ pub mod glob;
 pub mod grep;
 pub mod jobs;
 pub mod lock;
+pub mod market_tool;
 pub mod memory;
 pub mod office;
 pub mod patch;
+pub mod present;
+pub mod question;
 pub mod read;
 pub mod revert;
 pub mod sandbox;
 pub mod shell;
 pub mod skill;
+pub mod team_tools;
 pub mod todo;
 pub mod tool;
 pub mod truncate;
@@ -22,6 +30,9 @@ pub mod web_fetch;
 pub mod write;
 
 pub use artifact::{ArtifactStore, ReadHandleTool};
+pub use ask_user::AskUserQuestionTool;
+pub use computer::{computer_tools_for, ComputerActTool, ComputerTool};
+pub use consent::{ConsentDecision, ConsentHandler, ConsentRequest};
 pub use context::{ContextEntry, ContextOp, ContextTool, ContextView};
 pub use debug::{DapRegistry, DebugTool};
 pub use edit::EditTool;
@@ -29,9 +40,12 @@ pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub use jobs::{JobHandle, JobRegistry, JobStatus, JobTool};
 pub use lock::{acquire_workspace_lock, acquire_workspace_locks, default_lock_timeout, FileLockGuard, LockMetadata};
+pub use market_tool::{PluginMarketTool, WorkspaceDependenciesTool};
 pub use memory::MemoryTool;
 pub use office::{OfficeCheckTool, OfficeCreateTool, OfficeEditTool, OfficeReadTool};
 pub use patch::ApplyPatchTool;
+pub use present::PresentTool;
+pub use question::{format_answer, QuestionAnswer, QuestionHandler, QuestionMode, QuestionOption, QuestionRequest};
 pub use read::ReadTool;
 pub use revert::RevertTool;
 pub use sandbox::ProcessSandbox;
@@ -71,5 +85,19 @@ pub fn default_registry(artifact_dir: impl Into<std::path::PathBuf>) -> ToolRegi
     reg.register(Arc::new(WebFetchTool::default()));
     reg.register(Arc::new(DebugTool));
     reg.register(Arc::new(ContextTool));
+    reg.register(Arc::new(PresentTool));
+    reg.register(Arc::new(AskUserQuestionTool));
+    // Computer Use tools are opt-in: only registered when `cua_config.json`
+    // has `enabled: true`. The two tools share one consent session store.
+    if tea_config::cua::load_cua_config_in(&tea_config::default_config_dir()).enabled {
+        let (computer, computer_act) = computer::computer_tools_for(tea_cua::default_backend(), None);
+        reg.register_shared(computer);
+        reg.register_shared(computer_act);
+    }
+    for tool in team_tools::team_tools() {
+        reg.register_shared(tool);
+    }
+    reg.register(Arc::new(PluginMarketTool));
+    reg.register(Arc::new(WorkspaceDependenciesTool));
     reg
 }

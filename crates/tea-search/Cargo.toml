@@ -1,0 +1,12 @@
+[package]
+name = "tea-search"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tea-protocol = { path = "../tea-protocol" }
+tea-config = { path = "../tea-config" }
+serde.workspace = true
+serde_json.workspace = true
+unicode-segmentation = "1.14"

@@ -1,0 +1,17 @@
+[package]
+name = "tea-ptc"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+tea-protocol = { path = "../tea-protocol" }
+# Pure-Rust ECMAScript engine: runs `run_code` programs in-process with no
+# external runtime (no Node/Python) and no file/network access of their own —
+# every side effect must go through the host tool bindings.
+boa_engine = "0.22"
+# Pure-Rust TypeScript type stripper (erasable syntax) for `run_code` programs.
+oxc = { version = "0.165", default-features = false, features = ["semantic", "transformer", "codegen"] }
+tokio.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true

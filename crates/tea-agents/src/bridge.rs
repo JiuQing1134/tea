@@ -22,9 +22,14 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Default server key used in injected MCP configs.
 pub const BRIDGE_SERVER_NAME: &str = "tea_harness";
+/// Default vendor label for team-mode members that do not declare one.
+pub const DEFAULT_TEAM_VENDOR: &str = "ext";
+/// Sentence appended to the MCP `initialize` instructions in team mode.
+pub const TEAM_INSTRUCTIONS: &str = "This bridge is in team mode: team coordination tools (team_status, team_inbox, team_task_list/create/update/comment, team_message_send, team_member_read) connect the agent to the shared workspace Team board; start with team_status and check team_inbox before acting.";
 /// Binary name installed next to `te` / `tea-native`.
 pub const BRIDGE_BIN_NAME: &str = "tea-mcp-bridge";
 /// MCP protocol revision advertised when the client does not send one.
@@ -48,10 +53,36 @@ pub struct BridgeConfig {
     /// Home directory used to find skills installed by Claude Code / Codex /
     /// DeepSeek (`~/.claude/skills`, ...). `None` disables external skill discovery.
     pub home: Option<PathBuf>,
+    /// Team mode: also expose the `team_*` coordination tools over the shared
+    /// workspace Team board and join the acting member on it.
+    pub team: bool,
+    /// Explicit team member id (e.g. `claude:abc`). When `None`, a stable
+    /// per-process `ext:<vendor>:<pid><nanos>` id is generated.
+    pub team_member: Option<String>,
+    /// Vendor recorded for the team member; defaults to the explicit member id
+    /// prefix, then [`DEFAULT_TEAM_VENDOR`].
+    pub team_vendor: Option<String>,
+    /// Friendly team display name (defaults to the member id).
+    pub team_name: Option<String>,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self { cwd: PathBuf::new(), config_dir: PathBuf::new(), session: None, home: None, team: false, team_member: None, team_vendor: None, team_name: None }
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 impl BridgeConfig {
-    /// Parse `--cwd`, `--config-dir` (`--tea-home` alias), `--session`, `--home`.
+    /// Parse `--cwd`, `--config-dir` (`--tea-home` alias), `--session`, `--home`,
+    /// team-mode flags `--mode <bridge|team>`, `--vendor`, `--member`, `--name`,
+    /// and the positional `team` mode selector (`tea-mcp-bridge team --cwd ...`).
+    ///
+    /// Env defaults: `TEA_TEAM_MODE=team`, `TEA_TEAM_MEMBER` (non-empty implies
+    /// team mode), `TEA_TEAM_VENDOR`, `TEA_TEAM_NAME`. Explicit flags win over env.
     /// Unknown flags are ignored for forward compatibility.
     pub fn parse_args<I>(args: I) -> Result<Self, String>
     where
@@ -61,6 +92,13 @@ impl BridgeConfig {
         let mut config_dir: Option<PathBuf> = None;
         let mut session: Option<String> = None;
         let mut home: Option<PathBuf> = None;
+        let mut team = non_empty_env("TEA_TEAM_MODE").map(|m| m.eq_ignore_ascii_case("team")).unwrap_or(false);
+        let mut team_member = non_empty_env("TEA_TEAM_MEMBER");
+        if team_member.is_some() {
+            team = true;
+        }
+        let mut team_vendor = non_empty_env("TEA_TEAM_VENDOR");
+        let mut team_name = non_empty_env("TEA_TEAM_NAME");
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
             let (key, inline) = match arg.split_once('=') {
@@ -78,6 +116,18 @@ impl BridgeConfig {
                 "--config-dir" | "--tea-home" => config_dir = Some(PathBuf::from(value("--config-dir")?)),
                 "--session" => session = Some(value("--session")?),
                 "--home" => home = Some(PathBuf::from(value("--home")?)),
+                "--mode" => {
+                    let mode = value("--mode")?;
+                    team = match mode.trim().to_ascii_lowercase().as_str() {
+                        "team" => true,
+                        "bridge" => false,
+                        other => return Err(format!("tea-mcp-bridge: unknown --mode `{other}` (expected bridge|team)")),
+                    };
+                }
+                "--vendor" => team_vendor = Some(value("--vendor")?),
+                "--member" => team_member = Some(value("--member")?),
+                "--name" => team_name = Some(value("--name")?),
+                "team" if inline.is_none() => team = true,
                 _ => {}
             }
         }
@@ -89,8 +139,64 @@ impl BridgeConfig {
             Some(h) => Some(absolute(h)),
             None => default_home(&config_dir),
         };
-        Ok(Self { cwd, config_dir, session, home })
+        Ok(Self { cwd, config_dir, session, home, team, team_member, team_vendor, team_name })
     }
+}
+
+/// Stable per-process suffix for auto-generated team member ids.
+fn auto_team_member_suffix() -> &'static str {
+    static SUFFIX: OnceLock<String> = OnceLock::new();
+    SUFFIX.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        format!("{:x}{:x}", std::process::id(), (nanos & 0xffff_ffff) as u32)
+    })
+}
+
+/// Resolve the acting team member id and vendor for `cfg`.
+///
+/// An explicit `team_member` wins; its vendor is `team_vendor`, else the id
+/// prefix before `:` (falling back to [`DEFAULT_TEAM_VENDOR`]). Without an
+/// explicit member, a stable per-process `ext:<vendor>:<pid><nanos>` id is
+/// used with vendor `team_vendor` or [`DEFAULT_TEAM_VENDOR`].
+pub fn resolve_team_member(cfg: &BridgeConfig) -> (String, String) {
+    let explicit_vendor = cfg.team_vendor.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    if let Some(member) = cfg.team_member.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        let vendor = explicit_vendor.unwrap_or_else(|| {
+            let prefix = member.split(':').next().unwrap_or("").trim();
+            if prefix.is_empty() || prefix == member {
+                DEFAULT_TEAM_VENDOR.to_string()
+            } else {
+                prefix.to_string()
+            }
+        });
+        return (member.to_string(), vendor);
+    }
+    let vendor = explicit_vendor.unwrap_or_else(|| DEFAULT_TEAM_VENDOR.to_string());
+    (format!("ext:{vendor}:{}", auto_team_member_suffix()), vendor)
+}
+
+fn join_params(cfg: &BridgeConfig, member: &str, vendor: &str) -> tea_team::MemberJoin {
+    tea_team::MemberJoin {
+        member_id: member.to_string(),
+        vendor: vendor.to_string(),
+        name: cfg.team_name.clone().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| member.to_string()),
+        attached: true,
+        session_key: cfg.session.clone(),
+        session_id: None,
+        cwd: Some(cfg.cwd.display().to_string()),
+        branch: None,
+        worktree: None,
+    }
+}
+
+/// Discover the workspace board and ensure the acting team member has joined (best effort).
+fn ensure_team_member(cfg: &BridgeConfig) -> (tea_team::Board, String) {
+    let board = tea_team::Board::discover(&cfg.cwd, &cfg.config_dir);
+    let (member, vendor) = resolve_team_member(cfg);
+    if !board.is_member(&member).unwrap_or(false) {
+        let _ = board.join_member(&join_params(cfg, &member, &vendor));
+    }
+    (board, member)
 }
 
 fn absolute(p: PathBuf) -> PathBuf {
@@ -730,6 +836,10 @@ pub fn list_tools(cfg: &BridgeConfig) -> Value {
             },
         }),
     ];
+    let mut tools = tools;
+    if cfg.team {
+        tools.extend(tea_team::tools::tool_defs());
+    }
     json!({ "tools": tools })
 }
 
@@ -784,9 +894,23 @@ fn required_string(args: &Value, key: &str) -> Result<String, CallError> {
         .ok_or_else(|| CallError::InvalidParams(format!("missing required string argument `{key}`")))
 }
 
+fn call_team_tool(cfg: &BridgeConfig, name: &str, args: &Value) -> ToolOutcome {
+    let (board, member) = ensure_team_member(cfg);
+    match tea_team::tools::call_tool(&board, &member, name, args) {
+        Ok(value) => {
+            let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            ToolOutcome::ok(text, Some(value))
+        }
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
 fn call_tool(cfg: &BridgeConfig, name: &str, args: &Value) -> Result<ToolOutcome, CallError> {
     let empty = Value::Null;
     let args = if args.is_null() { &empty } else { args };
+    if cfg.team && tea_team::tools::is_tool(name) {
+        return Ok(call_team_tool(cfg, name, args));
+    }
     match name {
         "tea_harness_info" => {
             let skills = effective_skills(cfg);
@@ -1015,6 +1139,13 @@ pub fn handle_request(cfg: &BridgeConfig, req: &Value) -> Option<Value> {
     match method {
         "initialize" => {
             let version = params.get("protocolVersion").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let mut instructions = String::from(
+                "Read-only Tea harness bridge for this managed session. Use tea_harness_info, tea_skills_list / tea_skills_search / tea_skill_load, tea_rules_list / tea_rules_load and tea_plugins_list / tea_commands_list / tea_command_load to discover and load Tea skills, rules and plugin instructions. Capabilities vanish when the session ends.",
+            );
+            if cfg.team {
+                instructions.push(' ');
+                instructions.push_str(TEAM_INSTRUCTIONS);
+            }
             Some(rpc_result(
                 id,
                 json!({
@@ -1025,7 +1156,7 @@ pub fn handle_request(cfg: &BridgeConfig, req: &Value) -> Option<Value> {
                         "title": "Tea Harness Bridge",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Read-only Tea harness bridge for this managed session. Use tea_harness_info, tea_skills_list / tea_skills_search / tea_skill_load, tea_rules_list / tea_rules_load and tea_plugins_list / tea_commands_list / tea_command_load to discover and load Tea skills, rules and plugin instructions. Capabilities vanish when the session ends.",
+                    "instructions": instructions,
                 }),
             ))
         }
@@ -1050,12 +1181,22 @@ pub fn handle_request(cfg: &BridgeConfig, req: &Value) -> Option<Value> {
 }
 
 /// Run the newline-delimited JSON-RPC loop until stdin reaches EOF. Returns the
-/// process exit code (0 on clean EOF).
+/// process exit code (0 on clean EOF). In team mode the acting member joins the
+/// workspace Team board before the loop and leaves ("bridge closed") on exit.
 pub fn serve(cfg: &BridgeConfig) -> i32 {
+    let team = if cfg.team { Some(ensure_team_member(cfg)) } else { None };
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let mut out = std::io::BufWriter::new(stdout.lock());
+    let code = serve_loop(cfg, &mut reader, &mut out);
+    if let Some((board, member)) = team {
+        let _ = board.leave_member(&member, "bridge closed");
+    }
+    code
+}
+
+fn serve_loop<R: BufRead, W: Write>(cfg: &BridgeConfig, reader: &mut R, out: &mut W) -> i32 {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
@@ -1074,7 +1215,7 @@ pub fn serve(cfg: &BridgeConfig) -> i32 {
             Err(e) => Some(rpc_error(Value::Null, -32700, format!("Parse error: {e}"))),
         };
         if let Some(resp) = response {
-            if serde_json::to_writer(&mut out, &resp).is_err() {
+            if serde_json::to_writer(&mut *out, &resp).is_err() {
                 return 1;
             }
             if out.write_all(b"\n").and_then(|_| out.flush()).is_err() {
@@ -1161,7 +1302,7 @@ mod tests {
         write(&ws.join("AGENTS.md"), "PROJECT RULES\n");
         write(&ws.join("CLAUDE.md"), "PROJECT CLAUDE RULES\n");
         write(&ws.join(".tea/MEMORY.md"), "PROJECT MEMORY\n");
-        let cfg = BridgeConfig { cwd: ws, config_dir: tea, session: Some("claude:test-session".into()), home: Some(root.clone()) };
+        let cfg = BridgeConfig { cwd: ws, config_dir: tea, session: Some("claude:test-session".into()), home: Some(root.clone()), ..BridgeConfig::default() };
         Fixture { root, cfg }
     }
 
@@ -1336,6 +1477,203 @@ mod tests {
         assert!(cfg.cwd.ends_with("ws"));
         assert!(cfg.config_dir.ends_with("tea-home"));
         assert_eq!(cfg.session.as_deref(), Some("codex:t1"));
+        assert!(!cfg.team);
         assert!(BridgeConfig::parse_args(vec!["--cwd".into()]).is_err());
+    }
+
+    /// Serializes the tests that read or mutate the process-wide `TEA_TEAM_*`
+    /// environment variables so they cannot race each other.
+    static TEAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            let mut saved = Vec::new();
+            for (key, value) in vars {
+                saved.push((*key, std::env::var(key).ok()));
+                std::env::set_var(key, value);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, old) in &self.saved {
+                match old {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_args_positional_team_and_flags() {
+        let _guard = TEAM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&[("TEA_TEAM_MODE", ""), ("TEA_TEAM_MEMBER", ""), ("TEA_TEAM_VENDOR", ""), ("TEA_TEAM_NAME", "")]);
+
+        let cfg = BridgeConfig::parse_args(vec![
+            "team".into(),
+            "--cwd".into(),
+            "/tmp/ws".into(),
+            "--config-dir".into(),
+            "/tmp/tea-home".into(),
+            "--vendor".into(),
+            "claude".into(),
+            "--member".into(),
+            "claude:abc".into(),
+            "--name".into(),
+            "Claude".into(),
+        ])
+        .unwrap();
+        assert!(cfg.team);
+        assert_eq!(cfg.team_vendor.as_deref(), Some("claude"));
+        assert_eq!(cfg.team_member.as_deref(), Some("claude:abc"));
+        assert_eq!(cfg.team_name.as_deref(), Some("Claude"));
+        assert!(cfg.cwd.ends_with("ws"));
+
+        let mode_team = BridgeConfig::parse_args(vec!["--mode".into(), "team".into(), "--cwd=/tmp/ws".into()]).unwrap();
+        assert!(mode_team.team);
+        let mode_bridge = BridgeConfig::parse_args(vec!["--mode=bridge".into()]).unwrap();
+        assert!(!mode_bridge.team);
+        assert!(BridgeConfig::parse_args(vec!["--mode".into(), "other".into()]).is_err());
+
+        let plain = BridgeConfig::parse_args(vec!["--cwd".into(), "/tmp/ws".into()]).unwrap();
+        assert!(!plain.team);
+        assert!(plain.team_member.is_none() && plain.team_vendor.is_none() && plain.team_name.is_none());
+    }
+
+    #[test]
+    fn parse_args_reads_team_env_defaults() {
+        let _guard = TEAM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _env =
+                EnvGuard::set(&[("TEA_TEAM_MODE", "team"), ("TEA_TEAM_MEMBER", "claude:env"), ("TEA_TEAM_VENDOR", "claude"), ("TEA_TEAM_NAME", "Env Agent")]);
+            let cfg = BridgeConfig::parse_args(vec!["--cwd".into(), "/tmp/ws".into()]).unwrap();
+            assert!(cfg.team);
+            assert_eq!(cfg.team_member.as_deref(), Some("claude:env"));
+            assert_eq!(cfg.team_vendor.as_deref(), Some("claude"));
+            assert_eq!(cfg.team_name.as_deref(), Some("Env Agent"));
+
+            // An explicit member alone implies team mode; flags win over env.
+            let member_only = BridgeConfig::parse_args(vec!["--member".into(), "codex:flag".into()]).unwrap();
+            assert!(member_only.team);
+            assert_eq!(member_only.team_member.as_deref(), Some("codex:flag"));
+        }
+        {
+            let _env = EnvGuard::set(&[("TEA_TEAM_MODE", ""), ("TEA_TEAM_MEMBER", "codex:auto"), ("TEA_TEAM_VENDOR", ""), ("TEA_TEAM_NAME", "")]);
+            let cfg = BridgeConfig::parse_args(Vec::<String>::new()).unwrap();
+            assert!(cfg.team, "non-empty TEA_TEAM_MEMBER must enable team mode");
+            assert_eq!(cfg.team_member.as_deref(), Some("codex:auto"));
+        }
+    }
+
+    #[test]
+    fn resolve_team_member_explicit_prefix_and_stable_auto() {
+        let explicit = BridgeConfig { team_member: Some("claude:abc".into()), ..Default::default() };
+        assert_eq!(resolve_team_member(&explicit), ("claude:abc".to_string(), "claude".to_string()));
+
+        let explicit_vendor = BridgeConfig { team_member: Some("claude:abc".into()), team_vendor: Some("codex".into()), ..Default::default() };
+        assert_eq!(resolve_team_member(&explicit_vendor), ("claude:abc".to_string(), "codex".to_string()));
+
+        let auto_claude = BridgeConfig { team: true, team_vendor: Some("claude".into()), ..Default::default() };
+        let (id1, vendor1) = resolve_team_member(&auto_claude);
+        let (id2, _) = resolve_team_member(&auto_claude);
+        assert_eq!(id1, id2, "auto member id must be stable within the process");
+        assert!(id1.starts_with("ext:claude:"), "{id1}");
+        assert!(id1.len() > "ext:claude:".len());
+        assert_eq!(vendor1, "claude");
+        let (id3, _) = resolve_team_member(&BridgeConfig { team: true, ..Default::default() });
+        assert!(id3.starts_with("ext:ext:"), "{id3}");
+
+        let unnamed = BridgeConfig { team_member: Some("plain".into()), ..Default::default() };
+        assert_eq!(resolve_team_member(&unnamed), ("plain".to_string(), DEFAULT_TEAM_VENDOR.to_string()));
+    }
+
+    #[test]
+    fn team_mode_exposes_and_executes_team_tools_on_the_workspace_board() {
+        let root = tmp("team-mode");
+        let ws = root.join("ws");
+        let home = root.join(".tea");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = BridgeConfig {
+            cwd: ws.clone(),
+            config_dir: home.clone(),
+            session: Some("claude:team-session".into()),
+            team: true,
+            team_member: Some("ext:test:1".into()),
+            team_vendor: Some("claude".into()),
+            team_name: Some("Test Agent".into()),
+            ..BridgeConfig::default()
+        };
+
+        // initialize advertises team coordination instructions.
+        let init = handle_request(&cfg, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("team_status") && instructions.contains("team_inbox"), "{instructions}");
+        assert!(instructions.contains("Team board"), "{instructions}");
+
+        // tools/list contains the harness tools plus every team tool.
+        let list = handle_request(&cfg, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"tea_harness_info"), "{names:?}");
+        assert!(names.contains(&"team_status"), "{names:?}");
+        assert!(names.contains(&"team_task_create"), "{names:?}");
+        assert!(names.contains(&"team_member_read"), "{names:?}");
+
+        // tools/call creates a task on the workspace board as ext:test:1.
+        let created = call(&cfg, "team_task_create", json!({"title": "Wire search", "description": "x"}));
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        let text = result_text(&created);
+        assert!(text.contains("T-1"), "{text}");
+        assert_eq!(created["result"]["structuredContent"]["task"]["id"], "T-1");
+
+        let status = call(&cfg, "team_status", json!({}));
+        assert_eq!(status["result"]["isError"], false, "{status}");
+        let status_text = result_text(&status);
+        assert!(status_text.contains("ext:test:1"), "{status_text}");
+        assert!(status_text.contains("claude"), "{status_text}");
+
+        // Claim + in_progress via team_task_update persists on the same board.
+        let updated = call(&cfg, "team_task_update", json!({"id": "T-1", "rev": 1, "claim": true, "status": "in_progress"}));
+        assert_eq!(updated["result"]["isError"], false, "{updated}");
+        assert_eq!(updated["result"]["structuredContent"]["task"]["owner"], "ext:test:1");
+        assert_eq!(updated["result"]["structuredContent"]["task"]["status"], "in_progress");
+        assert_eq!(updated["result"]["structuredContent"]["task"]["rev"], 2);
+
+        // The board itself (discovered for ws/home) holds the member and task.
+        let board = tea_team::Board::discover(&ws, &home);
+        let state = board.snapshot().unwrap();
+        let member = state.members.get("ext:test:1").expect("member joined by bridge");
+        assert_eq!(member.vendor, "claude");
+        assert_eq!(member.name, "Test Agent");
+        assert!(member.attached);
+        assert_eq!(member.session_key.as_deref(), Some("claude:team-session"));
+        assert!(state.tasks.contains_key("T-1"));
+
+        // Domain errors surface as tool errors, not JSON-RPC errors.
+        let bad = call(&cfg, "team_task_update", json!({"id": "T-99", "rev": 1, "claim": true}));
+        assert_eq!(bad["result"]["isError"], true, "{bad}");
+        assert!(result_text(&bad).contains("T-99"), "{}", result_text(&bad));
+
+        // A read-only team tool works without mutating.
+        let inbox = call(&cfg, "team_inbox", json!({}));
+        assert_eq!(inbox["result"]["isError"], false, "{inbox}");
+
+        // Non-team config exposes no team tools and cannot call them.
+        let plain = BridgeConfig { cwd: ws.clone(), config_dir: home.clone(), session: Some("claude:plain".into()), ..BridgeConfig::default() };
+        let plain_init = handle_request(&plain, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
+        assert!(!plain_init["result"]["instructions"].as_str().unwrap().contains("team_status"));
+        let plain_list = list_tools(&plain);
+        assert!(plain_list["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap_or("").starts_with("team_")));
+        let plain_call = call(&plain, "team_status", json!({}));
+        assert_eq!(plain_call["error"]["code"], -32602, "{plain_call}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

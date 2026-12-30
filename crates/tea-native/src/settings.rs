@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 pub const UI_CONFIG_FILE: &str = "ui_config.json";
 /// Legacy UI settings file name (`<config dir>/native-ui.json`).
 pub const LEGACY_UI_CONFIG_FILE: &str = "native-ui.json";
+/// Team view placement: the Team board is its own activity-rail icon + sidebar view.
+pub const TEAM_PLACEMENT_ACTIVITY_BAR: &str = "activity_bar";
+/// Team view placement: the Team board is a "Team" tab inside the Agents view.
+pub const TEAM_PLACEMENT_AGENTS_TAB: &str = "agents_tab";
 
 pub fn config_dir() -> PathBuf {
     tea_config::default_config_dir()
@@ -140,10 +144,10 @@ pub struct UiSettings {
     /// Reasoning effort for the main model: "" (provider default), "off", "minimal", "low",
     /// "medium", "high", "xhigh", "max", "ultra", "ultrahigh", or a custom safe token.
     pub reasoning_effort: String,
-    /// Per-tool-step timeout in seconds (0 = no limit). Each tool call gets
-    /// this long before it is interrupted and a timeout observation (with
-    /// partial output where available) is returned so the model can decide
-    /// whether to keep waiting, read more output, skip, or finish.
+    /// Per-tool-step timeout in seconds (default 300; 0 = no limit). Each tool
+    /// call gets this long before it is interrupted and a timeout observation
+    /// (with partial output where available) is returned so the model can
+    /// decide whether to keep waiting, read more output, skip, or finish.
     pub step_timeout_secs: u32,
     /// Built-in tone played when a chat turn or background task finishes successfully
     /// ("none" disables it). One of `sound::SOUND_IDS`.
@@ -169,6 +173,10 @@ pub struct UiSettings {
     /// `"split"` (default) shows the file in a right-hand pane beside the chat; `"tabs"`
     /// opens it as a tab in the main column, replacing the chat like browser tabs.
     pub file_open_mode: String,
+    /// Where the shared Team board view lives: `"activity_bar"` (default; its own icon on
+    /// the activity rail and its own sidebar view) or `"agents_tab"` (a "Team" tab inside
+    /// the Agents view). Unknown values normalize to `"activity_bar"`.
+    pub team_view_placement: String,
     /// Titles of settings cards collapsed by the user (remembered on this device).
     pub collapsed_sections: Vec<String>,
     /// Legacy flag for the removed collapsible bottom chat-history mini pane (ignored).
@@ -199,7 +207,7 @@ impl Default for UiSettings {
             verify_gate: true,
             context_window: String::new(),
             reasoning_effort: String::new(),
-            step_timeout_secs: 120,
+            step_timeout_secs: 300,
             sound_done: crate::sound::DEFAULT_DONE_SOUND.into(),
             sound_exit: crate::sound::DEFAULT_EXIT_SOUND.into(),
             composer_h: None,
@@ -209,6 +217,7 @@ impl Default for UiSettings {
             left_view: "skills".into(),
             layout_version: 3,
             file_open_mode: "split".into(),
+            team_view_placement: TEAM_PLACEMENT_ACTIVITY_BAR.into(),
             collapsed_sections: Vec::new(),
             sessions_collapsed: false,
             debug_program: String::new(),
@@ -259,6 +268,7 @@ impl UiSettings {
             self.theme = "light".into();
         }
         self.file_open_mode = normalize_file_open_mode(&self.file_open_mode);
+        self.team_view_placement = normalize_team_view_placement(&self.team_view_placement);
         self.reasoning_effort = tea_config::normalize_reasoning_effort(&self.reasoning_effort).ok().flatten().unwrap_or_default();
         // The desktop app no longer ships the local mock provider: old configs that
         // still point at `mock` become "unconfigured" and show the configure hint.
@@ -331,6 +341,17 @@ pub fn normalize_file_open_mode(raw: &str) -> String {
         "tabs".into()
     } else {
         "split".into()
+    }
+}
+
+/// Canonical Team view placement: `"activity_bar"` (default; own rail icon + view) or
+/// `"agents_tab"` (a Team tab inside the Agents view). Anything else falls back to
+/// `"activity_bar"`.
+pub fn normalize_team_view_placement(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case(TEAM_PLACEMENT_AGENTS_TAB) {
+        TEAM_PLACEMENT_AGENTS_TAB.into()
+    } else {
+        TEAM_PLACEMENT_ACTIVITY_BAR.into()
     }
 }
 
@@ -487,7 +508,7 @@ mod tests {
     fn round32_defaults_and_sanitization() {
         let d = UiSettings::default();
         assert_eq!(d.reasoning_effort, "");
-        assert_eq!(d.step_timeout_secs, 120, "per-step timeout defaults to 120 s");
+        assert_eq!(d.step_timeout_secs, 300, "per-step timeout defaults to 300 s");
         assert_eq!(d.composer_h, None);
         assert_eq!(d.sessions_h, None);
         let dir = tmp("r32");
@@ -509,11 +530,11 @@ mod tests {
         std::fs::write(settings_path(&dir), r#"{"reasoning_effort":"ultra","turn_timeout_min":5}"#).unwrap();
         let s = UiSettings::load(&dir);
         assert_eq!(s.reasoning_effort, "ultra", "non-basic provider tiers are preserved");
-        assert_eq!(s.step_timeout_secs, 120, "old turn_timeout_min is ignored; step timeout uses its default");
+        assert_eq!(s.step_timeout_secs, 300, "old turn_timeout_min is ignored; step timeout uses its default");
         s.save(&dir).unwrap();
         let saved = std::fs::read_to_string(settings_path(&dir)).unwrap();
         assert!(!saved.contains("turn_timeout_min"), "removed turn_timeout_min key is not persisted: {saved}");
-        assert!(saved.contains("\"step_timeout_secs\": 120"), "{saved}");
+        assert!(saved.contains("\"step_timeout_secs\": 300"), "{saved}");
         // 0 means no per-step limit and is preserved.
         std::fs::write(settings_path(&dir), r#"{"step_timeout_secs":0}"#).unwrap();
         assert_eq!(UiSettings::load(&dir).step_timeout_secs, 0, "0 keeps meaning no limit");
@@ -555,6 +576,31 @@ mod tests {
         assert_eq!(UiSettings::load(&d).file_open_mode, "tabs", "tabs survives a save/load round trip");
         std::fs::write(settings_path(&d), r#"{"file_open_mode":"split"}"#).unwrap();
         assert_eq!(UiSettings::load(&d).file_open_mode, "split");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn team_view_placement_defaults_sanitizes_and_round_trips() {
+        assert_eq!(UiSettings::default().team_view_placement, "activity_bar", "existing installs keep the activity-bar placement");
+        let d = tmp("team_placement");
+        std::fs::create_dir_all(&d).unwrap();
+        // A settings file from before the feature (no `team_view_placement` key) defaults to activity_bar.
+        std::fs::write(settings_path(&d), r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(UiSettings::load(&d).team_view_placement, "activity_bar");
+        // Unknown values normalize to activity_bar.
+        for raw in ["sidebar", "agents-tab", "", "  "] {
+            std::fs::write(settings_path(&d), format!(r#"{{"team_view_placement":"{raw}"}}"#)).unwrap();
+            assert_eq!(UiSettings::load(&d).team_view_placement, "activity_bar", "raw value {raw:?}");
+        }
+        // agents_tab is accepted case-insensitively, trimmed and persisted through a round trip.
+        std::fs::write(settings_path(&d), r#"{"team_view_placement":" AGENTS_TAB "}"#).unwrap();
+        let s = UiSettings::load(&d);
+        assert_eq!(s.team_view_placement, "agents_tab");
+        s.save(&d).unwrap();
+        assert_eq!(UiSettings::load(&d).team_view_placement, "agents_tab", "agents_tab survives a save/load round trip");
+        // activity_bar is preserved as an explicit value too.
+        std::fs::write(settings_path(&d), r#"{"team_view_placement":"activity_bar"}"#).unwrap();
+        assert_eq!(UiSettings::load(&d).team_view_placement, "activity_bar");
         let _ = std::fs::remove_dir_all(&d);
     }
 

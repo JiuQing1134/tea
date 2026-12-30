@@ -303,6 +303,80 @@ async fn rpc_approval_deny_with_feedback_fails_closed() {
 }
 
 #[tokio::test]
+async fn rpc_user_question_request_answered_and_reaches_model() {
+    let script = vec![
+        MockProvider::tool_call(
+            "q1",
+            "ask_user_question",
+            serde_json::json!({"question": "Proceed?", "options": [{"label": "yes"}, {"label": "no"}], "mode": "blocking"}),
+        ),
+        MockProvider::text("done"),
+    ];
+    let (mut cw, mut lines, handle, mock) = start_capturing(script, PolicyMode::FullAccess).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"ask"}"#).await;
+
+    // Wait for the user_question_request record sent to the client.
+    let qid = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["command"] == "user_question_request" && v["success"] == true {
+            assert_eq!(v["data"]["question"], "Proceed?");
+            assert_eq!(v["data"]["options"][0]["label"], "yes");
+            assert_eq!(v["data"]["mode"], "blocking");
+            break v["data"]["id"].as_str().unwrap().to_string();
+        }
+    };
+    assert_eq!(qid, "q_q1");
+    // `user_question_response` carries the question id in `id` (no outer id).
+    send(&mut cw, &format!(r#"{{"type":"user_question_response","id":"{qid}","selected":["yes"]}}"#)).await;
+
+    let mut events: Vec<Value> = Vec::new();
+    let mut acked = false;
+    loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["command"] == "user_question_response" {
+            assert_eq!(v["success"], true);
+            acked = true;
+        } else if v["type"] == "event" {
+            events.push(v["event"].clone());
+            if v["event"]["type"] == "turn/ended" {
+                break;
+            }
+        }
+    }
+    assert!(acked, "user_question_response must be acknowledged");
+    let asked = events.iter().find(|e| e["type"] == "user_question/asked").expect("user_question/asked event");
+    assert_eq!(asked["data"]["id"], "q_q1");
+    let answered = events.iter().find(|e| e["type"] == "user_question/answered").expect("user_question/answered event");
+    assert_eq!(answered["data"]["id"], "q_q1");
+    assert_eq!(answered["data"]["late"], false);
+    assert_eq!(answered["data"]["answer"]["outcome"], "selected");
+    let result = events.iter().find(|e| e["type"] == "tool/result").expect("tool/result event");
+    let preview = result["data"]["preview"].as_str().unwrap_or("");
+    assert!(preview.contains("selected: yes"), "{preview}");
+    let ended = events.last().unwrap();
+    assert_eq!(ended["data"]["outcome"], "finished");
+    assert_eq!(ended["data"]["text"], "done");
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2, "one request per step");
+    let convo_text = reqs[1]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            tea_protocol::Block::Text { text } => Some(text.clone()),
+            tea_protocol::Block::ToolResult { content, .. } => Some(content.iter().filter_map(|c| c.as_text()).collect::<Vec<_>>().join("")),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(convo_text.contains("selected: yes"), "tool result in the model conversation must include the selection: {convo_text}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
 async fn rpc_followup_prompt_carries_conversation_history() {
     let script = vec![MockProvider::text("first answer"), MockProvider::text("second answer"), MockProvider::text("third answer")];
     let (mut cw, mut lines, handle, mock) = start_capturing(script, PolicyMode::FullAccess).await;
@@ -430,6 +504,16 @@ async fn rpc_compact_folds_history_emits_snapshot_and_persists() {
     assert!(evs.iter().any(|e| e.kind == "context/checkpoint"), "context/checkpoint");
     let snap_ev = evs.iter().find(|e| e.kind == "context/snapshot").expect("context/snapshot");
     assert_eq!(snap_ev.data["reason"], "manual");
+    // The manual compaction bracket wraps the existing compaction events.
+    let started_idx = evs.iter().position(|e| e.kind == "context/compaction_started").expect("context/compaction_started");
+    let finished_idx = evs.iter().position(|e| e.kind == "context/compaction_finished").expect("context/compaction_finished");
+    let compacted_idx = evs.iter().position(|e| e.kind == "context/compacted").unwrap();
+    let snapshot_idx = evs.iter().position(|e| e.kind == "context/snapshot").unwrap();
+    assert!(started_idx < compacted_idx && snapshot_idx < finished_idx, "{started_idx} {compacted_idx} {snapshot_idx} {finished_idx}");
+    assert_eq!(evs[started_idx].data["reason"], "manual");
+    assert_eq!(evs[finished_idx].data["compaction_id"], evs[started_idx].data["compaction_id"]);
+    assert_eq!(evs[finished_idx].data["ok"], true, "{:?}", evs[finished_idx].data);
+    assert_eq!(evs[finished_idx].data["dropped_messages"], dropped);
     let snap_msgs = snap_ev.data["messages"].as_array().expect("snapshot messages");
     assert_eq!(snap_msgs.len(), after);
     assert!(snap_msgs.iter().all(|m| m["role"] != "system"), "snapshot strips system messages");
@@ -721,7 +805,8 @@ async fn rpc_reasoning_effort_and_max_steps_are_live_and_visible_in_get_state() 
     let s0 = read_response_for(&mut lines, "g0").await;
     assert_eq!(s0["success"], true, "{s0}");
     assert!(s0["data"]["reasoning_effort"].is_null(), "{s0}");
-    assert_eq!(s0["data"]["max_steps"], 32);
+    assert_eq!(s0["data"]["max_steps"], 0, "default step budget is unlimited: {s0}");
+    assert_eq!(s0["data"]["step_timeout_secs"], 300, "default per-step timeout is 300 s: {s0}");
 
     // Valid effort (case/whitespace normalized).
     send(&mut cw, r#"{"id":"e1","type":"set_reasoning_effort","effort":" High "}"#).await;
@@ -772,7 +857,7 @@ async fn rpc_reasoning_effort_and_max_steps_are_live_and_visible_in_get_state() 
     let s2 = read_response_for(&mut lines, "g2").await;
     assert!(s2["data"]["reasoning_effort"].is_null(), "{s2}");
 
-    // Per-turn step budget: live update, scaled tool-call budget, clamps.
+    // Per-turn step budget: live update, scaled tool-call budget, 0 = unlimited, no upper clamp.
     send(&mut cw, r#"{"id":"m1","type":"set_max_steps","max_steps":128}"#).await;
     let m1 = read_response_for(&mut lines, "m1").await;
     assert_eq!(m1["success"], true, "{m1}");
@@ -781,19 +866,23 @@ async fn rpc_reasoning_effort_and_max_steps_are_live_and_visible_in_get_state() 
     send(&mut cw, r#"{"id":"m2","type":"set_max_steps","max_steps":10}"#).await;
     let m2 = read_response_for(&mut lines, "m2").await;
     assert_eq!(m2["data"]["max_steps"], 10);
-    assert_eq!(m2["data"]["max_tool_calls"], 128, "tool-call budget floor is 128: {m2}");
+    assert_eq!(m2["data"]["max_tool_calls"], 40, "tool-call budget scales as max_steps*4: {m2}");
     send(&mut cw, r#"{"id":"m3","type":"set_max_steps","max_steps":0}"#).await;
     let m3 = read_response_for(&mut lines, "m3").await;
-    assert_eq!(m3["data"]["max_steps"], 1, "clamped to 1: {m3}");
+    assert_eq!(m3["data"]["max_steps"], 0, "0 = unlimited steps: {m3}");
+    assert_eq!(m3["data"]["max_tool_calls"], 0, "0 = unlimited tool calls: {m3}");
     send(&mut cw, r#"{"id":"m4","type":"set_max_steps","max_steps":99999}"#).await;
     let m4 = read_response_for(&mut lines, "m4").await;
-    assert_eq!(m4["data"]["max_steps"], 2000, "clamped to 2000: {m4}");
-    assert_eq!(m4["data"]["max_tool_calls"], 8000);
-    send(&mut cw, r#"{"id":"m5","type":"set_max_steps","max_steps":64}"#).await;
-    assert_eq!(read_response_for(&mut lines, "m5").await["data"]["max_steps"], 64);
+    assert_eq!(m4["data"]["max_steps"], 99999, "no upper clamp: {m4}");
+    assert_eq!(m4["data"]["max_tool_calls"], 399996);
     send(&mut cw, r#"{"id":"g3","type":"get_state"}"#).await;
     let s3 = read_response_for(&mut lines, "g3").await;
-    assert_eq!(s3["data"]["max_steps"], 64, "{s3}");
+    assert_eq!(s3["data"]["max_steps"], 99999, "{s3}");
+    send(&mut cw, r#"{"id":"m5","type":"set_max_steps","max_steps":64}"#).await;
+    assert_eq!(read_response_for(&mut lines, "m5").await["data"]["max_steps"], 64);
+    send(&mut cw, r#"{"id":"g4","type":"get_state"}"#).await;
+    let s4 = read_response_for(&mut lines, "g4").await;
+    assert_eq!(s4["data"]["max_steps"], 64, "{s4}");
 
     // The next prompt picks up the live reasoning effort.
     send(&mut cw, r#"{"id":"e6","type":"set_reasoning_effort","effort":"medium"}"#).await;
@@ -1305,12 +1394,18 @@ async fn start_in(
 ) -> (tokio::io::WriteHalf<tokio::io::DuplexStream>, Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>, tokio::task::JoinHandle<()>) {
     let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
     let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_orch")));
+    let config_dir = dir.join("config");
+    // The CLI's RPC path applies `[team] enabled` (default true) and roots the
+    // board at the config dir; mirror that here for the test harness.
+    let mut run_cfg = RunConfig::new("mock");
+    run_cfg.team_enabled = true;
+    run_cfg.team_home = Some(config_dir.clone());
     let cfg = RpcConfig {
-        config_dir: dir.join("config"),
+        config_dir,
         workspace: dir,
         provider_name: "mock".into(),
         policy_mode,
-        run_cfg: RunConfig::new("mock"),
+        run_cfg,
         verify_commands,
         diagnostics: None,
         policy_rules: vec![],
@@ -1749,6 +1844,824 @@ async fn rpc_lists_and_revokes_grants_and_clears_taint_atomically() {
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let (_, response) = read_until_id(&mut lines, "s1").await;
     assert_eq!(response["success"], true, "{response}");
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_search_sessions_returns_hits_superset_within_and_errors() {
+    let workspace = temp_ws("session_search");
+    let config_dir = workspace.join("config");
+    let sessions_root = tea_workspace::sessions::sessions_root_in(&config_dir, &workspace);
+
+    // Two sessions under the RPC config dir; only `ses_alpha` mentions "widget".
+    let mut alpha = EventLog::new("ses_alpha");
+    alpha.emit("session/created", serde_json::json!({"cwd": workspace.display().to_string(), "model": "mock", "provider": "mock", "title": "Widget Alpha"}));
+    alpha.emit("message/user", serde_json::json!({"content": "widget alpha please"}));
+    alpha.emit("message/assistant", serde_json::json!({"blocks": [{"type": "text", "text": "widget alpha done"}]}));
+    std::fs::create_dir_all(sessions_root.join("ses_alpha")).unwrap();
+    // JSONL files end every line (including the last) with `\n`; the search
+    // sync treats an unterminated trailing line as a torn write.
+    std::fs::write(sessions_root.join("ses_alpha").join("events.jsonl"), format!("{}\n", alpha.to_ndjson())).unwrap();
+
+    let mut beta = EventLog::new("ses_beta");
+    beta.emit("session/created", serde_json::json!({"cwd": workspace.display().to_string(), "model": "mock", "provider": "mock"}));
+    beta.emit("message/user", serde_json::json!({"content": "nothing to see here"}));
+    std::fs::create_dir_all(sessions_root.join("ses_beta")).unwrap();
+    std::fs::write(sessions_root.join("ses_beta").join("events.jsonl"), format!("{}\n", beta.to_ndjson())).unwrap();
+
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![]));
+    let registry = Arc::new(tea_tools::default_registry(workspace.join("artifacts")));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_session_search")));
+    let cfg = RpcConfig {
+        config_dir: config_dir.clone(),
+        workspace: workspace.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg: RunConfig::new("mock"),
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = BufReader::new(cr).lines();
+
+    // Plain search: only ses_alpha contains "widget"; hits carry legacy + superset keys.
+    send(&mut cw, r#"{"id":"ss1","type":"search_sessions","query":"widget"}"#).await;
+    let (_, response) = read_until_id(&mut lines, "ss1").await;
+    assert_eq!(response["success"], true, "{response}");
+    let hits = response["data"]["hits"].as_array().unwrap_or_else(|| panic!("hits missing: {response}"));
+    assert_eq!(hits.len(), 1, "{response}");
+    let hit = &hits[0];
+    assert_eq!(hit["session_id"], "ses_alpha");
+    assert_eq!(hit["kind"], "title");
+    assert_eq!(hit["seq"], hit["best_seq"]);
+    assert!(hit["snippet"].as_str().unwrap().to_lowercase().contains("widget"), "{hit}");
+    for key in ["session_id", "seq", "kind", "snippet", "score", "title", "updated_at", "spans", "snippet_start", "best_seq", "match_count"] {
+        assert!(hit.get(key).is_some(), "hit missing `{key}`: {hit}");
+    }
+    assert!(response["data"]["within"].is_object(), "{response}");
+
+    // include_within + fields + limit: field filter excludes the title doc.
+    send(&mut cw, r#"{"id":"ss2","type":"search_sessions","query":"widget","include_within":true,"fields":["user","assistant"],"limit":5}"#).await;
+    let (_, response) = read_until_id(&mut lines, "ss2").await;
+    assert_eq!(response["success"], true, "{response}");
+    let docs = response["data"]["within"]["ses_alpha"].as_array().unwrap_or_else(|| panic!("within missing: {response}"));
+    let seqs: Vec<u64> = docs.iter().map(|d| d["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, vec![2, 3], "fields filter excludes the title doc: {response}");
+    assert_eq!(docs[0]["field"], "user");
+    assert_eq!(docs[1]["field"], "assistant");
+    assert_eq!(response["data"]["hits"].as_array().unwrap().len(), 1, "{response}");
+
+    // Session filter: ses_beta has no "widget" match.
+    send(&mut cw, r#"{"id":"ss3","type":"search_sessions","query":"widget","session":"ses_beta"}"#).await;
+    let (_, response) = read_until_id(&mut lines, "ss3").await;
+    assert_eq!(response["success"], true, "{response}");
+    assert!(response["data"]["hits"].as_array().unwrap().is_empty(), "{response}");
+
+    // Unknown field names are rejected with a clear error.
+    send(&mut cw, r#"{"id":"ss4","type":"search_sessions","query":"widget","fields":["nope"]}"#).await;
+    let (_, response) = read_until_id(&mut lines, "ss4").await;
+    assert_eq!(response["success"], false, "{response}");
+    assert!(response["error"].as_str().unwrap().contains("unknown search field"), "{response}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_until_id(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+async fn read_until_command(lines: &mut Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>, command: &str) -> (Vec<Value>, Value) {
+    let mut seen = Vec::new();
+    loop {
+        let v = read_json(lines).await;
+        if v["type"] == "response" && v["command"] == command {
+            return (seen, v);
+        }
+        seen.push(v);
+    }
+}
+
+#[tokio::test]
+async fn rpc_team_commands_share_the_workspace_board_and_turns_join_it() {
+    let dir = temp_ws("team");
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockProvider::text("ok")]));
+    let (mut cw, mut lines, handle) = start_in(dir.clone(), provider, PolicyMode::FullAccess, vec![], 3).await;
+
+    // A turn with team integration enabled joins `tea:<session id>` on the board
+    // rooted at RpcConfig.config_dir (not the user's real ~/.tea).
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"hello team"}"#).await;
+    let _events = wait_turn_end(&mut lines).await;
+    let session_board = tea_team::Board::discover(&dir, &dir.join("config"));
+    let state = session_board.snapshot().expect("board snapshot");
+    let turn_member =
+        state.members.get("tea:ses_rpc_orch").unwrap_or_else(|| panic!("turn did not join the team board: {:?}", state.members.keys().collect::<Vec<_>>()));
+    assert_eq!(turn_member.vendor, "tea");
+    assert!(turn_member.attached);
+
+    // Initial snapshot: no tasks yet.
+    send(&mut cw, r#"{"id":"ts0","type":"team_snapshot"}"#).await;
+    let (_, snap) = read_until_id(&mut lines, "ts0").await;
+    assert_eq!(snap["success"], true, "{snap}");
+    assert_eq!(snap["command"], "team_snapshot");
+    assert!(snap["data"]["tasks"].as_object().unwrap().is_empty(), "{snap}");
+
+    // Create a task as `user`.
+    send(
+        &mut cw,
+        r#"{"id":"tc1","type":"team_task_create","title":"Wire search","description":"connect the board","deps":[],"priority":"high","tags":["m5"],"files":["src/lib.rs"]}"#,
+    )
+    .await;
+    let (_, created) = read_until_id(&mut lines, "tc1").await;
+    assert_eq!(created["success"], true, "{created}");
+    assert_eq!(created["command"], "team_task_create");
+    let task = &created["data"]["task"];
+    assert_eq!(task["id"], "T-1", "{created}");
+    assert_eq!(task["title"], "Wire search");
+    assert_eq!(task["status"], "todo");
+    assert_eq!(task["created_by"], "user");
+    assert_eq!(task["priority"], "high");
+    assert_eq!(task["tags"], serde_json::json!(["m5"]));
+    assert_eq!(task["files"], serde_json::json!(["src/lib.rs"]));
+
+    // Claim + in_progress. The task id is the inner `id` (no outer id).
+    send(&mut cw, r#"{"type":"team_task_update","id":"T-1","rev":1,"claim":true,"status":"in_progress","note":"claimed"}"#).await;
+    let (_, updated) = read_until_command(&mut lines, "team_task_update").await;
+    assert_eq!(updated["success"], true, "{updated}");
+    assert_eq!(updated["data"]["task"]["owner"], "user", "{updated}");
+    assert_eq!(updated["data"]["task"]["status"], "in_progress", "{updated}");
+    assert_eq!(updated["data"]["task"]["rev"], 2, "{updated}");
+    assert_eq!(updated["data"]["task"]["comments"][0]["text"], "claimed", "{updated}");
+
+    // Stale revision is rejected with a clear error.
+    send(&mut cw, r#"{"type":"team_task_update","id":"T-1","rev":1,"status":"done"}"#).await;
+    let (_, conflict) = read_until_command(&mut lines, "team_task_update").await;
+    assert_eq!(conflict["success"], false, "{conflict}");
+    assert!(conflict["error"].as_str().unwrap().contains("revision conflict"), "{conflict}");
+
+    // Comment on the task.
+    send(&mut cw, r#"{"type":"team_task_comment","id":"T-1","text":"progress note"}"#).await;
+    let (_, commented) = read_until_command(&mut lines, "team_task_comment").await;
+    assert_eq!(commented["success"], true, "{commented}");
+    assert_eq!(commented["data"]["task"]["rev"], 2, "comments do not bump rev: {commented}");
+    assert_eq!(commented["data"]["task"]["comments"].as_array().unwrap().len(), 2, "{commented}");
+
+    // Send a message and advance the read cursor.
+    send(&mut cw, r#"{"id":"tm1","type":"team_message_send","to":"user","text":"ping","kind":"question","refs":["T-1"]}"#).await;
+    let (_, msg) = read_until_id(&mut lines, "tm1").await;
+    assert_eq!(msg["success"], true, "{msg}");
+    assert_eq!(msg["data"]["message"]["from"], "user");
+    assert_eq!(msg["data"]["message"]["to"], "user");
+    assert_eq!(msg["data"]["message"]["text"], "ping");
+    assert_eq!(msg["data"]["message"]["kind"], "question");
+    let seq = msg["data"]["message"]["seq"].as_u64().unwrap();
+    send(&mut cw, &format!(r#"{{"id":"tr1","type":"team_mark_read","last_seq":{seq}}}"#)).await;
+    let (_, read) = read_until_id(&mut lines, "tr1").await;
+    assert_eq!(read["success"], true, "{read}");
+    assert_eq!(read["command"], "team_mark_read");
+    assert_eq!(read["data"]["ok"], true);
+    assert_eq!(read["data"]["last_seq"], seq);
+
+    // Member read finds the Tea session member joined by the turn.
+    send(&mut cw, r#"{"id":"tread","type":"team_member_read","member_id":"tea:ses_rpc_orch"}"#).await;
+    let (_, member) = read_until_id(&mut lines, "tread").await;
+    assert_eq!(member["success"], true, "{member}");
+    assert_eq!(member["data"]["member"]["member_id"], "tea:ses_rpc_orch");
+    // Missing member is a command error, not a transport failure.
+    send(&mut cw, r#"{"id":"tread2","type":"team_member_read","member_id":"ghost:none"}"#).await;
+    let (_, missing) = read_until_id(&mut lines, "tread2").await;
+    assert_eq!(missing["success"], false, "{missing}");
+    assert!(missing["error"].as_str().unwrap().contains("not found"), "{missing}");
+
+    // Final snapshot carries the task, its owner/status, the comment and the message.
+    send(&mut cw, r#"{"id":"ts1","type":"team_snapshot"}"#).await;
+    let (_, snap) = read_until_id(&mut lines, "ts1").await;
+    assert_eq!(snap["success"], true, "{snap}");
+    let task = &snap["data"]["tasks"]["T-1"];
+    assert_eq!(task["owner"], "user", "{snap}");
+    assert_eq!(task["status"], "in_progress", "{snap}");
+    assert_eq!(task["rev"], 2, "{snap}");
+    assert_eq!(task["comments"].as_array().unwrap().len(), 2, "{snap}");
+    assert_eq!(snap["data"]["messages"].as_array().unwrap().len(), 1, "{snap}");
+    assert_eq!(snap["data"]["read_cursors"]["user"], seq, "{snap}");
+    assert!(snap["data"]["members"].get("tea:ses_rpc_orch").is_some(), "{snap}");
+    assert!(snap["data"]["last_seq"].as_u64().unwrap() >= seq, "{snap}");
+
+    // The board really lives under the temp config dir (isolated from ~/.tea).
+    let config_board = tea_team::Board::discover(&dir, &dir.join("config"));
+    assert!(config_board.dir().starts_with(dir.join("config")), "{}", config_board.dir().display());
+    assert!(config_board.snapshot().unwrap().tasks.contains_key("T-1"));
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_until_id(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ Computer Use consent
+
+#[test]
+fn consent_response_command_frames_parse() {
+    let frame: CommandFrame = serde_json::from_str(r#"{"type":"consent_response","request_id":"consent_c1","decision":"allow_once"}"#).unwrap();
+    assert_eq!(frame.id, None, "the request id travels in `request_id`");
+    assert_eq!(frame.command, RpcCommand::ConsentResponse { request_id: "consent_c1".into(), decision: "allow_once".into() });
+    let frame: CommandFrame = serde_json::from_str(r#"{"id":"r1","type":"consent_response","request_id":"consent_c1","decision":"deny"}"#).unwrap();
+    assert_eq!(frame.id.as_deref(), Some("r1"));
+    assert_eq!(frame.command, RpcCommand::ConsentResponse { request_id: "consent_c1".into(), decision: "deny".into() });
+}
+
+/// Stub Computer Use tool: asks the host's `ConsentHandler` for per-app access
+/// and echoes the decision as the tool result preview.
+struct ConsentProbeTool;
+
+#[async_trait::async_trait]
+impl tea_tools::tool::Tool for ConsentProbeTool {
+    fn spec(&self) -> tea_protocol::ToolSpec {
+        tea_protocol::ToolSpec {
+            name: "consent_probe".into(),
+            description: "stub Computer Use tool that requests app consent".into(),
+            schema: serde_json::json!({"type": "object"}),
+            read_only: true,
+            parallel_safe: false,
+            irreversible: false,
+        }
+    }
+    async fn execute(&self, call: &tea_protocol::ToolCall, ctx: &tea_tools::tool::ToolCtx) -> tea_protocol::ToolResult {
+        let Some(handler) = ctx.consent.clone() else {
+            return tea_protocol::ToolResult::error(&call.id, "no consent handler installed");
+        };
+        let decision = handler
+            .request_consent(tea_tools::consent::ConsentRequest {
+                id: format!("consent_{}", call.id),
+                app_id: "c:\\apps\\demo.exe".into(),
+                app_name: "demo".into(),
+                exe_path: "c:\\apps\\demo.exe".into(),
+                reason: "test click".into(),
+            })
+            .await;
+        tea_protocol::ToolResult::ok(&call.id, format!("consent:{}", decision.as_str()))
+    }
+}
+
+#[tokio::test]
+async fn rpc_consent_request_roundtrip_maps_decisions() {
+    let dir = temp_ws("consent");
+    let script = vec![
+        MockProvider::tool_call("c1", "consent_probe", serde_json::json!({"i": 1})),
+        MockProvider::tool_call("c2", "consent_probe", serde_json::json!({"i": 2})),
+        MockProvider::tool_call("c3", "consent_probe", serde_json::json!({"i": 3})),
+        MockProvider::tool_call("c4", "consent_probe", serde_json::json!({"i": 4})),
+        MockProvider::tool_call("c5", "consent_probe", serde_json::json!({"i": 5})),
+        MockProvider::text("done"),
+    ];
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+    let mut reg = tea_tools::default_registry(dir.join("artifacts"));
+    reg.register(Arc::new(ConsentProbeTool));
+    let registry = Arc::new(reg);
+    let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_consent")));
+    let cfg = RpcConfig {
+        config_dir: dir.join("config"),
+        workspace: dir.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg: RunConfig::new("mock"),
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = BufReader::new(cr).lines();
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"use the computer"}"#).await;
+    let replies = ["allow_once", "allow_session", "allow_always", "deny", "definitely-not-a-decision"];
+    let mut request_ids: Vec<String> = Vec::new();
+    let mut saw_ack = false;
+    let mut events: Vec<Value> = Vec::new();
+    loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "response" && v["command"] == "consent_request" {
+            assert_eq!(v["success"], true, "{v}");
+            let rid = v["data"]["request_id"].as_str().unwrap().to_string();
+            assert_eq!(v["data"]["app_id"], "c:\\apps\\demo.exe", "{v}");
+            assert_eq!(v["data"]["app_name"], "demo", "{v}");
+            assert_eq!(v["data"]["exe_path"], "c:\\apps\\demo.exe", "{v}");
+            assert_eq!(v["data"]["reason"], "test click", "{v}");
+            // A stale/unknown request id is ignored without breaking the session.
+            if request_ids.is_empty() {
+                send(&mut cw, r#"{"type":"consent_response","request_id":"consent_missing","decision":"allow_always"}"#).await;
+            }
+            let reply = replies[request_ids.len()];
+            send(&mut cw, &format!(r#"{{"type":"consent_response","request_id":"{rid}","decision":"{reply}"}}"#)).await;
+            request_ids.push(rid);
+        } else if v["type"] == "response" && v["command"] == "consent_response" {
+            saw_ack = true;
+            assert_eq!(v["success"], true, "{v}");
+        } else if v["type"] == "event" {
+            events.push(v["event"].clone());
+            if v["event"]["type"] == "turn/ended" {
+                break;
+            }
+        }
+    }
+    assert_eq!(request_ids, vec!["consent_c1", "consent_c2", "consent_c3", "consent_c4", "consent_c5"], "request id is derived from the tool call id");
+    assert!(saw_ack, "consent_response is acknowledged");
+    let results: Vec<&Value> = events.iter().filter(|e| e["type"] == "tool/result").collect();
+    assert_eq!(results.len(), 5, "{events:?}");
+    assert_eq!(results[0]["data"]["preview"], "consent:allow_once", "allow_once -> AllowOnce");
+    assert_eq!(results[1]["data"]["preview"], "consent:allow_session", "allow_session -> AllowSession");
+    assert_eq!(results[2]["data"]["preview"], "consent:allow_always", "allow_always -> AllowAlways");
+    assert_eq!(results[3]["data"]["preview"], "consent:deny", "deny -> Deny");
+    assert_eq!(results[4]["data"]["preview"], "consent:deny", "unknown decision fails closed to Deny");
+    assert_eq!(events.last().unwrap()["data"]["outcome"], "finished");
+    assert_eq!(events.last().unwrap()["data"]["text"], "done");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_until_id(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn consent_handler_dedupes_ids_and_denies_when_sender_is_dropped() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<RpcOut>();
+    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<ConsentDecision>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let handler = Arc::new(RpcConsentHandler { out_tx: tx, pending: pending.clone() });
+    let make_req = |id: &str| tea_tools::consent::ConsentRequest {
+        id: id.into(),
+        app_id: "c:\\apps\\demo.exe".into(),
+        app_name: "demo".into(),
+        exe_path: "c:\\apps\\demo.exe".into(),
+        reason: "activate".into(),
+    };
+    async fn next_request_id(rx: &mut mpsc::UnboundedReceiver<RpcOut>) -> String {
+        loop {
+            if let Some(RpcOut::Response { command, data, .. }) = rx.recv().await {
+                if command == "consent_request" {
+                    return data.unwrap()["request_id"].as_str().unwrap().to_string();
+                }
+            }
+        }
+    }
+
+    // Two concurrent prompts with the same tool-call id: the second gets a suffix.
+    let h1 = handler.clone();
+    let t1 = tokio::spawn(async move { h1.request_consent(make_req("consent_c1")).await });
+    let r1 = next_request_id(&mut rx).await;
+    let h2 = handler.clone();
+    let t2 = tokio::spawn(async move { h2.request_consent(make_req("consent_c1")).await });
+    let r2 = next_request_id(&mut rx).await;
+    assert_eq!(r1, "consent_c1");
+    assert_eq!(r2, "consent_c1_1", "duplicate request ids get a unique suffix");
+    pending.lock().unwrap().remove(&r1).unwrap().send(ConsentDecision::AllowSession).unwrap();
+    pending.lock().unwrap().remove(&r2).unwrap().send(ConsentDecision::AllowAlways).unwrap();
+    assert_eq!(t1.await.unwrap(), ConsentDecision::AllowSession);
+    assert_eq!(t2.await.unwrap(), ConsentDecision::AllowAlways);
+    assert!(pending.lock().unwrap().is_empty());
+
+    // Dropping the pending sender (shutdown / cancelled turn) resolves as Deny.
+    let h3 = handler.clone();
+    let t3 = tokio::spawn(async move { h3.request_consent(make_req("consent_c9")).await });
+    let r3 = next_request_id(&mut rx).await;
+    assert_eq!(r3, "consent_c9");
+    let dropped = pending.lock().unwrap().remove(&r3).unwrap();
+    drop(dropped);
+    assert_eq!(t3.await.unwrap(), ConsentDecision::Deny);
+}
+
+#[tokio::test]
+async fn rpc_registers_file_backed_session_in_project_registry() {
+    let dir = temp_ws("session_registry");
+    let config_dir = dir.join("config");
+    let sessions_root = tea_workspace::sessions::sessions_root_in(&config_dir, &dir);
+    let events_path = tea_workspace::sessions::new_session_events_path_in(&config_dir, &dir, "ses_rpc_registry");
+    let log = Arc::new(Mutex::new(EventLog::with_file("ses_rpc_registry", &events_path).unwrap()));
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![]));
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let cfg = RpcConfig {
+        config_dir: config_dir.clone(),
+        workspace: dir.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg: RunConfig::new("mock"),
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let state = tea_workspace::registry::project_registry(&sessions_root);
+    let entry = state
+        .sessions
+        .get("ses_rpc_registry")
+        .unwrap_or_else(|| panic!("file-backed session missing from registry: {:?}", state.sessions.keys().collect::<Vec<_>>()));
+    assert_eq!(entry.path, events_path.to_string_lossy().to_string());
+    assert_eq!(entry.cwd.as_deref(), Some(dir.to_string_lossy().as_ref()));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ side questions
+
+/// Concatenated text of every message in a model request (system prompt,
+/// conversation history, side history and the new question).
+fn side_request_text(req: &tea_llm::provider::ModelRequest) -> String {
+    req.messages.iter().map(|m| m.text()).collect::<Vec<_>>().join("\n")
+}
+
+/// Read records until the given response ids have all been seen (final
+/// responses from concurrent tasks may interleave with acknowledgements).
+async fn read_until_responses(lines: &mut Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>, ids: &[&str]) -> Vec<Value> {
+    let mut seen = Vec::new();
+    loop {
+        let v = read_json(lines).await;
+        let matched = v["type"] == "response" && ids.iter().any(|id| v["id"] == *id);
+        seen.push(v);
+        if matched && ids.iter().all(|id| seen.iter().any(|r| r["type"] == "response" && r["id"] == *id)) {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn rpc_side_question_answers_with_main_context_and_leaves_log_untouched() {
+    let script = vec![MockProvider::text("main reply"), MockProvider::text("Side answer: we talked about cats")];
+    let (mut cw, mut lines, handle, mock) = start_capturing(script, PolicyMode::FullAccess).await;
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"Hello main"}"#).await;
+    let ev = wait_turn_end(&mut lines).await;
+    assert_eq!(ev.last().unwrap()["data"]["outcome"], "finished");
+    assert_eq!(ev.last().unwrap()["data"]["text"], "main reply");
+
+    // The live reasoning effort applies to side requests as well.
+    send(&mut cw, r#"{"id":"re1","type":"set_reasoning_effort","effort":"low"}"#).await;
+    let (_, ack) = read_until_id(&mut lines, "re1").await;
+    assert_eq!(ack["success"], true, "{ack}");
+
+    // Snapshot the session log before asking.
+    send(&mut cw, r#"{"id":"e0","type":"get_events","after_seq":0,"limit":5000}"#).await;
+    let (_, before) = read_until_id(&mut lines, "e0").await;
+    let count_before = before["data"]["count"].as_u64().unwrap();
+    let last_seq_before = before["data"]["last_seq"].as_u64().unwrap();
+    assert!(count_before >= 3, "main turn events are recorded: {before}");
+
+    send(&mut cw, r#"{"id":"sq1","type":"side_question","text":"What did we just talk about?"}"#).await;
+    let (seen, resp) = read_until_id(&mut lines, "sq1").await;
+    assert_eq!(resp["command"], "side_question", "{resp}");
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(resp["data"]["answer"], "Side answer: we talked about cats", "{resp}");
+    assert_eq!(resp["data"]["cancelled"], false, "{resp}");
+
+    // Streaming deltas arrive before the final response, carrying no id.
+    let deltas: Vec<&Value> = seen.iter().filter(|v| v["type"] == "response" && v["command"] == "side_question_delta").collect();
+    assert!(!deltas.is_empty(), "expected side_question_delta records before the final response: {seen:?}");
+    assert!(
+        deltas.iter().any(|d| d["success"] == true && d["data"]["kind"] == "text" && d["data"]["delta"] == "Side answer: we talked about cats"),
+        "{deltas:?}"
+    );
+    assert!(deltas.iter().all(|d| d.get("id").is_none()), "deltas carry no correlation id: {deltas:?}");
+    assert!(seen.iter().all(|v| v["type"] != "event"), "a side question must not emit live session events: {seen:?}");
+
+    // The side question left the session EventLog untouched.
+    send(&mut cw, r#"{"id":"e1","type":"get_events","after_seq":0,"limit":5000}"#).await;
+    let (_, after) = read_until_id(&mut lines, "e1").await;
+    assert_eq!(after["data"]["count"].as_u64().unwrap(), count_before, "side question must not append events: {after}");
+    assert_eq!(after["data"]["last_seq"].as_u64().unwrap(), last_seq_before, "{after}");
+
+    // The model saw the main conversation as read-only context plus the side
+    // system prompt and the side question, with no tools.
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2, "one main request and one side request");
+    let side = &reqs[1];
+    assert!(side.tools.is_empty(), "side questions must not expose tools: {:?}", side.tools);
+    assert_eq!(side.model, "mock");
+    assert_eq!(side.max_output_tokens, Some(2048));
+    assert_eq!(side.temperature, Some(0.0));
+    assert_eq!(side.reasoning_effort.as_deref(), Some("low"), "live reasoning effort is reused");
+    let roles: Vec<tea_protocol::Role> = side.messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, vec![tea_protocol::Role::System, tea_protocol::Role::User, tea_protocol::Role::Assistant, tea_protocol::Role::User], "{side:?}");
+    let sys = side.messages[0].text();
+    assert!(sys.contains("side question"), "side system prompt expected: {sys}");
+    assert!(sys.contains("do not modify files"), "{sys}");
+    let text = side_request_text(side);
+    assert!(text.contains("Hello main"), "main user message missing from the side context: {text}");
+    assert!(text.contains("main reply"), "main assistant reply missing from the side context: {text}");
+    assert!(text.contains("What did we just talk about?"), "side question missing: {text}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_side_question_followups_keep_side_history_and_main_context() {
+    let script = vec![
+        MockProvider::text("main reply"),
+        MockProvider::text("Side one answer"),
+        MockProvider::text("Side two answer"),
+        MockProvider::text("second main reply"),
+    ];
+    let (mut cw, mut lines, handle, mock) = start_capturing(script, PolicyMode::FullAccess).await;
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"Hello main"}"#).await;
+    let _ = wait_turn_end(&mut lines).await;
+
+    send(&mut cw, r#"{"id":"sq1","type":"side_question","text":"First side question?"}"#).await;
+    let (_, r1) = read_until_id(&mut lines, "sq1").await;
+    assert_eq!(r1["success"], true, "{r1}");
+    assert_eq!(r1["data"]["answer"], "Side one answer", "{r1}");
+    assert_eq!(r1["data"]["cancelled"], false, "{r1}");
+
+    send(&mut cw, r#"{"id":"sq2","type":"side_question","text":"Second side question, follow up?"}"#).await;
+    let (_, r2) = read_until_id(&mut lines, "sq2").await;
+    assert_eq!(r2["success"], true, "{r2}");
+    assert_eq!(r2["data"]["answer"], "Side two answer", "{r2}");
+    assert_eq!(r2["data"]["cancelled"], false, "{r2}");
+
+    // A later main prompt still sees only the main conversation.
+    send(&mut cw, r#"{"id":"p2","type":"prompt","text":"Next main message"}"#).await;
+    let _ = wait_turn_end(&mut lines).await;
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 4, "main, side 1, side 2, main again");
+    assert_eq!(
+        reqs[1].messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![tea_protocol::Role::System, tea_protocol::Role::User, tea_protocol::Role::Assistant, tea_protocol::Role::User]
+    );
+    let text1 = side_request_text(&reqs[1]);
+    for needle in ["Hello main", "main reply", "First side question?"] {
+        assert!(text1.contains(needle), "first side request missing `{needle}`: {text1}");
+    }
+
+    // The second side question sees the main conversation, the first side Q/A
+    // and itself, in that order.
+    assert_eq!(
+        reqs[2].messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![
+            tea_protocol::Role::System,
+            tea_protocol::Role::User,
+            tea_protocol::Role::Assistant,
+            tea_protocol::Role::User,
+            tea_protocol::Role::Assistant,
+            tea_protocol::Role::User,
+        ]
+    );
+    let text2 = side_request_text(&reqs[2]);
+    for needle in ["Hello main", "main reply", "First side question?", "Side one answer", "Second side question, follow up?"] {
+        assert!(text2.contains(needle), "second side request missing `{needle}`: {text2}");
+    }
+    assert!(reqs[2].messages[0].text().contains("side question"), "side system prompt expected: {}", reqs[2].messages[0].text());
+
+    // Side turns never leak into the main conversation projected from the log.
+    assert_eq!(
+        reqs[3].messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![tea_protocol::Role::System, tea_protocol::Role::User, tea_protocol::Role::Assistant, tea_protocol::Role::User]
+    );
+    let main2 = side_request_text(&reqs[3]);
+    for needle in ["Hello main", "main reply", "Next main message"] {
+        assert!(main2.contains(needle), "second main request missing `{needle}`: {main2}");
+    }
+    assert!(!main2.contains("First side question?") && !main2.contains("Side one answer"), "side turns leaked into the main turn: {main2}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn rpc_side_question_reset_clears_side_history() {
+    let script = vec![MockProvider::text("main reply"), MockProvider::text("Before reset answer"), MockProvider::text("After reset answer")];
+    let (mut cw, mut lines, handle, mock) = start_capturing(script, PolicyMode::FullAccess).await;
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"Hello main"}"#).await;
+    let _ = wait_turn_end(&mut lines).await;
+
+    send(&mut cw, r#"{"id":"sq1","type":"side_question","text":"Before reset question?"}"#).await;
+    let (_, r1) = read_until_id(&mut lines, "sq1").await;
+    assert_eq!(r1["data"]["answer"], "Before reset answer", "{r1}");
+
+    send(&mut cw, r#"{"id":"rs1","type":"side_question_reset"}"#).await;
+    let (seen_reset, ack) = read_until_id(&mut lines, "rs1").await;
+    assert_eq!(ack["command"], "side_question_reset", "{ack}");
+    assert_eq!(ack["success"], true, "{ack}");
+    assert_eq!(ack["data"]["ok"], true, "{ack}");
+    assert!(seen_reset.iter().all(|v| v["type"] != "event"), "reset must not emit session events: {seen_reset:?}");
+
+    send(&mut cw, r#"{"id":"sq2","type":"side_question","text":"After reset question?"}"#).await;
+    let (_, r2) = read_until_id(&mut lines, "sq2").await;
+    assert_eq!(r2["success"], true, "{r2}");
+    assert_eq!(r2["data"]["answer"], "After reset answer", "{r2}");
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3, "main, side before reset, side after reset");
+    assert_eq!(
+        reqs[2].messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![tea_protocol::Role::System, tea_protocol::Role::User, tea_protocol::Role::Assistant, tea_protocol::Role::User],
+        "reset drops the side history but keeps the main context"
+    );
+    let text = side_request_text(&reqs[2]);
+    for needle in ["Hello main", "main reply", "After reset question?"] {
+        assert!(text.contains(needle), "post-reset side request missing `{needle}`: {text}");
+    }
+    assert!(!text.contains("Before reset question?") && !text.contains("Before reset answer"), "reset must drop the previous side turn: {text}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+/// Provider for the side-question concurrency test: the main turn answers
+/// immediately, the first side question streams `partial ` and then blocks
+/// until released, and later calls answer immediately.
+struct GatedSideProvider {
+    calls: AtomicU64,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    requests: Mutex<Vec<tea_llm::provider::ModelRequest>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for GatedSideProvider {
+    async fn stream(
+        &self,
+        req: tea_llm::provider::ModelRequest,
+        _cancel: CancellationToken,
+    ) -> Result<tea_llm::provider::EventStream, tea_llm::provider::LlmError> {
+        self.requests.lock().unwrap().push(req);
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let ok_events = |text: &str| MockProvider::text(text).into_iter().map(Ok::<_, tea_llm::provider::LlmError>).collect::<Vec<_>>();
+        if n == 0 {
+            return Ok(Box::pin(futures_util::stream::iter(ok_events("main reply"))));
+        }
+        if n > 1 {
+            return Ok(Box::pin(futures_util::stream::iter(ok_events("later side answer"))));
+        }
+        struct Gate {
+            phase: u8,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        let gate = Gate { phase: 0, started: self.started.clone(), release: self.release.clone() };
+        let stream = futures_util::stream::unfold(gate, |mut gate| async move {
+            match gate.phase {
+                0 => {
+                    gate.phase = 1;
+                    Some((Ok::<_, tea_llm::provider::LlmError>(StreamEvent::text("partial ")), gate))
+                }
+                1 => {
+                    gate.phase = 2;
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                    Some((Ok(StreamEvent::text("tail")), gate))
+                }
+                2 => {
+                    gate.phase = 3;
+                    Some((Ok(StreamEvent::finish(tea_protocol::FinishReason::Stop)), gate))
+                }
+                _ => None,
+            }
+        });
+        Ok(Box::pin(stream))
+    }
+}
+
+#[tokio::test]
+async fn rpc_side_question_busy_cancel_and_partial_answer() {
+    let dir = temp_ws("side_cancel");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(GatedSideProvider { calls: AtomicU64::new(0), started: started.clone(), release: release.clone(), requests: Mutex::new(Vec::new()) });
+    let provider: Arc<dyn Provider> = gated.clone();
+    let (mut cw, mut lines, handle) = start_in(dir.clone(), provider, PolicyMode::FullAccess, vec![], 3).await;
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"Hello main"}"#).await;
+    let ev = wait_turn_end(&mut lines).await;
+    assert_eq!(ev.last().unwrap()["data"]["outcome"], "finished");
+
+    // Start a side question; it streams one delta and then blocks inside the
+    // provider (past our cancel-aware stream loop).
+    send(&mut cw, r#"{"id":"sq1","type":"side_question","text":"First side question?"}"#).await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("side question did not start");
+
+    // A second side question while the first is in flight is rejected at once.
+    send(&mut cw, r#"{"id":"sq2","type":"side_question","text":"Overlapping side question?"}"#).await;
+    let (seen_busy, busy) = read_until_id(&mut lines, "sq2").await;
+    assert_eq!(busy["command"], "side_question", "{busy}");
+    assert_eq!(busy["success"], false, "{busy}");
+    assert!(busy["error"].as_str().unwrap_or("").contains("already running"), "{busy}");
+    assert!(
+        seen_busy
+            .iter()
+            .any(|v| v["type"] == "response" && v["command"] == "side_question_delta" && v["data"]["kind"] == "text" && v["data"]["delta"] == "partial "),
+        "the running side question's delta arrives before the busy rejection: {seen_busy:?}"
+    );
+
+    // Cancel: acknowledged immediately; the in-flight request then completes
+    // with its partial answer marked cancelled.
+    send(&mut cw, r#"{"id":"c1","type":"side_question_cancel"}"#).await;
+    let seen_cancel = read_until_responses(&mut lines, &["c1", "sq1"]).await;
+    let ack = seen_cancel.iter().find(|v| v["type"] == "response" && v["id"] == "c1").expect("cancel ack");
+    assert_eq!(ack["command"], "side_question_cancel", "{ack}");
+    assert_eq!(ack["success"], true, "{ack}");
+    assert_eq!(ack["data"]["ok"], true, "{ack}");
+    let done = seen_cancel.iter().find(|v| v["type"] == "response" && v["id"] == "sq1").expect("final sq1 response");
+    assert_eq!(done["command"], "side_question", "{done}");
+    assert_eq!(done["success"], true, "{done}");
+    assert_eq!(done["data"]["cancelled"], true, "{done}");
+    assert_eq!(done["data"]["answer"], "partial ", "{done}");
+    assert!(seen_cancel.iter().all(|v| v["type"] != "event"), "side question must not emit events: {seen_cancel:?}");
+
+    // The busy slot is released after the cancellation: a follow-up succeeds
+    // and does not see the cancelled turn.
+    send(&mut cw, r#"{"id":"sq3","type":"side_question","text":"After cancel question?"}"#).await;
+    let (_, r3) = read_until_id(&mut lines, "sq3").await;
+    assert_eq!(r3["success"], true, "{r3}");
+    assert_eq!(r3["data"]["answer"], "later side answer", "{r3}");
+    assert_eq!(r3["data"]["cancelled"], false, "{r3}");
+
+    let reqs = gated.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3, "main, cancelled side question, follow-up side question");
+    let text3 = side_request_text(&reqs[2]);
+    for needle in ["Hello main", "main reply", "After cancel question?"] {
+        assert!(text3.contains(needle), "side request after cancel missing `{needle}`: {text3}");
+    }
+    assert!(!text3.contains("First side question?") && !text3.contains("partial"), "cancelled side turns must not enter history: {text3}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_until_id(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_side_question_reset_cancels_the_in_flight_question() {
+    let dir = temp_ws("side_reset_inflight");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(GatedSideProvider { calls: AtomicU64::new(0), started: started.clone(), release: release.clone(), requests: Mutex::new(Vec::new()) });
+    let provider: Arc<dyn Provider> = gated.clone();
+    let (mut cw, mut lines, handle) = start_in(dir.clone(), provider, PolicyMode::FullAccess, vec![], 3).await;
+
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"Hello main"}"#).await;
+    let ev = wait_turn_end(&mut lines).await;
+    assert_eq!(ev.last().unwrap()["data"]["outcome"], "finished");
+
+    send(&mut cw, r#"{"id":"sq1","type":"side_question","text":"In-flight question?"}"#).await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("side question did not start");
+
+    // Reset cancels the in-flight side question and clears the slot so a new
+    // one can start right away.
+    send(&mut cw, r#"{"id":"rs1","type":"side_question_reset"}"#).await;
+    let seen = read_until_responses(&mut lines, &["rs1", "sq1"]).await;
+    let ack = seen.iter().find(|v| v["type"] == "response" && v["id"] == "rs1").expect("reset ack");
+    assert_eq!(ack["command"], "side_question_reset", "{ack}");
+    assert_eq!(ack["success"], true, "{ack}");
+    assert_eq!(ack["data"]["ok"], true, "{ack}");
+    let done = seen.iter().find(|v| v["type"] == "response" && v["id"] == "sq1").expect("final sq1 response");
+    assert_eq!(done["command"], "side_question", "{done}");
+    assert_eq!(done["success"], true, "{done}");
+    assert_eq!(done["data"]["cancelled"], true, "{done}");
+    assert_eq!(done["data"]["answer"], "partial ", "{done}");
+    assert!(seen.iter().all(|v| v["type"] != "event"), "reset must not emit session events: {seen:?}");
+
+    send(&mut cw, r#"{"id":"sq2","type":"side_question","text":"After reset in-flight question?"}"#).await;
+    let (_, r2) = read_until_id(&mut lines, "sq2").await;
+    assert_eq!(r2["success"], true, "{r2}");
+    assert_eq!(r2["data"]["answer"], "later side answer", "{r2}");
+    assert_eq!(r2["data"]["cancelled"], false, "{r2}");
+
+    let reqs = gated.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3, "main, reset-cancelled side question, follow-up side question");
+    let text2 = side_request_text(&reqs[2]);
+    for needle in ["Hello main", "main reply", "After reset in-flight question?"] {
+        assert!(text2.contains(needle), "side request after reset missing `{needle}`: {text2}");
+    }
+    assert!(!text2.contains("In-flight question?") && !text2.contains("partial"), "reset must drop the cancelled side turn: {text2}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_until_id(&mut lines, "s1").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,4 +1,5 @@
 use crate::protocol::{CommandFrame, RpcCommand, RpcOut};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -6,10 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tea_core::{ApprovalDecision, ApprovalHandler, ApprovalRequest, DeltaHook, RunConfig, RunOutcome, Runner};
-use tea_llm::provider::Provider;
+use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
 use tea_orchestrator::{Orchestrator, OrchestratorConfig, OrchestratorEvent, TaskApprovalHandler};
 use tea_policy::{PolicyEngine, PolicyMode, Rule};
-use tea_protocol::{Event, EventLog};
+use tea_protocol::{Block, Event, EventLog, Message, Role};
+use tea_tools::consent::{ConsentDecision, ConsentHandler, ConsentRequest};
+use tea_tools::question::{QuestionAnswer, QuestionHandler, QuestionRequest};
 use tea_tools::tool::{ToolCtx, ToolRegistry};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -117,6 +120,188 @@ impl ApprovalHandler for RpcApprovalHandler {
     }
 }
 
+/// Bridges Computer Use per-application consent prompts (`computer` /
+/// `computer_act` tools) to `consent_request` records and waits for the
+/// matching `consent_response` command. Fail-closed: a dropped waiter, a
+/// disconnected client or a closed channel all yield [`ConsentDecision::Deny`].
+struct RpcConsentHandler {
+    out_tx: mpsc::UnboundedSender<RpcOut>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<ConsentDecision>>>>,
+}
+
+/// Removes the pending entry when a `request_consent` future is dropped before
+/// an answer arrives (turn cancelled), so a late response cannot leave a stale
+/// sender behind.
+struct PendingConsentGuard<'a> {
+    pending: &'a Arc<Mutex<HashMap<String, oneshot::Sender<ConsentDecision>>>>,
+    id: Option<String>,
+}
+
+impl Drop for PendingConsentGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&id);
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ConsentHandler for RpcConsentHandler {
+    async fn request_consent(&self, request: ConsentRequest) -> ConsentDecision {
+        // Keep the request id (`consent_<tool call id>`); if a request with the
+        // same id is already pending, append a numeric suffix so both waiters
+        // can be resolved independently.
+        let id = {
+            let pending = self.pending.lock().unwrap();
+            if pending.contains_key(&request.id) {
+                let base = request.id.clone();
+                let mut n = 1u32;
+                loop {
+                    let cand = format!("{base}_{n}");
+                    if !pending.contains_key(&cand) {
+                        break cand;
+                    }
+                    n += 1;
+                }
+            } else {
+                request.id.clone()
+            }
+        };
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        let mut guard = PendingConsentGuard { pending: &self.pending, id: Some(id.clone()) };
+        let data = serde_json::json!({
+            "request_id": &id,
+            "app_id": request.app_id,
+            "app_name": request.app_name,
+            "exe_path": request.exe_path,
+            "reason": request.reason,
+        });
+        if self.out_tx.send(RpcOut::ok(None, "consent_request", Some(data))).is_err() {
+            guard.id = None;
+            self.pending.lock().unwrap().remove(&id);
+            return ConsentDecision::Deny;
+        }
+        match rx.await {
+            Ok(decision) => {
+                guard.id = None;
+                decision
+            }
+            // The sender was dropped (shutdown / cancelled turn): fail closed.
+            Err(_) => {
+                guard.id = None;
+                ConsentDecision::Deny
+            }
+        }
+    }
+}
+
+/// Wire name of a consent decision → [`ConsentDecision`]. Unknown or malformed
+/// strings fail closed to [`ConsentDecision::Deny`].
+fn consent_decision_from_str(decision: &str) -> ConsentDecision {
+    match decision.trim().to_ascii_lowercase().as_str() {
+        "allow_once" => ConsentDecision::AllowOnce,
+        "allow_session" => ConsentDecision::AllowSession,
+        "allow_always" => ConsentDecision::AllowAlways,
+        _ => ConsentDecision::Deny,
+    }
+}
+
+/// Bridges `ask_user_question` to `user_question_request` records and waits
+/// for `user_question_response` / `user_question_cancel`. A response that
+/// arrives after the tool's timed timeout (or with no pending entry) is kept
+/// in `late` and drained by the kernel on the next model step.
+struct RpcQuestionHandler {
+    out_tx: mpsc::UnboundedSender<RpcOut>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswer>>>>,
+    late: Arc<Mutex<Vec<(String, QuestionAnswer)>>>,
+}
+
+/// Removes the pending entry when an `ask` future is dropped before an answer
+/// arrives (timed timeout), so a later response lands in `late`.
+struct PendingQuestionGuard<'a> {
+    pending: &'a Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswer>>>>,
+    id: Option<String>,
+}
+
+impl Drop for PendingQuestionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&id);
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl QuestionHandler for RpcQuestionHandler {
+    async fn ask(&self, mut request: QuestionRequest) -> QuestionAnswer {
+        // Keep the request id (derived from the tool call id) unless it is
+        // already pending, in which case append a numeric suffix.
+        {
+            let pending = self.pending.lock().unwrap();
+            if pending.contains_key(&request.id) {
+                let base = request.id.clone();
+                let mut n = 1u32;
+                loop {
+                    let cand = format!("{base}_{n}");
+                    if !pending.contains_key(&cand) {
+                        request.id = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        let id = request.id.clone();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        let mut guard = PendingQuestionGuard { pending: &self.pending, id: Some(id.clone()) };
+        let data = serde_json::to_value(&request).unwrap_or(serde_json::Value::Null);
+        if self.out_tx.send(RpcOut::ok(None, "user_question_request", Some(data))).is_err() {
+            guard.id = None;
+            self.pending.lock().unwrap().remove(&id);
+            return QuestionAnswer::Cancelled;
+        }
+        match rx.await {
+            Ok(answer) => {
+                guard.id = None;
+                answer
+            }
+            Err(_) => {
+                guard.id = None;
+                QuestionAnswer::Cancelled
+            }
+        }
+    }
+
+    fn take_late_answers(&self) -> Vec<(String, QuestionAnswer)> {
+        self.late.lock().map(|mut late| std::mem::take(&mut *late)).unwrap_or_default()
+    }
+}
+
+fn deliver_question_answer(
+    pending: &Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswer>>>>,
+    late: &Arc<Mutex<Vec<(String, QuestionAnswer)>>>,
+    out_tx: &mpsc::UnboundedSender<RpcOut>,
+    req_id: Option<String>,
+    qid: &str,
+    command: &str,
+    answer: QuestionAnswer,
+) {
+    let sender = pending.lock().unwrap().remove(qid).filter(|tx| !tx.is_closed());
+    if let Some(tx) = sender {
+        let _ = tx.send(answer);
+        let _ = out_tx.send(RpcOut::ok(req_id, command, Some(serde_json::json!({"accepted": true, "id": qid, "pending": false}))));
+    } else {
+        late.lock().unwrap().push((qid.to_string(), answer));
+        let _ = out_tx.send(RpcOut::ok(req_id, command, Some(serde_json::json!({"accepted": true, "id": qid, "late": true}))));
+    }
+}
+
 /// JSONL RPC server over an async reader/writer pair (stdio in the CLI).
 /// Bridges orchestrated-task approvals to the same pending map / request
 /// stream as main-session approvals (ids prefixed `tapr-`, `task_id` set).
@@ -161,6 +346,9 @@ impl TaskApprovalHandler for RpcTaskApprovalHandler {
 pub struct RpcServer {
     config: RpcConfig,
     runner: Arc<Runner>,
+    /// Provider used for side questions (the runner's provider; side questions
+    /// are a direct, tool-free model call outside the turn machinery).
+    provider: Arc<dyn Provider>,
     /// Shared permission policy handed to the runner (and orchestrator).
     /// Kept here so `set_policy_mode` can switch the live mode between turns.
     policy: Arc<PolicyEngine>,
@@ -168,7 +356,104 @@ pub struct RpcServer {
     out_tx: mpsc::UnboundedSender<RpcOut>,
     out_rx: Mutex<Option<mpsc::UnboundedReceiver<RpcOut>>>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    /// Pending Computer Use app-consent prompts awaiting a `consent_response`.
+    pending_consents: Arc<Mutex<HashMap<String, oneshot::Sender<ConsentDecision>>>>,
+    pending_questions: Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswer>>>>,
+    late_answers: Arc<Mutex<Vec<(String, QuestionAnswer)>>>,
     orchestrator: Orchestrator,
+}
+
+/// System prompt for side questions: the main conversation is read-only
+/// context and the side answer must not act on the workspace.
+const SIDE_SYSTEM_PROMPT: &str = "You are answering a side question about the conversation shown above. Use the conversation as context; answer the question concisely and directly. This side conversation is separate from the main conversation: do not modify files, run tools, or claim to have changed anything.";
+
+/// In-memory state for the side-question panel. Side Q/A turns live only here
+/// (never in the session event log), so follow-ups see prior side turns while
+/// the main conversation stays untouched.
+#[derive(Default)]
+struct SideState {
+    /// Prior side-question exchanges (`Message::user`, `Message::assistant`).
+    messages: Vec<Message>,
+    /// Cancellation token of the in-flight side question; `Some` means busy.
+    cancel: Option<CancellationToken>,
+    /// Monotonic id of the latest side request. A finishing request only
+    /// releases the slot / appends history while it is still the current
+    /// generation (a reset bumps it and clears the slot itself).
+    generation: u64,
+}
+
+/// Final `side_question` record for a finished (or failed) side request.
+fn side_question_response(id: Option<String>, outcome: Result<(String, bool), String>) -> RpcOut {
+    match outcome {
+        Ok((answer, cancelled)) => RpcOut::ok(id, "side_question", Some(serde_json::json!({"answer": answer, "cancelled": cancelled}))),
+        Err(message) => RpcOut::err(id, "side_question", message),
+    }
+}
+
+/// Cancel the in-flight side question, if any, without touching the history.
+/// The running task still delivers its own final response (with the partial
+/// answer and `cancelled: true`).
+fn cancel_side_question(side: &Arc<Mutex<SideState>>) {
+    let token = side.lock().ok().and_then(|state| state.cancel.clone());
+    if let Some(token) = token {
+        token.cancel();
+    }
+}
+
+/// Stream a side-question answer from `provider`, forwarding text/reasoning
+/// deltas as `side_question_delta` records and honouring `cancel`.
+///
+/// Returns `Ok((answer, cancelled))` on completion or cancellation (with the
+/// partial answer streamed so far) and `Err(message)` on a provider error.
+/// No tools are offered or run and nothing is written to the session log.
+async fn stream_side_answer(
+    provider: Arc<dyn Provider>,
+    req: ModelRequest,
+    cancel: CancellationToken,
+    out_tx: &mpsc::UnboundedSender<RpcOut>,
+) -> Result<(String, bool), String> {
+    // Race stream establishment with cancellation so cancel/reset/shutdown take
+    // effect immediately even if the provider has not connected yet.
+    let established = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok((String::new(), true)),
+        r = provider.stream(req, cancel.clone()) => r,
+    };
+    let mut stream = match established {
+        Ok(stream) => stream,
+        Err(e) => {
+            if cancel.is_cancelled() || tea_llm::is_cancelled_error(&e) {
+                return Ok((String::new(), true));
+            }
+            return Err(format!("side question failed: {e}"));
+        }
+    };
+    let mut answer = String::new();
+    loop {
+        tokio::select! {
+            biased;
+            // Cancellation wins over a pending item: stop now and keep the
+            // partial answer already streamed.
+            _ = cancel.cancelled() => return Ok((answer, true)),
+            item = stream.next() => match item {
+                None => return Ok((answer, false)),
+                Some(Ok(StreamEvent::TextDelta { text })) => {
+                    answer.push_str(&text);
+                    let _ = out_tx.send(RpcOut::ok(None, "side_question_delta", Some(serde_json::json!({"kind": "text", "delta": text}))));
+                }
+                Some(Ok(StreamEvent::ReasoningDelta { text })) => {
+                    let _ = out_tx.send(RpcOut::ok(None, "side_question_delta", Some(serde_json::json!({"kind": "reasoning", "delta": text}))));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    if cancel.is_cancelled() || tea_llm::is_cancelled_error(&e) {
+                        return Ok((answer, true));
+                    }
+                    return Err(format!("side question failed: {e}"));
+                }
+            }
+        }
+    }
 }
 
 fn taint_state(log: &EventLog) -> Option<String> {
@@ -210,8 +495,130 @@ fn policy_rules_with_current_grants(config: &RpcConfig) -> Result<Vec<Rule>, Str
     Ok(rules)
 }
 
+/// JSON shape of a session search hit: a superset of the legacy
+/// `tea_workspace::sessions::SessionHit` key set (`session_id`, `seq`, `kind`,
+/// `snippet`) so existing consumers keep working.
+fn session_search_hit_json(hit: &tea_search::SessionHit) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": hit.session_id,
+        "seq": hit.best_seq,
+        "kind": hit.kind,
+        "snippet": hit.snippet,
+        "score": hit.score,
+        "title": hit.title,
+        "updated_at": hit.updated_at,
+        "spans": hit.spans,
+        "snippet_start": hit.snippet_start,
+        "best_seq": hit.best_seq,
+        "match_count": hit.match_count,
+    })
+}
+
+fn parse_session_search_fields(raw: Option<&[String]>) -> Result<Option<Vec<tea_search::Field>>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let mut fields: Vec<tea_search::Field> = Vec::new();
+    for name in raw {
+        for part in name.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let field = tea_search::Field::from_str(part)
+                .ok_or_else(|| format!("unknown search field `{part}` (expected title, user, assistant, thinking, tool_name, tool_args)"))?;
+            if !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
+    }
+    Ok((!fields.is_empty()).then_some(fields))
+}
+
+/// Run `search_sessions` against the session logs of `config.workspace`.
+///
+/// Uses the explicit RPC config roots (`config.config_dir`) rather than the
+/// process-wide default so embedded hosts and tests stay isolated.
+fn search_sessions_data(
+    config: &RpcConfig,
+    query: &str,
+    session: Option<&str>,
+    fields: Option<&[String]>,
+    limit: Option<usize>,
+    include_within: bool,
+) -> Result<serde_json::Value, String> {
+    let fields = parse_session_search_fields(fields)?;
+    let new_root = tea_workspace::sessions::sessions_root_in(&config.config_dir, &config.workspace);
+    let legacy_root = tea_workspace::sessions::legacy_sessions_root(&config.workspace);
+    let sources: Vec<tea_search::SessionSource> = tea_workspace::sessions::list_session_dirs_in(&new_root, &legacy_root)
+        .into_iter()
+        .map(|s| tea_search::SessionSource { session_id: s.id, events_path: s.events })
+        .collect();
+    let mut req = tea_search::SearchRequest::new(query);
+    req.session_filter = session.map(str::to_string).filter(|s| !s.is_empty());
+    req.fields = fields;
+    req.limit = limit.unwrap_or(tea_search::DEFAULT_LIMIT);
+    req.include_within = include_within;
+    let index_dir = tea_search::default_index_dir(&config.config_dir, &config.workspace);
+    let frames = match tea_search::SessionSearch::open(&index_dir) {
+        Ok(engine) => {
+            // Best-effort incremental sync before searching.
+            let _ = engine.sync(&sources);
+            engine.search_blocking(&req, &sources)
+        }
+        Err(_) => {
+            let mut frames = Vec::new();
+            tea_search::scan_search(&sources, &req, &mut |frame| frames.push(frame)).map(|_| frames)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+
+    let mut hits: Vec<tea_search::SessionHit> = Vec::new();
+    let mut within = serde_json::Map::new();
+    for frame in frames {
+        match frame {
+            tea_search::SearchFrame::SessionHits { hits: batch, .. } => hits.extend(batch),
+            tea_search::SearchFrame::WithinSession { session_id, hits: docs } => {
+                within.insert(session_id, serde_json::to_value(docs).unwrap_or(serde_json::Value::Null));
+            }
+            tea_search::SearchFrame::Done { .. } => {}
+        }
+    }
+    Ok(serde_json::json!({
+        "hits": hits.iter().map(session_search_hit_json).collect::<Vec<_>>(),
+        "within": serde_json::Value::Object(within),
+    }))
+}
+
+/// Board discovered for this RPC server's workspace and `config_dir`.
+fn rpc_team_board(config: &RpcConfig) -> tea_team::Board {
+    tea_team::Board::discover(&config.workspace, &config.config_dir)
+}
+
+/// Execute a Team tool as the human `user` member and send the matching
+/// `team_*` response (tool errors become `RpcOut::err`, not disconnects).
+fn send_team_tool(out_tx: &mpsc::UnboundedSender<RpcOut>, id: Option<String>, command: &str, board: &tea_team::Board, tool: &str, args: serde_json::Value) {
+    let out = match tea_team::tools::call_tool(board, "user", tool, &args) {
+        Ok(value) => RpcOut::ok(id, command, Some(value)),
+        Err(e) => RpcOut::err(id, command, e),
+    };
+    let _ = out_tx.send(out);
+}
+
 impl RpcServer {
-    pub fn new(config: RpcConfig, provider: Arc<dyn Provider>, registry: Arc<ToolRegistry>, log: Arc<Mutex<EventLog>>) -> Self {
+    pub fn new(mut config: RpcConfig, provider: Arc<dyn Provider>, registry: Arc<ToolRegistry>, log: Arc<Mutex<EventLog>>) -> Self {
+        // Honor `[team] enabled` from config (the CLI's RPC path applies the
+        // effective settings before constructing RpcConfig). Root the Team
+        // board at this RpcConfig's `config_dir` when no explicit home is set
+        // so tests/embedded hosts stay isolated from the user's real `~/.tea`.
+        if config.run_cfg.team_home.is_none() {
+            config.run_cfg.team_home = Some(config.config_dir.clone());
+        }
+        // Register a file-backed session in the workspace project registry (best
+        // effort) so session pickers and search discover RPC-started sessions.
+        // In-memory logs (tests) have no file path and are skipped.
+        if let Ok(log_guard) = log.lock() {
+            if let Some(events_path) = log_guard.file_path() {
+                let sessions_root = tea_workspace::sessions::sessions_root_in(&config.config_dir, &config.workspace);
+                let cwd = config.workspace.to_string_lossy().into_owned();
+                let _ =
+                    tea_workspace::registry::register_session(&sessions_root, &log_guard.session_id, &events_path.to_string_lossy(), None, Some(&cwd), None);
+            }
+        }
         let artifacts = config.workspace.join(".tea/artifacts");
         let mut ctx = ToolCtx::new(&config.workspace, &artifacts);
         ctx.verify_commands = config.verify_commands.clone();
@@ -237,12 +644,21 @@ impl RpcServer {
         let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU64::new(0));
         let approver = Arc::new(RpcApprovalHandler { out_tx: out_tx.clone(), pending: pending_approvals.clone(), next_id: next_id.clone() });
+        let pending_questions: Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswer>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let late_answers: Arc<Mutex<Vec<(String, QuestionAnswer)>>> = Arc::new(Mutex::new(Vec::new()));
+        let questioner = Arc::new(RpcQuestionHandler { out_tx: out_tx.clone(), pending: pending_questions.clone(), late: late_answers.clone() });
+        let pending_consents: Arc<Mutex<HashMap<String, oneshot::Sender<ConsentDecision>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let consent_handler = Arc::new(RpcConsentHandler { out_tx: out_tx.clone(), pending: pending_consents.clone() });
         let out_tx_delta = out_tx.clone();
         let delta_hook: DeltaHook = Arc::new(move |step, kind, delta| {
             let _ = out_tx_delta.send(RpcOut::StreamDelta { item_id: format!("step-{step}"), kind: kind.to_string(), delta: delta.to_string() });
         });
-        let mut runner =
-            Runner::new(provider.clone(), registry.clone(), log.clone(), ctx).with_policy(policy.clone()).with_approver(approver).with_delta_hook(delta_hook);
+        let mut runner = Runner::new(provider.clone(), registry.clone(), log.clone(), ctx)
+            .with_policy(policy.clone())
+            .with_approver(approver)
+            .with_questioner(questioner)
+            .with_consent(consent_handler.clone())
+            .with_delta_hook(delta_hook);
         if let Some(vm) = &config.verifier_model {
             runner = runner.with_verifier(Arc::new(tea_core::ProviderVerifier::new(provider.clone(), vm.clone())));
         }
@@ -272,7 +688,20 @@ impl RpcServer {
             max_concurrent: config.task_max_concurrent.max(1),
             approver: task_approver,
         });
-        Self { config, runner, policy: policy_handle, log, out_tx, out_rx: Mutex::new(Some(out_rx)), pending_approvals, orchestrator }
+        Self {
+            config,
+            runner,
+            provider,
+            policy: policy_handle,
+            log,
+            out_tx,
+            out_rx: Mutex::new(Some(out_rx)),
+            pending_approvals,
+            pending_consents,
+            pending_questions,
+            late_answers,
+            orchestrator,
+        }
     }
 
     pub async fn run<R, W>(mut self, reader: R, writer: W) -> std::io::Result<()>
@@ -341,6 +770,9 @@ impl RpcServer {
         self.orchestrator.resume_queued();
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<RunOutcome>();
         let mut active_cancel: Option<CancellationToken> = None;
+        // Side-question panel state: in-memory only, independent of the main
+        // turn machinery and the session EventLog.
+        let side_state = Arc::new(Mutex::new(SideState::default()));
         // Events already present at startup (e.g. a resumed session) are history,
         // not live stream: clients load them explicitly via `get_events`. Only
         // events appended from now on are pushed as `event` records, so a client
@@ -361,6 +793,7 @@ impl RpcServer {
                         if let Some(c) = active_cancel.take() {
                             c.cancel();
                         }
+                        cancel_side_question(&side_state);
                         break;
                     };
                     let trimmed = raw.trim();
@@ -547,20 +980,19 @@ impl RpcServer {
                                 .unwrap_or_default();
                             let before = msgs.len();
                             let cfg = self.config.run_cfg.clone();
+                            let log = self.log.clone();
                             // Manual "Compact now" keeps only the last 4 messages
                             // verbatim (automatic compaction keeps 8), so it still
                             // folds a short history such as one left right after an
-                            // auto-compaction.
-                            match self.runner.compact_messages_with_keep_recent(&msgs, &task, &cfg, 4).await {
-                                Some((new_messages, result)) => {
-                                    let snapshot: Vec<tea_protocol::Message> = new_messages
-                                        .into_iter()
-                                        .filter(|m| m.role != tea_protocol::Role::System)
-                                        .collect();
-                                    let after = snapshot.len();
+                            // auto-compaction. The events are written inside the
+                            // compaction bracket (`compact_messages_with_keep_recent_and_events`).
+                            match self
+                                .runner
+                                .compact_messages_with_keep_recent_and_events(&msgs, &task, &cfg, 4, |new_messages, result| {
+                                    let snapshot: Vec<tea_protocol::Message> =
+                                        new_messages.iter().filter(|m| m.role != tea_protocol::Role::System).cloned().collect();
                                     let summary_chars = result.summary.chars().count();
-                                    {
-                                        let mut log = self.log.lock().unwrap();
+                                    if let Ok(mut log) = log.lock() {
                                         log.emit(
                                             "context/compacted",
                                             serde_json::json!({
@@ -575,11 +1007,14 @@ impl RpcServer {
                                         );
                                         let checkpoint = serde_json::to_value(&result.checkpoint).unwrap_or_default();
                                         log.emit("context/checkpoint", checkpoint);
-                                        log.emit(
-                                            "context/snapshot",
-                                            serde_json::json!({"messages": snapshot, "reason": "manual"}),
-                                        );
+                                        log.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "manual"}));
                                     }
+                                })
+                                .await
+                            {
+                                Some((new_messages, result)) => {
+                                    let after = new_messages.iter().filter(|m| m.role != tea_protocol::Role::System).count();
+                                    let summary_chars = result.summary.chars().count();
                                     let _ = out_tx.send(RpcOut::ok(
                                         id,
                                         "compact",
@@ -618,6 +1053,111 @@ impl RpcServer {
                                 id,
                                 "cancel",
                                 Some(serde_json::json!({"cancelled": cancelled})),
+                            ));
+                        }
+                        RpcCommand::SideQuestion { text } => {
+                            // One side question at a time; a request arriving
+                            // while another is running is rejected immediately.
+                            let started = {
+                                let mut state = side_state.lock().unwrap();
+                                if state.cancel.is_some() {
+                                    None
+                                } else {
+                                    let token = CancellationToken::new();
+                                    state.generation = state.generation.wrapping_add(1);
+                                    state.cancel = Some(token.clone());
+                                    Some((token, state.generation))
+                                }
+                            };
+                            let Some((cancel, generation)) = started else {
+                                let _ = out_tx.send(RpcOut::err(id, "side_question", "a side question is already running"));
+                                continue;
+                            };
+                            let cfg = self.config.run_cfg.clone();
+                            if cfg.model.trim().is_empty() {
+                                let mut state = side_state.lock().unwrap();
+                                if state.generation == generation {
+                                    state.cancel = None;
+                                }
+                                drop(state);
+                                let _ = out_tx.send(RpcOut::err(id, "side_question", "side question failed: no model is configured"));
+                                continue;
+                            }
+                            // Context for the side question: the main conversation
+                            // projected from the event log, without system messages
+                            // (the side prompt replaces the main system prompt), plus
+                            // the in-memory side history and the new question.
+                            let conversation: Vec<Message> = {
+                                let log = self.log.lock().unwrap();
+                                tea_session::derive_messages(log.events()).into_iter().filter(|m| m.role != Role::System).collect()
+                            };
+                            let history: Vec<Message> = side_state.lock().unwrap().messages.clone();
+                            let mut messages: Vec<Message> = Vec::with_capacity(conversation.len() + history.len() + 2);
+                            messages.push(Message::system(SIDE_SYSTEM_PROMPT));
+                            messages.extend(conversation);
+                            messages.extend(history);
+                            messages.push(Message::user(text.clone()));
+                            let req = ModelRequest {
+                                model: cfg.model.clone(),
+                                messages,
+                                tools: Vec::new(),
+                                max_output_tokens: Some(cfg.max_output_tokens.unwrap_or(2048)),
+                                temperature: cfg.temperature,
+                                reasoning_effort: cfg.reasoning_effort.clone(),
+                            };
+                            let provider = self.provider.clone();
+                            let out_tx_side = out_tx.clone();
+                            let side = side_state.clone();
+                            // Runs as its own task so the command loop keeps
+                            // serving cancel/reset/shutdown meanwhile. Nothing here
+                            // touches the runner, approvals or the event log.
+                            tokio::spawn(async move {
+                                let outcome = stream_side_answer(provider, req, cancel, &out_tx_side).await;
+                                {
+                                    let mut state = side.lock().unwrap();
+                                    // Only the current request may update the history
+                                    // or release the busy slot (a reset bumps the
+                                    // generation and clears both itself).
+                                    if state.generation == generation {
+                                        state.cancel = None;
+                                        // Successful answers join the in-memory side
+                                        // history so follow-ups see prior side turns.
+                                        if let Ok((answer, false)) = &outcome {
+                                            if !answer.trim().is_empty() {
+                                                state.messages.push(Message::user(text));
+                                                state.messages.push(Message::assistant(vec![Block::text(answer.clone())]));
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = out_tx_side.send(side_question_response(id, outcome));
+                            });
+                        }
+                        RpcCommand::SideQuestionCancel => {
+                            cancel_side_question(&side_state);
+                            let _ = out_tx.send(RpcOut::ok(
+                                id,
+                                "side_question_cancel",
+                                Some(serde_json::json!({"ok": true})),
+                            ));
+                        }
+                        RpcCommand::SideQuestionReset => {
+                            let running = {
+                                let mut state = side_state.lock().unwrap();
+                                state.messages.clear();
+                                // Invalidate the in-flight generation so its task
+                                // cannot repopulate the history or release the slot
+                                // of a newer request.
+                                state.generation = state.generation.wrapping_add(1);
+                                state.cancel.take()
+                            };
+                            if let Some(token) = running {
+                                token.cancel();
+                            }
+                            let _ = out_tx.send(RpcOut::ok(
+                                id,
+                                "side_question_reset",
+                                Some(serde_json::json!({"ok": true})),
                             ));
                         }
                         RpcCommand::ApprovalResponse { request_id, decision, feedback } => {
@@ -669,6 +1209,41 @@ impl RpcServer {
                                 }
                             }
                         }
+                        RpcCommand::ConsentResponse { request_id, decision } => {
+                            // Answer a pending Computer Use consent prompt. Unknown
+                            // decision strings fail closed to Deny; missing or already
+                            // resolved ids are ignored (a late answer after a cancelled
+                            // turn must not break the session).
+                            let dec = consent_decision_from_str(&decision);
+                            let sender = self.pending_consents.lock().unwrap().remove(&request_id);
+                            if let Some(tx) = sender {
+                                let _ = tx.send(dec);
+                                let _ = out_tx.send(RpcOut::ok(
+                                    id,
+                                    "consent_response",
+                                    Some(serde_json::json!({
+                                        "accepted": true,
+                                        "request_id": request_id,
+                                        "decision": dec.as_str(),
+                                    })),
+                                ));
+                            }
+                        }
+                        RpcCommand::UserQuestionResponse { id: qid, selected, text, cancelled } => {
+                            let answer = if cancelled {
+                                QuestionAnswer::Cancelled
+                            } else if !selected.is_empty() {
+                                QuestionAnswer::Selected { selected }
+                            } else if let Some(t) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                QuestionAnswer::FreeText { text: t.to_string() }
+                            } else {
+                                QuestionAnswer::Cancelled
+                            };
+                            deliver_question_answer(&self.pending_questions, &self.late_answers, &out_tx, id, &qid, "user_question_response", answer);
+                        }
+                        RpcCommand::UserQuestionCancel { id: qid } => {
+                            deliver_question_answer(&self.pending_questions, &self.late_answers, &out_tx, id, &qid, "user_question_cancel", QuestionAnswer::Cancelled);
+                        }
                         RpcCommand::SetReasoningEffort { effort } => {
                             // Allowed while a turn is running: the active turn
                             // already cloned run_cfg, so the new level applies to
@@ -688,8 +1263,10 @@ impl RpcServer {
                             }
                         }
                         RpcCommand::SetMaxSteps { max_steps } => {
-                            let n = max_steps.clamp(1, 2000);
-                            let max_tool_calls = n.saturating_mul(4).max(128);
+                            // `0` = unlimited; positive values scale the
+                            // tool-call budget as `max_steps * 4`. No upper clamp.
+                            let n = max_steps;
+                            let max_tool_calls = if n == 0 { 0 } else { n.saturating_mul(4) };
                             self.config.run_cfg.budget.max_steps = n;
                             self.config.run_cfg.budget.max_tool_calls = max_tool_calls;
                             let _ = out_tx.send(RpcOut::ok(
@@ -1039,15 +1616,133 @@ impl RpcServer {
                                 let _ = out_tx.send(RpcOut::err(id, "task_apply", e));
                             }
                         },
+                        RpcCommand::SearchSessions { query, session, fields, limit, include_within } => {
+                            match search_sessions_data(&self.config, &query, session.as_deref(), fields.as_deref(), limit, include_within) {
+                                Ok(data) => {
+                                    let _ = out_tx.send(RpcOut::ok(id, "search_sessions", Some(data)));
+                                }
+                                Err(e) => {
+                                    let _ = out_tx.send(RpcOut::err(id, "search_sessions", e));
+                                }
+                            }
+                        }
+                        RpcCommand::TeamSnapshot => {
+                            let board = rpc_team_board(&self.config);
+                            let out = match board
+                                .snapshot()
+                                .map_err(|e| e.to_string())
+                                .and_then(|state| serde_json::to_value(&state).map_err(|e| e.to_string()))
+                            {
+                                Ok(state) => RpcOut::ok(id, "team_snapshot", Some(state)),
+                                Err(e) => RpcOut::err(id, "team_snapshot", e),
+                            };
+                            let _ = out_tx.send(out);
+                        }
+                        RpcCommand::TeamTaskCreate { title, description, deps, priority, tags, files } => {
+                            let board = rpc_team_board(&self.config);
+                            let mut args = serde_json::Map::new();
+                            args.insert("title".into(), serde_json::Value::String(title));
+                            args.insert("description".into(), serde_json::Value::String(description));
+                            if !deps.is_empty() {
+                                args.insert("deps".into(), serde_json::json!(deps));
+                            }
+                            if let Some(priority) = priority {
+                                args.insert("priority".into(), serde_json::Value::String(priority));
+                            }
+                            if !tags.is_empty() {
+                                args.insert("tags".into(), serde_json::json!(tags));
+                            }
+                            if !files.is_empty() {
+                                args.insert("files".into(), serde_json::json!(files));
+                            }
+                            send_team_tool(&out_tx, id, "team_task_create", &board, "team_task_create", serde_json::Value::Object(args));
+                        }
+                        RpcCommand::TeamTaskUpdate { id: task_id, rev, status, claim, release, owner, note, result } => {
+                            let board = rpc_team_board(&self.config);
+                            let mut args = serde_json::Map::new();
+                            args.insert("id".into(), serde_json::Value::String(task_id));
+                            args.insert("rev".into(), serde_json::Value::from(rev));
+                            if let Some(status) = status {
+                                args.insert("status".into(), serde_json::Value::String(status));
+                            }
+                            if claim {
+                                args.insert("claim".into(), serde_json::Value::Bool(true));
+                            }
+                            if release {
+                                args.insert("release".into(), serde_json::Value::Bool(true));
+                            }
+                            if let Some(owner) = owner {
+                                args.insert("owner".into(), serde_json::Value::String(owner));
+                            }
+                            if let Some(note) = note {
+                                args.insert("note".into(), serde_json::Value::String(note));
+                            }
+                            if let Some(result) = result {
+                                args.insert("result".into(), serde_json::Value::String(result));
+                            }
+                            send_team_tool(&out_tx, id, "team_task_update", &board, "team_task_update", serde_json::Value::Object(args));
+                        }
+                        RpcCommand::TeamTaskComment { id: task_id, text } => {
+                            let board = rpc_team_board(&self.config);
+                            send_team_tool(
+                                &out_tx,
+                                id,
+                                "team_task_comment",
+                                &board,
+                                "team_task_comment",
+                                serde_json::json!({"id": task_id, "text": text}),
+                            );
+                        }
+                        RpcCommand::TeamMessageSend { to, text, kind, refs } => {
+                            let board = rpc_team_board(&self.config);
+                            let mut args = serde_json::Map::new();
+                            if let Some(to) = to {
+                                args.insert("to".into(), serde_json::Value::String(to));
+                            }
+                            args.insert("text".into(), serde_json::Value::String(text));
+                            if let Some(kind) = kind {
+                                args.insert("kind".into(), serde_json::Value::String(kind));
+                            }
+                            if !refs.is_empty() {
+                                args.insert("refs".into(), serde_json::json!(refs));
+                            }
+                            send_team_tool(&out_tx, id, "team_message_send", &board, "team_message_send", serde_json::Value::Object(args));
+                        }
+                        RpcCommand::TeamMemberRead { member_id } => {
+                            let board = rpc_team_board(&self.config);
+                            send_team_tool(
+                                &out_tx,
+                                id,
+                                "team_member_read",
+                                &board,
+                                "team_member_read",
+                                serde_json::json!({"member_id": member_id}),
+                            );
+                        }
+                        RpcCommand::TeamMarkRead { last_seq } => {
+                            let board = rpc_team_board(&self.config);
+                            send_team_tool(
+                                &out_tx,
+                                id,
+                                "team_mark_read",
+                                &board,
+                                "team_read",
+                                serde_json::json!({"last_seq": last_seq}),
+                            );
+                        }
                         RpcCommand::Shutdown => {
                             self.orchestrator.shutdown();
                             if let Some(c) = &active_cancel {
                                 c.cancel();
                             }
+                            cancel_side_question(&side_state);
                             for (_, tx) in self.pending_approvals.lock().unwrap().drain() {
                                 let _ = tx.send(ApprovalDecision::Deny {
                                     feedback: Some("shutdown".into()),
                                 });
+                            }
+                            for (_, tx) in self.pending_consents.lock().unwrap().drain() {
+                                let _ = tx.send(ConsentDecision::Deny);
                             }
                             let _ = out_tx.send(RpcOut::ok(
                                 id,
@@ -1152,7 +1847,7 @@ mod step_timeout_tests {
         send(&mut cw, r#"{"id":"g0","type":"get_state"}"#).await;
         let s0 = wait_response(&mut lines, "g0").await;
         assert_eq!(s0["success"], true, "{s0}");
-        assert_eq!(s0["data"]["step_timeout_secs"], 0, "RunConfig::new defaults to no step limit: {s0}");
+        assert_eq!(s0["data"]["step_timeout_secs"], 300, "RunConfig::new defaults to the 300 s per-step timeout: {s0}");
 
         send(&mut cw, r#"{"id":"t1","type":"set_step_timeout","secs":120}"#).await;
         let t1 = wait_response(&mut lines, "t1").await;

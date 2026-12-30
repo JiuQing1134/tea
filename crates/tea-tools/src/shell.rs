@@ -459,7 +459,10 @@ pub struct ShellTool {
 
 impl Default for ShellTool {
     fn default() -> Self {
-        Self { default_timeout_ms: 120_000, max_timeout_ms: 600_000 }
+        // Aligned with the default per-step timeout (300 s): a foreground
+        // command that runs past the deadline is adopted as a background job
+        // (partial output + job id) instead of being killed.
+        Self { default_timeout_ms: 300_000, max_timeout_ms: 600_000 }
     }
 }
 

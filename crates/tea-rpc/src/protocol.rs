@@ -1,12 +1,37 @@
 use serde::{Deserialize, Serialize};
 use tea_protocol::Event;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CommandFrame {
     #[serde(default)]
     pub id: Option<String>,
     #[serde(flatten)]
     pub command: RpcCommand,
+}
+
+impl<'de> Deserialize<'de> for CommandFrame {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let cmd_type = map.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        // `user_question_response` / `user_question_cancel` carry the question id
+        // in `id` (the same key as the outer request-correlation id), and
+        // `team_task_update` / `team_task_comment` carry the task id in `id`;
+        // those commands keep `id` for the inner variant and have no outer id.
+        let id = if matches!(cmd_type.as_str(), "user_question_response" | "user_question_cancel" | "team_task_update" | "team_task_comment") {
+            None
+        } else {
+            match map.remove("id") {
+                Some(serde_json::Value::String(s)) => Some(s),
+                None | Some(serde_json::Value::Null) => None,
+                Some(_) => return Err(serde::de::Error::custom("invalid type for `id`: expected a string")),
+            }
+        };
+        let command = RpcCommand::deserialize(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)?;
+        Ok(CommandFrame { id, command })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -28,11 +53,52 @@ pub enum RpcCommand {
     /// Immediately compact the current session history (manual Context "Compact" button).
     Compact,
     Cancel,
+    /// Ask a question about the current conversation in a separate side panel.
+    /// The side context sees the main conversation (derived from the session
+    /// event log) but never modifies it, never writes events to the log and
+    /// never calls tools. The outer frame `id` correlates the final
+    /// `side_question` response; streamed pieces arrive as `side_question_delta`
+    /// records (`{"kind": "text" | "reasoning", "delta": "..."}`).
+    SideQuestion {
+        text: String,
+    },
+    /// Cancel the in-flight side question. Acknowledged as
+    /// `side_question_cancel`; the side question then completes with its own
+    /// `side_question` response carrying the partial answer and
+    /// `cancelled: true`.
+    SideQuestionCancel,
+    /// Clear the in-memory side-question history and cancel any in-flight side
+    /// question. Acknowledged as `side_question_reset`.
+    SideQuestionReset,
     ApprovalResponse {
         request_id: String,
         decision: String,
         #[serde(default)]
         feedback: Option<String>,
+    },
+    /// Answer to a `consent_request` (Computer Use per-application consent prompt).
+    /// `decision` is `allow_once | allow_session | allow_always | deny`; any other
+    /// value is treated as `deny` by the server (fail-closed).
+    ConsentResponse {
+        request_id: String,
+        decision: String,
+    },
+    /// Answer to a `user_question_request` (from `ask_user_question`). When no
+    /// question with this id is currently pending, the answer is queued as a
+    /// late answer and delivered on the next model step of a running turn (or
+    /// the next turn).
+    UserQuestionResponse {
+        id: String,
+        #[serde(default)]
+        selected: Vec<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        cancelled: bool,
+    },
+    /// Cancel a pending (or timed-out) user question.
+    UserQuestionCancel {
+        id: String,
     },
     SetPolicyMode {
         mode: String,
@@ -47,8 +113,9 @@ pub enum RpcCommand {
         #[serde(default)]
         effort: Option<String>,
     },
-    /// Live per-turn step budget for subsequent turns (clamped 1..=2000; the
-    /// tool-call budget scales with it).
+    /// Live per-turn step budget for subsequent turns (`0` = unlimited, the
+    /// default). There is no upper clamp; positive values scale the tool-call
+    /// budget as `max_steps * 4`.
     SetMaxSteps {
         max_steps: u32,
     },
@@ -142,6 +209,82 @@ pub enum RpcCommand {
     /// Apply an isolated task's worktree delta to the clean main workspace.
     TaskApply {
         task_id: String,
+    },
+    /// Full-text search across this workspace's past session event logs.
+    SearchSessions {
+        query: String,
+        /// Restrict the search to one session id.
+        #[serde(default)]
+        session: Option<String>,
+        /// Restrict matching docs to these fields (`title`, `user`, `assistant`,
+        /// `thinking`, `tool_name`, `tool_args`); absent/empty = every field.
+        #[serde(default)]
+        fields: Option<Vec<String>>,
+        /// Maximum number of session hits (clamped by the engine to 1..=500).
+        #[serde(default)]
+        limit: Option<usize>,
+        /// Also return per-document hits for each matching session under `within`.
+        #[serde(default)]
+        include_within: bool,
+    },
+    /// Team board: full board snapshot (members, tasks, messages, read cursors).
+    TeamSnapshot,
+    /// Team board: create a task as `user`.
+    TeamTaskCreate {
+        title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        deps: Vec<String>,
+        #[serde(default)]
+        priority: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// Team board: update a task with optimistic revision checking. The task id
+    /// is the inner `id` (the outer request-correlation id is not used for this
+    /// command, matching `user_question_response`).
+    TeamTaskUpdate {
+        id: String,
+        rev: u64,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        claim: bool,
+        #[serde(default)]
+        release: bool,
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        result: Option<String>,
+    },
+    /// Team board: append a comment to a task. The task id is the inner `id`.
+    TeamTaskComment {
+        id: String,
+        text: String,
+    },
+    /// Team board: send a direct message (`to = member id`) or broadcast (omit
+    /// / `*`) as `user`.
+    TeamMessageSend {
+        #[serde(default)]
+        to: Option<String>,
+        text: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        refs: Vec<String>,
+    },
+    /// Team board: read a teammate's record, owned tasks and recent comments.
+    TeamMemberRead {
+        member_id: String,
+    },
+    /// Team board: advance `user`'s message read cursor.
+    TeamMarkRead {
+        last_seq: u64,
     },
     Shutdown,
 }
@@ -240,6 +383,10 @@ mod tests {
 
         let f: CommandFrame = serde_json::from_str(r#"{"id":"3","type":"approval_response","request_id":"a1","decision":"allow_once"}"#).unwrap();
         assert_eq!(f.command, RpcCommand::ApprovalResponse { request_id: "a1".into(), decision: "allow_once".into(), feedback: None });
+        let f: CommandFrame =
+            serde_json::from_str(r#"{"id":"c1","type":"consent_response","request_id":"consent_call_1","decision":"allow_session"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("c1"));
+        assert_eq!(f.command, RpcCommand::ConsentResponse { request_id: "consent_call_1".into(), decision: "allow_session".into() });
         let f: CommandFrame = serde_json::from_str(r#"{"type":"clear_taint"}"#).unwrap();
         assert_eq!(f.command, RpcCommand::ClearTaint);
         let f: CommandFrame = serde_json::from_str(r#"{"type":"approvals_list"}"#).unwrap();
@@ -248,6 +395,93 @@ mod tests {
         assert_eq!(f.command, RpcCommand::ApprovalRevoke { index: Some(2) });
         let f: CommandFrame = serde_json::from_str(r#"{"type":"approval_revoke"}"#).unwrap();
         assert_eq!(f.command, RpcCommand::ApprovalRevoke { index: None });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"user_question_response","id":"q_c1","selected":["A"]}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::UserQuestionResponse { id: "q_c1".into(), selected: vec!["A".into()], text: None, cancelled: false });
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"user_question_cancel","id":"q_c1"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::UserQuestionCancel { id: "q_c1".into() });
+    }
+
+    #[test]
+    fn parses_and_serializes_side_question_commands() {
+        // The outer frame id is the correlation id for side questions and
+        // their cancel/reset acknowledgements.
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"sq1","type":"side_question","text":"why?"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("sq1"));
+        assert_eq!(f.command, RpcCommand::SideQuestion { text: "why?".into() });
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"c1","type":"side_question_cancel"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("c1"));
+        assert_eq!(f.command, RpcCommand::SideQuestionCancel);
+
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"side_question_reset"}"#).unwrap();
+        assert_eq!(f.id, None);
+        assert_eq!(f.command, RpcCommand::SideQuestionReset);
+
+        // Missing required fields are rejected.
+        assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"side_question"}"#).is_err());
+
+        // Round-trip serialization keeps the snake_case tags.
+        let s = serde_json::to_string(&RpcCommand::SideQuestion { text: "why?".into() }).unwrap();
+        assert_eq!(s, r#"{"type":"side_question","text":"why?"}"#);
+        assert_eq!(serde_json::to_string(&RpcCommand::SideQuestionCancel).unwrap(), r#"{"type":"side_question_cancel"}"#);
+        assert_eq!(serde_json::to_string(&RpcCommand::SideQuestionReset).unwrap(), r#"{"type":"side_question_reset"}"#);
+
+        // Streaming delta records carry no correlation id; the final response does.
+        let delta = RpcOut::ok(None, "side_question_delta", Some(serde_json::json!({"kind": "text", "delta": "hi"})));
+        assert_eq!(
+            serde_json::to_value(&delta).unwrap(),
+            serde_json::json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "text", "delta": "hi"}})
+        );
+        let final_out = RpcOut::ok(Some("sq1".into()), "side_question", Some(serde_json::json!({"answer": "full", "cancelled": false})));
+        let v = serde_json::to_value(&final_out).unwrap();
+        assert_eq!(v["type"], "response");
+        assert_eq!(v["command"], "side_question");
+        assert_eq!(v["id"], "sq1");
+        assert_eq!(v["success"], true);
+        assert_eq!(v["data"]["answer"], "full");
+        assert_eq!(v["data"]["cancelled"], false);
+        let failed = RpcOut::err(Some("sq2".into()), "side_question", "side question failed: boom");
+        let v = serde_json::to_value(&failed).unwrap();
+        assert_eq!(v["success"], false);
+        assert_eq!(v["command"], "side_question");
+        assert_eq!(v["error"], "side question failed: boom");
+    }
+
+    #[test]
+    fn parses_consent_response_command() {
+        for decision in ["allow_once", "allow_session", "allow_always", "deny"] {
+            let line = format!(r#"{{"type":"consent_response","request_id":"consent_c1","decision":"{decision}"}}"#);
+            let f: CommandFrame = serde_json::from_str(&line).unwrap();
+            assert_eq!(f.id, None, "consent_response carries the request id in `request_id`, not the outer id");
+            assert_eq!(f.command, RpcCommand::ConsentResponse { request_id: "consent_c1".into(), decision: decision.into() });
+        }
+        let with_outer: CommandFrame = serde_json::from_str(r#"{"id":"r9","type":"consent_response","request_id":"consent_c1","decision":"deny"}"#).unwrap();
+        assert_eq!(with_outer.id.as_deref(), Some("r9"));
+        let s = serde_json::to_string(&RpcCommand::ConsentResponse { request_id: "consent_c1".into(), decision: "allow_always".into() }).unwrap();
+        assert_eq!(s, r#"{"type":"consent_response","request_id":"consent_c1","decision":"allow_always"}"#);
+        // Missing required fields are rejected.
+        assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"consent_response","decision":"deny"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_search_sessions_command() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"ss1","type":"search_sessions","query":"widget"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("ss1"));
+        assert_eq!(f.command, RpcCommand::SearchSessions { query: "widget".into(), session: None, fields: None, limit: None, include_within: false });
+        let f: CommandFrame = serde_json::from_str(
+            r#"{"type":"search_sessions","query":"widget","session":"ses_a","fields":["user","tool_name"],"limit":10,"include_within":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::SearchSessions {
+                query: "widget".into(),
+                session: Some("ses_a".into()),
+                fields: Some(vec!["user".into(), "tool_name".into()]),
+                limit: Some(10),
+                include_within: true,
+            }
+        );
     }
 
     #[test]
@@ -292,6 +526,84 @@ mod tests {
         assert_eq!(f.command, RpcCommand::TaskCleanup { task_id: "task_1".into(), force: false, delete_branch: true });
         let f: CommandFrame = serde_json::from_str(r#"{"type":"task_diff","task_id":"task_1"}"#).unwrap();
         assert_eq!(f.command, RpcCommand::TaskDiff { task_id: "task_1".into() });
+    }
+
+    #[test]
+    fn parses_team_commands() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"s1","type":"team_snapshot"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("s1"));
+        assert_eq!(f.command, RpcCommand::TeamSnapshot);
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"c1","type":"team_task_create","title":"Wire search"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("c1"));
+        assert_eq!(
+            f.command,
+            RpcCommand::TeamTaskCreate { title: "Wire search".into(), description: String::new(), deps: vec![], priority: None, tags: vec![], files: vec![] }
+        );
+        let f: CommandFrame = serde_json::from_str(
+            r#"{"id":"c2","type":"team_task_create","title":"T","description":"d","deps":["T-1"],"priority":"high","tags":["bug"],"files":["a.rs"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::TeamTaskCreate {
+                title: "T".into(),
+                description: "d".into(),
+                deps: vec!["T-1".into()],
+                priority: Some("high".into()),
+                tags: vec!["bug".into()],
+                files: vec!["a.rs".into()],
+            }
+        );
+
+        // `team_task_update` / `team_task_comment` carry the task id in `id`, so
+        // the outer request-correlation id is absent (like user_question_*).
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"team_task_update","id":"T-1","rev":2,"claim":true}"#).unwrap();
+        assert_eq!(f.id, None);
+        assert_eq!(
+            f.command,
+            RpcCommand::TeamTaskUpdate { id: "T-1".into(), rev: 2, status: None, claim: true, release: false, owner: None, note: None, result: None }
+        );
+        let f: CommandFrame =
+            serde_json::from_str(r#"{"type":"team_task_update","id":"T-1","rev":3,"status":"done","release":true,"owner":"me","note":"n","result":"ok"}"#)
+                .unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::TeamTaskUpdate {
+                id: "T-1".into(),
+                rev: 3,
+                status: Some("done".into()),
+                claim: false,
+                release: true,
+                owner: Some("me".into()),
+                note: Some("n".into()),
+                result: Some("ok".into()),
+            }
+        );
+        let f: CommandFrame = serde_json::from_str(r#"{"type":"team_task_comment","id":"T-1","text":"hello"}"#).unwrap();
+        assert_eq!(f.id, None);
+        assert_eq!(f.command, RpcCommand::TeamTaskComment { id: "T-1".into(), text: "hello".into() });
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"m1","type":"team_message_send","text":"hi"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("m1"));
+        assert_eq!(f.command, RpcCommand::TeamMessageSend { to: None, text: "hi".into(), kind: None, refs: vec![] });
+        let f: CommandFrame =
+            serde_json::from_str(r#"{"id":"m2","type":"team_message_send","to":"user","text":"hi","kind":"question","refs":["T-1"]}"#).unwrap();
+        assert_eq!(
+            f.command,
+            RpcCommand::TeamMessageSend { to: Some("user".into()), text: "hi".into(), kind: Some("question".into()), refs: vec!["T-1".into()] }
+        );
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"r1","type":"team_member_read","member_id":"user"}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::TeamMemberRead { member_id: "user".into() });
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"r2","type":"team_mark_read","last_seq":7}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::TeamMarkRead { last_seq: 7 });
+
+        // Round-trip serialization keeps the snake_case tags.
+        let s = serde_json::to_string(&RpcCommand::TeamSnapshot).unwrap();
+        assert_eq!(s, r#"{"type":"team_snapshot"}"#);
+        let s = serde_json::to_string(&RpcCommand::TeamMarkRead { last_seq: 4 }).unwrap();
+        assert_eq!(s, r#"{"type":"team_mark_read","last_seq":4}"#);
     }
 
     #[test]

@@ -22,8 +22,12 @@ tea-config = { path = "../tea-config" }
 tea-mcp = { path = "../tea-mcp" }
 tea-orchestrator = { path = "../tea-orchestrator" }
 tea-workspace = { path = "../tea-workspace" }
+tea-search = { path = "../tea-search" }
 tea-dap = { path = "../tea-dap" }
 tea-agents = { path = "../tea-agents" }
+tea-team = { path = "../tea-team" }
+tea-audit = { path = "../tea-audit" }
+tea-cua = { path = "../tea-cua" }
 tokio.workspace = true
 tokio-util.workspace = true
 clap.workspace = true

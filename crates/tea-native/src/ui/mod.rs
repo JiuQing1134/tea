@@ -9,6 +9,7 @@
 pub mod agents;
 pub mod catalog;
 pub mod chat;
+pub mod computer_use;
 pub mod debug;
 pub mod editor;
 pub mod help;
@@ -18,14 +19,16 @@ pub mod menu;
 pub mod overlays;
 pub mod settings;
 pub mod sidebar;
+pub mod sidechat;
 pub mod sources;
+pub mod team;
 pub mod title_search;
 pub mod titlebar;
 pub mod working;
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder,
-    Vec2,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui,
+    UiBuilder, Vec2,
 };
 use std::time::Duration;
 
@@ -825,9 +828,117 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     // Click feedback is painted last so it floats above the main window, floating sheets,
     // dialogs, popups and menus (see `paint_click_feedback`).
     paint_click_feedback(ctx, pal);
+    // Floating "Quote / Side question" action pill for the current text selection (hidden
+    // while nothing is selected or a drag is still in progress).
+    draw_selection_pill(app, ctx);
     // Global drag text selection: runs after every widget painted its text so it can span
     // whatever is visible in the active layer.
     crate::selection::finish_frame(ctx);
+}
+
+/// Floating action pill shown next to the current drag text selection: "Quote" puts the
+/// selected text into the main composer as a quote block; "Side question" opens the side
+/// panel with the text pre-quoted in its input. Records its rects on the app (for the
+/// headless tests) and hands the pill rect to `selection` so a press on a pill button does
+/// not clear the selection before the click is delivered on release.
+fn draw_selection_pill(app: &mut NativeApp, ctx: &egui::Context) {
+    app.selection_pill_rect = None;
+    app.selection_pill_quote = None;
+    app.selection_pill_side = None;
+    let Some(info) = crate::selection::selection_info(ctx).filter(|i| !i.dragging) else {
+        crate::selection::set_pill_rect(ctx, None);
+        return;
+    };
+    let pal: &'static Palette = app.theme.palette();
+    let screen = ctx.content_rect();
+    let quote_label = t("Quote");
+    let side_label = t("Side question");
+    let font = FontId::proportional(11.5);
+    let (qw, sw) = ctx.fonts_mut(|f| {
+        (
+            f.layout_no_wrap(quote_label.clone(), font.clone(), Color32::WHITE).size().x,
+            f.layout_no_wrap(side_label.clone(), font.clone(), Color32::WHITE).size().x,
+        )
+    });
+    let btn_pad_x = 10.0;
+    let btn_h = 24.0;
+    let pad = 4.0;
+    let gap = 4.0;
+    let pill_w = pad * 2.0 + (qw + 2.0 * btn_pad_x) + gap + (sw + 2.0 * btn_pad_x);
+    let pill_h = pad * 2.0 + btn_h;
+    // Anchor beside the drag end on the side away from the selected text (a drag that ends
+    // to the right of where it began puts the pill to the right, and vice versa), so the
+    // pill never covers the selection. Fall back to centred below the end when that side
+    // has no room, flip above when the bottom would clip, and clamp into the window.
+    let mut x = if info.anchor.x >= info.start.x { info.anchor.x + 8.0 } else { info.anchor.x - pill_w - 8.0 };
+    if x + pill_w > screen.right() - 6.0 || x < screen.left() + 6.0 {
+        x = info.anchor.x - pill_w * 0.5;
+    }
+    let mut y = info.anchor.y + 10.0;
+    if y + pill_h > screen.bottom() - 6.0 {
+        y = info.anchor.y - pill_h - 10.0;
+    }
+    x = x.clamp(screen.left() + 6.0, (screen.right() - pill_w - 6.0).max(screen.left() + 6.0));
+    y = y.clamp(screen.top() + 6.0, (screen.bottom() - pill_h - 6.0).max(screen.top() + 6.0));
+    let mut action: Option<&'static str> = None;
+    let card = egui::Area::new(egui::Id::new("selection-action-pill"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(x, y))
+        .movable(false)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let (card, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(card, CornerRadius::same(10), pal.surface);
+            painter.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Inside);
+            let q_rect = Rect::from_min_size(pos2(card.left() + pad, card.top() + pad), vec2(qw + 2.0 * btn_pad_x, btn_h));
+            let s_rect = Rect::from_min_size(pos2(q_rect.right() + gap, card.top() + pad), vec2(sw + 2.0 * btn_pad_x, btn_h));
+            let q_resp = ui.interact(q_rect, ui.id().with("pill-quote"), Sense::click());
+            let s_resp = ui.interact(s_rect, ui.id().with("pill-side"), Sense::click());
+            for (rect, label, resp, kind) in [(q_rect, &quote_label, &q_resp, Btn::Soft), (s_rect, &side_label, &s_resp, Btn::Ghost)] {
+                let state = if resp.is_pointer_button_down_on() {
+                    BtnState::Pressed
+                } else if resp.hovered() {
+                    BtnState::Hover
+                } else {
+                    BtnState::Idle
+                };
+                let (fill, fg, border) = btn_colors_for(pal, kind, state);
+                painter.rect_filled(rect, CornerRadius::same(7), fill);
+                if border.a() > 0 {
+                    painter.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+                }
+                painter.text(rect.center(), Align2::CENTER_CENTER, label, font.clone(), fg);
+                if resp.hovered() || resp.is_pointer_button_down_on() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+            }
+            accessible_button(&q_resp, quote_label.clone());
+            accessible_button(&s_resp, side_label.clone());
+            app.selection_pill_rect = Some(card);
+            app.selection_pill_quote = Some(q_rect);
+            app.selection_pill_side = Some(s_rect);
+            if q_resp.clicked() {
+                action = Some("quote");
+            }
+            if s_resp.clicked() {
+                action = Some("side");
+            }
+            card
+        })
+        .inner;
+    crate::selection::set_pill_rect(ctx, Some(card.expand(2.0)));
+    match action {
+        Some("quote") => {
+            app.quote_to_composer(&info.text, ctx);
+            crate::selection::clear_selection_public(ctx);
+        }
+        Some("side") => {
+            app.open_side_question(Some(&info.text), ctx);
+            crate::selection::clear_selection_public(ctx);
+        }
+        _ => {}
+    }
 }
 
 /// Scroll source for Tea's scroll areas: mouse wheel and scroll bars only. Dragging the
@@ -1406,15 +1517,56 @@ fn draw_body(app: &mut NativeApp, ui: &mut Ui, body: Rect, ctx: &egui::Context) 
 }
 
 /// Main column: top bar (title + tabs) + content (chat / editor / split chat + editor).
+/// Also hosts the Team board (activity-bar placement) and the "Agents | Team" tab strip
+/// (agents-tab placement) at the top of the main area.
 fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
-    // Agents detail / new-agent form takes over the main column while selected; the
-    // active chat and any background sidecars keep running untouched underneath.
-    if app.agents.selected.is_some() {
+    // Defensive: the Team view key only exists on the activity rail in activity_bar
+    // placement; in agents_tab placement it maps to the Agents view's Team tab.
+    if app.left_view == crate::app::LeftView::Team && app.team_in_agents_tab() {
+        app.left_view = crate::app::LeftView::Agents;
+        app.team_tab = true;
+    }
+    // Team view (activity-bar placement) fills the whole main column.
+    if app.left_view == crate::app::LeftView::Team && app.team_in_activity_bar() {
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            crate::ui::agents::draw_detail(app, ui, rect, ctx);
+            team::draw_main(app, ui, rect, ctx);
         });
         return;
     }
+    // Agents view with the Team placement: the shared tab strip sits at the top of the
+    // main column; the Team tab takes over the rest of the column.
+    let mut body = rect;
+    if app.left_view == crate::app::LeftView::Agents && app.team_in_agents_tab() {
+        let pal = app.theme.palette();
+        let strip_h = team::MAIN_TABS_H;
+        let strip = Rect::from_min_size(rect.min, vec2(rect.width(), strip_h));
+        ui.painter().rect_filled(strip, 0.0, pal.surface);
+        ui.painter().rect_filled(Rect::from_min_max(pos2(strip.left(), strip.bottom() - 1.0), strip.max), 0.0, pal.border);
+        let tabs_rect = strip.shrink2(vec2(14.0, 4.0));
+        ui.scope_builder(UiBuilder::new().max_rect(tabs_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+            team::draw_tabs(app, ui, ctx);
+        });
+        body = Rect::from_min_max(pos2(rect.left(), rect.top() + strip_h), rect.max);
+        if app.team_tab {
+            ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                team::draw_main(app, ui, body, ctx);
+            });
+            return;
+        }
+    }
+    // Agents detail / new-agent form takes over the main column while selected; the
+    // active chat and any background sidecars keep running untouched underneath.
+    if app.agents.selected.is_some() {
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            crate::ui::agents::draw_detail(app, ui, body, ctx);
+        });
+        return;
+    }
+    draw_chat_column(app, ui, body, ctx);
+}
+
+/// The chat / editor main column (gradient backdrop + top bar + chat/editor/split view).
+fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
     let pal = app.theme.palette();
     // Subtle top gradient like the web UI (canvas-top → canvas over 240px).
     let top_h = 240.0_f32.min(rect.height());
@@ -1435,6 +1587,15 @@ fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
         chat::draw_topbar(app, ui, top_rect, ctx);
     });
     let content = Rect::from_min_max(pos2(rect.left(), rect.top() + topbar_h), rect.max);
+    // Side-question panel: docked right column beside the chat/editor, with a draggable
+    // seam that resizes it (double-click restores the default width).
+    let (content, side_rect) = if app.side_chat.open {
+        let (main_rect, side_rect) = split_side_panel(app, ui, content, ctx);
+        (main_rect, Some(side_rect))
+    } else {
+        sidechat::clear_rects(app);
+        (content, None)
+    };
     let split_mode = app.file_mode_split();
     let split_path = app.split_file_path().map(str::to_string);
     if let Some(path) = split_path {
@@ -1450,6 +1611,37 @@ fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
             }
         });
     }
+    if let Some(side_rect) = side_rect {
+        ui.scope_builder(UiBuilder::new().max_rect(side_rect), |ui| {
+            sidechat::draw(app, ui, side_rect, ctx);
+        });
+    }
+}
+
+/// Split `content` into the chat/editor column (left) and the docked side-question panel
+/// (right). The panel width comes from `app.side_chat.width`, clamped so the main column
+/// keeps most of the space; the seam between them is a draggable sash (double-click resets
+/// to the default width).
+fn split_side_panel(app: &mut NativeApp, ui: &mut Ui, content: Rect, ctx: &egui::Context) -> (Rect, Rect) {
+    let resize_id = egui::Id::new("tea-resize-sidechat");
+    let min_w = crate::state::SIDE_PANEL_MIN_W;
+    let max_w = crate::state::SIDE_PANEL_MAX_W.min((content.width() - 300.0).max(min_w));
+    if let Some(p) = dragging_pointer(ctx, resize_id) {
+        app.side_chat.width = (content.right() - p.x).clamp(min_w, max_w);
+    }
+    let w = app.side_chat.width.clamp(min_w, max_w);
+    let seam = content.right() - w;
+    let main_rect = Rect::from_min_max(content.min, pos2(seam, content.max.y));
+    let side_rect = Rect::from_min_max(pos2(seam, content.min.y), content.max);
+    let handle = Rect::from_min_max(pos2(seam - 4.0, content.top()), pos2(seam + 4.0, content.bottom()));
+    let resp = ui.interact(handle, resize_id, Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ctx.set_cursor_icon(CursorIcon::ResizeColumn);
+    }
+    if resp.double_clicked() {
+        app.side_chat.width = crate::state::SIDE_PANEL_DEFAULT_W;
+    }
+    (main_rect, side_rect)
 }
 
 /// Minimum width of each pane in the side-by-side split layout. Narrower main columns (e.g.

@@ -20,9 +20,19 @@ use crate::ui::{deepen, hand_cursor, row_fill, Btn as BtnStyle};
 /// Width of the always-visible activity rail at the far left of the body.
 pub const RAIL_W: f32 = 46.0;
 /// The rail icons, top to bottom: Skills · Plugins · Files · Source Control · Items · Memory ·
-/// Chats · Agents.
-const LEFT_TABS: [LeftView; 8] =
-    [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory, LeftView::Chats, LeftView::Agents];
+/// Chats · Agents · Team. `Team` is only shown when the Team view placement is
+/// `activity_bar` (in `agents_tab` placement it lives inside the Agents view instead).
+const LEFT_TABS: [LeftView; 9] = [
+    LeftView::Skills,
+    LeftView::Plugins,
+    LeftView::Files,
+    LeftView::SourceControl,
+    LeftView::Items,
+    LeftView::Memory,
+    LeftView::Chats,
+    LeftView::Agents,
+    LeftView::Team,
+];
 
 fn view_icon(view: LeftView) -> Icon {
     match view {
@@ -34,12 +44,35 @@ fn view_icon(view: LeftView) -> Icon {
         LeftView::Memory => Icon::Memory,
         LeftView::Chats => Icon::Chat,
         LeftView::Agents => Icon::Agents,
+        LeftView::Team => Icon::Team,
+    }
+}
+
+/// Rail entries for the current Team placement (Team is hidden when it lives in the
+/// Agents view's Team tab).
+fn rail_views(app: &NativeApp) -> Vec<LeftView> {
+    LEFT_TABS.iter().copied().filter(|view| *view != LeftView::Team || app.team_in_activity_bar()).collect()
+}
+
+/// Header title for the Team sidebar: "Team · <open tasks>" once the board is loaded.
+fn team_header_title(app: &NativeApp) -> String {
+    if app.team.loaded.is_some() {
+        format!("{} · {}", t("Team"), app.team.open_task_count())
+    } else {
+        t("Team")
     }
 }
 
 /// Switch the left sidebar to `view`. Loads the data that view needs (skills/plugins
-/// catalogs, git changes, file tree, Items & Tasks, agent memory, chat sessions).
+/// catalogs, git changes, file tree, Items & Tasks, agent memory, chat sessions, the Team
+/// board). In `agents_tab` placement the Team view falls back to the Agents view with its
+/// Team tab selected.
 pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
+    let mut view = view;
+    if view == LeftView::Team && app.team_in_agents_tab() {
+        view = LeftView::Agents;
+        app.team_tab = true;
+    }
     app.left_view = view;
     app.sidebar_open = true;
     app.settings_open = false;
@@ -74,7 +107,14 @@ pub fn select_view(app: &mut NativeApp, view: LeftView, ctx: &egui::Context) {
             app.refresh_sessions(ctx);
         }
         LeftView::Agents => {
-            app.refresh_agents(ctx);
+            if app.team_tab && app.team_in_agents_tab() {
+                app.refresh_team(ctx);
+            } else {
+                app.refresh_agents(ctx);
+            }
+        }
+        LeftView::Team => {
+            app.refresh_team(ctx);
         }
     }
     app.save_settings();
@@ -100,7 +140,7 @@ pub fn draw_rail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     // 12 px inset at the top (was card inset 6 + inner 6) keeps the icon stack at the same
     // height while the rail background itself reaches the title bar.
     let mut top = card.top() + 12.0;
-    for view in LEFT_TABS {
+    for view in rail_views(app) {
         let r = Rect::from_center_size(pos2(card.center().x, top + item / 2.0), vec2(item, item));
         let resp = ui.interact(r, egui::Id::new(("tea-rail", view.key())), Sense::click());
         crate::ui::accessible_button(&resp, t(view.label_key()));
@@ -205,7 +245,14 @@ fn refresh_current_view(app: &mut NativeApp, ctx: &egui::Context) {
         LeftView::Items => app.refresh_orch(),
         LeftView::Memory => app.load_memory(),
         LeftView::Chats => app.refresh_sessions(ctx),
-        LeftView::Agents => app.refresh_agents(ctx),
+        LeftView::Agents => {
+            if app.team_tab && app.team_in_agents_tab() {
+                app.refresh_team(ctx);
+            } else {
+                app.refresh_agents(ctx);
+            }
+        }
+        LeftView::Team => app.refresh_team(ctx),
     }
 }
 
@@ -246,6 +293,12 @@ fn search_input(ui: &mut Ui, pal: &Palette, value: &mut String, hint: &str) -> (
 // ------------------------------------------------------------------ sidebar shell
 
 pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+    // Defensive: the Team rail view only exists in `activity_bar` placement; with
+    // `agents_tab` it lives in the Agents view's Team tab.
+    if app.left_view == LeftView::Team && app.team_in_agents_tab() {
+        app.left_view = LeftView::Agents;
+        app.team_tab = true;
+    }
     let pal = app.theme.palette();
     // VS Code-style pane: full-bleed from the title bar to the window bottom, flush with
     // the activity rail on the left and separated from both the rail and the main column
@@ -264,22 +317,41 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
 
     // ---- header row: current view title (left) + refresh current view (right) ----
     // The view icons live on the activity rail; the sidebar header simply names the active
-    // view (like an editor's sidebar title) and offers its refresh action.
+    // view (like an editor's sidebar title) and offers its refresh action. In the
+    // `agents_tab` placement the Agents view replaces the title with an "Agents | Team"
+    // tab strip (the Team board shares the Agents sidebar area).
+    let agents_tabs = app.left_view == LeftView::Agents && app.team_in_agents_tab();
     let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
-    let header_title = match app.left_view {
-        LeftView::Chats if !app.sessions.is_empty() => format!("{} · {}", t("Chats"), app.sessions.len()),
-        LeftView::Agents if !app.agents.agents.is_empty() => format!("{} · {}", t("Agents"), app.agents.agents.len()),
-        view => t(view.label_key()).to_string(),
-    };
-    ui.scope_builder(UiBuilder::new().max_rect(header_rect).layout(Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.add_space(2.0);
-        ui.label(RichText::new(header_title).size(13.0).color(pal.text).strong());
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::ui::refresh_icon_button(ui, pal, 24.0, t("Refresh"), "sidebar-header").clicked() {
-                refresh_current_view(app, ctx);
-            }
+    if agents_tabs {
+        ui.scope_builder(UiBuilder::new().max_rect(header_rect).layout(Layout::left_to_right(egui::Align::Center)), |ui| {
+            crate::ui::team::draw_tabs(app, ui, ctx);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::ui::refresh_icon_button(ui, pal, 24.0, t("Refresh"), "sidebar-header").clicked() {
+                    if app.team_tab {
+                        app.refresh_team(ctx);
+                    } else {
+                        app.refresh_agents(ctx);
+                    }
+                }
+            });
         });
-    });
+    } else {
+        let header_title = match app.left_view {
+            LeftView::Chats if !app.sessions.is_empty() => format!("{} · {}", t("Chats"), app.sessions.len()),
+            LeftView::Agents if !app.agents.agents.is_empty() => format!("{} · {}", t("Agents"), app.agents.agents.len()),
+            LeftView::Team => team_header_title(app),
+            view => t(view.label_key()).to_string(),
+        };
+        ui.scope_builder(UiBuilder::new().max_rect(header_rect).layout(Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.add_space(2.0);
+            ui.label(RichText::new(header_title).size(13.0).color(pal.text).strong());
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::ui::refresh_icon_button(ui, pal, 24.0, t("Refresh"), "sidebar-header").clicked() {
+                    refresh_current_view(app, ctx);
+                }
+            });
+        });
+    }
 
     // ---- content: the active view fills the whole sidebar below the header ----
     // The old bottom chat-history mini pane and its horizontal resize seam were removed:
@@ -291,7 +363,8 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
         app.chats_row_rects.clear();
         app.chats_more_rects.clear();
     }
-    if app.left_view != LeftView::Agents {
+    let draws_agents_sidebar = app.left_view == LeftView::Agents && !(agents_tabs && app.team_tab);
+    if !draws_agents_sidebar {
         app.agents.clear_sidebar_rects();
     }
     let content_rect = Rect::from_min_max(pos2(inner.left(), header_rect.bottom() + 2.0), inner.max);
@@ -305,20 +378,24 @@ pub fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
                 crate::ui::solid_scroll_style(ui);
                 match app.left_view {
                     LeftView::Chats => draw_chats(app, ui, ctx),
+                    LeftView::Agents if agents_tabs && app.team_tab => crate::ui::team::draw_sidebar(app, ui, ctx),
                     LeftView::Agents => crate::ui::agents::draw_sidebar(app, ui, ctx),
+                    LeftView::Team => crate::ui::team::draw_sidebar(app, ui, ctx),
                     LeftView::Skills => draw_skills(app, ui, ctx),
                     LeftView::Plugins => draw_plugins(app, ui, ctx),
                     view => {
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("left-view", view.key())).max_height(avail).auto_shrink([false, false]).show(
-                            ui,
-                            |ui| match view {
+                        egui::ScrollArea::vertical()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt(("left-view", view.key()))
+                            .max_height(avail)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match view {
                                 LeftView::Files => draw_files(app, ui),
                                 LeftView::SourceControl => draw_changes(app, ui, ctx),
                                 LeftView::Items => draw_items(app, ui, ctx),
                                 LeftView::Memory => draw_memory(app, ui, ctx),
-                                LeftView::Skills | LeftView::Plugins | LeftView::Chats | LeftView::Agents => {}
-                            },
-                        );
+                                LeftView::Skills | LeftView::Plugins | LeftView::Chats | LeftView::Agents | LeftView::Team => {}
+                            });
                     }
                 }
             });
@@ -577,7 +654,8 @@ pub(crate) fn draw_skills(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context)
     let out = ui
         .scope(|ui| {
             crate::ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll())
+            egui::ScrollArea::vertical()
+                .scroll_source(crate::ui::wheel_scroll())
                 .id_salt(("skills-list", query.as_str()))
                 .max_height(list_h)
                 .auto_shrink([false, false])
@@ -695,7 +773,8 @@ pub(crate) fn draw_plugins(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context
     let out = ui
         .scope(|ui| {
             crate::ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll())
+            egui::ScrollArea::vertical()
+                .scroll_source(crate::ui::wheel_scroll())
                 .id_salt(("plugins-list", query.as_str()))
                 .max_height(list_h)
                 .auto_shrink([false, false])
@@ -1009,94 +1088,97 @@ fn draw_chats(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let mut menu: Option<SessionMenu> = None;
     let mut row_rects: Vec<(String, Rect)> = Vec::new();
     let mut more_rects: Vec<(String, Rect)> = Vec::new();
-    let out = egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("chats-list").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-        if app.sessions.is_empty() && app.sessions_error.is_none() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(t("No sessions yet in this workspace. Send a message or start a session to create one.")).size(11.5).color(pal.muted),
-                )
-                .wrap(),
-            );
-        }
-        for s in app.sessions.clone() {
-            let id = s.get("session").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if id.is_empty() {
-                continue;
+    let out = egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("chats-list").max_height(list_h).auto_shrink([false, false]).show(
+        ui,
+        |ui| {
+            if app.sessions.is_empty() && app.sessions_error.is_none() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t("No sessions yet in this workspace. Send a message or start a session to create one.")).size(11.5).color(pal.muted),
+                    )
+                    .wrap(),
+                );
             }
-            let outcome = s.get("last_outcome").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-            let ok = outcome == "finished";
-            let active = app.state.session_id.as_deref() == Some(id.as_str()) && app.state.connection == crate::state::Connection::Connected;
-            // A detached sidecar may still be running a turn in the background;
-            // show an amber halo on its dot so parallel chats are visible at a glance.
-            let bg_busy = !active && app.background_busy(&id);
-            let prompt = s.get("first_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let time = fmt_time_short(s.get("created_at").and_then(|v| v.as_str()).unwrap_or(""));
-            let (row_rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-            let fill = row_fill(pal, &resp, active);
-            if fill != Color32::TRANSPARENT {
-                ui.painter().rect_filled(row_rect, CornerRadius::same(crate::ui::R_SM), fill);
-            }
-            hand_cursor(ui, &resp);
-            let dot_col = if active {
-                pal.primary
-            } else if bg_busy {
-                pal.warning
-            } else if ok {
-                pal.success
-            } else {
-                pal.muted
-            };
-            let dot_pos = pos2(row_rect.left() + 9.0, row_rect.center().y);
-            if bg_busy {
-                ui.painter().circle_filled(dot_pos, 5.5, pal.warning_soft);
-            }
-            ui.painter().circle_filled(dot_pos, 3.0, dot_col);
-            let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
-            crate::ui::accessible_button(&resp, format!("{} {}", t("Open chat"), title));
-            let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
-            // Reserve the right edge for the "..." actions button; the timestamp sits
-            // just to its left and the title is truncated to the pixels that remain
-            // (so long CJK titles never run under the time / button).
-            let more_rect = Rect::from_min_size(pos2(row_rect.right() - 28.0, row_rect.center().y - 11.0), vec2(22.0, 22.0));
-            ui.painter().text(
-                pos2(more_rect.left() - 4.0, row_rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                time.clone(),
-                FontId::proportional(10.0),
-                pal.muted,
-            );
-            let time_w = ui.painter().layout_no_wrap(time, FontId::proportional(10.0), pal.muted).size().x;
-            let title_max = (more_rect.left() - 4.0 - time_w - 6.0 - (row_rect.left() + 20.0)).max(16.0);
-            let shown = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(12.0), title_max);
-            ui.painter().text(
-                pos2(row_rect.left() + 20.0, row_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                shown,
-                FontId::proportional(12.0),
-                if active || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 },
-            );
-            let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
-            row_rects.push((id.clone(), row_rect));
-            more_rects.push((id.clone(), more_rect));
-            crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false, &t("Session actions"));
-            let more = more.on_hover_text(t("Session actions"));
-            let resp = resp.on_hover_text(format!("{title}\n{}", id));
-            if more.clicked() {
-                menu = Some(SessionMenu { id: id.clone(), last_seq, x: more_rect.left(), y: row_rect.bottom(), opened_at: ctx.input(|i| i.time) });
-            } else if resp.clicked() {
-                // Clicking the chat that is already open is a no-op: it must never
-                // cancel a running turn or re-attach a sidecar onto itself.
-                let same_active = active || (app.connecting && app.state.session_id.as_deref() == Some(id.as_str()));
-                if !same_active {
-                    resume = Some(id.clone());
+            for s in app.sessions.clone() {
+                let id = s.get("session").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if id.is_empty() {
+                    continue;
                 }
-            } else if resp.secondary_clicked() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    menu = Some(SessionMenu { id: id.clone(), last_seq, x: p.x, y: p.y, opened_at: ctx.input(|i| i.time) });
+                let outcome = s.get("last_outcome").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let ok = outcome == "finished";
+                let active = app.state.session_id.as_deref() == Some(id.as_str()) && app.state.connection == crate::state::Connection::Connected;
+                // A detached sidecar may still be running a turn in the background;
+                // show an amber halo on its dot so parallel chats are visible at a glance.
+                let bg_busy = !active && app.background_busy(&id);
+                let prompt = s.get("first_prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let time = fmt_time_short(s.get("created_at").and_then(|v| v.as_str()).unwrap_or(""));
+                let (row_rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                let fill = row_fill(pal, &resp, active);
+                if fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(row_rect, CornerRadius::same(crate::ui::R_SM), fill);
+                }
+                hand_cursor(ui, &resp);
+                let dot_col = if active {
+                    pal.primary
+                } else if bg_busy {
+                    pal.warning
+                } else if ok {
+                    pal.success
+                } else {
+                    pal.muted
+                };
+                let dot_pos = pos2(row_rect.left() + 9.0, row_rect.center().y);
+                if bg_busy {
+                    ui.painter().circle_filled(dot_pos, 5.5, pal.warning_soft);
+                }
+                ui.painter().circle_filled(dot_pos, 3.0, dot_col);
+                let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
+                crate::ui::accessible_button(&resp, format!("{} {}", t("Open chat"), title));
+                let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
+                // Reserve the right edge for the "..." actions button; the timestamp sits
+                // just to its left and the title is truncated to the pixels that remain
+                // (so long CJK titles never run under the time / button).
+                let more_rect = Rect::from_min_size(pos2(row_rect.right() - 28.0, row_rect.center().y - 11.0), vec2(22.0, 22.0));
+                ui.painter().text(
+                    pos2(more_rect.left() - 4.0, row_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    time.clone(),
+                    FontId::proportional(10.0),
+                    pal.muted,
+                );
+                let time_w = ui.painter().layout_no_wrap(time, FontId::proportional(10.0), pal.muted).size().x;
+                let title_max = (more_rect.left() - 4.0 - time_w - 6.0 - (row_rect.left() + 20.0)).max(16.0);
+                let shown = crate::ui::truncate_width(ui.painter(), &title, FontId::proportional(12.0), title_max);
+                ui.painter().text(
+                    pos2(row_rect.left() + 20.0, row_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    shown,
+                    FontId::proportional(12.0),
+                    if active || resp.hovered() || resp.is_pointer_button_down_on() { pal.text } else { pal.text_2 },
+                );
+                let more = ui.interact(more_rect, ui.id().with(("sess-more", id.as_str())), Sense::click());
+                row_rects.push((id.clone(), row_rect));
+                more_rects.push((id.clone(), more_rect));
+                crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false, &t("Session actions"));
+                let more = more.on_hover_text(t("Session actions"));
+                let resp = resp.on_hover_text(format!("{title}\n{}", id));
+                if more.clicked() {
+                    menu = Some(SessionMenu { id: id.clone(), last_seq, x: more_rect.left(), y: row_rect.bottom(), opened_at: ctx.input(|i| i.time) });
+                } else if resp.clicked() {
+                    // Clicking the chat that is already open is a no-op: it must never
+                    // cancel a running turn or re-attach a sidecar onto itself.
+                    let same_active = active || (app.connecting && app.state.session_id.as_deref() == Some(id.as_str()));
+                    if !same_active {
+                        resume = Some(id.clone());
+                    }
+                } else if resp.secondary_clicked() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        menu = Some(SessionMenu { id: id.clone(), last_seq, x: p.x, y: p.y, opened_at: ctx.input(|i| i.time) });
+                    }
                 }
             }
-        }
-    });
+        },
+    );
     app.chats_list_rect = Some(out.inner_rect);
     app.chats_row_rects = row_rects;
     app.chats_more_rects = more_rects;

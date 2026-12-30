@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -23,6 +24,60 @@ pub fn now_rfc3339() -> String {
     OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+/// Name of the exclusive writer lock kept next to an event log (in the
+/// session/artifact directory). Never deleted by [`EventLog`].
+const WRITER_LOCK_FILENAME: &str = ".writer.lock";
+/// Best-effort writer-lock wait budget before continuing without the lock.
+const WRITER_LOCK_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Poll interval while waiting for a contended writer lock.
+const WRITER_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Exclusive OS lock on `<log dir>/.writer.lock`, held for as long as the
+/// guard (and its [`File`]) lives. Dropping it releases the lock; the lock
+/// file itself is intentionally kept.
+struct WriterLock {
+    file: File,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// Try to take the exclusive writer lock next to `log_path`.
+///
+/// Contention is retried every 25 ms for up to ~2 s. Any failure (contention
+/// timeout, read-only directory, unsupported filesystem) is non-fatal and
+/// returns `None`: the lock only coordinates writers, it must never prevent
+/// logging.
+fn try_acquire_writer_lock(log_path: &Path) -> Option<WriterLock> {
+    let parent = match log_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let lock_path = parent.join(WRITER_LOCK_FILENAME);
+    let contended = fs2::lock_contended_error().raw_os_error();
+    let deadline = Instant::now() + WRITER_LOCK_TIMEOUT;
+    loop {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Some(WriterLock { file }),
+            Err(error) => {
+                let is_contended = error.kind() == std::io::ErrorKind::WouldBlock || (contended.is_some() && error.raw_os_error() == contended);
+                if !is_contended {
+                    return None;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                std::thread::sleep(WRITER_LOCK_RETRY_INTERVAL.min(deadline - now));
+            }
+        }
+    }
+}
+
 /// In-memory + optional JSONL-backed event log.
 pub struct EventLog {
     pub session_id: String,
@@ -33,11 +88,14 @@ pub struct EventLog {
     /// events stay in memory for diagnostics but are not appended out of order;
     /// callers must fail closed before starting another side effect.
     write_error: Option<String>,
+    /// Best-effort exclusive lock on the log's directory, held until this log
+    /// is dropped (or [`EventLog::set_file`] switches to another file).
+    writer_lock: Option<WriterLock>,
 }
 
 impl EventLog {
     pub fn new(session_id: impl Into<String>) -> Self {
-        Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: None, write_error: None }
+        Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: None, write_error: None, writer_lock: None }
     }
 
     pub fn with_file(session_id: impl Into<String>, path: impl AsRef<Path>) -> std::io::Result<Self> {
@@ -45,7 +103,8 @@ impl EventLog {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Ok(Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: Some(path), write_error: None })
+        let writer_lock = try_acquire_writer_lock(&path);
+        Ok(Self { session_id: session_id.into(), events: Vec::new(), next_seq: 1, file: Some(path), write_error: None, writer_lock })
     }
 
     pub fn set_file(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -53,7 +112,12 @@ impl EventLog {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Release the previous directory's lock first: locking the same path
+        // again from this process would contend with our own handle.
+        self.writer_lock = None;
+        let writer_lock = try_acquire_writer_lock(&path);
         self.file = Some(path);
+        self.writer_lock = writer_lock;
         Ok(())
     }
 
@@ -88,7 +152,8 @@ impl EventLog {
             next_seq = next_seq.max(ev.seq + 1);
             events.push(ev);
         }
-        Ok(Self { session_id, events, next_seq, file: Some(path.to_path_buf()), write_error: None })
+        let writer_lock = try_acquire_writer_lock(path);
+        Ok(Self { session_id, events, next_seq, file: Some(path.to_path_buf()), write_error: None, writer_lock })
     }
 
     /// Emit a synthetic `tool/result` with `status: "unknown"` for every tool
@@ -151,6 +216,18 @@ impl EventLog {
     /// represent every event in order.
     pub fn write_error(&self) -> Option<&str> {
         self.write_error.as_deref()
+    }
+
+    /// Path of the JSONL file this log appends to, if it is file-backed.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// True when this log currently holds the exclusive `.writer.lock` for its
+    /// directory. Acquisition is best-effort, so `false` does not necessarily
+    /// mean another writer holds the lock.
+    pub fn holds_writer_lock(&self) -> bool {
+        self.writer_lock.is_some()
     }
 
     pub fn to_ndjson(&self) -> String {
@@ -375,5 +452,42 @@ mod tests {
         }];
         log.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "manual"}));
         assert_eq!(log.orphan_calls(), vec!["snap1".to_string()]);
+    }
+
+    #[test]
+    fn writer_lock_is_held_while_open_moves_with_file_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("tea_evlog_writer_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        {
+            let mut log = EventLog::with_file("ses_lock", &path).unwrap();
+            assert!(log.holds_writer_lock());
+            assert_eq!(log.file_path(), Some(path.as_path()));
+            assert!(dir.join(".writer.lock").is_file(), "lock file lives next to the log and is kept");
+            log.emit("session/created", serde_json::json!({}));
+        }
+        // Dropping the log released the lock, so replay acquires it immediately.
+        let log = EventLog::replay(&path).unwrap();
+        assert!(log.holds_writer_lock(), "replay must also take the writer lock");
+        assert_eq!(log.file_path(), Some(path.as_path()));
+        drop(log);
+
+        // set_file moves the lock to the new log's directory.
+        let mut moved = EventLog::new("ses_moved");
+        moved.set_file(&path).unwrap();
+        assert!(moved.holds_writer_lock());
+        let other_dir = dir.join("other");
+        let other = other_dir.join("events.jsonl");
+        moved.set_file(&other).unwrap();
+        assert!(moved.holds_writer_lock());
+        assert_eq!(moved.file_path(), Some(other.as_path()));
+        assert!(other_dir.join(".writer.lock").is_file());
+        // The previous directory's lock was released when switching files.
+        let reacquired = EventLog::replay(&path).unwrap();
+        assert!(reacquired.holds_writer_lock());
+        drop(reacquired);
+        drop(moved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

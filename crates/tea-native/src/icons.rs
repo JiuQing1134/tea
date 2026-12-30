@@ -42,6 +42,8 @@ pub enum Icon {
     ChatNew,
     /// Three linked nodes — the multi-agent fleet view.
     Agents,
+    /// People / team glyph — the shared Team board view.
+    Team,
     Items,
     Bell,
     Trash,
@@ -263,6 +265,13 @@ fn emit(sink: &mut ShapeSink, rect: Rect, icon: Icon, color: Color32) {
             seg(sink, r, &[(10.5, 8.9), (7.1, 14.7)], color, w, false);
             seg(sink, r, &[(13.5, 8.9), (16.9, 14.7)], color, w, false);
             seg(sink, r, &[(8.5, 17.2), (15.5, 17.2)], color, w, false);
+        }
+        Icon::Team => {
+            // Two people: a front figure (head + shoulders) and a second behind on the right.
+            circle(sink, r, 8.6, 8.2, 2.8, None, Some((color, w)));
+            circle(sink, r, 16.6, 9.4, 2.2, None, Some((color, w)));
+            seg(sink, r, &[(3.6, 19.4), (4.4, 15.4), (8.6, 13.4), (12.8, 15.4), (13.6, 19.4)], color, w, false);
+            seg(sink, r, &[(15.4, 14.2), (18.6, 15.2), (20.0, 18.2)], color, w, false);
         }
         Icon::Plugins => {
             seg(sink, r, &[(9.0, 3.5), (9.0, 8.0)], color, w, false);

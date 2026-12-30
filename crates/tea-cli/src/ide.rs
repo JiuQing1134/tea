@@ -121,21 +121,158 @@ pub fn search(a: SearchCli) -> anyhow::Result<i32> {
     }
 }
 
+/// Options for `te sessions search`.
+pub struct SessionSearchArgs {
+    pub cwd: Option<PathBuf>,
+    pub query: String,
+    /// Restrict the search to one session id.
+    pub session: Option<String>,
+    /// Comma-separated field names (`title,user,assistant,thinking,tool_name,tool_args`).
+    pub fields: Option<String>,
+    /// Also return per-document hits for each matching session.
+    pub within: bool,
+    /// Print one JSON frame per line (`session_hits`, `within_session`, `done`).
+    pub stream: bool,
+    pub limit: usize,
+    pub json: bool,
+}
+
+/// JSON shape of a session hit: a superset of the legacy
+/// `tea_workspace::sessions::SessionHit` (`session_id`, `seq`, `kind`,
+/// `snippet`) so existing consumers keep working.
+fn session_hit_json(h: &tea_search::SessionHit) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": h.session_id,
+        "seq": h.best_seq,
+        "kind": h.kind,
+        "snippet": h.snippet,
+        "score": h.score,
+        "title": h.title,
+        "updated_at": h.updated_at,
+        "spans": h.spans,
+        "snippet_start": h.snippet_start,
+        "best_seq": h.best_seq,
+        "match_count": h.match_count,
+    })
+}
+
+/// One streaming frame as JSON (tagged with `"type": "session_hits" |
+/// "within_session" | "done"`).
+fn search_frame_json(frame: &tea_search::SearchFrame) -> serde_json::Value {
+    match frame {
+        tea_search::SearchFrame::SessionHits { hits, total_estimate } => serde_json::json!({
+            "type": "session_hits",
+            "hits": hits.iter().map(session_hit_json).collect::<Vec<_>>(),
+            "total_estimate": total_estimate,
+        }),
+        tea_search::SearchFrame::WithinSession { session_id, hits } => serde_json::json!({
+            "type": "within_session",
+            "session_id": session_id,
+            "hits": hits,
+        }),
+        tea_search::SearchFrame::Done { elapsed_ms, truncated } => serde_json::json!({
+            "type": "done",
+            "elapsed_ms": elapsed_ms,
+            "truncated": truncated,
+        }),
+    }
+}
+
+fn parse_search_fields(raw: Option<&str>) -> anyhow::Result<Option<Vec<tea_search::Field>>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let mut fields: Vec<tea_search::Field> = Vec::new();
+    for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let field = tea_search::Field::from_str(name)
+            .ok_or_else(|| anyhow::anyhow!("unknown search field `{name}` (expected title, user, assistant, thinking, tool_name, tool_args)"))?;
+        if !fields.contains(&field) {
+            fields.push(field);
+        }
+    }
+    Ok((!fields.is_empty()).then_some(fields))
+}
+
+fn build_search_request(args: &SessionSearchArgs) -> anyhow::Result<tea_search::SearchRequest> {
+    let mut req = tea_search::SearchRequest::new(args.query.clone());
+    req.session_filter = args.session.clone().filter(|s| !s.is_empty());
+    req.fields = parse_search_fields(args.fields.as_deref())?;
+    req.limit = args.limit;
+    req.include_within = args.within;
+    Ok(req)
+}
+
+/// Run a search through the persistent index (falling back to a linear scan
+/// when the index cannot be opened), forwarding every [`tea_search::SearchFrame`] to `out`.
+fn run_session_search(
+    cwd: &std::path::Path,
+    req: &tea_search::SearchRequest,
+    sources: &[tea_search::SessionSource],
+    out: &mut dyn FnMut(tea_search::SearchFrame),
+) -> Result<(), tea_search::SearchError> {
+    let index_dir = tea_search::default_index_dir(&tea_config::default_config_dir(), cwd);
+    match tea_search::SessionSearch::open(&index_dir) {
+        Ok(engine) => {
+            // Best-effort incremental sync before searching.
+            let _ = engine.sync(sources);
+            engine.search(req, sources, out)
+        }
+        Err(_) => tea_search::scan_search(sources, req, out),
+    }
+}
+
 /// `te sessions search <query>`: full-text search across session event logs
 /// in the Tea home (`~/.tea/projects/<project-key>/sessions/*/events.jsonl`)
 /// and legacy `<workspace>/.tea/sessions/*/events.jsonl`.
+#[allow(dead_code)]
 pub fn sessions_search(cwd: Option<PathBuf>, query: &str, limit: usize, json: bool) -> anyhow::Result<i32> {
-    let cwd = workspace_dir(cwd)?;
+    sessions_search_ex(SessionSearchArgs { cwd, query: query.to_string(), session: None, fields: None, within: false, stream: false, limit, json })
+}
+
+/// `te sessions search` with filters, within-session hits and streaming frames.
+pub fn sessions_search_ex(args: SessionSearchArgs) -> anyhow::Result<i32> {
+    let req = build_search_request(&args)?;
+    let cwd = workspace_dir(args.cwd)?;
     // Consolidate legacy workspace sessions into the Tea home (best effort).
     let _ = tea_workspace::sessions::migrate_legacy_sessions(&cwd);
-    let hits = tea_workspace::sessions::search_sessions(&cwd, query, limit);
-    if json {
-        println!("{}", serde_json::json!({"hits": hits}));
+    let sources: Vec<tea_search::SessionSource> =
+        tea_workspace::sessions::list_session_dirs(&cwd).into_iter().map(|s| tea_search::SessionSource { session_id: s.id, events_path: s.events }).collect();
+
+    if args.stream {
+        run_session_search(&cwd, &req, &sources, &mut |frame| {
+            println!("{}", search_frame_json(&frame));
+        })?;
+        return Ok(0);
+    }
+
+    let mut hits: Vec<tea_search::SessionHit> = Vec::new();
+    let mut within: Vec<(String, Vec<tea_search::WithinHit>)> = Vec::new();
+    run_session_search(&cwd, &req, &sources, &mut |frame| match frame {
+        tea_search::SearchFrame::SessionHits { hits: batch, .. } => hits.extend(batch),
+        tea_search::SearchFrame::WithinSession { session_id, hits: docs } => within.push((session_id, docs)),
+        tea_search::SearchFrame::Done { .. } => {}
+    })?;
+
+    if args.json {
+        let hit_values: Vec<serde_json::Value> = hits.iter().map(session_hit_json).collect();
+        let mut obj = serde_json::Map::new();
+        obj.insert("hits".to_string(), serde_json::Value::Array(hit_values));
+        if args.within {
+            let within_map: serde_json::Map<String, serde_json::Value> =
+                within.iter().map(|(sid, docs)| (sid.clone(), serde_json::to_value(docs).unwrap_or(serde_json::Value::Null))).collect();
+            obj.insert("within".to_string(), serde_json::Value::Object(within_map));
+        }
+        println!("{}", serde_json::Value::Object(obj));
     } else if hits.is_empty() {
-        println!("no session matches for `{query}`");
+        println!("no session matches for `{}`", args.query);
     } else {
         for h in &hits {
-            println!("{}  {}  {}  {}", h.session_id, h.seq, h.kind, h.snippet);
+            println!("{}  {}  {}  {}", h.session_id, h.best_seq, h.kind, h.snippet);
+        }
+        if args.within {
+            for (_, docs) in &within {
+                for d in docs {
+                    println!("  {}  {}  {}", d.seq, d.field, d.snippet);
+                }
+            }
         }
     }
     Ok(0)
@@ -175,6 +312,20 @@ enum SkillsCmd {
     Remove { name: String },
 }
 
+/// Short source label recorded on the audit artifact of an installed
+/// skill/plugin (bundled name, local path, or url).
+fn install_source_label(name: &Option<String>, path: &Option<String>, url: &Option<String>) -> Option<String> {
+    if let Some(u) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u.to_string())
+    } else if let Some(p) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p.to_string())
+    } else if name.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        Some("bundled".to_string())
+    } else {
+        None
+    }
+}
+
 pub fn skills_cmd(a: SkillsCli) -> anyhow::Result<i32> {
     let cwd = workspace_dir(a.cwd)?;
     let cfg = tea_workspace::config_dir();
@@ -207,6 +358,18 @@ pub fn skills_cmd(a: SkillsCli) -> anyhow::Result<i32> {
         }
         SkillsCmd::Install { name, path, url } => match skills::install(&cwd, &cfg, name.as_deref(), path.as_deref(), url.as_deref()) {
             Ok(info) => {
+                // Audit gate: check the installed skill content before reporting
+                // success (skipped for the offline mock provider).
+                let dir = cfg.join("skills").join(&info.name);
+                let source = install_source_label(&name, &path, &url);
+                let gate = crate::audit_gate::gate_install(tea_audit::AuditKind::Skill, &info.name, source.as_deref(), &dir);
+                let gate_code = crate::audit_gate::report_install_gate(&gate, a.json);
+                if gate_code != 0 {
+                    if a.json {
+                        println!("{}", serde_json::json!({"ok": false, "blocked": true, "installed": info}));
+                    }
+                    return Ok(gate_code);
+                }
                 if a.json {
                     println!("{}", serde_json::json!({"installed": info}));
                 } else {
@@ -325,6 +488,26 @@ pub fn plugins_cmd(a: PluginsCli) -> anyhow::Result<i32> {
         }
         PluginsCmd::Install { name, path, url } => match plugins::install(&cwd, &cfg, name.as_deref(), path.as_deref(), url.as_deref()) {
             Ok(info) => {
+                let dir = {
+                    let p = PathBuf::from(&info.path);
+                    if p.is_dir() {
+                        p
+                    } else {
+                        cfg.join("plugins").join(&info.name)
+                    }
+                };
+                let source = install_source_label(&name, &path, &url);
+                let gate = crate::audit_gate::gate_install(tea_audit::AuditKind::Plugin, &info.name, source.as_deref(), &dir);
+                let gate_code = crate::audit_gate::report_install_gate(&gate, a.json);
+                if gate_code != 0 {
+                    // Third-party plugins stay disabled until the user reviews the
+                    // blocked audit and enables the plugin explicitly.
+                    let _ = plugins::set_enabled(&cfg, &info.name, false);
+                    if a.json {
+                        println!("{}", serde_json::json!({"ok": false, "blocked": true, "installed": info}));
+                    }
+                    return Ok(gate_code);
+                }
                 if a.json {
                     println!("{}", serde_json::json!({"installed": info}));
                 } else {

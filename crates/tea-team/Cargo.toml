@@ -1,0 +1,13 @@
+[package]
+name = "tea-team"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Shared, multi-process-safe Team board for Tea and external agents (append-only JSONL, file lock, optimistic task revisions)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+fs2.workspace = true
+time.workspace = true
+tea-config = { path = "../tea-config" }

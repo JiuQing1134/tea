@@ -16,8 +16,8 @@
 
 use crate::config::AppConfig;
 use crate::run::{
-    attach_mcp, hook_specs, parse_policy_mode, register_subagent, resolve_session_path, role_models, shutdown_mcp, subagent_config, verifier_model,
-    FileGrantSink, TuiArgs,
+    apply_effective_settings, attach_mcp, hook_specs, parse_policy_mode, register_new_session, register_subagent, resolve_session_path, role_models,
+    shutdown_mcp, subagent_config, verifier_model, FileGrantSink, TuiArgs,
 };
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -909,6 +909,7 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
                 "session/created",
                 serde_json::json!({"cwd": cwd.display().to_string(), "model": cfg.model, "provider": cfg.provider, "transport": "tui", "trusted": eff.trusted}),
             );
+            register_new_session(&cwd, &session_id, &events_path, None);
             (log, false)
         }
     };
@@ -942,11 +943,11 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
     if !hooks.is_empty() {
         runner = runner.with_hooks(Arc::new(tea_core::CommandHookRunner { hooks, workspace: cwd.clone() }));
     }
-    let run_cfg = RunConfig {
+    let mut run_cfg = RunConfig {
         model: cfg.model.clone(),
         max_output_tokens: cfg.max_output_tokens,
         temperature: cfg.temperature,
-        budget: Budget { max_steps: 32, max_tool_calls: 128 },
+        budget: Budget { max_steps: 0, max_tool_calls: 0 },
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 40,
@@ -955,8 +956,14 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort: None,
-        step_timeout_ms: 0,
+        step_timeout_ms: 300_000,
+        compaction_threshold_ratio: 0.9,
+        compaction_headroom_tokens: 32_768,
+        compaction_summary_max_tokens: 2048,
+        team_enabled: true,
+        team_home: None,
     };
+    apply_effective_settings(&mut run_cfg, &eff);
     let runner = Arc::new(runner);
     let mut first_turn = !has_history;
     let (key_tx, key_rx) = mpsc::unbounded_channel::<KeyEvent>();

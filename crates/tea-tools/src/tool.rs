@@ -53,6 +53,26 @@ pub struct ToolCtx {
     /// single foreground call may block before handing the still-running
     /// process to the background job registry.
     pub step_timeout_ms: u64,
+    /// Interactive answerer for `ask_user_question` (set by the kernel from a
+    /// host-installed `QuestionHandler`; `None` outside an interactive host).
+    pub questioner: Option<Arc<dyn crate::question::QuestionHandler>>,
+    /// Interactive consent answerer for the Computer Use tools (set by the
+    /// kernel from a host-installed `ConsentHandler`; `None` outside an
+    /// interactive host, where unapproved apps fail closed).
+    pub consent: Option<Arc<dyn crate::consent::ConsentHandler>>,
+    /// Optional Tea config directory override for Computer Use
+    /// (`cua_config.json`); `None` resolves `tea_config::default_config_dir()`
+    /// at call time.
+    pub cua_config_dir: Option<PathBuf>,
+    /// Member id of the calling Tea agent on the shared Team board
+    /// (e.g. `tea:ses_...`). `None` falls back to `tea:local`.
+    pub team_member: Option<String>,
+    /// Optional Tea home directory override used to locate the Team board
+    /// (`None` uses the user's Tea config dir at call time).
+    pub team_home: Option<PathBuf>,
+    /// Kernel-supplied LLM bridge used by the audit gate (`plugin_market`
+    /// installs / enables). `None` in unit tests and non-kernel contexts.
+    pub audit_llm: Option<Arc<dyn crate::audit_llm::AuditLlm>>,
 }
 
 impl ToolCtx {
@@ -72,7 +92,19 @@ impl ToolCtx {
             context_state: None,
             context_ops: None,
             step_timeout_ms: 0,
+            questioner: None,
+            consent: None,
+            cua_config_dir: None,
+            team_member: None,
+            team_home: None,
+            audit_llm: None,
         }
+    }
+
+    /// Config directory used for Computer Use settings: the per-context
+    /// override when set, otherwise `tea_config::default_config_dir()`.
+    pub fn resolved_cua_config_dir(&self) -> PathBuf {
+        self.cua_config_dir.clone().unwrap_or_else(tea_config::default_config_dir)
     }
 
     pub fn resolve(&self, path: &str) -> PathBuf {

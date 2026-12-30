@@ -289,7 +289,8 @@ fn headless_ui_flow() {
     assert_eq!(h.app.theme, crate::theme::ThemeId::Light, "clicking the Default dot switches back from Cream");
     assert_eq!(h.app.settings.theme, "light");
     // Grouped settings nav — General (Appearance, Models & API, Agent & session, Prompts),
-    // Tools (Skills, Plugins, Agents), Data (Usage & runtime, Workspace trust), Tea (About Tea).
+    // Tools (Skills, Plugins, MCP services, Computer Use, Agents), Data (Usage & runtime,
+    // Workspace trust), Tea (About Tea).
     h.step(vec![]);
     let nav_order: Vec<SettingsPage> = h.app.settings_nav_rects.iter().map(|(p, _)| *p).collect();
     assert_eq!(
@@ -302,6 +303,7 @@ fn headless_ui_flow() {
             SettingsPage::Skills,
             SettingsPage::Plugins,
             SettingsPage::Mcp,
+            SettingsPage::ComputerUse,
             SettingsPage::Agents,
             SettingsPage::Host,
             SettingsPage::Trust,
@@ -316,6 +318,7 @@ fn headless_ui_flow() {
         SettingsPage::Skills,
         SettingsPage::Plugins,
         SettingsPage::Mcp,
+        SettingsPage::ComputerUse,
         SettingsPage::Agents,
         SettingsPage::Host,
         SettingsPage::Trust,
@@ -2929,4 +2932,735 @@ fn mcp_services_page_manual_crud_plugin_rows_market_and_install() {
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn question_request_draws_card_and_turn_end_clears_it() {
+    use serde_json::json;
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.state.apply_record(&json!({
+        "type": "response",
+        "command": "user_question_request",
+        "success": true,
+        "data": {
+            "id": "q_c1",
+            "question": "Pick a color?",
+            "options": [{"label": "red"}, {"label": "blue"}],
+            "multi_select": false,
+            "mode": "blocking"
+        }
+    }));
+    h.step(vec![]);
+    let rect = h.app.window_rects.get("question").copied().expect("question card rect recorded");
+    assert!(rect.width() > 100.0 && rect.height() > 50.0, "question card laid out: {rect:?}");
+    h.app.state.apply_event(&json!({
+        "seq": 9,
+        "ts": "2026-12-29T00:00:00Z",
+        "session_id": "ses_test",
+        "type": "turn/ended",
+        "data": {"outcome": "finished"}
+    }));
+    assert!(h.app.state.pending_questions.is_empty(), "turn/ended clears pending questions");
+    h.step(vec![]);
+}
+
+#[test]
+fn team_view_activity_bar_placement_loads_board_and_runs_actions() {
+    let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = temp_dir("team-cfg");
+    std::env::set_var("TEA_CONFIG_DIR", &cfg);
+    let mut h = Headless::new(1280.0, 800.0);
+    let dir = temp_dir("team-board");
+    let board = tea_team::Board::open(&dir).unwrap();
+    // Seed a member, a task claimed by it, a comment and a direct message to the user
+    // through the same tool surface the desktop UI calls.
+    let created = tea_team::tools::call_tool(
+        &board,
+        "user",
+        "team_task_create",
+        &serde_json::json!({"title": "Ship the Team board", "description": "Native desktop view", "priority": "high", "tags": ["ui"]}),
+    )
+    .unwrap();
+    assert_eq!(created["task"]["id"], "T-1");
+    tea_team::tools::call_tool(&board, "claude:abc", "team_join", &serde_json::json!({"name": "Claude worker", "vendor": "claude"})).unwrap();
+    tea_team::tools::call_tool(&board, "claude:abc", "team_task_update", &serde_json::json!({"id": "T-1", "rev": 1, "claim": true, "status": "in_progress"}))
+        .unwrap();
+    tea_team::tools::call_tool(&board, "claude:abc", "team_task_comment", &serde_json::json!({"id": "T-1", "text": "Working on it"})).unwrap();
+    tea_team::tools::call_tool(&board, "claude:abc", "team_message_send", &serde_json::json!({"to": "user", "text": "Started on T-1"})).unwrap();
+
+    h.app.team_dir_override = Some(dir.clone());
+    h.app.settings.team_view_placement = "activity_bar".into();
+    assert!(h.app.team_in_activity_bar());
+
+    // Activity rail: Team is the 9th icon (index 8) and opens the Team view.
+    let rail_x = 4.0 + (crate::ui::sidebar::RAIL_W - 8.0) / 2.0;
+    let rail_cy = |i: usize| crate::ui::TITLEBAR_H + 6.0 + 6.0 + 17.0 + i as f32 * 40.0;
+    h.step(vec![]);
+    h.click(rail_x, rail_cy(8));
+    assert_eq!(h.app.left_view, LeftView::Team, "the Team rail icon opens the Team view");
+    assert!(h.wait_for(200, |a| a.team.loaded.is_some() && !a.team.loading), "team snapshot loads: {:?}", h.app.team.error);
+    let state = h.app.team.loaded.clone().expect("snapshot");
+    assert_eq!(state.tasks.len(), 1);
+    assert_eq!(state.members.len(), 1);
+    assert!(h.app.team.error.is_none(), "{:?}", h.app.team.error);
+    assert_eq!(h.app.team.open_task_count(), 1);
+    assert_eq!(h.app.team.user_unread(), 1, "the direct message to the user is unread");
+    assert_eq!(h.app.team.unread_from("claude:abc"), 1);
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Member detail card (member selected, no task selected).
+    h.app.team.selected_member = Some("claude:abc".into());
+    h.step(vec![]);
+    h.step(vec![]);
+    // Task detail panel side-by-side with the board on a 1280px window.
+    h.app.team.selected_member = None;
+    h.app.team.selected_task = Some("T-1".into());
+    h.step(vec![]);
+    h.step(vec![]);
+    // Narrow window: the detail panel takes the full main column (stacked layout).
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+    h.step(vec![]);
+    h.step(vec![]);
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Comment via the worker: the comment count grows and no error is reported.
+    h.app.team_act(&h.ctx, "team_task_comment", serde_json::json!({"id": "T-1", "text": "Looks good"}));
+    assert!(
+        h.wait_for(200, |a| { a.team.loaded.as_ref().and_then(|s| s.tasks.get("T-1")).map(|t| t.comments.len() == 2).unwrap_or(false) && !a.team.loading }),
+        "comment mutation re-snapshots: {:?}",
+        h.app.team.error
+    );
+    assert!(h.app.team.error.is_none(), "{:?}", h.app.team.error);
+    h.step(vec![]);
+
+    // Complete with a result (rev 2 → 3).
+    h.app.team_act(&h.ctx, "team_task_update", serde_json::json!({"id": "T-1", "rev": 2, "status": "done", "result": "shipped"}));
+    assert!(
+        h.wait_for(200, |a| {
+            a.team.loaded.as_ref().and_then(|s| s.tasks.get("T-1")).map(|t| t.status == tea_team::TaskStatus::Done && t.rev == 3).unwrap_or(false)
+                && !a.team.loading
+        }),
+        "complete mutation applied: {:?}",
+        h.app.team.error
+    );
+    assert_eq!(h.app.team.loaded.as_ref().unwrap().tasks["T-1"].result.as_deref(), Some("shipped"));
+    assert!(h.app.team.error.is_none());
+    h.step(vec![]);
+
+    // Stale revision: the tool error surfaces and the board is re-snapshotted at the current rev.
+    h.app.team_act(&h.ctx, "team_task_update", serde_json::json!({"id": "T-1", "rev": 1, "status": "review"}));
+    assert!(h.wait_for(200, |a| a.team.error.is_some() && !a.team.loading), "rev conflict surfaces");
+    let err = h.app.team.error.clone().unwrap_or_default();
+    assert!(err.contains("revision conflict"), "{err}");
+    let task = h.app.team.loaded.as_ref().unwrap().tasks["T-1"].clone();
+    assert_eq!(task.status, tea_team::TaskStatus::Done, "snapshot refreshed despite the tool error");
+    assert_eq!(task.rev, 3);
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Mark read advances the user's cursor past all messages.
+    let last_seq = h.app.team.loaded.as_ref().unwrap().last_seq;
+    h.app.team_act(&h.ctx, "team_read", serde_json::json!({"last_seq": last_seq}));
+    assert!(h.wait_for(200, |a| a.team.error.is_none() && !a.team.loading && a.team.user_unread() == 0), "mark read clears unread: {:?}", h.app.team.error);
+    assert!(h.app.team.loaded.as_ref().unwrap().read_cursors.get("user").copied().unwrap_or(0) >= last_seq);
+
+    // Inline new-task form → create a second task through the worker.
+    h.app.team.selected_task = None;
+    h.app.team.new_task_open = true;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.team_act(&h.ctx, "team_task_create", serde_json::json!({"title": "Second task", "description": "from the form", "priority": "low"}));
+    assert!(
+        h.wait_for(200, |a| a.team.loaded.as_ref().map(|s| s.tasks.len() == 2).unwrap_or(false) && !a.team.loading),
+        "new task appears: {:?}",
+        h.app.team.error
+    );
+    assert!(h.app.team.loaded.as_ref().unwrap().tasks.values().any(|t| t.title == "Second task" && t.priority == "low"));
+    assert!(h.app.team.error.is_none(), "{:?}", h.app.team.error);
+    h.app.team.new_task_open = false;
+    h.step(vec![]);
+
+    // Broadcast message through the worker.
+    let before = h.app.team.loaded.as_ref().unwrap().messages.len();
+    h.app.team_act(&h.ctx, "team_message_send", serde_json::json!({"text": "Team broadcast"}));
+    assert!(
+        h.wait_for(200, |a| a.team.loaded.as_ref().map(|s| s.messages.len() == before + 1).unwrap_or(false) && !a.team.loading),
+        "message send re-snapshots"
+    );
+    let last = h.app.team.loaded.as_ref().unwrap().messages.last().cloned().unwrap();
+    assert_eq!(last.from, "user");
+    assert!(last.to.is_none(), "broadcast has no recipient");
+    h.step(vec![]);
+    h.step(vec![]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+    std::env::remove_var("TEA_CONFIG_DIR");
+}
+
+#[test]
+fn team_view_agents_tab_placement_falls_back_and_renders_settings() {
+    let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = temp_dir("team-tab-cfg");
+    std::env::set_var("TEA_CONFIG_DIR", &cfg);
+    let mut h = Headless::new(1280.0, 800.0);
+    let dir = temp_dir("team-tab-board");
+    h.app.team_dir_override = Some(dir.clone());
+
+    // Default placement is the activity bar.
+    assert_eq!(h.app.settings.team_view_placement, "activity_bar");
+    assert!(h.app.team_in_activity_bar());
+
+    // Switch to the Agents tab placement: persisted, and selecting the Team view falls back
+    // to the Agents view with its Team tab selected.
+    h.app.set_team_placement("agents_tab");
+    assert_eq!(h.app.settings.team_view_placement, "agents_tab");
+    assert!(h.app.team_in_agents_tab());
+    let saved = std::fs::read_to_string(cfg.join(crate::settings::UI_CONFIG_FILE)).unwrap();
+    assert!(saved.contains("\"team_view_placement\": \"agents_tab\""), "{saved}");
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Team, &h.ctx);
+    assert_eq!(h.app.left_view, LeftView::Agents, "Team view falls back to the Agents view in agents_tab placement");
+    assert!(h.app.team_tab, "the Team tab is selected");
+    assert!(h.wait_for(200, |a| a.team.loaded.is_some() && !a.team.loading), "team tab loads the board: {:?}", h.app.team.error);
+    let empty = h.app.team.loaded.clone().unwrap();
+    assert!(empty.tasks.is_empty());
+    h.step(vec![]);
+    h.step(vec![]);
+    // Empty state + inline new-task form render without panicking.
+    h.app.team.new_task_open = true;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.team.new_task_title = "First task".into();
+    h.step(vec![]);
+    h.app.team.new_task_open = false;
+
+    // The Team tab creates a task through the same shared component.
+    h.app.team_act(&h.ctx, "team_task_create", serde_json::json!({"title": "First task", "description": "", "priority": "normal"}));
+    assert!(
+        h.wait_for(200, |a| a.team.loaded.as_ref().map(|s| s.tasks.len() == 1).unwrap_or(false) && !a.team.loading),
+        "create from the Team tab: {:?}",
+        h.app.team.error
+    );
+    assert!(h.app.team.error.is_none(), "{:?}", h.app.team.error);
+    h.app.team.selected_task = Some("T-1".into());
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.team.selected_task = None;
+    h.app.team.selected_member = Some("nobody".into()); // missing member shows the fallback card
+    h.step(vec![]);
+    h.app.team.selected_member = None;
+    h.step(vec![]);
+
+    // Switching back to the Agents tab keeps the Agents view; the Team tab is hidden.
+    h.app.set_team_tab(false, &h.ctx);
+    assert!(!h.app.team_tab);
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Settings → Agent & session renders the placement control (both options).
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::AgentSession;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.settings_open = false;
+
+    // activity_bar → agents_tab while the Team rail view is active moves to the Team tab.
+    h.app.set_team_placement("activity_bar");
+    assert!(h.app.team_in_activity_bar());
+    assert!(!h.app.team_tab);
+    crate::ui::sidebar::select_view(&mut h.app, LeftView::Team, &h.ctx);
+    assert_eq!(h.app.left_view, LeftView::Team);
+    assert!(h.wait_for(200, |a| a.team.loaded.is_some() && !a.team.loading));
+    h.step(vec![]);
+    h.step(vec![]);
+    h.app.set_team_placement("agents_tab");
+    assert_eq!(h.app.left_view, LeftView::Agents);
+    assert!(h.app.team_tab);
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Unknown placement values normalize to the activity bar.
+    h.app.set_team_placement("sideways");
+    assert_eq!(h.app.settings.team_view_placement, "activity_bar");
+    assert!(!h.app.team_tab);
+
+    // Removing the selected task from the board drops the stale selection on snapshot.
+    let mut snap = h.app.team.loaded.clone().unwrap();
+    snap.tasks.clear();
+    h.app.team.selected_task = Some("T-1".into());
+    h.app.set_team_snapshot(snap);
+    assert!(h.app.team.selected_task.is_none(), "a vanished task clears the selection");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+    std::env::remove_var("TEA_CONFIG_DIR");
+}
+
+#[test]
+fn cua_settings_save_load_roundtrip() {
+    let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = temp_dir("cua-rt-cfg");
+    let cua_dir = temp_dir("cua-rt-dir");
+    std::env::set_var("TEA_CONFIG_DIR", &root);
+
+    // Standalone helpers take an explicit config directory (the temp dir override parameter).
+    let mut cfg = tea_config::cua::CuaConfig { enabled: true, allow_system_input: true, app_grants: Default::default() };
+    tea_config::cua::grant_app(&mut cfg, "C:\\Apps\\Demo.EXE", "demo", "10:20", "allow");
+    tea_config::cua::grant_app(&mut cfg, "C:\\Apps\\Other.EXE", "other", "1:2", "deny");
+    crate::app::save_cua_config_to(&cua_dir, &cfg).unwrap();
+    assert!(tea_config::cua::cua_config_path_in(&cua_dir).is_file());
+    assert_eq!(crate::app::load_cua_config_from(&cua_dir), cfg);
+
+    // NativeApp helpers read/write the override directory instead of the real ~/.tea.
+    let ctx = egui::Context::default();
+    let mut app = NativeApp::with_ctx(&ctx);
+    app.cua_dir_override = Some(cua_dir.clone());
+    assert_eq!(app.cua_config_dir(), cua_dir);
+    assert_eq!(app.cua_config_path(), cua_dir.join("cua_config.json"));
+    assert_eq!(app.load_cua_config(), cfg);
+
+    let mut toggled = cfg.clone();
+    toggled.enabled = false;
+    toggled.allow_system_input = false;
+    app.save_cua_config(&toggled).unwrap();
+    assert_eq!(app.load_cua_config(), toggled);
+
+    // Revoke removes one grant (case-insensitively) and persists the rest.
+    let mut revoked = toggled.clone();
+    assert!(tea_config::cua::revoke_app(&mut revoked, "c:\\apps\\demo.exe"));
+    app.save_cua_config(&revoked).unwrap();
+    let loaded = app.load_cua_config();
+    assert_eq!(loaded.app_grants.len(), 1);
+    assert_eq!(loaded.app_grants["c:\\apps\\other.exe"].decision, "deny");
+
+    let _ = std::fs::remove_dir_all(&cua_dir);
+    let _ = std::fs::remove_dir_all(&root);
+    std::env::remove_var("TEA_CONFIG_DIR");
+}
+
+#[test]
+fn computer_use_settings_page_draws_and_persists_changes() {
+    let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg_root = temp_dir("cua-page-cfg");
+    std::env::set_var("TEA_CONFIG_DIR", &cfg_root);
+    let cua_dir = temp_dir("cua-page-dir");
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.cua_dir_override = Some(cua_dir.clone());
+
+    // Seed one allowed and one denied grant so both list rows render.
+    let mut seeded = tea_config::cua::CuaConfig { enabled: false, allow_system_input: false, app_grants: Default::default() };
+    tea_config::cua::grant_app(&mut seeded, "C:\\Apps\\demo.exe", "demo", "10:20", "allow");
+    tea_config::cua::grant_app(&mut seeded, "C:\\Apps\\bad.exe", "bad", "1:2", "deny");
+    crate::app::save_cua_config_to(&cua_dir, &seeded).unwrap();
+
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::ComputerUse;
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.settings_open);
+    assert_eq!(h.app.settings_page, SettingsPage::ComputerUse);
+    assert!(h.app.settings_nav_rects.iter().any(|(p, _)| *p == SettingsPage::ComputerUse), "Tools nav includes Computer Use");
+    // Rendering reads the config but never writes it.
+    assert_eq!(crate::app::load_cua_config_from(&cua_dir), seeded);
+
+    // Toggling "Enable Computer Use" saves immediately.
+    let enable = h.app.cua_enable_rect.expect("enable checkbox laid out");
+    h.click(enable.center().x, enable.center().y);
+    h.step(vec![]);
+    let after_enable = crate::app::load_cua_config_from(&cua_dir);
+    assert!(after_enable.enabled, "enabled flag persisted: {after_enable:?}");
+    assert!(!after_enable.allow_system_input);
+
+    // Once enabled, "Allow system mouse & keyboard" is interactive and persists.
+    let sys = h.app.cua_system_input_rect.expect("system input checkbox laid out");
+    h.click(sys.center().x, sys.center().y);
+    h.step(vec![]);
+    assert!(crate::app::load_cua_config_from(&cua_dir).allow_system_input, "system input flag persisted");
+
+    // Revoking an application removes its grant and persists.
+    let revoke = h.app.cua_revoke_rects.iter().find(|(id, _)| id == "c:\\apps\\demo.exe").map(|(_, r)| *r).expect("revoke button for demo.exe laid out");
+    h.click(revoke.center().x, revoke.center().y);
+    h.step(vec![]);
+    let after_revoke = crate::app::load_cua_config_from(&cua_dir);
+    assert!(!after_revoke.app_grants.contains_key("c:\\apps\\demo.exe"), "demo.exe grant revoked: {after_revoke:?}");
+    assert!(after_revoke.app_grants.contains_key("c:\\apps\\bad.exe"), "deny grant kept: {after_revoke:?}");
+    assert!(h.app.cua_revoke_rects.iter().all(|(id, _)| id != "c:\\apps\\demo.exe"), "revoked row disappears from the list");
+
+    h.app.settings_open = false;
+    h.step(vec![]);
+    let _ = std::fs::remove_dir_all(&cua_dir);
+    let _ = std::fs::remove_dir_all(&cfg_root);
+    std::env::remove_var("TEA_CONFIG_DIR");
+}
+
+#[test]
+fn consent_request_draws_card_and_turn_end_clears_it() {
+    use serde_json::json;
+    let mut h = Headless::new(1280.0, 800.0);
+    let record = json!({
+        "type": "response",
+        "command": "consent_request",
+        "success": true,
+        "data": {
+            "request_id": "consent_c1",
+            "app_id": "c:\\apps\\demo.exe",
+            "app_name": "demo",
+            "exe_path": "c:\\apps\\demo.exe",
+            "reason": "click Save"
+        }
+    });
+    h.app.state.apply_record(&record);
+    assert_eq!(h.app.state.pending_consents.len(), 1);
+    h.step(vec![]);
+    let rect = h.app.window_rects.get("consent").copied().expect("consent card rect recorded");
+    assert!(rect.width() > 100.0 && rect.height() > 50.0, "consent card laid out: {rect:?}");
+    // Duplicate delivery is deduped.
+    h.app.state.apply_record(&record);
+    assert_eq!(h.app.state.pending_consents.len(), 1);
+    // turn/ended clears any unanswered consent requests.
+    h.app.state.apply_event(&json!({
+        "seq": 9,
+        "ts": "2026-12-29T00:00:00Z",
+        "session_id": "ses_test",
+        "type": "turn/ended",
+        "data": {"outcome": "finished"}
+    }));
+    assert!(h.app.state.pending_consents.is_empty(), "turn/ended clears pending consents");
+    h.step(vec![]);
+    // The card disappears once the request is answered/cleared.
+    h.step(vec![]);
+    assert!(!h.app.window_rects.contains_key("consent") || h.app.state.pending_consents.is_empty());
+}
+
+/// Recursively find the first painted text shape whose galley contains `needle` and return
+/// its screen rect (used to drag-select real chat text in the headless selection tests).
+fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Rect> {
+    fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<Rect>) {
+        match shape {
+            egui::Shape::Text(ts) if out.is_none() && ts.galley.text().contains(needle) => {
+                *out = Some(Rect::from_min_size(ts.pos, ts.galley.size()));
+            }
+            egui::Shape::Vec(parts) => {
+                for part in parts {
+                    walk(part, needle, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = None;
+    for clipped in shapes {
+        walk(&clipped.shape, needle, &mut out);
+    }
+    out
+}
+
+/// Drag-select the painted assistant text containing `needle` in the chat timeline and
+/// return the selection pill's two action rects.
+fn select_chat_text(h: &mut Headless, needle: &str) -> (Rect, Rect, Rect) {
+    let rect = find_text_rect(&h.shapes, needle).unwrap_or_else(|| panic!("painted chat text {needle:?} not found"));
+    h.drag_steps(pos2(rect.left() + 1.0, rect.center().y), pos2(rect.right() - 1.0, rect.center().y), 5);
+    let pill = h.app.selection_pill_rect.expect("selection pill is shown after selecting text");
+    let quote = h.app.selection_pill_quote.expect("quote button rect");
+    let side = h.app.selection_pill_side.expect("side question button rect");
+    (pill, quote, side)
+}
+
+#[test]
+fn selection_pill_quotes_text_and_opens_side_question() {
+    use crate::state::{Connection, Item};
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.set_active_tab("agent");
+    h.app.state.items.clear();
+    h.app.state.items.push(Item::Assistant {
+        seq: 1,
+        text: "zebra phrase for selection".into(),
+        reasoning: String::new(),
+        usage: None,
+        stop_reason: None,
+        elapsed_ms: 0,
+    });
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.selection_pill_rect.is_none(), "no pill without a text selection");
+
+    // ---- "引用": the pill appears after the drag release and the click must not be
+    // swallowed by the selection module's press-clears-selection rule. ----
+    let (pill, quote_btn, side_btn) = select_chat_text(&mut h, "zebra phrase");
+    assert!(pill.width() > 40.0 && pill.height() >= 24.0, "pill laid out: {pill:?}");
+    assert!(pill.contains_rect(quote_btn) && pill.contains_rect(side_btn), "both actions sit inside the pill: {pill:?}");
+    assert!(!quote_btn.intersects(side_btn), "the two actions do not overlap");
+    h.click(quote_btn.center().x, quote_btn.center().y);
+    let quoted = h.app.state.composer_quote.clone().expect("Quote puts the selection into the composer quote");
+    assert!(quoted.contains("zebra phrase"), "quote holds the selected text: {quoted:?}");
+    assert!(h.app.selection_pill_rect.is_none(), "pill disappears after the action");
+    assert!(crate::selection::selection_info(&h.ctx).is_none(), "the selection is cleared after the action");
+
+    // The composer quote card renders above the input and can be removed with its ×
+    // without touching the typed draft.
+    h.app.composer_text = "my take".into();
+    h.step(vec![]);
+    h.step(vec![]);
+    let qr = h.app.composer_quote_rect.expect("composer quote card drawn");
+    assert!(qr.width() > 120.0 && qr.height() >= 24.0, "quote card laid out: {qr:?}");
+    let xr = h.app.composer_quote_remove_rect.expect("remove × rect");
+    assert!(qr.contains(xr.center()));
+
+    // Sending with a pending quote prefixes the markdown blockquote and clears the quote.
+    h.app.settings.provider = "deepseek".into();
+    h.app.state.connection = Connection::Connected;
+    h.app.state.busy = true; // idle+connected would need a real sidecar; queueing is enough
+    assert!(h.app.send_prompt(h.app.composer_text.clone(), &h.ctx), "send with a quote is accepted");
+    assert_eq!(h.app.queued_prompts.len(), 1);
+    let sent = h.app.queued_prompts[0].text.clone();
+    assert_eq!(sent, format!("> {quoted}\n\nmy take"), "quote lines are prefixed with `> ` before the draft");
+    assert_eq!(h.app.queued_prompts[0].command()["text"], serde_json::json!(sent), "the prompt command carries the quoted text");
+    assert!(h.app.state.composer_quote.is_none(), "the quote is consumed by the send");
+    h.app.queued_prompts.clear();
+    // A quote alone (empty draft) is sent as the blockquote only.
+    h.app.state.composer_quote = Some("quoted alone".into());
+    assert!(h.app.send_prompt(String::new(), &h.ctx), "a quote without draft text is sendable");
+    assert_eq!(h.app.queued_prompts[0].text, "> quoted alone");
+    assert!(h.app.state.composer_quote.is_none());
+    h.app.queued_prompts.clear();
+    // A rejected send keeps the pending quote for the next attempt.
+    h.app.settings.provider.clear();
+    h.app.state.composer_quote = Some("keep me".into());
+    assert!(!h.app.send_prompt("draft".into(), &h.ctx), "no provider rejects the send");
+    assert_eq!(h.app.state.composer_quote.as_deref(), Some("keep me"), "rejected sends keep the quote");
+    h.app.state.composer_quote = None;
+    h.app.state.busy = false;
+    h.app.state.connection = Connection::Disconnected;
+    h.app.state.toasts.clear();
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.composer_quote_rect.is_none(), "no quote card after the quote was sent/cleared");
+
+    // ---- "旁问": opens the side panel with the selected text pre-quoted in its input. ----
+    let (_, _, side_btn) = select_chat_text(&mut h, "zebra phrase");
+    h.click(side_btn.center().x, side_btn.center().y);
+    assert!(h.app.side_chat.open, "Side question opens the side panel");
+    assert!(h.app.side_chat.draft.starts_with("> "), "selected text is pre-quoted in the side input: {:?}", h.app.side_chat.draft);
+    assert!(h.app.side_chat.draft.contains("zebra phrase"), "the selection text is preserved: {:?}", h.app.side_chat.draft);
+    assert!(h.app.selection_pill_rect.is_none(), "pill disappears after opening the side panel");
+    h.step(vec![]);
+    h.step(vec![]);
+    let side_rect = h.app.side_chat_rect.expect("side panel laid out after opening");
+    assert!(side_rect.right() <= 1280.5 && side_rect.width() >= 200.0, "panel docks on the right: {side_rect:?}");
+    assert!(h.app.side_chat_input_rect.is_some(), "side input laid out");
+    assert!(h.app.side_chat_send_rect.is_some(), "side send button laid out");
+}
+
+#[test]
+fn composer_quote_card_grows_with_quote_and_enter_sends_quote_alone() {
+    use crate::state::Connection;
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.set_active_tab("agent");
+    h.app.sidebar_open = true;
+    h.app.side_w = 240.0;
+    h.app.settings.composer_h = None;
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.composer_quote_rect.is_none(), "no quote card without a pending quote");
+    h.app.quote_to_composer("first quoted line\nsecond quoted line", &h.ctx);
+    assert_eq!(h.app.state.composer_quote.as_deref(), Some("first quoted line\nsecond quoted line"));
+    assert!(h.app.composer_focus && h.app.composer_cursor_end, "the composer is focused and the caret moved to the end");
+    h.step(vec![]);
+    h.step(vec![]);
+    let qr = h.app.composer_quote_rect.expect("quote card drawn above the composer input");
+    assert!(qr.width() > 200.0 && qr.height() >= 24.0, "quote card laid out: {qr:?}");
+    assert!(qr.bottom() <= 800.0 - 34.0, "quote card sits inside the composer card above the toolbar: {qr:?}");
+    let xr = h.app.composer_quote_remove_rect.expect("remove button rect");
+    assert!(qr.contains(xr.center()));
+    // Clicking × clears the quote (and keeps the draft untouched).
+    h.app.composer_text = "draft reply".into();
+    h.click(xr.center().x, xr.center().y);
+    assert!(h.app.state.composer_quote.is_none(), "remove × clears the pending quote");
+    assert_eq!(h.app.composer_text, "draft reply", "the typed draft is untouched");
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.composer_quote_rect.is_none(), "quote card disappears after removal");
+
+    // A new quote replaces an existing one; long selections are capped at a char boundary.
+    h.app.quote_to_composer("old", &h.ctx);
+    h.app.quote_to_composer("new quote", &h.ctx);
+    assert_eq!(h.app.state.composer_quote.as_deref(), Some("new quote"));
+    let huge = "ab".repeat(5000);
+    h.app.quote_to_composer(&huge, &h.ctx);
+    assert_eq!(h.app.state.composer_quote.as_ref().map(|q| q.chars().count()), Some(crate::state::MAX_QUOTE_CHARS));
+    h.app.state.composer_quote = None;
+    h.step(vec![]);
+
+    // Pending quote + empty draft: Enter in the focused composer sends the quote alone.
+    h.app.settings.provider = "deepseek".into();
+    h.app.state.connection = Connection::Connected;
+    h.app.state.busy = true;
+    h.app.state.composer_quote = Some("quoted line".into());
+    h.app.composer_text.clear();
+    h.app.composer_focus = true;
+    h.step(vec![]);
+    h.step(vec![]);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.app.queued_prompts.len(), 1, "Enter sends the pending quote with an empty draft");
+    assert_eq!(h.app.queued_prompts[0].text, "> quoted line");
+    assert!(h.app.state.composer_quote.is_none(), "the quote clears after sending");
+    h.app.queued_prompts.clear();
+    h.app.state.busy = false;
+    h.app.state.connection = Connection::Disconnected;
+    h.app.settings.provider.clear();
+}
+
+#[test]
+fn side_question_panel_streams_cancels_quotes_and_resets() {
+    use crate::app::side_question_command;
+    use crate::rpc::UiMsg;
+    use serde_json::json;
+
+    let mut h = Headless::new(1280.0, 800.0);
+    // ---- command shape ----
+    let cmd = side_question_command("side_q_1", "why?");
+    assert_eq!(cmd["type"], "side_question");
+    assert_eq!(cmd["id"], "side_q_1");
+    assert_eq!(cmd["text"], "why?");
+
+    // ---- open with a quote: blockquote block at the top of the side input ----
+    h.app.open_side_question(Some("selected line 1\nselected line 2"), &h.ctx);
+    assert!(h.app.side_chat.open);
+    assert_eq!(h.app.side_chat.draft, "> selected line 1\n> selected line 2\n\n");
+    // A second quote replaces the leading quote block but keeps the typed question.
+    h.app.side_chat.draft.push_str("explain this");
+    h.app.open_side_question(Some("new quote"), &h.ctx);
+    assert_eq!(h.app.side_chat.draft, "> new quote\n\nexplain this");
+    h.step(vec![]);
+    h.step(vec![]);
+    let panel = h.app.side_chat_rect.expect("panel drawn while open");
+    assert!(panel.width() >= 200.0, "panel laid out: {panel:?}");
+    let send_btn = h.app.side_chat_send_rect.expect("send button rect");
+    assert!(panel.contains(send_btn.center()), "send button sits inside the panel");
+
+    // ---- sending without a connected sidecar marks the message with an error ----
+    h.app.rpc = None;
+    h.click(send_btn.center().x, send_btn.center().y);
+    assert_eq!(h.app.side_chat.messages.len(), 1, "the question is recorded as a message");
+    assert_eq!(h.app.side_chat.messages[0].question, "> new quote\n\nexplain this");
+    assert!(h.app.side_chat.messages[0].error.is_some(), "no rpc is reported on the message");
+    assert!(!h.app.side_chat.messages[0].streaming);
+    assert!(!h.app.side_chat.streaming);
+    assert!(h.app.side_chat.pending_id.is_none());
+    assert!(h.app.side_chat.draft.is_empty(), "the draft is cleared on send");
+    h.step(vec![]);
+    // Send with an empty draft does nothing.
+    let send_btn = h.app.side_chat_send_rect.expect("send button rect");
+    h.click(send_btn.center().x, send_btn.center().y);
+    assert_eq!(h.app.side_chat.messages.len(), 1, "an empty draft is not sent");
+
+    // ---- reset (清空) clears the conversation and keeps the panel open ----
+    let reset_btn = h.app.side_chat_reset_rect.expect("reset button rect");
+    h.click(reset_btn.center().x, reset_btn.center().y);
+    assert!(h.app.side_chat.messages.is_empty(), "reset clears the side conversation");
+    assert!(h.app.side_chat.open, "reset keeps the panel open");
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // ---- streaming: deltas through the real record path, then cancel + final response ----
+    h.app.side_chat.draft = "what changed?".into();
+    let id = h.app.queue_side_question().expect("question registered");
+    assert_eq!(id, "side_q_2", "ids increment per app as side_q_<n>");
+    assert!(h.app.side_chat.streaming);
+    assert_eq!(h.app.side_chat.pending_id.as_deref(), Some("side_q_2"));
+    assert!(h.app.side_chat.messages[0].streaming);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.side_chat_stop_rect.is_some(), "Stop is shown while streaming");
+    assert!(h.app.side_chat_quote_rects.is_empty(), "no quote button while streaming");
+    h.app.handle_msg(
+        UiMsg::Record(json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "text", "delta": "It "}})),
+        &h.ctx,
+    );
+    h.app.handle_msg(
+        UiMsg::Record(json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "text", "delta": "changed."}})),
+        &h.ctx,
+    );
+    assert_eq!(h.app.side_chat.messages[0].answer, "It changed.");
+    h.app.handle_msg(
+        UiMsg::Record(json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "reasoning", "delta": "hmm"}})),
+        &h.ctx,
+    );
+    assert_eq!(h.app.side_chat.messages[0].reasoning, "hmm");
+    h.step(vec![]);
+    h.step(vec![]);
+    // Clicking Stop sends the cancel command; the final response resolves it as cancelled.
+    let stop_btn = h.app.side_chat_stop_rect.expect("stop button rect");
+    h.app.rpc = Some(crate::rpc::RpcHandle { pid: 0, stdin: None });
+    h.click(stop_btn.center().x, stop_btn.center().y);
+    assert!(h.app.side_chat.streaming, "the panel stays streaming until the server answers");
+    h.app.rpc = None;
+    h.app.handle_msg(
+        UiMsg::Record(json!({"type": "response", "command": "side_question", "success": true, "id": "side_q_2", "data": {"answer": "It changed (final).", "cancelled": true}})),
+        &h.ctx,
+    );
+    assert_eq!(h.app.side_chat.messages[0].answer, "It changed (final).", "the final answer is authoritative");
+    assert!(h.app.side_chat.messages[0].cancelled, "cancelled flag from the response is stored");
+    assert!(!h.app.side_chat.messages[0].streaming);
+    assert!(!h.app.side_chat.streaming);
+    assert!(h.app.side_chat.pending_id.is_none());
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.side_chat_stop_rect.is_none(), "Stop disappears once resolved");
+
+    // The completed answer shows a "Quote to composer" button that fills the main composer.
+    let (qi, quote_rect) = h.app.side_chat_quote_rects.first().copied().expect("quote button for the completed answer");
+    assert_eq!(qi, 0);
+    h.click(quote_rect.center().x, quote_rect.center().y);
+    assert_eq!(h.app.state.composer_quote.as_deref(), Some("It changed (final)."), "quote button puts the answer in the main composer");
+
+    // ---- error response: stored on the message, never toasted in the main chat ----
+    let toasts_before = h.app.state.toasts.len();
+    h.app.state.composer_quote = None;
+    h.app.side_chat.draft = "fail please".into();
+    let id = h.app.queue_side_question().expect("second question");
+    assert_eq!(id, "side_q_3");
+    h.app.handle_msg(
+        UiMsg::Record(json!({"type": "response", "command": "side_question", "success": false, "id": "side_q_3", "error": "upstream exploded"})),
+        &h.ctx,
+    );
+    assert_eq!(h.app.side_chat.messages.len(), 2);
+    assert_eq!(h.app.side_chat.messages[1].error.as_deref(), Some("upstream exploded"));
+    assert!(!h.app.side_chat.streaming);
+    assert!(h.app.side_chat.pending_id.is_none());
+    assert_eq!(h.app.state.toasts.len(), toasts_before, "side-question failures never toast in the main chat");
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.side_chat_stop_rect.is_none());
+    assert_eq!(h.app.side_chat_quote_rects.len(), 1, "failed answers get no quote button");
+
+    // ---- close × hides the panel but keeps the conversation; reopening keeps the draft ----
+    let close_btn = h.app.side_chat_close_rect.expect("close button rect");
+    h.click(close_btn.center().x, close_btn.center().y);
+    assert!(!h.app.side_chat.open, "close × hides the panel");
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.side_chat_rect.is_none(), "closed panel stops drawing");
+    assert!(h.app.side_chat_send_rect.is_none());
+    assert_eq!(h.app.side_chat.messages.len(), 2, "closing keeps the conversation for reopening");
+    h.app.side_chat.draft = "kept draft".into();
+    h.app.open_side_question(None, &h.ctx);
+    assert!(h.app.side_chat.open);
+    assert_eq!(h.app.side_chat.draft, "kept draft", "opening without a quote keeps the draft");
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.side_chat_rect.is_some());
+
+    // ---- session switch / new chat hides the panel and drops its conversation ----
+    h.app.new_chat();
+    assert!(!h.app.side_chat.open, "new chat hides the side panel");
+    assert!(h.app.side_chat.messages.is_empty());
+    assert!(h.app.side_chat.draft.is_empty());
+    assert!(h.app.side_chat.pending_id.is_none());
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(h.app.side_chat_rect.is_none(), "panel is gone after a new chat");
 }

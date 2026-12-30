@@ -46,6 +46,205 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 /// The approval modal is always the top-most foreground layer (fail-closed).
 pub fn draw_approval_modal(app: &mut NativeApp, ctx: &egui::Context) {
     draw_approval(app, ctx);
+    draw_question(app, ctx);
+    draw_consent(app, ctx);
+}
+
+/// Consent card for Computer Use per-app access (`consent_request`): shows the
+/// application, its executable path and why access is needed, with four
+/// decisions — Allow once / Allow this session / Always allow / Deny.
+fn draw_consent(app: &mut NativeApp, ctx: &egui::Context) {
+    let Some(req) = app.state.pending_consents.first().cloned() else { return };
+    let pal = app.theme.palette();
+    let screen = ctx.content_rect();
+    let count = app.state.pending_consents.len();
+    let w = (screen.width() - 40.0).clamp(320.0, 560.0);
+    let (pos, dragging) = float_pos(app, ctx, "consent", w, 340.0);
+    ctx.move_to_top(window_layer_id("consent"));
+
+    let mut decision: Option<&'static str> = None;
+    let area = egui::Area::new(egui::Id::new("consent-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+        overlay_frame(pal).show(ui, |ui| {
+            ui.set_width(w - 36.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                let cursor_min = ui.cursor().min;
+                let header_rect = Rect::from_min_size(pos2(cursor_min.x - 20.0, cursor_min.y - 20.0), vec2(ui.available_width().max(40.0) + 40.0, 60.0));
+                let _ = drag_region(ui, "consent", header_rect);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t("Computer Use access request")).size(15.5).color(pal.text).strong());
+                    if count > 1 {
+                        ui.label(RichText::new(tv("1 of {count} pending", &[("count", &count.to_string())])).size(11.5).color(pal.muted));
+                    }
+                });
+                ui.add_space(8.0);
+                let app_name = if req.app_name.trim().is_empty() { req.app_id.clone() } else { req.app_name.clone() };
+                let rows: [(&str, String); 3] = [
+                    ("Application", app_name),
+                    ("Executable", req.exe_path.clone()),
+                    ("Action", if req.reason.trim().is_empty() { t("Computer Use action") } else { req.reason.clone() }),
+                ];
+                let key_w = rows
+                    .iter()
+                    .map(|(k, _)| ui.painter().layout_no_wrap(t(*k), FontId::proportional(11.5), pal.muted).size().x)
+                    .fold(58.0_f32, f32::max)
+                    .min(120.0);
+                egui::Frame::new()
+                    .fill(pal.surface_2)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            let spacing = ui.spacing().item_spacing.x;
+                            let key_font = FontId::proportional(11.5);
+                            let value_font = FontId::proportional(12.0);
+                            for (k, v) in rows {
+                                let row_w = ui.available_width();
+                                let key_text = crate::ui::truncate_width(ui.painter(), &t(k), key_font.clone(), key_w);
+                                let key_gal = ui.painter().layout_no_wrap(key_text, key_font.clone(), pal.muted);
+                                let value_w = (row_w - key_w - spacing).max(60.0);
+                                let value_gal = ui.painter().layout(v.clone(), value_font.clone(), pal.text, value_w);
+                                let row_h = value_gal.size().y.max(key_gal.size().y).max(ui.spacing().interact_size.y);
+                                let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                                let cy = rect.center().y;
+                                ui.painter().galley(pos2(rect.left(), cy - key_gal.size().y / 2.0), key_gal, pal.muted);
+                                ui.painter().galley(pos2(rect.left() + key_w + spacing, cy - value_gal.size().y / 2.0), value_gal, pal.text);
+                            }
+                        });
+                    });
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t("Choose how long Tea may access this application. Nothing is controlled until you decide."))
+                            .size(11.0)
+                            .color(pal.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                let deny_label = t("Deny");
+                let allow_once_label = t("Allow once");
+                let allow_session_label = t("Allow this session");
+                let allow_always_label = t("Always allow");
+                let leading = [crate::ui::RowButton::new(&deny_label, Btn::DangerGhost, true)];
+                let trailing = [
+                    crate::ui::RowButton::new(&allow_once_label, Btn::Ghost, true),
+                    crate::ui::RowButton::new(&allow_session_label, Btn::Soft, true),
+                    crate::ui::RowButton::new(&allow_always_label, Btn::Primary, true),
+                ];
+                decision = crate::ui::split_button_row(ui, pal, &leading, &trailing).map(|i| match i {
+                    0 => "deny",
+                    1 => "allow_once",
+                    2 => "allow_session",
+                    _ => "allow_always",
+                });
+            });
+        });
+    });
+    commit_window(app, "consent", pos, dragging, area.response.rect);
+
+    if let Some(d) = decision {
+        app.respond_consent(&req.request_id, d);
+    }
+}
+
+/// Question card for `ask_user_question`: option buttons (multi-select
+/// accumulates + Submit), a free-text answer, and Cancel.
+fn draw_question(app: &mut NativeApp, ctx: &egui::Context) {
+    let Some(req) = app.state.pending_questions.first().cloned() else { return };
+    let pal = app.theme.palette();
+    let screen = ctx.content_rect();
+    let count = app.state.pending_questions.len();
+    let w = (screen.width() - 40.0).clamp(320.0, 560.0);
+    let (pos, dragging) = float_pos(app, ctx, "question", w, 340.0);
+    ctx.move_to_top(window_layer_id("question"));
+
+    let mut answer_selected: Option<Vec<String>> = None;
+    let mut submit_text: Option<String> = None;
+    let mut cancel = false;
+    let mut toggled: Option<String> = None;
+
+    let area = egui::Area::new(egui::Id::new("question-modal")).order(egui::Order::Middle).fixed_pos(pos).show(ctx, |ui| {
+        overlay_frame(pal).show(ui, |ui| {
+            ui.set_width(w - 36.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                let cursor_min = ui.cursor().min;
+                let header_rect = Rect::from_min_size(pos2(cursor_min.x - 20.0, cursor_min.y - 20.0), vec2(ui.available_width().max(40.0) + 40.0, 60.0));
+                let _ = drag_region(ui, "question", header_rect);
+                ui.label(RichText::new(t("Question from Tea")).size(15.5).color(pal.text).strong());
+                if count > 1 {
+                    ui.label(RichText::new(tv("1 of {count} pending", &[("count", &count.to_string())])).size(11.5).color(pal.muted));
+                }
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(req.question.clone()).size(13.5).color(pal.text)).wrap());
+                ui.add_space(8.0);
+                if !req.options.is_empty() {
+                    for opt in &req.options {
+                        let selected = app.state.question_selected.iter().any(|s| s == &opt.label);
+                        let label = if selected { format!("✓ {}", opt.label) } else { opt.label.clone() };
+                        let btn = if selected { Btn::Primary } else { Btn::Ghost };
+                        if crate::ui::text_button(ui, pal, &label, btn, true).clicked() {
+                            if req.multi_select {
+                                toggled = Some(opt.label.clone());
+                            } else {
+                                answer_selected = Some(vec![opt.label.clone()]);
+                            }
+                        }
+                        if let Some(desc) = &opt.description {
+                            ui.label(RichText::new(desc).size(11.0).color(pal.muted));
+                        }
+                    }
+                    if req.multi_select && !app.state.question_selected.is_empty() {
+                        ui.add_space(4.0);
+                        if crate::ui::text_button(ui, pal, &t("Submit answer"), Btn::Primary, true).clicked() {
+                            answer_selected = Some(app.state.question_selected.clone());
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new(t("Or type an answer")).size(11.5).color(pal.text_2).strong());
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.state.question_text).desired_width(f32::INFINITY).hint_text(t("Type your answer…")).char_limit(2000),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if crate::ui::text_button(ui, pal, &t("Cancel"), Btn::DangerGhost, true).clicked() {
+                        cancel = true;
+                    }
+                    if crate::ui::text_button(ui, pal, &t("Submit"), Btn::Primary, true).clicked() {
+                        let txt = app.state.question_text.trim().to_string();
+                        if !txt.is_empty() {
+                            submit_text = Some(txt);
+                        }
+                    }
+                });
+                if req.mode == "timed" {
+                    let note = match req.timeout_secs {
+                        Some(s) => tv("Timed question ({s}s) — it can still be answered after the timeout.", &[("s", &s.to_string())]),
+                        None => t("Timed question — it can still be answered later."),
+                    };
+                    ui.label(RichText::new(note).size(11.0).color(pal.muted));
+                }
+            });
+        });
+    });
+    commit_window(app, "question", pos, dragging, area.response.rect);
+
+    if let Some(label) = toggled {
+        if let Some(p) = app.state.question_selected.iter().position(|s| s == &label) {
+            app.state.question_selected.remove(p);
+        } else {
+            app.state.question_selected.push(label);
+        }
+    }
+    if let Some(sel) = answer_selected {
+        app.respond_question_selected(&req.id, sel);
+    } else if let Some(txt) = submit_text {
+        app.respond_question_text(&req.id, &txt);
+    } else if cancel {
+        app.cancel_question(&req.id);
+    }
 }
 
 fn overlay_frame(pal: &Palette) -> egui::Frame {
@@ -119,6 +318,8 @@ fn window_area_id(window_id: &str) -> &str {
         "catalog-detail" => "catalog-detail",
         "prompt" => "prompt-modal",
         "approval" => "approval-modal",
+        "question" => "question-modal",
+        "consent" => "consent-modal",
         id if id.starts_with("dialog-") => "tea-dialog",
         other => other,
     }
@@ -656,16 +857,21 @@ fn draw_task_diff(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         crate::ui::solid_scroll_style(ui);
-                        egui::ScrollArea::both().scroll_source(crate::ui::wheel_scroll()).id_salt(("task-diff-scroll", &task_id)).max_height(h - 150.0).auto_shrink([false, false]).show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(if diff.is_empty() { t("No changes.") } else { diff.clone() })
-                                        .font(FontId::monospace(11.0))
-                                        .color(pal.text_2),
-                                )
-                                .wrap(),
-                            );
-                        });
+                        egui::ScrollArea::both()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt(("task-diff-scroll", &task_id))
+                            .max_height(h - 150.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if diff.is_empty() { t("No changes.") } else { diff.clone() })
+                                            .font(FontId::monospace(11.0))
+                                            .color(pal.text_2),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                     });
                 ui.add_space(8.0);
                 let close_label = t("Close");
@@ -763,11 +969,14 @@ fn draw_close_confirm(app: &mut NativeApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         crate::ui::solid_scroll_style(ui);
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("unsaved-paths").max_height((h - 170.0).max(70.0)).show(ui, |ui| {
-                            for path in &paths {
-                                ui.add(egui::Label::new(RichText::new(path).font(FontId::monospace(11.0)).color(pal.text)).wrap());
-                            }
-                        });
+                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("unsaved-paths").max_height((h - 170.0).max(70.0)).show(
+                            ui,
+                            |ui| {
+                                for path in &paths {
+                                    ui.add(egui::Label::new(RichText::new(path).font(FontId::monospace(11.0)).color(pal.text)).wrap());
+                                }
+                            },
+                        );
                     });
                 ui.add_space(8.0);
                 let cancel_label = t("Cancel");
@@ -996,19 +1205,34 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                 crate::ui::solid_scroll_style(ui);
                 match dlg {
                     Dialog::SessionDefaults => {
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-session-defaults").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
-                            crate::ui::settings::session_defaults(app, ui);
-                        });
+                        egui::ScrollArea::vertical()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt("dialog-session-defaults")
+                            .max_height(max_h - 64.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                crate::ui::settings::session_defaults(app, ui);
+                            });
                     }
                     Dialog::Trust => {
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-trust").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
-                            crate::ui::settings::trust(app, ui);
-                        });
+                        egui::ScrollArea::vertical()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt("dialog-trust")
+                            .max_height(max_h - 64.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                crate::ui::settings::trust(app, ui);
+                            });
                     }
                     Dialog::HostStatus => {
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-host").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
-                            crate::ui::settings::about(app, ui, ctx);
-                        });
+                        egui::ScrollArea::vertical()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt("dialog-host")
+                            .max_height(max_h - 64.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                crate::ui::settings::about(app, ui, ctx);
+                            });
                     }
                     Dialog::Problems | Dialog::EventsOutput => {
                         draw_activity_tabs(app, ui);
@@ -1018,17 +1242,27 @@ fn draw_dialog(app: &mut NativeApp, ctx: &egui::Context) {
                             ActivityTab::Events => "events",
                             ActivityTab::Output => "output",
                         };
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("dialog-activity", salt)).max_height(max_h - 110.0).auto_shrink([false, false]).show(ui, |ui| {
-                            draw_activity_body(app, ui, ctx);
-                        });
+                        egui::ScrollArea::vertical()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt(("dialog-activity", salt))
+                            .max_height(max_h - 110.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                draw_activity_body(app, ui, ctx);
+                            });
                     }
                     Dialog::Sources => {
                         if !app.sources.loaded && !app.sources.loading {
                             app.load_sources(ctx);
                         }
-                        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("dialog-sources").max_height(max_h - 64.0).auto_shrink([false, false]).show(ui, |ui| {
-                            crate::ui::sources::draw(app, ui, ctx);
-                        });
+                        egui::ScrollArea::vertical()
+                            .scroll_source(crate::ui::wheel_scroll())
+                            .id_salt("dialog-sources")
+                            .max_height(max_h - 64.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                crate::ui::sources::draw(app, ui, ctx);
+                            });
                     }
                 }
             });

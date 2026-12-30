@@ -166,7 +166,11 @@ pub(crate) fn draw(app: &mut NativeApp, ctx: &egui::Context) {
                     // Solid scrollbar: reserve a gutter so the bar never overlays wide tables or
                     // code lines in the help document.
                     crate::ui::solid_scroll_style(ui);
-                    let mut scroll = egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("help-doc-scroll").max_height(body_h).auto_shrink([false, false]);
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .scroll_source(crate::ui::wheel_scroll())
+                        .id_salt("help-doc-scroll")
+                        .max_height(body_h)
+                        .auto_shrink([false, false]);
                     if reset_scroll {
                         scroll = scroll.vertical_scroll_offset(0.0);
                     }

@@ -10,8 +10,8 @@
 
 use crate::config::AppConfig;
 use crate::run::{
-    attach_mcp, build_policy_rules, hook_specs, parse_approval_answer, parse_policy_mode, register_subagent, role_models, shutdown_mcp, subagent_config,
-    verifier_model, FileGrantSink,
+    apply_effective_settings, attach_mcp, build_policy_rules, hook_specs, parse_approval_answer, parse_policy_mode, register_new_session, register_subagent,
+    role_models, shutdown_mcp, subagent_config, verifier_model, FileGrantSink,
 };
 use serde_json::json;
 use std::io::Write;
@@ -136,6 +136,36 @@ fn store_only(cwd: &Path) -> Orchestrator {
     })
 }
 
+/// Cancel orchestration tasks bound to `session` in the persisted store
+/// (`<workspace>/.tea/orchestrator.json`). Store-only and best-effort: returns
+/// the number of tasks cancelled. Workers running in another process are not
+/// interrupted, but their persisted task state becomes terminal (`cancelled`)
+/// so queued/paused tasks are not picked up again.
+pub(crate) fn cancel_tasks_for_session(cwd: &Path, session: &str) -> usize {
+    // Don't create `.tea/` (and the store lock file) for workspaces that never
+    // used the orchestrator.
+    if !cwd.join(".tea").join("orchestrator.json").is_file() {
+        return 0;
+    }
+    let orch = store_only(cwd);
+    let Ok(tasks) = orch.list_tasks(None) else { return 0 };
+    let mut cancelled = 0;
+    for t in tasks {
+        if t.session_id == session && !t.status.is_terminal() && orch.cancel(&t.id).is_ok() {
+            cancelled += 1;
+        }
+    }
+    cancelled
+}
+
+/// Register a new orchestration task's session in the session registry
+/// (best-effort; the events path matches the log the orchestrator writes when
+/// the task runs).
+fn register_task_session(cwd: &Path, task: &Task) {
+    let events_path = tea_workspace::sessions::session_events_path(cwd, &task.session_id);
+    register_new_session(cwd, &task.session_id, &events_path, Some(&task.title));
+}
+
 /// Line-mode approval prompt for `--wait` runs (same keys as the line TUI:
 /// `o`/`s`/`a`/`d [feedback]`; stdin closed → fail-closed deny).
 struct CliApprover;
@@ -194,11 +224,11 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         register_subagent(&mut registry, provider.clone(), &policy, &sub_model, sa);
     }
     let registry = Arc::new(registry);
-    let run_cfg = RunConfig {
+    let mut run_cfg = RunConfig {
         model: cfg.model.clone(),
         max_output_tokens: cfg.max_output_tokens,
         temperature: cfg.temperature,
-        budget: Budget { max_steps: opts.max_steps.unwrap_or(24), max_tool_calls: 128 },
+        budget: Budget { max_steps: opts.max_steps.unwrap_or(0), max_tool_calls: 0 },
         context_window: eff.config.context_window,
         verify_gate: !(opts.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 40,
@@ -207,8 +237,14 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         role_models: role_models(&eff),
         compaction_llm: eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort: None,
-        step_timeout_ms: 0,
+        step_timeout_ms: 300_000,
+        compaction_threshold_ratio: 0.9,
+        compaction_headroom_tokens: 32_768,
+        compaction_summary_max_tokens: 2048,
+        team_enabled: true,
+        team_home: None,
     };
+    apply_effective_settings(&mut run_cfg, &eff);
     let hooks = hook_specs(&eff);
     let hook_runner: Option<Arc<dyn tea_core::HookRunner>> =
         if hooks.is_empty() { None } else { Some(Arc::new(tea_core::CommandHookRunner { hooks, workspace: cwd.to_path_buf() })) };
@@ -452,6 +488,7 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
                 let t = orch
                     .enqueue_deferred_with_isolation(item.as_deref(), item_title.as_deref(), &prompt, title.as_deref(), isolate)
                     .map_err(anyhow::Error::msg)?;
+                register_task_session(&cwd, &t);
                 if json_out {
                     print_json(&json!({"task": t}));
                 } else {
@@ -475,6 +512,7 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
             if let Some(w) = &t.worktree {
                 eprintln!("worktree: {} (branch {})", w.path, w.branch);
             }
+            register_task_session(&cwd, &t);
             let code = wait_and_report(&orch, rx, &t.id, json_out).await;
             shutdown_mcp(&mcp_sessions).await;
             code

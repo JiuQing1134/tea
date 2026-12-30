@@ -13,11 +13,14 @@ tea-tools = { path = "../tea-tools" }
 tea-policy = { path = "../tea-policy" }
 tea-session = { path = "../tea-session" }
 tea-config = { path = "../tea-config" }
+tea-workspace = { path = "../tea-workspace" }
+tea-search = { path = "../tea-search" }
+tea-team = { path = "../tea-team" }
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
+# Already a dev-dependency; promoted so the server can drive the provider's
+# `EventStream` (`StreamExt::next`) for side questions.
 futures-util.workspace = true

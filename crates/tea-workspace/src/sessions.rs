@@ -22,10 +22,20 @@
 //! remain visible and resumable. They are migrated best-effort (copy, then
 //! remove the legacy directory) into the home root on first list/resolve; if
 //! migration fails (e.g. read-only workspace or home) the legacy copy is used.
+//!
+//! Format version 1 keeps the canonical `events.jsonl` name; newer generations
+//! live in `session.v<N>.jsonl` next to it (see [`tea_session::format`]) and
+//! [`session_log_file_in_dir`] resolves the newest one. Deletions are tracked
+//! through an append-only `registry.jsonl` + `.registry.lock` in the sessions
+//! root (see [`crate::registry`]): a session with a pending deletion tombstone
+//! is hidden from listings and resolution until cleanup completes.
 
+use crate::registry::{self, RegistryEvent};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Max snippet length (characters).
 pub const SNIPPET_MAX_CHARS: usize = 240;
@@ -261,9 +271,10 @@ pub fn session_dir(workspace: &Path, id: &str) -> PathBuf {
     sessions_root(workspace).join(id)
 }
 
-/// Event-log path for one session: `<sessions root>/<id>/events.jsonl`.
+/// Event-log path for one session: `<sessions root>/<id>/<current log file>`
+/// (format v1 keeps the canonical `events.jsonl`).
 pub fn session_events_path(workspace: &Path, id: &str) -> PathBuf {
-    session_dir(workspace, id).join("events.jsonl")
+    session_dir(workspace, id).join(tea_session::format::generation_filename(tea_session::format::CURRENT_FORMAT))
 }
 
 fn write_project_metadata(workspace: &Path, sessions_root: &Path) {
@@ -288,7 +299,7 @@ pub fn new_session_events_path_in(config_root: &Path, workspace: &Path, id: &str
     let root = sessions_root_in(config_root, workspace);
     let _ = std::fs::create_dir_all(&root);
     write_project_metadata(workspace, &root);
-    root.join(id).join("events.jsonl")
+    root.join(id).join(tea_session::format::generation_filename(tea_session::format::CURRENT_FORMAT))
 }
 
 /// Event-log path for a brand-new session in the user's Tea home. See
@@ -307,6 +318,17 @@ pub struct SessionDir {
     pub legacy: bool,
 }
 
+/// Event-log file inside one session directory, generation-aware: the highest
+/// `session.v<N>.jsonl` generation if present, otherwise `events.jsonl`
+/// (format version 1). Returns `None` when the directory has no session log.
+pub fn session_log_file_in_dir(dir: &Path) -> Option<PathBuf> {
+    if let Ok(Some((_, path))) = tea_session::format::resolve_generation(dir) {
+        return Some(path);
+    }
+    let legacy = dir.join(tea_session::format::LEGACY_FILENAME);
+    legacy.is_file().then_some(legacy)
+}
+
 fn collect_session_dirs(root: &Path, legacy: bool, out: &mut Vec<SessionDir>) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     let mut found: Vec<SessionDir> = Vec::new();
@@ -315,10 +337,7 @@ fn collect_session_dirs(root: &Path, legacy: bool, out: &mut Vec<SessionDir>) {
         if !p.is_dir() {
             continue;
         }
-        let events = p.join("events.jsonl");
-        if !events.is_file() {
-            continue;
-        }
+        let Some(events) = session_log_file_in_dir(&p) else { continue };
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
         if out.iter().any(|d| d.id == name) || found.iter().any(|d| d.id == name) {
             continue;
@@ -328,20 +347,40 @@ fn collect_session_dirs(root: &Path, legacy: bool, out: &mut Vec<SessionDir>) {
     out.extend(found);
 }
 
-/// List sessions from the new home root and the legacy workspace root, merged
-/// and sorted by session id. When the same id exists in both, the new-root
-/// entry wins.
-pub fn list_session_dirs_in(new_root: &Path, legacy_root: &Path) -> Vec<SessionDir> {
+fn list_session_dirs_impl(new_root: &Path, legacy_root: &Path, include_tombstoned: bool) -> Vec<SessionDir> {
     let mut out = Vec::new();
     collect_session_dirs(new_root, false, &mut out);
     collect_session_dirs(legacy_root, true, &mut out);
+    if !include_tombstoned {
+        let state = registry::project_registry(new_root);
+        out.retain(|d| !state.is_tombstoned(&d.id));
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
+/// List sessions from the new home root and the legacy workspace root, merged
+/// and sorted by session id. When the same id exists in both, the new-root
+/// entry wins. Tombstoned sessions (deletion started but not finished) are
+/// hidden; see [`list_session_dirs_including_deleted_in`].
+pub fn list_session_dirs_in(new_root: &Path, legacy_root: &Path) -> Vec<SessionDir> {
+    list_session_dirs_impl(new_root, legacy_root, false)
+}
+
+/// Like [`list_session_dirs_in`], but also includes tombstoned sessions.
+pub fn list_session_dirs_including_deleted_in(new_root: &Path, legacy_root: &Path) -> Vec<SessionDir> {
+    list_session_dirs_impl(new_root, legacy_root, true)
+}
+
 /// List sessions for `workspace` (new home root + legacy workspace root).
+/// Tombstoned sessions are hidden; see [`list_session_dirs_including_deleted`].
 pub fn list_session_dirs(workspace: &Path) -> Vec<SessionDir> {
     list_session_dirs_in(&sessions_root(workspace), &legacy_sessions_root(workspace))
+}
+
+/// Like [`list_session_dirs`], but also includes tombstoned sessions.
+pub fn list_session_dirs_including_deleted(workspace: &Path) -> Vec<SessionDir> {
+    list_session_dirs_including_deleted_in(&sessions_root(workspace), &legacy_sessions_root(workspace))
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -371,15 +410,18 @@ pub fn migrate_session_in(workspace: &Path, new_root: &Path, legacy_root: &Path,
     if validate_session_id(session).is_err() {
         return false;
     }
+    if registry::is_tombstoned(new_root, session) {
+        return false;
+    }
     let src = legacy_root.join(session);
     if !src.is_dir() {
         return false;
     }
     let dst = new_root.join(session);
     if src == dst {
-        return dst.join("events.jsonl").is_file();
+        return session_log_file_in_dir(&dst).is_some();
     }
-    if !dst.join("events.jsonl").is_file() {
+    if session_log_file_in_dir(&dst).is_none() {
         if std::fs::create_dir_all(new_root).is_err() {
             return false;
         }
@@ -391,7 +433,7 @@ pub fn migrate_session_in(workspace: &Path, new_root: &Path, legacy_root: &Path,
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }
-    if dst.join("events.jsonl").is_file() {
+    if session_log_file_in_dir(&dst).is_some() {
         // A complete copy exists in the home root; drop the legacy duplicate.
         let _ = std::fs::remove_dir_all(&src);
         true
@@ -418,7 +460,7 @@ pub fn migrate_legacy_sessions_in(workspace: &Path, new_root: &Path, legacy_root
     ids.sort();
     let mut migrated = Vec::new();
     for id in ids {
-        if !legacy_root.join(&id).join("events.jsonl").is_file() {
+        if session_log_file_in_dir(&legacy_root.join(&id)).is_none() {
             continue;
         }
         if migrate_session_in(workspace, new_root, legacy_root, &id) {
@@ -437,20 +479,24 @@ pub fn migrate_legacy_sessions(workspace: &Path) -> Vec<String> {
 /// Resolve a session id under explicit roots: the new home root first, then
 /// the legacy workspace root. A legacy-only session is migrated best-effort
 /// into the new root; if migration fails the legacy path is returned.
+/// Tombstoned sessions (pending deletion) resolve to `None`. The returned path
+/// is the highest log generation present (`session.v<N>.jsonl` or
+/// `events.jsonl`).
 pub fn resolve_session_path_in(workspace: &Path, new_root: &Path, legacy_root: &Path, session: &str) -> Option<PathBuf> {
-    let new_events = new_root.join(session).join("events.jsonl");
-    if new_events.is_file() {
-        return Some(new_events);
-    }
-    let legacy_events = legacy_root.join(session).join("events.jsonl");
-    if !legacy_events.is_file() {
+    if registry::is_tombstoned(new_root, session) {
         return None;
     }
-    if migrate_session_in(workspace, new_root, legacy_root, session) && new_events.is_file() {
-        Some(new_events)
-    } else {
-        Some(legacy_events)
+    let new_dir = new_root.join(session);
+    if let Some(events) = session_log_file_in_dir(&new_dir) {
+        return Some(events);
     }
+    let legacy_events = session_log_file_in_dir(&legacy_root.join(session))?;
+    if migrate_session_in(workspace, new_root, legacy_root, session) {
+        if let Some(events) = session_log_file_in_dir(&new_dir) {
+            return Some(events);
+        }
+    }
+    Some(legacy_events)
 }
 
 /// Resolve a session id for `workspace`: new home root first, then legacy
@@ -542,9 +588,76 @@ pub fn validate_session_id(session: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Delete `<session>` directly inside one sessions root. Returns `Ok(None)`
-/// when the root does not exist or the session is not in it.
-fn delete_session_in_root(root: &Path, session: &str) -> Result<Option<PathBuf>, String> {
+/// Writer lock file kept by [`tea_protocol::EventLog`] inside a session dir.
+const SESSION_WRITER_LOCK: &str = ".writer.lock";
+/// Marker written inside a session dir while its deletion is in progress.
+const DELETING_MARKER: &str = ".deleting.json";
+/// Poll interval while waiting for a live writer to release the session.
+const WRITER_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Options for [`delete_session_ex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteOptions {
+    /// How long to wait for a live writer holding `.writer.lock` before
+    /// failing with [`DeleteError::Busy`], in milliseconds.
+    pub cleanup_timeout_ms: u64,
+    /// When true, the `cascade` callback runs before anything is tombstoned or
+    /// deleted.
+    pub cascade: bool,
+}
+
+impl Default for DeleteOptions {
+    fn default() -> Self {
+        Self { cleanup_timeout_ms: 5000, cascade: true }
+    }
+}
+
+/// Outcome of a successful [`delete_session_ex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub session_id: String,
+    /// Sum of the bytes reclaimed from every removed session directory.
+    pub reclaimed_bytes: u64,
+    /// Total time spent waiting for live writers to release the session.
+    pub waited_ms: u64,
+}
+
+/// Errors from [`delete_session_ex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteError {
+    /// No session directory exists under either root and no tombstone is
+    /// pending.
+    NotFound(String),
+    /// A live writer still held `.writer.lock` after the cleanup timeout; the
+    /// tombstone and `.deleting.json` marker are left in place.
+    Busy { waited_ms: u64 },
+    /// Invalid session id or unsafe target (symlink, outside the sessions
+    /// root, or not a directory).
+    Invalid(String),
+    /// Filesystem or registry failure.
+    Io(String),
+}
+
+impl fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeleteError::NotFound(msg) => write!(f, "{msg}"),
+            DeleteError::Busy { waited_ms } => write!(f, "session is busy: writer lock still held after {waited_ms} ms"),
+            DeleteError::Invalid(msg) => write!(f, "{msg}"),
+            DeleteError::Io(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DeleteError {}
+
+/// Resolve and safety-check one session directory inside `root`.
+///
+/// Returns `Ok(None)` when the root or the session entry does not exist.
+/// Refuses symlinks, non-directories and anything that resolves outside the
+/// canonical sessions root (so a symlinked/junctioned entry can never escape).
+/// On success returns `(requested path, canonical path)`.
+fn checked_session_dir(root: &Path, session: &str) -> Result<Option<(PathBuf, PathBuf)>, String> {
     if !root.exists() {
         return Ok(None);
     }
@@ -562,11 +675,30 @@ fn delete_session_in_root(root: &Path, session: &str) -> Result<Option<PathBuf>,
         return Err(format!("session `{session}` is not a directory: {}", target.display()));
     }
     // Resolve the target and require it to be a direct child of the canonical
-    // sessions root, so a symlinked/junctioned entry can never escape it.
+    // sessions root.
     let target_canon = std::fs::canonicalize(&target).map_err(|e| format!("resolve session `{session}`: {e}"))?;
     if target_canon.parent() != Some(root_canon.as_path()) {
         return Err(format!("refusing to delete session `{session}`: {} is outside {}", target.display(), root_canon.display()));
     }
+    Ok(Some((target, target_canon)))
+}
+
+fn classify_delete_error(message: String) -> DeleteError {
+    if message.starts_with("sessions directory not found") {
+        DeleteError::NotFound(message)
+    } else if message.starts_with("refusing to delete") || message.contains("is not a directory") {
+        DeleteError::Invalid(message)
+    } else {
+        DeleteError::Io(message)
+    }
+}
+
+/// Delete `<session>` directly inside one sessions root. Returns `Ok(None)`
+/// when the root does not exist or the session is not in it.
+fn delete_session_in_root(root: &Path, session: &str) -> Result<Option<PathBuf>, String> {
+    let Some((target, target_canon)) = checked_session_dir(root, session)? else {
+        return Ok(None);
+    };
     std::fs::remove_dir_all(&target_canon).map_err(|e| format!("delete session `{session}` at {}: {e}", target.display()))?;
     Ok(Some(target))
 }
@@ -603,11 +735,203 @@ pub fn delete_session_in(new_root: &Path, legacy_root: &Path, session: &str) -> 
     Err(format!("session `{session}` not found under {} or {}", new_root.display(), legacy_root.display()))
 }
 
+fn is_lock_contended(error: &std::io::Error, contended_code: Option<i32>) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock || (contended_code.is_some() && error.raw_os_error() == contended_code)
+}
+
+/// Wait up to `timeout_ms` for any live [`tea_protocol::EventLog`] writer to
+/// release `<dir>/.writer.lock`, polling every 50 ms. On success returns the
+/// held lock [`std::fs::File`] (dropping it releases the lock).
+fn acquire_session_writer_lock(dir: &Path, timeout_ms: u64) -> Result<std::fs::File, DeleteError> {
+    let lock_path = dir.join(SESSION_WRITER_LOCK);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let contended = fs2::lock_contended_error().raw_os_error();
+    loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| DeleteError::Io(format!("open writer lock {}: {e}", lock_path.display())))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(error) if is_lock_contended(&error, contended) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(DeleteError::Busy { waited_ms: started.elapsed().as_millis() as u64 });
+                }
+                std::thread::sleep(WRITER_LOCK_POLL.min(deadline - now));
+            }
+            Err(error) => return Err(DeleteError::Io(format!("lock writer lock {}: {error}", lock_path.display()))),
+        }
+    }
+}
+
+fn write_deleting_marker(dir: &Path, actor: &str) -> Result<(), DeleteError> {
+    let marker = serde_json::json!({
+        "actor": actor,
+        "reason": "delete",
+        "ts": registry::now_rfc3339(),
+    });
+    let path = dir.join(DELETING_MARKER);
+    std::fs::write(&path, marker.to_string()).map_err(|e| DeleteError::Io(format!("write {}: {e}", path.display())))
+}
+
+/// Recursive sum of regular-file sizes under `dir` (best effort; symlinks are
+/// not followed).
+fn dir_size_best_effort(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            total = total.saturating_add(dir_size_best_effort(&path));
+        } else if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Delete a session with registry tombstone, cascade, writer-lock handshake
+/// and index eviction.
+///
+/// Steps:
+/// 1. Validate `session` ([`validate_session_id`]); invalid ids return
+///    [`DeleteError::Invalid`].
+/// 2. Inspect both roots (new home root, legacy workspace root). If neither
+///    contains the session and it is not tombstoned, return
+///    [`DeleteError::NotFound`].
+/// 3. When `opts.cascade` is set, call `cascade(session)` before touching
+///    anything.
+/// 4. Append `SessionDeleting` to `<new_root>/registry.jsonl` (unless the
+///    session is already tombstoned).
+/// 5. For each root containing the session directory: write `.deleting.json`,
+///    wait up to `opts.cleanup_timeout_ms` for the `.writer.lock` held by a
+///    live writer, measure the directory size, delete the directory and
+///    release the lock. On timeout return [`DeleteError::Busy`] and leave the
+///    tombstone + marker for [`gc_tombstones`].
+/// 6. Call `evict_index(session)`.
+/// 7. Append `SessionDeleted` with the reclaimed byte count.
+///
+/// The old generation files inside the session dir are deleted with the dir;
+/// regeneration happens only on read (see [`tea_session::format`]).
+pub fn delete_session_ex(
+    workspace: &Path,
+    session: &str,
+    actor: &str,
+    opts: DeleteOptions,
+    cascade: &mut dyn FnMut(&str),
+    evict_index: &mut dyn FnMut(&str),
+) -> Result<DeleteReport, DeleteError> {
+    validate_session_id(session).map_err(DeleteError::Invalid)?;
+    let new_root = sessions_root(workspace);
+    let legacy_root = legacy_sessions_root(workspace);
+
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for root in [&new_root, &legacy_root] {
+        if let Some(found) = checked_session_dir(root, session).map_err(classify_delete_error)? {
+            targets.push(found);
+        }
+    }
+    let tombstoned = registry::is_tombstoned(&new_root, session);
+    if targets.is_empty() && !tombstoned {
+        if !new_root.exists() && !legacy_root.exists() {
+            return Err(DeleteError::NotFound(format!("sessions directory not found: {}", new_root.display())));
+        }
+        return Err(DeleteError::NotFound(format!("session `{session}` not found under {} or {}", new_root.display(), legacy_root.display())));
+    }
+
+    if opts.cascade {
+        cascade(session);
+    }
+
+    if !tombstoned {
+        registry::append_registry_event(
+            &new_root,
+            RegistryEvent::SessionDeleting { session_id: session.to_string(), actor: actor.to_string(), reason: Some("delete".to_string()) },
+        )
+        .map_err(DeleteError::Io)?;
+    }
+
+    let mut reclaimed_bytes = 0u64;
+    let mut waited_ms = 0u64;
+    for (target, target_canon) in targets {
+        write_deleting_marker(&target, actor)?;
+        let lock_started = Instant::now();
+        let lock_file = acquire_session_writer_lock(&target, opts.cleanup_timeout_ms)?;
+        waited_ms = waited_ms.saturating_add(lock_started.elapsed().as_millis() as u64);
+        let bytes = dir_size_best_effort(&target);
+        if let Err(error) = std::fs::remove_dir_all(&target_canon) {
+            drop(lock_file);
+            return Err(DeleteError::Io(format!("delete session `{session}` at {}: {error}", target.display())));
+        }
+        drop(lock_file);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+    }
+
+    evict_index(session);
+
+    registry::append_registry_event(&new_root, RegistryEvent::SessionDeleted { session_id: session.to_string(), actor: actor.to_string(), reclaimed_bytes })
+        .map_err(DeleteError::Io)?;
+
+    Ok(DeleteReport { session_id: session.to_string(), reclaimed_bytes, waited_ms })
+}
+
 /// Delete a session directory under the Tea home
 /// (`<home>/projects/<project-key>/sessions/<session>`) or the legacy
-/// `<workspace>/.tea/sessions/<session>` (see [`delete_session_in`]).
+/// `<workspace>/.tea/sessions/<session>`.
+///
+/// Compatibility wrapper over [`delete_session_ex`] with
+/// [`DeleteOptions::default`] and no-op callbacks; returns the removed session
+/// directory path (the new-root path when both existed).
 pub fn delete_session(workspace: &Path, session: &str) -> Result<PathBuf, String> {
-    delete_session_in(&sessions_root(workspace), &legacy_sessions_root(workspace), session)
+    let new_root = sessions_root(workspace);
+    let legacy_root = legacy_sessions_root(workspace);
+    let had_new = std::fs::symlink_metadata(new_root.join(session)).is_ok();
+    let had_legacy = std::fs::symlink_metadata(legacy_root.join(session)).is_ok();
+    let mut no_cascade = |_: &str| {};
+    let mut no_evict = |_: &str| {};
+    delete_session_ex(workspace, session, "local", DeleteOptions::default(), &mut no_cascade, &mut no_evict).map_err(|e| e.to_string())?;
+    if had_new {
+        Ok(new_root.join(session))
+    } else if had_legacy {
+        Ok(legacy_root.join(session))
+    } else {
+        Ok(new_root.join(session))
+    }
+}
+
+/// Best-effort finish deletion for tombstoned sessions under both roots.
+///
+/// Iterates ids with a pending `SessionDeleting` tombstone and calls
+/// [`delete_session_ex`] with `cleanup_timeout_ms: 500` and no cascade/evict
+/// callbacks. Returns the ids whose deletion completed during this pass
+/// (sorted by id); sessions whose writer is still busy are skipped and stay
+/// tombstoned for the next run.
+pub fn gc_tombstones(workspace: &Path, actor: &str) -> Vec<String> {
+    let new_root = sessions_root(workspace);
+    let state = registry::project_registry(&new_root);
+    let opts = DeleteOptions { cleanup_timeout_ms: 500, cascade: false };
+    let mut finished = Vec::new();
+    for id in state.deleting {
+        if state.deleted.contains(&id) {
+            continue;
+        }
+        let mut no_cascade = |_: &str| {};
+        let mut no_evict = |_: &str| {};
+        if delete_session_ex(workspace, &id, actor, opts, &mut no_cascade, &mut no_evict).is_ok() {
+            finished.push(id);
+        }
+    }
+    finished
 }
 
 #[cfg(test)]
@@ -946,6 +1270,366 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "precious");
         assert!(file_entry.is_file());
         let _ = ws;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---------------------------------------------------------- generation-aware logs
+
+    #[test]
+    fn session_log_file_in_dir_picks_highest_generation_and_resolve_returns_it() {
+        let (root, ws, _cfg, new_root, legacy_root) = fixture("generation");
+        let v1_line = r#"{"v":1,"seq":1,"session_id":"ses_gen","id":"e1","ts":"t","type":"message/user","data":{"content":"v1"}}"#;
+        let gen_dir = new_root.join("ses_gen");
+        write_events(&gen_dir, &[v1_line]);
+        assert_eq!(session_log_file_in_dir(&gen_dir), Some(gen_dir.join("events.jsonl")));
+        let v2 = gen_dir.join("session.v2.jsonl");
+        std::fs::write(&v2, v1_line).unwrap();
+        assert_eq!(session_log_file_in_dir(&gen_dir), Some(v2.clone()), "session.v2.jsonl wins over events.jsonl");
+        let v3 = gen_dir.join("session.v3.jsonl");
+        std::fs::write(&v3, v1_line).unwrap();
+        assert_eq!(session_log_file_in_dir(&gen_dir), Some(v3.clone()));
+
+        // A directory containing only session.vN.jsonl (no events.jsonl) is listed.
+        let gen_only = new_root.join("ses_gen_only");
+        std::fs::create_dir_all(&gen_only).unwrap();
+        std::fs::write(gen_only.join("session.v2.jsonl"), v1_line).unwrap();
+        let entries = list_session_dirs_in(&new_root, &legacy_root);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["ses_gen", "ses_gen_only"]);
+        let listed = entries.iter().find(|e| e.id == "ses_gen_only").unwrap();
+        assert_eq!(listed.events, gen_only.join("session.v2.jsonl"));
+
+        // resolve_session_path_in returns the generation file.
+        assert_eq!(resolve_session_path_in(&ws, &new_root, &legacy_root, "ses_gen"), Some(v3));
+        assert_eq!(resolve_session_path_in(&ws, &new_root, &legacy_root, "ses_gen_only"), Some(gen_only.join("session.v2.jsonl")));
+
+        // Empty dirs and missing dirs have no log and are not listed.
+        let empty = new_root.join("ses_empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(session_log_file_in_dir(&empty), None);
+        assert_eq!(session_log_file_in_dir(&new_root.join("nope")), None);
+        assert!(!ids.contains(&"ses_empty"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tombstoned_session_is_hidden_from_list_resolve_search_and_migration() {
+        let (root, ws, cfg, new_root, legacy_root) = fixture("tombstone");
+        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConfigDirGuard::set(&cfg);
+        write_new_session(&new_root, "ses_gone", &[r#"{"seq":1,"type":"message/user","data":{"content":"needle gone"}}"#]);
+        write_new_session(&new_root, "ses_live", &[r#"{"seq":1,"type":"message/user","data":{"content":"live"}}"#]);
+        write_session(&ws, "ses_gone", &[r#"{"seq":1,"type":"message/user","data":{"content":"needle legacy copy"}}"#]);
+        // A pending SessionDeleting tombstone (no SessionDeleted yet).
+        registry::append_registry_event(
+            &new_root,
+            RegistryEvent::SessionDeleting { session_id: "ses_gone".into(), actor: "t".into(), reason: Some("delete".into()) },
+        )
+        .unwrap();
+        assert!(registry::is_tombstoned(&new_root, "ses_gone"));
+
+        let ids = |list: Vec<SessionDir>| list.into_iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(ids(list_session_dirs_in(&new_root, &legacy_root)), vec!["ses_live"]);
+        assert_eq!(ids(list_session_dirs_including_deleted_in(&new_root, &legacy_root)), vec!["ses_gone", "ses_live"]);
+        assert_eq!(ids(list_session_dirs(&ws)), vec!["ses_live"]);
+        assert_eq!(ids(list_session_dirs_including_deleted(&ws)), vec!["ses_gone", "ses_live"]);
+        assert_eq!(resolve_session_path_in(&ws, &new_root, &legacy_root, "ses_gone"), None);
+        assert_eq!(resolve_session_path(&ws, "ses_gone"), None);
+        assert_eq!(resolve_session_path(&ws, "ses_live"), Some(new_root.join("ses_live").join("events.jsonl")));
+
+        // Tombstoned legacy session is not resurrected by migration.
+        assert!(!migrate_session_in(&ws, &new_root, &legacy_root, "ses_gone"));
+        assert!(legacy_root.join("ses_gone").exists(), "the refused migration leaves the legacy copy in place");
+        assert!(search_sessions_in(&new_root, &legacy_root, "needle", 10).is_empty(), "search skips tombstoned sessions");
+        assert_eq!(most_recent_session_in(&new_root, &legacy_root), Some(new_root.join("ses_live").join("events.jsonl")));
+        assert_eq!(migrate_legacy_sessions_in(&ws, &new_root, &legacy_root), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---------------------------------------------------------- delete_session_ex / registry / gc
+
+    static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ConfigDirGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ConfigDirGuard {
+        fn set(cfg: &Path) -> Self {
+            let previous = std::env::var_os("TEA_CONFIG_DIR");
+            std::env::set_var("TEA_CONFIG_DIR", cfg);
+            Self { previous }
+        }
+    }
+
+    impl Drop for ConfigDirGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("TEA_CONFIG_DIR", value),
+                None => std::env::remove_var("TEA_CONFIG_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn delete_session_ex_waits_for_writer_lock_busy_then_succeeds() {
+        use tea_protocol::EventLog;
+        let (root, ws, cfg, new_root, legacy_root) = fixture("delete_busy");
+        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConfigDirGuard::set(&cfg);
+        let sid = "ses_locked";
+        let events = new_session_events_path_in(&cfg, &ws, sid);
+        // Hold the writer lock through a live EventLog, as a running turn would.
+        let mut log = EventLog::with_file(sid, &events).unwrap();
+        log.emit("session/created", serde_json::json!({"cwd": "/w"}));
+        assert!(log.holds_writer_lock());
+        let dir = new_root.join(sid);
+        assert!(dir.is_dir());
+
+        let mut cascaded: Vec<String> = Vec::new();
+        let mut evicted: Vec<String> = Vec::new();
+        let busy = delete_session_ex(
+            &ws,
+            sid,
+            "tester",
+            DeleteOptions { cleanup_timeout_ms: 80, cascade: true },
+            &mut |id| cascaded.push(id.to_string()),
+            &mut |id| evicted.push(id.to_string()),
+        )
+        .unwrap_err();
+        assert!(matches!(busy, DeleteError::Busy { .. }), "{busy:?}");
+        assert!(busy.to_string().contains("busy"), "{busy}");
+        assert_eq!(cascaded, vec![sid.to_string()], "cascade runs before deletion");
+        assert!(evicted.is_empty(), "index is not evicted while the delete is pending");
+        // Tombstone, marker and dir stay in place for a retry / gc.
+        assert!(dir.is_dir());
+        let marker: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".deleting.json")).unwrap()).unwrap();
+        assert_eq!(marker["actor"], "tester");
+        assert_eq!(marker["reason"], "delete");
+        assert!(marker["ts"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(registry::is_tombstoned(&new_root, sid));
+        assert!(list_session_dirs_in(&new_root, &legacy_root).is_empty());
+        assert_eq!(resolve_session_path_in(&ws, &new_root, &legacy_root, sid), None);
+        assert_eq!(list_session_dirs_including_deleted_in(&new_root, &legacy_root).len(), 1);
+
+        // Release the writer lock after ~300 ms; the retry waits and succeeds.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(log);
+        });
+        let report = delete_session_ex(
+            &ws,
+            sid,
+            "tester",
+            DeleteOptions { cleanup_timeout_ms: 2000, cascade: true },
+            &mut |id| cascaded.push(id.to_string()),
+            &mut |id| evicted.push(id.to_string()),
+        )
+        .expect("delete succeeds once the writer releases the lock");
+        release.join().unwrap();
+        assert_eq!(report.session_id, sid);
+        assert!(report.reclaimed_bytes > 0, "events + marker bytes are reclaimed");
+        assert!(report.waited_ms >= 100, "waited for the writer: {} ms", report.waited_ms);
+        assert!(!dir.exists(), "session dir is removed");
+        assert_eq!(evicted, vec![sid.to_string()]);
+        assert_eq!(cascaded, vec![sid.to_string(), sid.to_string()]);
+        assert!(!registry::is_tombstoned(&new_root, sid));
+        let state = registry::project_registry(&new_root);
+        assert!(state.deleted.contains(sid));
+        assert!(!state.deleting.contains(sid));
+        let registry_text = std::fs::read_to_string(new_root.join(registry::REGISTRY_FILENAME)).unwrap();
+        assert_eq!(registry_text.lines().filter(|l| l.contains("\"session_deleting\"")).count(), 1, "the retry reuses the existing tombstone");
+        let deleted_line = registry_text.lines().find(|l| l.contains("\"session_deleted\"")).unwrap();
+        let record: registry::RegistryRecord = serde_json::from_str(deleted_line).unwrap();
+        match record.event {
+            RegistryEvent::SessionDeleted { session_id, actor, reclaimed_bytes } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(actor, "tester");
+                assert_eq!(reclaimed_bytes, report.reclaimed_bytes);
+            }
+            other => panic!("unexpected record {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_session_ex_cascade_order_and_zero_timeout_busy() {
+        use tea_protocol::EventLog;
+        let (root, ws, cfg, new_root, _legacy_root) = fixture("cascade_order");
+        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConfigDirGuard::set(&cfg);
+        write_new_session(&new_root, "ses_a", &[r#"{"seq":1,"type":"message/user","data":{"content":"a"}}"#]);
+        write_new_session(&new_root, "ses_b", &[r#"{"seq":1,"type":"message/user","data":{"content":"b"}}"#]);
+
+        // cascade: false never invokes the callback.
+        let mut calls = 0usize;
+        let report =
+            delete_session_ex(&ws, "ses_a", "tester", DeleteOptions { cleanup_timeout_ms: 500, cascade: false }, &mut |_| calls += 1, &mut |_| {}).unwrap();
+        assert_eq!(calls, 0);
+        assert_eq!(report.session_id, "ses_a");
+        assert!(report.reclaimed_bytes > 0);
+
+        // With cascade: true the callback runs while the directory still exists.
+        let target = new_root.join("ses_b");
+        let mut saw_dir_during_cascade = false;
+        let report = delete_session_ex(
+            &ws,
+            "ses_b",
+            "tester",
+            DeleteOptions::default(),
+            &mut |id| saw_dir_during_cascade = id == "ses_b" && target.join("events.jsonl").is_file(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(saw_dir_during_cascade, "cascade runs before the directory is deleted");
+        assert!(report.reclaimed_bytes > 0);
+
+        // cleanup_timeout_ms: 0 returns Busy immediately while a writer holds the lock.
+        write_new_session(&new_root, "ses_zero", &[r#"{"seq":1,"type":"message/user","data":{"content":"z"}}"#]);
+        let log = EventLog::with_file("ses_zero", new_root.join("ses_zero").join("events.jsonl")).unwrap();
+        let err = delete_session_ex(&ws, "ses_zero", "tester", DeleteOptions { cleanup_timeout_ms: 0, cascade: false }, &mut |_| {}, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, DeleteError::Busy { .. }), "{err:?}");
+        assert!(new_root.join("ses_zero").is_dir());
+        drop(log);
+        let report = delete_session_ex(&ws, "ses_zero", "tester", DeleteOptions::default(), &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(report.waited_ms < 1000, "uncontended delete should not wait: {} ms", report.waited_ms);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_tombstones_finishes_pending_deletions_under_both_roots() {
+        let (root, ws, cfg, new_root, legacy_root) = fixture("gc");
+        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConfigDirGuard::set(&cfg);
+        // Tombstoned session with both a new-root dir and a stale legacy copy.
+        write_new_session(&new_root, "ses_t1", &[r#"{"seq":1,"type":"message/user","data":{"content":"t1"}}"#]);
+        write_session(&ws, "ses_t1", &[r#"{"seq":1,"type":"message/user","data":{"content":"legacy t1"}}"#]);
+        registry::append_registry_event(
+            &new_root,
+            RegistryEvent::SessionDeleting { session_id: "ses_t1".into(), actor: "crash".into(), reason: Some("delete".into()) },
+        )
+        .unwrap();
+        // Tombstoned session whose directory is already gone.
+        registry::append_registry_event(&new_root, RegistryEvent::SessionDeleting { session_id: "ses_ghost".into(), actor: "crash".into(), reason: None })
+            .unwrap();
+        // Live session must not be touched.
+        write_new_session(&new_root, "ses_live", &[r#"{"seq":1,"type":"message/user","data":{"content":"live"}}"#]);
+        registry::register_session(&new_root, "ses_live", &new_root.join("ses_live").to_string_lossy(), None, None, None).unwrap();
+
+        assert_eq!(gc_tombstones(&ws, "gc"), vec!["ses_ghost".to_string(), "ses_t1".to_string()]);
+        assert!(!new_root.join("ses_t1").exists());
+        assert!(!legacy_root.join("ses_t1").exists());
+        assert!(new_root.join("ses_live").join("events.jsonl").is_file());
+        let state = registry::project_registry(&new_root);
+        assert!(state.deleting.is_empty());
+        assert!(state.deleted.contains("ses_t1") && state.deleted.contains("ses_ghost"));
+        assert!(gc_tombstones(&ws, "gc").is_empty(), "idempotent once finished");
+        assert_eq!(list_session_dirs_in(&new_root, &legacy_root).iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["ses_live"]);
+        // The ghost tombstone resolved to a SessionDeleted with 0 reclaimed bytes.
+        let text = std::fs::read_to_string(new_root.join(registry::REGISTRY_FILENAME)).unwrap();
+        let ghost_deleted = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<registry::RegistryRecord>(l).ok())
+            .find(|r| matches!(&r.event, RegistryEvent::SessionDeleted { session_id, .. } if session_id == "ses_ghost"))
+            .unwrap();
+        assert!(matches!(ghost_deleted.event, RegistryEvent::SessionDeleted { reclaimed_bytes: 0, .. }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_session_ex_rejects_invalid_missing_and_unsafe_targets() {
+        let (root, ws, cfg, new_root, _legacy_root) = fixture("delete_ex_guards");
+        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConfigDirGuard::set(&cfg);
+        let opts = DeleteOptions { cleanup_timeout_ms: 200, cascade: false };
+
+        for id in ["", "..", "../ses_keep", "foo/bar", ".hidden", "ses keep"] {
+            let err = delete_session_ex(&ws, id, "tester", opts, &mut |_| {}, &mut |_| {}).unwrap_err();
+            assert!(matches!(err, DeleteError::Invalid(_)), "{id:?}: {err:?}");
+            assert!(err.to_string().contains("invalid session id"), "{id:?}: {err}");
+        }
+        // Missing roots -> NotFound with the legacy message shape.
+        let missing = delete_session_ex(&ws, "ses_missing", "tester", opts, &mut |_| {}, &mut |_| {}).unwrap_err();
+        assert!(matches!(missing, DeleteError::NotFound(_)), "{missing:?}");
+        assert!(missing.to_string().contains("sessions directory not found"), "{missing}");
+        assert!(!new_root.exists(), "a refused delete must not create the registry root");
+
+        write_new_session(&new_root, "ses_keep", &[r#"{"seq":1,"type":"message/user","data":{"content":"keep"}}"#]);
+        let missing = delete_session_ex(&ws, "ses_missing", "tester", opts, &mut |_| {}, &mut |_| {}).unwrap_err();
+        assert!(matches!(missing, DeleteError::NotFound(_)), "{missing:?}");
+        assert!(missing.to_string().contains("not found"), "{missing}");
+        assert!(!registry::is_tombstoned(&new_root, "ses_missing"), "not-found must not tombstone");
+
+        // A plain file in a sessions root is not a session directory.
+        std::fs::write(new_root.join("not_a_dir"), "keep").unwrap();
+        let err = delete_session_ex(&ws, "not_a_dir", "tester", opts, &mut |_| {}, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, DeleteError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        assert!(new_root.join("not_a_dir").is_file());
+
+        // A symlinked entry is refused and never followed (when the platform
+        // allows creating symlinks; on Windows this needs Developer Mode/admin).
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("precious.txt"), "precious").unwrap();
+        let link = new_root.join("ses_link");
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&outside, &link).is_ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if linked {
+            let err = delete_session_ex(&ws, "ses_link", "tester", opts, &mut |_| {}, &mut |_| {}).unwrap_err();
+            assert!(matches!(err, DeleteError::Invalid(_)), "{err:?}");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert!(outside.join("precious.txt").is_file(), "symlink target must survive");
+            assert!(std::fs::symlink_metadata(&link).is_ok(), "the link itself is left for manual cleanup");
+            assert!(!registry::is_tombstoned(&new_root, "ses_link"), "refused target must not be tombstoned");
+        }
+        assert!(new_root.join("ses_keep").join("events.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_session_compat_api_uses_default_options_and_removes_duplicates() {
+        let (root, ws, cfg, new_root, legacy_root) = fixture("cascade_and_old");
+        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConfigDirGuard::set(&cfg);
+        write_new_session(&new_root, "ses_a", &[r#"{"seq":1,"type":"message/user","data":{"content":"a"}}"#]);
+        write_session(&ws, "ses_c", &[r#"{"seq":1,"type":"message/user","data":{"content":"legacy c"}}"#]);
+
+        // Legacy-only session via the compatibility wrapper.
+        let removed = delete_session(&ws, "ses_c").unwrap();
+        assert_eq!(removed, legacy_root.join("ses_c"));
+        assert!(!legacy_root.join("ses_c").exists());
+        assert!(registry::project_registry(&new_root).deleted.contains("ses_c"));
+
+        // Duplicate id in both roots: both removed, new-root path returned.
+        write_new_session(&new_root, "ses_dup", &[r#"{"seq":1,"type":"message/user","data":{"content":"dup"}}"#]);
+        write_session(&ws, "ses_dup", &[r#"{"seq":1,"type":"message/user","data":{"content":"dup legacy"}}"#]);
+        let removed = delete_session(&ws, "ses_dup").unwrap();
+        assert_eq!(removed, new_root.join("ses_dup"));
+        assert!(!new_root.join("ses_dup").exists());
+        assert!(!legacy_root.join("ses_dup").exists());
+        assert!(!registry::is_tombstoned(&new_root, "ses_dup"));
+
+        // Missing session via the old wrapper still errors with "not found".
+        let err = delete_session(&ws, "ses_dup").unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+
+        // A new-root-only session is removed and reports the new-root path.
+        let removed = delete_session(&ws, "ses_a").unwrap();
+        assert_eq!(removed, new_root.join("ses_a"));
+        assert!(!new_root.join("ses_a").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

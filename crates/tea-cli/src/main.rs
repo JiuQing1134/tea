@@ -1,11 +1,15 @@
 mod ab;
 mod agents_cli;
+mod audit_cli;
+mod audit_gate;
 mod config;
+mod cua_cli;
 mod debug_cli;
 mod export;
 mod ide;
 mod orchestrate;
 mod run;
+mod team_cli;
 mod tui;
 
 /// Serializes unit tests that mutate process-wide environment variables
@@ -65,6 +69,12 @@ enum Cmd {
     Debug(debug_cli::DebugCli),
     /// Multi-agent hub: list/adopt/monitor/steer Claude Code, Codex and Tea sessions.
     Agents(agents_cli::AgentsCli),
+    /// Shared Agent Team board (tasks, members, messages) for Tea + external agents.
+    Team(team_cli::TeamCli),
+    /// Audit third-party skills/plugins/MCP servers (ledger status, list, trust, revoke, rescan, deterministic scan).
+    Audit(audit_cli::AuditCli),
+    /// Direct desktop control via the Computer Use backend (windows, screenshots, keyboard/mouse) for UI testing and automation.
+    Cua(cua_cli::CuaCli),
     /// Print environment probe (config, keys, sandbox availability).
     Doctor,
 }
@@ -309,8 +319,8 @@ struct AbCli {
     /// Write the report to a file (Markdown, or JSON with --json)
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Max model steps per task and arm
-    #[arg(long, default_value_t = 12)]
+    /// Max model steps per task and arm (0 = unlimited)
+    #[arg(long, default_value_t = 0)]
     max_steps: u32,
     /// Run every task N times per arm (for success-rate variance)
     #[arg(long, default_value_t = 1)]
@@ -586,6 +596,18 @@ enum SessionsCmd {
     /// Full-text search across all session event logs (user/assistant/tool text)
     Search {
         query: String,
+        /// Restrict the search to one session id
+        #[arg(long)]
+        session: Option<String>,
+        /// Comma-separated fields to search: title,user,assistant,thinking,tool_name,tool_args
+        #[arg(long)]
+        fields: Option<String>,
+        /// Include within-session hits for each matching session
+        #[arg(long)]
+        within: bool,
+        /// Stream results as NDJSON search frames (session_hits / within_session / done)
+        #[arg(long)]
+        stream: bool,
         #[arg(long, default_value_t = 50)]
         limit: usize,
         #[arg(long)]
@@ -595,6 +617,18 @@ enum SessionsCmd {
     Delete {
         /// Session id (a single directory name under the sessions root)
         session: String,
+        /// Milliseconds to wait for a live writer to release the session
+        #[arg(long, default_value_t = 5000)]
+        timeout: u64,
+        /// Skip orchestrator/team cascade cleanup
+        #[arg(long)]
+        no_cascade: bool,
+        /// Print the result as a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retry pending session deletions left tombstoned by an interrupted or busy delete.
+    Gc {
         /// Print the result as a JSON object
         #[arg(long)]
         json: bool,
@@ -614,10 +648,10 @@ struct RpcCli {
     policy_mode: Option<String>,
     #[arg(long)]
     context_window: Option<u64>,
-    /// Per-turn step budget (default 128)
+    /// Per-turn step budget (0 = unlimited, default)
     #[arg(long)]
     max_steps: Option<u32>,
-    /// Per-tool-step timeout in seconds (0 = no limit)
+    /// Per-tool-step timeout in seconds (default 300; 0 = no limit)
     #[arg(long)]
     step_timeout: Option<u32>,
     /// Reasoning effort: default | auto | off | none | minimal | low | medium | high | xhigh | max | ultra | ultrahigh (or a custom level)
@@ -682,9 +716,10 @@ struct RunCli {
     temperature: Option<f32>,
     #[arg(long)]
     max_output_tokens: Option<u32>,
-    #[arg(long, default_value_t = 32)]
+    /// Per-turn step budget (0 = unlimited, default)
+    #[arg(long, default_value_t = 0)]
     max_steps: u32,
-    /// Per-tool-step timeout in seconds (0 = no limit)
+    /// Per-tool-step timeout in seconds (default 300; 0 = no limit)
     #[arg(long)]
     step_timeout: Option<u32>,
     /// Model context window in tokens (enables evidence-preserving compaction)
@@ -778,8 +813,8 @@ async fn main() {
             .await
         }
         Cmd::Sessions(a) => {
-            if let SessionsCmd::Search { query, limit, json } = a.cmd {
-                ide::sessions_search(a.cwd, &query, limit, json)
+            if let SessionsCmd::Search { query, session, fields, within, stream, limit, json } = a.cmd {
+                ide::sessions_search_ex(ide::SessionSearchArgs { cwd: a.cwd, query, session, fields, within, stream, limit, json })
             } else {
                 let cmd = match a.cmd {
                     SessionsCmd::List { json } => run::SessionsAction::List { json },
@@ -787,7 +822,8 @@ async fn main() {
                     SessionsCmd::Fork { session, upto, json } => run::SessionsAction::Fork { session, upto, json },
                     SessionsCmd::Rewind { session, to, json } => run::SessionsAction::Rewind { session, to, json },
                     SessionsCmd::Export { session, out, json } => run::SessionsAction::Export { session, out, json },
-                    SessionsCmd::Delete { session, json } => run::SessionsAction::Delete { session, json },
+                    SessionsCmd::Delete { session, timeout, no_cascade, json } => run::SessionsAction::Delete { session, timeout, no_cascade, json },
+                    SessionsCmd::Gc { json } => run::SessionsAction::Gc { json },
                     SessionsCmd::Search { .. } => unreachable!(),
                 };
                 run::sessions(run::SessionsArgs { cmd, cwd: a.cwd })
@@ -901,6 +937,9 @@ async fn main() {
         Cmd::Sources(a) => ide::sources_cmd(a),
         Cmd::Debug(a) => debug_cli::run(a).await,
         Cmd::Agents(a) => agents_cli::run(a),
+        Cmd::Team(a) => team_cli::run(a),
+        Cmd::Cua(a) => cua_cli::run(a),
+        Cmd::Audit(a) => audit_cli::run(a),
         Cmd::Doctor => run::doctor(),
     };
     match code {
@@ -937,12 +976,33 @@ mod cli_tests {
     }
 
     #[test]
+    fn max_steps_defaults_to_unlimited_for_run_and_ab() {
+        let cli = Cli::try_parse_from(["te", "run", "--task", "hi"]).expect("parse te run");
+        match cli.cmd {
+            Cmd::Run(a) => assert_eq!(a.max_steps, 0, "run default max_steps is 0 = unlimited"),
+            _ => panic!("expected run command"),
+        }
+        let cli = Cli::try_parse_from(["te", "ab"]).expect("parse te ab");
+        match cli.cmd {
+            Cmd::Ab(a) => assert_eq!(a.max_steps, 0, "ab default max_steps is 0 = unlimited"),
+            _ => panic!("expected ab command"),
+        }
+        let cli = Cli::try_parse_from(["te", "run", "--task", "hi", "--max-steps", "7"]).expect("parse te run with max-steps");
+        match cli.cmd {
+            Cmd::Run(a) => assert_eq!(a.max_steps, 7),
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
     fn sessions_delete_parses_session_json_and_global_cwd() {
         let cli = Cli::try_parse_from(["te", "sessions", "delete", "ses_abc", "--json"]).expect("parse sessions delete");
         match cli.cmd {
             Cmd::Sessions(a) => match a.cmd {
-                SessionsCmd::Delete { session, json } => {
+                SessionsCmd::Delete { session, timeout, no_cascade, json } => {
                     assert_eq!(session, "ses_abc");
+                    assert_eq!(timeout, 5000, "default delete timeout is 5000 ms");
+                    assert!(!no_cascade, "cascade is on by default");
                     assert!(json);
                 }
                 _ => panic!("expected sessions delete"),
@@ -957,9 +1017,79 @@ mod cli_tests {
             }
             _ => panic!("expected sessions command"),
         }
+        let cli = Cli::try_parse_from(["te", "sessions", "delete", "ses_abc", "--timeout", "250", "--no-cascade"]).expect("parse delete timeout/no-cascade");
+        match cli.cmd {
+            Cmd::Sessions(a) => match a.cmd {
+                SessionsCmd::Delete { session, timeout, no_cascade, json } => {
+                    assert_eq!(session, "ses_abc");
+                    assert_eq!(timeout, 250);
+                    assert!(no_cascade);
+                    assert!(!json);
+                }
+                _ => panic!("expected sessions delete"),
+            },
+            _ => panic!("expected sessions command"),
+        }
         // `te sessions --help` lists the delete subcommand.
         use clap::CommandFactory;
         let help = Cli::command().find_subcommand_mut("sessions").expect("sessions subcommand").render_help().to_string();
         assert!(help.contains("delete"), "{help}");
+    }
+
+    #[test]
+    fn sessions_search_and_gc_parse_new_flags() {
+        let cli = Cli::try_parse_from([
+            "te",
+            "sessions",
+            "search",
+            "cache prefix",
+            "--session",
+            "ses_abc",
+            "--fields",
+            "user,assistant",
+            "--within",
+            "--stream",
+            "--limit",
+            "7",
+            "--json",
+        ])
+        .expect("parse sessions search");
+        match cli.cmd {
+            Cmd::Sessions(a) => match a.cmd {
+                SessionsCmd::Search { query, session, fields, within, stream, limit, json } => {
+                    assert_eq!(query, "cache prefix");
+                    assert_eq!(session.as_deref(), Some("ses_abc"));
+                    assert_eq!(fields.as_deref(), Some("user,assistant"));
+                    assert!(within);
+                    assert!(stream);
+                    assert_eq!(limit, 7);
+                    assert!(json);
+                }
+                _ => panic!("expected sessions search"),
+            },
+            _ => panic!("expected sessions command"),
+        }
+        // Defaults: limit 50, no filters, no within/stream.
+        let cli = Cli::try_parse_from(["te", "sessions", "search", "alpha"]).expect("parse sessions search defaults");
+        match cli.cmd {
+            Cmd::Sessions(a) => match a.cmd {
+                SessionsCmd::Search { query, session, fields, within, stream, limit, json } => {
+                    assert_eq!(query, "alpha");
+                    assert!(session.is_none());
+                    assert!(fields.is_none());
+                    assert!(!within);
+                    assert!(!stream);
+                    assert_eq!(limit, 50);
+                    assert!(!json);
+                }
+                _ => panic!("expected sessions search"),
+            },
+            _ => panic!("expected sessions command"),
+        }
+        let cli = Cli::try_parse_from(["te", "sessions", "gc", "--json"]).expect("parse sessions gc");
+        match cli.cmd {
+            Cmd::Sessions(a) => assert!(matches!(a.cmd, SessionsCmd::Gc { json: true })),
+            _ => panic!("expected sessions command"),
+        }
     }
 }

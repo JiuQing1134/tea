@@ -8,6 +8,7 @@ license-file.workspace = true
 tea-protocol = { path = "../tea-protocol" }
 tea-llm = { path = "../tea-llm" }
 tea-tools = { path = "../tea-tools" }
+tea-team = { path = "../tea-team" }
 tea-context = { path = "../tea-context" }
 tea-policy = { path = "../tea-policy" }
 tokio.workspace = true

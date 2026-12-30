@@ -20,7 +20,7 @@ use tea_workspace::symbols::SharedSymbolIndex;
 use crate::i18n::{self, t, tv, Lang};
 use crate::rpc::{self, CliResult, RpcHandle, UiMsg};
 use crate::settings::{self, UiSettings};
-use crate::state::{ChatState, Connection};
+use crate::state::{blockquote_lines, clamp_quote, compose_prompt_text, prefix_quote_block, ChatState, Connection, SideChatState, SideMessage, TeamState};
 use crate::theme::{Palette, ThemeId};
 
 /// The views of the left sidebar, picked from the activity rail at the far left
@@ -38,6 +38,10 @@ pub enum LeftView {
     Chats,
     /// Multi-agent fleet (Tea / Claude Code / Codex sessions) + detail view.
     Agents,
+    /// Shared Team board (crate `tea-team`). Shown on the activity rail only when
+    /// `UiSettings::team_view_placement` is `"activity_bar"`; with `"agents_tab"` the
+    /// board lives in the Team tab of the Agents view instead.
+    Team,
 }
 
 impl LeftView {
@@ -51,6 +55,7 @@ impl LeftView {
             LeftView::Memory => "memory",
             LeftView::Chats => "chats",
             LeftView::Agents => "agents",
+            LeftView::Team => "team",
         }
     }
     /// Parse a persisted view key. The old `"changes"` value (round ≤ 30) maps to the
@@ -64,6 +69,7 @@ impl LeftView {
             "memory" => LeftView::Memory,
             "chats" => LeftView::Chats,
             "agents" => LeftView::Agents,
+            "team" => LeftView::Team,
             _ => LeftView::Skills,
         }
     }
@@ -77,6 +83,7 @@ impl LeftView {
             LeftView::Memory => "Memory",
             LeftView::Chats => "Chats",
             LeftView::Agents => "Agents",
+            LeftView::Team => "Team",
         }
     }
 }
@@ -159,6 +166,10 @@ pub enum SettingsPage {
     /// Installed MCP servers (user / trusted project / plugin-provided) and the
     /// Claude Code / Codex / DeepSeek marketplaces (Tools → MCP services).
     Mcp,
+    /// Computer Use: master enable switch, system-input toggle and the
+    /// per-application consent grants persisted in `cua_config.json`
+    /// (Tools → Computer Use, next to MCP services).
+    ComputerUse,
     AgentSession,
     Trust,
     Host,
@@ -308,6 +319,13 @@ impl QueuedPrompt {
         }
         v
     }
+}
+
+/// RPC `side_question` command. The question id travels as the request `id` so the final
+/// `side_question` response echoes it; streamed pieces arrive as `side_question_delta`
+/// records (no id) and cancellation/reset are acknowledged separately.
+pub fn side_question_command(id: &str, text: &str) -> Value {
+    json!({"type": "side_question", "id": id, "text": text})
 }
 
 /// Connected skill / plugin repositories (sources) shown in the Sources dialog.
@@ -984,6 +1002,9 @@ pub struct BackgroundSession {
     /// Raw `approval_request` records that arrived while detached and are still
     /// unanswered; replayed so the approval card reappears when the user returns.
     pub pending_approvals: Vec<Value>,
+    /// Raw `consent_request` response records that arrived while detached and are
+    /// still unanswered; replayed so the consent card reappears on return.
+    pub pending_consents: Vec<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1024,6 +1045,9 @@ pub struct NativeApp {
     /// Approval requests stashed while the session was in the background; re-applied
     /// after the `get_events` hydration response (which rebuilds `state` from history).
     pending_approval_restore: Vec<Value>,
+    /// Computer Use consent requests stashed while the session was in the background;
+    /// re-applied after the `get_events` hydration response, like approvals.
+    pending_consent_restore: Vec<Value>,
     pub pending_prompt: Option<QueuedPrompt>,
     pub pending_dispatch: Option<(String, Option<String>)>,
     /// Session history events loaded for this session (the newest window plus
@@ -1060,6 +1084,12 @@ pub struct NativeApp {
     /// Screen rects recorded by the full-sidebar Chats view (New chat button + history list),
     /// used by the headless UI tests to click them without hard-coded coordinates.
     pub chats_new_rect: Option<egui::Rect>,
+    /// Screen rects recorded by Settings → Computer Use for headless tests:
+    /// the enable checkbox, the system-input checkbox and each Revoke button
+    /// keyed by app id.
+    pub cua_enable_rect: Option<egui::Rect>,
+    pub cua_system_input_rect: Option<egui::Rect>,
+    pub cua_revoke_rects: Vec<(String, egui::Rect)>,
     pub chats_list_rect: Option<egui::Rect>,
     /// Visible session row rects and their trailing "…" action rects in the Chats view
     /// (`(session id, rect)`), recorded for headless tests.
@@ -1174,6 +1204,26 @@ pub struct NativeApp {
     pub image_textures: HashMap<String, egui::TextureHandle>,
     /// Attachment paths whose texture could not be decoded (avoid retrying every frame).
     pub image_texture_failed: HashSet<String>,
+    /// Right-hand side-question panel state (see `ui/sidechat.rs`).
+    pub side_chat: SideChatState,
+    /// Screen rects recorded for the headless tests: the floating selection action pill
+    /// and its two buttons (`Quote` / `Side question`), plus the composer quote card and
+    /// its remove × button.
+    pub selection_pill_rect: Option<egui::Rect>,
+    pub selection_pill_quote: Option<egui::Rect>,
+    pub selection_pill_side: Option<egui::Rect>,
+    pub composer_quote_rect: Option<egui::Rect>,
+    pub composer_quote_remove_rect: Option<egui::Rect>,
+    /// Screen rects recorded by the side-question panel: the panel itself, its header
+    /// buttons (`reset` / `close`), its composer (`input` / `send` / `stop`) and each
+    /// completed answer's "Quote to composer" button (`(message index, rect)`).
+    pub side_chat_rect: Option<egui::Rect>,
+    pub side_chat_reset_rect: Option<egui::Rect>,
+    pub side_chat_close_rect: Option<egui::Rect>,
+    pub side_chat_input_rect: Option<egui::Rect>,
+    pub side_chat_send_rect: Option<egui::Rect>,
+    pub side_chat_stop_rect: Option<egui::Rect>,
+    pub side_chat_quote_rects: Vec<(usize, egui::Rect)>,
     /// Connected repositories dialog state (Skills / Plugins views).
     pub sources: SourcesState,
     /// A manual "Compact now" requested while a turn was running: runs on turn end.
@@ -1256,6 +1306,17 @@ pub struct NativeApp {
     pub agents_bridge: Option<crate::agents::AgentsBridge>,
     #[cfg(test)]
     pub agent_cmd_log: Vec<tea_agents::types::HubCommand>,
+    // shared Team board (crate tea-team; see ui/team.rs)
+    /// Board projection + view state for the Team board.
+    pub team: TeamState,
+    /// In `agents_tab` placement: `true` selects the Team tab inside the Agents view.
+    pub team_tab: bool,
+    /// Hermetic tests: when set, the Team board is read/written in this directory
+    /// instead of the workspace-discovered board.
+    pub team_dir_override: Option<PathBuf>,
+    /// Hermetic tests: when set, `cua_config.json` is read/written in this
+    /// directory instead of `tea_config::default_config_dir()`.
+    pub cua_dir_override: Option<PathBuf>,
     // misc
 }
 
@@ -1306,7 +1367,14 @@ impl NativeApp {
         // Keep wide sidebar sizes across restarts; draw_body clamps to the current window's
         // available width / 75% share each frame.
         let side_w = settings.side_w.unwrap_or(240.0).clamp(184.0, 4096.0);
-        let left_view = LeftView::from_key(&settings.left_view);
+        let mut left_view = LeftView::from_key(&settings.left_view);
+        let mut team_tab = false;
+        // In the agents_tab placement the Team view lives inside the Agents view: a persisted
+        // `team` view key falls back to Agents with the Team tab selected.
+        if left_view == LeftView::Team && settings.team_view_placement == settings::TEAM_PLACEMENT_AGENTS_TAB {
+            left_view = LeftView::Agents;
+            team_tab = true;
+        }
         let mut app = Self {
             theme,
             theme_applied: Some(theme),
@@ -1324,6 +1392,9 @@ impl NativeApp {
             plugins_scroll_offset: 0.0,
             sources_entry_rects: HashMap::new(),
             chats_new_rect: None,
+            cua_enable_rect: None,
+            cua_system_input_rect: None,
+            cua_revoke_rects: Vec::new(),
             chats_list_rect: None,
             chats_row_rects: Vec::new(),
             chats_more_rects: Vec::new(),
@@ -1380,6 +1451,19 @@ impl NativeApp {
             pending_images: Vec::new(),
             image_textures: HashMap::new(),
             image_texture_failed: HashSet::new(),
+            side_chat: SideChatState::default(),
+            selection_pill_rect: None,
+            selection_pill_quote: None,
+            selection_pill_side: None,
+            composer_quote_rect: None,
+            composer_quote_remove_rect: None,
+            side_chat_rect: None,
+            side_chat_reset_rect: None,
+            side_chat_close_rect: None,
+            side_chat_input_rect: None,
+            side_chat_send_rect: None,
+            side_chat_stop_rect: None,
+            side_chat_quote_rects: Vec::new(),
             sources: SourcesState::default(),
             pending_compact: false,
             drain_retry_at: None,
@@ -1444,6 +1528,10 @@ impl NativeApp {
             agents_bridge: None,
             #[cfg(test)]
             agent_cmd_log: Vec::new(),
+            team: TeamState::new(),
+            team_tab,
+            team_dir_override: None,
+            cua_dir_override: None,
             state: ChatState::new(),
             tx,
             rx,
@@ -1457,6 +1545,7 @@ impl NativeApp {
             active_resume: None,
             suppress_start_toast: false,
             pending_approval_restore: Vec::new(),
+            pending_consent_restore: Vec::new(),
             pending_prompt: None,
             pending_dispatch: None,
             history_events: Vec::new(),
@@ -1480,6 +1569,8 @@ impl NativeApp {
             LeftView::Files => app.refresh_explorer(),
             LeftView::Memory => app.load_memory(),
             LeftView::Chats => app.refresh_sessions(ctx),
+            LeftView::Team if !app.team.loading => app.refresh_team(ctx),
+            LeftView::Agents if app.team_tab && !app.team.loading => app.refresh_team(ctx),
             _ => {}
         }
         app.apply_shot_state(ctx);
@@ -1514,6 +1605,7 @@ impl NativeApp {
                         "skills" => SettingsPage::Skills,
                         "plugins" => SettingsPage::Plugins,
                         "mcp" => SettingsPage::Mcp,
+                        "computer_use" | "computer-use" | "cua" => SettingsPage::ComputerUse,
                         "agent" => SettingsPage::AgentSession,
                         "trust" => SettingsPage::Trust,
                         "host" | "usage" | "runtime" => SettingsPage::Host,
@@ -1765,6 +1857,15 @@ impl NativeApp {
         self.memory_loaded = false;
         self.memory_error = None;
         self.load_memory();
+        // The Team board is per-workspace: drop the previous projection and reload when
+        // one of the Team placements is currently visible.
+        self.team.loaded = None;
+        self.team.error = None;
+        self.team.selected_task = None;
+        self.team.selected_member = None;
+        if self.left_view == LeftView::Team || (self.left_view == LeftView::Agents && self.team_in_agents_tab() && self.team_tab) {
+            self.refresh_team(ctx);
+        }
     }
 
     fn bulk_refresh(&mut self, root: &str) {
@@ -2520,6 +2621,7 @@ impl NativeApp {
             // to switch model/provider): shut the active sidecar down and spawn a
             // replacement with the same session id once it exits. Background
             // conversations are not touched.
+            self.reset_side_chat();
             self.queued_prompts.clear();
             self.pending_compact = false;
             self.drain_retry_at = None;
@@ -2535,6 +2637,9 @@ impl NativeApp {
             return;
         }
 
+        // Switching chats / starting a fresh session: the side-question context belongs to
+        // the chat being left, so hide the panel and drop its conversation.
+        self.reset_side_chat();
         // Switching chats: keep the currently shown conversation alive in the
         // background (a turn in flight finishes there and its events keep landing in
         // its own session log) instead of shutting its sidecar down.
@@ -2579,6 +2684,7 @@ impl NativeApp {
         self.state.policy_mode.clear();
         self.history_events.clear();
         self.pending_approval_restore.clear();
+        self.pending_consent_restore.clear();
         self.pending.clear();
         self.state.connection = Connection::Starting;
 
@@ -2633,6 +2739,13 @@ impl NativeApp {
             _ => format!("tea-{}", uuid::Uuid::new_v4().simple()),
         };
         envs.push(("TEA_COMMANDCODE_SESSION_ID".into(), cc_session));
+        // The OpenCode Go gateway uses x-opencode-session for routing and prompt
+        // caching: one stable id per conversation (same scheme as Command Code).
+        let oc_session = match resume.as_deref().map(str::trim) {
+            Some(sid) if !sid.is_empty() => format!("tea-{sid}"),
+            _ => format!("tea-{}", uuid::Uuid::new_v4().simple()),
+        };
+        envs.push(("TEA_OPENCODE_SESSION_ID".into(), oc_session));
         let opts = RpcStartOptions {
             cwd: ws,
             provider: Some(provider_arg),
@@ -2640,9 +2753,9 @@ impl NativeApp {
             base_url,
             policy_mode: Some(self.settings.policy_mode.clone()),
             context_window: crate::settings::parse_context_window(&self.settings.context_window),
-            // The desktop app does not expose a user step budget; pass the CLI's own
-            // ceiling silently. Per-tool-step timeouts are configured separately.
-            max_steps: Some(2000),
+            // The desktop app imposes no step limit (unlimited steps); only the
+            // per-tool-step timeout is configured.
+            max_steps: None,
             step_timeout_secs: Some(self.settings.step_timeout_secs.min(3600)),
             reasoning_effort: if self.settings.reasoning_effort.is_empty() { None } else { Some(self.settings.reasoning_effort.clone()) },
             no_verify: !self.settings.verify_gate,
@@ -2734,6 +2847,7 @@ impl NativeApp {
         let busy = self.state.is_busy() || self.awaiting_turn_start;
         let pending_compact = std::mem::take(&mut self.pending_compact);
         let pending_approvals: Vec<Value> = self.state.pending_approvals.iter().map(approval_request_record).collect();
+        let pending_consents: Vec<Value> = self.state.pending_consents.iter().map(consent_request_record).collect();
 
         let key = sid.clone().unwrap_or_else(|| format!("pid:{pid}"));
         if sid.is_none() {
@@ -2744,7 +2858,7 @@ impl NativeApp {
             let probe = json!({"type": "get_state", "id": format!("bg{}", self.next_req_id)});
             let _ = handle.send_line(&probe.to_string());
         }
-        let bg = BackgroundSession { handle, session_id: sid, busy, queued_prompts: queued, pending_compact, pending_approvals };
+        let bg = BackgroundSession { handle, session_id: sid, busy, queued_prompts: queued, pending_compact, pending_approvals, pending_consents };
         if let Some(mut old) = self.background.insert(key, bg) {
             // Only reachable after a race (two sidecars bound to the same session):
             // stop the stale one so it cannot keep appending to the same session log.
@@ -2765,6 +2879,7 @@ impl NativeApp {
         self.active_resume = None;
         self.start_error.clear();
         self.pending_approval_restore.clear();
+        self.pending_consent_restore.clear();
         self.approval_busy = false;
         self.approval_feedback.clear();
     }
@@ -2796,17 +2911,21 @@ impl NativeApp {
         self.approval_busy = false;
         self.approval_feedback.clear();
 
-        let BackgroundSession { handle, session_id, busy, queued_prompts, pending_compact, pending_approvals } = bg;
+        let BackgroundSession { handle, session_id, busy, queued_prompts, pending_compact, pending_approvals, pending_consents } = bg;
         let sid = session_id.or(sid_hint);
         self.state.session_id = sid.clone();
         self.active_resume = sid;
         self.state.busy = busy;
         self.queued_prompts = queued_prompts;
         self.pending_compact = pending_compact;
-        // Show already-requested approvals immediately and replay them again after
-        // the `get_events` hydration (which rebuilds `state` from history).
+        // Show already-requested approvals/consents immediately and replay them again
+        // after the `get_events` hydration (which rebuilds `state` from history).
         self.pending_approval_restore = pending_approvals.clone();
         for rec in &pending_approvals {
+            self.state.apply_record(rec);
+        }
+        self.pending_consent_restore = pending_consents.clone();
+        for rec in &pending_consents {
             self.state.apply_record(rec);
         }
 
@@ -2868,6 +2987,7 @@ impl NativeApp {
                         if let Some(bg) = self.background.get_mut(&key) {
                             bg.busy = false;
                             bg.pending_approvals.clear();
+                            bg.pending_consents.clear();
                         }
                         // Same alert rules as the active chat: only `finished` is a
                         // normal completion; cancelled / error / max_steps / blocked
@@ -2904,6 +3024,20 @@ impl NativeApp {
             {
                 if let Some(sid) = record.pointer("/data/session_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                     let _ = self.note_background_session_id(&key, sid);
+                }
+            }
+            // Computer Use consent prompt from a background chat: stash it so the
+            // card reappears when the user returns to that chat.
+            "response"
+                if record.get("command").and_then(|v| v.as_str()) == Some("consent_request")
+                    && record.get("success").and_then(|v| v.as_bool()) != Some(false) =>
+            {
+                if let Some(bg) = self.background.get_mut(&key) {
+                    let rid = record.pointer("/data/request_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let dup = !rid.is_empty() && bg.pending_consents.iter().any(|r| r.pointer("/data/request_id").and_then(|v| v.as_str()) == Some(rid));
+                    if !dup && !rid.is_empty() {
+                        bg.pending_consents.push(record);
+                    }
                 }
             }
             _ => {}
@@ -2958,7 +3092,9 @@ impl NativeApp {
         self.suppress_start_toast = false;
         self.active_resume = None;
         self.pending_approval_restore.clear();
+        self.pending_consent_restore.clear();
         self.approval_busy = false;
+        self.reset_side_chat();
     }
 
     /// Close the active chat and start a blank one. Any running conversation is
@@ -2989,9 +3125,11 @@ impl NativeApp {
         self.active_resume = None;
         self.start_error.clear();
         self.pending_approval_restore.clear();
+        self.pending_consent_restore.clear();
         self.approval_busy = false;
         self.approval_feedback.clear();
         self.expecting_exit = false;
+        self.reset_side_chat();
         self.state.reset_timeline();
         self.history_events.clear();
         self.state.session_id = None;
@@ -3132,7 +3270,12 @@ impl NativeApp {
     }
 
     pub fn send_prompt(&mut self, text: String, ctx: &egui::Context) -> bool {
-        let trimmed = text.trim().to_string();
+        // A pending quote ("引用") is sent as a Markdown blockquote block before the typed
+        // draft; an empty draft still sends the quote alone. The quote is only consumed when
+        // the prompt is accepted (a rejected send keeps the quote card in the composer).
+        let draft = text.trim().to_string();
+        let quote = self.state.composer_quote.clone().filter(|q| !q.trim().is_empty());
+        let trimmed = compose_prompt_text(quote.as_deref(), &draft);
         let images = std::mem::take(&mut self.pending_images);
         if trimmed.is_empty() && images.is_empty() {
             return false;
@@ -3155,6 +3298,7 @@ impl NativeApp {
             let ok = self.dispatch_task(trimmed.clone(), ctx);
             if ok {
                 self.remember_prompt(&trimmed);
+                self.state.composer_quote = None;
             }
             return ok;
         }
@@ -3168,16 +3312,19 @@ impl NativeApp {
             if self.connecting || self.pending_rpc_start.is_some() {
                 self.queued_prompts.push(prompt);
                 self.remember_prompt(&trimmed);
+                self.state.composer_quote = None;
                 return true;
             }
             self.pending_prompt = Some(prompt);
             self.start_session(None, ctx);
             self.remember_prompt(&trimmed);
+            self.state.composer_quote = None;
             return true;
         }
         if self.state.is_busy() || self.awaiting_turn_start || self.connecting {
             self.queued_prompts.push(prompt);
             self.remember_prompt(&trimmed);
+            self.state.composer_quote = None;
             let n = self.queued_prompts.len();
             self.state.toast("info", tv("Queued ({n}) — it will be sent when the current turn ends.", &[("n", &n.to_string())]));
             return true;
@@ -3188,6 +3335,7 @@ impl NativeApp {
             self.awaiting_turn_start = true;
         }
         self.remember_prompt(&trimmed);
+        self.state.composer_quote = None;
         true
     }
 
@@ -3261,6 +3409,181 @@ impl NativeApp {
         let norm = if decision.starts_with("deny") { "deny" } else { decision }.to_string();
         let pending = Pending::Approval { id: id.to_string(), decision: norm, feedback: if fb.is_empty() { None } else { Some(fb) } };
         self.rpc_request(cmd, pending);
+    }
+
+    /// Answer a pending `ask_user_question` request with one or more selected labels.
+    pub fn respond_question_selected(&mut self, id: &str, selected: Vec<String>) {
+        let cmd = json!({"type": "user_question_response", "id": id, "selected": selected});
+        self.send_question_command(id, cmd);
+    }
+
+    /// Answer a pending `ask_user_question` request with free text.
+    pub fn respond_question_text(&mut self, id: &str, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let cmd = json!({"type": "user_question_response", "id": id, "text": text});
+        self.send_question_command(id, cmd);
+    }
+
+    /// Cancel a pending `ask_user_question` request.
+    pub fn cancel_question(&mut self, id: &str) {
+        let cmd = json!({"type": "user_question_cancel", "id": id});
+        self.send_question_command(id, cmd);
+    }
+
+    fn send_question_command(&mut self, id: &str, cmd: Value) {
+        if id.is_empty() {
+            return;
+        }
+        // The question id travels in `id` (not the outer request-correlation id),
+        // so write the record directly instead of going through `rpc_request`.
+        let Some(rpc) = self.rpc.as_mut() else {
+            self.state.toast("error", t("no rpc session is running"));
+            return;
+        };
+        if let Err(e) = rpc.send_line(&cmd.to_string()) {
+            self.state.toast("error", e);
+            return;
+        }
+        self.state.answer_question(id);
+    }
+
+    // ------------------------------------------------------------------ quote + side question
+
+    /// "引用": put `text` (selected chat text) into the main composer's pending quote block
+    /// (replacing any previous quote), reveal the chat composer and focus it.
+    pub fn quote_to_composer(&mut self, text: &str, ctx: &egui::Context) {
+        let quote = clamp_quote(text);
+        if quote.is_empty() {
+            return;
+        }
+        self.state.composer_quote = Some(quote);
+        self.set_active_tab("agent");
+        self.composer_focus = true;
+        self.composer_cursor_end = true;
+        ctx.request_repaint();
+    }
+
+    /// "旁问": open the right-hand side-question panel, optionally pre-quoting `quote`
+    /// (as a `> ` blockquote block) at the top of its input and focusing the input.
+    pub fn open_side_question(&mut self, quote: Option<&str>, ctx: &egui::Context) {
+        self.side_chat.open = true;
+        if let Some(q) = quote.map(clamp_quote).filter(|q| !q.is_empty()) {
+            let quoted = blockquote_lines(&q);
+            self.side_chat.draft = prefix_quote_block(&self.side_chat.draft, &quoted);
+        }
+        self.side_chat.focus = true;
+        ctx.request_repaint();
+    }
+
+    /// Hide the side-question panel (the conversation is kept and keeps streaming).
+    pub fn close_side_question(&mut self) {
+        self.side_chat.open = false;
+        self.side_chat.focus = false;
+    }
+
+    /// Move the side-question draft into a new streaming message and return its question
+    /// id (`side_q_<n>`, incrementing per app). Returns `None` while another question is
+    /// streaming or the draft is empty. Does not write to the RPC connection — see
+    /// [`Self::send_side_question`].
+    pub fn queue_side_question(&mut self) -> Option<String> {
+        if self.side_chat.streaming {
+            return None;
+        }
+        let question = self.side_chat.draft.trim().to_string();
+        if question.is_empty() {
+            return None;
+        }
+        self.side_chat.next_seq += 1;
+        let id = format!("side_q_{}", self.side_chat.next_seq);
+        self.side_chat.draft.clear();
+        self.side_chat.messages.push(SideMessage { question, streaming: true, ..SideMessage::default() });
+        self.side_chat.streaming = true;
+        self.side_chat.pending_id = Some(id.clone());
+        Some(id)
+    }
+
+    /// Send the side-question draft through the active chat's RPC connection. The question
+    /// id (`side_q_<n>`) is the RPC request id; the final `side_question` response echoes it.
+    pub fn send_side_question(&mut self) {
+        let Some(id) = self.queue_side_question() else { return };
+        let question = self.side_chat.messages.last().map(|m| m.question.clone()).unwrap_or_default();
+        let cmd = side_question_command(&id, &question);
+        let sent = match self.rpc.as_mut() {
+            Some(rpc) => rpc.send_line(&cmd.to_string()),
+            None => Err(t("not connected")),
+        };
+        if let Err(e) = sent {
+            self.fail_side_question(&e);
+        }
+        // Keep the side input focused for the next follow-up question.
+        self.side_chat.focus = true;
+    }
+
+    /// Ask the sidecar to stop the in-flight side question; the panel stays streaming until
+    /// the final `side_question` response (`cancelled: true`) resolves it.
+    pub fn cancel_side_question(&mut self) {
+        if !self.side_chat.streaming {
+            return;
+        }
+        if let Some(rpc) = self.rpc.as_mut() {
+            let _ = rpc.send_line(&json!({"type": "side_question_cancel"}).to_string());
+        }
+    }
+
+    /// Clear the side-question conversation (and tell the sidecar to drop its side context).
+    pub fn reset_side_question(&mut self) {
+        if let Some(rpc) = self.rpc.as_mut() {
+            let _ = rpc.send_line(&json!({"type": "side_question_reset"}).to_string());
+        }
+        self.side_chat.messages.clear();
+        self.side_chat.streaming = false;
+        self.side_chat.pending_id = None;
+        self.side_chat.ime_active = false;
+    }
+
+    /// Fold a `side_question*` RPC response into the side panel. Returns true when the
+    /// record belongs to the side-question protocol (and must not be handled as a normal
+    /// command response).
+    pub fn handle_side_record(&mut self, record: &Value) -> bool {
+        self.side_chat.handle_record(record)
+    }
+
+    /// Mark the in-flight side question as failed locally (RPC not connected / write error).
+    fn fail_side_question(&mut self, err: &str) {
+        if let Some(msg) = self.side_chat.messages.iter_mut().rev().find(|m| m.streaming) {
+            msg.streaming = false;
+            msg.error = Some(err.to_string());
+        }
+        self.side_chat.streaming = false;
+        self.side_chat.pending_id = None;
+    }
+
+    /// Session switch / new chat: hide the side panel and drop its conversation.
+    fn reset_side_chat(&mut self) {
+        self.side_chat.reset_session();
+    }
+
+    /// Answer a pending Computer Use consent request (`consent_request` record).
+    /// `decision` is `allow_once | allow_session | allow_always | deny`. The card
+    /// is removed immediately; the server ignores late/duplicate request ids.
+    pub fn respond_consent(&mut self, request_id: &str, decision: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        let Some(rpc) = self.rpc.as_mut() else {
+            self.state.toast("error", t("no rpc session is running"));
+            return;
+        };
+        let cmd = json!({"type": "consent_response", "request_id": request_id, "decision": decision});
+        if let Err(e) = rpc.send_line(&cmd.to_string()) {
+            self.state.toast("error", e);
+            return;
+        }
+        self.state.answer_consent(request_id);
+        self.pending_consent_restore.retain(|r| r.pointer("/data/request_id").and_then(|v| v.as_str()) != Some(request_id));
     }
 
     /// "Compact now": compacts immediately when the session is idle; while a turn is
@@ -3532,6 +3855,12 @@ impl NativeApp {
                     self.awaiting_turn_start = false;
                     self.drain_retry_at = None;
                     self.pending_approval_restore.clear();
+                    self.pending_consent_restore.clear();
+                    // A dead sidecar can never finish an in-flight side question either:
+                    // fail it locally so the side panel does not spin forever.
+                    if self.side_chat.streaming {
+                        self.fail_side_question(&t("not connected"));
+                    }
                     if let Some(next) = self.pending_rpc_start.take() {
                         // Re-evaluate through `start_session` so a coalesced click on
                         // a session that already runs in the background promotes it
@@ -3564,6 +3893,12 @@ impl NativeApp {
 
     fn handle_record(&mut self, record: Value, ctx: &egui::Context) {
         let rtype = record.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        // Side-question records (`side_question`, `side_question_delta`, …) drive the side
+        // panel only: they carry no `cN` correlation id and must never reach `apply_record`
+        // (which would toast a failed side question in the main chat).
+        if rtype == "response" && self.handle_side_record(&record) {
+            return;
+        }
         // Background task snapshots arrive via `task_update`: compare against the previous
         // snapshot BEFORE `apply_record` overwrites it, and alert only on a transition from
         // a non-terminal state into done/failed/cancelled (repeated snapshots stay silent).
@@ -3726,6 +4061,16 @@ impl NativeApp {
                 // turn that asked for them is still running).
                 if !self.pending_approval_restore.is_empty() {
                     let restore = std::mem::take(&mut self.pending_approval_restore);
+                    if hydrated && self.state.is_busy() {
+                        for rec in &restore {
+                            self.state.apply_record(rec);
+                        }
+                    }
+                }
+                // Same replay for Computer Use consent prompts that were waiting
+                // while this chat was in the background.
+                if !self.pending_consent_restore.is_empty() {
+                    let restore = std::mem::take(&mut self.pending_consent_restore);
                     if hydrated && self.state.is_busy() {
                         for rec in &restore {
                             self.state.apply_record(rec);
@@ -4390,6 +4735,33 @@ impl NativeApp {
                     }
                 }
             }
+            CliResult::TeamSnapshot(res) => {
+                self.team.loading = false;
+                match res {
+                    Ok(state) => {
+                        self.team.error = None;
+                        self.set_team_snapshot(state);
+                    }
+                    Err(e) => self.team.error = Some(e),
+                }
+            }
+            CliResult::TeamMutation { error, snapshot } => {
+                self.team.loading = false;
+                let snapshot_error = match snapshot {
+                    Ok(state) => {
+                        self.set_team_snapshot(state);
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+                // A tool error (e.g. revision conflict) wins over the snapshot read, but the
+                // board projection is still refreshed so the UI shows the current revision.
+                if error.is_some() || snapshot_error.is_some() {
+                    self.team.error = error.or(snapshot_error);
+                } else {
+                    self.team.error = None;
+                }
+            }
         }
         ctx.request_repaint();
     }
@@ -4486,12 +4858,40 @@ impl NativeApp {
                 CliResult::ContentSearch { seq, query: q, result: res }
             });
         }
-        // 4) past sessions
+        // 4) past sessions (indexed search engine with a linear scan fallback)
         {
             let q = query.clone();
             rpc::spawn_work(&ctx, tx, move || {
-                let hits = tea_workspace::sessions::search_sessions(&root, &q, 30);
-                CliResult::SessionSearch { seq, query: q, result: Ok(json!({"hits": hits})) }
+                let sources: Vec<tea_search::SessionSource> = tea_workspace::sessions::list_session_dirs(&root)
+                    .into_iter()
+                    .map(|s| tea_search::SessionSource { session_id: s.id, events_path: s.events })
+                    .collect();
+                let mut req = tea_search::SearchRequest::new(&q);
+                req.limit = 30; // keep the previous 30-session cap
+                let index_dir = tea_search::default_index_dir(&tea_config::default_config_dir(), &root);
+                let frames = match tea_search::SessionSearch::open(&index_dir) {
+                    Ok(engine) => {
+                        let _ = engine.sync(&sources);
+                        engine.search_blocking(&req, &sources)
+                    }
+                    Err(_) => {
+                        let mut frames = Vec::new();
+                        tea_search::scan_search(&sources, &req, &mut |frame| frames.push(frame)).map(|_| frames)
+                    }
+                };
+                let result = frames
+                    .map(|frames| {
+                        let hits: Vec<Value> = frames
+                            .iter()
+                            .flat_map(|frame| match frame {
+                                tea_search::SearchFrame::SessionHits { hits, .. } => hits.iter().map(session_search_hit_json).collect::<Vec<_>>(),
+                                _ => Vec::new(),
+                            })
+                            .collect();
+                        json!({"hits": hits})
+                    })
+                    .map_err(|e| e.to_string());
+                CliResult::SessionSearch { seq, query: q, result }
             });
         }
     }
@@ -5271,6 +5671,147 @@ impl NativeApp {
         }
     }
 
+    // ------------------------------------------------------------------ shared Team board
+
+    /// Where the Team board view lives: `"activity_bar"` (default) or `"agents_tab"`.
+    pub fn team_view_placement(&self) -> &str {
+        if self.settings.team_view_placement == settings::TEAM_PLACEMENT_AGENTS_TAB {
+            settings::TEAM_PLACEMENT_AGENTS_TAB
+        } else {
+            settings::TEAM_PLACEMENT_ACTIVITY_BAR
+        }
+    }
+
+    /// The Team board is its own activity-rail view (the default placement).
+    pub fn team_in_activity_bar(&self) -> bool {
+        self.team_view_placement() == settings::TEAM_PLACEMENT_ACTIVITY_BAR
+    }
+
+    /// The Team board is a tab inside the Agents view.
+    pub fn team_in_agents_tab(&self) -> bool {
+        self.team_view_placement() == settings::TEAM_PLACEMENT_AGENTS_TAB
+    }
+
+    /// Switch the Team view placement (`"activity_bar"` or `"agents_tab"`), applying it
+    /// immediately and persisting the choice. Moving the view between placements keeps the
+    /// active view coherent:
+    /// - `activity_bar` → `agents_tab` while the Team rail view is active: the Agents view
+    ///   opens with its Team tab selected;
+    /// - `agents_tab` → `activity_bar`: the Agents view returns to its plain agent list
+    ///   (the Team view is available from the activity rail again).
+    pub fn set_team_placement(&mut self, placement: &str) {
+        let next = settings::normalize_team_view_placement(placement);
+        if self.settings.team_view_placement == next {
+            return;
+        }
+        self.settings.team_view_placement = next.clone();
+        if next == settings::TEAM_PLACEMENT_AGENTS_TAB {
+            if self.left_view == LeftView::Team {
+                self.left_view = LeftView::Agents;
+                self.team_tab = true;
+                self.sidebar_open = true;
+            }
+        } else {
+            self.team_tab = false;
+        }
+        let _ = self.settings.save(&self.cfg_dir);
+    }
+
+    /// Switch between the Agents and Team tabs inside the Agents view (agents_tab
+    /// placement). Selecting the Team tab loads the board.
+    pub fn set_team_tab(&mut self, team: bool, ctx: &egui::Context) {
+        if self.team_tab == team {
+            return;
+        }
+        self.team_tab = team;
+        if team {
+            self.refresh_team(ctx);
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Workspace folder the Team board is resolved for.
+    pub fn team_workspace(&self) -> PathBuf {
+        if !self.state.workspace.trim().is_empty() {
+            return PathBuf::from(&self.state.workspace);
+        }
+        if let Some(root) = &self.root_path {
+            return root.clone();
+        }
+        if !self.settings.last_workspace.trim().is_empty() {
+            return PathBuf::from(&self.settings.last_workspace);
+        }
+        std::env::current_dir().unwrap_or_default()
+    }
+
+    /// Directory holding the Team board's `board.jsonl`: the hermetic test override when
+    /// set, else `tea_team::Board::discover` for the current workspace and Tea home
+    /// (honors `TEA_TEAM_DIR` and resolves linked worktrees to their main repository).
+    pub fn team_board_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.team_dir_override {
+            return dir.clone();
+        }
+        tea_team::Board::discover(&self.team_workspace(), &tea_config::default_config_dir()).dir().to_path_buf()
+    }
+
+    /// Apply a board snapshot and drop selections whose task / member vanished.
+    pub fn set_team_snapshot(&mut self, state: tea_team::BoardState) {
+        if let Some(sel) = &self.team.selected_task {
+            if !state.tasks.contains_key(sel) {
+                self.team.selected_task = None;
+            }
+        }
+        if let Some(sel) = &self.team.selected_member {
+            if !state.members.contains_key(sel) {
+                self.team.selected_member = None;
+            }
+        }
+        self.team.loaded = Some(state);
+    }
+
+    /// Reload the Team board snapshot on a worker thread.
+    pub fn refresh_team(&mut self, ctx: &egui::Context) {
+        let dir = self.team_board_dir();
+        self.team.loading = true;
+        self.team.error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let res = (|| -> Result<tea_team::BoardState, String> {
+                let board = tea_team::Board::open(dir).map_err(|e| e.to_string())?;
+                board.snapshot().map_err(|e| e.to_string())
+            })();
+            CliResult::TeamSnapshot(res)
+        });
+    }
+
+    /// Run one Team tool (`team_task_create`, `team_task_update`, `team_task_comment`,
+    /// `team_message_send`, `team_read`, …) as the human user on a worker thread, then
+    /// re-snapshot the board. Tool errors (revision conflicts, validation) land in
+    /// `app.team.error`; the fresh snapshot is still applied so a stale revision can be
+    /// retried with the current one.
+    pub fn team_act(&mut self, ctx: &egui::Context, tool: &str, args: Value) {
+        let dir = self.team_board_dir();
+        let tool = tool.to_string();
+        self.team.loading = true;
+        self.team.error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || {
+            let (error, snapshot) = (|| {
+                let board = match tea_team::Board::open(&dir) {
+                    Ok(b) => b,
+                    Err(e) => return (None, Err(e.to_string())),
+                };
+                let error = if tool.is_empty() { None } else { tea_team::tools::call_tool(&board, tea_team::USER_MEMBER, &tool, &args).err() };
+                let snapshot = board.snapshot().map_err(|e| e.to_string());
+                (error, snapshot)
+            })();
+            CliResult::TeamMutation { error, snapshot }
+        });
+    }
+
     fn check_pending_rpc_shutdown(&mut self) {
         let Some(pending) = self.pending_rpc_start.as_ref() else { return };
         if pending.force_killed || pending.since.elapsed() < std::time::Duration::from_secs(8) {
@@ -5466,6 +6007,58 @@ fn approval_request_record(a: &crate::state::ApprovalRequest) -> Value {
     rec
 }
 
+/// Rebuild the raw `consent_request` response record for a pending Computer Use
+/// consent request so it can be stashed with a detached session and replayed on
+/// re-attach (same shape the RPC server emits).
+fn consent_request_record(c: &crate::state::PendingConsent) -> Value {
+    json!({
+        "type": "response",
+        "command": "consent_request",
+        "success": true,
+        "data": {
+            "request_id": c.request_id,
+            "app_id": c.app_id,
+            "app_name": c.app_name,
+            "exe_path": c.exe_path,
+            "reason": c.reason,
+        }
+    })
+}
+
+/// Load the Computer Use config (`cua_config.json`) from an explicit config dir.
+/// Shared by the settings page and tests so tests never touch the real `~/.tea`.
+pub fn load_cua_config_from(config_dir: &Path) -> tea_config::cua::CuaConfig {
+    tea_config::cua::load_cua_config_in(config_dir)
+}
+
+/// Save the Computer Use config (`cua_config.json`) into an explicit config dir.
+pub fn save_cua_config_to(config_dir: &Path, cfg: &tea_config::cua::CuaConfig) -> Result<(), String> {
+    tea_config::cua::save_cua_config_in(config_dir, cfg)
+}
+
+impl NativeApp {
+    /// Directory holding `cua_config.json`: `tea_config::default_config_dir()`
+    /// unless a test overrode it with `cua_dir_override`.
+    pub fn cua_config_dir(&self) -> PathBuf {
+        self.cua_dir_override.clone().unwrap_or_else(tea_config::default_config_dir)
+    }
+
+    /// Full path of `cua_config.json` for this app instance.
+    pub fn cua_config_path(&self) -> PathBuf {
+        tea_config::cua::cua_config_path_in(&self.cua_config_dir())
+    }
+
+    /// Load the Computer Use config (missing/corrupt files yield the disabled default).
+    pub fn load_cua_config(&self) -> tea_config::cua::CuaConfig {
+        load_cua_config_from(&self.cua_config_dir())
+    }
+
+    /// Persist the Computer Use config atomically.
+    pub fn save_cua_config(&self, cfg: &tea_config::cua::CuaConfig) -> Result<(), String> {
+        save_cua_config_to(&self.cua_config_dir(), cfg)
+    }
+}
+
 pub fn project_list(s: &str) -> Vec<String> {
     s.split('\n').map(|x| x.trim()).filter(|x| !x.is_empty()).map(str::to_string).collect()
 }
@@ -5542,6 +6135,25 @@ fn rank_symbol_hits(hits: &mut [Value], query: &str) {
     });
 }
 
+/// JSON shape of a native session-search hit: a superset of the legacy
+/// `tea_workspace::sessions::SessionHit` keys (`session_id`, `seq`, `kind`,
+/// `snippet`) so the UI keeps working unchanged.
+fn session_search_hit_json(hit: &tea_search::SessionHit) -> Value {
+    json!({
+        "session_id": hit.session_id,
+        "seq": hit.best_seq,
+        "kind": hit.kind,
+        "snippet": hit.snippet,
+        "score": hit.score,
+        "title": hit.title,
+        "updated_at": hit.updated_at,
+        "spans": hit.spans,
+        "snippet_start": hit.snippet_start,
+        "best_seq": hit.best_seq,
+        "match_count": hit.match_count,
+    })
+}
+
 /// Clamp a per-tool-step timeout to the supported `0..=3600` seconds window
 /// (`0` = no limit).
 pub fn clamp_step_timeout_secs(secs: u32) -> u32 {
@@ -5598,11 +6210,24 @@ mod round31_tests {
 
     #[test]
     fn left_view_keys_round_trip_and_legacy_changes_maps_to_source_control() {
-        for v in [LeftView::Skills, LeftView::Plugins, LeftView::Files, LeftView::SourceControl, LeftView::Items, LeftView::Memory, LeftView::Chats] {
+        for v in [
+            LeftView::Skills,
+            LeftView::Plugins,
+            LeftView::Files,
+            LeftView::SourceControl,
+            LeftView::Items,
+            LeftView::Memory,
+            LeftView::Chats,
+            LeftView::Agents,
+            LeftView::Team,
+        ] {
             assert_eq!(LeftView::from_key(v.key()), v);
         }
         assert_eq!(LeftView::Chats.key(), "chats");
         assert_eq!(LeftView::Chats.label_key(), "Chats");
+        assert_eq!(LeftView::Team.key(), "team");
+        assert_eq!(LeftView::from_key(" TEAM "), LeftView::Team);
+        assert_eq!(LeftView::Team.label_key(), "Team");
         assert_eq!(LeftView::SourceControl.key(), "source_control");
         assert_eq!(LeftView::from_key("changes"), LeftView::SourceControl, "round-30 persisted `changes` maps to Source Control");
         assert_eq!(LeftView::from_key(" CHANGES "), LeftView::SourceControl);

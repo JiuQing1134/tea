@@ -330,7 +330,8 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     // floor (the composer still grows past it when the draft needs more room); double-click
     // clears it back to pure auto. Clamped so the timeline always keeps some room.
     let max_h = ((rect.height() * 0.68).max(90.0)).min((rect.height() - 100.0).max(90.0));
-    let auto_h = composer_auto_h(ctx, rect.width(), &app.composer_text, !app.pending_images.is_empty());
+    let quote_h = composer_quote_total_h(ctx, rect.width() - 2.0 * CHAT_PAD_X, app.state.composer_quote.as_deref());
+    let auto_h = composer_auto_h(ctx, rect.width(), &app.composer_text, !app.pending_images.is_empty(), quote_h);
     let auto_h = auto_h.clamp(COMPOSER_MIN_H, max_h.max(COMPOSER_MIN_H));
     let composer_resize_id = egui::Id::new("tea-resize-composer");
     let mut composer_h = match app.settings.composer_h {
@@ -402,10 +403,15 @@ pub fn draw_chat(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 if timeline_state.items.len() >= TIMELINE_VIRTUALIZE_MIN {
                     draw_timeline_virtual(ui, pal_t, timeline_state, &model, textures, &mut link_ctx);
                 } else {
-                    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        draw_timeline(ui, pal_t, timeline_state, &model, textures, &mut link_ctx);
-                    });
+                    egui::ScrollArea::vertical()
+                        .scroll_source(crate::ui::wheel_scroll())
+                        .id_salt("chat-scroll")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            draw_timeline(ui, pal_t, timeline_state, &model, textures, &mut link_ctx);
+                        });
                 }
             });
         }
@@ -467,12 +473,60 @@ const COMPOSER_TEXT_CUSHION: f32 = 4.0; // breathing room below the last text ro
 const COMPOSER_BASE_H: f32 = 134.0; // previous fixed default; auto height never goes below it
 const COMPOSER_MIN_H: f32 = 90.0; // hard lower clamp shared with the drag handler
 
-/// Composer height needed so `text` (wrapped at the composer's input width) and the
-/// pending-image thumbnail strip fit without overlapping the bottom toolbar. `pane_w` is
-/// the chat pane's width (`rect.width()` in `draw_chat`), not the inset composer card width.
-/// The text is laid out with the same font and wrap width the composer TextEdit uses, so
-/// the result tracks what egui actually paints. Never returns less than `COMPOSER_BASE_H`.
-fn composer_auto_h(ctx: &egui::Context, pane_w: f32, text: &str, has_images: bool) -> f32 {
+// ---- composer quote card ("引用") ---------------------------------------------------------
+// A quoted block sits above the input inside the composer card: a surface_2 block with a
+// 3 px primary accent bar, a small "Quote" label with a remove × button and a dimmed
+// preview of the quoted text (whitespace collapsed, ~200 chars, at most 3 lines).
+const QUOTE_PREVIEW_CHARS: usize = 200;
+const QUOTE_FONT_SIZE: f32 = 12.0;
+const QUOTE_PAD_Y: f32 = 5.0;
+const QUOTE_HEADER_H: f32 = 16.0;
+const QUOTE_HEADER_GAP: f32 = 2.0;
+const QUOTE_TEXT_INSET_L: f32 = 11.0;
+const QUOTE_TEXT_INSET_R: f32 = 8.0;
+const QUOTE_LINES_MAX: f32 = 3.0;
+/// Vertical gap between the quote card and the next element (thumbnails or input).
+const QUOTE_GAP: f32 = 6.0;
+/// Width of the quote card's inner text column for a composer card `card_w` px wide
+/// (`card_w` is the composer card itself: pane width minus `2 * CHAT_PAD_X`).
+fn quote_text_w(card_w: f32) -> f32 {
+    (card_w - QUOTE_TEXT_INSET_L - QUOTE_TEXT_INSET_R - 2.0).max(24.0)
+}
+
+/// Single-line preview of a composer quote: whitespace collapsed, capped at
+/// [`QUOTE_PREVIEW_CHARS`] characters with an ellipsis.
+pub(crate) fn quote_preview(quote: &str) -> String {
+    let flat = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(QUOTE_PREVIEW_CHARS).collect();
+    if flat.chars().count() > QUOTE_PREVIEW_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+/// Total vertical space the composer quote card needs above the input (card + gap), or
+/// `0.0` when there is no quote. Mirrors the geometry painted by `draw_composer`.
+fn composer_quote_total_h(ctx: &egui::Context, card_w: f32, quote: Option<&str>) -> f32 {
+    let Some(q) = quote.map(str::trim).filter(|q| !q.is_empty()) else { return 0.0 };
+    let preview = quote_preview(q);
+    let font = FontId::proportional(QUOTE_FONT_SIZE);
+    let (row_h, text_h) = ctx.fonts_mut(|f| {
+        let row_h = f.row_height(&font);
+        let h = if preview.is_empty() { 0.0 } else { f.layout(preview, font.clone(), Color32::PLACEHOLDER, quote_text_w(card_w)).size().y };
+        (row_h, h)
+    });
+    let preview_h = text_h.min(row_h * QUOTE_LINES_MAX).max(row_h);
+    QUOTE_PAD_Y * 2.0 + QUOTE_HEADER_H + QUOTE_HEADER_GAP + preview_h + QUOTE_GAP
+}
+
+/// Composer height needed so `text` (wrapped at the composer's input width), the pending
+/// quote card and the pending-image thumbnail strip fit without overlapping the bottom
+/// toolbar. `pane_w` is the chat pane's width (`rect.width()` in `draw_chat`), not the
+/// inset composer card width; `quote_total_h` is `composer_quote_total_h` (0 without a
+/// quote). The text is laid out with the same font and wrap width the composer TextEdit
+/// uses, so the result tracks what egui actually paints. Never returns less than
+/// `COMPOSER_BASE_H`.
+fn composer_auto_h(ctx: &egui::Context, pane_w: f32, text: &str, has_images: bool, quote_total_h: f32) -> f32 {
     let font_id = FontId::proportional(COMPOSER_FONT_SIZE);
     // Card width = pane_w - 2 * CHAT_PAD_X, input width = card width - 28 (14 px inner
     // shrink each side), and the TextEdit wraps at input width - its 4+4 px horizontal
@@ -486,7 +540,7 @@ fn composer_auto_h(ctx: &egui::Context, pane_w: f32, text: &str, has_images: boo
     // Mirrors TextEdit's `galley.size().y.max(desired_rows * row_height)`.
     let text_h = galley_h.max(row_h * COMPOSER_MIN_ROWS);
     let thumbs_h = if has_images { COMPOSER_THUMBS_H + COMPOSER_THUMBS_GAP } else { 0.0 };
-    let content_h = COMPOSER_CHROME_H + thumbs_h + text_h + COMPOSER_TEXT_CUSHION;
+    let content_h = COMPOSER_CHROME_H + quote_total_h + thumbs_h + text_h + COMPOSER_TEXT_CUSHION;
     content_h.max(COMPOSER_BASE_H)
 }
 
@@ -1099,63 +1153,69 @@ fn draw_timeline_virtual(
     let ctx = ui.ctx().clone();
     let lang = crate::i18n::lang().code();
     let model = if !st.model_name.is_empty() { st.model_name.as_str() } else { fallback_model };
-    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("chat-scroll").auto_shrink([false, false]).stick_to_bottom(true).show_viewport(ui, |ui, viewport| {
-        let width = ui.available_width();
-        let content_left = ui.max_rect().left();
-        let content_top = ui.max_rect().top();
-        ui.set_width(width);
-        let pass = ctx
-            .data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).prepare(&st.items, st.plan.as_ref(), width, lang, model, viewport));
-        match pass {
-            TimelinePass::Measure => {
-                let mut entries: Vec<TimelineEntry> = Vec::with_capacity(st.items.len());
-                let mut plan_h = 0.0f32;
-                let mut y = 0.0f32;
-                if let Some(plan) = st.plan.as_ref() {
-                    plan_h = draw_plan_at(ui, pal, plan, content_left, content_top, width);
-                    y = plan_h;
+    egui::ScrollArea::vertical()
+        .scroll_source(crate::ui::wheel_scroll())
+        .id_salt("chat-scroll")
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show_viewport(ui, |ui, viewport| {
+            let width = ui.available_width();
+            let content_left = ui.max_rect().left();
+            let content_top = ui.max_rect().top();
+            ui.set_width(width);
+            let pass = ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).prepare(&st.items, st.plan.as_ref(), width, lang, model, viewport)
+            });
+            match pass {
+                TimelinePass::Measure => {
+                    let mut entries: Vec<TimelineEntry> = Vec::with_capacity(st.items.len());
+                    let mut plan_h = 0.0f32;
+                    let mut y = 0.0f32;
+                    if let Some(plan) = st.plan.as_ref() {
+                        plan_h = draw_plan_at(ui, pal, plan, content_left, content_top, width);
+                        y = plan_h;
+                    }
+                    for item in &st.items {
+                        let height = draw_item_at(ui, pal, item, st, fallback_model, textures, links, content_left, content_top + y, width, 0.0);
+                        entries.push(TimelineEntry { sig: item_sig(item), height, measured: true });
+                        y += height;
+                    }
+                    let tail_h = draw_tail_at(ui, pal, st, links, content_left, content_top + y, width);
+                    ui.expand_to_include_y(content_top + y + tail_h);
+                    ctx.data_mut(|d| {
+                        d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).commit_measured(entries, plan_h, width, lang, model);
+                    });
                 }
-                for item in &st.items {
-                    let height = draw_item_at(ui, pal, item, st, fallback_model, textures, links, content_left, content_top + y, width, 0.0);
-                    entries.push(TimelineEntry { sig: item_sig(item), height, measured: true });
-                    y += height;
+                TimelinePass::Windowed(plan) => {
+                    // Reserve the full content height up front (cursor is still at the content
+                    // origin) so the scroll bar and stick-to-bottom see the whole timeline.
+                    ui.set_height(plan.plan_height + plan.items_total);
+                    let mut plan_h = plan.plan_height;
+                    let plan_to_draw = if plan.draw_plan { st.plan.as_ref() } else { None };
+                    if let Some(active_plan) = plan_to_draw {
+                        plan_h = draw_plan_at(ui, pal, active_plan, content_left, content_top, width);
+                        ctx.data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).record_plan(plan_h));
+                    }
+                    let mut updates: Vec<(usize, f32)> = Vec::with_capacity(plan.heights.len());
+                    // Lay out the visible run contiguously from the heights measured this frame:
+                    // an item that grew/shrank (expanded reasoning, streamed preview) pushes the
+                    // items below it instead of overlapping them for a frame.
+                    let mut y = plan_h + plan.start_y;
+                    let mut items_total = plan.items_total;
+                    for (offset, (&cached, item)) in plan.heights.iter().zip(&st.items[plan.start..plan.end]).enumerate() {
+                        let index = plan.start + offset;
+                        let actual = draw_item_at(ui, pal, item, st, fallback_model, textures, links, content_left, content_top + y, width, cached);
+                        items_total += actual - cached;
+                        y += actual;
+                        updates.push((index, actual));
+                    }
+                    let items_total = items_total.max(0.0);
+                    let tail_h = draw_tail_at(ui, pal, st, links, content_left, content_top + plan_h + items_total, width);
+                    ui.expand_to_include_y(content_top + plan_h + items_total + tail_h);
+                    ctx.data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).record_visible(&updates));
                 }
-                let tail_h = draw_tail_at(ui, pal, st, links, content_left, content_top + y, width);
-                ui.expand_to_include_y(content_top + y + tail_h);
-                ctx.data_mut(|d| {
-                    d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).commit_measured(entries, plan_h, width, lang, model);
-                });
             }
-            TimelinePass::Windowed(plan) => {
-                // Reserve the full content height up front (cursor is still at the content
-                // origin) so the scroll bar and stick-to-bottom see the whole timeline.
-                ui.set_height(plan.plan_height + plan.items_total);
-                let mut plan_h = plan.plan_height;
-                let plan_to_draw = if plan.draw_plan { st.plan.as_ref() } else { None };
-                if let Some(active_plan) = plan_to_draw {
-                    plan_h = draw_plan_at(ui, pal, active_plan, content_left, content_top, width);
-                    ctx.data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).record_plan(plan_h));
-                }
-                let mut updates: Vec<(usize, f32)> = Vec::with_capacity(plan.heights.len());
-                // Lay out the visible run contiguously from the heights measured this frame:
-                // an item that grew/shrank (expanded reasoning, streamed preview) pushes the
-                // items below it instead of overlapping them for a frame.
-                let mut y = plan_h + plan.start_y;
-                let mut items_total = plan.items_total;
-                for (offset, (&cached, item)) in plan.heights.iter().zip(&st.items[plan.start..plan.end]).enumerate() {
-                    let index = plan.start + offset;
-                    let actual = draw_item_at(ui, pal, item, st, fallback_model, textures, links, content_left, content_top + y, width, cached);
-                    items_total += actual - cached;
-                    y += actual;
-                    updates.push((index, actual));
-                }
-                let items_total = items_total.max(0.0);
-                let tail_h = draw_tail_at(ui, pal, st, links, content_left, content_top + plan_h + items_total, width);
-                ui.expand_to_include_y(content_top + plan_h + items_total + tail_h);
-                ctx.data_mut(|d| d.get_temp_mut_or_default::<TimelineLayout>(timeline_layout_id()).record_visible(&updates));
-            }
-        }
-    });
+        });
 }
 
 fn draw_plan(ui: &mut Ui, pal: &Palette, plan: &Plan) {
@@ -2193,6 +2253,8 @@ fn summarize_args(args: &Value) -> String {
 // ------------------------------------------------------------------ composer
 
 fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+    app.composer_quote_rect = None;
+    app.composer_quote_remove_rect = None;
     if rect.width() < 120.0 || rect.height() < 70.0 {
         return;
     }
@@ -2204,12 +2266,55 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     let inner = rect.shrink2(vec2(14.0, 10.0));
     let bottom_h = 30.0;
     let input_bottom = (inner.bottom() - bottom_h - 4.0).max(inner.top() + 10.0);
+    // Pending quote card ("引用") sits at the top, above the image thumbnails and the input.
+    let quote = app.state.composer_quote.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(str::to_string);
+    let quote_total_h = composer_quote_total_h(ctx, rect.width(), quote.as_deref());
+    let quote_rect =
+        (quote_total_h > 0.0).then(|| Rect::from_min_max(inner.min, pos2(inner.right(), (inner.top() + quote_total_h - QUOTE_GAP).min(input_bottom))));
+    let after_quote = if quote_total_h > 0.0 { (inner.top() + quote_total_h).min(input_bottom) } else { inner.top() };
     // Pending image thumbnails sit above the text input inside the composer card.
     let thumbs_h = if app.pending_images.is_empty() { 0.0 } else { 54.0 };
-    let thumbs_rect = Rect::from_min_max(inner.min, pos2(inner.right(), (inner.top() + thumbs_h).min(input_bottom)));
-    let input_top = if thumbs_h > 0.0 { (inner.top() + thumbs_h + 4.0).min(input_bottom) } else { inner.top() };
+    let thumbs_rect = Rect::from_min_max(pos2(inner.left(), after_quote), pos2(inner.right(), (after_quote + thumbs_h).min(input_bottom)));
+    let input_top = if thumbs_h > 0.0 { (after_quote + thumbs_h + 4.0).min(input_bottom) } else { after_quote };
     let input_rect = Rect::from_min_max(pos2(inner.left(), input_top), pos2(inner.right(), input_bottom));
     let bar_top = (inner.bottom() - bottom_h).max(input_rect.bottom() + 2.0);
+
+    // Quoted block card: accent bar, "Quote" label, dimmed preview (flattened and clipped to
+    // at most three lines) and a remove × button. It never takes keyboard focus away from typing.
+    if let (Some(q), Some(qr)) = (quote.as_deref(), quote_rect) {
+        let accent = Rect::from_min_max(pos2(qr.left(), qr.top() + 5.0), pos2(qr.left() + 3.0, qr.bottom() - 5.0));
+        bg.rect_filled(qr, CornerRadius::same(8), pal.surface_2);
+        bg.rect_filled(accent, CornerRadius::same(2), pal.primary);
+        bg.text(
+            pos2(qr.left() + QUOTE_TEXT_INSET_L, qr.top() + QUOTE_PAD_Y + QUOTE_HEADER_H * 0.5),
+            Align2::LEFT_CENTER,
+            t("Quote"),
+            FontId::proportional(10.5),
+            pal.primary_ink,
+        );
+        let preview = quote_preview(q);
+        let font = FontId::proportional(QUOTE_FONT_SIZE);
+        let galley = ui.painter().layout(preview, font, pal.text_2, quote_text_w(qr.width()));
+        let text_pos = pos2(qr.left() + QUOTE_TEXT_INSET_L, qr.top() + QUOTE_PAD_Y + QUOTE_HEADER_H + QUOTE_HEADER_GAP);
+        let clip = Rect::from_min_max(pos2(qr.left() + QUOTE_TEXT_INSET_L - 2.0, text_pos.y - 1.0), pos2(qr.right() - QUOTE_TEXT_INSET_R, qr.bottom() - 2.0));
+        bg.with_clip_rect(clip).galley(text_pos, galley, pal.text_2);
+        let xr = Rect::from_min_size(pos2(qr.right() - 24.0, qr.top() + 3.0), vec2(20.0, 20.0));
+        let xresp = ui.interact(xr, ui.id().with("composer-quote-remove"), Sense::click());
+        let hot = xresp.hovered() || xresp.is_pointer_button_down_on();
+        if hot {
+            bg.rect_filled(xr, CornerRadius::same(6), pal.surface_3);
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        icons::draw(&bg, Rect::from_center_size(xr.center(), vec2(9.0, 9.0)), Icon::Close, if hot { pal.text } else { pal.muted });
+        let xresp = xresp.on_hover_text(t("Remove quote"));
+        app.composer_quote_rect = Some(qr);
+        app.composer_quote_remove_rect = Some(xr);
+        if xresp.clicked() {
+            app.state.composer_quote = None;
+            app.composer_focus = true;
+            app.composer_cursor_end = true;
+        }
+    }
 
     // Input box. A stable id lets ↑/↓ recall sent prompts before the TextEdit sees the keys
     // (and lets us move the caret to the end of a recalled prompt).
@@ -2676,8 +2781,8 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             }
         }
         // Send button stays available while a turn is running so a new message can be
-        // queued with the mouse (Enter queues it too).
-        let has_text = !app.composer_text.trim().is_empty();
+        // queued with the mouse (Enter queues it too). A pending quote can be sent on its own.
+        let has_text = !app.composer_text.trim().is_empty() || app.state.composer_quote.as_deref().is_some_and(|q| !q.trim().is_empty());
         let states = if has_text {
             btn_state_colors(pal, Btn::Primary)
         } else {

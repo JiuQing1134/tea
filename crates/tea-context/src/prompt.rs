@@ -31,6 +31,10 @@ pub struct PromptInputs {
     pub cwd: Option<String>,
     /// L3: ISO date, e.g. `2026-12-25`.
     pub date: Option<String>,
+    /// L3: caller-formatted volatile text appended after the date section
+    /// (e.g. the Team inbox section). Kept in the volatile tail so it never
+    /// invalidates the cached prefix above.
+    pub extra_volatile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +94,14 @@ pub fn build_segments(inputs: &PromptInputs) -> PromptSegments {
     if let Some(date) = &inputs.date {
         l3_parts.push(format!("date: {date}"));
     }
-    let l3_volatile = l3_parts.join("\n");
+    let mut l3_volatile = l3_parts.join("\n");
+    if let Some(extra) = &inputs.extra_volatile {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            l3_volatile.push_str("\n\n");
+            l3_volatile.push_str(extra);
+        }
+    }
 
     PromptSegments { l0_system, l1_project, l2_skills, l3_volatile }
 }
@@ -895,6 +906,7 @@ mod tests {
             skills: vec![("zeta".into(), "last".into()), ("alpha".into(), "first".into())],
             cwd: Some("/work".into()),
             date: Some("2026-12-25".into()),
+            extra_volatile: None,
         };
         let s1 = build_segments(&inputs);
         // Volatile change must not disturb L0–L2 bytes.
@@ -918,8 +930,38 @@ mod tests {
                 skills: vec![("zeta".into(), "last".into()), ("alpha".into(), "first".into())],
                 cwd: Some("/work".into()),
                 date: Some("2026-12-25".into()),
+                extra_volatile: None,
             }))
         );
+    }
+
+    #[test]
+    fn extra_volatile_is_appended_to_the_l3_tail_only() {
+        let base = PromptInputs {
+            base: "BASE".into(),
+            project_rules: vec![("AGENTS.md".into(), "RULE".into())],
+            memory: vec![],
+            skills: vec![("alpha".into(), "first".into())],
+            cwd: Some("/work".into()),
+            date: Some("2026-12-25".into()),
+            extra_volatile: None,
+        };
+        let inbox = "## Team inbox (unread messages from other agents)\n- [seq 3] from codex:other: please check src/lib.rs";
+        let with_inbox = PromptInputs { extra_volatile: Some(inbox.to_string()), ..base.clone() };
+        let plain = build_segments(&base);
+        let with = build_segments(&with_inbox);
+        // Extra volatile content never disturbs the cache-stable segments.
+        assert_eq!(plain.l0_system, with.l0_system);
+        assert_eq!(plain.l1_project, with.l1_project);
+        assert_eq!(plain.l2_skills, with.l2_skills);
+        assert!(with.l3_volatile.contains("date: 2026-12-25"));
+        assert!(with.l3_volatile.contains("Team inbox"));
+        assert!(with.l3_volatile.find("date: 2026-12-25").unwrap() < with.l3_volatile.find("Team inbox").unwrap());
+        let sys = assemble_system(&with_inbox);
+        assert!(sys.ends_with("please check src/lib.rs"), "{sys}");
+        // Empty/blank extras add nothing.
+        let blank = PromptInputs { extra_volatile: Some("  \n ".into()), ..base.clone() };
+        assert_eq!(build_segments(&blank).l3_volatile, plain.l3_volatile);
     }
 
     #[test]
@@ -931,6 +973,7 @@ mod tests {
             skills: vec![],
             cwd: None,
             date: None,
+            extra_volatile: None,
         };
         let seg = build_segments(&inputs);
         assert!(seg.l1_project.contains("# Memory"));

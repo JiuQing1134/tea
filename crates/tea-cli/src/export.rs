@@ -551,8 +551,36 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
 
     let meta_html: String = meta.iter().map(|(k, v)| format!("<div><dt>{}</dt><dd>{}</dd></div>", esc(k), v)).collect::<Vec<_>>().join("");
 
+    let mut deliverables_html = String::new();
+    let presented: Vec<&Event> = events.iter().filter(|e| e.kind == "deliverable/presented").collect();
+    if !presented.is_empty() {
+        let mut inner = String::new();
+        for e in presented {
+            let kind = s(&e.data, "kind");
+            let summary = s(&e.data, "summary");
+            inner.push_str("<div class=\"deliverable\">\n<ul>\n");
+            if let Some(paths) = e.data.get("paths").and_then(|v| v.as_array()) {
+                for p in paths {
+                    let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let title = p.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let bytes = p.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    inner.push_str(&format!("<li><code>{}</code> — {} ({} bytes)</li>\n", esc(path), esc(title), bytes));
+                }
+            }
+            inner.push_str("</ul>\n");
+            if !summary.is_empty() {
+                inner.push_str(&format!("<p class=\"md\">{}</p>\n", render_markdown(summary)));
+            }
+            if !kind.is_empty() {
+                inner.push_str(&format!("<p class=\"tag\">{}</p>\n", esc(kind)));
+            }
+            inner.push_str("</div>\n");
+        }
+        deliverables_html = format!("<section class=\"deliverables\">\n<h2>Deliverables</h2>\n{inner}</section>\n");
+    }
+
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"generator\" content=\"Tea session export\">\n<title>{title} · Tea session</title>\n<style>{CSS}</style>\n</head>\n<body>\n<main class=\"page\">\n<header class=\"head\">\n<div class=\"brand\"><span class=\"dot\"></span>Tea session export</div>\n<h1>{title}</h1>\n<dl class=\"meta\">{meta_html}</dl>\n</header>\n<section class=\"timeline\">\n{body}</section>\n<footer class=\"foot\">Static, self-contained export · {} event(s) · no scripts, no external requests.</footer>\n</main>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"generator\" content=\"Tea session export\">\n<title>{title} · Tea session</title>\n<style>{CSS}</style>\n</head>\n<body>\n<main class=\"page\">\n<header class=\"head\">\n<div class=\"brand\"><span class=\"dot\"></span>Tea session export</div>\n<h1>{title}</h1>\n<dl class=\"meta\">{meta_html}</dl>\n</header>\n<section class=\"timeline\">\n{body}</section>\n{deliverables_html}<footer class=\"foot\">Static, self-contained export · {} event(s) · no scripts, no external requests.</footer>\n</main>\n</body>\n</html>\n",
         events.len(),
         title = esc(&title),
     )
@@ -659,6 +687,10 @@ details.reasoning{border-left:2px solid var(--line);padding-left:10px}
 .turn-end .ts{margin-left:0}
 .foot{margin-top:26px;font-size:12px;color:var(--muted);text-align:center}
 @media print{body{background:#fff}.ev,.meta{break-inside:avoid;box-shadow:none}details{display:block}details>summary{display:none}details>*{display:block}}
+.deliverables{margin-top:24px;padding:16px 20px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}
+.deliverables h2{margin:0 0 8px;font-size:15px}
+.deliverables ul{margin:0;padding-left:20px}
+.deliverables .tag{display:inline-block;margin:6px 0 0;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
 @media (max-width:640px){.page{padding:16px 12px 40px}.head h1{font-size:19px}.meta{gap:8px 14px}}
 "#;
 
@@ -785,6 +817,33 @@ mod tests {
         assert_eq!(safe_export_name("..", "x"), "x");
         assert_eq!(safe_export_name("", ""), "session");
         assert_eq!(safe_export_name("", "some/path.events.jsonl"), "some_path.events.jsonl");
+    }
+
+    #[test]
+    fn export_renders_presented_deliverables_section() {
+        let events = vec![
+            ev(1, "session/created", json!({"model": "mock"})),
+            ev(
+                2,
+                "deliverable/presented",
+                json!({
+                    "id": "dlv_c1",
+                    "paths": [{"path": "report.md", "title": "report.md", "bytes": 1234}, {"path": "out/chart.png", "title": "chart.png", "bytes": 5678}],
+                    "summary": "final <report>",
+                    "kind": "report"
+                }),
+            ),
+            ev(3, "turn/ended", json!({"outcome": "finished"})),
+        ];
+        let html = render_session_html("ses_dlv", &events);
+        assert!(html.contains("class=\"deliverables\""), "deliverables section expected");
+        assert!(html.contains("<h2>Deliverables</h2>"));
+        assert!(html.contains("<code>report.md</code> — report.md (1234 bytes)"), "{html}");
+        assert!(html.contains("<code>out/chart.png</code> — chart.png (5678 bytes)"));
+        assert!(html.contains("final &lt;report&gt;"), "summary escaped");
+        // No deliverables → no section.
+        let plain = render_session_html("ses_plain", &[ev(1, "turn/ended", json!({"outcome": "finished"}))]);
+        assert!(!plain.contains("class=\"deliverables\""));
     }
 
     #[test]

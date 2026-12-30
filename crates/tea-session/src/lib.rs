@@ -4,6 +4,8 @@
 //! back into the exact message sequence the model would have seen, so a
 //! session can be resumed or forked without storing a second copy of history.
 
+pub mod format;
+
 use std::collections::HashMap;
 use tea_protocol::{Block, Event, Message, Role, ToolResult, Usage};
 
@@ -99,6 +101,9 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
     let mut pending: Vec<Block> = Vec::new();
     let mut call_names: HashMap<String, String> = HashMap::new();
+    // `cua/screenshot` side-channel events recorded before their `tool/result`
+    // (call_id -> absolute PNG paths); consumed when the result is projected.
+    let mut screenshot_paths: HashMap<String, Vec<String>> = HashMap::new();
 
     for e in events {
         match e.kind.as_str() {
@@ -140,13 +145,28 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                     call_names.insert(id.to_string(), name.to_string());
                 }
             }
+            "cua/screenshot" => {
+                // Computer Use screenshot side-channel: remember the PNG path
+                // for the matching call so its ToolResult carries image content.
+                if let (Some(id), Some(path)) = (e.data.get("call_id").and_then(|v| v.as_str()), e.data.get("path").and_then(|v| v.as_str())) {
+                    screenshot_paths.entry(id.to_string()).or_default().push(path.to_string());
+                }
+            }
             "tool/result" => {
                 let Ok(tr) = serde_json::from_value::<ToolResult>(e.data.clone()) else {
                     continue;
                 };
                 let name = call_names.get(&tr.call_id).map(String::as_str).unwrap_or("tool");
                 let text = tr.content_text(name);
-                pending.push(Block::ToolResult { call_id: tr.call_id.clone(), content: vec![Block::text(text)], is_error: tr.status.is_error() });
+                let mut content = vec![Block::text(text)];
+                // Attach screenshots taken during this call (missing/unreadable
+                // files are skipped so resumed history stays valid).
+                for path in screenshot_paths.remove(&tr.call_id).unwrap_or_default() {
+                    if let Ok(image) = Block::image_from_file(std::path::Path::new(&path)) {
+                        content.push(image);
+                    }
+                }
+                pending.push(Block::ToolResult { call_id: tr.call_id.clone(), content, is_error: tr.status.is_error() });
             }
             "turn/ended" => flush_pending(&mut messages, &mut pending),
             // Manual or automatic compaction committed a compacted history
@@ -156,6 +176,7 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                 if let Some(parsed) = e.data.get("messages").and_then(|v| serde_json::from_value::<Vec<Message>>(v.clone()).ok()) {
                     messages = parsed.into_iter().filter(|m| m.role != Role::System).collect();
                     call_names.clear();
+                    screenshot_paths.clear();
                 }
             }
             _ => {}
@@ -447,6 +468,69 @@ mod tests {
             other => panic!("unexpected blocks {other:?}"),
         }
         assert_eq!(msgs[3].text(), "next");
+    }
+
+    /// Minimal valid 1x1 RGBA PNG.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08,
+        0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+        0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn derive_messages_attaches_cua_screenshots_to_tool_results() {
+        let dir = std::env::temp_dir().join(format!("tea_session_cua_shot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, TINY_PNG).unwrap();
+
+        let mut log = EventLog::new("ses_shot");
+        log.emit("message/user", serde_json::json!({"content": "take a screenshot"}));
+        log.emit(
+            "message/assistant",
+            serde_json::json!({
+                "blocks": [{"type": "tool_call", "id": "c1", "name": "computer", "arguments": {"action": "screenshot", "window_id": "w1"}}],
+                "usage": {"input_tokens": 10, "output_tokens": 2}
+            }),
+        );
+        log.emit("tool/call", serde_json::json!({"call_id": "c1", "name": "computer", "args": {"action": "screenshot", "window_id": "w1"}}));
+        log.emit("cua/screenshot", serde_json::json!({"call_id": "c1", "path": png.to_string_lossy(), "width": 1, "height": 1, "window_id": "w1"}));
+        log.emit("tool/result", serde_json::to_value(ToolResult::ok("c1", "screenshot w1 saved (1x1 px)")).unwrap());
+        log.emit("turn/ended", serde_json::json!({"outcome": "finished"}));
+
+        let msgs = derive_messages(log.events());
+        let results = &msgs[2].content;
+        match &results[0] {
+            Block::ToolResult { call_id, content, is_error } => {
+                assert_eq!(call_id, "c1");
+                assert!(!*is_error);
+                assert!(content[0].as_text().unwrap().contains("screenshot w1 saved"), "{content:?}");
+                assert!(
+                    content.iter().any(|b| matches!(b, Block::Image { media_type, data } if media_type == "image/png" && !data.is_empty())),
+                    "screenshot image appended to the tool result: {content:?}"
+                );
+            }
+            other => panic!("unexpected block {other:?}"),
+        }
+
+        // A missing PNG path is skipped without panicking; the text block stays.
+        log.emit("message/assistant", serde_json::json!({"blocks": [{"type": "tool_call", "id": "c2", "name": "computer", "arguments": {}}]}));
+        log.emit("tool/call", serde_json::json!({"call_id": "c2", "name": "computer", "args": {}}));
+        log.emit("cua/screenshot", serde_json::json!({"call_id": "c2", "path": dir.join("missing.png").to_string_lossy(), "width": 1, "height": 1}));
+        log.emit("tool/result", serde_json::to_value(ToolResult::ok("c2", "screenshot saved")).unwrap());
+        let msgs = derive_messages(log.events());
+        let c2 = msgs
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                Block::ToolResult { call_id, content, .. } if call_id == "c2" => Some(content),
+                _ => None,
+            })
+            .expect("c2 result projected");
+        assert_eq!(c2.len(), 1, "missing screenshot file is skipped: {c2:?}");
+        assert!(c2[0].as_text().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

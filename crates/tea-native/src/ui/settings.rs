@@ -21,6 +21,7 @@ fn page_title(p: SettingsPage) -> &'static str {
         SettingsPage::Skills => "Skills",
         SettingsPage::Plugins => "Plugins",
         SettingsPage::Mcp => "MCP services",
+        SettingsPage::ComputerUse => "Computer Use",
         SettingsPage::AgentSession => "Agent & session",
         SettingsPage::Trust => "Workspace trust",
         SettingsPage::Host => "Usage & runtime",
@@ -38,6 +39,7 @@ fn page_sub(p: SettingsPage) -> &'static str {
         SettingsPage::Skills => "Installed skills and the bundled catalog — install, remove or inspect",
         SettingsPage::Plugins => "Installed plugins and the bundled catalog — install, enable, disable or inspect",
         SettingsPage::Mcp => "Installed MCP servers, plugin-provided MCP and marketplaces for Claude / Codex / DeepSeek",
+        SettingsPage::ComputerUse => "Observe and control local apps with per-application consent",
         SettingsPage::AgentSession => "Agent permissions, reasoning, planning, verification and step budget for new and current sessions",
         SettingsPage::Trust => "Workspace trust, session safety and persisted approvals",
         SettingsPage::Host => "Provider balance and usage, sidecar host and the current session",
@@ -381,37 +383,43 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
         // Solid (space-allocating) scrollbar: the floating default overlays the content and
         // collided with right-aligned controls such as the Repositories button.
         crate::ui::solid_scroll_style(ui);
-        ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("settings-scroll", page_title(page))).max_height(h).auto_shrink([false, false]).show(ui, |ui| match page {
-            SettingsPage::Appearance => appearance(app, ui, ctx),
-            SettingsPage::Providers => providers(app, ui, ctx),
-            SettingsPage::Prompts => prompts(app, ui, ctx),
-            SettingsPage::Skills => {
-                if !app.skills.loaded && !app.skills.loading {
-                    app.load_skills(ctx);
+        ScrollArea::vertical()
+            .scroll_source(crate::ui::wheel_scroll())
+            .id_salt(("settings-scroll", page_title(page)))
+            .max_height(h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| match page {
+                SettingsPage::Appearance => appearance(app, ui, ctx),
+                SettingsPage::Providers => providers(app, ui, ctx),
+                SettingsPage::Prompts => prompts(app, ui, ctx),
+                SettingsPage::Skills => {
+                    if !app.skills.loaded && !app.skills.loading {
+                        app.load_skills(ctx);
+                    }
+                    repositories_entry(app, ui, ctx, "skills");
+                    crate::ui::sidebar::draw_skills_embedded(app, ui, ctx);
                 }
-                repositories_entry(app, ui, ctx, "skills");
-                crate::ui::sidebar::draw_skills_embedded(app, ui, ctx);
-            }
-            SettingsPage::Plugins => {
-                if !app.plugins.loaded && !app.plugins.loading {
-                    app.load_plugins(ctx);
+                SettingsPage::Plugins => {
+                    if !app.plugins.loaded && !app.plugins.loading {
+                        app.load_plugins(ctx);
+                    }
+                    repositories_entry(app, ui, ctx, "plugins");
+                    crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
                 }
-                repositories_entry(app, ui, ctx, "plugins");
-                crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
-            }
-            SettingsPage::Mcp => {
-                if !app.mcp.installed_loaded || app.mcp.installed_workspace != app.root_path {
-                    app.reload_mcp_installed();
+                SettingsPage::Mcp => {
+                    if !app.mcp.installed_loaded || app.mcp.installed_workspace != app.root_path {
+                        app.reload_mcp_installed();
+                    }
+                    crate::ui::mcp::draw_page(app, ui, ctx);
                 }
-                crate::ui::mcp::draw_page(app, ui, ctx);
-            }
-            SettingsPage::AgentSession => session_defaults(app, ui),
-            SettingsPage::Trust => trust(app, ui),
-            SettingsPage::Host => usage_runtime(app, ui, ctx),
-            SettingsPage::Agents => crate::ui::catalog::agents_page(app, ui, ctx),
-            SettingsPage::About => about_page(app, ui, ctx),
-            SettingsPage::Home => appearance(app, ui, ctx),
-        });
+                SettingsPage::ComputerUse => crate::ui::computer_use::draw_computer_use_page(app, ui, ctx),
+                SettingsPage::AgentSession => session_defaults(app, ui),
+                SettingsPage::Trust => trust(app, ui),
+                SettingsPage::Host => usage_runtime(app, ui, ctx),
+                SettingsPage::Agents => crate::ui::catalog::agents_page(app, ui, ctx),
+                SettingsPage::About => about_page(app, ui, ctx),
+                SettingsPage::Home => appearance(app, ui, ctx),
+            });
     });
 }
 
@@ -476,6 +484,7 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
                     (SettingsPage::Skills, Icon::Skills, "Skills"),
                     (SettingsPage::Plugins, Icon::Plugins, "Plugins"),
                     (SettingsPage::Mcp, Icon::Code, "MCP services"),
+                    (SettingsPage::ComputerUse, Icon::Sliders, "Computer Use"),
                     (SettingsPage::Agents, Icon::Agents, "Agents"),
                 ],
             ),
@@ -483,92 +492,97 @@ fn draw_nav(app: &mut NativeApp, ui: &mut Ui, page: SettingsPage, ctx: &egui::Co
             ("Tea", &[(SettingsPage::About, Icon::Info, "About Tea")]),
         ];
         let avail_h = ui.available_height().max(40.0);
-        egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("settings-nav-scroll").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
-            // Compact preferences-sidebar rhythm: explicit spacing only (no 8 px automatic gaps
-            // between rows), so all four groups fit without scrolling in the fixed window.
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (group_index, (group_key, items)) in groups.iter().enumerate() {
-                if group_index > 0 {
-                    ui.add_space(10.0);
-                } else {
-                    ui.add_space(2.0);
-                }
-                let group_label = if *group_key == "Tea" { "Tea".to_string() } else { t(group_key) };
-                let (head_rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-                ui.painter().text(
-                    pos2(head_rect.left() + 12.0, head_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    crate::ui::truncate_width(ui.painter(), &group_label, FontId::proportional(11.0), (w - 20.0).max(20.0)),
-                    FontId::proportional(11.0),
-                    pal.muted,
-                );
-                ui.add_space(2.0);
-                for &(p, icon, label) in *items {
-                    let active = page == p;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-                    app.settings_nav_rects.push((p, rect));
-                    crate::ui::accessible_button(&resp, t(label));
-                    let pressed = resp.is_pointer_button_down_on();
-                    let hovered = resp.hovered();
-                    let fill = if pressed && !active {
-                        pal.primary_soft_2
-                    } else if active {
-                        pal.selected
-                    } else if hovered {
-                        pal.surface_3
+        egui::ScrollArea::vertical()
+            .scroll_source(crate::ui::wheel_scroll())
+            .id_salt("settings-nav-scroll")
+            .max_height(avail_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Compact preferences-sidebar rhythm: explicit spacing only (no 8 px automatic gaps
+                // between rows), so all four groups fit without scrolling in the fixed window.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (group_index, (group_key, items)) in groups.iter().enumerate() {
+                    if group_index > 0 {
+                        ui.add_space(10.0);
                     } else {
-                        Color32::TRANSPARENT
-                    };
-                    if fill != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
+                        ui.add_space(2.0);
                     }
-                    if hovered || pressed {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let fg = if active {
-                        pal.primary_ink
-                    } else if hovered || pressed {
-                        pal.text
-                    } else {
-                        pal.text_2
-                    };
-                    icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)), icon, fg);
+                    let group_label = if *group_key == "Tea" { "Tea".to_string() } else { t(group_key) };
+                    let (head_rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
                     ui.painter().text(
-                        pos2(rect.left() + 36.0, rect.center().y),
+                        pos2(head_rect.left() + 12.0, head_rect.center().y),
                         Align2::LEFT_CENTER,
-                        crate::ui::truncate_width(ui.painter(), &t(label), FontId::proportional(13.0), (rect.width() - 36.0 - 8.0).max(20.0)),
-                        FontId::proportional(13.0),
-                        if active { pal.primary_ink } else { pal.text },
+                        crate::ui::truncate_width(ui.painter(), &group_label, FontId::proportional(11.0), (w - 20.0).max(20.0)),
+                        FontId::proportional(11.0),
+                        pal.muted,
                     );
-                    if resp.clicked() && !active {
-                        app.settings_page = p;
-                        match p {
-                            SettingsPage::Providers => {
-                                app.refresh_profiles();
-                                app.profile_draft = None;
-                            }
-                            SettingsPage::Skills => {
-                                if !app.skills.loaded {
-                                    app.load_skills(ctx);
-                                }
-                            }
-                            SettingsPage::Plugins => {
-                                if !app.plugins.loaded {
-                                    app.load_plugins(ctx);
-                                }
-                            }
-                            SettingsPage::Mcp => app.open_mcp_page(ctx),
-                            SettingsPage::Trust => {
-                                app.refresh_trust();
-                                app.refresh_persisted_approvals();
-                            }
-                            _ => {}
-                        }
-                    }
                     ui.add_space(2.0);
+                    for &(p, icon, label) in *items {
+                        let active = page == p;
+                        let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+                        app.settings_nav_rects.push((p, rect));
+                        crate::ui::accessible_button(&resp, t(label));
+                        let pressed = resp.is_pointer_button_down_on();
+                        let hovered = resp.hovered();
+                        let fill = if pressed && !active {
+                            pal.primary_soft_2
+                        } else if active {
+                            pal.selected
+                        } else if hovered {
+                            pal.surface_3
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_MD), fill);
+                        }
+                        if hovered || pressed {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let fg = if active {
+                            pal.primary_ink
+                        } else if hovered || pressed {
+                            pal.text
+                        } else {
+                            pal.text_2
+                        };
+                        icons::draw(ui.painter(), Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)), icon, fg);
+                        ui.painter().text(
+                            pos2(rect.left() + 36.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            crate::ui::truncate_width(ui.painter(), &t(label), FontId::proportional(13.0), (rect.width() - 36.0 - 8.0).max(20.0)),
+                            FontId::proportional(13.0),
+                            if active { pal.primary_ink } else { pal.text },
+                        );
+                        if resp.clicked() && !active {
+                            app.settings_page = p;
+                            match p {
+                                SettingsPage::Providers => {
+                                    app.refresh_profiles();
+                                    app.profile_draft = None;
+                                }
+                                SettingsPage::Skills => {
+                                    if !app.skills.loaded {
+                                        app.load_skills(ctx);
+                                    }
+                                }
+                                SettingsPage::Plugins => {
+                                    if !app.plugins.loaded {
+                                        app.load_plugins(ctx);
+                                    }
+                                }
+                                SettingsPage::Mcp => app.open_mcp_page(ctx),
+                                SettingsPage::Trust => {
+                                    app.refresh_trust();
+                                    app.refresh_persisted_approvals();
+                                }
+                                _ => {}
+                            }
+                        }
+                        ui.add_space(2.0);
+                    }
                 }
-            }
-        });
+            });
     });
 }
 
@@ -2006,6 +2020,38 @@ pub(crate) fn session_defaults(app: &mut NativeApp, ui: &mut Ui) {
         sound_row(ui, pal, "sd-sound-exit", "Early exit sound", &mut app.settings.sound_exit, crate::sound::DEFAULT_EXIT_SOUND);
     }) {
         app.toggle_section("Sounds");
+    };
+    // "Team view": where the shared Team board lives — its own Activity bar view (default)
+    // or a Team tab inside the Agents view. Applied immediately and persisted.
+    let collapsed_team = app.settings.collapsed_sections.iter().any(|s| s == "Team view");
+    if section(pal, ui, "Team view", collapsed_team, |ui| {
+        ui.label(RichText::new(t("Team view placement")).size(12.0).color(pal.text_2));
+        ui.add_space(4.0);
+        let current = crate::settings::normalize_team_view_placement(&app.settings.team_view_placement);
+        let mut pick: Option<&'static str> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            for (value, label_key) in
+                [(crate::settings::TEAM_PLACEMENT_ACTIVITY_BAR, "Activity bar"), (crate::settings::TEAM_PLACEMENT_AGENTS_TAB, "Agents tab")]
+            {
+                let active = current == value;
+                let label = t(label_key);
+                let resp = crate::ui::text_button(ui, pal, &label, if active { Btn::Soft } else { Btn::Ghost }, true);
+                crate::ui::accessible_button(&resp, format!("{} {}{}", t("Team view placement"), label, if active { " ✓" } else { "" }));
+                if resp.clicked() && !active {
+                    pick = Some(value);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(t("Choose where the Team board lives: its own Activity bar icon, or a Team tab inside the Agents view.")).size(11.0).color(pal.muted),
+        );
+        if let Some(value) = pick {
+            app.set_team_placement(value);
+        }
+    }) {
+        app.toggle_section("Team view");
     };
     let _ = app.settings.save(&app.cfg_dir);
     let _ = i18n::lang();

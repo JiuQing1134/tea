@@ -113,6 +113,9 @@ pub struct Hub {
     conflicts: BTreeMap<String, ConflictInfo>,
     conflict_policy: ConflictPolicy,
     tea_sessions: Vec<AgentSummary>,
+    /// Last Team board fingerprint published per member id (`<provider>:<id>`),
+    /// so unchanged agents do not append duplicate `member/updated` events.
+    team_seen: HashMap<String, String>,
     timeline_cache: HashMap<String, (u64, i64, AgentTimeline)>,
     events: Vec<HubEvent>,
     last_full_scan: Option<Instant>,
@@ -164,6 +167,7 @@ impl Hub {
             conflicts: BTreeMap::new(),
             conflict_policy: ConflictPolicy::from_env(),
             tea_sessions: Vec::new(),
+            team_seen: HashMap::new(),
             timeline_cache: HashMap::new(),
             events: Vec::new(),
             last_full_scan: None,
@@ -628,7 +632,106 @@ impl Hub {
         // Sends/nudges may have spawned or changed state; refresh summaries (and conflicts
         // only on the next refresh so a just-sent turn is not interrupted immediately).
         self.build_agents(now_secs());
+        self.sync_team_board();
+        self.auto_nudge_team_inbox();
         self.snapshot.clone()
+    }
+
+    /// Publish the current agent roster to each agent workspace's shared Team
+    /// board (best effort; every error is ignored so refresh never fails on it).
+    /// Unchanged agents are skipped via [`Hub::team_seen`] fingerprints.
+    fn sync_team_board(&mut self) {
+        let agents = self.agents.clone();
+        let tea_home = self.paths.tea_home.clone();
+        for agent in &agents {
+            let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from) else {
+                continue;
+            };
+            let member_id = if agent.key.contains(':') { agent.key.clone() } else { format!("{}:{}", agent.provider.as_str(), agent.native_id) };
+            let fingerprint = format!(
+                "{:?}|{}|{}|{:?}|{:?}|{}",
+                agent.status,
+                agent.last_assistant,
+                agent.title,
+                agent.worktree,
+                agent.conflict_note,
+                agent.model.as_deref().unwrap_or("")
+            );
+            if self.team_seen.get(&member_id).map(String::as_str) == Some(fingerprint.as_str()) {
+                continue;
+            }
+            self.team_seen.insert(member_id.clone(), fingerprint);
+            let board = tea_team::Board::discover(&ws, &tea_home);
+            let branch = agent.worktree.as_ref().map(|w| w.branch.clone()).filter(|b| !b.is_empty());
+            let worktree = agent.worktree.as_ref().map(|w| w.path.clone()).filter(|p| !p.is_empty());
+            // Best effort: a read-only or vanished workspace must never fail refresh.
+            let _ = board.join_member(&tea_team::MemberJoin {
+                member_id: member_id.clone(),
+                vendor: agent.provider.as_str().to_string(),
+                name: agent.display_title(),
+                attached: true,
+                session_key: Some(agent.key.clone()),
+                session_id: Some(agent.native_id.clone()),
+                cwd: Some(ws.display().to_string()),
+                branch,
+                worktree,
+            });
+            let status = match agent.status {
+                AgentStatus::Working => Some(tea_team::MemberStatus::Working),
+                AgentStatus::Idle => Some(tea_team::MemberStatus::Idle),
+                AgentStatus::WaitingApproval | AgentStatus::WaitingInput => Some(tea_team::MemberStatus::WaitingApproval),
+                AgentStatus::Failed => Some(tea_team::MemberStatus::Blocked),
+                AgentStatus::Stopped | AgentStatus::Offline => Some(tea_team::MemberStatus::Offline),
+                AgentStatus::Unknown => None,
+            };
+            let context_summary = if agent.last_assistant.trim().is_empty() { None } else { Some(Some(truncate_chars(&agent.last_assistant, 2000))) };
+            let note = agent.conflict_note.clone().map(Some);
+            if status.is_none() && context_summary.is_none() && note.is_none() {
+                continue;
+            }
+            let patch = tea_team::MemberPatch { status, context_summary, note, ..Default::default() };
+            let _ = board.update_member(&member_id, &patch);
+        }
+    }
+
+    /// Deliver unread Team-board messages addressed to managed live agents by
+    /// queueing a `[team] ...` follow-up through the normal send path
+    /// (`[team] auto_nudge = true` by default; best effort, errors ignored).
+    /// The member's read cursor advances only when the send succeeded.
+    fn auto_nudge_team_inbox(&mut self) {
+        let agents = self.agents.clone();
+        let tea_home = self.paths.tea_home.clone();
+        for agent in &agents {
+            if !agent.managed || !agent.live {
+                continue;
+            }
+            let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from) else {
+                continue;
+            };
+            if !tea_config::load_effective_in(&ws, &tea_home).config.team.auto_nudge {
+                continue;
+            }
+            let member_id = if agent.key.contains(':') { agent.key.clone() } else { format!("{}:{}", agent.provider.as_str(), agent.native_id) };
+            let board = tea_team::Board::discover(&ws, &tea_home);
+            let Ok(msgs) = board.inbox(&member_id, None) else {
+                continue;
+            };
+            if msgs.is_empty() {
+                continue;
+            }
+            let mut text = String::from("[team] Unread messages from the shared Team board (reply with team_message_send; check team_status/team_inbox):");
+            let mut last_seq = 0u64;
+            for m in msgs.iter().take(5) {
+                text.push_str(&format!("\n- from {}: {}", m.from, truncate_chars(&m.text, 240)));
+                last_seq = last_seq.max(m.seq);
+            }
+            if msgs.len() > 5 {
+                text.push_str(&format!("\n(+{} more)", msgs.len() - 5));
+            }
+            if self.send(&agent.key, &text, false).is_ok() {
+                let _ = board.mark_read(&member_id, last_seq);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ codex runtime
@@ -2543,5 +2646,88 @@ mod tests {
         assert!(codex_steer_miss("codex `turn/steer` error -32600: no active turn"));
         assert!(codex_steer_miss("expectedTurnId does not match"));
         assert!(!codex_steer_miss("codex app-server closed"));
+    }
+
+    #[test]
+    fn sync_team_board_publishes_agents_and_skips_unchanged() {
+        let root = tmp("team-sync");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let paths = AgentPaths::for_root(&root);
+        let mut hub = Hub::new(paths.clone());
+        hub.agents = vec![
+            AgentSummary {
+                key: "claude:abc".into(),
+                provider: Provider::Claude,
+                native_id: "abc".into(),
+                title: "Fix the parser".into(),
+                workspace: Some(ws.display().to_string()),
+                model: Some("claude-sonnet".into()),
+                status: AgentStatus::Working,
+                last_assistant: "Editing the parser".into(),
+                conflict_note: Some("paused: another agent edits parser.rs".into()),
+                worktree: Some(WorktreeInfo {
+                    id: "wt-1".into(),
+                    repo_root: ws.display().to_string(),
+                    path: ws.join(".tea/worktrees/agents/wt-1").display().to_string(),
+                    branch: "tea/agent-wt-1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            AgentSummary {
+                key: "codex:xyz".into(),
+                provider: Provider::Codex,
+                native_id: "xyz".into(),
+                workspace: Some(ws.display().to_string()),
+                status: AgentStatus::WaitingApproval,
+                ..Default::default()
+            },
+            AgentSummary {
+                key: "claude:noworkspace".into(),
+                provider: Provider::Claude,
+                native_id: "noworkspace".into(),
+                status: AgentStatus::Working,
+                workspace: None,
+                ..Default::default()
+            },
+        ];
+
+        hub.sync_team_board();
+        let board = tea_team::Board::discover(&ws, &paths.tea_home);
+        let state = board.snapshot().unwrap();
+        let member = state.members.get("claude:abc").expect("claude member synced");
+        assert_eq!(member.vendor, "claude");
+        assert_eq!(member.name, "Fix the parser");
+        assert!(member.attached);
+        assert_eq!(member.status, tea_team::MemberStatus::Working);
+        assert_eq!(member.session_key.as_deref(), Some("claude:abc"));
+        assert_eq!(member.session_id.as_deref(), Some("abc"));
+        assert_eq!(member.context_summary.as_deref(), Some("Editing the parser"));
+        assert_eq!(member.note.as_deref(), Some("paused: another agent edits parser.rs"));
+        assert_eq!(member.branch.as_deref(), Some("tea/agent-wt-1"));
+        assert_eq!(member.worktree.as_deref(), Some(ws.join(".tea/worktrees/agents/wt-1").display().to_string().as_str()));
+        let codex = state.members.get("codex:xyz").expect("codex member synced");
+        assert_eq!(codex.vendor, "codex");
+        assert_eq!(codex.status, tea_team::MemberStatus::WaitingApproval);
+        assert!(codex.name.contains("Codex") || !codex.name.is_empty(), "{}", codex.name);
+        assert!(!state.members.contains_key("claude:noworkspace"), "agents without a workspace are skipped");
+
+        // Unchanged agents append nothing on the next sync.
+        let seq_before = state.last_seq;
+        hub.sync_team_board();
+        assert_eq!(board.snapshot().unwrap().last_seq, seq_before);
+
+        // A status change appends an update; an empty last_assistant keeps the summary.
+        hub.agents[0].status = AgentStatus::Idle;
+        hub.agents[0].last_assistant.clear();
+        hub.sync_team_board();
+        let state3 = board.snapshot().unwrap();
+        assert!(state3.last_seq > seq_before);
+        let member3 = state3.members.get("claude:abc").unwrap();
+        assert_eq!(member3.status, tea_team::MemberStatus::Idle);
+        assert_eq!(member3.context_summary.as_deref(), Some("Editing the parser"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

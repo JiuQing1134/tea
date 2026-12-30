@@ -34,6 +34,8 @@ use std::time::SystemTime;
 
 /// MCP key of the Tea harness bridge server (may get a suffix on collision).
 pub const HARNESS_BRIDGE_SERVER: &str = crate::bridge::BRIDGE_SERVER_NAME;
+/// MCP key of the Team board bridge server (may get a suffix on collision).
+pub const TEAM_BRIDGE_SERVER: &str = "tea_team";
 /// Directory under the Tea home that holds per-session capability dirs.
 pub const AGENT_SESSIONS_DIR: &str = "agent-sessions";
 const STALE_AFTER_ALIVE_SECS: u64 = 24 * 60 * 60;
@@ -272,14 +274,69 @@ fn paths_home(paths: &AgentPaths) -> Option<PathBuf> {
     }
 }
 
-fn unique_bridge_name(servers: &[InjectedMcpServer]) -> String {
-    let mut candidate = HARNESS_BRIDGE_SERVER.to_string();
+fn unique_server_name(servers: &[InjectedMcpServer], base: &str) -> String {
+    let mut candidate = base.to_string();
     let mut n = 0;
     while servers.iter().any(|s| s.name == candidate) {
         n += 1;
-        candidate = if n == 1 { format!("{HARNESS_BRIDGE_SERVER}_bridge") } else { format!("{HARNESS_BRIDGE_SERVER}_bridge{n}") };
+        candidate = if n == 1 { format!("{base}_bridge") } else { format!("{base}_bridge{n}") };
     }
     candidate
+}
+
+fn unique_bridge_name(servers: &[InjectedMcpServer]) -> String {
+    unique_server_name(servers, HARNESS_BRIDGE_SERVER)
+}
+
+/// Team bridge member id for a session key: `<provider>:<id>` is already a
+/// member id; anything without a provider prefix is namespaced under `ext:`.
+fn team_bridge_member_id(session_key: &str) -> String {
+    if session_key.contains(':') {
+        session_key.to_string()
+    } else {
+        format!("ext:{session_key}")
+    }
+}
+
+/// Vendor for the team bridge entry: the session key prefix before `:` when
+/// present and non-empty, otherwise `ext`.
+fn team_bridge_vendor(session_key: &str) -> String {
+    let prefix = session_key.split(':').next().unwrap_or("").trim();
+    if prefix.is_empty() {
+        crate::bridge::DEFAULT_TEAM_VENDOR.to_string()
+    } else {
+        prefix.to_string()
+    }
+}
+
+fn team_bridge_entry(paths: &AgentPaths, session_key: &str, workspace: &Path, name: &str, bin: &Path) -> InjectedMcpServer {
+    let abs_ws = std::path::absolute(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let abs_tea = std::path::absolute(&paths.tea_home).unwrap_or_else(|_| paths.tea_home.clone());
+    let member_id = team_bridge_member_id(session_key);
+    let vendor = team_bridge_vendor(session_key);
+    let args: Vec<String> = vec![
+        "team".into(),
+        "--cwd".into(),
+        abs_ws.to_string_lossy().into_owned(),
+        "--config-dir".into(),
+        abs_tea.to_string_lossy().into_owned(),
+        "--session".into(),
+        session_key.to_string(),
+        "--member".into(),
+        member_id.clone(),
+        "--vendor".into(),
+        vendor,
+    ];
+    let mut env = BTreeMap::new();
+    env.insert("TEA_TEAM_MEMBER".to_string(), member_id);
+    InjectedMcpServer {
+        name: name.to_string(),
+        source: "tea-bridge".into(),
+        transport: InjectedTransport::Stdio { command: bin.to_string_lossy().into_owned(), args, env, cwd: None },
+        timeout_ms: None,
+        allow_tools: None,
+        inherit_env: false,
+    }
 }
 
 fn bridge_server_entry(paths: &AgentPaths, session_key: &str, workspace: &Path, name: &str, bin: &Path) -> InjectedMcpServer {
@@ -309,7 +366,7 @@ fn bridge_server_entry(paths: &AgentPaths, session_key: &str, workspace: &Path, 
 
 /// Collect every MCP server that must be visible inside a Tea-managed session:
 /// effective user/trusted-project config servers, validated enabled-plugin
-/// servers, and the ephemeral Tea harness bridge.
+/// servers, the ephemeral Tea harness bridge, and the Team board bridge.
 pub fn collect_servers(paths: &AgentPaths, session_key: &str, workspace: &Path) -> (Vec<InjectedMcpServer>, Option<PathBuf>, Option<String>, Vec<String>) {
     let mut servers: Vec<InjectedMcpServer> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -354,6 +411,8 @@ pub fn collect_servers(paths: &AgentPaths, session_key: &str, workspace: &Path) 
         Some(bin) => {
             let name = unique_bridge_name(&servers);
             servers.push(bridge_server_entry(paths, session_key, workspace, &name, bin));
+            let team_name = unique_server_name(&servers, TEAM_BRIDGE_SERVER);
+            servers.push(team_bridge_entry(paths, session_key, workspace, &team_name, bin));
             Some(name)
         }
         None => {
@@ -876,6 +935,7 @@ impl CapabilityBundle {
             config_dir: self.paths.tea_home.clone(),
             session: Some(self.session_key.clone()),
             home: paths_home(&self.paths),
+            ..crate::bridge::BridgeConfig::default()
         };
         let skills = crate::bridge::effective_skills(&bridge_cfg);
         let chosen: Vec<&crate::bridge::SkillEntry> = skills
@@ -1187,6 +1247,62 @@ mod tests {
     }
 
     #[test]
+    fn collect_servers_injects_team_bridge_entry() {
+        let root = tmp("team-bridge");
+        let ws = root.join("ws");
+        let tea = root.join(".tea");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&tea).unwrap();
+        let bridge = root.join("bin").join("tea-mcp-bridge");
+        let paths = AgentPaths::for_root(&root).with_bridge_bin(Some(bridge.clone()));
+        let (servers, bridge_bin, bridge_server, warnings) = collect_servers(&paths, "claude:s1", &ws);
+        assert_eq!(bridge_bin.as_deref(), Some(bridge.as_path()));
+        assert_eq!(bridge_server.as_deref(), Some("tea_harness"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let team = servers.iter().find(|s| s.name == "tea_team").expect("team bridge server injected");
+        assert_eq!(team.source, "tea-bridge");
+        assert!(team.is_bridge());
+        assert!(!team.inherit_env && team.timeout_ms.is_none() && team.allow_tools.is_none());
+        match &team.transport {
+            InjectedTransport::Stdio { command, args, env, cwd } => {
+                assert_eq!(command, &bridge.to_string_lossy().to_string());
+                assert_eq!(args.first().map(String::as_str), Some("team"));
+                assert!(args.windows(2).any(|w| w[0] == "--cwd" && w[1] == ws.to_string_lossy().as_ref()), "{args:?}");
+                assert!(args.windows(2).any(|w| w[0] == "--config-dir" && w[1] == tea.to_string_lossy().as_ref()), "{args:?}");
+                assert!(args.windows(2).any(|w| w[0] == "--session" && w[1] == "claude:s1"), "{args:?}");
+                assert!(args.windows(2).any(|w| w[0] == "--member" && w[1] == "claude:s1"), "{args:?}");
+                assert!(args.windows(2).any(|w| w[0] == "--vendor" && w[1] == "claude"), "{args:?}");
+                assert_eq!(env.get("TEA_TEAM_MEMBER").map(String::as_str), Some("claude:s1"));
+                assert_eq!(cwd, &None);
+            }
+            other => panic!("unexpected team transport: {other:?}"),
+        }
+
+        // A session key without a provider prefix is namespaced under `ext:`.
+        let (servers, _, _, _) = collect_servers(&paths, "bare", &ws);
+        let team = servers.iter().find(|s| s.name == "tea_team").expect("team bridge server injected");
+        match &team.transport {
+            InjectedTransport::Stdio { args, env, .. } => {
+                assert!(args.windows(2).any(|w| w[0] == "--member" && w[1] == "ext:bare"), "{args:?}");
+                assert!(args.windows(2).any(|w| w[0] == "--vendor" && w[1] == "bare"), "{args:?}");
+                assert_eq!(env.get("TEA_TEAM_MEMBER").map(String::as_str), Some("ext:bare"));
+            }
+            other => panic!("unexpected team transport: {other:?}"),
+        }
+        assert_eq!(team_bridge_member_id("acp:gemini:s1"), "acp:gemini:s1");
+        assert_eq!(team_bridge_vendor(""), "ext");
+
+        // Existing user/plugin servers take precedence; the team entry gets a suffix.
+        write(&tea.join("plugins/demo/plugin.json"), &json!({"name": "demo", "mcp": [{"name": "tea_team", "command": "user-team-mcp"}]}).to_string());
+        write(&tea.join("plugins/state.json"), &json!({"demo": true}).to_string());
+        let (servers, _, _, _) = collect_servers(&paths, "claude:s2", &ws);
+        let names: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"tea_team"), "plugin server keeps its name: {names:?}");
+        assert!(names.contains(&"tea_team_bridge"), "team bridge is suffixed on collision: {names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn bridge_name_collision_is_suffixed_and_missing_bridge_warns() {
         let root = tmp("bridge-name");
         let ws = root.join("ws");
@@ -1205,6 +1321,11 @@ mod tests {
         assert_eq!(name, "tea_harness_bridge");
         existing.push(InjectedMcpServer { name: name.clone(), ..existing[0].clone() });
         assert_eq!(unique_bridge_name(&existing), "tea_harness_bridge2");
+        assert_eq!(unique_server_name(&existing, "tea_team"), "tea_team");
+        existing.push(InjectedMcpServer { name: "tea_team".into(), ..existing[0].clone() });
+        assert_eq!(unique_server_name(&existing, "tea_team"), "tea_team_bridge");
+        existing.push(InjectedMcpServer { name: "tea_team_bridge".into(), ..existing[0].clone() });
+        assert_eq!(unique_server_name(&existing, "tea_team"), "tea_team_bridge2");
 
         // No explicit bridge + no sibling binary next to the test executable named tea-mcp-bridge:
         // simulate absence by checking warnings only when resolve returns None.

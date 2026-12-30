@@ -23,6 +23,32 @@ pub fn build_request(req: &ModelRequest) -> Value {
 /// prompt, the last tool definition, and the last content block of the final
 /// message (Anthropic allows up to 4 breakpoints). Only enable this against
 /// Anthropic's own API — some relays reject the extra field.
+/// Default `max_tokens` the Anthropic adapter sends when the caller gives no
+/// explicit `max_output_tokens`, as a function of the reasoning-effort tier.
+/// The kernel uses this to reserve output room in its compaction threshold
+/// (a request whose input + `max_tokens` exceeds the window is rejected by the
+/// provider, so the threshold must never allow that combination).
+pub fn default_max_tokens_for_effort(effort: Option<&str>) -> u32 {
+    let effort = effort.map(|s| s.trim().to_ascii_lowercase());
+    let tier: u8 = match effort.as_deref() {
+        None | Some("") | Some("off") | Some("none") | Some("default") | Some("auto") => 0,
+        Some("minimal" | "low") => 1,
+        Some("medium") => 2,
+        Some("high") => 3,
+        Some("xhigh") => 4,
+        Some("max") => 5,
+        Some("ultra" | "ultrahigh" | "ultra-high" | "ultra_high") => 6,
+        Some(_) => 3,
+    };
+    match tier {
+        3 => 12288,
+        4 => 20480,
+        5 => 36864,
+        6 => 53248,
+        _ => 8192,
+    }
+}
+
 pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
     // Classify the requested level into a thinking tier. Anthropic's Messages API has a
     // numeric thinking budget rather than named effort levels, so provider-specific custom
@@ -45,13 +71,7 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
     // classic default/low/medium tiers; `high` and above keep 4096 tokens of answer headroom
     // above the thinking budget (previously `high` sent max_tokens 8192 with a budget of
     // 8191, leaving a single token for the reply).
-    let default_max_tokens = match tier {
-        3 => 12288,
-        4 => 20480,
-        5 => 36864,
-        6 => 53248,
-        _ => 8192,
-    };
+    let default_max_tokens = default_max_tokens_for_effort(req.reasoning_effort.as_deref());
     let max_tokens = req.max_output_tokens.unwrap_or(default_max_tokens);
     // Extended thinking (Anthropic requires max_tokens > budget_tokens and a
     // budget of at least 1024 tokens; temperature must be omitted while
@@ -88,12 +108,41 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
                         }
                         Block::ToolResult { call_id, content, is_error } => {
                             let c = content.iter().filter_map(|x| x.as_text()).collect::<Vec<_>>().join("");
-                            blocks.push(json!({
-                                "type": "tool_result",
-                                "tool_use_id": call_id,
-                                "content": c,
-                                "is_error": is_error
-                            }));
+                            let images: Vec<(&str, &str)> = content
+                                .iter()
+                                .filter_map(|b| match b {
+                                    Block::Image { media_type, data } if !data.is_empty() => Some((media_type.as_str(), data.as_str())),
+                                    _ => None,
+                                })
+                                .collect();
+                            if images.is_empty() {
+                                // Text-only results keep the plain string content shape.
+                                blocks.push(json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": call_id,
+                                    "content": c,
+                                    "is_error": is_error
+                                }));
+                            } else {
+                                // Multimodal tool result: Anthropic accepts content blocks
+                                // inside `tool_result` (text first when non-empty, then images).
+                                let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+                                if !c.is_empty() {
+                                    parts.push(json!({"type": "text", "text": c}));
+                                }
+                                for (media_type, data) in images {
+                                    parts.push(json!({
+                                        "type": "image",
+                                        "source": {"type": "base64", "media_type": media_type, "data": data}
+                                    }));
+                                }
+                                blocks.push(json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": call_id,
+                                    "content": parts,
+                                    "is_error": is_error
+                                }));
+                            }
                         }
                         Block::Image { media_type, data } if !data.is_empty() => {
                             blocks.push(json!({
@@ -362,6 +411,9 @@ pub struct AnthropicProvider {
     /// `CommandCode-Session-Id` value: `Some` only for the Command Code gateway,
     /// which rejects requests without a stable per-conversation session id.
     commandcode_session: Option<String>,
+    /// `x-opencode-session` value: `Some` only for the OpenCode Go gateway,
+    /// which uses a stable per-conversation id for routing and prompt caching.
+    opencode_session: Option<String>,
     client: reqwest::Client,
 }
 
@@ -381,12 +433,19 @@ impl AnthropicProvider {
             .unwrap_or_default();
         let prompt_cache = base_url.contains("api.anthropic.com");
         let commandcode_session = crate::provider::commandcode_session_id_for(&base_url);
-        Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, commandcode_session, client }
+        let opencode_session = crate::provider::opencode_session_id_for(&base_url);
+        Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, commandcode_session, opencode_session, client }
     }
 
     /// Override the `CommandCode-Session-Id` header value (`None` disables it).
     pub fn with_commandcode_session(mut self, session: Option<String>) -> Self {
         self.commandcode_session = session;
+        self
+    }
+
+    /// Override the `x-opencode-session` header value (`None` disables it).
+    pub fn with_opencode_session(mut self, session: Option<String>) -> Self {
+        self.opencode_session = session;
         self
     }
 
@@ -430,6 +489,9 @@ impl Provider for AnthropicProvider {
         http = if self.auth_bearer { http.header("Authorization", format!("Bearer {}", self.api_key)) } else { http.header("x-api-key", &self.api_key) };
         if let Some(session) = &self.commandcode_session {
             http = http.header(crate::provider::COMMANDCODE_SESSION_HEADER, session);
+        }
+        if let Some(session) = &self.opencode_session {
+            http = http.header(crate::provider::OPENCODE_SESSION_HEADER, session);
         }
         let send =
             http.header("anthropic-version", "2023-06-01").header("content-type", "application/json").header("accept", "text/event-stream").json(&body).send();
@@ -573,6 +635,68 @@ mod tests {
         assert_eq!(blocks[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}));
         // Plain text-only messages still serialize as a single text block.
         assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn tool_result_with_image_serializes_content_blocks() {
+        let req = ModelRequest {
+            model: "anthropic-test".into(),
+            messages: vec![
+                Message::system("sys"),
+                Message::user("look at the screen"),
+                Message::assistant(vec![Block::ToolCall { id: "tu_1".into(), name: "computer".into(), arguments: json!({"action": "screenshot"}) }]),
+                Message::user_blocks(vec![Block::ToolResult {
+                    call_id: "tu_1".into(),
+                    content: vec![Block::text("screenshot saved (1x1 px)"), Block::Image { media_type: "image/png".into(), data: "QUJD".into() }],
+                    is_error: false,
+                }]),
+            ],
+            tools: vec![],
+            max_output_tokens: Some(256),
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let body = build_request(&req);
+        let result = &body["messages"][2]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["tool_use_id"], "tu_1");
+        assert_eq!(result["is_error"], false);
+        let parts = result["content"].as_array().expect("multimodal tool_result content must be an array");
+        assert_eq!(parts.len(), 2, "{result}");
+        assert_eq!(parts[0], json!({"type": "text", "text": "screenshot saved (1x1 px)"}));
+        assert_eq!(parts[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}));
+
+        // Image-only tool result: no empty text entry.
+        let req2 = ModelRequest {
+            model: "anthropic-test".into(),
+            messages: vec![Message::user_blocks(vec![Block::ToolResult {
+                call_id: "tu_2".into(),
+                content: vec![Block::Image { media_type: "image/png".into(), data: "REVG".into() }],
+                is_error: true,
+            }])],
+            tools: vec![],
+            max_output_tokens: Some(256),
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let body2 = build_request(&req2);
+        let result2 = &body2["messages"][0]["content"][0];
+        let parts2 = result2["content"].as_array().expect("array content");
+        assert_eq!(parts2.len(), 1, "{result2}");
+        assert_eq!(parts2[0]["type"], "image");
+        assert_eq!(result2["is_error"], true);
+
+        // Text-only tool results keep the plain string content shape.
+        let req3 = ModelRequest {
+            model: "anthropic-test".into(),
+            messages: vec![Message::user_blocks(vec![Block::ToolResult { call_id: "tu_3".into(), content: vec![Block::text("plain")], is_error: false }])],
+            tools: vec![],
+            max_output_tokens: Some(256),
+            temperature: None,
+            reasoning_effort: None,
+        };
+        let body3 = build_request(&req3);
+        assert_eq!(body3["messages"][0]["content"][0]["content"], "plain");
     }
 
     #[test]
@@ -950,6 +1074,23 @@ mod tests {
         assert!(lower.contains("authorization: bearer tok-relay"), "{head}");
         assert!(!lower.contains("x-api-key:"), "{head}");
         assert!(lower.contains("anthropic-version: 2023-06-01"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn opencode_session_header_is_sent_only_when_configured() {
+        // The OpenCode Go gateway uses x-opencode-session for routing/caching.
+        let (base, rx) = capture_unauthorized().await;
+        let p = AnthropicProvider::new(&base, "tok").with_opencode_session(Some("tea-oc-session-1".into()));
+        assert!(p.stream(effort_req(None, Some(16)), CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap().to_ascii_lowercase();
+        assert!(head.contains("x-opencode-session: tea-oc-session-1"), "{head}");
+
+        // Ordinary relays never see the extra header.
+        let (base, rx) = capture_unauthorized().await;
+        let p = AnthropicProvider::new(&base, "tok");
+        assert!(p.stream(effort_req(None, Some(16)), CancellationToken::new()).await.is_err());
+        let head = rx.await.unwrap().to_ascii_lowercase();
+        assert!(!head.contains("x-opencode-session"), "{head}");
     }
 
     #[tokio::test]

@@ -3692,7 +3692,19 @@ dependencies = [
  "serde_json",
  "tea-config",
  "tea-context",
+ "tea-team",
  "tea-workspace",
+]
+
+[[package]]
+name = "tea-audit"
+version = "0.1.0"
+dependencies = [
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
 ]
 
 [[package]]
@@ -3707,8 +3719,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tea-agents",
+ "tea-audit",
  "tea-config",
  "tea-core",
+ "tea-cua",
  "tea-dap",
  "tea-llm",
  "tea-lsp",
@@ -3718,7 +3732,9 @@ dependencies = [
  "tea-protocol",
  "tea-rpc",
  "tea-runner",
+ "tea-search",
  "tea-session",
+ "tea-team",
  "tea-tools",
  "tea-workspace",
  "tokio",
@@ -3758,9 +3774,20 @@ dependencies = [
  "tea-policy",
  "tea-protocol",
  "tea-session",
+ "tea-team",
  "tea-tools",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "tea-cua"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde",
+ "serde_json",
+ "windows",
 ]
 
 [[package]]
@@ -3832,6 +3859,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tea-market"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tea-config",
+ "tea-runner",
+ "tea-workspace",
+]
+
+[[package]]
 name = "tea-mcp"
 version = "0.1.0"
 dependencies = [
@@ -3869,6 +3907,8 @@ dependencies = [
  "tea-host",
  "tea-mcp",
  "tea-office",
+ "tea-search",
+ "tea-team",
  "tea-workspace",
  "tokio",
  "uuid",
@@ -3917,6 +3957,7 @@ name = "tea-protocol"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "fs2",
  "serde",
  "serde_json",
  "time",
@@ -3937,8 +3978,11 @@ dependencies = [
  "tea-orchestrator",
  "tea-policy",
  "tea-protocol",
+ "tea-search",
  "tea-session",
+ "tea-team",
  "tea-tools",
+ "tea-workspace",
  "tokio",
  "tokio-util",
 ]
@@ -3951,12 +3995,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "tea-search"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tea-config",
+ "tea-protocol",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "tea-session"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "tea-protocol",
+]
+
+[[package]]
+name = "tea-team"
+version = "0.1.0"
+dependencies = [
+ "fs2",
+ "serde",
+ "serde_json",
+ "tea-config",
+ "time",
 ]
 
 [[package]]
@@ -3971,11 +4037,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tea-audit",
+ "tea-config",
  "tea-context",
+ "tea-cua",
  "tea-dap",
+ "tea-market",
  "tea-office",
  "tea-protocol",
  "tea-runner",
+ "tea-team",
+ "tea-workspace",
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
@@ -3986,6 +4058,7 @@ name = "tea-workspace"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "fs2",
  "futures-util",
  "ignore",
  "memchr",
@@ -3996,6 +4069,8 @@ dependencies = [
  "serde_json",
  "tea-config",
  "tea-context",
+ "tea-protocol",
+ "tea-session",
  "tokio",
  "tree-sitter",
  "tree-sitter-c",

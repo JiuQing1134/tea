@@ -1,7 +1,8 @@
 //! `subagent` tool (Phase 6 / D7, D13): run an isolated research subagent.
 //!
-//! Each call starts a nested [`Runner`] with its own fresh context, budget
-//! (`max_steps`), wall-clock timeout and event log (`<artifacts>/subagent_<id>.jsonl`).
+//! Each call starts a nested [`Runner`] with its own fresh context, optional
+//! step budget (`max_steps`, unlimited by default), optional wall-clock timeout
+//! (unlimited by default) and event log (`<artifacts>/subagent_<id>.jsonl`).
 //! Only the child's final summary returns to the parent context — the parent
 //! never sees the child's tool calls or raw tool output, so open-ended
 //! exploration does not pollute or blow up the main window (D1/D12).
@@ -34,10 +35,13 @@ use tea_tools::truncate::truncate_middle;
 
 #[derive(Debug, Clone)]
 pub struct SubagentConfig {
-    /// Upper bound on child model steps (default 12). The model may request a
-    /// smaller `max_steps` per call.
+    /// Upper bound on child model steps (`0` = unlimited, the default). The
+    /// model may request a smaller `max_steps` per call; when a cap is
+    /// configured, per-call values are clamped to it.
     pub max_steps: u32,
-    /// Wall-clock limit for the whole child run (default 120 s).
+    /// Wall-clock limit for the whole child run in milliseconds (`0` = no
+    /// limit, the default). The per-step timeout still applies to each child
+    /// tool call.
     pub timeout_ms: u64,
     /// Max characters of the child's final text returned to the parent.
     pub max_answer_chars: usize,
@@ -53,7 +57,7 @@ pub struct SubagentConfig {
 
 impl Default for SubagentConfig {
     fn default() -> Self {
-        Self { max_steps: 12, timeout_ms: 120_000, max_answer_chars: 12_000, read_only: true, context_window: None, max_depth: 1 }
+        Self { max_steps: 0, timeout_ms: 0, max_answer_chars: 12_000, read_only: true, context_window: None, max_depth: 1 }
     }
 }
 
@@ -186,6 +190,11 @@ impl Tool for SubagentTool {
         } else {
             "it shares the parent's policy mode, but has no approver so any Ask is denied"
         };
+        let max_steps_desc = if self.config.max_steps > 0 {
+            format!("max child model steps (optional; default {} = this cap)", self.config.max_steps)
+        } else {
+            "max child model steps (optional; default unlimited)".to_string()
+        };
         ToolSpec {
             name: "subagent".into(),
             description: format!(
@@ -194,7 +203,7 @@ impl Tool for SubagentTool {
             schema: schema_object(
                 json!({
                     "task": {"type": "string", "description": "Self-contained question/objective for the subagent"},
-                    "max_steps": {"type": "integer", "description": format!("max child model steps (default {}, capped at {})", self.config.max_steps, self.config.max_steps)}
+                    "max_steps": {"type": "integer", "description": max_steps_desc}
                 }),
                 &["task"],
             ),
@@ -213,9 +222,19 @@ impl Tool for SubagentTool {
         if task.is_empty() {
             return ToolResult::error(&call.id, "subagent: `task` must not be empty");
         }
-        let cap = self.config.max_steps.max(1);
-        let max_steps = call.arguments.get("max_steps").and_then(|v| v.as_u64()).map(|v| (v as u32).clamp(1, cap)).unwrap_or(cap);
-        let timeout_ms = self.config.timeout_ms.max(100);
+        // Step budget: `0` = unlimited everywhere. A configured cap bounds
+        // per-call `max_steps`; without a cap the per-call value is used as-is.
+        let configured_cap = if self.config.max_steps > 0 { Some(self.config.max_steps) } else { None };
+        let requested = call.arguments.get("max_steps").and_then(|v| v.as_u64()).map(|v| v.min(u64::from(u32::MAX)) as u32).filter(|v| *v > 0);
+        let max_steps = match (requested, configured_cap) {
+            (Some(req), Some(cap)) => req.clamp(1, cap),
+            (Some(req), None) => req,
+            (None, Some(cap)) => cap,
+            (None, None) => 0,
+        };
+        let max_tool_calls = if max_steps > 0 { max_steps.saturating_mul(4).max(8) } else { 0 };
+        // Whole-run timeout: `0` = unlimited (only the per-step timeout applies).
+        let timeout_ms = self.config.timeout_ms;
 
         let max_depth = self.config.max_depth.clamp(1, 4);
         if ctx.subagent_depth >= max_depth {
@@ -281,7 +300,7 @@ impl Tool for SubagentTool {
             model: self.model.clone(),
             max_output_tokens: None,
             temperature: None,
-            budget: Budget { max_steps, max_tool_calls: max_steps.saturating_mul(4).max(8) },
+            budget: Budget { max_steps, max_tool_calls },
             context_window: self.config.context_window,
             verify_gate: false,
             no_progress_limit: 20,
@@ -290,7 +309,12 @@ impl Tool for SubagentTool {
             role_models: Default::default(),
             compaction_llm: false,
             reasoning_effort: None,
-            step_timeout_ms: 0,
+            step_timeout_ms: 300_000,
+            compaction_threshold_ratio: 0.9,
+            compaction_headroom_tokens: 32_768,
+            compaction_summary_max_tokens: 2048,
+            team_enabled: false,
+            team_home: None,
         };
         if let Some(emit) = &ctx.events {
             emit(
@@ -306,13 +330,16 @@ impl Tool for SubagentTool {
                 }),
             );
         }
-        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), runner.run_turn(&task, &cfg, child_cancel.clone())).await;
+        let run_fut = runner.run_turn(&task, &cfg, child_cancel.clone());
+        // Only enforce a whole-run deadline when configured (`timeout_ms > 0`);
+        // otherwise the child runs until it finishes or is cancelled.
+        let outcome = if timeout_ms > 0 { tokio::time::timeout(Duration::from_millis(timeout_ms), run_fut).await.map_err(|_| ()) } else { Ok(run_fut.await) };
         let (status_label, text, is_error) = match outcome {
             Ok(RunOutcome::Finished { text }) => ("finished", text, false),
             Ok(RunOutcome::MaxSteps { text }) => ("max_steps", text, false),
             Ok(RunOutcome::Cancelled) => ("cancelled", "subagent was cancelled".to_string(), true),
             Ok(RunOutcome::Error { message }) => ("error", message, true),
-            Err(_) => {
+            Err(()) => {
                 child_cancel.cancel();
                 ("timeout", format!("subagent timed out after {timeout_ms} ms"), true)
             }
@@ -544,6 +571,61 @@ mod tests {
         let r = tool.execute(&call("s-cancel", "whatever"), &ctx3).await;
         assert_eq!(r.status, tea_protocol::ToolStatus::Error, "{}", r.preview);
         assert!(r.preview.contains("[subagent cancelled"), "{}", r.preview);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_steps_and_timeout_are_unlimited_and_per_call_max_steps_still_caps() {
+        let defaults = SubagentConfig::default();
+        assert_eq!(defaults.max_steps, 0, "0 = unlimited child steps by default");
+        assert_eq!(defaults.timeout_ms, 0, "0 = no total child timeout by default");
+
+        // 14 tool calls would have been cut off by the old default of 12 steps.
+        let dir = temp_dir("unlimited");
+        let mut script = Vec::new();
+        for i in 0..14 {
+            script.push(MockProvider::tool_call(&format!("r{i}"), "glob", json!({"pattern": "*.txt"})));
+        }
+        script.push(MockProvider::text("SUMMARY: unmetered steps finished"));
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::FullAccess, vec![]));
+        let reg = tea_tools::default_registry(dir.join("artifacts"));
+        let tool = SubagentTool::new(child_provider, reg.tools(), policy.clone(), "mock", SubagentConfig::default());
+        let desc = tool.spec().schema["properties"]["max_steps"]["description"].as_str().unwrap_or("").to_string();
+        assert!(desc.contains("unlimited"), "{desc}");
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = tool.execute(&call("s-unlimited", "glob things"), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.starts_with("[subagent finished: 15 step(s)"), "{}", r.preview);
+        assert!(r.preview.contains("SUMMARY: unmetered steps finished"), "{}", r.preview);
+
+        // A per-call `max_steps` argument still limits the child when no
+        // configured cap is set.
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("r1", "glob", json!({"pattern": "*.txt"})),
+            MockProvider::tool_call("r2", "glob", json!({"pattern": "*.md"})),
+            MockProvider::text("never reached"),
+        ]));
+        let reg = tea_tools::default_registry(dir.join("artifacts"));
+        let tool = SubagentTool::new(child_provider, reg.tools(), policy.clone(), "mock", SubagentConfig::default());
+        let mut capped = call("s-percall", "glob things");
+        capped.arguments["max_steps"] = json!(1);
+        let r = tool.execute(&capped, &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.starts_with("[subagent max_steps: 1 step(s)"), "{}", r.preview);
+
+        // A configured cap clamps a larger per-call value.
+        let child_provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+            MockProvider::tool_call("r1", "glob", json!({"pattern": "*.txt"})),
+            MockProvider::tool_call("r2", "glob", json!({"pattern": "*.md"})),
+            MockProvider::text("never reached"),
+        ]));
+        let reg = tea_tools::default_registry(dir.join("artifacts"));
+        let tool = SubagentTool::new(child_provider, reg.tools(), policy, "mock", SubagentConfig { max_steps: 2, ..SubagentConfig::default() });
+        let mut capped = call("s-clamped", "glob things");
+        capped.arguments["max_steps"] = json!(99);
+        let r = tool.execute(&capped, &ctx).await;
+        assert!(r.preview.starts_with("[subagent max_steps: 2 step(s)"), "{}", r.preview);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

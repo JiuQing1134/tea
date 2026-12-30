@@ -196,66 +196,69 @@ pub fn draw_sidebar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         textures.push(icon_texture_for(ctx, &mut app.agents, a.provider, &icon_key, &icon_name));
         icons.push((icon_key, icon_name));
     }
-    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("agents-list").max_height(avail_h).auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        for ((a, tex), (_, icon_name)) in agents.iter().zip(textures.iter()).zip(icons.iter()) {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::click());
-            let is_sel = selected.as_deref() == Some(a.key.as_str());
-            let hovered = resp.hovered();
-            let bg = if is_sel {
-                pal.selected
-            } else if hovered {
-                pal.surface_2
-            } else {
-                Color32::TRANSPARENT
-            };
-            if bg != Color32::TRANSPARENT {
-                ui.painter().rect_filled(rect.shrink2(vec2(0.0, 2.0)), egui::CornerRadius::same(8), bg);
+    egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt("agents-list").max_height(avail_h).auto_shrink([false, false]).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            for ((a, tex), (_, icon_name)) in agents.iter().zip(textures.iter()).zip(icons.iter()) {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::click());
+                let is_sel = selected.as_deref() == Some(a.key.as_str());
+                let hovered = resp.hovered();
+                let bg = if is_sel {
+                    pal.selected
+                } else if hovered {
+                    pal.surface_2
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect.shrink2(vec2(0.0, 2.0)), egui::CornerRadius::same(8), bg);
+                }
+                if is_sel {
+                    ui.painter().rect_stroke(
+                        rect.shrink2(vec2(0.0, 2.0)),
+                        egui::CornerRadius::same(8),
+                        Stroke::new(1.0_f32, pal.primary),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let icon_rect = Rect::from_min_size(pos2(rect.left() + 7.0, rect.top() + 10.0), vec2(30.0, 30.0));
+                paint_brand_tile(ui, icon_rect, pal, tex.as_ref(), icon_name);
+                let text_left = icon_rect.right() + 8.0;
+                let right = rect.right() - 8.0;
+                let max_w = (right - text_left).max(30.0);
+                // line 1: status dot + title
+                let dot = pos2(text_left + 3.0, rect.top() + 17.0);
+                ui.painter().circle_filled(dot, 3.2, status_color(pal, a.status));
+                let title = ui::truncate_width(ui.painter(), &a.display_title(), FontId::proportional(12.5), max_w - 12.0);
+                ui.painter().text(pos2(text_left + 11.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, FontId::proportional(12.5), pal.text);
+                // line 2: provider · status · workspace
+                let kind_label = if a.provider == Provider::Acp { icon_name.as_str() } else { a.provider.display_name() };
+                let mut meta = format!("{kind_label} · {}", status_label(a.status));
+                if a.paused {
+                    meta.push_str(&format!(" · {}", t("Paused")));
+                }
+                if !a.workspace_label().is_empty() {
+                    meta.push_str(&format!(" · {}", a.workspace_label()));
+                }
+                let meta = ui::truncate_width(ui.painter(), &meta, FontId::proportional(11.0), max_w);
+                ui.painter().text(pos2(text_left, rect.top() + 35.0), Align2::LEFT_CENTER, meta, FontId::proportional(11.0), pal.muted);
+                // line 3: snippet + age
+                let age = fmt_time(a.updated_at);
+                let snippet_max = max_w - if age.is_empty() { 0.0 } else { 34.0 };
+                let snippet = ui::truncate_width(ui.painter(), &a.snippet(), FontId::proportional(11.0), snippet_max.max(20.0));
+                ui.painter().text(pos2(text_left, rect.top() + 52.0), Align2::LEFT_CENTER, snippet, FontId::proportional(11.0), pal.text_2);
+                if !age.is_empty() {
+                    ui.painter().text(pos2(right, rect.top() + 17.0), Align2::RIGHT_CENTER, age, FontId::proportional(10.5), pal.muted);
+                }
+                ui::accessible_button(&resp, format!("Agent {} · {} · {}", a.display_title(), a.provider.display_name(), a.status.label()));
+                rows.push((a.key.clone(), rect));
+                if resp.clicked() {
+                    action = Some(Action::Select(a.key.clone()));
+                }
             }
-            if is_sel {
-                ui.painter().rect_stroke(
-                    rect.shrink2(vec2(0.0, 2.0)),
-                    egui::CornerRadius::same(8),
-                    Stroke::new(1.0_f32, pal.primary),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            let icon_rect = Rect::from_min_size(pos2(rect.left() + 7.0, rect.top() + 10.0), vec2(30.0, 30.0));
-            paint_brand_tile(ui, icon_rect, pal, tex.as_ref(), icon_name);
-            let text_left = icon_rect.right() + 8.0;
-            let right = rect.right() - 8.0;
-            let max_w = (right - text_left).max(30.0);
-            // line 1: status dot + title
-            let dot = pos2(text_left + 3.0, rect.top() + 17.0);
-            ui.painter().circle_filled(dot, 3.2, status_color(pal, a.status));
-            let title = ui::truncate_width(ui.painter(), &a.display_title(), FontId::proportional(12.5), max_w - 12.0);
-            ui.painter().text(pos2(text_left + 11.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, FontId::proportional(12.5), pal.text);
-            // line 2: provider · status · workspace
-            let kind_label = if a.provider == Provider::Acp { icon_name.as_str() } else { a.provider.display_name() };
-            let mut meta = format!("{kind_label} · {}", status_label(a.status));
-            if a.paused {
-                meta.push_str(&format!(" · {}", t("Paused")));
-            }
-            if !a.workspace_label().is_empty() {
-                meta.push_str(&format!(" · {}", a.workspace_label()));
-            }
-            let meta = ui::truncate_width(ui.painter(), &meta, FontId::proportional(11.0), max_w);
-            ui.painter().text(pos2(text_left, rect.top() + 35.0), Align2::LEFT_CENTER, meta, FontId::proportional(11.0), pal.muted);
-            // line 3: snippet + age
-            let age = fmt_time(a.updated_at);
-            let snippet_max = max_w - if age.is_empty() { 0.0 } else { 34.0 };
-            let snippet = ui::truncate_width(ui.painter(), &a.snippet(), FontId::proportional(11.0), snippet_max.max(20.0));
-            ui.painter().text(pos2(text_left, rect.top() + 52.0), Align2::LEFT_CENTER, snippet, FontId::proportional(11.0), pal.text_2);
-            if !age.is_empty() {
-                ui.painter().text(pos2(right, rect.top() + 17.0), Align2::RIGHT_CENTER, age, FontId::proportional(10.5), pal.muted);
-            }
-            ui::accessible_button(&resp, format!("Agent {} · {} · {}", a.display_title(), a.provider.display_name(), a.status.label()));
-            rows.push((a.key.clone(), rect));
-            if resp.clicked() {
-                action = Some(Action::Select(a.key.clone()));
-            }
-        }
-    });
+        },
+    );
     app.agents.row_rects = rows;
     if let Some(a) = action {
         apply_action(app, a, ctx);
@@ -421,63 +424,68 @@ pub fn draw_detail(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             ui.set_width(tl_rect.width());
             ui.set_max_height(tl_rect.height());
             ui::solid_scroll_style(ui);
-            egui::ScrollArea::vertical().scroll_source(crate::ui::wheel_scroll()).id_salt(("agent-timeline", selected.as_str())).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                ui.set_width(ui.available_width().max(120.0));
-                // approval cards
-                for ap in &approvals {
-                    draw_approval_card(ui, pal, ap, &selected, &mut action);
-                    ui.add_space(8.0);
-                }
-                match &timeline {
-                    None => {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.spinner();
-                            ui.label(egui::RichText::new(t("Loading conversation…")).size(12.5).color(pal.muted));
-                        });
+            egui::ScrollArea::vertical()
+                .scroll_source(crate::ui::wheel_scroll())
+                .id_salt(("agent-timeline", selected.as_str()))
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(120.0));
+                    // approval cards
+                    for ap in &approvals {
+                        draw_approval_card(ui, pal, ap, &selected, &mut action);
+                        ui.add_space(8.0);
                     }
-                    Some(tl) if tl.events.is_empty() => {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new(t("No messages yet.")).size(12.5).color(pal.muted));
-                        });
-                    }
-                    Some(tl) => {
-                        if tl.truncated {
+                    match &timeline {
+                        None => {
+                            ui.add_space(24.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new(t("Older messages omitted")).size(11.0).color(pal.muted));
+                                ui.spinner();
+                                ui.label(egui::RichText::new(t("Loading conversation…")).size(12.5).color(pal.muted));
                             });
                         }
-                        for (i, ev) in tl.events.iter().enumerate() {
-                            draw_event(ui, pal, ev, &selected, i);
-                            ui.add_space(8.0);
+                        Some(tl) if tl.events.is_empty() => {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new(t("No messages yet.")).size(12.5).color(pal.muted));
+                            });
+                        }
+                        Some(tl) => {
+                            if tl.truncated {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(egui::RichText::new(t("Older messages omitted")).size(11.0).color(pal.muted));
+                                });
+                            }
+                            for (i, ev) in tl.events.iter().enumerate() {
+                                draw_event(ui, pal, ev, &selected, i);
+                                ui.add_space(8.0);
+                            }
                         }
                     }
-                }
-                let busy_key = ("agent", selected.as_str());
-                if working {
-                    let now = ui.input(|i| i.time);
-                    let elapsed = ui::working::busy_elapsed(ui.ctx(), busy_key, now);
-                    let rotation = ui::working::offset_for(&selected);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui::working::dots(ui, pal.text_2);
-                        let full = ui::working::phrase(elapsed, rotation);
-                        let shown = ui::truncate_width(ui.painter(), &full, FontId::proportional(11.5), (ui.available_width() - 4.0).max(60.0));
-                        let resp = ui.label(egui::RichText::new(&shown).size(11.5).color(pal.muted));
-                        if shown != full {
-                            resp.on_hover_text(full.as_str());
+                    let busy_key = ("agent", selected.as_str());
+                    if working {
+                        let now = ui.input(|i| i.time);
+                        let elapsed = ui::working::busy_elapsed(ui.ctx(), busy_key, now);
+                        let rotation = ui::working::offset_for(&selected);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui::working::dots(ui, pal.text_2);
+                            let full = ui::working::phrase(elapsed, rotation);
+                            let shown = ui::truncate_width(ui.painter(), &full, FontId::proportional(11.5), (ui.available_width() - 4.0).max(60.0));
+                            let resp = ui.label(egui::RichText::new(&shown).size(11.5).color(pal.muted));
+                            if shown != full {
+                                resp.on_hover_text(full.as_str());
+                            }
+                        });
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                    } else {
+                        ui::working::reset_busy(ui.ctx(), busy_key);
+                        if agent.status == AgentStatus::WaitingApproval {
+                            ui.label(egui::RichText::new(t("Needs approval")).size(11.5).color(pal.warning).strong());
                         }
-                    });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
-                } else {
-                    ui::working::reset_busy(ui.ctx(), busy_key);
-                    if agent.status == AgentStatus::WaitingApproval {
-                        ui.label(egui::RichText::new(t("Needs approval")).size(11.5).color(pal.warning).strong());
                     }
-                }
-                ui.add_space(6.0);
-            });
+                    ui.add_space(6.0);
+                });
         });
     }
 

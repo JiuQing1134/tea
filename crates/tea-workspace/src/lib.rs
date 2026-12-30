@@ -5,6 +5,7 @@
 pub mod index;
 pub mod mcp_market;
 pub mod plugins;
+pub mod registry;
 pub mod sessions;
 pub mod skills;
 pub mod sources;

@@ -122,6 +122,15 @@ pub enum CliResult {
         name: String,
         result: Result<Value, String>,
     },
+    /// Team board read: a fresh [`tea_team::BoardState`] projection (or an open/read error).
+    TeamSnapshot(Result<tea_team::BoardState, String>),
+    /// Team board mutation: the tool's error (e.g. a revision conflict) plus the follow-up
+    /// snapshot read after it. The snapshot is refreshed even when the mutation failed so
+    /// the UI picks up the current revision.
+    TeamMutation {
+        error: Option<String>,
+        snapshot: Result<tea_team::BoardState, String>,
+    },
 }
 
 pub enum UiMsg {

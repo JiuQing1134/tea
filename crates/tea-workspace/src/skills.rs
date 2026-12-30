@@ -163,6 +163,69 @@ Prefer the native `office_*` tools over shelling out; they validate the OOXML st
 5. **Report**: list the output paths and a one-line summary of contents; mention anything that could not be verified visually.
 "#,
     },
+    BundledSkill {
+        name: "computer-use",
+        description: "Observe and operate the local desktop (Windows): list apps/windows, read the UI Automation tree, take screenshots, and send element or mouse/keyboard actions safely.",
+        tags: &["desktop", "computer-use", "cua", "windows", "gui"],
+        content: r#"---
+name: computer-use
+description: Observe and operate the local desktop (Windows): list apps/windows, read the UI Automation tree, take screenshots, and send element or mouse/keyboard actions safely.
+---
+
+# Computer use (Windows desktop)
+
+Use `computer` to observe and `computer_act` to act. Enable the tools with
+`enabled: true` in `<config dir>/cua_config.json`; real mouse/keyboard input
+additionally needs `allow_system_input: true`.
+
+## Safety model
+- App access is consented per executable path (keyed by executable stamp). If
+  the executable changes, consent is asked again. Decisions are emitted as
+  `cua/consent`; a refusal or missing consent returns `APP_ACCESS_DENIED`.
+- Prefer the least intrusive level: `read_tree` + element actions (`invoke`,
+  `set_value`, `select`, element `click`) -> `show` -> `activate` ->
+  coordinate input -> `use_system_input: true` only when allowed and when
+  synthetic window messages are ignored.
+- Verify after every action with `read_tree` or `screenshot`; never assume a
+  click or key press worked.
+
+## Workflow
+1. `computer` `list_windows` (optional `app` filter) to pick a window id.
+2. `computer` `read_tree` (tune `max_elements` / `max_depth`) to get element
+   ids; element ids are valid only for the most recent `read_tree`.
+3. `computer_act`: `invoke`, `set_value`, `select`, or `click` with
+   `element_id`. Fall back to `show` / `activate`, then coordinates, then
+   `use_system_input`.
+4. Verify again with `read_tree` or `screenshot`, then continue from fresh ids.
+
+## Conventions
+- `x`/`y` (and `to_x`/`to_y`) are window-relative client pixels, origin at
+  the top-left of the window client area.
+- `button`: `left` | `right` | `middle` (default `left`); `count`: `1` or `2`
+  (default `1`); `delta_y`: scroll notches, positive scrolls down, range
+  `-100..=100`.
+- Screenshots are saved as PNG files under `.tea/attachments/` in the
+  workspace; the result reports the path and pixel size.
+- `launch` takes an executable path or app id.
+
+## Keyboard
+- `key`: `enter`, `tab`, `esc`, `backspace`, `delete`, `space`, `up`, `down`,
+  `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `f1`-`f12`, `a`-`z`,
+  `0`-`9` (case-insensitive).
+- `modifiers`: `ctrl`, `shift`, `alt`, `win` (for example `key: "c"`,
+  `modifiers: ["ctrl"]`).
+
+## Common errors
+- `APP_ACCESS_DENIED`: app not consented or the user refused; ask the user or
+  stop.
+- `SYSTEM_INPUT_DISABLED`: `use_system_input` was requested while
+  `allow_system_input=false`; use synthetic input instead.
+- `WINDOW_NOT_FOUND`: the window closed or the id is stale; re-run
+  `list_windows`.
+- `UIA_UNAVAILABLE`: UI Automation cannot read the surface (protected or
+  custom-rendered app); take a screenshot and use coordinate actions.
+"#,
+    },
 ];
 
 /// Look up a bundled skill's full `SKILL.md` content.
@@ -885,8 +948,18 @@ mod tests {
         assert!(names.contains(&"commit-message"));
         assert!(names.contains(&"systematic-debugging"));
         assert!(names.contains(&"docx-report"));
+        assert!(names.contains(&"computer-use"));
         assert!(all.iter().all(|e| !e.installed && e.source == "builtin"));
         assert!(all.iter().all(|e| e.content.as_deref().unwrap_or("").contains("SKILL.md") || e.content.is_some()));
+        let computer_use = all.iter().find(|e| e.name == "computer-use").expect("bundled computer-use skill");
+        assert_eq!(computer_use.tags, vec!["desktop", "computer-use", "cua", "windows", "gui"]);
+        let content = computer_use.content.as_deref().unwrap();
+        assert!(content.len() <= 3000, "bundled skill content must stay <= 3000 chars, got {}", content.len());
+        for needle in
+            ["APP_ACCESS_DENIED", "SYSTEM_INPUT_DISABLED", "WINDOW_NOT_FOUND", "UIA_UNAVAILABLE", "use_system_input", ".tea/attachments", "pageup", "modifiers"]
+        {
+            assert!(content.contains(needle), "computer-use skill must mention `{needle}`");
+        }
 
         // Token search over name/description/tags.
         let hits = search(&cwd, &cfg, "debug bug");

@@ -375,8 +375,10 @@ pub struct RunArgs {
     pub base_url: Option<String>,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
+    /// Per-turn step budget (0 = unlimited).
     pub max_steps: u32,
-    /// Per-tool-step timeout in seconds (None/0 = no limit).
+    /// Per-tool-step timeout in seconds (None = default 300, 0 = no limit;
+    /// values above 3600 are clamped to 3600).
     pub step_timeout: Option<u32>,
     pub context_window: Option<u64>,
     pub resume: Option<PathBuf>,
@@ -435,7 +437,22 @@ pub(crate) fn verifier_model(eff: &tea_config::EffectiveConfig, main_model: &str
     Some(explicit.unwrap_or_else(|| main_model.to_string()))
 }
 
+/// Default per-tool-step timeout (seconds) when no `--step-timeout` is given.
+pub(crate) const DEFAULT_STEP_TIMEOUT_SECS: u32 = 300;
+
+/// Resolve the per-tool-step timeout in milliseconds: `None` → the 300 s
+/// default, `Some(0)` → 0 (no limit), `Some(n)` → clamped to 1..=3600 s.
+pub(crate) fn resolve_step_timeout_ms(step_timeout: Option<u32>) -> u64 {
+    match step_timeout {
+        None => u64::from(DEFAULT_STEP_TIMEOUT_SECS) * 1000,
+        Some(0) => 0,
+        Some(secs) => u64::from(secs.min(3600)) * 1000,
+    }
+}
+
 /// Subagent tool settings from `[subagent]` (maps to the core config).
+/// `max_steps` and `timeout_ms` default to 0 = unlimited; a positive total
+/// timeout is capped at 30 minutes.
 pub(crate) fn subagent_config(eff: &tea_config::EffectiveConfig) -> Option<tea_core::SubagentConfig> {
     let sa = eff.config.subagent.clone().unwrap_or_default();
     if sa.enabled == Some(false) {
@@ -443,12 +460,120 @@ pub(crate) fn subagent_config(eff: &tea_config::EffectiveConfig) -> Option<tea_c
     }
     Some(tea_core::SubagentConfig {
         read_only: sa.read_only.unwrap_or(true),
-        max_steps: sa.max_steps.unwrap_or(12).clamp(1, 64),
-        timeout_ms: sa.timeout_ms.unwrap_or(120_000).clamp(1_000, 1_800_000),
+        max_steps: sa.max_steps.unwrap_or(0),
+        timeout_ms: sa.timeout_ms.unwrap_or(0).min(1_800_000),
         max_answer_chars: 12_000,
         context_window: None,
         max_depth: sa.max_depth.unwrap_or(1).clamp(1, 4),
     })
+}
+
+/// Apply config-file settings (`[compaction]`, `[team]`) to a `RunConfig`.
+///
+/// Compaction options are clamped to safe ranges before use: threshold ratio
+/// 0.5..=0.95, headroom 1024..=1 000 000 tokens, summary output 256..=16 384
+/// tokens. Unset options leave the `RunConfig` defaults untouched.
+/// `team.enabled` maps to `RunConfig::team_enabled` (config default `true`,
+/// matching the historical CLI behavior). `team.auto_nudge` has no
+/// `RunConfig` field yet, so it is parsed/merged only.
+pub(crate) fn apply_effective_settings(run_cfg: &mut RunConfig, eff: &tea_config::EffectiveConfig) {
+    if let Some(v) = eff.config.compaction.threshold_ratio {
+        run_cfg.compaction_threshold_ratio = v.clamp(0.5, 0.95);
+    }
+    if let Some(v) = eff.config.compaction.headroom_tokens {
+        run_cfg.compaction_headroom_tokens = v.clamp(1024, 1_000_000);
+    }
+    if let Some(v) = eff.config.compaction.summary_max_tokens {
+        run_cfg.compaction_summary_max_tokens = v.clamp(256, 16384);
+    }
+    run_cfg.team_enabled = eff.config.team.enabled;
+}
+
+/// First non-empty line of `text`, trimmed and capped at 120 chars, used as a
+/// short session title in the registry.
+pub(crate) fn session_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(line.chars().take(120).collect())
+}
+
+/// Best-effort registry announcement for a brand-new session: appends a
+/// `SessionRegistered` event to `<sessions root>/registry.jsonl`. Failures are
+/// ignored — the registry is metadata and must never break a run.
+pub(crate) fn register_new_session(cwd: &std::path::Path, session_id: &str, events_path: &std::path::Path, title: Option<&str>) {
+    let root = tea_workspace::sessions::sessions_root(cwd);
+    let cwd_s = cwd.display().to_string();
+    let path_s = events_path.display().to_string();
+    let _ = tea_workspace::registry::register_session(&root, session_id, &path_s, None, Some(&cwd_s), title);
+}
+
+/// Best-effort cleanup of state bound to a deleted session, run before the
+/// session directory is removed (skipped by `--no-cascade`):
+///
+/// 1. Team board: release non-terminal tasks owned by `tea:<session>` and mark
+///    that member offline (`member/left`).
+/// 2. Orchestrator store (`<workspace>/.tea/orchestrator.json`): cancel
+///    persisted non-terminal tasks whose `session_id` matches. Workers in
+///    another process are not interrupted, but their persisted state becomes
+///    terminal so they are not resumed.
+/// 3. Agent hub state (`<tea home>/agents-state.json`): drop `directives` and
+///    `worktrees` entries keyed `tea:<session>`.
+///
+/// Every step ignores errors: cascade cleanup must never block deletion.
+fn cascade_session_delete(cwd: &std::path::Path, session: &str) {
+    let member = format!("tea:{session}");
+    // 1. Team board (`TEA_TEAM_DIR` override or `<tea home>/projects/<key>/team`).
+    let board = tea_team::Board::discover(cwd, &tea_config::default_config_dir());
+    if let Ok(snapshot) = board.snapshot() {
+        for task in snapshot.tasks.values() {
+            if task.owner.as_deref() != Some(member.as_str()) {
+                continue;
+            }
+            if matches!(task.status, tea_team::TaskStatus::Done | tea_team::TaskStatus::Cancelled) {
+                continue;
+            }
+            let _ = tea_team::tools::call_tool(
+                &board,
+                "user",
+                "team_task_update",
+                &serde_json::json!({
+                    "id": task.id,
+                    "rev": task.rev,
+                    "release": true,
+                    "note": "owner session deleted",
+                }),
+            );
+        }
+    }
+    if board.is_member(&member).unwrap_or(false) {
+        let _ = board.leave_member(&member, "session deleted");
+    }
+    // 2. Orchestrator task store.
+    let _ = crate::orchestrate::cancel_tasks_for_session(cwd, session);
+    // 3. Agent hub directives/worktrees.
+    cascade_agents_state(session);
+}
+
+/// Drop `tea:<session>` keys from `directives` and `worktrees` in the agent
+/// hub state file, preserving every other field and entry (best-effort; a
+/// missing or malformed file is left untouched).
+fn cascade_agents_state(session: &str) {
+    let path = tea_agents::AgentPaths::detect().state_path;
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let key = format!("tea:{session}");
+    let mut changed = false;
+    for field in ["directives", "worktrees"] {
+        if let Some(map) = value.get_mut(field).and_then(|v| v.as_object_mut()) {
+            changed |= map.remove(&key).is_some();
+        }
+    }
+    if !changed {
+        return;
+    }
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&value) {
+        bytes.push(b'\n');
+        let _ = tea_config::write_private_atomic(&path, &bytes);
+    }
 }
 
 /// Replay an existing session log for resume: repair dangling tool calls
@@ -513,6 +638,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
                     "provider": cfg.provider
                 }),
             );
+            let title = session_title(&args.task);
+            register_new_session(&cwd, &session_id, &events_path, title.as_deref());
             (log, None)
         }
     };
@@ -556,11 +683,13 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         Some(raw) => tea_llm::normalize_reasoning_effort(raw).map_err(|e| anyhow::anyhow!("{e}"))?,
         None => None,
     };
-    let run_cfg = RunConfig {
+    let max_steps = args.max_steps;
+    let max_tool_calls = if max_steps > 0 { max_steps.saturating_mul(4).max(128) } else { 0 };
+    let mut run_cfg = RunConfig {
         model: cfg.model.clone(),
         max_output_tokens: cfg.max_output_tokens,
         temperature: cfg.temperature,
-        budget: Budget { max_steps: args.max_steps, max_tool_calls: 128 },
+        budget: Budget { max_steps, max_tool_calls },
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 40,
@@ -569,8 +698,14 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort,
-        step_timeout_ms: args.step_timeout.map(|s| s.min(3600) as u64 * 1000).unwrap_or(0),
+        step_timeout_ms: resolve_step_timeout_ms(args.step_timeout),
+        compaction_threshold_ratio: 0.9,
+        compaction_headroom_tokens: 32_768,
+        compaction_summary_max_tokens: 2048,
+        team_enabled: true,
+        team_home: None,
     };
+    apply_effective_settings(&mut run_cfg, &eff);
     let outcome = match history {
         Some(history) => runner.resume_turn(history, &args.task, &run_cfg, CancellationToken::new()).await,
         None => runner.run_turn(&args.task, &run_cfg, CancellationToken::new()).await,
@@ -611,9 +746,9 @@ pub struct RpcArgs {
     pub cwd: Option<PathBuf>,
     /// Resume an existing session (id or events.jsonl path); new events append to it.
     pub resume: Option<String>,
-    /// Per-turn step budget (default 128).
+    /// Per-turn step budget (default 0 = unlimited).
     pub max_steps: Option<u32>,
-    /// Per-tool-step timeout in seconds (0/None = no limit).
+    /// Per-tool-step timeout in seconds (None = default 300, 0 = no limit).
     pub step_timeout: Option<u32>,
     /// Reasoning effort: off|low|medium|high|default|auto.
     pub reasoning_effort: Option<String>,
@@ -677,6 +812,7 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
                     "project_config_loaded": eff.project_config_loaded,
                 }),
             );
+            register_new_session(&cwd, &session_id, &events_path, None);
             log
         }
     };
@@ -688,9 +824,10 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     let mut run_cfg = RunConfig::new(cfg.model.clone());
     run_cfg.max_output_tokens = cfg.max_output_tokens;
     run_cfg.temperature = cfg.temperature;
-    let max_steps = args.max_steps.unwrap_or(128).clamp(1, 2000);
-    run_cfg.budget = Budget { max_steps, max_tool_calls: max_steps.saturating_mul(4).max(128) };
-    run_cfg.step_timeout_ms = args.step_timeout.map(|s| s.min(3600) as u64 * 1000).unwrap_or(0);
+    let max_steps = args.max_steps.unwrap_or(0);
+    let max_tool_calls = if max_steps > 0 { max_steps.saturating_mul(4).max(128) } else { 0 };
+    run_cfg.budget = Budget { max_steps, max_tool_calls };
+    run_cfg.step_timeout_ms = resolve_step_timeout_ms(args.step_timeout);
     run_cfg.reasoning_effort = match args.reasoning_effort.as_deref() {
         Some(raw) => tea_llm::normalize_reasoning_effort(raw).map_err(|e| anyhow::anyhow!("{e}"))?,
         None => None,
@@ -701,6 +838,11 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     run_cfg.scope_allow = eff.config.scope_allow.clone();
     run_cfg.role_models = role_models(&eff);
     run_cfg.compaction_llm = eff.config.compaction_llm.unwrap_or(false);
+    // Apply `[compaction]` + `[team]` from config (clamped in the helper).
+    // `team_home` stays rooted at this config dir so tests/embedded hosts stay
+    // isolated from the user's real `~/.tea`.
+    apply_effective_settings(&mut run_cfg, &eff);
+    run_cfg.team_home = Some(tea_config::default_config_dir());
     let rpc_verifier_model = verifier_model(&eff, &cfg.model);
     let rpc_subagent = subagent_config(&eff);
     let lsp = if eff.config.lsp_enabled.unwrap_or(true) { tea_lsp::LspDiagnostics::detect(&cwd) } else { None };
@@ -743,7 +885,8 @@ pub enum SessionsAction {
     Fork { session: String, upto: u64, json: bool },
     Rewind { session: String, to: u64, json: bool },
     Export { session: String, out: Option<PathBuf>, json: bool },
-    Delete { session: String, json: bool },
+    Delete { session: String, timeout: u64, no_cascade: bool, json: bool },
+    Gc { json: bool },
 }
 
 pub struct SessionsArgs {
@@ -902,6 +1045,16 @@ fn branch_session(cwd: &std::path::Path, session: &str, upto: u64, label: &str, 
         content.push('\n');
     }
     std::fs::write(&out_path, content)?;
+    // Registry (best effort): the fork is registered with the source session as
+    // its parent, then a `SessionForked` event records where it branched from.
+    let sessions_root = tea_workspace::sessions::sessions_root(cwd);
+    let cwd_s = cwd.display().to_string();
+    let out_s = out_path.display().to_string();
+    let _ = tea_workspace::registry::register_session(&sessions_root, &new_id, &out_s, Some(&log.session_id), Some(&cwd_s), None);
+    let _ = tea_workspace::registry::append_registry_event(
+        &sessions_root,
+        tea_workspace::registry::RegistryEvent::SessionForked { session_id: new_id.clone(), from: log.session_id.clone(), at_seq: upto },
+    );
     if json {
         println!(
             "{}",
@@ -1057,8 +1210,39 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        SessionsAction::Delete { session, json } => {
-            let deleted = tea_workspace::sessions::delete_session(&cwd, &session).map_err(|e| anyhow::anyhow!("{e}"))?;
+        SessionsAction::Delete { session, timeout, no_cascade, json } => {
+            // Capture the removed path before deletion (kept in the `deleted` output field).
+            // Validate the id first so the joins below can never traverse outside the roots.
+            tea_workspace::sessions::validate_session_id(&session).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let new_root = tea_workspace::sessions::sessions_root(&cwd);
+            let legacy_root = tea_workspace::sessions::legacy_sessions_root(&cwd);
+            let new_path = new_root.join(&session);
+            let legacy_path = legacy_root.join(&session);
+            let deleted = if std::fs::symlink_metadata(&new_path).is_ok() {
+                new_path
+            } else if std::fs::symlink_metadata(&legacy_path).is_ok() {
+                legacy_path
+            } else {
+                new_path
+            };
+            let opts = tea_workspace::sessions::DeleteOptions { cleanup_timeout_ms: timeout, cascade: !no_cascade };
+            // Cascade cleanup (team board, orchestrator store, agent hub state)
+            // runs before the session is tombstoned/removed; `--no-cascade`
+            // skips it. All steps are best-effort.
+            let mut cascade = |sid: &str| cascade_session_delete(&cwd, sid);
+            let evict_cwd = cwd.clone();
+            let mut evict = move |sid: &str| {
+                let index_dir = tea_search::default_index_dir(&tea_config::default_config_dir(), &evict_cwd);
+                if let Ok(engine) = tea_search::SessionSearch::open(&index_dir) {
+                    let _ = engine.evict(sid);
+                }
+            };
+            let report = tea_workspace::sessions::delete_session_ex(&cwd, &session, "user", opts, &mut cascade, &mut evict).map_err(|e| match e {
+                tea_workspace::sessions::DeleteError::Busy { waited_ms } => {
+                    anyhow::anyhow!("session is busy (a writer holds the lock after {waited_ms} ms); a tombstone remains, retry or run te sessions gc")
+                }
+                other => anyhow::anyhow!("{other}"),
+            })?;
             if json {
                 println!(
                     "{}",
@@ -1066,11 +1250,36 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                         "ok": true,
                         "session": session,
                         "deleted": deleted.display().to_string(),
+                        "reclaimed_bytes": report.reclaimed_bytes,
+                        "waited_ms": report.waited_ms,
                     })
                 );
             } else {
                 println!("deleted session {session}");
                 println!("path: {}", deleted.display());
+                println!("reclaimed: {} bytes (waited {} ms)", report.reclaimed_bytes, report.waited_ms);
+            }
+            Ok(0)
+        }
+        SessionsAction::Gc { json } => {
+            let finished = tea_workspace::sessions::gc_tombstones(&cwd, "user");
+            if !finished.is_empty() {
+                // Best-effort: drop the finished sessions from the search index too.
+                let index_dir = tea_search::default_index_dir(&tea_config::default_config_dir(), &cwd);
+                if let Ok(engine) = tea_search::SessionSearch::open(&index_dir) {
+                    for sid in &finished {
+                        let _ = engine.evict(sid);
+                    }
+                }
+            }
+            if json {
+                println!("{}", serde_json::json!({"finished": finished}));
+            } else if finished.is_empty() {
+                println!("no tombstones to collect");
+            } else {
+                for sid in &finished {
+                    println!("{sid}");
+                }
             }
             Ok(0)
         }
@@ -1321,6 +1530,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
                 "session/created",
                 serde_json::json!({"cwd": cwd.display().to_string(), "model": cfg.model, "provider": cfg.provider, "transport": "tui", "trusted": eff.trusted}),
             );
+            register_new_session(&cwd, &session_id, &events_path, None);
             (log, false)
         }
     };
@@ -1360,11 +1570,11 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     if !hooks.is_empty() {
         runner = runner.with_hooks(Arc::new(tea_core::CommandHookRunner { hooks, workspace: cwd.clone() }));
     }
-    let run_cfg = RunConfig {
+    let mut run_cfg = RunConfig {
         model: cfg.model.clone(),
         max_output_tokens: cfg.max_output_tokens,
         temperature: cfg.temperature,
-        budget: Budget { max_steps: 32, max_tool_calls: 128 },
+        budget: Budget { max_steps: 0, max_tool_calls: 0 },
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 40,
@@ -1373,8 +1583,14 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
         reasoning_effort: None,
-        step_timeout_ms: 0,
+        step_timeout_ms: resolve_step_timeout_ms(None),
+        compaction_threshold_ratio: 0.9,
+        compaction_headroom_tokens: 32_768,
+        compaction_summary_max_tokens: 2048,
+        team_enabled: true,
+        team_home: None,
     };
+    apply_effective_settings(&mut run_cfg, &eff);
     println!("Tea TUI · provider {} · model {} · policy {:?}", cfg.provider, cfg.model, policy_mode);
     println!("Type a task and press Enter. /help for commands, /quit to exit.");
     let mut first_turn = !has_history;
@@ -1909,6 +2125,28 @@ fn mcp_add(config_dir: &std::path::Path, name: Option<&str>, fields: &McpServerF
         );
     }
     let saved = tea_config::mcp_config::upsert_mcp_server(config_dir, &entry).map_err(anyhow::Error::msg)?;
+    // Audit gate for the newly added MCP server definition (skipped for the
+    // offline mock provider; `TEA_AUDIT_ALLOW_ONCE=1` allows a blocked add once).
+    let artifact = crate::audit_gate::mcp_artifact_for_entry(&entry);
+    let gate = crate::audit_gate::gate_install_artifact(&artifact);
+    let gate_code = crate::audit_gate::report_install_gate(&gate, json);
+    if gate_code != 0 {
+        if json {
+            let meta = mcp_server_meta_json(&entry, "user", false, entry.enabled, entry.enabled);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "blocked": true,
+                    "action": "blocked",
+                    "path": tea_config::user_mcp_config_path(config_dir).display().to_string(),
+                    "server": meta,
+                    "error": "audit blocked the MCP server definition",
+                })
+            );
+        }
+        return Ok(gate_code);
+    }
     print_saved_mcp_server("added", &entry, config_dir, saved.servers.len(), json);
     Ok(0)
 }
@@ -2290,7 +2528,9 @@ pub fn doctor() -> anyhow::Result<i32> {
     println!("compaction llm summary: {}", if eff.config.compaction_llm.unwrap_or(false) { "on" } else { "off" });
     match subagent_config(&eff) {
         Some(sa) => {
-            println!("subagent: enabled (read_only={} max_steps={} max_depth={} timeout_ms={})", sa.read_only, sa.max_steps, sa.max_depth, sa.timeout_ms)
+            let steps = if sa.max_steps == 0 { "unlimited".to_string() } else { sa.max_steps.to_string() };
+            let timeout = if sa.timeout_ms == 0 { "unlimited".to_string() } else { format!("{}ms", sa.timeout_ms) };
+            println!("subagent: enabled (read_only={} max_steps={} max_depth={} timeout_ms={})", sa.read_only, steps, sa.max_depth, timeout)
         }
         None => println!("subagent: disabled"),
     }
@@ -2541,7 +2781,7 @@ mod tests {
         let sa = subagent_config(&eff).expect("subagent enabled");
         assert!(!sa.read_only);
         assert_eq!(sa.max_depth, 4, "max_depth clamped to 4");
-        assert_eq!(sa.max_steps, 1, "max_steps 0 clamped to 1");
+        assert_eq!(sa.max_steps, 0, "max_steps 0 = unlimited");
         assert_eq!(sa.timeout_ms, 5000);
 
         // Explicit disable: verifier off, subagent off; default verifier follows verifier_model presence.
@@ -2558,6 +2798,85 @@ mod tests {
         let eff4 = tea_config::load_effective_in(&ws, &cfg);
         assert_eq!(verifier_model(&eff4, "main"), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_defaults_are_unlimited_steps_and_timeout() {
+        let root = std::env::temp_dir().join(format!("tea_cli_subagent_defaults_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let sa = subagent_config(&eff).expect("subagent enabled by default");
+        assert_eq!(sa.max_steps, 0, "default max_steps = 0 (unlimited)");
+        assert_eq!(sa.timeout_ms, 0, "default timeout_ms = 0 (unlimited)");
+        // A positive total timeout is capped at 30 minutes.
+        std::fs::write(cfg.join("config.toml"), "[subagent]\ntimeout_ms = 99999999\n").unwrap();
+        let eff2 = tea_config::load_effective_in(&ws, &cfg);
+        assert_eq!(subagent_config(&eff2).unwrap().timeout_ms, 1_800_000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_effective_settings_clamps_compaction_and_applies_team() {
+        let root = std::env::temp_dir().join(format!("tea_cli_apply_settings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        // Defaults (no [compaction]/[team]): RunConfig defaults kept, team enabled.
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let mut run_cfg = RunConfig::new("m");
+        apply_effective_settings(&mut run_cfg, &eff);
+        assert_eq!(run_cfg.compaction_threshold_ratio, 0.9);
+        assert_eq!(run_cfg.compaction_headroom_tokens, 32_768);
+        assert_eq!(run_cfg.compaction_summary_max_tokens, 2048);
+        assert!(run_cfg.team_enabled, "team defaults to enabled");
+
+        // Out-of-range values are clamped; team.enabled = false is applied.
+        std::fs::write(
+            cfg.join("tea_config.toml"),
+            "[compaction]\nthreshold_ratio = 0.99\nheadroom_tokens = 100\nsummary_max_tokens = 99999\n[team]\nenabled = false\n",
+        )
+        .unwrap();
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let mut run_cfg = RunConfig::new("m");
+        apply_effective_settings(&mut run_cfg, &eff);
+        assert_eq!(run_cfg.compaction_threshold_ratio, 0.95);
+        assert_eq!(run_cfg.compaction_headroom_tokens, 1024);
+        assert_eq!(run_cfg.compaction_summary_max_tokens, 16384);
+        assert!(!run_cfg.team_enabled);
+
+        // Low-side clamps too, and in-range values pass through unchanged.
+        std::fs::write(cfg.join("tea_config.toml"), "[compaction]\nthreshold_ratio = 0.1\nheadroom_tokens = 9_999_999\nsummary_max_tokens = 1\n").unwrap();
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let mut run_cfg = RunConfig::new("m");
+        apply_effective_settings(&mut run_cfg, &eff);
+        assert_eq!(run_cfg.compaction_threshold_ratio, 0.5);
+        assert_eq!(run_cfg.compaction_headroom_tokens, 1_000_000);
+        assert_eq!(run_cfg.compaction_summary_max_tokens, 256);
+        assert!(run_cfg.team_enabled);
+
+        std::fs::write(cfg.join("tea_config.toml"), "[compaction]\nthreshold_ratio = 0.75\nheadroom_tokens = 8192\nsummary_max_tokens = 1024\n").unwrap();
+        let eff = tea_config::load_effective_in(&ws, &cfg);
+        let mut run_cfg = RunConfig::new("m");
+        apply_effective_settings(&mut run_cfg, &eff);
+        assert_eq!(run_cfg.compaction_threshold_ratio, 0.75);
+        assert_eq!(run_cfg.compaction_headroom_tokens, 8192);
+        assert_eq!(run_cfg.compaction_summary_max_tokens, 1024);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_timeout_defaults_to_300s_and_explicit_values_parse() {
+        assert_eq!(resolve_step_timeout_ms(None), 300_000, "default per-step timeout is 300 s");
+        assert_eq!(resolve_step_timeout_ms(Some(0)), 0, "explicit 0 disables the per-step limit");
+        assert_eq!(resolve_step_timeout_ms(Some(45)), 45_000);
+        assert_eq!(resolve_step_timeout_ms(Some(99_999)), 3_600_000, "clamped to 1 h");
     }
 
     #[test]
@@ -2890,23 +3209,39 @@ mod tests {
         }
 
         // JSON mode: removes the directory tree from the Tea home and keeps other sessions.
-        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_del_json".to_string(), json: true }, cwd: Some(ws.clone()) }).unwrap();
+        let code = sessions(SessionsArgs {
+            cmd: SessionsAction::Delete { session: "ses_del_json".to_string(), timeout: 5000, no_cascade: false, json: true },
+            cwd: Some(ws.clone()),
+        })
+        .unwrap();
         assert_eq!(code, 0);
         assert!(!new_root.join("ses_del_json").exists(), "delete must remove the session directory");
         assert!(new_root.join("ses_keep/events.jsonl").is_file(), "other sessions stay intact");
 
         // Human mode also succeeds.
-        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_del_text".to_string(), json: false }, cwd: Some(ws.clone()) }).unwrap();
+        let code = sessions(SessionsArgs {
+            cmd: SessionsAction::Delete { session: "ses_del_text".to_string(), timeout: 5000, no_cascade: false, json: false },
+            cwd: Some(ws.clone()),
+        })
+        .unwrap();
         assert_eq!(code, 0);
         assert!(!new_root.join("ses_del_text").exists());
 
         // Legacy fallback: deletes the session from `<workspace>/.tea/sessions`.
-        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_del_legacy".to_string(), json: true }, cwd: Some(ws.clone()) }).unwrap();
+        let code = sessions(SessionsArgs {
+            cmd: SessionsAction::Delete { session: "ses_del_legacy".to_string(), timeout: 5000, no_cascade: false, json: true },
+            cwd: Some(ws.clone()),
+        })
+        .unwrap();
         assert_eq!(code, 0);
         assert!(!legacy_root.join("ses_del_legacy").exists(), "legacy-only session must be deleted too");
 
         // Deleting a new-root session also clears a stale legacy duplicate.
-        let code = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_keep".to_string(), json: true }, cwd: Some(ws.clone()) }).unwrap();
+        let code = sessions(SessionsArgs {
+            cmd: SessionsAction::Delete { session: "ses_keep".to_string(), timeout: 5000, no_cascade: false, json: true },
+            cwd: Some(ws.clone()),
+        })
+        .unwrap();
         assert_eq!(code, 0);
         assert!(!new_root.join("ses_keep").exists());
         assert!(!legacy_root.join("ses_keep").exists(), "stale legacy duplicate must not resurface");
@@ -2917,12 +3252,26 @@ mod tests {
         }
 
         // Missing and traversal ids surface as errors (main exits non-zero).
-        let missing = sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "ses_missing".to_string(), json: false }, cwd: Some(ws.clone()) });
+        let missing = sessions(SessionsArgs {
+            cmd: SessionsAction::Delete { session: "ses_missing".to_string(), timeout: 5000, no_cascade: false, json: false },
+            cwd: Some(ws.clone()),
+        });
         assert!(missing.is_err());
-        let traversal =
-            sessions(SessionsArgs { cmd: SessionsAction::Delete { session: "../sessions/ses_keep".to_string(), json: true }, cwd: Some(ws.clone()) });
+        let traversal = sessions(SessionsArgs {
+            cmd: SessionsAction::Delete { session: "../sessions/ses_keep".to_string(), timeout: 5000, no_cascade: false, json: true },
+            cwd: Some(ws.clone()),
+        });
         assert!(traversal.is_err());
         assert!(new_root.join("ses_keep/events.jsonl").is_file(), "failed deletes must not touch files");
+
+        // `--no-cascade` / custom timeout still delete cleanly.
+        let code = sessions(SessionsArgs {
+            cmd: SessionsAction::Delete { session: "ses_keep".to_string(), timeout: 0, no_cascade: true, json: true },
+            cwd: Some(ws.clone()),
+        })
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(!new_root.join("ses_keep").exists());
         let _ = std::fs::remove_dir_all(&root);
         std::env::remove_var("TEA_CONFIG_DIR");
     }

@@ -4,12 +4,22 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use tea_team::{BoardState, USER_MEMBER};
 
 pub const MAX_EVENTS: usize = 5000;
 pub const MAX_ITEMS: usize = 2000;
 pub const MAX_LOG: usize = 500;
 pub const MAX_STREAM_CHARS: usize = 400_000;
 pub const MAX_TASK_STREAM_CHARS: usize = 120_000;
+/// Maximum length (in Unicode scalar values) of a quote captured from the chat into the
+/// composer or the side-question input.
+pub const MAX_QUOTE_CHARS: usize = 4000;
+/// Upper bound for a streamed side-question answer (deltas beyond it are dropped).
+pub const MAX_SIDE_ANSWER_CHARS: usize = 200_000;
+/// Default / minimum / maximum width in logical px of the docked side-question panel.
+pub const SIDE_PANEL_DEFAULT_W: f32 = 360.0;
+pub const SIDE_PANEL_MIN_W: f32 = 260.0;
+pub const SIDE_PANEL_MAX_W: f32 = 560.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Connection {
@@ -71,6 +81,34 @@ pub struct ApprovalRequest {
     pub preview: String,
     pub rememberable: bool,
     pub task_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// Pending `ask_user_question` request awaiting an answer in the UI.
+#[derive(Clone, Debug)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+    pub mode: String,
+    pub timeout_secs: Option<u32>,
+}
+
+/// Pending Computer Use per-application consent request (`consent_request`
+/// RPC record) awaiting a decision in the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingConsent {
+    pub request_id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub exe_path: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -141,6 +179,109 @@ pub struct OrchState {
     pub streams: HashMap<String, String>,
 }
 
+/// UI-only state for the shared Team board view (crate `tea-team`). Kept on `NativeApp`
+/// as `pub team: TeamState`; the projection is loaded / refreshed by background workers
+/// and every mutation re-snapshots the board.
+pub struct TeamState {
+    /// Latest board projection replayed from `board.jsonl` (`None` until the first load).
+    pub loaded: Option<BoardState>,
+    /// True while a snapshot or mutation worker is in flight.
+    pub loading: bool,
+    /// Last board / tool error (e.g. a task revision conflict); cleared on the next action.
+    pub error: Option<String>,
+    /// Selected task id for the detail panel.
+    pub selected_task: Option<String>,
+    /// Selected member id for the member detail card.
+    pub selected_member: Option<String>,
+    /// Whether the inline "New task" form is shown in the main column.
+    pub new_task_open: bool,
+    pub new_task_title: String,
+    pub new_task_description: String,
+    /// `"normal"` (default), `"high"` or `"low"`.
+    pub new_task_priority: String,
+    /// Draft comment for the selected task.
+    pub comment_draft: String,
+    /// Draft completion result for the selected task (sent with Complete).
+    pub result_draft: String,
+    /// Draft direct / broadcast message.
+    pub message_draft: String,
+    /// Message recipient member id; `""` or `"*"` broadcasts to everyone.
+    pub message_to: String,
+    /// Whether the compact inbox section in the sidebar is expanded.
+    pub inbox_open: bool,
+}
+
+impl Default for TeamState {
+    fn default() -> Self {
+        Self {
+            loaded: None,
+            loading: false,
+            error: None,
+            selected_task: None,
+            selected_member: None,
+            new_task_open: false,
+            new_task_title: String::new(),
+            new_task_description: String::new(),
+            new_task_priority: "normal".into(),
+            comment_draft: String::new(),
+            result_draft: String::new(),
+            message_draft: String::new(),
+            message_to: String::new(),
+            inbox_open: true,
+        }
+    }
+}
+
+impl TeamState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The human user's read cursor for messages (0 when nothing was marked read yet).
+    pub fn user_cursor(&self) -> u64 {
+        self.loaded.as_ref().and_then(|s| s.read_cursors.get(USER_MEMBER).copied()).unwrap_or(0)
+    }
+
+    /// Messages addressed to the user (direct or broadcast, not from the user) newer
+    /// than the user's read cursor.
+    pub fn user_unread(&self) -> usize {
+        let Some(state) = &self.loaded else { return 0 };
+        unread_addressed_to(state, USER_MEMBER)
+    }
+
+    /// Unread messages from `member_id` addressed to the user (badge on a member row).
+    pub fn unread_from(&self, member_id: &str) -> usize {
+        let Some(state) = &self.loaded else { return 0 };
+        unread_from_member(state, member_id)
+    }
+
+    /// Tasks not in a terminal state (`done` / `cancelled`).
+    pub fn open_task_count(&self) -> usize {
+        self.loaded
+            .as_ref()
+            .map(|s| s.tasks.values().filter(|t| !matches!(t.status, tea_team::TaskStatus::Done | tea_team::TaskStatus::Cancelled)).count())
+            .unwrap_or(0)
+    }
+}
+
+/// Messages addressed to `member_id` (direct or broadcast) excluding its own messages
+/// with a sequence number above its read cursor.
+pub fn unread_addressed_to(state: &BoardState, member_id: &str) -> usize {
+    let cursor = state.read_cursors.get(member_id).copied().unwrap_or(0);
+    state.messages.iter().filter(|m| m.seq > cursor && m.from != member_id && (m.to.is_none() || m.to.as_deref() == Some(member_id))).count()
+}
+
+/// Messages from `from_member` addressed to the human user (direct or broadcast) that are
+/// newer than the user's read cursor.
+pub fn unread_from_member(state: &BoardState, from_member: &str) -> usize {
+    let cursor = state.read_cursors.get(USER_MEMBER).copied().unwrap_or(0);
+    state
+        .messages
+        .iter()
+        .filter(|m| m.seq > cursor && m.from == from_member && m.from != USER_MEMBER && (m.to.is_none() || m.to.as_deref() == Some(USER_MEMBER)))
+        .count()
+}
+
 fn jstr(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
@@ -172,6 +313,174 @@ fn upsert_task(orch: &mut OrchState, task: &Value) {
     }
 }
 
+/// One question/answer exchange in the side-question panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SideMessage {
+    /// The question sent to the sidecar (may start with a `> ` blockquote of selected text).
+    pub question: String,
+    /// Streamed answer; replaced by the authoritative `answer` from the final response.
+    pub answer: String,
+    /// Streamed reasoning text (when the server emits `kind: "reasoning"` deltas).
+    pub reasoning: String,
+    /// True while this message is still receiving deltas.
+    pub streaming: bool,
+    /// The server reported the answer as cancelled (`data.cancelled`).
+    pub cancelled: bool,
+    /// Failure message when the command could not be sent or the server returned an error.
+    pub error: Option<String>,
+}
+
+/// State of the side-question panel: a right-hand mini chat that asks about the main
+/// conversation (pre-quoted selected text) without touching the main chat's history or turn.
+#[derive(Clone, Debug)]
+pub struct SideChatState {
+    pub open: bool,
+    pub messages: Vec<SideMessage>,
+    pub draft: String,
+    pub streaming: bool,
+    /// Id of the in-flight side question (`side_q_<n>`); its final response matches it.
+    pub pending_id: Option<String>,
+    /// Monotonic per-app counter behind `side_q_<n>` ids.
+    pub next_seq: u64,
+    /// Request keyboard focus on the side composer on the next draw.
+    pub focus: bool,
+    /// An IME preedit is active in the side composer (plain Enter then confirms the
+    /// composition instead of sending).
+    pub ime_active: bool,
+    /// User-resized panel width in logical px.
+    pub width: f32,
+}
+
+impl Default for SideChatState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            messages: Vec::new(),
+            draft: String::new(),
+            streaming: false,
+            pending_id: None,
+            next_seq: 0,
+            focus: false,
+            ime_active: false,
+            width: SIDE_PANEL_DEFAULT_W,
+        }
+    }
+}
+
+impl SideChatState {
+    /// Fold one side-question RPC record (`side_question`, `side_question_delta`,
+    /// `side_question_cancel`, `side_question_reset`). Returns true when the record belongs
+    /// to the side-question protocol (whether or not it mutated anything) so the caller can
+    /// keep it away from the main chat.
+    pub fn handle_record(&mut self, record: &Value) -> bool {
+        let Some(obj) = record.as_object() else { return false };
+        if obj.get("type").and_then(|v| v.as_str()) != Some("response") {
+            return false;
+        }
+        let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(cmd, "side_question" | "side_question_delta" | "side_question_cancel" | "side_question_reset") {
+            return false;
+        }
+        let success = obj.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+        let data = obj.get("data").cloned().unwrap_or(Value::Null);
+        match cmd {
+            "side_question_delta" => {
+                if success {
+                    let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or("text");
+                    let delta = data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                    self.apply_delta(kind, delta);
+                }
+            }
+            "side_question" => {
+                let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if id.is_empty() || self.pending_id.as_deref() != Some(id) {
+                    // Stale response for an id that was reset/superseded: drop it.
+                    return true;
+                }
+                if let Some(msg) = self.messages.iter_mut().rev().find(|m| m.streaming) {
+                    msg.streaming = false;
+                    if success {
+                        if let Some(answer) = data.get("answer").and_then(|v| v.as_str()) {
+                            msg.answer = answer.to_string();
+                        }
+                        msg.cancelled = data.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        msg.error = None;
+                    } else {
+                        let err = obj.get("error").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("unknown error");
+                        msg.error = Some(err.to_string());
+                    }
+                }
+                self.streaming = false;
+                self.pending_id = None;
+            }
+            // Cancel / reset acknowledgements carry no state of their own: `reset` clears the
+            // panel immediately and a cancel resolves through the final `side_question`
+            // response (`cancelled: true`).
+            _ => {}
+        }
+        true
+    }
+
+    /// Append a streamed delta to the newest streaming answer (or its reasoning buffer).
+    fn apply_delta(&mut self, kind: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let Some(msg) = self.messages.iter_mut().rev().find(|m| m.streaming) else { return };
+        let reasoning = kind == "reasoning";
+        let field = if reasoning { &mut msg.reasoning } else { &mut msg.answer };
+        let room = MAX_SIDE_ANSWER_CHARS.saturating_sub(field.chars().count());
+        field.extend(delta.chars().take(room));
+    }
+
+    /// Hide the panel and drop the whole side conversation (session switch / new chat).
+    /// The id counter and the chosen panel width survive.
+    pub fn reset_session(&mut self) {
+        let next_seq = self.next_seq;
+        let width = self.width;
+        *self = SideChatState { next_seq, width, ..SideChatState::default() };
+    }
+}
+
+/// Trim quoted text and cap it at [`MAX_QUOTE_CHARS`] characters on a safe char boundary.
+pub fn clamp_quote(text: &str) -> String {
+    text.trim().chars().take(MAX_QUOTE_CHARS).collect()
+}
+
+/// Markdown blockquote lines: every line of `text` prefixed with `"> "`.
+pub fn blockquote_lines(text: &str) -> String {
+    text.trim().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+}
+
+/// Prompt text actually sent for a chat message: the optional quote as a Markdown
+/// blockquote block, a blank line, then the typed draft. An empty draft sends the quote
+/// alone; without a quote the draft is returned unchanged (trimmed).
+pub fn compose_prompt_text(quote: Option<&str>, draft: &str) -> String {
+    let draft = draft.trim();
+    match quote.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            let quoted = blockquote_lines(q);
+            if draft.is_empty() {
+                quoted
+            } else {
+                format!("{quoted}\n\n{draft}")
+            }
+        }
+        None => draft.to_string(),
+    }
+}
+
+/// Prepend a blockquote block to a side-question draft, replacing an existing leading
+/// quote block while keeping whatever question the user already typed after it.
+pub fn prefix_quote_block(draft: &str, quoted: &str) -> String {
+    let rest = if draft.trim_start().starts_with('>') { draft.find("\n\n").map(|i| draft[i + 2..].trim_start()).unwrap_or("") } else { draft.trim() };
+    if rest.is_empty() {
+        format!("{quoted}\n\n")
+    } else {
+        format!("{quoted}\n\n{rest}")
+    }
+}
+
 pub struct ChatState {
     pub connection: Connection,
     pub session: Option<Value>,
@@ -198,6 +507,17 @@ pub struct ChatState {
     pub stream: HashMap<String, StreamBuf>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub approval_history: Vec<Value>,
+    /// Pending `ask_user_question` requests (drawn as a question card).
+    pub pending_questions: Vec<PendingQuestion>,
+    /// Pending Computer Use app-consent requests (drawn as a consent card).
+    pub pending_consents: Vec<PendingConsent>,
+    /// Accumulated labels while multi-selecting answers to the first pending question.
+    pub question_selected: Vec<String>,
+    /// Free-text answer draft for the first pending question.
+    pub question_text: String,
+    /// Text quoted from the chat ("引用") waiting to be sent with the next prompt; shown
+    /// above the composer input and prefixed as a Markdown blockquote when sending.
+    pub composer_quote: Option<String>,
     pub plan: Option<Plan>,
     pub verify: Option<Value>,
     pub usage: Usage,
@@ -245,6 +565,11 @@ impl ChatState {
             stream: HashMap::new(),
             pending_approvals: Vec::new(),
             approval_history: Vec::new(),
+            pending_questions: Vec::new(),
+            pending_consents: Vec::new(),
+            question_selected: Vec::new(),
+            question_text: String::new(),
+            composer_quote: None,
             plan: None,
             verify: None,
             usage: Usage::default(),
@@ -346,6 +671,8 @@ impl ChatState {
         self.busy = false;
         self.stream.clear();
         self.pending_approvals.clear();
+        self.pending_questions.clear();
+        self.pending_consents.clear();
         if let Some(s) = self.session.as_mut() {
             if let Some(o) = s.as_object_mut() {
                 o.insert("active_turn".into(), Value::Bool(false));
@@ -359,6 +686,66 @@ impl ChatState {
             let cut = self.log.len() - MAX_LOG;
             self.log.drain(..cut);
         }
+    }
+
+    pub fn answer_question(&mut self, id: &str) {
+        self.pending_questions.retain(|q| q.id != id);
+        self.question_selected.clear();
+        self.question_text.clear();
+    }
+
+    /// Remove a pending Computer Use consent request after the user answered it.
+    pub fn answer_consent(&mut self, request_id: &str) {
+        self.pending_consents.retain(|c| c.request_id != request_id);
+    }
+
+    fn apply_consent_request(&mut self, data: &Value) {
+        let Some(request_id) = data.get("request_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { return };
+        if self.pending_consents.iter().any(|c| c.request_id == request_id) {
+            return;
+        }
+        let app_id = data.get("app_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let exe_path = data.get("exe_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| app_id.clone());
+        self.pending_consents.push(PendingConsent {
+            request_id: request_id.to_string(),
+            app_id,
+            app_name: data.get("app_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            exe_path,
+            reason: data.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        });
+    }
+
+    fn apply_question_request(&mut self, data: &Value) {
+        let Some(id) = data.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { return };
+        if self.pending_questions.iter().any(|q| q.id == id) {
+            return;
+        }
+        let options = data
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| {
+                        let label = o.get("label").and_then(|v| v.as_str())?.trim().to_string();
+                        if label.is_empty() {
+                            return None;
+                        }
+                        let description = o.get("description").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                        Some(QuestionOption { label, description })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.pending_questions.push(PendingQuestion {
+            id: id.to_string(),
+            question: data.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            options,
+            multi_select: data.get("multi_select").and_then(|v| v.as_bool()).unwrap_or(false),
+            mode: data.get("mode").and_then(|v| v.as_str()).unwrap_or("blocking").to_string(),
+            timeout_secs: data.get("timeout_secs").and_then(|v| v.as_u64()).map(|n| n.min(u64::from(u32::MAX)) as u32),
+        });
+        self.question_selected.clear();
+        self.question_text.clear();
     }
 
     pub fn answer_approval(&mut self, id: &str, decision: &str, feedback: Option<&str>) {
@@ -431,12 +818,30 @@ impl ChatState {
                 }
             }
             "response" => {
-                // Only failures are folded here; success responses are handled by the app
-                // through the pending-request table.
-                if obj.get("success").and_then(|v| v.as_bool()) != Some(false) {
+                // Successful `user_question_request` / `consent_request` records
+                // carry the pending request (sent with no outer request id).
+                let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                // Side-question records drive the separate side panel
+                // (`NativeApp::handle_side_record`); they never toast in the main chat.
+                if cmd.starts_with("side_question") {
                     return;
                 }
-                let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                if obj.get("success").and_then(|v| v.as_bool()) != Some(false) {
+                    match cmd {
+                        "user_question_request" => {
+                            if let Some(data) = obj.get("data") {
+                                self.apply_question_request(data);
+                            }
+                        }
+                        "consent_request" => {
+                            if let Some(data) = obj.get("data") {
+                                self.apply_consent_request(data);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 let msg = obj.get("error").and_then(|v| v.as_str()).unwrap_or("");
                 let lower = msg.to_ascii_lowercase();
                 if (cmd.starts_with("item_") || cmd.starts_with("task_"))
@@ -740,6 +1145,10 @@ impl ChatState {
                 }
                 self.stream.clear();
                 self.pending_approvals.clear();
+                self.pending_questions.clear();
+                self.pending_consents.clear();
+                self.question_selected.clear();
+                self.question_text.clear();
                 self.outcome = Some(json!({
                     "outcome": get("outcome"),
                     "text": d.get("text").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1020,6 +1429,89 @@ mod tests {
     }
 
     #[test]
+    fn question_request_response_record_populates_pending_question() {
+        let mut s = ChatState::new();
+        s.apply_record(&json!({
+            "type": "response",
+            "command": "user_question_request",
+            "success": true,
+            "data": {
+                "id": "q_c1",
+                "question": "Pick one?",
+                "options": [{"label": "A", "description": "first"}, {"label": "B"}],
+                "multi_select": true,
+                "mode": "blocking",
+                "timeout_secs": 60
+            }
+        }));
+        assert_eq!(s.pending_questions.len(), 1);
+        let q = &s.pending_questions[0];
+        assert_eq!(q.id, "q_c1");
+        assert_eq!(q.question, "Pick one?");
+        assert_eq!(q.options.len(), 2);
+        assert_eq!(q.options[0].description.as_deref(), Some("first"));
+        assert!(q.multi_select);
+        assert_eq!(q.mode, "blocking");
+        assert_eq!(q.timeout_secs, Some(60));
+        // Duplicate delivery is deduped.
+        s.apply_record(&json!({
+            "type": "response",
+            "command": "user_question_request",
+            "success": true,
+            "data": {"id": "q_c1", "question": "Pick one?"}
+        }));
+        assert_eq!(s.pending_questions.len(), 1);
+        s.question_selected.push("A".into());
+        s.question_text = "draft".into();
+        s.answer_question("q_c1");
+        assert!(s.pending_questions.is_empty());
+        assert!(s.question_selected.is_empty());
+        assert!(s.question_text.is_empty());
+    }
+
+    #[test]
+    fn consent_request_record_populates_pending_consent() {
+        let mut s = ChatState::new();
+        let rec = json!({
+            "type": "response",
+            "command": "consent_request",
+            "success": true,
+            "data": {
+                "request_id": "consent_c1",
+                "app_id": "c:\\apps\\demo.exe",
+                "app_name": "demo",
+                "exe_path": "c:\\apps\\demo.exe",
+                "reason": "click Save"
+            }
+        });
+        s.apply_record(&rec);
+        assert_eq!(s.pending_consents.len(), 1);
+        let c = &s.pending_consents[0];
+        assert_eq!(c.request_id, "consent_c1");
+        assert_eq!(c.app_id, "c:\\apps\\demo.exe");
+        assert_eq!(c.app_name, "demo");
+        assert_eq!(c.exe_path, "c:\\apps\\demo.exe");
+        assert_eq!(c.reason, "click Save");
+        // Duplicate delivery is deduped by request id.
+        s.apply_record(&rec);
+        assert_eq!(s.pending_consents.len(), 1);
+        // A missing `exe_path` falls back to `app_id`; a request without an id is ignored.
+        s.apply_record(&json!({
+            "type": "response", "command": "consent_request", "success": true,
+            "data": {"request_id": "consent_c2", "app_id": "d:\\x.exe", "app_name": "x", "reason": "r"}
+        }));
+        assert_eq!(s.pending_consents[1].exe_path, "d:\\x.exe");
+        s.apply_record(&json!({"type": "response", "command": "consent_request", "success": true, "data": {"app_id": "no-id"}}));
+        assert_eq!(s.pending_consents.len(), 2);
+        s.answer_consent("consent_c1");
+        assert_eq!(s.pending_consents.len(), 1);
+        assert_eq!(s.pending_consents[0].request_id, "consent_c2");
+        // `turn/ended` clears any unanswered consent requests.
+        s.apply_event(&ev(1, "turn/ended", json!({"outcome": "finished"})));
+        assert!(s.pending_consents.is_empty());
+    }
+
+    #[test]
     fn hydrate_rebuilds_from_history() {
         let mut s = ChatState::new();
         s.workspace = "/w".into();
@@ -1059,5 +1551,173 @@ mod tests {
         assert!(s.has_older);
         s.reset_timeline();
         assert!(!s.has_older, "reset_timeline clears the omitted marker");
+    }
+
+    #[test]
+    fn team_state_computes_unread_badges_and_open_tasks() {
+        let mut s = TeamState::new();
+        assert!(s.inbox_open, "the compact inbox is expanded by default");
+        assert_eq!(s.user_unread(), 0);
+        assert_eq!(s.unread_from("claude:a"), 0);
+        assert_eq!(s.open_task_count(), 0);
+
+        let msg = |id: &str, from: &str, to: Option<&str>, seq: u64| tea_team::BoardMessage {
+            id: id.into(),
+            from: from.into(),
+            to: to.map(str::to_string),
+            text: "hi".into(),
+            kind: "note".into(),
+            refs: vec![],
+            ts: "2026-01-01T00:00:00Z".into(),
+            seq,
+        };
+        let task = |id: &str, status: &str| -> tea_team::Task {
+            serde_json::from_value(json!({
+                "id": id, "title": "t", "description": "", "status": status, "owner": null,
+                "deps": [], "priority": "normal", "tags": [], "files": [], "result": null,
+                "created_by": "user", "created_seq": 1, "rev": 1, "comments": []
+            }))
+            .unwrap()
+        };
+        let mut state = tea_team::BoardState {
+            messages: vec![
+                msg("M-1", "claude:a", None, 2),            // broadcast from claude:a
+                msg("M-2", "claude:a", Some("user"), 3),    // direct to user
+                msg("M-3", "user", Some("claude:a"), 4),    // the user's own message
+                msg("M-4", "codex:b", Some("claude:a"), 5), // direct to another member
+            ],
+            last_seq: 5,
+            ..Default::default()
+        };
+        state.tasks.insert("T-1".into(), task("T-1", "todo"));
+        state.tasks.insert("T-2".into(), task("T-2", "done"));
+        s.loaded = Some(state);
+
+        assert_eq!(s.user_unread(), 2, "broadcast + direct to the user; the user's own message is excluded");
+        assert_eq!(s.unread_from("claude:a"), 2);
+        assert_eq!(s.unread_from("codex:b"), 0, "codex:b wrote to claude:a, not the user");
+        assert_eq!(unread_addressed_to(s.loaded.as_ref().unwrap(), "claude:a"), 2, "M-3 and M-4 are addressed to claude:a");
+        assert_eq!(s.open_task_count(), 1, "done tasks are not open");
+
+        s.loaded.as_mut().unwrap().read_cursors.insert("user".into(), 3);
+        assert_eq!(s.user_unread(), 0, "messages up to the user's cursor are read");
+        assert_eq!(s.unread_from("claude:a"), 0);
+        assert_eq!(s.user_cursor(), 3);
+    }
+
+    #[test]
+    fn quote_helpers_compose_blockquote_prefix_and_cap() {
+        assert_eq!(blockquote_lines("one\ntwo"), "> one\n> two");
+        assert_eq!(blockquote_lines("  padded  "), "> padded");
+        assert_eq!(compose_prompt_text(None, "  hello "), "hello");
+        assert_eq!(compose_prompt_text(Some("   "), "hello"), "hello", "a blank quote is ignored");
+        assert_eq!(compose_prompt_text(Some("ref line"), "  my take "), "> ref line\n\nmy take");
+        assert_eq!(compose_prompt_text(Some("a\nb"), ""), "> a\n> b", "an empty draft sends the quote alone");
+        // The cap counts characters, never splitting a multi-byte scalar.
+        let long = "界".repeat(MAX_QUOTE_CHARS + 25);
+        let capped = clamp_quote(&long);
+        assert_eq!(capped.chars().count(), MAX_QUOTE_CHARS);
+        assert!(capped.chars().all(|c| c == '界'));
+        assert_eq!(clamp_quote("   \n "), "");
+        // Side-input quote prefixing replaces a leading quote but keeps a typed question.
+        assert_eq!(prefix_quote_block("", "> new"), "> new\n\n");
+        assert_eq!(prefix_quote_block("my question", "> new"), "> new\n\nmy question");
+        assert_eq!(prefix_quote_block("> old\n\nmy question", "> new"), "> new\n\nmy question");
+        assert_eq!(prefix_quote_block("> old", "> new"), "> new\n\n");
+    }
+
+    #[test]
+    fn side_chat_streams_deltas_and_resolves_final_response() {
+        let mut s = SideChatState::default();
+        // Records from the main chat protocol are not claimed.
+        assert!(!s.handle_record(&json!({"type": "response", "command": "prompt", "success": true})));
+        assert!(!s.handle_record(&json!({"type": "event", "event": {}})));
+
+        s.messages.push(SideMessage { question: "why?".into(), streaming: true, ..Default::default() });
+        s.streaming = true;
+        s.pending_id = Some("side_q_1".into());
+        // Text and reasoning deltas append to the streaming message.
+        assert!(s.handle_record(&json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "text", "delta": "Because "}})));
+        assert!(s.handle_record(&json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "text", "delta": "it is."}})));
+        assert!(s.handle_record(
+            &json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "reasoning", "delta": "thinking"}})
+        ));
+        assert_eq!(s.messages[0].answer, "Because it is.");
+        assert_eq!(s.messages[0].reasoning, "thinking");
+        assert!(s.messages[0].streaming);
+        // A response for another id is ignored, and cancel/reset acks are consumed silently.
+        assert!(s.handle_record(
+            &json!({"type": "response", "command": "side_question", "success": true, "id": "side_q_9", "data": {"answer": "nope", "cancelled": false}})
+        ));
+        assert!(s.messages[0].streaming, "mismatched id leaves the stream intact");
+        assert_eq!(s.pending_id.as_deref(), Some("side_q_1"));
+        assert!(s.handle_record(&json!({"type": "response", "command": "side_question_cancel", "success": true})));
+        assert!(s.handle_record(&json!({"type": "response", "command": "side_question_reset", "success": true})));
+        assert!(s.streaming && s.pending_id.is_some(), "acks alone do not resolve the stream");
+        // Final response: the authoritative answer replaces the streamed text.
+        assert!(s.handle_record(&json!({"type": "response", "command": "side_question", "success": true, "id": "side_q_1", "data": {"answer": "Because it is final.", "cancelled": false}})));
+        assert_eq!(s.messages[0].answer, "Because it is final.");
+        assert!(!s.messages[0].streaming);
+        assert!(!s.messages[0].cancelled);
+        assert!(!s.streaming);
+        assert!(s.pending_id.is_none());
+
+        // Cancelled response sets cancelled and keeps the partial answer.
+        s.messages.push(SideMessage { question: "q2".into(), streaming: true, answer: "partial".into(), ..Default::default() });
+        s.streaming = true;
+        s.pending_id = Some("side_q_2".into());
+        assert!(s.handle_record(
+            &json!({"type": "response", "command": "side_question", "success": true, "id": "side_q_2", "data": {"answer": "partial", "cancelled": true}})
+        ));
+        assert!(s.messages[1].cancelled);
+        assert!(!s.streaming);
+        assert!(s.pending_id.is_none());
+
+        // Failure response records the error.
+        s.messages.push(SideMessage { question: "q3".into(), streaming: true, ..Default::default() });
+        s.streaming = true;
+        s.pending_id = Some("side_q_3".into());
+        assert!(s.handle_record(&json!({"type": "response", "command": "side_question", "success": false, "id": "side_q_3", "error": "model unavailable"})));
+        assert_eq!(s.messages[2].error.as_deref(), Some("model unavailable"));
+        assert!(!s.messages[2].streaming);
+        assert!(!s.streaming);
+        assert!(s.pending_id.is_none());
+        // A late delta with no streaming message is dropped.
+        assert!(s.handle_record(&json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "text", "delta": "late"}})));
+        assert_eq!(s.messages[2].answer, "", "late delta after the final response is dropped");
+    }
+
+    #[test]
+    fn side_chat_reset_session_hides_panel_and_keeps_counter() {
+        let mut s = SideChatState {
+            open: true,
+            next_seq: 4,
+            width: 420.0,
+            draft: "draft".into(),
+            streaming: true,
+            pending_id: Some("side_q_4".into()),
+            ..Default::default()
+        };
+        s.messages.push(SideMessage { question: "q".into(), streaming: true, ..Default::default() });
+        s.reset_session();
+        assert!(!s.open, "a session switch hides the panel");
+        assert!(s.messages.is_empty());
+        assert!(s.draft.is_empty());
+        assert!(!s.streaming);
+        assert!(s.pending_id.is_none());
+        assert_eq!(s.next_seq, 4, "question ids keep incrementing per app");
+        assert_eq!(s.width, 420.0, "the chosen panel width survives a session switch");
+    }
+
+    #[test]
+    fn side_question_records_never_toast_or_touch_the_main_chat() {
+        let mut s = ChatState::new();
+        s.apply_record(&json!({"type": "response", "command": "side_question", "success": false, "id": "side_q_1", "error": "boom"}));
+        assert!(s.toasts.is_empty(), "a failed side question is shown in the side panel, not as a chat toast");
+        s.apply_record(&json!({"type": "response", "command": "side_question_delta", "success": true, "data": {"kind": "text", "delta": "x"}}));
+        assert!(s.stream.is_empty());
+        // Normal command failures still toast.
+        s.apply_record(&json!({"type": "response", "command": "prompt", "success": false, "error": "turn already running"}));
+        assert_eq!(s.toasts.len(), 1);
     }
 }

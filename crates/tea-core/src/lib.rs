@@ -1,7 +1,9 @@
 pub mod approval;
 pub mod attempt;
+pub mod audit_llm;
 pub mod budget;
 pub mod dispatch;
+pub mod env_triage;
 pub mod hooks;
 pub mod injection;
 pub mod kernel;
