@@ -75,6 +75,101 @@ fn repositories_entry(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, sco
     ui.add_space(6.0);
 }
 
+/// Opt-in security audit plugin (`tea-audit`) card on Settings → Plugins.
+///
+/// The audit gates (`plugin_market` install/enable, `skill` first-use, CLI
+/// install gates) are dormant unless the plugin is installed **and** enabled.
+/// This card is the explicit opt-in surface: "Install audit plugin" downloads
+/// `plugins/tea-audit` from the Tea GitHub repository on demand (never bundled,
+/// never installed by default); "Enable audit" / "Disable audit" toggles the
+/// gate; the risk warning is always visible beside those controls.
+fn audit_plugin_card(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
+    let pal = app.theme.palette();
+    let status = tea_workspace::plugins::audit_plugin_status(&tea_workspace::config_dir());
+    app.audit_plugin_rects.clear();
+    egui::Frame::new()
+        .fill(pal.surface_2)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(crate::ui::R_MD))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(RichText::new(t("Security audit plugin")).size(12.5).color(pal.text).strong()).selectable(false));
+                    let (label, fg, bg) = if status.enabled {
+                        (t("Enabled"), pal.success, pal.success_soft)
+                    } else if status.installed {
+                        (t("Installed · disabled"), pal.warning, pal.warning_soft)
+                    } else {
+                        (t("Not installed"), pal.muted, pal.surface)
+                    };
+                    crate::ui::pill(ui, pal, &label, fg, bg, pal.border);
+                    ui.add(egui::Label::new(RichText::new(format!("{} · JiuQing1134/tea plugins/tea-audit", status.name)).size(10.5).color(pal.muted)).selectable(false));
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t("Audits third-party skills, plugins and MCP servers before install or first use. Optional — not installed by default; downloaded on demand from the Tea GitHub repository (plugins/tea-audit)."))
+                            .size(11.0)
+                            .color(pal.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                // Risk warning: always visible above the install/enable/disable controls.
+                egui::Frame::new()
+                    .fill(pal.warning_soft)
+                    .stroke(Stroke::new(1.0_f32, pal.warning))
+                    .corner_radius(CornerRadius::same(crate::ui::R_SM))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(t("Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29)."))
+                                    .size(11.0)
+                                    .color(pal.text),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(t("When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version."))
+                                    .size(11.0)
+                                    .color(pal.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(5.0);
+                let busy = app.plugins.loading;
+                ui.horizontal_wrapped(|ui| {
+                    if status.installed {
+                        let verb = if status.enabled { "disable" } else { "enable" };
+                        let label = t(if status.enabled { "Disable audit" } else { "Enable audit" });
+                        let resp = crate::ui::text_button(ui, pal, &label, if status.enabled { Btn::Ghost } else { Btn::Soft }, !busy);
+                        app.audit_plugin_rects.insert(verb.to_string(), resp.rect);
+                        if resp.clicked() {
+                            app.plugin_action(verb, &status.name, ctx);
+                        }
+                        let rm = crate::ui::text_button(ui, pal, &t("Remove audit plugin"), Btn::DangerGhost, !busy);
+                        app.audit_plugin_rects.insert("remove".to_string(), rm.rect);
+                        if rm.clicked() {
+                            app.plugin_action("remove", &status.name, ctx);
+                        }
+                    } else {
+                        let resp = crate::ui::text_button(ui, pal, &t("Install audit plugin"), Btn::Soft, !busy);
+                        app.audit_plugin_rects.insert("install".to_string(), resp.rect);
+                        if resp.clicked() {
+                            app.plugin_action("install", &status.name, ctx);
+                        }
+                    }
+                });
+            });
+        });
+    ui.add_space(6.0);
+}
+
 /// Dedicated viewport id of the settings OS window (eframe immediate viewport).
 pub(crate) fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("tea-settings-window")
@@ -403,6 +498,7 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                     if !app.plugins.loaded && !app.plugins.loading {
                         app.load_plugins(ctx);
                     }
+                    audit_plugin_card(app, ui, ctx);
                     repositories_entry(app, ui, ctx, "plugins");
                     crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
                 }

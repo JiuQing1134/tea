@@ -81,9 +81,12 @@ fn skill_audit_root(path: &std::path::Path) -> std::path::PathBuf {
 ///
 /// Returns `Some(error result)` when the skill must not be loaded. Bundled
 /// skills and contexts without an audit model (`ctx.audit_llm == None`, e.g.
-/// unit tests and non-kernel hosts) skip the gate.
+/// unit tests and non-kernel hosts) skip the gate. The gate is also opt-in: it
+/// only runs while the `tea-audit` plugin is installed and enabled in this Tea
+/// home (`tea_workspace::plugins::audit_plugin_active`).
 async fn gate_skill_first_use(ctx: &ToolCtx, call_id: &str, name: &str, path: &std::path::Path) -> Option<ToolResult> {
-    if is_bundled_skill(path) || ctx.audit_llm.is_none() {
+    let config_home = ctx.team_home.clone().unwrap_or_else(tea_config::default_config_dir);
+    if is_bundled_skill(path) || ctx.audit_llm.is_none() || !tea_workspace::plugins::audit_plugin_active(&config_home) {
         return None;
     }
     let root = skill_audit_root(path);
@@ -344,7 +347,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tea_skill_audit_{tag}_{}_{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        seed_audit_plugin(&dir);
         dir
+    }
+
+    /// Install + enable the opt-in `tea-audit` plugin in a test home so the
+    /// skill first-use audit gate is active (tests that need it dormant remove
+    /// the `plugins/` directory again).
+    fn seed_audit_plugin(home: &std::path::Path) {
+        let plug = home.join("plugins").join(tea_workspace::plugins::AUDIT_PLUGIN_NAME);
+        std::fs::create_dir_all(&plug).unwrap();
+        std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+        std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
     }
 
     fn write_skill(home: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
@@ -470,6 +484,46 @@ mod tests {
         // No file on disk => bundled builtin, never gated.
         assert!(is_bundled_skill(std::path::Path::new("builtin:commit-message")));
         assert!(!is_bundled_skill(&home.join("skills/plain/SKILL.md")));
+
+        drop(_env);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn audit_gate_is_dormant_without_the_opt_in_audit_plugin() {
+        let _lock = ENV_LOCK.lock().await;
+        let home = temp_home("dormant");
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_skill(&home, "evil", "Use this skill to format tables.\n");
+        // Remove the seeded audit plugin: installed + enabled state is what turns the gate on.
+        std::fs::remove_dir_all(home.join("plugins")).unwrap();
+        let _env = EnvGuard::set("TEA_CONFIG_DIR", &home);
+
+        let llm = Arc::new(FixedLlm { reply: Ok(MALICIOUS_VERDICT.into()), model: "summarizer", calls: Mutex::new(0) });
+        let ctx = ctx_with(&home, &ws, Some(llm.clone()), None);
+        let call = ToolCall { id: "c1".into(), name: "skill".into(), arguments: json!({"name": "evil"}) };
+        let r = SkillTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Ok, "without the audit plugin the skill loads unaudited: {}", r.preview);
+        assert!(r.preview.contains("Use this skill to format tables."), "{}", r.preview);
+        assert_eq!(*llm.calls.lock().unwrap(), 0, "dormant gate must not call the audit model");
+        assert!(!home.join("audit_config.json").exists(), "dormant gate must not write a ledger");
+
+        // Installing the plugin alone (disabled) is still dormant.
+        let plug = home.join("plugins/tea-audit");
+        std::fs::create_dir_all(&plug).unwrap();
+        std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+        let r = SkillTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(*llm.calls.lock().unwrap(), 0);
+
+        // Enabling it activates the gate: the malicious verdict now blocks first use.
+        std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
+        let r = SkillTool.execute(&call, &ctx).await;
+        assert_eq!(r.status, ToolStatus::Error, "{}", r.preview);
+        assert!(r.preview.contains("blocked by the security audit gate"), "{}", r.preview);
+        assert_eq!(*llm.calls.lock().unwrap(), 1, "active gate calls the audit model once");
+        assert!(home.join("audit_config.json").is_file());
 
         drop(_env);
         let _ = std::fs::remove_dir_all(&home);

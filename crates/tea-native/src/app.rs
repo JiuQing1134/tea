@@ -1376,6 +1376,10 @@ pub struct NativeApp {
     pub plugins_search_rect: Option<egui::Rect>,
     pub plugins_list_rect: Option<egui::Rect>,
     pub plugins_scroll_offset: f32,
+    /// Screen rects of the Settings → Plugins → security-audit-plugin card buttons
+    /// (`install` / `enable` / `disable` / `remove`), recorded each frame for the
+    /// headless UI tests.
+    pub audit_plugin_rects: HashMap<String, egui::Rect>,
     /// Screen rect of the "Skill repositories" / "Plugin repositories" toolbar entry inside
     /// the Skills / Plugins views, keyed by scope (`"skills"` / `"plugins"`), recorded for
     /// the headless UI tests to click it.
@@ -1788,6 +1792,7 @@ impl NativeApp {
             plugins_search_rect: None,
             plugins_list_rect: None,
             plugins_scroll_offset: 0.0,
+            audit_plugin_rects: HashMap::new(),
             sources_entry_rects: HashMap::new(),
             chats_new_rect: None,
             cua_enable_rect: None,

@@ -1,0 +1,7 @@
+{
+  "name": "tea-audit",
+  "version": "1.0.0",
+  "description": "Opt-in security audit plugin: audits third-party skills, plugins and MCP servers before install or first use (deterministic scan + model review + trust ledger). Not installed or enabled by default.",
+  "author": "Tea",
+  "skills": ["skills/audit"]
+}

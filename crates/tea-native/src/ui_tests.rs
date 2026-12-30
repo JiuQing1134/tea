@@ -5116,3 +5116,82 @@ fn start_failures_clear_armed_prompts_and_approval_latch() {
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+/// Settings → Plugins → security-audit-plugin card: install / enable / disable /
+/// remove are explicit user actions, the card starts not-installed with the risk
+/// warning visible, installing never enables the gate, and only explicit Enable
+/// activates `audit_plugin_active`.
+#[test]
+fn settings_plugins_audit_plugin_card_installs_enables_and_warns() {
+    let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = temp_dir("audit-cfg");
+    std::env::set_var("TEA_CONFIG_DIR", &cfg);
+    // Local stand-in for the GitHub-hosted `plugins/tea-audit` plugin directory.
+    let src = temp_dir("audit-plugin-src");
+    std::fs::create_dir_all(src.join("skills/audit")).unwrap();
+    std::fs::create_dir_all(src.join("prompts")).unwrap();
+    std::fs::write(
+        src.join("plugin.json"),
+        r#"{"name":"tea-audit","version":"1.0.0","description":"Security audit plugin","author":"Tea","skills":["skills/audit"]}"#,
+    )
+    .unwrap();
+    std::fs::write(src.join("skills/audit/SKILL.md"), "---\nname: audit\ndescription: audit\n---\n# Audit\n").unwrap();
+    std::fs::write(src.join("prompts/audit_system.md"), "audit prompt\n").unwrap();
+    std::env::set_var("TEA_AUDIT_PLUGIN_PATH", &src);
+
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.settings_open = true;
+    h.app.settings_page = SettingsPage::Plugins;
+    h.step(vec![]);
+    assert!(h.wait_for(200, |a| a.plugins.loaded && !a.plugins.loading), "plugins catalog settles");
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // Card renders: title + risk warning are visible before any opt-in, and the
+    // only action is Install (no enable control until the plugin is installed).
+    let title = crate::i18n::t("Security audit plugin");
+    let risk = crate::i18n::t("Risk of enabling: the audit plugin contains realistic attack-command examples (PowerShell download / encoded commands) used as detection signatures. Antivirus software (e.g. Huorong) may falsely flag and delete these files or binaries containing them (Backdoor/Meterpreter.bd on 2026-12-29).");
+    assert!(find_text_rect(&h.shapes, &title).is_some(), "audit plugin card title rendered");
+    assert!(find_text_rect(&h.shapes, &risk).is_some(), "risk warning rendered next to the opt-in controls");
+    assert!(h.app.audit_plugin_rects.contains_key("install"), "install control shown: {:?}", h.app.audit_plugin_rects.keys().collect::<Vec<_>>());
+    assert!(!h.app.audit_plugin_rects.contains_key("enable"), "not installed yet: no enable control");
+    assert!(!tea_workspace::plugins::audit_plugin_active(&cfg), "gate dormant before install");
+
+    // Click Install: background install copies the plugin (installed, disabled).
+    let install = h.app.audit_plugin_rects["install"];
+    h.click(install.center().x, install.center().y);
+    assert!(
+        h.wait_for(400, |a| a.audit_plugin_rects.contains_key("enable") && !a.plugins.loading && cfg.join("plugins/tea-audit/plugin.json").is_file()),
+        "install completes and the card offers Enable audit: {:?}",
+        h.app.plugins.error
+    );
+    assert!(cfg.join("plugins/tea-audit/skills/audit/SKILL.md").is_file(), "plugin skill installed");
+    assert!(!tea_workspace::plugins::audit_plugin_active(&cfg), "installing must not enable the audit gate");
+
+    // Click Enable: explicit opt-in turns the gate on.
+    let enable = h.app.audit_plugin_rects["enable"];
+    h.click(enable.center().x, enable.center().y);
+    assert!(h.wait_for(400, |a| a.audit_plugin_rects.contains_key("disable") && !a.plugins.loading), "enable action completes");
+    assert!(tea_workspace::plugins::audit_plugin_active(&cfg), "audit gate is active after explicit enable");
+    let state = std::fs::read_to_string(cfg.join("plugins/state.json")).unwrap();
+    assert!(state.contains("\"tea-audit\": true"), "{state}");
+
+    // Click Disable: back to dormant; the risk warning stays visible.
+    let disable = h.app.audit_plugin_rects["disable"];
+    h.click(disable.center().x, disable.center().y);
+    assert!(h.wait_for(400, |a| a.audit_plugin_rects.contains_key("enable") && !a.plugins.loading), "disable action completes");
+    assert!(!tea_workspace::plugins::audit_plugin_active(&cfg));
+    assert!(find_text_rect(&h.shapes, &risk).is_some(), "risk warning remains visible");
+
+    // Click Remove: plugin files are deleted and the card returns to Install.
+    let remove = h.app.audit_plugin_rects["remove"];
+    h.click(remove.center().x, remove.center().y);
+    assert!(h.wait_for(400, |a| a.audit_plugin_rects.contains_key("install") && !a.plugins.loading), "remove action completes");
+    assert!(!cfg.join("plugins/tea-audit").exists(), "plugin files removed");
+    assert!(!tea_workspace::plugins::audit_plugin_active(&cfg));
+
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&src);
+    std::env::remove_var("TEA_AUDIT_PLUGIN_PATH");
+    std::env::remove_var("TEA_CONFIG_DIR");
+}

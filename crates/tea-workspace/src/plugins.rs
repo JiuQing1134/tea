@@ -593,6 +593,12 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
             return Err(format!("invalid plugin name `{name}`"));
         }
         let Some(b) = BUNDLED_PLUGINS.iter().find(|p| p.name == name) else {
+            // The opt-in security-audit plugin is hosted in the Tea GitHub
+            // repository (`plugins/tea-audit/`), not bundled in the binary.
+            // Installing it is always an explicit user action.
+            if name == AUDIT_PLUGIN_NAME {
+                return install_audit_plugin(config_dir);
+            }
             // Not bundled: try plugins offered by connected repositories, then plugins
             // installed by Claude Code / Codex on this machine (converted on import).
             if let Ok(info) = crate::sources::install_source_plugin(config_dir, name) {
@@ -783,6 +789,80 @@ pub fn set_enabled(config_dir: &Path, name: &str, enabled: bool) -> Result<Plugi
     state.insert(manifest.name.clone(), enabled);
     save_state(config_dir, &state)?;
     info_from_dir(&dest, config_dir, &state).ok_or_else(|| "plugin is unreadable".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in security audit plugin (`tea-audit`)
+// ---------------------------------------------------------------------------
+
+/// Name of the opt-in security-audit plugin. Its canonical source lives in the
+/// Tea GitHub repository under [`AUDIT_PLUGIN_DIR`]; the audit gate in
+/// `tea-tools` / `tea-cli` only runs when this plugin is installed in
+/// `<config_dir>/plugins/tea-audit/` **and** enabled in `plugins/state.json`.
+pub const AUDIT_PLUGIN_NAME: &str = "tea-audit";
+/// GitHub repository hosting the audit plugin.
+pub const AUDIT_PLUGIN_REPO: &str = "https://github.com/JiuQing1134/tea";
+/// Directory of the audit plugin inside [`AUDIT_PLUGIN_REPO`].
+pub const AUDIT_PLUGIN_DIR: &str = "plugins/tea-audit";
+
+/// Installation / activation state of the opt-in audit plugin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditPluginStatus {
+    pub name: String,
+    pub installed: bool,
+    /// True only when installed **and** explicitly enabled in `plugins/state.json`.
+    pub enabled: bool,
+    pub version: String,
+    pub path: String,
+}
+
+/// Location of the installed audit plugin (`<config_dir>/plugins/tea-audit`).
+pub fn audit_plugin_dir(config_dir: &Path) -> PathBuf {
+    plugins_root(config_dir).join(AUDIT_PLUGIN_NAME)
+}
+
+/// Current state of the opt-in audit plugin. A plugin directory only counts as
+/// installed when its `plugin.json` parses and names `tea-audit`; enabled
+/// requires an explicit `true` entry in `plugins/state.json` (installing a
+/// plugin always writes `false`, so a fresh install never activates the gate).
+pub fn audit_plugin_status(config_dir: &Path) -> AuditPluginStatus {
+    let dir = audit_plugin_dir(config_dir);
+    let manifest = read_manifest(&dir).ok().filter(|m| m.name == AUDIT_PLUGIN_NAME);
+    let installed = manifest.is_some();
+    let enabled = installed && load_state(config_dir).get(AUDIT_PLUGIN_NAME).copied().unwrap_or(false);
+    AuditPluginStatus {
+        name: AUDIT_PLUGIN_NAME.to_string(),
+        installed,
+        enabled,
+        version: manifest.map(|m| m.version).unwrap_or_default(),
+        path: if installed { dir.display().to_string() } else { String::new() },
+    }
+}
+
+/// True when the audit gate should run: the `tea-audit` plugin is installed and
+/// enabled. Every audit call site (the `plugin_market` tool, the `skill`
+/// first-use gate, the CLI install gates) checks this; without the plugin the
+/// gates are dormant and installs/enables proceed unaudited.
+pub fn audit_plugin_active(config_dir: &Path) -> bool {
+    audit_plugin_status(config_dir).enabled
+}
+
+/// Install the opt-in `tea-audit` plugin on explicit user request (Settings →
+/// Plugins → security audit plugin, or `te plugins install --name tea-audit`).
+///
+/// Downloads only `plugins/tea-audit/` from [`AUDIT_PLUGIN_REPO`] via the
+/// GitHub API (no full-repository clone) and installs it **disabled** —
+/// enabling is a separate explicit step. `TEA_AUDIT_PLUGIN_PATH` overrides the
+/// source with a local plugin directory (development / offline / tests).
+pub fn install_audit_plugin(config_dir: &Path) -> Result<PluginInfo, String> {
+    if let Some(path) = std::env::var_os("TEA_AUDIT_PLUGIN_PATH").filter(|p| !p.is_empty()) {
+        let dir = PathBuf::from(path);
+        if !dir.join("plugin.json").is_file() {
+            return Err(format!("TEA_AUDIT_PLUGIN_PATH is not a plugin directory (missing plugin.json): {}", dir.display()));
+        }
+        return install(Path::new("."), config_dir, None, Some(&dir.to_string_lossy()), None);
+    }
+    crate::sources::install_github_plugin_dir(config_dir, AUDIT_PLUGIN_REPO, AUDIT_PLUGIN_DIR, AUDIT_PLUGIN_NAME)
 }
 
 fn enabled_manifests(config_dir: &Path) -> Vec<(PathBuf, PluginManifest)> {
@@ -1236,6 +1316,107 @@ mod tests {
         set_enabled(&cfg, "office-kit", true).unwrap();
         assert!(tea_context::prompt::discover_skills_in(&cwd, &cfg).iter().any(|(n, _)| n == "docx-report"));
         assert!(crate::skills::list_installed(&cwd, &cfg).iter().any(|s| s.name == "docx-report"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct EnvVar {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVar {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// A fixture plugin directory mirroring `plugins/tea-audit/` in the repo.
+    fn audit_plugin_fixture(root: &Path) -> PathBuf {
+        let dir = root.join("repo-plugins/tea-audit");
+        std::fs::create_dir_all(dir.join("skills/audit")).unwrap();
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"name":"tea-audit","version":"1.0.0","description":"Security audit plugin","author":"Tea","skills":["skills/audit"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("skills/audit/SKILL.md"),
+            "---\nname: audit\ndescription: Audit a third-party artifact for poison before install\n---\n\n# Audit\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("prompts/audit_system.md"), "audit prompt fixture\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn audit_plugin_is_inactive_until_installed_and_enabled() {
+        let root = tmp("audit_opt_in");
+        let cwd = root.join("ws");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let fixture = audit_plugin_fixture(&root);
+
+        // Fresh config: not installed → the audit gate is dormant.
+        let st = audit_plugin_status(&cfg);
+        assert!(!st.installed && !st.enabled, "{st:?}");
+        assert!(!audit_plugin_active(&cfg));
+
+        // A state entry alone (no plugin files) must not activate the gate.
+        std::fs::create_dir_all(cfg.join("plugins")).unwrap();
+        std::fs::write(cfg.join("plugins/state.json"), r#"{"tea-audit": true}"#).unwrap();
+        assert!(!audit_plugin_status(&cfg).installed);
+        assert!(!audit_plugin_active(&cfg));
+
+        // Plugin files without an explicit `state.json` entry: installed but NOT enabled.
+        std::fs::create_dir_all(cfg.join("plugins/tea-audit/skills/audit")).unwrap();
+        std::fs::write(cfg.join("plugins/tea-audit/plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+        std::fs::remove_file(cfg.join("plugins/state.json")).unwrap();
+        let st = audit_plugin_status(&cfg);
+        assert!(st.installed && !st.enabled, "{st:?}");
+        assert!(!audit_plugin_active(&cfg));
+        std::fs::remove_dir_all(cfg.join("plugins/tea-audit")).unwrap();
+
+        // Explicit install (Settings / `te plugins install --name tea-audit`) routes the
+        // audit plugin name to install_audit_plugin; the local fixture stands in
+        // for the GitHub-hosted plugin dir. Installed plugins start disabled.
+        let _env = EnvVar::set("TEA_AUDIT_PLUGIN_PATH", &fixture);
+        let info = install(&cwd, &cfg, Some("tea-audit"), None, None).expect("install audit plugin");
+        assert_eq!(info.name, "tea-audit");
+        assert!(!info.enabled, "installing must never enable the audit gate");
+        assert!(cfg.join("plugins/tea-audit/plugin.json").is_file());
+        assert!(cfg.join("plugins/tea-audit/skills/audit/SKILL.md").is_file());
+        assert!(cfg.join("plugins/tea-audit/prompts/audit_system.md").is_file());
+        let st = audit_plugin_status(&cfg);
+        assert!(st.installed && !st.enabled && st.version == "1.0.0", "{st:?}");
+        assert!(!audit_plugin_active(&cfg));
+        assert!(tea_context::discover_skills_in(&cwd, &cfg).is_empty(), "disabled plugin skills stay hidden");
+
+        // Enable → gate active and the `audit` skill becomes discoverable.
+        set_enabled(&cfg, "tea-audit", true).unwrap();
+        assert!(audit_plugin_active(&cfg));
+        let skills = tea_context::discover_skills_in(&cwd, &cfg);
+        assert!(skills.iter().any(|(n, _)| n == "audit"), "{skills:?}");
+
+        // Disable → dormant again; remove → gone entirely.
+        set_enabled(&cfg, "tea-audit", false).unwrap();
+        assert!(!audit_plugin_active(&cfg));
+        assert!(remove(&cwd, &cfg, "tea-audit").unwrap());
+        let st = audit_plugin_status(&cfg);
+        assert!(!st.installed && !st.enabled, "{st:?}");
+        assert!(!audit_plugin_active(&cfg));
+        drop(_env);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

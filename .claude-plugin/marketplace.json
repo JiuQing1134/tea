@@ -1,0 +1,13 @@
+{
+  "name": "tea",
+  "description": "Tea official plugin repository (opt-in plugins that are not bundled with Tea)",
+  "plugins": [
+    {
+      "name": "tea-audit",
+      "source": "./plugins/tea-audit",
+      "description": "Opt-in security audit plugin: audits third-party skills, plugins and MCP servers before install or first use. Contains attack-command examples used as detection signatures — see plugins/tea-audit/README.md for the antivirus false-positive risk.",
+      "version": "1.0.0",
+      "author": "Tea"
+    }
+  ]
+}

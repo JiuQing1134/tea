@@ -30,10 +30,13 @@
 //! `audit_failed` set and a blocked gate decision that explains **why** and
 //! offers the user three choices — 允许本次 / 信任并记录 / 取消.
 //!
-//! The audit prompt template lives in `prompts/audit_system.md`; the bundled
-//! audit skill in `skills/audit/SKILL.md` ([`audit_skill_md`]). Bump
-//! [`PROMPT_VERSION`] whenever either changes materially — cached records with
-//! an older prompt version are ignored and re-audited.
+//! The audit prompt template and the audit skill live in the opt-in plugin
+//! directory at the repository root (`plugins/tea-audit/prompts/audit_system.md`
+//! and `plugins/tea-audit/skills/audit/SKILL.md`, [`audit_skill_md`]); `build.rs`
+//! embeds XOR-obfuscated copies so Tea binaries carry no literal attack-command
+//! strings. The gates only run while that plugin is installed and enabled.
+//! Bump [`PROMPT_VERSION`] whenever either source changes materially — cached
+//! records with an older prompt version are ignored and re-audited.
 
 pub mod collect;
 pub mod gate;

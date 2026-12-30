@@ -1,8 +1,10 @@
 //! Audit prompt assembly, LLM output parsing and verdict merging.
 //!
-//! The system prompt lives in `prompts/audit_system.md` and carries placeholders
-//! (`{{kind}}`, `{{id}}`, `{{source}}`, `{{file_list}}`, `{{pre_findings}}`)
-//! that [`render_system_prompt`] fills for one artifact. [`build_user_prompt`]
+//! The system prompt lives in `plugins/tea-audit/prompts/audit_system.md` (in
+//! the opt-in audit plugin directory at the repository root) and carries
+//! placeholders (`{{kind}}`, `{{id}}`, `{{source}}`, `{{file_list}}`,
+//! `{{pre_findings}}`) that [`render_system_prompt`] fills for one artifact.
+//! [`build_user_prompt`]
 //! renders the artifact files with `<<<FILE rel/path>>> ... <<<END FILE>>>`
 //! delimiters and 1-based line prefixes so even a weak model can cite exact
 //! line numbers.
@@ -35,7 +37,7 @@ pub fn audit_system_prompt() -> &'static str {
     PROMPT.get_or_init(|| decode_embedded(embedded::SYSTEM_PROMPT_ENC))
 }
 
-/// The bundled `audit` skill (`skills/audit/SKILL.md`).
+/// The bundled `audit` skill (`plugins/tea-audit/skills/audit/SKILL.md`).
 pub fn audit_skill_md() -> &'static str {
     static SKILL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SKILL.get_or_init(|| decode_embedded(embedded::AUDIT_SKILL_ENC))

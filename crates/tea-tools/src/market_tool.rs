@@ -5,6 +5,9 @@
 //! a clean audit (or a version the user already trusted) lets the artifact
 //! through; a blocked audit returns the explanation and the user's choices
 //! (允许本次 / 信任并记录 / 取消) without pretending the install was trusted.
+//! The gate is opt-in: it only runs while the `tea-audit` plugin is installed
+//! and enabled in this Tea home (`tea_workspace::plugins::audit_plugin_active`);
+//! otherwise the gates are dormant and installs/enables proceed unaudited.
 //!
 //! `workspace_dependencies` is a read-only environment probe: executable paths
 //! and versions only, never environment variable values.
@@ -230,6 +233,19 @@ fn collect_installed(kind: AuditKind, name: &str, source: Option<&str>, dir: &st
         .map_err(|e| e.to_string())
 }
 
+/// Directory to collect for an installed artifact: skills installed from the
+/// bundled catalog report the `SKILL.md` file path, while plugins report their
+/// directory. The audit collector expects a directory, so a file path resolves
+/// to its parent (the skill's own directory).
+fn installed_root(path: &str) -> PathBuf {
+    let p = PathBuf::from(path);
+    if p.is_dir() {
+        p
+    } else {
+        p.parent().map(std::path::Path::to_path_buf).unwrap_or(p)
+    }
+}
+
 /// Build the audit artifact for a configured MCP server entry.
 fn collect_mcp_server(name: &str, server: &tea_config::McpServerEntry) -> AuditArtifact {
     let input = tea_audit::McpAuditInput {
@@ -252,7 +268,7 @@ impl Tool for PluginMarketTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "plugin_market".into(),
-            description: "Search and install Tea skills, plugins and MCP servers (bundled catalog, connected repositories from `te sources`, and the Claude Code / Codex / DeepSeek MCP marketplaces). Read actions: list_sources, search, show, installed. Write actions: install (kind skill|plugin|mcp), enable/disable (plugin|mcp), remove (skill|plugin|mcp). Installing or enabling a third-party artifact runs Tea's security audit gate: a clean audit (or a version the user already trusted) succeeds without extra approval; a blocked audit returns the reason (evidence) and the user's options (允许本次 / 信任并记录 / 取消) — relay that message to the user. Pass allow_once=true ONLY after the user explicitly chose 允许本次 for this exact version; it is not persisted.".into(),
+            description: "Search and install Tea skills, plugins and MCP servers (bundled catalog, connected repositories from `te sources`, and the Claude Code / Codex / DeepSeek MCP marketplaces). Read actions: list_sources, search, show, installed. Write actions: install (kind skill|plugin|mcp), enable/disable (plugin|mcp), remove (skill|plugin|mcp). When the opt-in security audit plugin (`tea-audit`, installed and enabled by the user in Settings → Plugins) is active, installing or enabling a third-party artifact runs Tea's security audit gate: a clean audit (or a version the user already trusted) succeeds without extra approval; a blocked audit returns the reason (evidence) and the user's options (允许本次 / 信任并记录 / 取消) — relay that message to the user. Pass allow_once=true ONLY after the user explicitly chose 允许本次 for this exact version; it is not persisted. When the audit plugin is not installed/enabled the gate is dormant and the result carries `audit.enabled=false`.".into(),
             schema: schema_object(
                 json!({
                     "action": {"type": "string", "enum": ["list_sources", "search", "show", "installed", "install", "enable", "disable", "remove"], "description": "Operation to perform"},
@@ -307,13 +323,29 @@ impl Tool for PluginMarketTool {
                 Err(e) => return ToolResult::error(&call.id, format!("plugin_market: {e}")),
             };
             let name = out["name"].as_str().unwrap_or("").to_string();
+            // The audit gate is opt-in: it only runs while the `tea-audit` plugin
+            // is installed and enabled in this Tea home. Without the plugin the
+            // gate is dormant and the install result is otherwise unchanged.
+            if !tea_workspace::plugins::audit_plugin_active(&home) {
+                let mut result = out.clone();
+                if let Some(map) = result.as_object_mut() {
+                    map.insert("audit".into(), json!({"enabled": false, "skipped": true, "reason": "tea-audit plugin is not installed/enabled"}));
+                }
+                return ToolResult::ok(&call.id, capped(&result));
+            }
             let artifact = match kind.as_str() {
                 "skill" => match out["path"].as_str() {
-                    Some(p) if !p.trim().is_empty() => collect_installed(AuditKind::Skill, &name, Some("installed"), std::path::Path::new(p)),
+                    Some(p) if !p.trim().is_empty() => {
+                        let root = installed_root(p);
+                        collect_installed(AuditKind::Skill, &name, Some("installed"), &root)
+                    }
                     _ => Err("installed skill directory could not be located for the audit".to_string()),
                 },
                 "plugin" => match out["path"].as_str() {
-                    Some(p) if !p.trim().is_empty() => collect_installed(AuditKind::Plugin, &name, Some("installed"), std::path::Path::new(p)),
+                    Some(p) if !p.trim().is_empty() => {
+                        let root = installed_root(p);
+                        collect_installed(AuditKind::Plugin, &name, Some("installed"), &root)
+                    }
                     _ => Err("installed plugin directory could not be located for the audit".to_string()),
                 },
                 _ => match tea_config::mcp_config::get_mcp_server(&home, &name) {
@@ -353,6 +385,17 @@ impl Tool for PluginMarketTool {
             let name = req.id.clone().unwrap_or_default();
             if name.trim().is_empty() {
                 return ToolResult::error(&call.id, "plugin_market: id is required for enable");
+            }
+            if !tea_workspace::plugins::audit_plugin_active(&home) {
+                return match tea_market::dispatch(cwd, &home, &req) {
+                    Ok(mut v) => {
+                        if let Some(map) = v.as_object_mut() {
+                            map.insert("audit".into(), json!({"enabled": false, "skipped": true, "reason": "tea-audit plugin is not installed/enabled"}));
+                        }
+                        ToolResult::ok(&call.id, capped(&v))
+                    }
+                    Err(e) => ToolResult::error(&call.id, format!("plugin_market: {e}")),
+                };
             }
             let artifact = match kind.as_str() {
                 "plugin" => {
@@ -523,5 +566,48 @@ mod tests {
         let v: Value = serde_json::from_str(&r.preview).unwrap();
         assert!(v["tools"].is_array());
         assert!(v["verify_plan"].is_object());
+    }
+
+    #[tokio::test]
+    async fn plugin_market_audit_gate_is_dormant_until_the_audit_plugin_is_enabled() {
+        let home = temp_dir("pm_opt_in");
+        let safe = r#"{"verdict":"safe","summary":"ok","checked":["A","B","C","D","E","F","G","H"],"unread_binaries":[],"findings":[]}"#;
+        let llm = Arc::new(FixedLlm { reply: Ok(safe.into()), model: "summarizer", calls: Mutex::new(0) });
+        let ctx = ctx_with(&home, Some(llm.clone()));
+        let tool = PluginMarketTool;
+
+        // No audit plugin: install succeeds unaudited, model never called, no ledger.
+        let call = ToolCall { id: "c1".into(), name: "plugin_market".into(), arguments: json!({"action": "install", "kind": "skill", "id": "commit-message"}) };
+        let r = tool.execute(&call, &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        let v: Value = serde_json::from_str(&r.preview).unwrap();
+        assert_eq!(v["installed"], true, "{v}");
+        assert_eq!(v["audit"]["enabled"], false, "{v}");
+        assert_eq!(v["audit"]["skipped"], true, "{v}");
+        assert_eq!(*llm.calls.lock().unwrap(), 0, "dormant gate must not call the audit model");
+        assert!(!home.join("audit_config.json").exists(), "dormant gate must not write a ledger");
+
+        // Installed but disabled audit plugin: still dormant.
+        let plug = home.join("plugins/tea-audit");
+        std::fs::create_dir_all(&plug).unwrap();
+        std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+        std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": false}"#).unwrap();
+        let call2 =
+            ToolCall { id: "c2".into(), name: "plugin_market".into(), arguments: json!({"action": "install", "kind": "skill", "id": "code-review-checklist"}) };
+        let r = tool.execute(&call2, &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(*llm.calls.lock().unwrap(), 0, "disabled audit plugin keeps the gate dormant");
+
+        // Explicitly enabled: the gate audits the install once and records the verdict.
+        std::fs::write(home.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
+        let call3 =
+            ToolCall { id: "c3".into(), name: "plugin_market".into(), arguments: json!({"action": "install", "kind": "skill", "id": "systematic-debugging"}) };
+        let r = tool.execute(&call3, &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        let v: Value = serde_json::from_str(&r.preview).unwrap();
+        assert_eq!(v["audit"]["blocked"], false, "{v}");
+        assert_eq!(*llm.calls.lock().unwrap(), 1, "active gate runs the audit model once");
+        assert!(home.join("audit_config.json").is_file(), "active gate persists the audit record");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

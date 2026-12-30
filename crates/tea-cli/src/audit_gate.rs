@@ -11,8 +11,11 @@
 //! * [`llm_for_cli`] turns that target into the `FnMut(system, user)` closure
 //!   `tea-audit` expects, streaming a single completion through `tea-llm`.
 //! * [`gate_install`] / [`gate_install_artifact`] run the gate for an installed
-//!   skill/plugin directory or an MCP config entry. When the provider resolves
-//!   to `mock` the audit is **skipped** (so offline CLI tests keep passing)
+//!   skill/plugin directory or an MCP config entry. The gate is **opt-in**:
+//!   it only runs while the `tea-audit` plugin is installed and enabled
+//!   ([`tea_workspace::plugins::audit_plugin_active`]); otherwise the outcome is
+//!   [`InstallGateOutcome::SkippedDisabled`]. When the provider resolves to
+//!   `mock` the audit is **skipped** (so offline CLI tests keep passing)
 //!   instead of pretending a model audited the artifact.
 //! * [`report_install_gate`] prints the human-facing result and returns the
 //!   process exit code (0 = continue, 2 = blocked). `TEA_AUDIT_ALLOW_ONCE=1`
@@ -275,6 +278,9 @@ pub fn rescan_artifact(
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // `record` fields are inspected by callers/tests.
 pub enum InstallGateOutcome {
+    /// The opt-in `tea-audit` plugin is not installed or not enabled: the gate
+    /// is dormant and the install proceeds without an audit.
+    SkippedDisabled,
     /// The provider resolves to `mock` (offline / tests): the audit is skipped.
     SkippedMock,
     /// The audit (fresh or cached) allowed the artifact.
@@ -346,11 +352,16 @@ fn failure_outcome(kind: AuditKind, id: &str, err: String) -> InstallGateOutcome
 
 /// Gate an installed directory (skill / plugin) before the CLI reports success.
 ///
+/// * the opt-in `tea-audit` plugin is not installed/enabled →
+///   [`InstallGateOutcome::SkippedDisabled`] (the gate is dormant);
 /// * provider resolves to `mock` → [`InstallGateOutcome::SkippedMock`];
 /// * directory missing/unreadable → blocked with an audit-failure explanation
 ///   ("could not locate installed files");
 /// * otherwise runs the audit gate via [`gate_with_llm`].
 pub fn gate_install(kind: AuditKind, id: &str, source: Option<&str>, dir: &Path) -> InstallGateOutcome {
+    if !tea_workspace::plugins::audit_plugin_active(&tea_config::default_config_dir()) {
+        return InstallGateOutcome::SkippedDisabled;
+    }
     let target = resolve_audit_target(None, None, None);
     if is_mock_provider(&target.provider) {
         return InstallGateOutcome::SkippedMock;
@@ -366,8 +377,12 @@ pub fn gate_install(kind: AuditKind, id: &str, source: Option<&str>, dir: &Path)
 }
 
 /// Gate a pre-built artifact (MCP server definition) before the CLI reports
-/// success.
+/// success. Dormant unless the opt-in `tea-audit` plugin is installed and
+/// enabled (see [`gate_install`]).
 pub fn gate_install_artifact(artifact: &AuditArtifact) -> InstallGateOutcome {
+    if !tea_workspace::plugins::audit_plugin_active(&tea_config::default_config_dir()) {
+        return InstallGateOutcome::SkippedDisabled;
+    }
     let target = resolve_audit_target(None, None, None);
     if is_mock_provider(&target.provider) {
         return InstallGateOutcome::SkippedMock;
@@ -386,6 +401,10 @@ pub fn gate_install_artifact(artifact: &AuditArtifact) -> InstallGateOutcome {
 /// for the caller (`print_saved_mcp_server`, `{"installed": ...}`).
 pub fn report_install_gate(outcome: &InstallGateOutcome, json: bool) -> i32 {
     match outcome {
+        InstallGateOutcome::SkippedDisabled => {
+            eprintln!("audit skipped (tea-audit plugin is not installed/enabled — install and enable it in Settings → Plugins)");
+            0
+        }
         InstallGateOutcome::SkippedMock => {
             eprintln!("audit skipped (mock provider)");
             0
@@ -509,6 +528,12 @@ mod tests {
         let cfg = root.join("cfg");
         let skill = benign_skill_dir(root, "skill");
         fs::create_dir_all(&cfg).unwrap();
+        // Seed the opt-in `tea-audit` plugin as installed + enabled: the install
+        // gate is dormant unless the user opted in by installing and enabling it.
+        let plug = cfg.join("plugins").join(tea_workspace::plugins::AUDIT_PLUGIN_NAME);
+        fs::create_dir_all(&plug).unwrap();
+        fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+        fs::write(cfg.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
         let cfg_s = cfg.to_string_lossy().to_string();
         let env = EnvRestore::set(&[
             ("TEA_CONFIG_DIR", Some(cfg_s.as_str())),
@@ -740,6 +765,36 @@ mod tests {
             other => panic!("expected cached Allowed, got {other:?}"),
         }
         assert_eq!(report_install_gate(&outcome, true), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_gate_is_dormant_without_the_opt_in_audit_plugin() {
+        let _guard = crate::CLI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tmp_dir("install_dormant");
+        let (cfg, skill, _env) = setup_env(&root);
+        // Remove the seeded plugin: without installed+enabled tea-audit the gate stays off.
+        fs::remove_dir_all(cfg.join("plugins")).unwrap();
+        let _env2 = EnvRestore::set(&[("TEA_PROVIDER", Some("openai-compatible")), ("TEA_MODEL", Some("audit-test-model"))]);
+        let outcome = gate_install(AuditKind::Skill, "demo", Some("bundled"), &skill);
+        assert!(matches!(outcome, InstallGateOutcome::SkippedDisabled), "expected SkippedDisabled, got {outcome:?}");
+        assert!(outcome.is_success());
+        assert_eq!(report_install_gate(&outcome, false), 0);
+        assert!(!cfg.join(AUDIT_LEDGER_FILE).exists(), "dormant gate must not write a ledger");
+
+        // Installing the plugin but leaving it disabled keeps the gate dormant.
+        let plug = cfg.join("plugins").join(tea_workspace::plugins::AUDIT_PLUGIN_NAME);
+        fs::create_dir_all(&plug).unwrap();
+        fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+        fs::write(cfg.join("plugins").join("state.json"), r#"{"tea-audit": false}"#).unwrap();
+        let outcome = gate_install(AuditKind::Skill, "demo", Some("bundled"), &skill);
+        assert!(matches!(outcome, InstallGateOutcome::SkippedDisabled), "expected SkippedDisabled, got {outcome:?}");
+
+        // Explicitly enabling it turns the gate on: the provider fails offline → blocked.
+        fs::write(cfg.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
+        let outcome = gate_install(AuditKind::Skill, "demo", Some("bundled"), &skill);
+        assert!(matches!(outcome, InstallGateOutcome::Blocked { .. }), "expected Blocked, got {outcome:?}");
+        assert!(cfg.join(AUDIT_LEDGER_FILE).is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

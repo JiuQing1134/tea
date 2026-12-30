@@ -34,6 +34,12 @@ fn setup(name: &str) -> Env {
     for d in [&ws, &cfg, &home] {
         std::fs::create_dir_all(d).unwrap();
     }
+    // Seed the opt-in `tea-audit` plugin as installed + enabled in the isolated
+    // config dir: the audit gate is dormant without it (see the dormant test).
+    let plug = cfg.join("plugins").join("tea-audit");
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0","skills":["skills/audit"]}"#).unwrap();
+    std::fs::write(cfg.join("plugins").join("state.json"), r#"{"tea-audit": true}"#).unwrap();
     Env { root, ws, cfg, home }
 }
 
@@ -509,5 +515,49 @@ fn mcp_add_audit_skip_block_rescan_and_allow_once() {
     assert_eq!(rec["user_override"], false, "{rec}");
     let mcp_cfg = std::fs::read_to_string(env.cfg.join("mcp_config.toml")).unwrap();
     assert!(mcp_cfg.contains("mcp-echo"), "{mcp_cfg}");
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in gate: dormant without the tea-audit plugin
+// ---------------------------------------------------------------------------
+
+#[test]
+fn install_gates_are_dormant_without_the_opt_in_audit_plugin() {
+    // Fresh config dir without the `tea-audit` plugin: no gate, no ledger write.
+    let env = setup("gate_dormant");
+    std::fs::remove_dir_all(env.cfg.join("plugins")).unwrap();
+    let (code, out, err) = run_with_env(&env, NO_KEY_PROVIDER, &["skills", "install", "--name", "commit-message"]);
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    let joined = combined(&out, &err);
+    assert!(joined.contains("audit skipped (tea-audit plugin is not installed/enabled"), "{joined}");
+    assert!(joined.contains("installed skill `commit-message`"), "{joined}");
+    assert!(!env.cfg.join("audit_config.json").exists(), "dormant gate must not write a ledger");
+
+    // plugins install and mcp add likewise proceed unaudited with a no-key provider.
+    let (code, out, err) = run_with_env(&env, NO_KEY_PROVIDER, &["plugins", "install", "--name", "review-kit"]);
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(combined(&out, &err).contains("installed plugin `review-kit`"), "{out}\n{err}");
+    let (code, out, err) = run_with_env(&env, NO_KEY_PROVIDER, &["mcp", "add", "docs", "--command", "mcp-docs", "--json"]);
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert_eq!(json_stdout(&out)["ok"], true, "{out}");
+    assert!(!env.cfg.join("audit_config.json").exists(), "dormant gates must not write a ledger");
+
+    // Installing the plugin alone (disabled) is still dormant.
+    let plug = env.cfg.join("plugins/tea-audit");
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("plugin.json"), r#"{"name":"tea-audit","version":"1.0.0"}"#).unwrap();
+    std::fs::write(env.cfg.join("plugins/state.json"), r#"{"tea-audit": false}"#).unwrap();
+    let (code, out, err) = run_with_env(&env, NO_KEY_PROVIDER, &["skills", "install", "--name", "code-review-checklist"]);
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(combined(&out, &err).contains("installed skill `code-review-checklist`"), "{out}\n{err}");
+    assert!(!env.cfg.join("audit_config.json").exists());
+
+    // Enabling the plugin activates the gate: the no-key provider now blocks.
+    std::fs::write(env.cfg.join("plugins/state.json"), r#"{"tea-audit": true}"#).unwrap();
+    let (code, out, err) = run_with_env(&env, NO_KEY_PROVIDER, &["skills", "install", "--name", "systematic-debugging"]);
+    assert_eq!(code, 2, "stdout: {out}\nstderr: {err}");
+    assert!(combined(&out, &err).contains("审计未通过"), "{out}\n{err}");
+    assert!(env.cfg.join("audit_config.json").is_file(), "active gate writes the ledger");
     let _ = std::fs::remove_dir_all(&env.root);
 }

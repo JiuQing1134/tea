@@ -5,7 +5,9 @@
 //! The ledger lives at `<config dir>/audit_config.json` (see
 //! [`crate::audit_gate::audit_ledger_path`]). `te skills install`,
 //! `te plugins install` and `te mcp add` consult the same ledger through
-//! [`crate::audit_gate`].
+//! [`crate::audit_gate`] — only while the opt-in `tea-audit` plugin is
+//! installed and enabled; otherwise the gates are dormant. `te audit status`
+//! reports the plugin state.
 
 use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
@@ -125,6 +127,14 @@ fn cmd_status(json: bool) -> anyhow::Result<i32> {
         }
     }
     let total = records.len();
+    let plugin = tea_workspace::plugins::audit_plugin_status(&tea_config::default_config_dir());
+    let plugin_state = if plugin.enabled {
+        "enabled"
+    } else if plugin.installed {
+        "disabled"
+    } else {
+        "not-installed"
+    };
     if json {
         println!(
             "{}",
@@ -133,6 +143,12 @@ fn cmd_status(json: bool) -> anyhow::Result<i32> {
                 "total": total,
                 "by_verdict": {"safe": safe, "suspicious": suspicious, "malicious": malicious},
                 "user_overrides": user_overrides,
+                "plugin": {
+                    "name": plugin.name,
+                    "installed": plugin.installed,
+                    "enabled": plugin.enabled,
+                    "state": plugin_state,
+                },
             })
         );
     } else {
@@ -142,6 +158,11 @@ fn cmd_status(json: bool) -> anyhow::Result<i32> {
         println!("  suspicious: {suspicious}");
         println!("  malicious: {malicious}");
         println!("user overrides: {user_overrides}");
+        match plugin_state {
+            "enabled" => println!("audit gate: {} (enabled)", plugin.name),
+            "disabled" => println!("audit gate: {} (installed, disabled — enable it in Settings → Plugins)", plugin.name),
+            _ => println!("audit gate: {} (not installed — install and enable it in Settings → Plugins; gates are dormant)", plugin.name),
+        }
     }
     Ok(0)
 }

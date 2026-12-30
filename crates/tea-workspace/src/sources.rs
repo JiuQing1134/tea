@@ -3947,6 +3947,36 @@ pub fn install_source_plugin(config_dir: &Path, selector: &str) -> Result<Plugin
     convert_plugin_install(config_dir, &root, &plugin.name, &plugin.extra_skills, plugin.scoped_to_repo_root)
 }
 
+/// Download and install one plugin directory from a GitHub repository without
+/// connecting the repository as a catalog source. Used by the opt-in
+/// `tea-audit` plugin (`plugins/tea-audit/` in the Tea repository): only the
+/// files under `plugin_dir` are fetched through the GitHub API / raw URLs, then
+/// converted into Tea's plugin store and installed disabled.
+pub fn install_github_plugin_dir(config_dir: &Path, repo_url: &str, plugin_dir: &str, name_hint: &str) -> Result<PluginInfo, String> {
+    let url = normalize_remote(repo_url)?;
+    let clean = plugin_dir.trim().trim_matches('/').trim_start_matches("./").trim_end_matches('/').to_string();
+    let plugin = SourcePlugin {
+        name: name_hint.to_string(),
+        version: String::new(),
+        description: String::new(),
+        author: String::new(),
+        entry_id: format!("github::plugin::{name_hint}"),
+        source_id: String::new(),
+        source_name: String::new(),
+        ecosystem: "generic".to_string(),
+        dir: String::new(),
+        extra_skills: Vec::new(),
+        remote_url: Some(url.clone()),
+        remote_path: if clean.is_empty() { None } else { Some(clean) },
+        scoped_to_repo_root: false,
+        skills: 0,
+        hooks: 0,
+        mcp: 0,
+        installed: false,
+    };
+    install_remote_plugin_with(config_dir, &plugin, &url, &GitHubEndpoints::resolve())
+}
+
 // ------------------------------------------------------------------ plugins installed by other agents
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -5184,6 +5214,114 @@ mod tests {
         assert!(catalog_skills(&cfg).skills.is_empty());
         let pcat2 = catalog_plugins(&cfg);
         assert_eq!(pcat2.plugins.len(), 2, "plugins-scope record and metadata cache stay intact");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_github_plugin_dir_downloads_only_the_plugin_directory() {
+        let _env_guard = REMOTE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockHttp::start();
+        let files: &[(&str, &str)] = &[
+            ("README.md", "# tea\n"),
+            ("crates/tea-cli/src/main.rs", "fn main() {}\n"),
+            (
+                "plugins/tea-audit/plugin.json",
+                r#"{"name":"tea-audit","version":"1.0.0","description":"Security audit plugin","author":"Tea","skills":["skills/audit"]}"#,
+            ),
+            ("plugins/tea-audit/skills/audit/SKILL.md", "---\nname: audit\ndescription: audit\n---\n# Audit\n"),
+            ("plugins/tea-audit/prompts/audit_system.md", "audit prompt\n"),
+            ("plugins/other/plugin.json", r#"{"name":"other"}"#),
+        ];
+        mock_setup_repo(&mock, "acme", "tea", files);
+        let _env = EnvGuard::set(&[("TEA_GITHUB_API_BASE", mock.base.as_str()), ("TEA_GITHUB_RAW_BASE", mock.base.as_str())]);
+
+        let base = tmp("github_plugin_dir");
+        let cfg = base.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let info = install_github_plugin_dir(&cfg, "https://github.com/acme/tea", "plugins/tea-audit", "tea-audit").unwrap();
+        assert_eq!(info.name, "tea-audit");
+        assert!(!info.enabled, "downloaded plugins stay disabled until enabled");
+        assert_eq!(info.skills, 1);
+        let dir = cfg.join("plugins/tea-audit");
+        assert!(dir.join("plugin.json").is_file());
+        assert!(dir.join("skills/audit/SKILL.md").is_file());
+        assert!(dir.join("prompts/audit_system.md").is_file(), "extra plugin files are kept");
+        assert!(!cfg.join("plugins/other").exists(), "other plugin directories are not downloaded");
+        let leftovers: Vec<_> = std::fs::read_dir(cfg.join("sources")).map(|rd| rd.filter_map(|e| e.ok()).collect()).unwrap_or_default();
+        assert!(leftovers.is_empty(), "no repository source clone or temp files are left: {leftovers:?}");
+        let raw = std::fs::read_to_string(dir.join("plugin.json")).unwrap();
+        assert!(raw.contains("\"skills\"") && raw.contains("skills/audit"), "{raw}");
+        // Files outside `plugins/tea-audit/` are never requested.
+        let requested = mock.requests();
+        assert!(!requested.iter().any(|r| r.contains("crates/tea-cli") || r.contains("plugins/other")), "{requested:?}");
+
+        // Status helpers see the installed-but-disabled plugin; enabling activates it.
+        assert!(crate::plugins::audit_plugin_status(&cfg).installed);
+        assert!(!crate::plugins::audit_plugin_active(&cfg));
+        crate::plugins::set_enabled(&cfg, "tea-audit", true).unwrap();
+        assert!(crate::plugins::audit_plugin_active(&cfg));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The real `plugins/tea-audit/` directory and root `.claude-plugin/marketplace.json`
+    /// in this repository are a valid plugin-repository entry: connecting the repo layout
+    /// (copied to a temp folder here) lists `tea-audit`, installs it disabled, and its
+    /// `audit` skill only becomes discoverable after explicit opt-in.
+    #[test]
+    fn repo_audit_plugin_marketplace_lists_and_installs_disabled() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let marketplace = repo.join(".claude-plugin").join("marketplace.json");
+        let plugin_src = repo.join("plugins").join("tea-audit");
+        if !marketplace.is_file() || !plugin_src.join("plugin.json").is_file() {
+            return; // packaged crate without the repository plugin directory
+        }
+        fn copy_tree(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap().flatten() {
+                let path = entry.path();
+                let target = dst.join(entry.file_name());
+                if path.is_dir() {
+                    copy_tree(&path, &target);
+                } else {
+                    std::fs::copy(&path, &target).unwrap();
+                }
+            }
+        }
+        let base = tmp("repo_audit_plugin");
+        let repo_copy = base.join("repo");
+        std::fs::create_dir_all(repo_copy.join(".claude-plugin")).unwrap();
+        std::fs::copy(&marketplace, repo_copy.join(".claude-plugin").join("marketplace.json")).unwrap();
+        copy_tree(&plugin_src, &repo_copy.join("plugins").join("tea-audit"));
+        let cfg = base.join("cfg");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let rec = add_source_scoped(&cfg, repo_copy.to_str().unwrap(), None, "plugins").unwrap();
+        assert_eq!(rec.kind, "claude-marketplace", "{rec:?}");
+        let cat = catalog_plugins(&cfg);
+        let p = cat.plugins.iter().find(|p| p.name == "tea-audit").unwrap_or_else(|| panic!("tea-audit missing from marketplace catalog: {:?}", cat.warnings));
+        assert_eq!(p.version, "1.0.0");
+        assert_eq!(p.author, "Tea");
+        assert_eq!(p.skills, 1, "{p:?}");
+
+        let info = install_source_plugin(&cfg, "tea-audit").unwrap();
+        assert_eq!(info.name, "tea-audit");
+        assert!(!info.enabled, "the audit plugin installs disabled");
+        let dir = cfg.join("plugins").join("tea-audit");
+        assert!(dir.join("plugin.json").is_file());
+        assert!(dir.join("prompts/audit_system.md").is_file(), "prompt source travels with the plugin");
+        assert!(dir.join("skills/audit/SKILL.md").is_file());
+        let installed_json = std::fs::read_to_string(dir.join("plugin.json")).unwrap();
+        assert!(installed_json.contains("skills/audit"), "{installed_json}");
+
+        // Gate dormant + audit skill hidden until the user enables the plugin.
+        let st = crate::plugins::audit_plugin_status(&cfg);
+        assert!(st.installed && !st.enabled, "{st:?}");
+        assert!(!crate::plugins::audit_plugin_active(&cfg));
+        assert!(tea_context::discover_skills_in(&ws, &cfg).iter().all(|(n, _)| n != "audit"));
+        crate::plugins::set_enabled(&cfg, "tea-audit", true).unwrap();
+        assert!(crate::plugins::audit_plugin_active(&cfg));
+        assert!(tea_context::discover_skills_in(&ws, &cfg).iter().any(|(n, _)| n == "audit"), "audit skill discoverable after opt-in");
         let _ = std::fs::remove_dir_all(&base);
     }
 
