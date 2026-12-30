@@ -10318,4 +10318,50 @@ mod tests {
         assert_eq!(after.effect, Effect::Ask, "multi-file apply_patch persisted grant does not match per-path checks: {after:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Approval stub that never resolves; announces entry so the test is
+    /// deterministic.
+    struct HangingApprover {
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApprovalHandler for HangingApprover {
+        async fn approve(&self, _request: ApprovalRequest) -> ApprovalDecision {
+            let _ = self.entered.send(());
+            futures_util::future::pending::<ApprovalDecision>().await
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "counterexample INV-R-29: Cancel is not observed while a tool call awaits approval; the turn stays active until the approval resolves or times out"]
+    async fn inv_r_29_cancel_during_pending_approval_cancels_promptly() {
+        let dir = temp_dir("inv_r_29");
+        let script = vec![
+            MockProvider::tool_call("m1", "memory", serde_json::json!({"action": "write", "content": "x"})),
+            MockProvider::text("done"),
+        ];
+        let (r, _log) = runner(script, &dir);
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let approver: Arc<dyn ApprovalHandler> = Arc::new(HangingApprover { entered: tx });
+        let r = Arc::new(r.with_policy(policy).with_approver(approver));
+        let cancel = CancellationToken::new();
+        let r2 = r.clone();
+        let c2 = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut cfg = RunConfig::new("mock");
+            cfg.verify_gate = false;
+            r2.run_turn("write memory", &cfg, c2).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("approval requested").expect("channel open");
+        cancel.cancel();
+        // TRUE invariant: cancelling ends the turn promptly.
+        let out = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("cancellation must end a turn blocked on approval")
+            .unwrap();
+        assert!(matches!(out, RunOutcome::Cancelled), "{out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

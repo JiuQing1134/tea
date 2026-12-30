@@ -384,3 +384,57 @@ fn inv_r_32_message_helpers_expose_image_limits() {
     assert!(Block::image_from_file(&empty).is_err());
     assert!(Block::image_from_file(dir.path()).is_err());
 }
+
+/// INV-R-08 (UNFOUNDED design limitation): two `EventLog`s opened on the same
+/// file each start `next_seq` at 1 (a live log is not re-read; the writer lock
+/// is best-effort and falls back to unlocked after ~2 s), so alternating
+/// writers produce duplicate `seq` values. This test pins the CURRENT
+/// behaviour; the strength of the guarantee is documented in the catalog.
+#[test]
+fn inv_r_08_concurrent_writers_can_emit_duplicate_seq_values() {
+    let dir = TempDir::new("two_writers");
+    let path = dir.path().join("events.jsonl");
+    let mut a = EventLog::with_file("ses_shared", &path).unwrap();
+    assert!(a.holds_writer_lock(), "first writer holds the lock");
+    let mut b = EventLog::with_file("ses_shared", &path).unwrap();
+    assert!(!b.holds_writer_lock(), "second writer proceeds after the best-effort lock timeout");
+    // Both independently assign seq 1.
+    a.emit("message/user", serde_json::json!({"content": "from a"}));
+    b.emit("message/user", serde_json::json!({"content": "from b"}));
+    a.emit("message/assistant", serde_json::json!({"blocks": [{"type": "text", "text": "a2"}]}));
+    b.emit("message/assistant", serde_json::json!({"blocks": [{"type": "text", "text": "b2"}]}));
+    drop(a);
+    drop(b);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let seqs: Vec<u64> = text.lines().map(|l| serde_json::from_str::<Event>(l).unwrap().seq).collect();
+    assert_eq!(seqs, vec![1, 1, 2, 2], "duplicate seqs are written by concurrent writers (current behaviour)");
+    // Consequence: `read_generation`-style strict validation would reject the
+    // log forever (see tea-session `open_for_append` test); replay is tolerant.
+    let replayed = EventLog::replay(&path).unwrap();
+    assert_eq!(replayed.len(), 4);
+    assert_eq!(replayed.events()[0].data["content"], "from a");
+    // Both emitted events with seq 3, so the recovered next_seq is 3 and a
+    // later emit collides AGAIN with the existing 3s.
+    let mut c = replayed;
+    let ev = c.emit("turn/ended", serde_json::json!({"outcome": "finished"}));
+    assert_eq!(ev.seq, 3);
+}
+
+/// INV-R-32 (PARTIAL): `MAX_IMAGES_PER_PROMPT` is enforced only by the RPC
+/// `Prompt` handler; `user_message_with_images` accepts any number of images.
+/// The assertion states the TRUE invariant (must not exceed the documented
+/// limit).
+#[test]
+#[ignore = "counterexample INV-R-32: MAX_IMAGES_PER_PROMPT is only enforced in the RPC handler; user_message_with_images accepts unbounded images"]
+fn inv_r_32_user_message_with_images_caps_image_count() {
+    let dir = TempDir::new("img_cap");
+    let png = dir.path().join("tiny.png");
+    std::fs::write(&png, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+    let path = png.to_string_lossy().into_owned();
+    let refs: Vec<tea_protocol::ImageRef> = (0..tea_protocol::MAX_IMAGES_PER_PROMPT + 1)
+        .map(|_| tea_protocol::ImageRef::new(path.clone(), "image/png"))
+        .collect();
+    let msg = tea_protocol::user_message_with_images("look", &refs);
+    let images = msg.content.iter().filter(|b| matches!(b, Block::Image { .. })).count();
+    assert!(images <= tea_protocol::MAX_IMAGES_PER_PROMPT, "user_message_with_images produced {images} images for {} attachments", refs.len());
+}
