@@ -4436,8 +4436,8 @@ impl NativeApp {
     /// Refuse an attachment that would push the message's total image bytes over
     /// the shared protocol budget, with a warning toast.
     fn image_budget_exceeded(&mut self, new_bytes: usize) -> bool {
-        if self.pending_image_bytes().saturating_add(new_bytes) > crate::images::MAX_PENDING_IMAGE_BYTES {
-            let mib = (crate::images::MAX_PENDING_IMAGE_BYTES / (1024 * 1024)).to_string();
+        if self.pending_image_bytes().saturating_add(new_bytes) > tea_protocol::MAX_TOTAL_IMAGE_BYTES {
+            let mib = (tea_protocol::MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)).to_string();
             self.state.toast("warn", tv("Image attachments exceed the {n} MiB total limit.", &[("n", &mib)]));
             return true;
         }
@@ -4475,7 +4475,7 @@ impl NativeApp {
         if self.image_texture_failed.contains(key) {
             return;
         }
-        match crate::images::texture_from_png_bytes(ctx, key, png_bytes) {
+        match crate::images::texture_from_image_bytes(ctx, key, png_bytes) {
             Some(tex) => {
                 self.image_textures.insert(key.to_string(), tex);
             }
@@ -4518,8 +4518,15 @@ impl NativeApp {
         if self.image_budget_exceeded(file_bytes) {
             return false;
         }
-        let media_type = crate::images::media_type_for(path).to_string();
-        let (w, h) = if media_type == "image/png" { crate::images::png_dimensions(path) } else { (0, 0) };
+        // Validate the real image content/dimensions (PNG/JPEG/GIF/WebP) here,
+        // like Claude Code does on paste, instead of trusting the extension.
+        let (media_type, w, h) = match tea_protocol::probe_image_file(path) {
+            Ok(probed) => probed,
+            Err(err) => {
+                self.state.toast("error", format!("{}: {err}", t("Could not attach image")));
+                return false;
+            }
+        };
         let key = path.display().to_string();
         self.pending_images.push(crate::images::PendingImage { path: key.clone(), media_type, width: w, height: h });
         if let Ok(bytes) = std::fs::read(path) {

@@ -5,7 +5,15 @@ use std::path::Path;
 /// Maximum raw image size accepted as a chat attachment (20 MiB).
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum number of images attached to one prompt.
-pub const MAX_IMAGES_PER_PROMPT: usize = 16;
+pub const MAX_IMAGES_PER_PROMPT: usize = 9;
+/// Maximum base64 payload sent for one uploaded image (5 MiB). Larger images
+/// are downscaled/re-encoded before upload, mirroring Claude Code's client.
+pub const MAX_IMAGE_UPLOAD_BASE64_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum edge length sent to the model API (pixels).
+pub const MAX_IMAGE_UPLOAD_EDGE: u32 = 8000;
+/// Decoded-pixel safety cap before resizing (avoids decompression bombs).
+const MAX_IMAGE_DECODE_PIXELS: u64 = 40_000_000;
+const MAX_IMAGE_RESIZE_STEPS: u32 = 14;
 /// Maximum total raw size of all images attached to one prompt (40 MiB). Keeps
 /// base64-expanded requests bounded (~54 MiB) even when many large images are
 /// attached, and applies at every entry point (protocol, RPC, session replay).
@@ -59,22 +67,139 @@ impl Block {
             _ => None,
         }
     }
-    /// Build an image block by reading `path` from disk and base64-encoding it.
-    /// The media type is guessed from the file extension (PNG fallback).
+    /// Build an image block by reading `path` from disk, validating its real
+    /// format (PNG/JPEG/GIF/WebP), resizing/re-encoding it when it exceeds the
+    /// upload limits, and base64-encoding the upload bytes.
     pub fn image_from_file(path: &Path) -> Result<Block, String> {
-        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("{}: not a file", path.display()));
-        }
-        if meta.len() as usize > MAX_IMAGE_BYTES {
-            return Err(format!("{}: image is larger than {} MiB", path.display(), MAX_IMAGE_BYTES / (1024 * 1024)));
-        }
-        if meta.len() == 0 {
-            return Err(format!("{}: image is empty", path.display()));
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Block::Image { media_type: guess_image_media_type(path).to_string(), data: base64_encode(&bytes) })
+        let bytes = read_image_input(path)?;
+        let (format, mime, width, height) = sniff_image(path, &bytes)?;
+        let (media_type, upload) = prepare_image_for_upload(bytes, format, mime, width, height, MAX_IMAGE_UPLOAD_BASE64_BYTES, MAX_IMAGE_UPLOAD_EDGE)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Block::Image { media_type, data: base64_encode(&upload) })
     }
+}
+
+/// Validate an image attachment's real format and dimensions without
+/// uploading it. Returns `(media_type, width, height)`.
+pub fn probe_image_file(path: &Path) -> Result<(String, u32, u32), String> {
+    let bytes = read_image_input(path)?;
+    let (_, mime, width, height) = sniff_image(path, &bytes)?;
+    Ok((mime.to_string(), width, height))
+}
+
+fn read_image_input(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    if meta.len() as usize > MAX_IMAGE_BYTES {
+        return Err(format!("{}: image is larger than {} MiB", path.display(), MAX_IMAGE_BYTES / (1024 * 1024)));
+    }
+    if meta.len() == 0 {
+        return Err(format!("{}: image is empty", path.display()));
+    }
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn upload_mime_for(format: image::ImageFormat) -> Option<&'static str> {
+    match format {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn sniff_image(path: &Path, bytes: &[u8]) -> Result<(image::ImageFormat, &'static str, u32, u32), String> {
+    let format = image::guess_format(bytes).map_err(|_| format!("{}: not a supported image; convert the image to PNG, JPEG, GIF, or WebP", path.display()))?;
+    let mime = upload_mime_for(format).ok_or_else(|| format!("{}: unsupported image format; convert the image to PNG, JPEG, GIF, or WebP", path.display()))?;
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("{}: image could not be decoded ({e}); re-save it as an RGB PNG or JPEG and try again", path.display()))?;
+    if width == 0 || height == 0 {
+        return Err(format!("{}: image has zero dimensions", path.display()));
+    }
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_IMAGE_DECODE_PIXELS {
+        return Err(format!("{}: image dimensions {width}x{height} are too large; resize the image before attaching it", path.display()));
+    }
+    Ok((format, mime, width, height))
+}
+
+fn base64_encoded_len(raw_len: usize) -> usize {
+    raw_len.div_ceil(3).saturating_mul(4)
+}
+
+/// Return the bytes/media type to upload. In-limit images pass through byte-for-byte;
+/// oversized images are decoded, downscaled to `max_edge`, and re-encoded as
+/// lossless WebP (or JPEG when opaque) until the base64 payload fits `max_b64`.
+fn prepare_image_for_upload(
+    bytes: Vec<u8>,
+    format: image::ImageFormat,
+    mime: &'static str,
+    width: u32,
+    height: u32,
+    max_b64: usize,
+    max_edge: u32,
+) -> Result<(String, Vec<u8>), String> {
+    if width <= max_edge && height <= max_edge && base64_encoded_len(bytes.len()) <= max_b64 {
+        return Ok((mime.to_string(), bytes));
+    }
+    let img = image::load_from_memory_with_format(&bytes, format)
+        .map_err(|e| format!("image could not be decoded ({e}); re-save it as an RGB PNG or JPEG and try again"))?;
+    let mut w = width;
+    let mut h = height;
+    if w > max_edge || h > max_edge {
+        let scale = f64::from(max_edge) / f64::from(w.max(h));
+        w = ((f64::from(w) * scale).floor() as u32).max(1);
+        h = ((f64::from(h) * scale).floor() as u32).max(1);
+    }
+    for _ in 0..=MAX_IMAGE_RESIZE_STEPS {
+        let resized = if (w, h) == (width, height) { img.clone() } else { img.resize_exact(w, h, image::imageops::FilterType::CatmullRom) };
+        let mut best: Option<(&'static str, Vec<u8>)> = None;
+        let mut consider = |candidate_mime: &'static str, candidate: Vec<u8>| {
+            if base64_encoded_len(candidate.len()) <= max_b64 && best.as_ref().is_none_or(|(_, best_bytes)| candidate.len() < best_bytes.len()) {
+                best = Some((candidate_mime, candidate));
+            }
+        };
+        if let Ok(out) = encode_webp_lossless(&resized) {
+            consider("image/webp", out);
+        }
+        if !resized.color().has_alpha() {
+            if let Ok(out) = encode_jpeg(&resized, 88) {
+                consider("image/jpeg", out);
+            }
+        }
+        if let Some((mime, out)) = best {
+            return Ok((mime.to_string(), out));
+        }
+        if w <= 16 && h <= 16 {
+            break;
+        }
+        w = ((f64::from(w) * 0.8).floor() as u32).max(1);
+        h = ((f64::from(h) * 0.8).floor() as u32).max(1);
+    }
+    Err(format!("image is too large to upload even after resizing (limit {} KiB base64); use a smaller image", max_b64 / 1024))
+}
+
+fn encode_webp_lossless(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let rgba = img.to_rgba8();
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .write_image(rgba.as_raw(), rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let rgb = img.to_rgb8();
+    let mut out = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    encoder.write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 fn default_image_media_type() -> String {
@@ -217,6 +342,13 @@ impl Message {
 mod tests {
     use super::*;
 
+    /// A valid 1x1 RGBA PNG used by image tests.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08,
+        0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+        0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
     #[test]
     fn block_roundtrip() {
         let b = Block::ToolCall { id: "c1".into(), name: "read".into(), arguments: serde_json::json!({"path": "a.txt"}) };
@@ -253,15 +385,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("shot.png");
-        std::fs::write(&file, b"fakepng").unwrap();
+        std::fs::write(&file, TINY_PNG).unwrap();
         let block = Block::image_from_file(&file).unwrap();
         match &block {
             Block::Image { media_type, data } => {
                 assert_eq!(media_type, "image/png");
-                assert_eq!(data, "ZmFrZXBuZw==");
+                assert_eq!(data, &base64_encode(TINY_PNG));
             }
             other => panic!("expected image block, got {other:?}"),
         }
+        // Content validation: fake bytes with a .png extension are rejected,
+        // and the real type wins over a misleading extension.
+        let fake = dir.join("fake.png");
+        std::fs::write(&fake, b"not an image").unwrap();
+        assert!(Block::image_from_file(&fake).is_err());
+        assert!(probe_image_file(&fake).is_err());
+        assert_eq!(probe_image_file(&file).unwrap(), ("image/png".to_string(), 1, 1));
         let s = serde_json::to_string(&block).unwrap();
         let back: Block = serde_json::from_str(&s).unwrap();
         assert_eq!(block, back);
@@ -296,22 +435,45 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.png");
         let b = dir.join("b.png");
-        std::fs::write(&a, b"AAAA").unwrap();
-        std::fs::write(&b, b"BBBB").unwrap();
+        std::fs::write(&a, TINY_PNG).unwrap();
+        std::fs::write(&b, TINY_PNG).unwrap();
         let refs = vec![ImageRef::new(a.to_string_lossy(), "image/png"), ImageRef::new(b.to_string_lossy(), "image/png")];
+        let n = TINY_PNG.len();
 
         let count_capped = user_message_with_images_limits("look", &refs, 1, 1024);
         assert_eq!(count_capped.content.iter().filter(|b| matches!(b, Block::Image { .. })).count(), 1);
         assert!(count_capped.text().contains("1 image(s) omitted: at most 1 images"));
 
-        // First 4-byte image fits in a 5-byte budget; the second would exceed it.
-        let byte_capped = user_message_with_images_limits("look", &refs, 8, 5);
+        // First image fits in a (n+1)-byte budget; the second would exceed it.
+        let byte_capped = user_message_with_images_limits("look", &refs, 8, n + 1);
         assert_eq!(byte_capped.content.iter().filter(|b| matches!(b, Block::Image { .. })).count(), 1);
         assert!(byte_capped.text().contains("1 image(s) omitted: at most 8 images and 0 MiB total"));
 
-        let both = user_message_with_images_limits("look", &refs, 8, 8);
+        let both = user_message_with_images_limits("look", &refs, 8, 2 * n);
         assert_eq!(both.content.iter().filter(|b| matches!(b, Block::Image { .. })).count(), 2);
         assert!(!both.text().contains("omitted"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_image_is_resized_and_reencoded_for_upload() {
+        use image::ImageEncoder as _;
+        // Noisy 96x96 RGB image: large enough that a tiny base64 budget forces
+        // resizing + WebP/JPEG re-encoding.
+        let (w, h) = (96u32, 96u32);
+        let mut raw = Vec::with_capacity((w * h * 3) as usize);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..(w * h * 3) {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            raw.push((x >> 24) as u8);
+        }
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(&raw, w, h, image::ExtendedColorType::Rgb8).unwrap();
+        assert!(png.len() > 1000);
+        let (media_type, out) = prepare_image_for_upload(png, image::ImageFormat::Png, "image/png", w, h, 2_000, 48).unwrap();
+        assert!(media_type == "image/webp" || media_type == "image/jpeg", "{media_type}");
+        assert!(base64_encoded_len(out.len()) <= 2_000, "{} bytes", out.len());
+        let decoded = image::load_from_memory(&out).unwrap();
+        assert!(decoded.width() <= 48 && decoded.height() <= 48, "{}x{}", decoded.width(), decoded.height());
     }
 }

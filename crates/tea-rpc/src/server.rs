@@ -1543,6 +1543,12 @@ impl RpcServer {
                                             ));
                                             break;
                                         }
+                                        // Reject unsupported/corrupt image bytes up front with a
+                                        // synchronous error (PNG/JPEG/GIF/WebP only), like the UI.
+                                        if let Err(err) = tea_protocol::probe_image_file(path) {
+                                            image_error = Some(err);
+                                            break;
+                                        }
                                     }
                                     _ => {}
                                 }

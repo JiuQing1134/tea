@@ -10396,8 +10396,7 @@ mod tests {
     async fn run_turn_with_images_attaches_image_blocks_and_records_events() {
         let dir = temp_dir("images");
         let img = dir.join("shot.png");
-        // Not a real PNG: the protocol inlines raw bytes base64-encoded regardless of format.
-        std::fs::write(&img, b"fake-png-bytes").unwrap();
+        std::fs::write(&img, TINY_PNG).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let provider: Arc<dyn Provider> = Arc::new(RecordingProvider { inner: MockProvider::new(vec![MockProvider::text("I see it")]), seen: seen.clone() });
         let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
@@ -10421,7 +10420,7 @@ mod tests {
         });
         let (media_type, data) = img_block.expect("image block sent to the model");
         assert_eq!(media_type, "image/png");
-        assert_eq!(data, tea_protocol::base64_encode(b"fake-png-bytes"));
+        assert_eq!(data, tea_protocol::base64_encode(TINY_PNG));
         // Events record the attachment reference; the structural event payload (turn/started)
         // carries the path list.
         let events = log.lock().unwrap().events().to_vec();
@@ -10441,7 +10440,7 @@ mod tests {
         let projected = tea_session::derive_messages(&events);
         let user_msg = projected.iter().find(|m| m.role == Role::User).expect("projected user message");
         assert_eq!(user_msg.text(), "describe this");
-        assert!(user_msg.content.iter().any(|b| matches!(b, Block::Image { data, .. } if data == &tea_protocol::base64_encode(b"fake-png-bytes"))));
+        assert!(user_msg.content.iter().any(|b| matches!(b, Block::Image { data, .. } if data == &tea_protocol::base64_encode(TINY_PNG))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

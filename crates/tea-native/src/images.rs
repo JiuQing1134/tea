@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 pub const MAX_CLIPBOARD_DIM: u32 = 12_000;
 /// Maximum number of images attached to one message (shared with tea-protocol).
 pub const MAX_PENDING_IMAGES: usize = tea_protocol::MAX_IMAGES_PER_PROMPT;
-/// Maximum total raw size of images attached to one message (shared with tea-protocol).
-pub const MAX_PENDING_IMAGE_BYTES: usize = tea_protocol::MAX_TOTAL_IMAGE_BYTES;
 
 /// One image attached to the composer (or referenced by a timeline item).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,41 +407,26 @@ pub fn save_png(workspace: Option<&Path>, png: &[u8]) -> Result<PathBuf, String>
     Ok(path)
 }
 
-/// Guess the media type of an image file from its extension.
-pub fn media_type_for(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
-        _ => "image/png",
-    }
-}
-
 /// True when the path has a supported image extension.
 pub fn is_image_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-        Some("png") | Some("jpg") | Some("jpeg") | Some("gif") | Some("webp") | Some("bmp")
+        Some("png") | Some("jpg") | Some("jpeg") | Some("gif") | Some("webp")
     )
 }
 
-/// Image dimensions for a PNG file (0×0 when it cannot be decoded).
-pub fn png_dimensions(path: &Path) -> (u32, u32) {
-    std::fs::read(path).ok().and_then(|bytes| decode_png_rgba(&bytes).ok()).map(|(_, w, h)| (w, h)).unwrap_or((0, 0))
-}
-
-/// Build an egui texture from PNG bytes.
-pub fn texture_from_png_bytes(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
-    let (rgba, w, h) = decode_png_rgba(bytes).ok()?;
-    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+/// Build an egui texture from image bytes (PNG/JPEG/GIF/WebP).
+pub fn texture_from_image_bytes(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     Some(ctx.load_texture(name.to_string(), color, egui::TextureOptions::LINEAR))
 }
 
 /// Build an egui texture from an image file on disk.
 pub fn texture_from_file(ctx: &egui::Context, name: &str, path: &Path) -> Option<egui::TextureHandle> {
     let bytes = std::fs::read(path).ok()?;
-    texture_from_png_bytes(ctx, name, &bytes)
+    texture_from_image_bytes(ctx, name, &bytes)
 }
 
 #[cfg(test)]
@@ -480,9 +463,8 @@ mod tests {
         assert!(path.starts_with(ws.join(".tea").join("attachments")));
         assert!(path.is_file());
         assert_eq!(std::fs::read(&path).unwrap(), png);
-        assert_eq!(media_type_for(&path), "image/png");
         assert!(is_image_path(Path::new("a.JPG")) && !is_image_path(Path::new("a.txt")));
-        assert_eq!(png_dimensions(&path), (1, 1));
+        assert!(is_image_path(Path::new("a.webp")) && !is_image_path(Path::new("a.bmp")));
         // A second save gets a distinct name.
         let path2 = save_png(Some(&ws), &png).unwrap();
         assert_ne!(path, path2);

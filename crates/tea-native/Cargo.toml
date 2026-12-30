@@ -35,7 +35,7 @@ time = { version = "0.3", features = ["local-offset"] }
 # Image attachments: read screenshots/images from the clipboard and encode/decode PNG.
 # Both crates are already in the workspace lock file (egui-winit uses arboard too).
 arboard = "3.7.0"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 # Windows clipboard image paste: arboard's `get_image` only reads the registered "PNG"
 # format or CF_DIBV5, while many Windows apps publish only CF_DIB. Reading the clipboard

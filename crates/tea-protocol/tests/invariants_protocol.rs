@@ -351,7 +351,7 @@ fn inv_r_38_emitted_event_data_is_redacted_in_memory_and_on_disk() {
 
 #[test]
 fn inv_r_32_message_helpers_expose_image_limits() {
-    assert_eq!(tea_protocol::MAX_IMAGES_PER_PROMPT, 16);
+    assert_eq!(tea_protocol::MAX_IMAGES_PER_PROMPT, 9);
     assert_eq!(tea_protocol::MAX_IMAGE_BYTES, 20 * 1024 * 1024);
     assert_eq!(tea_protocol::MAX_TOTAL_IMAGE_BYTES, 40 * 1024 * 1024);
     // ImageRef round-trips through JSON (used in message/user events).
@@ -412,7 +412,16 @@ fn inv_r_08_concurrent_writers_can_emit_duplicate_seq_values() {
 fn inv_r_32_user_message_with_images_caps_image_count() {
     let dir = TempDir::new("img_cap");
     let png = dir.path().join("tiny.png");
-    std::fs::write(&png, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+    // Valid 1x1 RGBA PNG (format validation requires a decodable header).
+    std::fs::write(
+        &png,
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ],
+    )
+    .unwrap();
     let path = png.to_string_lossy().into_owned();
     let refs: Vec<tea_protocol::ImageRef> =
         (0..tea_protocol::MAX_IMAGES_PER_PROMPT + 1).map(|_| tea_protocol::ImageRef::new(path.clone(), "image/png")).collect();
