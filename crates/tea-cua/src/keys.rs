@@ -65,6 +65,7 @@ pub fn canonical_key(key: &str) -> Result<String, CuaError> {
 }
 
 /// Drop duplicate modifiers while preserving first-occurrence order.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn normalize_modifiers(modifiers: &[KeyModifier]) -> Vec<KeyModifier> {
     let mut out = Vec::with_capacity(modifiers.len());
     for &modifier in modifiers {

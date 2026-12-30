@@ -10,8 +10,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
 
+#[cfg(windows)]
 const REPLACEMENT: char = '\u{FFFD}';
+#[cfg(windows)]
 const PUA_LO: char = '\u{E000}';
+#[cfg(windows)]
 const PUA_HI: char = '\u{F8FF}';
 
 fn prop_cfg() -> ProptestConfig {

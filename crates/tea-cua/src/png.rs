@@ -10,6 +10,7 @@ use image::{ExtendedColorType, ImageEncoder};
 /// contexts (`PrintWindow` / `BitBlt`) do not produce a meaningful alpha channel, and keeping the
 /// zero bytes would make the PNG appear fully transparent. Any trailing bytes that do not form a
 /// complete pixel are ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     let (pixels, _trailing) = bgra.as_chunks::<4>();
     let mut rgba = Vec::with_capacity(pixels.len() * 4);

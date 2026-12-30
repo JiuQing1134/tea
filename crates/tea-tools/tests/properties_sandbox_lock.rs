@@ -242,8 +242,9 @@ fn make_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 fn symlinks_supported() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        if cfg!(unix) {
-            return true;
+        #[cfg(unix)]
+        {
+            true
         }
         #[cfg(windows)]
         {

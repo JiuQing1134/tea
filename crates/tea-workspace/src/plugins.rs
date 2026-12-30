@@ -831,6 +831,7 @@ pub fn audit_plugin_dir(config_dir: &Path) -> PathBuf {
 /// Hidden-console command builder (Windows GUI hosts must not flash a console
 /// for the plugin engine / cargo).
 fn quiet_command(program: &std::ffi::OsStr) -> std::process::Command {
+    #[allow(unused_mut)]
     let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
     {
