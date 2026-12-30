@@ -2,7 +2,7 @@ use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
-use tea_protocol::{ToolCall, ToolResult, ToolSpec};
+use tea_protocol::{PreImage, ToolCall, ToolResult, ToolSpec};
 
 pub struct EditTool;
 
@@ -127,6 +127,7 @@ impl Tool for EditTool {
         }
         if let Some(h) = pre_image {
             result.preview.push_str(&format!("\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"));
+            result.pre_images.push(PreImage { path: path_str.clone(), handle: Some(h.clone()), existed: true });
             result.artifact = Some(h);
         }
         result
@@ -326,6 +327,25 @@ mod tests {
         assert!(r.preview.contains("+    2| hello tea"));
         assert!(r.preview.contains("-    2| hello world"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "line1\nhello tea\nline3\n");
+    }
+
+    #[tokio::test]
+    async fn edit_reports_pre_image_handle_and_existed() {
+        let (ctx, _path) = setup("preimage", "line1\nhello world\n");
+        let read = ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
+        crate::read::ReadTool.execute(&read, &ctx).await;
+        let call = ToolCall { id: "c1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "world", "new_string": "tea"}) };
+        let r = EditTool.execute(&call, &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        assert_eq!(r.pre_images.len(), 1);
+        let pre = &r.pre_images[0];
+        assert_eq!(pre.path, "file.txt");
+        assert!(pre.existed);
+        let handle = pre.handle.clone().expect("edit must report a pre-image handle");
+        assert_eq!(r.artifact.as_deref(), Some(handle.as_str()), "legacy artifact field stays in sync");
+        let saved = crate::artifact::ArtifactStore::new(&ctx.artifact_dir).load(&handle).unwrap();
+        assert_eq!(saved, "line1\nhello world\n");
+        assert_eq!(r.pre_images, vec![PreImage { path: "file.txt".into(), handle: Some(handle), existed: true }]);
     }
 
     #[tokio::test]

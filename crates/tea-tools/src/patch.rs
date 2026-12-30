@@ -30,7 +30,8 @@
 //!   kernel runs policy, scope audit, diagnostics and `file/changed` events
 //!   for each file.
 //! - Pre-images of modified/deleted files are saved as artifacts and listed
-//!   in the result so `revert(path, handle)` can undo one file at a time.
+//!   in `ToolResult.pre_images` (one entry per affected path, matching
+//!   `changed_paths`) so `revert(path, handle)` can undo one file at a time.
 //! - Newline handling: patch lines are parsed with CRLF stripped, hunk
 //!   matching compares against target-file lines with trailing `\r` stripped
 //!   (the same LF view `read` shows), and updated files are written back
@@ -46,7 +47,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use tea_protocol::{ToolCall, ToolResult, ToolSpec};
+use tea_protocol::{PreImage, ToolCall, ToolResult, ToolSpec};
 
 const MAX_TOTAL_PREVIEW_CHARS: usize = 6000;
 const MAX_DIFF_CHARS_PER_FILE: usize = 600;
@@ -397,11 +398,15 @@ fn rollback(applied: &[Applied]) {
     }
 }
 
-fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(String, Vec<String>), String> {
+fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(String, Vec<String>, Vec<PreImage>), String> {
     let store = ArtifactStore::new(&ctx.artifact_dir);
     let mut actions: Vec<Action> = Vec::new();
     let mut preview_lines: Vec<String> = Vec::new();
     let mut changed: Vec<String> = Vec::new();
+    // One pre-image entry per path in `changed` (same order): existing files
+    // carry the artifact handle of their content before the patch; created
+    // paths (Add File, Move destination) carry `handle: None, existed: false`.
+    let mut pre_images: Vec<PreImage> = Vec::new();
 
     // Resolve every path the patch touches up front (including move
     // destinations) and reject duplicate targets before any file is read, so
@@ -458,6 +463,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     }
                     actions.push(Action::Write { path: pb.clone(), content, previous: None });
                     changed.push(path.clone());
+                    pre_images.push(PreImage { path: path.clone(), handle: None, existed: false });
                     preview_lines.push(format!("A {path} (+{} lines)", lines.len()));
                 }
                 FileOp::Delete { path } => {
@@ -472,6 +478,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     actions.push(Action::Delete { path: pb.clone(), old });
                     changed.push(path.clone());
                     preview_lines.push(format!("D {path} (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
+                    pre_images.push(PreImage { path: path.clone(), handle: Some(handle), existed: true });
                 }
                 FileOp::Update { path, move_to, hunks } => {
                     let pb = ctx.resolve(path);
@@ -498,10 +505,16 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                         preview_lines.push(format!(
                             "M {path} -> {m} (-{removed} +{added}) (pre-image of {path}: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"
                         ));
+                        // Source existed before the move and has a pre-image;
+                        // the destination did not exist (Move refuses existing
+                        // targets), mirroring the two `changed_paths` entries.
+                        pre_images.push(PreImage { path: path.clone(), handle: Some(handle), existed: true });
+                        pre_images.push(PreImage { path: m.clone(), handle: None, existed: false });
                     } else {
                         actions.push(Action::Write { path: pb.clone(), content: new_content.clone(), previous: Some(old.clone()) });
                         changed.push(path.clone());
                         preview_lines.push(format!("M {path} (-{removed} +{added}) (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
+                        pre_images.push(PreImage { path: path.clone(), handle: Some(handle), existed: true });
                     }
                     if !hunks.is_empty() {
                         let mut diff = make_diff(&old, &new_content);
@@ -580,7 +593,7 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
     if preview.chars().count() > MAX_TOTAL_PREVIEW_CHARS {
         preview = preview.chars().take(MAX_TOTAL_PREVIEW_CHARS).collect::<String>() + "\n...[preview truncated]";
     }
-    Ok((preview, changed))
+    Ok((preview, changed, pre_images))
 }
 
 pub struct ApplyPatchTool;
@@ -613,9 +626,10 @@ impl Tool for ApplyPatchTool {
             Err(e) => return ToolResult::error(&call.id, format!("apply_patch: {e}")),
         };
         let mut r = match plan_and_apply(&call.id, &ops, ctx) {
-            Ok((preview, changed)) => {
+            Ok((preview, changed, pre_images)) => {
                 let mut r = ToolResult::ok(&call.id, preview);
                 r.changed_paths = changed;
+                r.pre_images = pre_images;
                 r
             }
             Err(e) => ToolResult::error(&call.id, e),
@@ -743,6 +757,18 @@ mod tests {
         let r = ApplyPatchTool.execute(&patch_call("p1", patch), &ctx).await;
         assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
         assert_eq!(r.changed_paths, vec!["src/new.rs", "src/lib.rs", "old.txt", "moved/new.txt", "obsolete.txt"]);
+        // One pre-image per path in changed_paths (same order): created paths
+        // (Add File, Move destination) have no handle and existed=false;
+        // existing files carry the handle of their content before the patch.
+        let pre_paths: Vec<&str> = r.pre_images.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(pre_paths, vec!["src/new.rs", "src/lib.rs", "old.txt", "moved/new.txt", "obsolete.txt"]);
+        assert_eq!(r.pre_images.iter().map(|p| p.existed).collect::<Vec<_>>(), vec![false, true, true, false, true]);
+        assert!(r.pre_images[0].handle.is_none() && r.pre_images[3].handle.is_none());
+        for i in [1usize, 2, 4] {
+            assert!(r.pre_images[i].handle.as_deref().is_some_and(|h| h.starts_with("art_")), "missing pre-image handle at {i}");
+        }
+        let move_handle = r.pre_images[2].handle.as_deref().unwrap();
+        assert_eq!(ArtifactStore::new(&ctx.artifact_dir).load(move_handle).unwrap(), "move me\n");
         assert!(r.preview.contains("A src/new.rs (+3 lines)"), "{}", r.preview);
         assert!(r.preview.contains("M src/lib.rs (-2 +2) (pre-image: art_"), "{}", r.preview);
         assert!(r.preview.contains("M old.txt -> moved/new.txt"), "{}", r.preview);
@@ -773,6 +799,30 @@ mod tests {
             .await;
         assert_eq!(r2.status, tea_protocol::ToolStatus::Ok, "{}", r2.preview);
         assert_eq!(std::fs::read_to_string(root.join("src/new.rs")).unwrap(), "pub fn hello() {}\npub fn bye() {}\npub fn end2() {}\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reports_pre_images_for_add_and_update() {
+        let (ctx, root) = ws("preimages");
+        std::fs::write(root.join("lib.rs"), "one\ntwo\n").unwrap();
+        read(&ctx, "r1", "lib.rs").await;
+
+        let patch = "*** Begin Patch\n*** Add File: new.rs\n+pub fn new() {}\n*** Update File: lib.rs\n@@\n-one\n+ONE\n*** End Patch";
+        let r = ApplyPatchTool.execute(&patch_call("p1", patch), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(r.pre_images.len(), 2, "{:?}", r.pre_images);
+        let add = &r.pre_images[0];
+        assert_eq!(add.path, "new.rs");
+        assert!(add.handle.is_none());
+        assert!(!add.existed);
+        let update = &r.pre_images[1];
+        assert_eq!(update.path, "lib.rs");
+        assert!(update.existed);
+        let handle = update.handle.clone().expect("update must report a pre-image handle");
+        let saved = ArtifactStore::new(&ctx.artifact_dir).load(&handle).unwrap();
+        assert_eq!(saved, "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(root.join("lib.rs")).unwrap(), "ONE\ntwo\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

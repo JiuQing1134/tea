@@ -879,6 +879,7 @@ mod tests {
                 artifact: None,
                 duration_ms: 0,
                 changed_paths: vec!["a.txt".into()],
+                pre_images: Vec::new(),
             },
             Some(&("shell".to_string(), json!({"command": "rm -rf"}))),
         );

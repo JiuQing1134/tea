@@ -15,6 +15,7 @@ pub mod codex;
 pub mod hub;
 pub mod paths;
 pub mod provider_catalog;
+pub mod subscription;
 pub mod tea;
 pub mod types;
 pub mod util;

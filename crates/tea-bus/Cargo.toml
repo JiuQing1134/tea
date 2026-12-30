@@ -1,0 +1,14 @@
+[package]
+name = "tea-bus"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Unified interop bus for Tea harness sessions and external agent CLIs: append-only JSONL, file lock, peer state, shared transcripts, messages and handoffs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+fs2.workspace = true
+time.workspace = true
+tea-config = { path = "../tea-config" }
+tea-team = { path = "../tea-team" }

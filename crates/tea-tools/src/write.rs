@@ -3,7 +3,7 @@ use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
-use tea_protocol::{ToolCall, ToolResult, ToolSpec};
+use tea_protocol::{PreImage, ToolCall, ToolResult, ToolSpec};
 
 pub struct WriteTool;
 
@@ -77,11 +77,17 @@ impl Tool for WriteTool {
                     ledger.record_written(&path, new_fp);
                 }
                 let lines = content.lines().count();
+                let existed = current_fp.exists;
                 let mut out = format!("wrote {} bytes ({} lines) to {path_str}", content.len(), lines);
                 let mut result = ToolResult::ok(&call.id, String::new());
                 if let Some(h) = pre_image {
                     out.push_str(&format!("\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"));
+                    result.pre_images.push(PreImage { path: path_str.clone(), handle: Some(h.clone()), existed: true });
                     result.artifact = Some(h);
+                } else {
+                    // Brand-new file: no snapshot exists, but still report the
+                    // path (with existed=false) as an AI change.
+                    result.pre_images.push(PreImage { path: path_str.clone(), handle: None, existed });
                 }
                 result.preview = out;
                 result
@@ -131,6 +137,28 @@ mod tests {
         let r = WriteTool.execute(&call, &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(ctx.cwd.join("created.txt")).unwrap(), "hello\n");
+    }
+
+    #[tokio::test]
+    async fn new_file_reports_pre_image_not_existed() {
+        let (ctx, _path) = setup("preimage_new", "x\n");
+        let call = ToolCall { id: "w1".into(), name: "write".into(), arguments: json!({"path": "created.txt", "content": "hello\n"}) };
+        let r = WriteTool.execute(&call, &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        assert!(r.artifact.is_none());
+        assert_eq!(r.pre_images, vec![PreImage { path: "created.txt".into(), handle: None, existed: false }]);
+    }
+
+    #[tokio::test]
+    async fn overwrite_reports_pre_image_handle_and_existed() {
+        let (ctx, _path) = setup("preimage_overwrite", "original\n");
+        let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
+        ReadTool.execute(&read, &ctx).await;
+        let r = WriteTool.execute(&write_call("replaced\n"), &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        let handle = r.artifact.clone().expect("overwrite must still return a pre-image handle");
+        assert_eq!(r.pre_images, vec![PreImage { path: "file.txt".into(), handle: Some(handle.clone()), existed: true }]);
+        assert_eq!(ArtifactStore::new(&ctx.artifact_dir).load(&handle).unwrap(), "original\n");
     }
 
     #[tokio::test]

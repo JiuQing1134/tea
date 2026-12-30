@@ -25,6 +25,22 @@ impl ToolStatus {
     }
 }
 
+/// A pre-image snapshot created by a file-modifying tool call.
+///
+/// `handle` is the artifact handle of the file's content as it was before the
+/// call (loadable via `ArtifactStore` / usable with `revert`). It is `None`
+/// when no snapshot was created: a brand-new file (`existed == false`), or a
+/// path whose previous content could not be snapshotted.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PreImage {
+    /// Path as reported by the tool call (same form as `changed_paths`).
+    pub path: String,
+    /// Artifact handle of the content before the call, when one was saved.
+    pub handle: Option<String>,
+    /// Whether the path existed on disk before the call.
+    pub existed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
     pub call_id: String,
@@ -48,6 +64,11 @@ pub struct ToolResult {
     /// scope audit, diagnostics and `file/changed` events per file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_paths: Vec<String>,
+    /// Pre-image snapshots created by this call, one entry per affected path,
+    /// so the desktop can show a side-by-side diff and accept or revert AI
+    /// edits. New files are reported too, with `handle: None, existed: false`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_images: Vec<PreImage>,
 }
 
 impl ToolResult {
@@ -63,6 +84,7 @@ impl ToolResult {
             artifact: None,
             duration_ms: 0,
             changed_paths: Vec::new(),
+            pre_images: Vec::new(),
         }
     }
     pub fn error(call_id: impl Into<String>, message: impl Into<String>) -> Self {
@@ -77,6 +99,7 @@ impl ToolResult {
             artifact: None,
             duration_ms: 0,
             changed_paths: Vec::new(),
+            pre_images: Vec::new(),
         }
     }
 
@@ -144,4 +167,29 @@ pub struct ModelRequestMeta {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_images_are_omitted_when_empty_and_round_trip_when_present() {
+        let empty = ToolResult::ok("c1", "ok");
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("pre_images").is_none(), "{json}");
+
+        // Older session logs without pre_images still deserialize.
+        let legacy: ToolResult = serde_json::from_value(serde_json::json!({"call_id": "c1", "status": "ok", "preview": "ok"})).unwrap();
+        assert!(legacy.pre_images.is_empty());
+
+        let mut r = ToolResult::ok("c2", "edited");
+        r.pre_images.push(PreImage { path: "a.txt".into(), handle: Some("art_x".into()), existed: true });
+        r.pre_images.push(PreImage { path: "b.txt".into(), handle: None, existed: false });
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["pre_images"][0], serde_json::json!({"path": "a.txt", "handle": "art_x", "existed": true}));
+        assert_eq!(json["pre_images"][1], serde_json::json!({"path": "b.txt", "handle": null, "existed": false}));
+        let back: ToolResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back.pre_images, r.pre_images);
+    }
 }

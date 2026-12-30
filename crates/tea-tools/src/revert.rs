@@ -4,7 +4,7 @@ use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
-use tea_protocol::{ToolCall, ToolResult, ToolSpec};
+use tea_protocol::{PreImage, ToolCall, ToolResult, ToolSpec};
 
 const MAX_REVERT_DIFF_CHARS: usize = 2000;
 
@@ -64,6 +64,9 @@ impl Tool for RevertTool {
                 return ToolResult::error(&call.id, d.message(&path_str, "revert"));
             }
         }
+        // Snapshot the content that is about to be overwritten so this revert
+        // can itself be reverted (the new pre-image is the post-edit content).
+        let pre_image = store.save(&old).ok();
         let write_res: Result<(), String> = (|| {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
@@ -89,6 +92,9 @@ impl Tool for RevertTool {
         }
         let mut result = ToolResult::ok(&call.id, format!("reverted {path_str} from snapshot {handle} ({} bytes)\n{diff}", snapshot.len()));
         result.truncated = truncated;
+        if let Some(h) = pre_image {
+            result.pre_images.push(PreImage { path: path_str.clone(), handle: Some(h), existed: true });
+        }
         result
     }
 }
@@ -127,6 +133,38 @@ mod tests {
         assert!(!rr.status.is_error(), "{}", rr.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nbeta\n");
         assert!(rr.preview.contains("reverted file.txt"));
+    }
+
+    #[tokio::test]
+    async fn revert_reports_new_pre_image_of_post_edit_content() {
+        let (ctx, path) = setup("revert_preimage", "alpha\nbeta\n");
+        let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
+        ReadTool.execute(&read, &ctx).await;
+        let edit = ToolCall { id: "e1".into(), name: "edit".into(), arguments: json!({"path": "file.txt", "old_string": "beta", "new_string": "gamma"}) };
+        let res = EditTool.execute(&edit, &ctx).await;
+        assert!(!res.status.is_error(), "{}", res.preview);
+        let edit_handle = res.artifact.clone().expect("edit must return a pre-image handle");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
+
+        let revert = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "file.txt", "handle": edit_handle}) };
+        let rr = RevertTool.execute(&revert, &ctx).await;
+        assert!(!rr.status.is_error(), "{}", rr.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nbeta\n");
+        assert!(rr.artifact.is_none(), "revert keeps the legacy artifact field empty");
+        assert_eq!(rr.pre_images.len(), 1);
+        let pre = &rr.pre_images[0];
+        assert_eq!(pre.path, "file.txt");
+        assert!(pre.existed);
+        let new_handle = pre.handle.clone().expect("revert must report a new pre-image handle");
+        // The new pre-image holds the content before the revert (post-edit content).
+        let saved = ArtifactStore::new(&ctx.artifact_dir).load(&new_handle).unwrap();
+        assert_eq!(saved, "alpha\ngamma\n");
+
+        // A revert can itself be reverted back to the edited content.
+        let again = ToolCall { id: "v2".into(), name: "revert".into(), arguments: json!({"path": "file.txt", "handle": new_handle}) };
+        let rr2 = RevertTool.execute(&again, &ctx).await;
+        assert!(!rr2.status.is_error(), "{}", rr2.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
 use tea_office as oo;
-use tea_protocol::{ToolCall, ToolResult, ToolSpec, ToolStatus};
+use tea_protocol::{PreImage, ToolCall, ToolResult, ToolSpec, ToolStatus};
 
 fn render_docx(path: &str, c: &oo::DocxContent) -> String {
     let mut out = format!("[docx] {path}\nparagraphs={} tables={}\n", c.paragraphs.len(), c.tables.len());
@@ -237,7 +237,12 @@ impl Tool for OfficeCreateTool {
         let mut result = ToolResult::ok(&call.id, String::new());
         if let Some(h) = pre_image {
             summary.push_str(&format!("\n[pre-image: {h}; overwrite snapshot of the previous file]"));
+            result.pre_images.push(PreImage { path: path_str.clone(), handle: Some(h.clone()), existed: true });
             result.artifact = Some(h);
+        } else {
+            // New file, or an existing binary office file (zip bytes are not
+            // UTF-8, so no text pre-image could be saved): still report the path.
+            result.pre_images.push(PreImage { path: path_str.clone(), handle: None, existed: existing.is_some() });
         }
         result.preview = summary;
         result
@@ -482,6 +487,23 @@ mod tests {
         let check = ToolCall { id: "k3".into(), name: "office_check".into(), arguments: json!({"path":"table.xlsx"}) };
         let cr = OfficeCheckTool.execute(&check, &ctx).await;
         assert!(!cr.status.is_error(), "{}", cr.preview);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn office_create_reports_pre_images_for_new_and_overwritten_files() {
+        let (ctx, dir) = tmp("preimages");
+        let create = ToolCall { id: "c1".into(), name: "office_create".into(), arguments: json!({"path":"report.docx","content":"# Title\nhello\n"}) };
+        let r = OfficeCreateTool.execute(&create, &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        assert_eq!(r.pre_images, vec![PreImage { path: "report.docx".into(), handle: None, existed: false }]);
+
+        // Second create overwrites the existing (binary, non-UTF-8) docx:
+        // existed=true, but no text pre-image handle is available.
+        let overwrite = ToolCall { id: "c2".into(), name: "office_create".into(), arguments: json!({"path":"report.docx","content":"# Title\nbye\n"}) };
+        let r2 = OfficeCreateTool.execute(&overwrite, &ctx).await;
+        assert!(!r2.status.is_error(), "{}", r2.preview);
+        assert_eq!(r2.pre_images, vec![PreImage { path: "report.docx".into(), handle: None, existed: true }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

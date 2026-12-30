@@ -633,6 +633,7 @@ impl Tool for ShellTool {
             artifact: None,
             duration_ms: capture.duration_ms,
             changed_paths: Vec::new(),
+            pre_images: Vec::new(),
         };
         if !ok && r.preview.is_empty() {
             r.preview = format!("command failed with exit_code={exit_code:?}");
@@ -715,6 +716,7 @@ fn foreground_result_from_job(call: &ToolCall, ctx: &ToolCtx, job: &JobHandle, s
         artifact: None,
         duration_ms,
         changed_paths: Vec::new(),
+        pre_images: Vec::new(),
     };
     if !ok && r.preview.is_empty() {
         r.preview = format!("command failed with exit_code={exit_code:?}");
