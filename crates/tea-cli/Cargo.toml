@@ -20,6 +20,7 @@ tea-rpc = { path = "../tea-rpc" }
 tea-runner = { path = "../tea-runner" }
 tea-lsp = { path = "../tea-lsp" }
 tea-config = { path = "../tea-config" }
+tea-host = { path = "../tea-host" }
 tea-mcp = { path = "../tea-mcp" }
 tea-orchestrator = { path = "../tea-orchestrator" }
 tea-workspace = { path = "../tea-workspace" }

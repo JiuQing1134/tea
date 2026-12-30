@@ -806,11 +806,17 @@ pub(crate) fn parse_layout_mode_arg(raw: Option<&str>) -> anyhow::Result<Option<
     }
 }
 
+/// Parse the effective policy mode from `--policy-mode` / config.
+///
+/// `None` (no flag and no `policy_mode` in config) defaults to
+/// [`tea_policy::PolicyMode::WorkspaceWrite`] (the smart-authorization default);
+/// `full-access` must be requested explicitly.
 pub(crate) fn parse_policy_mode(mode: Option<&str>) -> anyhow::Result<tea_policy::PolicyMode> {
     match mode {
         Some("read-only") => Ok(tea_policy::PolicyMode::ReadOnly),
         Some("workspace-write") => Ok(tea_policy::PolicyMode::WorkspaceWrite),
-        Some("full-access") | None => Ok(tea_policy::PolicyMode::FullAccess),
+        Some("full-access") => Ok(tea_policy::PolicyMode::FullAccess),
+        None => Ok(tea_policy::PolicyMode::WorkspaceWrite),
         Some(other) => anyhow::bail!("unknown policy mode `{other}` (use full-access | workspace-write | read-only)"),
     }
 }
@@ -2723,6 +2729,16 @@ pub fn doctor() -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_mode_defaults_to_workspace_write_and_full_access_is_explicit() {
+        use tea_policy::PolicyMode;
+        assert!(matches!(parse_policy_mode(None).unwrap(), PolicyMode::WorkspaceWrite), "unset --policy-mode must default to workspace-write");
+        assert!(matches!(parse_policy_mode(Some("workspace-write")).unwrap(), PolicyMode::WorkspaceWrite));
+        assert!(matches!(parse_policy_mode(Some("read-only")).unwrap(), PolicyMode::ReadOnly));
+        assert!(matches!(parse_policy_mode(Some("full-access")).unwrap(), PolicyMode::FullAccess), "explicit full-access stays full-access");
+        assert!(parse_policy_mode(Some("yolo")).unwrap_err().to_string().contains("unknown policy mode"));
+    }
 
     #[test]
     fn policy_rules_merge_user_config_trusted_project_and_exact_grants() {

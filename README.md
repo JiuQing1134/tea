@@ -6,7 +6,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 
 > 当前状态：桌面端为纯 Rust 原生界面（`crates/tea-native`，eframe/egui，无 WebView/JS）；Windows NSIS 安装包由 `cargo xtask package-installer` 生成（见 [RELEASE.md](RELEASE.md) §8–§10）。完整验证记录、配置与已知限制见 [RELEASE.md](RELEASE.md)。
 >
-> **更名说明**：项目现名 **Tea**（桌面端 `tea-native.exe`，CLI 命令 `te`，安装包 `Tea_0.1.0_x64-setup.exe`）。配置目录 `%APPDATA%\tea`（Linux/macOS `~/.config/tea`）、环境变量前缀 `TEA_`、工作区状态 `.tea/`；更名前的旧目录与旧前缀环境变量不再读取（本机已迁移数据）。
+> **更名说明**：项目现名 **Tea**（桌面端 `tea-native.exe`，CLI 命令 `te`，安装包 `Tea_0.1.0_x64-setup.exe`）。配置目录 `~/.tea`（= Windows `%USERPROFILE%\.tea`；更名前的 `%APPDATA%\tea` / `~/.config/tea` 仅在发现旧数据时迁移读取）、环境变量前缀 `TEA_`、工作区状态 `.tea/`。
 
 ## 目录
 
@@ -35,7 +35,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 - **Computer Use（CUA，Windows 先行，默认关闭）**：`<配置目录>/cua_config.json`（`enabled` / `allow_system_input` / `app_grants` 按 **exe 路径** 授权，exe 变更 stamp 不匹配则重新授权）；`computer`（list_apps / list_windows / screenshot / read_tree）与 `computer_act`（invoke / set_value / select / click / type / press_key / scroll / drag / mouse_move / show / activate / launch）；按应用 consent（once / session / always / deny，独立于权限档）经 RPC `consent_request` → `consent_response` 与桌面授权卡；系统输入默认关；事件 `cua/action`、`cua/dispatched`、`cua/consent`、`cua/denied`；**截图进模型**：`cua/screenshot` 事件 → kernel 把 `Block::Image` 附到工具结果、resume 由 `derive_messages` 还原；Anthropic 走 `tool_result` 内容块数组，OpenAI-compat 追加带 `image_url` 的 user 消息；内置 `computer-use` skill；桌面 Settings → Tools → Computer Use（开关、系统输入开关、已授权应用列表/撤销）。
 - **安全审计插件（`tea-audit`，可选，默认不安装、不编译进 Tea）**：第三方 skill / plugin / MCP 定义在**安装时**、**首次使用时**（skill 加载、plugin/mcp 启用与连接）与**内容哈希变化后**的投毒审计门禁——确定性扫描 A–H 规则（指令劫持 / 数据外泄 / 危险执行 / 隐藏内容 / 越权 / 混淆 / 表里不一 / MCP 配置）+ summarizer 角色模型按版本化审计提示词与审计 skill 复核 + 台账 `<配置目录>/audit_config.json`；`safe` 或用户 `te audit trust`（记 `user_override`）后再次使用不再审计/审批；`suspicious`/`malicious` 阻断并给出原因 + 证据与「允许本次 / 信任并记录 / 取消」。**审计引擎（独立 Rust crate）与提示词、`audit` 技能全部位于本 GitHub 仓库的 `plugins/tea-audit/`，不编入 `te.exe` / `tea-native.exe`**；Tea 默认既不安装也不启用，**只有在 设置 → Plugins → Security audit plugin 卡片里显式 Install audit plugin（下载源码并用本机 `cargo` 编译引擎 `bin/tea-audit-plugin[.exe]`）并 Enable audit 后才生效**（需要 Rust 工具链；启用风险见[安全审计插件（tea-audit）](#安全审计插件tea-audit)）。未安装/未编译/未启用时门禁完全休眠；启用后 `te skills/plugins install`、`te mcp add`、`plugin_market` 安装/启用、`skill` 首次加载与 `te audit status|list|revoke|trust|rescan|scan` 走同一插件引擎（模型调用经隐藏命令 `te __llm_complete` 复用 Tea 的 provider 配置；mock provider 跳过）。
 - **模型缺陷对冲（自适应，零多余轮次）**：L0 静态规则（证据优先 / 先查 lockfile 版本 / 最小改动 / 不削弱测试 / 反迎合）；**自适应风险分层**（小改动一遍过；多文件、改 manifest/测试、验证失败或出现可疑改动才升格为一次性提醒；`guard/*` 事件与 `turn/ended` 字段 `verified` / `pending_todos` / `suspicious_changes` / `claim_warning` 供 UI/CLI 呈现真相）；`[env hint]` **环境故障分诊**（Rust/Python/C/C++/Node 常见缺工具链/缺包/缺库错误 → 直接给出官方安装/修复命令，如 `rustup target add`、`pip install`、`build-essential`/`xcode-select`/`winget`、`npm install`；`workspace_dependencies` 额外报告 rustup 活动/已装工具链）；`guard/incomplete`（todo 未完成）、`guard/suspicious_change`（`#[ignore]`/`.skip(`/`xit(`/`@ts-ignore`/`# type: ignore`/`--no-verify` 等削弱检查标记）、`guard/unverified_claim`（声称验证通过但 `verified` 非 `passed`）。
-- **权限与审批**：`full-access` / `workspace-write` / `read-only` 三档策略（**Full access**：无内置授权提示、无工作区包含约束，仅保留灾难性/提权 shell 命令 Deny 与显式配置的 deny/ask 规则；**Smart authorization** `workspace-write` 保留全部内置守卫；**Read only** 拒绝写与副作用）；`[[permissions]]` 规则（allow / ask / deny、`exact`、优先级）；shell 静态解析（危险命令 Deny、动态 / 不可逆 Ask）；测试 / 断言文件写入强制审批；交互审批（once / session / always / deny + feedback）；`approvals_config.toml` 持久化授权与 TTL；不可记忆请求降级。桌面设置可查看/逐项撤销/清空持久授权，撤销立即替换运行中策略并清除 session grant。
+- **权限与审批**：`full-access` / `workspace-write` / `read-only` 三档策略（**Full access**：无内置授权提示、无工作区包含约束，仅保留灾难性/提权 shell 命令 Deny 与显式配置的 deny/ask 规则；**Smart authorization** `workspace-write` 保留全部内置守卫；**Read only** 拒绝写与副作用）；**桌面端与 CLI 默认均为 `workspace-write`**——`te run` / `te tui` / `te rpc` / `te task` 的 `--policy-mode` 默认 `workspace-write`，`full-access` 必须显式传 `--policy-mode full-access`（无头自动化 / 评测需要旧行为时也要显式传入）；`[[permissions]]` 规则（allow / ask / deny、`exact`、优先级）；shell 静态解析（危险命令 Deny、动态 / 不可逆 Ask）；测试 / 断言文件写入强制审批；交互审批（once / session / always / deny + feedback）；`approvals_config.toml` 持久化授权与 TTL；不可记忆请求降级。桌面设置可查看/逐项撤销/清空持久授权，撤销立即替换运行中策略并清除 session grant。
 - **安全（prompt injection 防护）**：外部内容（`web_fetch`、MCP、命中注入特征的文件读取）包裹不可信信封并触发 **taint**，后续副作用工具在 `workspace-write` / `read-only` 升级为一次性审批（Full access 仍包裹信封、记录 `taint/raised` 并支持清除，但不弹审批）；注入检测覆盖覆盖式短语、Unicode 双向 / 标签 / 零宽字符与 base64 混淆；桌面可在无活动回合时明确清理 taint；工具结果写入日志 / 上下文前做 secret 脱敏。
 - **沙箱**：Windows Job Object 杀进程树；Linux `bwrap` 与 Landlock（WSL 实测）；macOS Seatbelt profile（仅单测）；Windows lowbox 低完整性写沙箱（opt-in，`TEA_SANDBOX=lowbox`）。
 - **LSP 诊断**：rust-analyzer / pyright / clangd 懒启动诊断接入内核（改动文件后发布诊断、错误注入反馈、finalize 拦截）。
@@ -59,7 +59,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 - **编排（Items / Tasks）**：持久化 Item / Task，每个 Task 独立会话 + 审批 + 验证报告；跨线程/进程文件锁与唯一原子临时文件；信号量并发；git 仓库自动 worktree 隔离（`task diff` / `task apply` / `task cleanup`），Apply 要求主工作区 tracked 状态干净且先做 `git apply --check`；`pause` / `cancel` / `steer`（`steer` 仅对活跃运行中的任务接受，其余状态明确报错；`follow_up` 对 paused/done/failed 任务做会话内跟进回合，已接入 `te task steer` 与 RPC `task_steer`）。
 - **调用追踪（Agent Trace，`crates/tea-trace` + `crates/tea-capture`）**：**每一次模型调用**都追加到会话目录的 `trace.jsonl`（与 `events.jsonl` 同目录，无大小上限、不截断；删除会话时随目录一起删除）：用户原始输入、实际发给模型的请求（模型 + 参数、分层 system prompt 拼接、完整 wire 消息列表、工具 schema）、思考/reasoning 与 signature、正文、工具调用（名称 + 参数）、finish_reason 与 usage；`role` 区分 **主对话 / planner / verifier / 压缩摘要（compaction）/ 子代理（subagent）/ 旁问（side_query）/ 其他**（`TEA_TRACE=0` 可关闭，trace I/O 错误绝不影响回合）。`tea-trace` 同时提供只读解析器：Claude Code transcript（`api-request` + `api-request-shape` + `api-request-blob` 与 sha256 校验重建真实 wire 消息）、Codex rollout（`session_meta` / `response_item` / `token_usage_record`）、旧 Tea `events.jsonl` 尽力视图，以及跨字段搜索（system / 消息 / 工具 / 思考 / 回答 / 工具调用与结果）。`tea-capture` 是本地回环 HTTP/1.1 捕获代理（手写 tokio 服务端，SSE 逐块透传并累积，Anthropic / OpenAI Responses / chat completions 摘要，敏感头打码，无上限 JSONL）：桌面端捕获开关（默认开启）打开时自动启动代理并设置 `TEA_CAPTURE_CLAUDE_BASE_URL` / `TEA_CAPTURE_CODEX_BASE_URL`，Tea 启动的 Claude Code（`ANTHROPIC_BASE_URL`）与 Codex（`-c model_providers.<name>.base_url=…`）自动走代理被记录（ACP 不经过代理）；关闭即停代理并移除环境变量恢复直连。
 - **IDE 工作区能力**：Everything 风格文件索引（watcher 增量）、内容搜索、tree-sitter 精确符号索引（Rust / Python / JS / TS / C / C++ / Go，其余语言正则回退）、历史会话全文搜索。
-- **评测**：`tea-eval` 22 个 mock 场景；`te ab` 真实模型 A/B（14 任务、`--repeat`、同任务聚类 bootstrap / task-macro 主指标、每成功成本与耗时、保留 run-level McNemar 并明确相关性 caveat、`--full-guard`、weak-mock）。新 usage 口径下的真实模型报告见 [docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md](docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md)（`deepseek/deepseek-v4.1-flash`，42 次/臂）与 [AB-REPORT-r31-gemini-4-neon.md](docs/reports/AB-REPORT-r31-gemini-4-neon.md)（前沿档 `google/gemini-4-neon`，14 次/臂，1 次重复）：两臂成功率差均为 +0.0%，不宣称「媲美前沿模型」。
+- **评测**：`tea-eval` 24 个 mock 场景；`te ab` 真实模型 A/B（14 任务、`--repeat`、同任务聚类 bootstrap / task-macro 主指标、每成功成本与耗时、保留 run-level McNemar 并明确相关性 caveat、`--full-guard`、weak-mock）。新 usage 口径下的真实模型报告见 [docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md](docs/reports/AB-REPORT-r31-deepseek-v4.1-flash.md)（`deepseek/deepseek-v4.1-flash`，42 次/臂）与 [AB-REPORT-r31-gemini-4-neon.md](docs/reports/AB-REPORT-r31-gemini-4-neon.md)（前沿档 `google/gemini-4-neon`，14 次/臂，1 次重复）：两臂成功率差均为 +0.0%，不宣称「媲美前沿模型」。
 
 ### 桌面端 IDE（`crates/tea-native`，纯 Rust 原生界面）
 
@@ -80,7 +80,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 - **终端**：`Run → Open external terminal`（及 `Ctrl+反引号`）在系统终端中打开工作区，Windows 使用 PowerShell / cmd，macOS 使用 Terminal，Linux 用 `$TERMINAL` 或常见终端模拟器；不再维护容易抢占界面空间的内嵌终端 dock。
 - **审批**：收到 `approval_request` 弹出模态框（工具、动作、资源、原因、预览、**风险徽标** low/medium/high/critical 与 write/edit/apply_patch 的统一 **Diff 预览**），Deny / Deny with feedback / Allow once / Allow for session / Always allow，fail-closed；持久授权及 taint 状态可在设置中治理。
 - **无障碍**：启用 AccessKit；自绘标题栏按钮、活动栏、标签、搜索结果与折叠控件发布 Button 角色/名称；四套默认配色普通文字达到 WCAG AA 4.5:1，并有对比度单元测试。
-- **性能（本机 release 构建实测）**：启动到窗口可见 **~0.5 s**（旧 Tauri 版 ~1.8 s）；**单进程约 190 MB 工作集**（旧 Tauri 版：主进程 + 6 个 WebView2 进程合计 ~392 MB）；可执行文件 25 MB（旧版 38 MB + WebView2 运行时）；界面事件驱动重绘。
+- **性能与产物体积**：当前 release 产物（2026-12-31 构建；字节数与 SHA-256 见 `release/BUILD-INFO.json` / `SHA256SUMS.txt`）——原生桌面 `tea-native.exe` 约 **41 MiB**（42,980,864 B）、CLI `te.exe` 约 **83 MiB**（87,034,076 B）、NSIS 安装包约 **33.3 MiB**（34,897,931 B）。当前构建实测（Windows 11 / 1920×1080 @125%，release，3 次）：启动到窗口可见 **136 ms**（83–419 ms）；`TEA_PERF=1` 启动分段：字体 **12.2 ms**、应用构建完成 **712–1,298 ms**、首帧 5.7–7.9 ms、空闲帧均值 1.3–1.8 ms；空闲工作集 **179.7 MB**（暖机；冷启动首轮 238.3 MB）/ 私有内存 **244.2 MB**（中位）；界面事件驱动重绘。测量方法与 headless 基准预算见 [docs/perf/README.md](docs/perf/README.md)；2026-12-27 旧构建（25.4 MB）历史对照见下方「验证与实测」。
 - **已知局限**：编辑器有轻量词法语法高亮与断点 gutter，但无 LSP 补全 / 跳转；Debug 面板的条件编辑覆盖 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `te debug --break PATH:LINE[,hit=…|log=…]` 中可用）；变量只展开一层；Linux 与 macOS 尚未真机验证（仅在 Windows 11 上测试过）。
 
 ### CLI 一览
@@ -107,6 +107,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 | `te cua` | 直接桌面控制（UI 测试/自动化）：`apps / windows / screenshot / tree / click / type / key / scroll / drag / move / show / activate / launch`（`--system` 真实输入） |
 | `te balance` | DeepSeek 账户余额 |
 | `te models` | 列出 OpenAI 兼容 / Anthropic Messages 端点暴露的模型（Key 取自环境变量；桌面端「获取模型列表」即调用它） |
+| `te provider` | 管理服务商档案：`list [--json]`（只显示掩码 `key_hint` / `key_protected`）、`set --name <NAME> [--api-key <KEY>\|-] [--api-key-stdin] [--id <ID>] [--kind openai\|anthropic] [--base-url <URL>] [--auth x-api-key\|bearer] [--model <MODEL>] [--json]`（Key 解析顺序 `--api-key` → `--api-key-stdin` → `TEA_API_KEY` → 非终端 stdin 首行；默认 DPAPI 加密落盘、旧明文加载即迁移）、`remove <ID_OR_NAME> [--json]` |
 | `te ab` | 真实模型 / 弱模型 A/B 基准 |
 | `te doctor` | 环境探针（配置、信任、沙箱、MCP、hooks、LSP、工具链） |
 
@@ -133,7 +134,7 @@ cargo run -p tea-cli -- doctor
 cargo run -p tea-cli -- balance --provider deepseek
 ```
 
-- 会话日志默认写入 `<workspace>/.tea/sessions/<session_id>/events.jsonl`，artifact 写入 `<workspace>/.tea/artifacts`。
+- 会话日志默认写入 `<配置目录>/projects/<project_key>/sessions/<session_id>/events.jsonl`（= `~/.tea/projects/…`；旧 `<workspace>/.tea/sessions/` 仅兼容读取/迁移），artifact 写入 `<workspace>/.tea/artifacts`。
 - 用户配置位于 `~/.tea/tea_config.toml`（MCP 服务器单独位于 `~/.tea/mcp_config.toml` 的 `[[servers]]`；旧版 `config.toml` / `[mcp.servers]` 会在读取时自动迁移并保留旧文件；可用 `TEA_CONFIG_DIR` 覆盖）；项目 `.tea/tea_config.toml`（MCP 为 `.tea/mcp_config.toml`）只在 `te trust allow` 信任工作区后生效。配置项（角色模型、`[[permissions]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等）见 [RELEASE.md](RELEASE.md)。
 
 ## 安全审计插件（tea-audit）
@@ -171,11 +172,11 @@ GitHub 仓库 `JiuQing1134/tea` 的 `plugins/tea-audit/` 目录：
 | `plugins/tea-audit/prompts/audit_system.md` | 版本化审计系统提示词（`tea-audit/build.rs` 构建时读取并 XOR 嵌入） |
 | `plugins/tea-audit/Cargo.toml`、`Cargo.lock`、`build.rs` | 独立审计引擎 crate 清单（`[workspace]` 脱离主 workspace、自带锁文件）/ 构建脚本（XOR 嵌入提示词与 skill） |
 | `plugins/tea-audit/src/` | 引擎源码：`lib.rs`（扫描 / 闸门 / 台账 / runner / 提示词）+ `main.rs`（JSON 协议入口 `tea-audit-plugin`）+ `protocol.rs`（`gate` / `audit_cli` ops） |
-| `plugins/tea-audit/tests/` | 插件自身的 61 个集成测试（随 crate 移出主 workspace） |
+| `plugins/tea-audit/tests/` | 插件自身的 65 个集成测试，加上 `src/` 内 7 个 protocol 单元测试，共 72 个（随 crate 移出主 workspace） |
 | `plugins/tea-audit/README.md` | 插件说明与风险（与本节同步） |
 | `.claude-plugin/marketplace.json`（仓库根） | 声明 `tea-audit` 条目指向 `./plugins/tea-audit`，本仓库可直接作为插件仓库接入（`te sources add JiuQing1134/tea --scope plugins`） |
 
-安装时按需通过 GitHub API / raw 下载 `plugins/tea-audit/` 下的源码文件到 `<配置目录>/plugins/tea-audit/`（不 clone 整个仓库），随后用本机 `cargo` 编译出引擎二进制 `bin/tea-audit-plugin[.exe]`（先尝试 `--offline` 使用本机已缓存依赖，失败再联网拉取 crates.io；源码会复制到 ASCII 临时构建目录编译后清理）。本地开发 / 离线可用环境变量 `TEA_AUDIT_PLUGIN_PATH` 指向本地插件目录代替 GitHub。
+安装时通过 GitHub API / raw 按**固定版本引用** `AUDIT_PLUGIN_SOURCE_REF`（当前 tag `tea-audit-v1.0.0`）下载 `plugins/tea-audit/` 下的源码文件到 `<配置目录>/plugins/tea-audit/`（不 clone 整个仓库、不跟随分支头）；**下载完成后、进入编译前**，先按 Tea 内嵌的 **SHA-256 清单**逐一校验每个文件的哈希与清单（缺文件、多出文件或哈希不符都会中止安装，不会执行 `cargo build`）；校验通过后用本机 `cargo` 编译出引擎二进制 `bin/tea-audit-plugin[.exe]`（先尝试 `--offline` 使用本机已缓存依赖，失败再联网拉取 crates.io；源码会复制到 ASCII 临时构建目录编译后清理），并把**来源 ref 与清单摘要（manifest digest）**记录在已安装的插件目录中。本地开发 / 离线可用环境变量 `TEA_AUDIT_PLUGIN_PATH` 指向本地插件目录代替 GitHub。
 
 ### 安装 / 启用 / 停用 / 移除
 
@@ -228,8 +229,8 @@ TEA_BIN=E:/tea-build/target/release/te.exe E:/tea-build/target/release/tea-nativ
 
 ```bash
 cargo build --release -p tea-cli
-cargo test --workspace          # 1481 个用例（含 tea-native 205、tea-xtask 8）
-cargo run -p tea-eval       # 22 个 mock 场景
+cargo test --workspace          # 运行全部用例（实际数量以测试输出为准；cargo xtask release-check 汇总）
+cargo run -p tea-eval       # 24 个 mock 场景
 ```
 
 依赖已在本机缓存时可加 `--offline`。
@@ -237,48 +238,55 @@ cargo run -p tea-eval       # 22 个 mock 场景
 ### 2. 构建原生桌面端（`crates/tea-native`）
 
 ```bash
-cargo build --release -p tea-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
-cargo test -p tea-native                 # 205 个用例：主题 / 状态机 / i18n / diff（含双边对齐）/ pricing / 语法高亮 / DAP 调试引擎（tea-fake-dap 端到端）/ 统一搜索排序 / Markdown / 安全区 / Agent 互通 / 改动审阅 / 停靠聊天 / 命令面板 / 无头 UI 流程
+cargo build --release -p tea-native      # 优化 + strip，当前产物约 41 MiB（42,837,504 B；SHA-256 见 release/SHA256SUMS.txt）；build.rs 用 windres 嵌入 exe 图标
+cargo test -p tea-native                 # 运行全部用例（实际数量以测试输出为准）：主题 / 状态机 / i18n / diff（含双边对齐）/ pricing / 语法高亮 / DAP 调试引擎（tea-fake-dap 端到端）/ 统一搜索排序 / Markdown / 安全区 / Agent 互通 / 改动审阅 / 停靠聊天 / 命令面板 / 无头 UI 流程
 cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```
 
 - `tea-native` 通过 `tea-host` 复用桌面宿主能力（工作区文件读写、`te rpc` 参数构建、服务商档案、Office 预览）。
-- 无头 UI 测试（`ui_tests.rs`）用合成的 egui 事件驱动真实 `ui::draw`，覆盖菜单、范围搜索与 Esc 优先级、六项活动栏视图、侧边栏/历史、设置、编辑器保存与冲突/草稿恢复、Composer、独立 Debug 窗口、Items/Activity 对话框及最小宽度抽屉，**不移动系统鼠标、不抢焦点**；`debug.rs` 单元测试用 `tea-fake-dap` 跑通启动 → 命中断点 → 帧 / Locals / Watch → Evaluate → 单步 → 实时断点同步 → 终止。
+- 无头 UI 测试（`ui_tests/` 目录模块：mod 公共 harness + chat / composer / settings / agents / sidebar / overlays / escape / editor / files / misc / perf 子模块）用合成的 egui 事件驱动真实 `ui::draw`，覆盖菜单、范围搜索与 Esc 优先级、九项活动栏视图（Skills / Plugins / Files / Source Control / Items / Memory / Chats / Agents / Team）、侧边栏/历史、设置、编辑器保存与冲突/草稿恢复、Composer、独立 Debug 窗口、Items/Activity 对话框及最小宽度抽屉，**不移动系统鼠标、不抢焦点**；`debug.rs` 单元测试用 `tea-fake-dap` 跑通启动 → 命中断点 → 帧 / Locals / Watch → Evaluate → 单步 → 实时断点同步 → 终止。
 - 运行数据：主题 / 语言 / 面板宽度 / 最近工作区 / 服务商状态保存在 `<配置目录>/ui_config.json`；服务商档案在 `<配置目录>/providers_config.json`（与 CLI 共用配置目录，可用 `TEA_CONFIG_DIR` 覆盖）。
 - 图标：全幅不透明正方形薄荷绿渐变瓦片（顶 `#C2E9CF` → 底 `#86CEA1`、无边框环、无透明角、alpha 全 255）+ 手写体（艺术字）"Tea"（系统脚本字体，Segoe Script 等，按墨迹包围盒居中）——由 `cargo xtask make-icon` 用 Rust（ab_glyph + image）生成：ICO 共 10 帧（256 PNG + 128/96/64/48/40/32/24/20/16 经典 32 位 BMP/DIB 帧），每帧从 1024px 矢量母版精确面积降采样（16–24px 用更大字宽比例），exe 资源 / 窗口 / 安装器 / exe 与快捷方式图标共用；界面内品牌字（标题栏 20pt、欢迎页 60pt）与安装器头部/欢迎位图是**无框手写 Tea 艺术字**（无底色块、无描边、按墨迹框适配居中）。安装器升级时会清理旧 Tauri 版留下的 `tea-desktop.exe` / `WebView2Loader.dll` / 旧开始菜单快捷方式，并（重新）创建指向 `tea-native.exe` 与 `tea.ico` 的桌面与开始菜单快捷方式——从旧版升级后桌面图标即变为绿色 Tea。安装器界面本身也做了绿色主题美化（mint 头部条 + 手写 Tea 品牌位图、渐变欢迎/完成侧栏、本地化欢迎/完成文案、完成页「立即运行 Tea」+ 仓库链接、HiDPI 清单）；位图由 `cargo xtask make-installer-art` 用 Rust 生成。
 
 ## 项目结构
 
+`crates/` 下共 **31 个 crate**（每行一个，首 token 为 crate 名，供 `cargo xtask docs-check` 与 `ls crates` 对比）：
+
 ```
-crates/
-  tea-protocol      消息 / 工具 / 事件 / Usage 类型，事件日志与脱敏
   tea-agents        多 Agent 控制面（Claude Code / Codex / ACP 客户端与托管 / Tea 只读镜像 / 51 Agent 与 59 Provider 目录 + 品牌图标 / 假 CLI 测试桩）
-  tea-llm           Provider trait；DeepSeek / OpenAI-compatible、Anthropic、Mock；SSE、余额
-  tea-tools         内置工具（read / write / edit / apply_patch / shell / verify / web_fetch / office / debug / memory / job…）与沙箱
-  tea-policy        权限策略引擎与 shell 静态分析
+  tea-bus           Agent 互通总线（append-only JSONL：PeerState / transcript / 消息 / handoff，Hub 同步）
+  tea-capture       本地回环 HTTP 捕获代理（页面路由 / SSE 逐块透传 + 请求响应摘要 / 敏感头打码 / JSONL sink）
+  tea-cli           CLI：run / rpc / tui / sessions / item / task / debug / search / layout / agents / team / audit / cua / ab / doctor …
+  tea-config        分层配置、工作区信任、持久化授权
   tea-context       系统提示组装、规则 / 记忆 / 技能发现、token 计量、压缩与 checkpoint
-  tea-session       derive_messages / resume_state / fork
-  tea-core          Runner 内核（工具调度、门禁、审批、taint、hooks、子代理、压缩）
-  tea-runner        Rust / Python / C / C++ verify 计划探测
-  tea-lsp           LSP 客户端与诊断提供者（含测试替身 tea-fake-lsp）
+  tea-core          Runner 内核（工具调度、门禁、审批、taint、hooks、子代理、压缩、调用追踪）
+  tea-cua           Computer Use 后端（Windows 应用 / 窗口枚举、截图、UIA 树、键鼠输入）
   tea-dap           DAP 客户端与测试替身 tea-fake-dap
+  tea-eval          mock 场景评测
+  tea-host          桌面宿主共享模块（工作区 fs、sidecar 参数、服务商档案、Office 预览）
+  tea-layout        文件布局与命名规范（`.tea/layout.toml` + 语言档 + 写入门禁 + agent 文件账本）
+  tea-llm           Provider trait；DeepSeek / OpenAI-compatible、Anthropic、Mock；SSE、余额
+  tea-lsp           LSP 客户端与诊断提供者（含测试替身 tea-fake-lsp）
+  tea-market        `plugin_market` 与 `workspace_dependencies` 工具后端（跨生态搜索 / 安装 / 环境探针）
   tea-mcp           MCP stdio / Streamable HTTP / OAuth 2.1 客户端（含测试替身 tea-fake-mcp）
+  tea-native        纯 Rust 原生桌面 UI（eframe/egui，自绘标题栏，无 WebView/JS）
   tea-office        docx / pptx / xlsx 原生读写与结构校验
   tea-orchestrator  Items / Tasks 编排与 git worktree 隔离
-  tea-workspace     文件 / 内容 / 符号 / 会话索引、Skills 与 Plugins 管理
-  tea-config        分层配置、工作区信任、持久化授权
+  tea-policy        权限策略引擎与 shell 静态分析
+  tea-protocol      消息 / 工具 / 事件 / Usage 类型，事件日志与脱敏
+  tea-ptc           PTC 模式运行时（Boa + oxc；`run_code` 子调用回内核受控管线）
   tea-rpc           JSONL RPC 服务
-  tea-eval          mock 场景评测
+  tea-runner        Rust / Python / C / C++ verify 计划探测
+  tea-search        会话全文搜索索引（整词 / n-gram、字段权重、高亮 span、增量 sync 与 evict）
+  tea-session       derive_messages / resume_state / fork / 会话格式代际与迁移
+  tea-team          共享 Team 板（append-only JSONL + 文件锁 + 任务 rev 乐观锁）
+  tea-tools         内置工具（read / write / edit / apply_patch / shell / verify / web_fetch / office / debug / memory / job…）与沙箱
   tea-trace         Agent Trace：数据模型 / 会话 trace.jsonl 存储 / Claude Code、Codex 与旧 Tea 日志解析 / 搜索
-  tea-capture       本地回环 HTTP 捕获代理（页面路由 / SSE 透传 + 请求响应摘要 / 敏感头打码 / JSONL sink）
-  tea-cli           CLI：run / rpc / tui / sessions / item / task / debug / search / ab / doctor …
-crates/tea-host    桌面宿主共享模块（工作区 fs、sidecar 参数、服务商档案、Office 预览）
-crates/tea-native  纯 Rust 原生桌面 UI（eframe/egui，自绘标题栏，无 WebView/JS）
-crates/tea-xtask   Rust 开发/CI 任务：release-check / package-installer / weak-proxy / make-icon
-fixtures/rust-app       Rust 样例项目（LSP 测试）
-docs/reports/           A/B 实测报告归档与索引（docs/reports/README.md）
-RELEASE.md              发布说明、配置速查、验证清单、已知限制、故障排查
+  tea-workspace     文件 / 内容 / 符号 / 会话索引、Skills 与 Plugins 管理、MCP 市场
+  tea-xtask         Rust 开发/CI 任务：release-check / docs-check / license-check / perf-check / package-installer / weak-proxy / make-icon
 ```
+
+其他顶层内容：`fixtures/rust-app`（Rust 样例项目，LSP 测试）；`docs/reports/`（A/B 实测报告归档与索引，见 `docs/reports/README.md`）；`docs/plans/`（计划与状态机文档快照，见 `docs/plans/README.md`）；`docs/HELP.md`（桌面内嵌帮助，中英双语）；`RELEASE.md`（发布说明、配置速查、验证清单、已知限制、故障排查）；`plugins/tea-audit/`（独立可选审计插件 crate，不在主 workspace）。
 
 ## 验证与实测
 
@@ -291,7 +299,8 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 - **dsh parity（第四十六~四十七轮，2026-12-29）**：吸收 DeepSeek Harness 0.4.0-rc.1 能力——取消步数限制（每步默认 300 s、无总时限）、压缩阈值对齐、纯 Rust `tea-search` 全文搜索、会话删除 registry/tombstone/gc、格式代际模块、`present`/`ask_user_question`、`tea-team` 跨厂商 Team 板（工具/CLI/RPC/桌面视图/bridge `team` 模式/Hub 同步+auto_nudge）、`tea-cua` Windows Computer Use（按 exe 授权、RPC consent、桌面设置与授权卡、截图进模型）、`tea-audit` 审计门禁（安装/首次使用/内容变化 + 提示词与 skill）、`tea-market`（`plugin_market` / `workspace_dependencies`）与自适应模型缺陷对冲（L0 静态规则 + 风险分层 + `guard/*` 事件 + `turn/ended` 真相字段）。最终验证：`cargo test --workspace --offline` **1281 passed / 0 failed**（85 个测试目标）、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过、`cargo fmt --all -- --check` 通过。
 - 多 Agent 控制面（第四十二轮，2026-12-29）：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **824** / eval **22/22** / CLI smoke ok / native **140**）；`cargo fmt --all -- --check` 与 `cargo clippy -p tea-agents -p tea-cli -p tea-native --all-targets -- -D warnings` 通过；`tea-agents` 另含 47 单元 + 14 ACP + 4 假 CLI 端到端（Claude 接管/排队/自动指导、Codex fork/steer/审批、ACP 权限与多轮）；真实本机验证 Claude 后台 spawn→时间线→同会话续聊→stop、Codex spawn（隔离 home）→跨进程 resume 续聊。详见 `TEA-PLAN.md` §30 与 [crates/tea-agents/README.md](crates/tea-agents/README.md)。
 - 第三十二轮桌面端 bug 修复验证（2026-12-28，历史记录）：Rust workspace **578** 用例（tea-native 39、tea-xtask 8、tea-host 14）全部通过，`tea-eval` **22/22**；`cargo fmt --all -- --check`、`cargo clippy --offline -p tea-native -p tea-host -p tea-llm -p tea-rpc -p tea-core -p tea-cli --all-targets -- -D warnings`、`cargo test --offline --workspace` 与 `cargo xtask release-check` 均通过；RPC 冒烟 12/12。第 32 轮修复见 [RELEASE.md](RELEASE.md) §18；第 31 轮界面改动见 §17；R1–R12 的修复范围、验收项与记录见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。
-- 原生桌面端（release 构建，Windows 11 / 1920×1080 @125%）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
+- 原生桌面端（**2026-12-27 历史构建实测**，当时可执行文件 25.4 MB；Windows 11 / 1920×1080 @125% release 构建；**未针对当前 41 MiB 构建重新测量**）：启动到窗口可见 ~536 ms；空闲工作集 189.7 MB / 私有 244.2 MB / 22 线程 / 1 个进程；对照上版 Tauri 构建同一时刻 1801 ms、392.5 MB 工作集、251 MB 私有（7 个进程，含 6 个 WebView2）；窗口初始位置 135,71–1786,949（在 1920×1080 内、底边高于任务栏）；窗口图标已设置（WM_GETICON 非 0）；Windows 11 圆角偏好 = ROUND (2)。
+- 当前构建性能实测（2026-12-31，release `tea-native.exe` 42,980,864 B，Windows 11 / 1920×1080 @125%）：启动到窗口可见中位 **136 ms**（3 次：136 / 83 / 419 ms）；`TEA_PERF=1` 分段 fonts 12.1–13.0 ms、app_built 712–1,298 ms、first_draw 719–1,305 ms、first_frame 5.7–7.9 ms、空闲帧均值 1.3–1.8 ms；空闲工作集 **179.7 MB**（暖机；冷首轮 238.3 MB）/ 私有 **244.2 MB**（中位；冷首轮 294.7 MB）/ 28 线程。release 基准（`cargo xtask perf-check`，15 个标签预算见 [docs/perf/budgets.json](docs/perf/budgets.json)）中位：agents_page 0.52 ms、diff_tab 0.20 ms、trace_view 0.59 ms、trace_search 0.64 ms、editor_200kb_idle 0.30 ms、editor_500kb_idle 0.41 ms、editor_200kb_typing ~30 ms（整段 galley 每键重新高亮/排版，行虚拟化列为后续优化）。方法与复现命令见 [docs/perf/README.md](docs/perf/README.md)。
 - 真实环境实测：DeepSeek `deepseek-flash` A/B（14 任务，含配对 McNemar / bootstrap 统计，旧 usage 口径，仅作历史记录）；新 usage 口径下经 Command Code 中转重跑 `deepseek/deepseek-v4.1-flash`（14 任务 × 2 臂 × 3 次）与前沿档 `google/gemini-4-neon`（14 任务 × 2 臂 × 1 次）真实 A/B；真实 LSP（rust-analyzer / pyright）；WSL2 Ubuntu 24.04 的 bwrap / Landlock 与 lldb-dap；Windows 真实 debugpy 调试与 PowerShell / cmd 终端；NSIS 安装包静默安装、启动、卸载冒烟。
 - 如实结论：新口径 `deepseek/deepseek-v4.1-flash` 上 baseline **40/42（95%）** vs tea **40/42（95%）**（task-macro 差 +0.0%，CI [−11.9%, +9.5%]）；前沿档 `google/gemini-4-neon`（1 次重复，n=14）baseline **11/14（79%）** vs tea **11/14（79%）**（task-macro 差 +0.0%，CI [−21.4%, +21.4%]）——均**没有成功率提升的证据**；`--full-guard` 下 harness 有额外 token / 步数 / 耗时成本（DeepSeek 未缓存输入 3.55×、输出 +96%、平均耗时 2.29×；缓存命中 93.0% vs 96.4%）。旧口径（2026-12-28 之前）的 DeepSeek 42/42 与无 approver guard-off 失败等只作历史记录，token/缓存/成本不可与新口径比较。真实弱模型（Qwen2.5-Coder-3B）小样本差异不显著（Fisher p≈0.53）；本机中转上 Claude/GPT 前沿模型返回 `insufficient credits`，未做更多前沿模型重复——不宣称任何「媲美前沿模型」结论。详见 [docs/reports/README.md](docs/reports/README.md)。
 
@@ -308,20 +317,29 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 - MCP OAuth 的机密客户端 / 公网 HTTPS IdP / 真实浏览器拉起未实测；stdio 子进程仅做环境变量白名单，不是文件系统隔离。
 - 调试面板变量只展开一层；未做单独的「列断点」视图（断点显示在 Debug 面板列表与编辑器 gutter）；hitCondition / logpoint 未做成桌面界面的编辑项（工具与 CLI 已支持）；监视表达式已持久化；多会话保存在调试工作线程内存中，应用退出即结束。
 - 主题：4 套内置配色（默认 / 米黄 / 豆沙绿 / 纯黑）；豆沙绿为绿阶调色（画布 `#C7EDCC`）；纯黑为深色主题；所有界面（含标题栏）由 Rust 原生界面按主题自绘，不使用 Windows 原生标题栏着色；窗口圆角在 Windows 11 由 DWM 圆角偏好请求、macOS 由系统提供、其它平台取决于窗口管理器；Windows 10 下为直角窗口。主题与界面状态保存在本机 `<配置目录>/ui_config.json`。
-- 模型与 API：服务商档案保存在本机 `providers_config.json`（原子写、Unix 0600；尚未接系统凭据库，文件本身仍含密钥）；API Key 不经 IPC 回传，也不在编辑时回显；公网明文 HTTP 与重定向被拒绝，只有 loopback/RFC1918/显式 `.local` 地址允许 HTTP；Anthropic Bearer 认证经环境变量传给 sidecar。
+- 模型与 API：服务商档案保存在本机 `providers_config.json`（原子写）。`api_key` 在 Windows 上使用 DPAPI（当前用户作用域，`CRYPTPROTECT_UI_FORBIDDEN`）加密存储，密文以 `dpapi:v1:` 为前缀；在 Unix 上以 0600 权限保存（仅属主可读写）；**读取旧版明文 `providers_config.json` 时会在加载阶段立即原子重写为 `dpapi:v1:` 密文**；MCP OAuth 缓存 token（`mcp-oauth-*.json`）在 Windows 上同样以 `dpapi:v1:` 加密、Unix 0600 保存。可用 `te provider list|set|remove` 在 CLI 管理服务商档案（`--api-key` / `--api-key-stdin` / `TEA_API_KEY` / stdin 输入，列表只显示掩码 `key_hint` 与 `key_protected`，绝不回显原始 Key）；桌面设置页与手工编辑配置文件同样走这套读写。如需关闭加密（**风险自担**），可在 `<配置目录>/tea_config.toml` 顶层设置 `encrypt_secrets = false` 或设置环境变量 `TEA_SECRETS=plaintext`：API Key 将以明文保存并在 stderr 警告一次（`TEA_SECRETS` 优先于配置，项目 `.tea/tea_config.toml` 无法关闭加密）。DPAPI 仅保护静态文件，无法防御同一登录用户下运行的恶意程序或已攻陷的账户。API Key 不经 IPC 回传，也不在编辑时回显；公网明文 HTTP 与重定向被拒绝，只有 loopback/RFC1918/显式 `.local` 地址允许 HTTP；Anthropic Bearer 认证经环境变量传给 sidecar。
 - 模型自管上下文 `context` 工具只编辑模型可见的消息范围（系统提示不可改；当前回合受保护；每步最多一次编辑；节省 tokens 为估算；被删消息仍留在事件日志中，仅通过 `context/snapshot` 改变后续投影）；桌面模型选择器的参考价为手工维护的 CNY 参考值（未知模型不显示价格）；「应用到此会话」以同一会话 id 重启 sidecar 恢复（历史保留，旧进程内后台 job / 调试会话不保留，运行中的回合会拒绝切换）；`sessions export` 为静态页面（不含子代理子日志）。
 - CUA：仅 Windows 实现（Linux/macOS 无后端）；`cua_config.json` 的 `enabled` 在会话 registry 构建时生效（对新会话生效）；系统输入路径与 UIA 元素调用未做自动化实测；无 consent handler（headless）时未预授权应用一律拒绝。
 - 审计：审计门禁是**可选插件 `tea-audit`**（独立 Rust crate + 提示词 + skill，全部在 GitHub 仓库 `plugins/tea-audit/`；**不编入 Tea 主程序、默认不安装也不启用**；安装时在本机用 `cargo` 编译引擎，需要 Rust 工具链，首次编译依赖来自 crates.io 或本机缓存；未安装/未编译/未启用时 `te skills/plugins install`、`te mcp add`、`plugin_market`、`skill` 首次加载全部不经审计，`te audit` 也需插件已启用；安装后默认停用，需在设置 → Plugins → Security audit plugin 显式启用，卡片展示启用风险）。启用后默认审计模型是 summarizer 角色（否则主模型），能力偏弱故以清单化提示词 + skill 兜底；mock provider 时安装审计跳过；`te audit allow-once` 仅进程内有效（持久放行用 `trust`）；`te mcp update` 未单独门禁（add / rescan 覆盖）。插件源码（提示词 + skill）含真实攻击命令样例，**存在杀毒软件误报风险**（2026-12-29 火绒 `Backdoor/Meterpreter.bd` 误删测试/探针二进制，详见[安全审计插件（tea-audit）](#安全审计插件tea-audit)）；`TEA_AUDIT_PLUGIN_PATH` 可让安装改用本地插件目录，`TEA_AUDIT_PLUGIN_BIN` 可指定引擎二进制位置（开发/离线/测试）。
 - Team：每 workspace 一个 Team 板（不支持命名多板）；`auto_nudge` 仅对受管且 live 的 Agent 生效；orchestrator/agents-state 级联对其它进程中运行的任务只写取消标记、不打断其进程；搜索索引在查询时 sync（非常驻后台索引）；桌面 Team 视图手动刷新（进入视图/按钮/变更后），无后台轮询。
 - 原生桌面暂未渲染 `deliverable` 卡片、审计徽标与搜索结果高亮（事件/导出/CLI 已有数据）；fresh-eyes critic 仅以可选 verifier 角色体现（默认关）。
-- 调用追踪：Tea 自身会话写入 `<会话目录>/trace.jsonl`（无大小上限，长期使用会随调用量增长；删除会话时随目录删除）；捕获代理只覆盖 Tea 启动的 Claude Code 与 Codex，ACP 会话不经过代理；Claude Code 上游取 `ANTHROPIC_BASE_URL` 环境变量或 `~/.claude/settings.json` 的 `env.ANTHROPIC_BASE_URL`，Codex 上游取 `~/.codex/config.toml` 的 `model_provider` + `[model_providers.<name>] base_url`，解析不到时回退官方端点（`https://api.anthropic.com` / `https://api.openai.com/v1`）；捕获记录存 `<配置目录>/agent-trace/captured-<route>.jsonl`，敏感头（authorization / x-api-key / cookie 等）打码但请求/响应正文原样保存（仅供本机私有查看）。
+- 调用追踪：Tea 自身会话写入 `<会话目录>/trace.jsonl`（**默认开启、完整保真**，无大小上限，长期使用会随调用量增长；删除会话时随目录删除；设置环境变量 `TEA_TRACE=0` 可关闭 Tea 自身记录）；捕获代理只覆盖 Tea 启动的 Claude Code 与 Codex，ACP 会话不经过代理；Claude Code 上游取 `ANTHROPIC_BASE_URL` 环境变量或 `~/.claude/settings.json` 的 `env.ANTHROPIC_BASE_URL`，Codex 上游取 `~/.codex/config.toml` 的 `model_provider` + `[model_providers.<name>] base_url`，解析不到时回退官方端点（`https://api.anthropic.com` / `https://api.openai.com/v1`）；捕获记录存 `<配置目录>/agent-trace/captured-<route>.jsonl`（**持续保留直到手动删除**，不随会话删除），敏感头（authorization / x-api-key / cookie 等）打码但请求/响应正文原样保存（仅供本机私有查看）；桌面设置中的捕获代理开关控制代理启停。
 - 更多限制逐条列于 [RELEASE.md](RELEASE.md) §6，桌面端细节见 [crates/tea-native/README.md](crates/tea-native/README.md)。
 
 ## 文档
 
 - [RELEASE.md](RELEASE.md) — 快速上手、配置速查、A/B 实测结果、RC 检查表、打包 / 签名 / 校验、已知限制、故障排查
 - [crates/tea-native/README.md](crates/tea-native/README.md) — 原生桌面端架构、模块、验证记录
-- [docs/reports/README.md](docs/reports/README.md) — 真实模型 / 弱模型 A/B 实测报告索引（7 份报告归档于 `docs/reports/`：`AB-REPORT-run1.md`、`AB-REPORT-run2.md`、`AB-REPORT.md`、`AB-REPORT-weak-run1.md`、`AB-REPORT-weak.md`、`AB-REPORT-r10.md`、`AB-REPORT-r10-noguard.md`）
+- [docs/reports/README.md](docs/reports/README.md) — 真实模型 / 弱模型 A/B 实测报告索引（9 份报告归档于 `docs/reports/`：`AB-REPORT-run1.md`、`AB-REPORT-run2.md`、`AB-REPORT.md`、`AB-REPORT-weak-run1.md`、`AB-REPORT-weak.md`、`AB-REPORT-r10.md`、`AB-REPORT-r10-noguard.md`、`AB-REPORT-r31-deepseek-v4.1-flash.md`、`AB-REPORT-r31-gemini-4-neon.md`）
+- [CONTRIBUTING.md](CONTRIBUTING.md) — 参与贡献：纯 Rust 规则、离线构建与质量门禁、单一作者提交约定、发布清单
+- [SECURITY.md](SECURITY.md) — 安全策略：支持版本、GitHub Security Advisories 私有报告、安全范围与已知设计边界（无赏金）
+- [AGENTS.md](AGENTS.md) — 编码代理协作指南：31 crate 地图、构建/测试命令、文件体量约定、`docs-check` / `license-check` 期望
+- [GLOSSARY.md](GLOSSARY.md) — 术语表：Harness / Turn / Taint / PolicyMode / PTC / Agent Bus / Agent Trace / Team board 等
+- [docs/plans/README.md](docs/plans/README.md) — 计划与设计文档快照说明（2026-12-30 导入；发布时重新导入）
+- [docs/plans/TEA-PLAN.md](docs/plans/TEA-PLAN.md) — 逐轮实现计划、设计决策与验证记录快照
+- [docs/plans/TEA-STATE-MACHINES.md](docs/plans/TEA-STATE-MACHINES.md) — 隐式状态机审计目录与显式化决策快照
+- [docs/plans/TEA-REQUIREMENTS.md](docs/plans/TEA-REQUIREMENTS.md) — 产品需求与冲突判定快照
+- [docs/plans/HARNESS-ANALYSIS.md](docs/plans/HARNESS-ANALYSIS.md) — 参考 harness / agent 项目对比分析快照
 
 ## 许可证
 

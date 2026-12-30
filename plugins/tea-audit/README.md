@@ -18,7 +18,7 @@ Tea 的第三方投毒审计门禁（`tea-audit`）作为**可选插件**发布�
 | `Cargo.toml` / `Cargo.lock` / `build.rs` | 独立审计引擎 crate（`[workspace]` 脱离 Tea 主 workspace，自带锁文件）；`build.rs` 编译时把提示词与 skill 做 XOR 编码嵌入引擎二进制 |
 | `src/lib.rs` 等 | 引擎库：确定性扫描、闸门、台账、runner、提示词拼装 |
 | `src/main.rs` / `src/protocol.rs` | `tea-audit-plugin` 二进制：对 Tea 的 JSON-over-stdin/stdout 协议（`gate` / `audit_cli` ops） |
-| `tests/` | 引擎自身 61 个集成测试（`cargo test` 在本目录运行；不随 Tea workspace 构建） |
+| `tests/` | 引擎自身 65 个集成测试（另 7 个协议单元测试在 `src/protocol.rs`，共 72 个；`cargo test` 在本目录运行；不随 Tea workspace 构建） |
 | `skills/audit/SKILL.md` | 审计技能；启用后进入模型技能索引 |
 | `prompts/audit_system.md` | 版本化审计系统提示词（由本 crate 的 `build.rs` 编译时读取并 XOR 嵌入） |
 | `README.md` | 本文件 |
@@ -27,7 +27,7 @@ Tea 的第三方投毒审计门禁（`tea-audit`）作为**可选插件**发布�
 
 桌面端：**设置 → Plugins → Security audit plugin** 卡片（卡片始终显示启用风险）：
 
-1. **Install audit plugin** —— 从 GitHub 仓库 `JiuQing1134/tea` 按需下载 `plugins/tea-audit/`（不 clone 整个仓库），复制源码到 `<配置目录>/plugins/tea-audit/` 并用本机 `cargo` 编译引擎 → `bin/tea-audit-plugin[.exe]`（先尝试离线缓存，失败再联网）；**需要本机 Rust 工具链（`cargo`）**，首次编译约几十秒；安装后默认**停用**。
+1. **Install audit plugin** —— 从 GitHub 仓库 `JiuQing1134/tea` 的**固定 tag `tea-audit-v1.0.0`**（常量 `AUDIT_PLUGIN_SOURCE_REF`，不再跟随默认分支）按需下载 `plugins/tea-audit/`（不 clone 整个仓库）：下载后先对照 Tea 编译期内嵌的 SHA-256 清单逐个文件校验（文件集合必须完全一致 + 每文件哈希 + 树摘要 `AUDIT_PLUGIN_TREE_SHA256`），校验失败直接中止、不写任何文件；校验通过才复制源码到 `<配置目录>/plugins/tea-audit/` 并用本机 `cargo` 编译引擎 → `bin/tea-audit-plugin[.exe]`（先尝试离线缓存，失败再联网），并在插件目录写入 `INSTALL.json` 记录 `source_ref`、`manifest_sha256`、`file_count`、`verified`、`installed_at_unix`；**需要本机 Rust 工具链（`cargo`）**，首次编译约几十秒；安装后默认**停用**。`plugins/tea-audit/` 有任何改动时必须同步把 `AUDIT_PLUGIN_SOURCE_REF` 指向新 tag 并推送该 tag，否则清单校验会拒绝安装。
 2. **Enable audit** —— 显式启用：审计门禁生效，`audit` 技能进入可用技能列表。
 3. **Disable audit** / **Remove audit plugin** —— 停用或彻底移除（删除 `<配置目录>/plugins/tea-audit/` 与启用状态）。
 4. 若插件源码是通过其它途径（例如通用插件仓库）安装、还没有编译好的引擎，卡片会提供 **Build audit plugin** 按钮补编译；在此之前门禁保持休眠。

@@ -10,7 +10,6 @@
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use super::*;
 
@@ -42,18 +41,7 @@ impl Drop for TempDir {
     }
 }
 
-/// Serializes the cwd-mutating property below (both cases and any future helper).
-static CWD_LOCK: Mutex<()> = Mutex::new(());
-
-/// Restores the process working directory on drop, even when a property assertion fails.
-struct RestoreCwd(PathBuf);
-
-impl Drop for RestoreCwd {
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.0);
-    }
-}
-
+/// Compile-time repository root of the checkout this test binary was built from.
 fn crate_manifest_repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("crates/tea-xtask lives in the repo").to_path_buf()
 }
@@ -139,19 +127,18 @@ proptest! {
         prop_assert!(!uninstall.contains("CreateShortcut"), "uninstall never creates shortcuts");
     }
 
-    /// BUG-112: `repo_root()` returns the checkout the command is run from when the cwd
+    /// BUG-112: `repo_root_for` returns the checkout the command is run from when the cwd
     /// contains `Cargo.toml` + `crates/tea-xtask` (never a compile-time snapshot baked into
     /// a shared target dir), and otherwise falls back to the repository containing the
     /// xtask crate. The result is always a real Tea checkout and is idempotent.
+    /// Uses the pure `repo_root_for(Some(cwd))` helper instead of mutating the process cwd,
+    /// so parallel tests in this binary that call `repo_root()` never observe a fake cwd.
     #[test]
     fn prop_bug_112_repo_root_follows_cwd_checkout(
         checkout_name in "[A-Za-z][A-Za-z0-9_-]{0,15}",
         extra_crate in "[a-z][a-z0-9_]{0,10}",
         make_checkout in any::<bool>(),
     ) {
-        let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let original = std::env::current_dir().expect("cwd");
-        let _restore = RestoreCwd(original);
         let tmp = TempDir::new("repo_root");
 
         let target = if make_checkout {
@@ -167,15 +154,14 @@ proptest! {
             std::fs::create_dir_all(&other).unwrap();
             other
         };
-        std::env::set_current_dir(&target).expect("chdir into temp dir");
 
-        let got = repo_root();
+        let got = repo_root_for(Some(&target));
         let expected = if make_checkout { target.clone() } else { crate_manifest_repo_root() };
         prop_assert_eq!(got.canonicalize().unwrap(), expected.canonicalize().unwrap());
         if make_checkout {
             prop_assert_ne!(got.canonicalize().unwrap(), crate_manifest_repo_root().canonicalize().unwrap(), "must not be the compile-time checkout");
         }
-        prop_assert!(repo_root() == got, "repo_root is deterministic");
+        prop_assert!(repo_root_for(Some(&target)) == got, "repo_root is deterministic");
         prop_assert!(got.join("Cargo.toml").is_file(), "resolved root is a Cargo workspace: {}", got.display());
         prop_assert!(got.join("crates").join("tea-xtask").is_dir(), "resolved root contains the xtask crate: {}", got.display());
     }
@@ -185,7 +171,6 @@ proptest! {
 /// resolves to a directory containing `crates/tea-xtask/Cargo.toml`.
 #[test]
 fn prop_bug_112_repo_root_default_is_a_tea_checkout() {
-    let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = repo_root();
     assert!(root.join("Cargo.toml").is_file(), "{}", root.display());
     assert!(root.join("crates").join("tea-xtask").join("Cargo.toml").is_file(), "{}", root.display());

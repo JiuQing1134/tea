@@ -9,7 +9,8 @@
 //! 4. Use the configured `client_id` or perform dynamic client registration.
 //! 5. Authorization code + PKCE S256 with a localhost redirect listener.
 //! 6. Exchange the code at `token_endpoint`, cache the token (with refresh
-//!    token) in `token_file` (0600 on unix), refresh when expired / on 401.
+//!    token) in `token_file` (0600 on unix; DPAPI-protected `dpapi:v1:` on
+//!    Windows), refresh when expired / on 401.
 //!
 //! Tokens are never printed in logs or error messages.
 
@@ -153,14 +154,52 @@ fn config_dir() -> PathBuf {
     tea_config::default_config_dir()
 }
 
-pub fn load_token(path: &PathBuf) -> Option<Token> {
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Token>(&text).ok()
+/// Read and decrypt a cached OAuth token file.
+///
+/// Returns `Ok(None)` when the file is missing or empty. On Windows the saved
+/// body is `dpapi:v1:<hex>` ciphertext and is decrypted before parsing; legacy
+/// plaintext JSON (from older builds) still parses. Read, decryption, and
+/// parse failures return an error instead of being silently treated as a cache
+/// miss.
+pub fn load_token_checked(path: &Path) -> Result<Option<Token>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("oauth: read token file {}: {e}", path.display())),
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let plain = if tea_config::secret::is_protected(trimmed) {
+        tea_config::secret::unprotect_secret(trimmed).map_err(|e| format!("oauth: cannot decrypt token file {}: {e}", path.display()))?
+    } else {
+        // Legacy plaintext JSON.
+        trimmed.to_string()
+    };
+    let token = serde_json::from_str::<Token>(&plain).map_err(|e| format!("oauth: invalid token file {}: {e}", path.display()))?;
+    Ok(Some(token))
 }
 
+/// Load a cached token; unreadable, undecryptable, or malformed files yield
+/// `None` with a warning on stderr (use [`load_token_checked`] for the error).
+pub fn load_token(path: &Path) -> Option<Token> {
+    match load_token_checked(path) {
+        Ok(token) => token,
+        Err(e) => {
+            eprintln!("warning: {e}; ignoring cached OAuth token");
+            None
+        }
+    }
+}
+
+/// Persist `token` owner-private (0600 on Unix). On Windows the JSON body is
+/// DPAPI-protected (`dpapi:v1:` prefix) before writing; on other platforms
+/// `protect_secret` is a passthrough so the file stays plaintext JSON.
 pub fn save_token(path: &Path, token: &Token) -> Result<(), String> {
     let json = serde_json::to_string_pretty(token).map_err(|e| format!("oauth: serialize token: {e}"))?;
-    tea_config::write_private_atomic(path, json.as_bytes()).map_err(|e| format!("oauth: write token file {}: {e}", path.display()))?;
+    let stored = tea_config::secret::protect_secret(&json).map_err(|e| format!("oauth: cannot protect token for {}: {e}", path.display()))?;
+    tea_config::write_private_atomic(path, stored.as_bytes()).map_err(|e| format!("oauth: write token file {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -690,13 +729,86 @@ mod tests {
             token_endpoint: Some("http://issuer/token".into()),
         };
         save_token(&path, &t).unwrap();
-        assert_eq!(load_token(&path), Some(t));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(raw.starts_with(tea_config::secret::PROTECTED_PREFIX), "token file must be DPAPI-protected on Windows: {raw}");
+            assert!(!raw.contains("secret-access"), "access token must not be plaintext: {raw}");
+            assert!(!raw.contains("secret-refresh"), "refresh token must not be plaintext: {raw}");
+        }
+        #[cfg(not(windows))]
+        {
+            // Non-Windows protect_secret is a passthrough: the file stays JSON.
+            let doc: serde_json::Value = serde_json::from_str(&raw).expect("token file is JSON off Windows");
+            assert_eq!(doc["access_token"], "secret-access");
+            assert_eq!(doc["refresh_token"], "secret-refresh");
+        }
+        assert_eq!(load_token(&path), Some(t.clone()));
+        assert_eq!(load_token_checked(&path).unwrap(), Some(t));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "token file must be owner-only");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_token_json_still_loads_and_resaves_protected() {
+        let dir = std::env::temp_dir().join(format!("tea_oauth_legacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tok.json");
+        let t = Token {
+            access_token: "legacy-access-token".into(),
+            refresh_token: Some("legacy-refresh-token".into()),
+            expires_at: Some(1_000 + 3600),
+            token_type: Some("Bearer".into()),
+            client_id: None,
+            issuer: None,
+            token_endpoint: None,
+        };
+        // Legacy files are plaintext JSON written by older builds.
+        std::fs::write(&path, serde_json::to_string_pretty(&t).unwrap()).unwrap();
+        assert_eq!(load_token(&path), Some(t.clone()), "legacy plaintext JSON still parses");
+
+        // Saving migrates the file to the protected form on Windows.
+        save_token(&path, &t).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(raw.starts_with(tea_config::secret::PROTECTED_PREFIX), "{raw}");
+            assert!(!raw.contains("legacy-access-token"), "saved token must not be plaintext: {raw}");
+        }
+        #[cfg(not(windows))]
+        assert!(raw.contains("legacy-access-token"), "non-Windows stays json: {raw}");
+        assert_eq!(load_token_checked(&path).unwrap(), Some(t));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undecryptable_or_malformed_token_file_reports_error() {
+        let dir = std::env::temp_dir().join(format!("tea_oauth_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tok.json");
+
+        // Protected-prefix content that is not valid ciphertext must surface an error.
+        std::fs::write(&path, "dpapi:v1:not-hex!").unwrap();
+        let err = load_token_checked(&path).unwrap_err();
+        assert!(err.contains("oauth: cannot decrypt token file"), "{err}");
+        assert_eq!(load_token(&path), None, "load_token falls back to None (with a warning)");
+
+        // Malformed legacy plaintext JSON is an error too, not a silent cache miss.
+        std::fs::write(&path, "{not json").unwrap();
+        let err = load_token_checked(&path).unwrap_err();
+        assert!(err.contains("oauth: invalid token file"), "{err}");
+
+        // Missing/empty files are a normal cache miss.
+        assert_eq!(load_token_checked(&dir.join("missing.json")).unwrap(), None);
+        std::fs::write(&path, "  \n").unwrap();
+        assert_eq!(load_token_checked(&path).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -78,12 +78,8 @@ fn inv_b44_roundtrip_lookup_keys_and_prompt_version() {
     ledger.save().unwrap();
 
     // No temp files left behind; the file is valid JSON with the schema.
-    let leftovers: Vec<String> = fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.ends_with(".tmp"))
-        .collect();
+    let leftovers: Vec<String> =
+        fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".tmp")).collect();
     assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
     let raw = fs::read_to_string(&path).unwrap();
     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();

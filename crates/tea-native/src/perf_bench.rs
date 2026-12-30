@@ -62,10 +62,23 @@ impl Bench {
     }
 
     fn step(&mut self) {
+        self.step_events(Vec::new());
+    }
+
+    fn step_events(&mut self, events: Vec<egui::Event>) {
         self.time += 1.0 / 60.0;
-        let input = RawInput { screen_rect: Some(self.screen), time: Some(self.time), ..Default::default() };
+        let input = RawInput { screen_rect: Some(self.screen), time: Some(self.time), events, ..Default::default() };
         let out = self.ctx.run(input, |ctx| ui::draw(&mut self.app, ctx));
         black_box(out.shapes.len());
+    }
+
+    /// Click at `(x, y)` with synthetic pointer events (used to focus the editor widget).
+    fn click(&mut self, x: f32, y: f32) {
+        let p = egui::pos2(x, y);
+        self.step_events(vec![egui::Event::PointerMoved(p)]);
+        self.step_events(vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        self.step_events(vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        self.step_events(Vec::new());
     }
 
     /// Let the one-shot startup skill-list worker finish and deliver its message before
@@ -94,14 +107,39 @@ impl Bench {
             self.step();
             samples.push(t.elapsed());
         }
-        samples.sort_unstable();
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        let min = ms(samples[0]);
-        let med = ms(samples[frames / 2]);
-        let p90 = ms(samples[(frames * 9) / 10 - 1]);
-        let max = ms(samples[frames - 1]);
-        println!("PERF {label}: frames={frames} min={min:.3}ms median={med:.3}ms p90={p90:.3}ms max={max:.3}ms");
+        print_perf(label, samples);
     }
+
+    /// Like `measure`, but each frame (warm-up and timed) also receives one synthetic text
+    /// event — per-keystroke frames on the focused editor.
+    fn measure_typed(&mut self, label: &str, warmup: usize, frames: usize, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        assert!(!chars.is_empty(), "measure_typed needs a non-empty text pattern");
+        for i in 0..warmup {
+            self.step_events(vec![egui::Event::Text(chars[i % chars.len()].to_string())]);
+        }
+        let mut samples: Vec<Duration> = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let ch = chars[(warmup + i) % chars.len()].to_string();
+            let t = Instant::now();
+            self.step_events(vec![egui::Event::Text(ch)]);
+            samples.push(t.elapsed());
+        }
+        print_perf(label, samples);
+    }
+}
+
+/// Sort `samples` and print the `PERF <label>: frames=N min=..ms median=..ms p90=..ms max=..ms`
+/// line parsed by `cargo xtask perf-check`.
+fn print_perf(label: &str, mut samples: Vec<Duration>) {
+    samples.sort_unstable();
+    let frames = samples.len();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let min = ms(samples[0]);
+    let med = ms(samples[frames / 2]);
+    let p90 = ms(samples[(frames * 9) / 10 - 1]);
+    let max = ms(samples[frames - 1]);
+    println!("PERF {label}: frames={frames} min={min:.3}ms median={med:.3}ms p90={p90:.3}ms max={max:.3}ms");
 }
 
 // ------------------------------------------------------------------ scenario 1: Agents settings page
@@ -504,14 +542,79 @@ fn bench_editor() {
     let bytes = content.len();
     let lines = content.lines().count();
     println!("PERF editor input: bytes={bytes} lines={lines}");
+    open_editor_buffer(&mut b, &content);
+    b.measure("editor_200kb_idle", 3, 30);
+}
+
+/// Seed the app with `content` as `src/big.rs` in tabs mode (the editor fills the main
+/// column), mirroring `NativeApp::load_file`'s buffer shape for generated text.
+fn open_editor_buffer(b: &mut Bench, content: &str) {
+    let bytes = content.len();
     b.app.files.insert(
         "src/big.rs".into(),
-        FileBuf { content: content.clone(), original: content, dirty: false, truncated: false, size: bytes as u64, error: None, office: None, jump: None },
+        FileBuf {
+            content: content.to_string(),
+            original: content.to_string(),
+            dirty: false,
+            truncated: false,
+            size: bytes as u64,
+            error: None,
+            office: None,
+            jump: None,
+        },
     );
     b.app.settings.file_open_mode = "tabs".into();
     b.app.tabs.push(Tab { id: "file:src/big.rs".into(), kind: TabKind::File, title: "big.rs".into(), path: Some("src/big.rs".into()) });
     b.app.active_tab = "file:src/big.rs".into();
-    b.measure("editor_200kb_idle", 3, 30);
+}
+
+// ------------------------------------------------------------------ scenario 5b: near-cap 500 KiB file (idle)
+
+#[test]
+#[ignore]
+fn bench_editor_500kb_idle() {
+    let cfg = TempDir::new("edit500_cfg");
+    let mut b = Bench::new(cfg.path());
+    b.app.sidebar_open = false;
+    // Host read cap is 512 KiB; 500 KiB is the largest comfortable near-cap buffer.
+    let content = big_rust_source(500 * 1024);
+    let bytes = content.len();
+    let lines = content.lines().count();
+    println!("PERF editor_500kb_idle input: bytes={bytes} lines={lines} read_cap_bytes={}", 512 * 1024);
+    open_editor_buffer(&mut b, &content);
+    b.measure("editor_500kb_idle", 3, 30);
+}
+
+// ------------------------------------------------------------------ scenario 5c: per-keystroke frames on a 200 KB file
+
+/// Synthetic keystrokes as realistic identifier characters (no newlines, which egui
+/// delivers as `Key::Enter` rather than `Event::Text`).
+const TYPING_PATTERN: &str = "abcdefghijklmnopqrstuvwxyz0123456789_";
+
+#[test]
+#[ignore]
+fn bench_editor_200kb_typing() {
+    let cfg = TempDir::new("edittype_cfg");
+    let mut b = Bench::new(cfg.path());
+    b.app.sidebar_open = false;
+    let content = big_rust_source(200 * 1024);
+    let bytes = content.len();
+    let lines = content.lines().count();
+    open_editor_buffer(&mut b, &content);
+    b.step();
+    b.step();
+    // Focus the editor body: click inside the text area (right of the gutter, below the
+    // title bar + top bar + editor header, left of the viewport edge).
+    b.click(400.0, 200.0);
+    let warmup = 3;
+    let frames = 30;
+    let typed = warmup + frames;
+    println!("PERF editor_200kb_typing input: bytes={bytes} lines={lines} warmup={warmup} typed_frames={frames} chars={typed}");
+    b.measure_typed("editor_200kb_typing", warmup, frames, TYPING_PATTERN);
+    let after = b.app.files.get("src/big.rs").map(|f| f.content.len()).unwrap_or(0);
+    let inserted = after.saturating_sub(bytes);
+    assert_eq!(inserted, typed, "every synthetic text event must reach the focused editor (before={bytes}, after={after}, expected +{typed})");
+    assert!(b.app.files.get("src/big.rs").is_some_and(|f| f.dirty), "typing marks the editor buffer dirty");
 }
 
 // ------------------------------------------------------------------ scenario 6: truncate_width microbench

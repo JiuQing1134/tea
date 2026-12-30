@@ -3,6 +3,7 @@ name = "tea-audit"
 version = "1.0.0"
 edition = "2021"
 description = "Tea security audit plugin: standalone audit engine + CLI spoken to by Tea over JSON"
+license = "LicenseRef-MITNC-1.0-NC"
 publish = false
 
 [lib]

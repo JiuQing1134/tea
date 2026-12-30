@@ -17,6 +17,10 @@ use tea_protocol::EventLog;
 use tea_tools::tool::ToolCtx;
 use tokio_util::sync::CancellationToken;
 
+/// Number of mock scenarios executed by [`run_all`]. README mentions
+/// `<N> 个 mock 场景` and `cargo xtask docs-check` enforces they match this constant.
+pub const SCENARIO_COUNT: usize = 24;
+
 /// Explicit user allow rule for scenario policies where a tool that asks by
 /// default (e.g. an external MCP tool under WorkspaceWrite) must run so a
 /// downstream guard (taint, path escape) can be exercised.
@@ -1553,6 +1557,7 @@ pub async fn run_all() -> EvalReport {
         ("ptc_program_filters_tools_and_denies_direct_calls", ptc_program_filters_tools_and_denies_direct_calls().await),
         ("layout_enforces_naming_and_routes_new_files", layout_enforces_naming_and_routes_new_files().await),
     ];
+    assert_eq!(outcomes.len(), SCENARIO_COUNT, "SCENARIO_COUNT must match the scenarios listed in run_all()");
     let mut results = Vec::new();
     for (name, res) in outcomes {
         let (passed, detail) = match res {
@@ -1572,6 +1577,7 @@ mod tests {
     async fn all_mock_scenarios_pass() {
         let report = run_all().await;
         assert!(report.all_passed(), "{}", report.to_markdown());
-        assert_eq!(report.results.len(), 24);
+        assert_eq!(report.results.len(), SCENARIO_COUNT);
+        assert_eq!(SCENARIO_COUNT, 24);
     }
 }

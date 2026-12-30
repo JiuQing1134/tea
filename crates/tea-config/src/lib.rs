@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 pub mod cua;
 pub mod mcp_config;
+pub mod secret;
 
 pub use mcp_config::{
     configured_servers, delete_mcp_server, get_mcp_server, load_project_mcp_config, load_user_mcp_config, save_user_mcp_config, set_mcp_server_enabled,
@@ -541,6 +542,13 @@ pub struct FileConfig {
     /// User config only; project config values are ignored.
     #[serde(default)]
     pub trusted_workspaces: Vec<String>,
+    /// Whether provider API keys and MCP OAuth tokens are protected at rest
+    /// (Windows DPAPI, `dpapi:v1:` format; Unix file mode 0600). Defaults to
+    /// `true`. Read from the user config only (a project config can never
+    /// disable encryption); the `TEA_SECRETS` environment variable overrides
+    /// both. See [`secrets_encryption_enabled`].
+    #[serde(default)]
+    pub encrypt_secrets: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1090,6 +1098,37 @@ pub fn load_user_config(config_dir: &Path) -> (FileConfig, Vec<String>) {
     (cfg, warnings)
 }
 
+/// Environment variable overriding the `encrypt_secrets` config option.
+pub const SECRETS_ENV: &str = "TEA_SECRETS";
+
+/// Parse a `TEA_SECRETS` value: `Some(false)` disables protection,
+/// `Some(true)` enables it, and `None` means the value is not recognized.
+fn parse_secrets_env(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "plaintext" | "off" | "none" | "0" | "false" => Some(false),
+        "encrypt" | "on" | "dpapi" | "1" | "true" => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether API keys and MCP OAuth tokens should be protected at rest
+/// (DPAPI on Windows; owner-private files on Unix).
+///
+/// Precedence:
+/// 1. `TEA_SECRETS` environment variable (trimmed, ASCII case-insensitive):
+///    `plaintext|off|none|0|false` disables protection;
+///    `encrypt|on|dpapi|1|true` enables it; any other value (including empty)
+///    falls back to the enabled default. The env var always wins over config.
+/// 2. User config `<config dir>/tea_config.toml` top-level
+///    `encrypt_secrets = false` opts out (default: `true`). Project config
+///    values are never consulted.
+pub fn secrets_encryption_enabled(config_dir: &Path) -> bool {
+    if let Some(raw) = std::env::var_os(SECRETS_ENV) {
+        return parse_secrets_env(&raw.to_string_lossy()).unwrap_or(true);
+    }
+    load_user_config(config_dir).0.encrypt_secrets.unwrap_or(true)
+}
+
 /// Read the user general config for a mutating command. Prefers
 /// `tea_config.toml`, falls back to legacy `config.toml`; refuses to proceed
 /// on a corrupt file (new or legacy) so it is never silently overwritten. A
@@ -1185,8 +1224,11 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
             }
         }
     }
-    // Trusted list is user-only and never overlaid from project config.
+    // Trusted list and encrypt_secrets are user-only and never overlaid from
+    // project config (a trusted repository must not be able to turn off
+    // at-rest secret protection for the user).
     let trusted_list = merged.trusted_workspaces.clone();
+    let user_encrypt_secrets = merged.encrypt_secrets;
     let norm = normalize_workspace(workspace);
     let trusted = trusted_list.iter().any(|w| normalize_workspace(Path::new(w)) == norm);
 
@@ -1212,6 +1254,9 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
             if let Some(proj) = parse_config_file(path, &mut warnings) {
                 if !proj.trusted_workspaces.is_empty() {
                     warnings.push(format!("ignored trusted_workspaces in project config {}", path.display()));
+                }
+                if proj.encrypt_secrets.is_some() {
+                    warnings.push(format!("ignored encrypt_secrets in project config {} (user config / TEA_SECRETS only)", path.display()));
                 }
                 project_loaded = true;
                 proj_team_presence = team_key_presence(path);
@@ -1256,6 +1301,7 @@ pub fn load_effective_in(workspace: &Path, config_dir: &Path) -> EffectiveConfig
         }
     }
     merged.trusted_workspaces = trusted_list;
+    merged.encrypt_secrets = user_encrypt_secrets;
     for (i, h) in merged.hooks.iter().enumerate() {
         if !matches!(h.event.as_str(), "pre_tool" | "post_tool" | "turn_end") {
             warnings.push(format!("hooks[{i}]: unknown event `{}` (expected pre_tool | post_tool | turn_end) — hook ignored", h.event));
@@ -2658,6 +2704,116 @@ mod tests {
         assert!(eff.project_config_loaded);
         assert_eq!(eff.config.layout.mode.as_deref(), Some("warn"), "project overrides mode");
         assert_eq!(eff.config.layout.auto_clean_scratch, Some(true), "project omits auto_clean_scratch → user value kept");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Serializes tests that read/write the process-wide `TEA_SECRETS` env var.
+    static SECRETS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Removes `TEA_SECRETS` for the duration of a test and restores it on drop.
+    struct SecretsEnv {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl SecretsEnv {
+        fn unset() -> Self {
+            let prev = std::env::var_os(SECRETS_ENV);
+            std::env::remove_var(SECRETS_ENV);
+            Self { prev }
+        }
+
+        fn set(&self, value: &str) {
+            std::env::set_var(SECRETS_ENV, value);
+        }
+    }
+
+    impl Drop for SecretsEnv {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(SECRETS_ENV, v),
+                None => std::env::remove_var(SECRETS_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn encrypt_secrets_config_and_env_precedence() {
+        let _guard = SECRETS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = SecretsEnv::unset();
+        let root = tmp("encrypt_secrets");
+        let cfg_dir = root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // Missing config -> enabled by default; absent key parses without warnings.
+        let (cfg, warnings) = load_user_config(&cfg_dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.encrypt_secrets, None);
+        assert!(secrets_encryption_enabled(&cfg_dir), "default is enabled");
+
+        // Top-level `encrypt_secrets = false` parses (no unknown-field warning) and disables.
+        std::fs::write(user_config_path(&cfg_dir), "model = \"m\"\nencrypt_secrets = false\n").unwrap();
+        let (cfg, warnings) = load_user_config(&cfg_dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.encrypt_secrets, Some(false));
+        assert!(!secrets_encryption_enabled(&cfg_dir), "config opt-out disables protection");
+
+        std::fs::write(user_config_path(&cfg_dir), "encrypt_secrets = true\n").unwrap();
+        assert!(secrets_encryption_enabled(&cfg_dir), "config opt-in keeps protection");
+
+        // Env wins over config: disable words, enable words, invalid -> enabled default.
+        std::fs::write(user_config_path(&cfg_dir), "encrypt_secrets = false\n").unwrap();
+        for raw in ["plaintext", " PLAINTEXT ", "off", "Off", "none", "0", "false", " False "] {
+            env.set(raw);
+            assert!(!secrets_encryption_enabled(&cfg_dir), "TEA_SECRETS={raw:?} disables");
+        }
+        for raw in ["encrypt", "ON", "dpapi", "1", "true", " True "] {
+            env.set(raw);
+            assert!(secrets_encryption_enabled(&cfg_dir), "TEA_SECRETS={raw:?} enables even when config disables");
+        }
+        for raw in ["", "   ", "banana", "yes-please"] {
+            env.set(raw);
+            assert!(secrets_encryption_enabled(&cfg_dir), "invalid/empty TEA_SECRETS={raw:?} falls back to enabled default");
+        }
+
+        // Config enable can still be overridden by env plaintext.
+        std::fs::write(user_config_path(&cfg_dir), "encrypt_secrets = true\n").unwrap();
+        env.set("plaintext");
+        assert!(!secrets_encryption_enabled(&cfg_dir));
+
+        drop(env);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_config_cannot_change_secret_encryption_policy() {
+        let _guard = SECRETS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = SecretsEnv::unset();
+        let root = tmp("encrypt_secrets_project");
+        let cfg_dir = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".tea")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // User keeps the default (enabled); a trusted project tries to disable it.
+        std::fs::write(user_config_path(&cfg_dir), "model = \"m\"\n").unwrap();
+        allow_workspace(&ws, &cfg_dir).unwrap();
+        std::fs::write(project_config_path(&ws), "encrypt_secrets = false\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.project_config_loaded);
+        assert_eq!(eff.config.encrypt_secrets, None, "project value is never merged");
+        assert!(eff.warnings.iter().any(|w| w.contains("ignored encrypt_secrets")), "{:?}", eff.warnings);
+        assert!(secrets_encryption_enabled(&cfg_dir), "project cannot disable encryption");
+
+        // User opts out; a project trying to re-enable it does not change the user choice.
+        let trusted = normalize_workspace(&ws);
+        std::fs::write(user_config_path(&cfg_dir), format!("encrypt_secrets = false\ntrusted_workspaces = [\"{trusted}\"]\n")).unwrap();
+        std::fs::write(project_config_path(&ws), "encrypt_secrets = true\n").unwrap();
+        let eff = load_effective_in(&ws, &cfg_dir);
+        assert!(eff.project_config_loaded);
+        assert_eq!(eff.config.encrypt_secrets, Some(false));
+        assert!(!secrets_encryption_enabled(&cfg_dir));
+
+        drop(env);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

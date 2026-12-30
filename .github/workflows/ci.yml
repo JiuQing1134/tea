@@ -10,17 +10,30 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege by default: every job only reads repository contents unless it asks for
+# more (the audit job requests `checks: write` to publish its check run).
+permissions:
+  contents: read
+
 jobs:
   formatting:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust 1.101.0 (rustfmt)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: "1.101.0"
           components: rustfmt
-      - name: Check formatting
+
+      - name: Check formatting (workspace)
         run: cargo fmt --all -- --check
+
+      # plugins/tea-audit is a standalone workspace, so `cargo fmt --all` does not cover it.
+      - name: Check formatting (plugins/tea-audit)
+        run: cargo fmt --manifest-path plugins/tea-audit/Cargo.toml -- --check
 
   test:
     name: test (${{ matrix.os }})
@@ -30,27 +43,83 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install Rust (stable, fmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.101.0 (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: "1.101.0"
           components: rustfmt, clippy
 
       - name: Cache cargo registry and target dir
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The repository carries no machine-specific toolchain config (no rust-toolchain.toml,
-      # portable .cargo/config.toml), so a stock stable toolchain builds it directly.
+      # portable .cargo/config.toml), so the pinned stock toolchain builds it directly.
       - name: Build workspace
         run: cargo build --workspace --locked
 
       - name: Test workspace
         run: cargo test --workspace --all-targets --locked
 
+      - name: Test workspace doctests
+        run: cargo test --workspace --doc --locked
+
       - name: Clippy (warnings are errors)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  audit-plugin:
+    name: audit plugin (standalone workspace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust 1.101.0 (clippy)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.101.0"
+          components: clippy
+
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: plugins/tea-audit
+
+      - name: Test tea-audit plugin
+        run: cargo test --manifest-path plugins/tea-audit/Cargo.toml --locked
+
+      - name: Clippy tea-audit plugin (warnings are errors)
+        run: cargo clippy --manifest-path plugins/tea-audit/Cargo.toml --all-targets --locked -- -D warnings
+
+  gate:
+    name: docs + license gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.101.0"
+
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      - name: Build te CLI
+        run: cargo build -p tea-cli --locked
+
+      - name: Docs consistency check
+        run: cargo xtask docs-check
+
+      - name: License check
+        run: cargo xtask license-check
+
+      - name: CLI smoke
+        run: cargo xtask cli-smoke
 
   audit:
     name: dependency audit
@@ -62,9 +131,9 @@ jobs:
       contents: read
       checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Audit RustSec advisories
-        uses: rustsec/audit-check@v2.0.0
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           # No ignored advisories: the lockfile carries the patched zbus 5.19.2 /

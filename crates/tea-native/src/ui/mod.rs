@@ -978,7 +978,15 @@ pub(crate) fn with_viewport_label_selection<R>(ctx: &egui::Context, viewport: eg
     out
 }
 
+/// Draw one frame and record its wall-clock duration in the app's startup/frame metrics.
+/// Both the real eframe loop and the headless test/benchmark harnesses call this.
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
+    let t = std::time::Instant::now();
+    draw_inner(app, ctx);
+    app.perf.record_frame(t.elapsed());
+}
+
+fn draw_inner(app: &mut NativeApp, ctx: &egui::Context) {
     // Per-frame hit-test rects: cleared before anything is drawn this frame.
     app.catalog_row_rects.clear();
     app.catalog_action_rects.clear();

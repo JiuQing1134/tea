@@ -15,6 +15,7 @@ futures-util.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 ignore = "0.4"
 regex = "1"
 memchr = "2"
@@ -27,6 +28,11 @@ tree-sitter-typescript = "0.23"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
 tree-sitter-go = "0.25"
+
+# build.rs embeds the SHA-256 manifest of `plugins/tea-audit/` so audit-plugin
+# installs can verify the downloaded source against this exact build.
+[build-dependencies]
+sha2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

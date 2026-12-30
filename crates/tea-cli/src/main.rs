@@ -10,6 +10,7 @@ mod export;
 mod ide;
 mod layout_cli;
 mod orchestrate;
+mod provider_cli;
 mod run;
 mod team_cli;
 mod tui;
@@ -45,6 +46,9 @@ enum Cmd {
     Balance(BalanceCli),
     /// List models exposed by an OpenAI-compatible or Anthropic Messages endpoint.
     Models(ModelsCli),
+    /// Manage saved provider profiles (list/set/remove). API keys are hidden
+    /// behind masked key hints and protected at rest (Windows DPAPI) by default.
+    Provider(provider_cli::ProviderCli),
     /// Inspect or revoke persisted "always allow" approval grants.
     Approvals(ApprovalsCli),
     /// Inspect or clear the taint flag of a session (untrusted-content gate).
@@ -156,7 +160,7 @@ struct ExecCli {
     model: Option<String>,
     #[arg(long)]
     base_url: Option<String>,
-    /// Policy mode: read-only | workspace-write | full-access
+    /// Policy mode: workspace-write (default) | full-access | read-only
     #[arg(long)]
     policy_mode: Option<String>,
     #[arg(long)]
@@ -661,6 +665,7 @@ struct RpcCli {
     model: Option<String>,
     #[arg(long)]
     base_url: Option<String>,
+    /// Permission policy mode: workspace-write (default) | full-access | read-only
     #[arg(long)]
     policy_mode: Option<String>,
     #[arg(long)]
@@ -700,6 +705,7 @@ struct TuiCli {
     model: Option<String>,
     #[arg(long)]
     base_url: Option<String>,
+    /// Permission policy mode: workspace-write (default) | full-access | read-only
     #[arg(long)]
     policy_mode: Option<String>,
     #[arg(long)]
@@ -757,7 +763,7 @@ struct RunCli {
     /// Resume a previous session from its events.jsonl (appends new events to it)
     #[arg(long)]
     resume: Option<PathBuf>,
-    /// Permission policy mode: full-access (default) | workspace-write | read-only
+    /// Permission policy mode: workspace-write (default) | full-access | read-only
     #[arg(long)]
     policy_mode: Option<String>,
     /// Disable the verify-on-stop completion gate (explicitly marked in events)
@@ -880,6 +886,7 @@ async fn main() {
         }
         Cmd::Balance(a) => run::balance(run::BalanceArgs { provider: a.provider, base_url: a.base_url, json: a.json, cwd: a.cwd }).await,
         Cmd::Models(a) => run::models(a.kind, a.base_url, a.bearer).await,
+        Cmd::Provider(a) => provider_cli::run(a),
         Cmd::Approvals(a) => {
             let cmd = match a.cmd {
                 ApprovalsCmd::List { json, all } => run::ApprovalsAction::List { json, all },

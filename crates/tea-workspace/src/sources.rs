@@ -1243,10 +1243,31 @@ async fn fetch_raw_batch(
 }
 
 async fn fetch_remote_tree_async(client: &reqwest::Client, endpoints: &GitHubEndpoints, owner: &str, repo: &str) -> Result<(String, RemoteTree), String> {
-    let info_url = api_url(endpoints, &format!("repos/{owner}/{repo}"));
-    let info_bytes = get_bytes_with(client, &info_url, MAX_REMOTE_API_BYTES).await.map_err(|e| format!("GitHub repository info failed: {e}"))?;
-    let info: Value = serde_json::from_slice(&info_bytes).map_err(|e| format!("GitHub repository info is not valid JSON: {e}"))?;
-    let branch = info.get("default_branch").and_then(|b| b.as_str()).map(str::trim).filter(|b| !b.is_empty()).unwrap_or("main").to_string();
+    fetch_remote_tree_async_at(client, endpoints, owner, repo, None).await
+}
+
+/// Like [`fetch_remote_tree_async`], but when `git_ref` is `Some(r)` the tree
+/// (and the raw file fetches using the returned ref) is pinned to `r` — a tag,
+/// branch or commit — instead of asking the repository info endpoint for
+/// `default_branch`. Pinning a tag keeps an install independent of later
+/// pushes to the default branch.
+async fn fetch_remote_tree_async_at(
+    client: &reqwest::Client,
+    endpoints: &GitHubEndpoints,
+    owner: &str,
+    repo: &str,
+    git_ref: Option<&str>,
+) -> Result<(String, RemoteTree), String> {
+    let pinned = git_ref.map(str::trim).filter(|r| !r.is_empty());
+    let branch = match pinned {
+        Some(r) => r.to_string(),
+        None => {
+            let info_url = api_url(endpoints, &format!("repos/{owner}/{repo}"));
+            let info_bytes = get_bytes_with(client, &info_url, MAX_REMOTE_API_BYTES).await.map_err(|e| format!("GitHub repository info failed: {e}"))?;
+            let info: Value = serde_json::from_slice(&info_bytes).map_err(|e| format!("GitHub repository info is not valid JSON: {e}"))?;
+            info.get("default_branch").and_then(|b| b.as_str()).map(str::trim).filter(|b| !b.is_empty()).unwrap_or("main").to_string()
+        }
+    };
     let tree_url = api_url(endpoints, &format!("repos/{owner}/{repo}/git/trees/{}?recursive=1", percent_encode_path(&branch)));
     let tree_bytes = get_bytes_with(client, &tree_url, MAX_REMOTE_API_BYTES).await.map_err(|e| format!("GitHub tree failed: {e}"))?;
     let tree_json: Value = serde_json::from_slice(&tree_bytes).map_err(|e| format!("GitHub tree is not valid JSON: {e}"))?;
@@ -2087,6 +2108,23 @@ struct RemoteDownloadedFile {
     bytes: Vec<u8>,
 }
 
+/// Source-verification callback for plugin downloads: receives the downloaded
+/// `(relative path, bytes)` pairs and returns the verified tree digest, or an
+/// error to abort the install before anything is staged.
+pub type PluginSourceVerifier<'a> = &'a dyn Fn(&[(String, Vec<u8>)]) -> Result<String, String>;
+
+/// Options for downloading a remote plugin's files.
+///
+/// `git_ref` pins the download to a tag/branch/commit (`None` = repository
+/// default branch). `verify` runs on the calling thread after all files have
+/// been downloaded and before anything is staged or installed; an `Err` aborts
+/// the install with nothing written to Tea's store.
+#[derive(Default, Clone, Copy)]
+struct RemotePluginDownloadOptions<'a> {
+    git_ref: Option<&'a str>,
+    verify: Option<PluginSourceVerifier<'a>>,
+}
+
 async fn download_remote_skill_files_async(
     owner: String,
     repo: String,
@@ -2237,9 +2275,10 @@ async fn download_remote_plugin_files_async(
     scoped_to_repo_root: bool,
     extra_skills: Vec<String>,
     endpoints: GitHubEndpoints,
+    git_ref: Option<String>,
 ) -> Result<Vec<RemoteDownloadedFile>, String> {
     let client = http_client_for(&endpoints)?;
-    let (branch, tree) = fetch_remote_tree_async(&client, &endpoints, &owner, &repo).await?;
+    let (branch, tree) = fetch_remote_tree_async_at(&client, &endpoints, &owner, &repo, git_ref.as_deref()).await?;
     let mut prefix = plugin_dir.trim().trim_matches('/').trim_start_matches("./").trim_end_matches('/').to_string();
     if prefix == "." {
         prefix.clear();
@@ -2354,16 +2393,35 @@ fn download_remote_plugin_files(
     extra_skills: Vec<String>,
     endpoints: &GitHubEndpoints,
 ) -> Result<Vec<RemoteDownloadedFile>, String> {
+    download_remote_plugin_files_at(owner, repo, plugin_dir, scoped_to_repo_root, extra_skills, endpoints, RemotePluginDownloadOptions::default())
+}
+
+fn download_remote_plugin_files_at(
+    owner: &str,
+    repo: &str,
+    plugin_dir: &str,
+    scoped_to_repo_root: bool,
+    extra_skills: Vec<String>,
+    endpoints: &GitHubEndpoints,
+    opts: RemotePluginDownloadOptions<'_>,
+) -> Result<Vec<RemoteDownloadedFile>, String> {
     let owner = owner.to_string();
     let repo = repo.to_string();
     let plugin_dir = plugin_dir.to_string();
     let endpoints = endpoints.clone();
-    std::thread::spawn(move || -> Result<Vec<RemoteDownloadedFile>, String> {
+    let git_ref = opts.git_ref.map(str::to_string);
+    let mut files = std::thread::spawn(move || -> Result<Vec<RemoteDownloadedFile>, String> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("runtime: {e}"))?;
-        rt.block_on(download_remote_plugin_files_async(owner, repo, plugin_dir, scoped_to_repo_root, extra_skills, endpoints))
+        rt.block_on(download_remote_plugin_files_async(owner, repo, plugin_dir, scoped_to_repo_root, extra_skills, endpoints, git_ref))
     })
     .join()
-    .map_err(|_| "remote download thread panicked".to_string())?
+    .map_err(|_| "remote download thread panicked".to_string())??;
+    if let Some(verify) = opts.verify {
+        let pairs: Vec<(String, Vec<u8>)> = files.into_iter().map(|f| (f.rel, f.bytes)).collect();
+        verify(&pairs).map_err(|e| format!("plugin source verification failed: {e}"))?;
+        files = pairs.into_iter().map(|(rel, bytes)| RemoteDownloadedFile { rel, bytes }).collect();
+    }
+    Ok(files)
 }
 
 /// Download only the selected plugin's files into a temporary folder and
@@ -2374,6 +2432,27 @@ fn install_remote_plugin_with(config_dir: &Path, plugin: &SourcePlugin, remote_u
     })?;
     let plugin_dir = plugin.remote_path.clone().unwrap_or_default();
     let files = download_remote_plugin_files(&owner, &repo, &plugin_dir, plugin.scoped_to_repo_root, plugin.extra_skills.clone(), endpoints)?;
+    install_remote_plugin_files(config_dir, plugin, &files)
+}
+
+fn install_remote_plugin_with_at(
+    config_dir: &Path,
+    plugin: &SourcePlugin,
+    remote_url: &str,
+    endpoints: &GitHubEndpoints,
+    opts: RemotePluginDownloadOptions<'_>,
+) -> Result<PluginInfo, String> {
+    let (owner, repo) = github_owner_repo(remote_url).ok_or_else(|| {
+        format!("plugin `{}` lives in a non-GitHub repository (`{remote_url}`); only GitHub repositories can be downloaded without git", plugin.name)
+    })?;
+    let plugin_dir = plugin.remote_path.clone().unwrap_or_default();
+    let files = download_remote_plugin_files_at(&owner, &repo, &plugin_dir, plugin.scoped_to_repo_root, plugin.extra_skills.clone(), endpoints, opts)?;
+    install_remote_plugin_files(config_dir, plugin, &files)
+}
+
+/// Write already-downloaded (and optionally verified) plugin files into a
+/// temporary folder, convert them into Tea's plugin store, then remove the folder.
+fn install_remote_plugin_files(config_dir: &Path, plugin: &SourcePlugin, files: &[RemoteDownloadedFile]) -> Result<PluginInfo, String> {
     let tmp = config_dir.join("sources").join(tmp_dir_name("tmp-remote"));
     let _ = std::fs::remove_dir_all(&tmp);
     let res = (|| -> Result<PluginInfo, String> {
@@ -2381,7 +2460,7 @@ fn install_remote_plugin_with(config_dir: &Path, plugin: &SourcePlugin, remote_u
             std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         std::fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        for f in &files {
+        for f in files {
             let rel_path = Path::new(&f.rel);
             if rel_path.is_absolute() || !rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
                 return Err(format!("unsafe downloaded path: {}", f.rel));
@@ -3990,7 +4069,27 @@ pub fn install_source_plugin(config_dir: &Path, selector: &str) -> Result<Plugin
 /// `tea-audit` plugin (`plugins/tea-audit/` in the Tea repository): only the
 /// files under `plugin_dir` are fetched through the GitHub API / raw URLs, then
 /// converted into Tea's plugin store and installed disabled.
+///
+/// Generic catalog installs keep the default-branch behavior; callers that
+/// need a reproducible source use [`install_github_plugin_dir_at`].
 pub fn install_github_plugin_dir(config_dir: &Path, repo_url: &str, plugin_dir: &str, name_hint: &str) -> Result<PluginInfo, String> {
+    install_github_plugin_dir_at(config_dir, repo_url, plugin_dir, name_hint, None, None)
+}
+
+/// Like [`install_github_plugin_dir`], but downloads `plugin_dir` from the
+/// pinned `git_ref` (a tag, branch or commit; `None` = repository default
+/// branch) and, when `verify` is `Some`, calls it with the downloaded
+/// `(relative path, bytes)` pairs **before** anything is staged or installed.
+/// If `verify` returns `Err`, the install fails with nothing written to Tea's
+/// store.
+pub fn install_github_plugin_dir_at(
+    config_dir: &Path,
+    repo_url: &str,
+    plugin_dir: &str,
+    name_hint: &str,
+    git_ref: Option<&str>,
+    verify: Option<PluginSourceVerifier<'_>>,
+) -> Result<PluginInfo, String> {
     let url = normalize_remote(repo_url)?;
     let clean = plugin_dir.trim().trim_matches('/').trim_start_matches("./").trim_end_matches('/').to_string();
     let plugin = SourcePlugin {
@@ -4012,7 +4111,7 @@ pub fn install_github_plugin_dir(config_dir: &Path, repo_url: &str, plugin_dir: 
         mcp: 0,
         installed: false,
     };
-    install_remote_plugin_with(config_dir, &plugin, &url, &GitHubEndpoints::resolve())
+    install_remote_plugin_with_at(config_dir, &plugin, &url, &GitHubEndpoints::resolve(), RemotePluginDownloadOptions { git_ref, verify })
 }
 
 // ------------------------------------------------------------------ plugins installed by other agents
@@ -5307,6 +5406,93 @@ mod tests {
         std::fs::write(dir.join("bin/tea-audit-plugin"), "#!/bin/sh\n").unwrap();
         assert!(crate::plugins::audit_plugin_status(&cfg).ready);
         assert!(crate::plugins::audit_plugin_active(&cfg));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `install_github_plugin_dir_at` with a pinned ref fetches the tree and raw
+    /// files from that ref (never asking for the default branch), calls the
+    /// verify callback on the downloaded files before anything is installed, and
+    /// leaves nothing installed when verification fails.
+    #[test]
+    fn install_github_plugin_dir_at_pins_ref_and_verifies_before_installing() {
+        let _env_guard = REMOTE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockHttp::start();
+        let pinned: &[(&str, &str)] = &[
+            (
+                "plugins/tea-audit/plugin.json",
+                r#"{"name":"tea-audit","version":"2.0.0-pinned","description":"Pinned audit plugin","author":"Tea","skills":["skills/audit"]}"#,
+            ),
+            ("plugins/tea-audit/skills/audit/SKILL.md", "---\nname: audit\ndescription: audit pinned\n---\n# Audit\n"),
+            ("plugins/tea-audit/prompts/audit_system.md", "pinned prompt\n"),
+        ];
+        let default: &[(&str, &str)] = &[
+            (
+                "plugins/tea-audit/plugin.json",
+                r#"{"name":"tea-audit","version":"1.0.0-default","description":"Default audit plugin","author":"Tea","skills":["skills/audit"]}"#,
+            ),
+            ("plugins/tea-audit/skills/audit/SKILL.md", "---\nname: audit\ndescription: audit default\n---\n# Audit\n"),
+            ("plugins/tea-audit/prompts/audit_system.md", "default prompt\n"),
+        ];
+        // Default-branch routes exist too, so a fallback would install the wrong version.
+        mock.route("/repos/acme/tea", r#"{"default_branch":"main","size":1}"#);
+        let default_paths: Vec<&str> = default.iter().map(|(p, _)| *p).collect();
+        mock.route("/repos/acme/tea/git/trees/main?recursive=1", &mock_tree_json(&default_paths));
+        for (path, body) in default {
+            mock.route(&format!("/acme/tea/main/{path}"), body);
+        }
+        let pinned_paths: Vec<&str> = pinned.iter().map(|(p, _)| *p).collect();
+        mock.route("/repos/acme/tea/git/trees/pin-abc?recursive=1", &mock_tree_json(&pinned_paths));
+        for (path, body) in pinned {
+            mock.route(&format!("/acme/tea/pin-abc/{path}"), body);
+        }
+        let _env = EnvGuard::set(&[("TEA_GITHUB_API_BASE", mock.base.as_str()), ("TEA_GITHUB_RAW_BASE", mock.base.as_str())]);
+
+        let base = tmp("github_plugin_pin");
+        let cfg_fail = base.join("cfg-fail");
+        std::fs::create_dir_all(&cfg_fail).unwrap();
+
+        // Verification failure: callback sees the pinned files and aborts the install.
+        let seen: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let verify_err = |files: &[(String, Vec<u8>)]| -> Result<String, String> {
+            *seen.borrow_mut() = files.iter().map(|(p, _)| p.clone()).collect();
+            let plugin = files.iter().find(|(p, _)| p == "plugin.json").expect("plugin.json downloaded");
+            assert!(String::from_utf8_lossy(&plugin.1).contains("2.0.0-pinned"), "pinned content downloaded");
+            Err("manifest mismatch".to_string())
+        };
+        let verify_err_ref: PluginSourceVerifier<'_> = &verify_err;
+        let err =
+            install_github_plugin_dir_at(&cfg_fail, "https://github.com/acme/tea", "plugins/tea-audit", "tea-audit", Some("pin-abc"), Some(verify_err_ref))
+                .expect_err("verification error must fail the install");
+        assert!(err.contains("plugin source verification failed") && err.contains("manifest mismatch"), "{err}");
+        assert_eq!(*seen.borrow(), vec!["plugin.json", "prompts/audit_system.md", "skills/audit/SKILL.md"]);
+        assert!(!cfg_fail.join("plugins").exists(), "nothing installed on verification failure");
+        assert!(!cfg_fail.join("sources").exists(), "no staging leftovers on verification failure");
+        let requests = mock.requests();
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|r| r.contains("pin-abc")), "only pinned-ref requests: {requests:?}");
+        assert!(!requests.iter().any(|r| r.contains("/main/") || r.contains("trees/main")), "default branch never requested: {requests:?}");
+        assert!(!requests.iter().any(|r| r == "/repos/acme/tea"), "repo info (default_branch) never requested: {requests:?}");
+
+        // Successful verification: installs the pinned version and reports the verified files.
+        let cfg_ok = base.join("cfg-ok");
+        let calls = std::cell::Cell::new(0usize);
+        let verify_ok = |files: &[(String, Vec<u8>)]| -> Result<String, String> {
+            calls.set(calls.get() + 1);
+            assert_eq!(files.len(), 3);
+            Ok("pinned-tree-digest".to_string())
+        };
+        let verify_ok_ref: PluginSourceVerifier<'_> = &verify_ok;
+        let info = install_github_plugin_dir_at(&cfg_ok, "https://github.com/acme/tea", "plugins/tea-audit", "tea-audit", Some("pin-abc"), Some(verify_ok_ref))
+            .expect("verified pinned install succeeds");
+        assert_eq!(info.name, "tea-audit");
+        assert_eq!(info.version, "2.0.0-pinned");
+        assert!(!info.enabled, "downloaded plugins stay disabled until enabled");
+        assert_eq!(calls.get(), 1, "verify callback runs exactly once");
+        let dir = cfg_ok.join("plugins/tea-audit");
+        assert!(std::fs::read_to_string(dir.join("plugin.json")).unwrap().contains("2.0.0-pinned"));
+        assert_eq!(std::fs::read_to_string(dir.join("prompts/audit_system.md")).unwrap(), "pinned prompt\n");
+        let after = mock.requests();
+        assert!(after[requests.len()..].iter().all(|r| r.contains("pin-abc")), "successful install stays on pinned ref: {:?}", &after[requests.len()..]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

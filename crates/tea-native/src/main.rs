@@ -18,6 +18,7 @@ mod icons;
 mod images;
 #[cfg(test)]
 mod inv_props;
+mod perf;
 #[cfg(test)]
 mod perf_bench;
 mod platform;
@@ -51,6 +52,7 @@ impl eframe::App for app::NativeApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown_agents();
         self.shutdown_rpc();
+        self.perf.log_summary();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -60,6 +62,7 @@ impl eframe::App for app::NativeApp {
 }
 
 fn main() -> eframe::Result<()> {
+    perf::mark_process_start();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Tea")
         .with_inner_size([1280.0, 860.0])

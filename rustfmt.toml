@@ -1,4 +1,4 @@
-# Formatting reference for contributors (not enforced in CI — the existing tree predates it).
+# Formatting is enforced in CI via `cargo fmt --all -- --check`.
 edition = "2021"
 max_width = 160
 use_small_heuristics = "Max"

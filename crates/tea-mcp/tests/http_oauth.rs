@@ -292,8 +292,15 @@ async fn oauth_http_connect_caches_token_and_refreshes_without_browser() {
     let tools = session.tools();
     assert_eq!(tools.len(), PRE_TRIGGER_TOOLS.len());
     assert_eq!(session.client.call_tool("echo", json!({"text": "oauth"})).await.unwrap(), "echo: oauth");
-    let token_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&token_file).expect("token file written")).unwrap();
+    let raw_token = std::fs::read_to_string(&token_file).expect("token file written");
+    #[cfg(windows)]
+    assert!(raw_token.starts_with(tea_config::secret::PROTECTED_PREFIX), "token file must be DPAPI-protected on Windows: {raw_token}");
+    #[cfg(not(windows))]
+    assert!(serde_json::from_str::<serde_json::Value>(&raw_token).is_ok(), "non-Windows keeps JSON on disk: {raw_token}");
+    let token_json = serde_json::to_value(tea_mcp::oauth::load_token(&token_file).expect("token file loads")).unwrap();
     let first_access = token_json["access_token"].as_str().expect("access_token").to_string();
+    #[cfg(windows)]
+    assert!(!raw_token.contains(&first_access), "raw token file must not contain the access token plaintext: {raw_token}");
     assert!(token_json["refresh_token"].as_str().is_some(), "refresh_token cached: {token_json}");
     assert!(token_json["expires_at"].as_u64().unwrap_or(0) > unix_now() + 60, "{token_json}");
     assert!(token_json["client_id"].as_str().is_some(), "dynamic client_id cached: {token_json}");
@@ -306,15 +313,23 @@ async fn oauth_http_connect_caches_token_and_refreshes_without_browser() {
     session2.shutdown().await;
 
     // 3) Expired token: refreshed with the cached refresh_token — still no browser.
-    let mut expired: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&token_file).unwrap()).unwrap();
+    let mut expired = serde_json::to_value(tea_mcp::oauth::load_token(&token_file).expect("cached token loads")).unwrap();
     expired["expires_at"] = json!(1);
+    // Writing legacy plaintext JSON is accepted on every platform (and the
+    // refresh below re-saves it in the protected form on Windows).
     std::fs::write(&token_file, serde_json::to_string_pretty(&expired).unwrap()).unwrap();
     let session3 = McpSession::connect_with_opener(&cfg, opener.clone()).await.expect("oauth connect after token expiry (refresh)");
     assert_eq!(opens.load(Ordering::SeqCst), 1, "refresh must not open the browser");
     assert_eq!(session3.client.call_tool("echo", json!({"text": "refreshed"})).await.unwrap(), "echo: refreshed");
-    let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&token_file).unwrap()).unwrap();
+    let after = serde_json::to_value(tea_mcp::oauth::load_token(&token_file).expect("refreshed token loads")).unwrap();
     let new_access = after["access_token"].as_str().expect("new access_token").to_string();
     assert_ne!(new_access, first_access, "refresh must rotate the access token");
+    #[cfg(windows)]
+    {
+        let raw_after = std::fs::read_to_string(&token_file).unwrap();
+        assert!(raw_after.starts_with(tea_config::secret::PROTECTED_PREFIX), "refreshed token must be re-protected: {raw_after}");
+        assert!(!raw_after.contains(&new_access), "raw token file must not contain the new access token plaintext: {raw_after}");
+    }
     assert!(after["refresh_token"].is_string(), "refresh token rotated/persisted");
     session3.shutdown().await;
 
