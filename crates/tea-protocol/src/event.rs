@@ -127,10 +127,16 @@ impl EventLog {
     /// with `seq` continuing after the last valid event.
     pub fn replay(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref();
-        let content = std::fs::read_to_string(path)?;
+        // Read raw bytes and decode lossily (like `tea_session::format`'s
+        // tolerant reader): a writer killed inside a multi-byte UTF-8 sequence
+        // leaves an invalid trailing line, which must be skipped as torn rather
+        // than making the whole log fail to replay. The torn line then fails
+        // JSON parsing below and is skipped.
+        let bytes = std::fs::read(path)?;
+        let content = String::from_utf8_lossy(&bytes);
         // If the previous writer died mid-line, terminate the torn line so
         // events appended after recovery start on a fresh line.
-        if !content.is_empty() && !content.ends_with('\n') {
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
             if let Ok(mut f) = OpenOptions::new().append(true).open(path) {
                 let _ = f.write_all(b"\n");
             }
@@ -149,7 +155,7 @@ impl EventLog {
             if session_id.is_empty() {
                 session_id = ev.session_id.clone();
             }
-            next_seq = next_seq.max(ev.seq + 1);
+            next_seq = next_seq.max(ev.seq.saturating_add(1));
             events.push(ev);
         }
         let writer_lock = try_acquire_writer_lock(path);
@@ -380,6 +386,35 @@ mod tests {
         // Replay again: all 4 events readable from disk.
         let again = EventLog::replay(&path).unwrap();
         assert_eq!(again.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_tolerates_torn_multibyte_utf8_tail() {
+        let dir = std::env::temp_dir().join(format!("tea_evlog_utf8_tail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        {
+            let mut log = EventLog::with_file("ses_utf8", &path).unwrap();
+            log.emit("message/user", serde_json::json!({"content": "你好世界"}));
+            log.emit("message/assistant", serde_json::json!({"blocks": [{"type": "text", "text": "🚀 done"}]}));
+        }
+        // Simulate a writer killed in the middle of a multi-byte UTF-8
+        // character on the second line.
+        let full = std::fs::read(&path).unwrap();
+        let emoji_at = full.windows(4).position(|w| w == "🚀".as_bytes()).expect("emoji bytes present");
+        std::fs::write(&path, &full[..emoji_at + 2]).unwrap();
+        assert!(std::str::from_utf8(&std::fs::read(&path).unwrap()).is_err(), "tail is invalid UTF-8");
+
+        let mut log = EventLog::replay(&path).expect("torn multibyte tail must not fail replay");
+        assert_eq!(log.len(), 1, "complete first line survives");
+        assert_eq!(log.session_id, "ses_utf8");
+        assert_eq!(log.events()[0].data["content"], "你好世界");
+        let next = log.emit("turn/ended", serde_json::json!({"outcome": "interrupted"}));
+        assert_eq!(next.seq, 2, "next_seq continues after the last complete event");
+        let again = EventLog::replay(&path).unwrap();
+        assert_eq!(again.len(), 2, "the torn line was terminated and skipped; the new event is readable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

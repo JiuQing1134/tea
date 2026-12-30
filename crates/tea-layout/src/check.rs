@@ -394,6 +394,18 @@ pub fn check_new_path(rules: &LayoutRules, root: &Path, rel_path: &str) -> Optio
     if rel.is_empty() {
         return None;
     }
+    // Traversal-looking or platform-aliased paths are rejected outright
+    // instead of being treated as "no opinion": `.tea/../x` or `C:/x` must
+    // never slip past the convention as an allowed path.
+    if rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') || seg.contains('\0') || seg.ends_with(' ') || seg.ends_with('.'))
+    {
+        return Some(Violation {
+            rule: "path".to_string(),
+            path: rel.clone(),
+            message: format!("path `{rel_path}` is not a normalized workspace-relative path (contains `.`/`..`, a drive prefix or an empty segment)"),
+            suggestion: None,
+        });
+    }
     let first = rel.split('/').next().unwrap_or("");
     if first == ".tea" || rules.ignore_match(&rel) || rules.in_scratch(&rel) {
         return None;
@@ -418,8 +430,13 @@ pub(crate) fn audit_path(rules: &LayoutRules, rel_path: &str) -> Option<Violatio
 
 fn check_inner(rules: &LayoutRules, rel: &str, grandfather_existing_dirs: bool) -> Option<Violation> {
     let segs: Vec<&str> = rel.split('/').collect();
-    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
-        return None;
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains(':') || s.contains('\0')) {
+        return Some(Violation {
+            rule: "path".to_string(),
+            path: rel.to_string(),
+            message: format!("path `{rel}` is not a normalized workspace-relative path"),
+            suggestion: None,
+        });
     }
     if segs[0].starts_with('.') {
         // Dot directories (.github, .vscode, .cargo, ...) are tooling config and always allowed.

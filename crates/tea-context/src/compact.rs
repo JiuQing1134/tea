@@ -162,9 +162,10 @@ pub fn compact(messages: &[Message], keep_recent: usize) -> CompactionResult {
     }
 
     // Cut only at an assistant message boundary so tool_call/tool_result pairs
-    // are never split.
+    // are never split. `keep_recent == 0` means "keep nothing from the tail":
+    // the cut sits at the end of `rest` (there is no index to inspect there).
     let mut cut = rest.len() - keep_recent;
-    while cut > 0 && rest[cut].role != Role::Assistant {
+    while cut > 0 && cut < rest.len() && rest[cut].role != Role::Assistant {
         cut -= 1;
     }
     if cut == 0 {

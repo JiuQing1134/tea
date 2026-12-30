@@ -787,19 +787,20 @@ fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
             i += 1;
             continue;
         }
-        let mut result_idx: Option<usize> = None;
+        // Results must be in the message immediately after the assistant
+        // message; an id appearing only in a later user message does not
+        // satisfy the call (same rule as `tea_session::normalize_tool_results`).
+        let next_is_result_msg = messages
+            .get(i + 1)
+            .map(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+            .unwrap_or(false);
         let mut present: HashSet<String> = HashSet::new();
-        let mut j = i + 1;
-        while j < messages.len() && messages[j].role == Role::User && messages[j].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-            if result_idx.is_none() {
-                result_idx = Some(j);
-            }
-            for b in &messages[j].content {
+        if next_is_result_msg {
+            for b in &messages[i + 1].content {
                 if let Block::ToolResult { call_id, .. } = b {
                     present.insert(call_id.clone());
                 }
             }
-            j += 1;
         }
         let missing: Vec<(String, String)> = calls.into_iter().filter(|(id, _)| !present.contains(id)).collect();
         if missing.is_empty() {
@@ -815,9 +816,10 @@ fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
                 is_error: true,
             })
             .collect();
-        match result_idx {
-            Some(idx) => messages[idx].content.extend(synthetic),
-            None => messages.insert(i + 1, Message::user_blocks(synthetic)),
+        if next_is_result_msg {
+            messages[i + 1].content.extend(synthetic);
+        } else {
+            messages.insert(i + 1, Message::user_blocks(synthetic));
         }
         i += 1;
     }
@@ -1841,6 +1843,9 @@ pub struct Runner {
     /// Optional override for the planner call timeout (tests / tuning).
     /// `None` uses [`crate::planner::PLANNER_TIMEOUT_SECS`] (25s).
     planner_timeout: Option<std::time::Duration>,
+    /// Optional override for the verifier call timeout (tests / tuning).
+    /// `None` uses [`crate::verifier::VERIFIER_TIMEOUT_SECS`] (120s).
+    verifier_timeout: Option<std::time::Duration>,
     /// "Allow for session" approval grants (`session id + action + resource +
     /// tool` keys). Owned by the Runner — which is created once per session and
     /// reused across turns (`run_turn`/`resume_turn`) — so a grant made in one
@@ -2040,6 +2045,7 @@ impl Runner {
             grant_sink: None,
             hooks: None,
             planner_timeout: None,
+            verifier_timeout: None,
             session_grants: Mutex::new(HashSet::new()),
             token_meter: Mutex::new(TokenMeter::new()),
             compacting: AtomicBool::new(false),
@@ -2188,6 +2194,13 @@ impl Runner {
     /// runners keep their previous behavior).
     pub fn with_layout(mut self, layout: Arc<tea_layout::LayoutRules>) -> Self {
         self.layout = Some(layout);
+        self
+    }
+
+    /// Override the verifier call timeout (default:
+    /// [`crate::verifier::VERIFIER_TIMEOUT_SECS`]). Mainly for tests.
+    pub fn with_verifier_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.verifier_timeout = Some(timeout);
         self
     }
 
@@ -4111,7 +4124,7 @@ impl Runner {
             let mut attempts = 0u32;
             let mut overflow_retried = false;
             let mut stream_retries = 0u32;
-            let (text, reasoning, reasoning_signature, calls, usage, finish_reason) = loop {
+            let (text, reasoning, reasoning_signature, mut calls, usage, finish_reason) = loop {
                 let mut stream = loop {
                     if cancel.is_cancelled() {
                         return self.finish_cancelled(&mut turn, "", "", None);
@@ -4224,7 +4237,16 @@ impl Runner {
                             Some(Ok(StreamEvent::ToolCallDone { id, name, arguments })) => {
                                 calls.push(ToolCall { id, name, arguments })
                             }
-                            Some(Ok(StreamEvent::Usage { usage: u })) => usage = Some(u),
+                            Some(Ok(StreamEvent::Usage { usage: u })) => match &mut usage {
+                                // Providers may split one response's accounting across
+                                // events (Anthropic: prompt/cache in `message_start`,
+                                // cumulative output in `message_delta`) or report a full
+                                // snapshot once (OpenAI/DeepSeek). Merge per field
+                                // instead of overwriting so a partial later event can
+                                // never zero the earlier input/cache counts.
+                                Some(acc) => acc.merge_max(&u),
+                                None => usage = Some(u),
+                            },
                             Some(Ok(StreamEvent::Finish { reason, .. })) => finish_reason = Some(reason),
                             Some(Ok(_)) => {}
                             Some(Err(e)) => {
@@ -4295,6 +4317,17 @@ impl Runner {
                 }
                 break (text, reasoning, reasoning_signature, calls, usage, finish_reason);
             };
+            // A response cut off by the output-token limit may have streamed a
+            // partial tool call before the stop reason arrived (Anthropic emits
+            // `content_block_stop` for the tool_use block before `message_delta`
+            // carries `max_tokens`). The continuation prompt states that partial
+            // tool calls are discarded, and a `tool_call` without a matching
+            // `tool_result` in the next request is rejected by the provider APIs,
+            // so drop those calls before the assistant message is recorded.
+            let length_truncated = matches!(finish_reason, Some(FinishReason::Length));
+            if length_truncated {
+                calls.clear();
+            }
             // Trace every completed model step (one record per request; tool
             // rounds produce multiple records per turn). Best-effort: trace
             // errors never fail the turn and in-memory logs record nothing.
@@ -4324,7 +4357,7 @@ impl Runner {
 
             let mut blocks: Vec<Block> = Vec::new();
             if !reasoning.is_empty() {
-                blocks.push(Block::Reasoning { text: reasoning, signature: reasoning_signature });
+                blocks.push(Block::Reasoning { text: reasoning.clone(), signature: reasoning_signature.clone() });
             }
             if !text.is_empty() {
                 blocks.push(Block::text(&text));
@@ -4369,7 +4402,9 @@ impl Runner {
                     }),
                 );
             }
-            messages.push(Message { role: Role::Assistant, content: blocks, usage });
+            if !blocks.is_empty() || !length_truncated {
+                messages.push(Message { role: Role::Assistant, content: blocks, usage });
+            }
             if let Some(outcome) = self.storage_failure(&mut turn) {
                 return outcome;
             }
@@ -4736,7 +4771,24 @@ impl Runner {
                 // judge of completion. Reject twice -> blocked (never Finished).
                 if let Some(verifier) = &self.verifier {
                     if files_changed && verifier_rejections < 2 {
-                        let verdict = verifier.verify(input, &text, &verify_summaries).await;
+                        // The verifier call is bounded and cancellation-aware
+                        // like every other model call: a stalled verifier
+                        // provider must not wedge the turn (or a host's
+                        // active-turn slot) forever.
+                        let timeout = self
+                            .verifier_timeout
+                            .unwrap_or_else(|| std::time::Duration::from_secs(crate::verifier::VERIFIER_TIMEOUT_SECS));
+                        let verdict = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return self.finish_cancelled(&mut turn, &text, &reasoning, reasoning_signature.as_deref()),
+                            outcome = tokio::time::timeout(timeout, verifier.verify(input, &text, &verify_summaries)) => match outcome {
+                                Ok(verdict) => verdict,
+                                Err(_) => crate::verifier::VerifyVerdict::rejected(vec![format!(
+                                    "verifier model call timed out after {} ms",
+                                    timeout.as_millis()
+                                )]),
+                            },
+                        };
                         self.emit(
                             "verifier/verdict",
                             serde_json::json!({
@@ -4818,11 +4870,20 @@ impl Runner {
 
             let mut names: HashMap<String, (String, serde_json::Value)> = HashMap::new();
             let mut call_repeat: HashMap<String, u32> = HashMap::new();
+            // Rejection preview for calls that are protocol-invalid (bad JSON
+            // arguments, or a duplicated id) and must never execute.
             let mut protocol_invalid: HashMap<String, String> = HashMap::new();
+            let mut id_counts: HashMap<&str, usize> = HashMap::new();
+            for c in &calls {
+                *id_counts.entry(c.id.as_str()).or_insert(0) += 1;
+            }
             for c in &calls {
                 names.insert(c.id.clone(), (c.name.clone(), c.arguments.clone()));
                 if let Some(error) = c.arguments.get(tea_llm::sse::INVALID_TOOL_ARGUMENTS_KEY).and_then(|v| v.as_str()) {
-                    protocol_invalid.insert(c.id.clone(), error.to_string());
+                    protocol_invalid.insert(
+                        c.id.clone(),
+                        format!("[protocol] tool call rejected without execution: invalid or truncated JSON arguments ({error}). Reissue the complete call."),
+                    );
                 }
                 let sig = format!("{}\u{1f}{}", c.name, c.arguments);
                 tool_sig_history.push(sig.clone());
@@ -4833,6 +4894,21 @@ impl Runner {
                 };
                 call_repeat.insert(c.id.clone(), count);
                 self.emit("tool/call", serde_json::json!({"call_id": c.id, "name": c.name, "args": c.arguments}));
+            }
+            // Tool-call ids must be unique within one assistant message: every
+            // per-step map, the result correlation, and `tool/result` history
+            // are keyed by id. A relay that reuses or blanks an id would
+            // otherwise execute two calls under one key and drop one outcome,
+            // attributing the survivor to the wrong call. Fail all calls
+            // sharing an id closed without executing any of them.
+            let duplicate_ids: Vec<String> = id_counts.iter().filter(|(_, n)| **n > 1).map(|(id, _)| id.to_string()).collect();
+            for id in duplicate_ids {
+                protocol_invalid.insert(
+                    id.clone(),
+                    format!(
+                        "[protocol] tool call rejected without execution: duplicate tool call id `{id}` in one assistant message. Give every tool call a distinct id."
+                    ),
+                );
             }
             if let Some(outcome) = self.storage_failure(&mut turn) {
                 return outcome;
@@ -4883,14 +4959,8 @@ impl Runner {
             // Policy gate (fail-closed): Deny and Ask both become a `Denied`
             // tool result until an interactive approval UI exists.
             let mut denied: HashMap<String, ToolResult> = HashMap::new();
-            for (call_id, error) in &protocol_invalid {
-                denied.insert(
-                    call_id.clone(),
-                    ToolResult::error(
-                        call_id,
-                        format!("[protocol] tool call rejected without execution: invalid or truncated JSON arguments ({error}). Reissue the complete call."),
-                    ),
-                );
+            for (call_id, preview) in &protocol_invalid {
+                denied.insert(call_id.clone(), ToolResult::error(call_id, preview.clone()));
             }
             let mut allowed: Vec<ToolCall> = Vec::new();
             // Same-step taint ordering (round 10): if a batch mixes taint-
@@ -5063,6 +5133,11 @@ impl Runner {
                     results.push(r);
                 } else if let Some(r) = by_id.remove(&c.id) {
                     results.push(r);
+                } else if let Some(preview) = protocol_invalid.get(&c.id) {
+                    // A second call sharing a rejected id (duplicate-id
+                    // protocol error) still gets the same explicit rejection
+                    // instead of losing its result slot.
+                    results.push(ToolResult::error(&c.id, preview.clone()));
                 } else {
                     results.push(ToolResult::error(&c.id, "no result produced for tool call"));
                 }
@@ -11249,6 +11324,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- Task-4 invariant tests (INV-R-01/02/03/05/06) ----
+
+    /// Provider backed by a script of raw stream items that also records every
+    /// `ModelRequest` it receives (unlike `ScriptedProvider`, which only counts
+    /// calls).
+    struct InvRecordingProvider {
+        script: Mutex<std::collections::VecDeque<Vec<Result<StreamEvent, LlmError>>>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    impl InvRecordingProvider {
+        fn new(script: Vec<Vec<Result<StreamEvent, LlmError>>>) -> Self {
+            Self { script: Mutex::new(script.into()), requests: Mutex::new(Vec::new()) }
+        }
+        fn requests(&self) -> Vec<ModelRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for InvRecordingProvider {
+        async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<tea_llm::provider::EventStream, LlmError> {
+            self.requests.lock().unwrap().push(req);
+            if cancel.is_cancelled() {
+                return Err(tea_llm::cancelled_error());
+            }
+            let items = self
+                .script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![Ok(StreamEvent::text("script exhausted")), Ok(StreamEvent::finish(FinishReason::Stop))]);
+            Ok(Box::pin(futures_util::stream::iter(items)))
+        }
+    }
+
+    #[tokio::test]
+    async fn inv_r_01_finish_reason_length_discards_partial_tool_call() {
+        let dir = temp_dir("inv_r_01");
+        let provider = Arc::new(InvRecordingProvider::new(vec![
+            vec![
+                Ok(StreamEvent::tool_call_done("tu_1", "write", serde_json::json!({"path": "truncated.txt", "content": "half"}))),
+                Ok(StreamEvent::finish(FinishReason::Length)),
+            ],
+            vec![Ok(StreamEvent::text("recovered")), Ok(StreamEvent::finish(FinishReason::Stop))],
+        ]));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_01")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider.clone() as Arc<dyn Provider>, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("write the file", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "recovered"), "{out:?}");
+        assert!(!dir.join("truncated.txt").exists(), "a tool call truncated by finish_reason=length must never execute");
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 2, "continuation request was issued");
+        let has_tool_call = reqs[1].messages.iter().any(|m| m.content.iter().any(|b| matches!(b, Block::ToolCall { .. })));
+        let has_tool_result = reqs[1].messages.iter().any(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
+        assert!(!has_tool_call && !has_tool_result, "continuation request must not carry an unanswered tool_call: {:?}", reqs[1].messages);
+        assert!(
+            reqs[1].messages.iter().any(|m| m.role == Role::User && m.text().contains("[harness continuation]")),
+            "continuation prompt expected: {:?}",
+            reqs[1].messages
+        );
+        let events = log.lock().unwrap().events().to_vec();
+        assert!(tea_protocol::orphan_calls(&events).is_empty(), "log must not record an orphan tool_call: {events:#?}");
+        let asst = events.iter().find(|e| e.kind == "message/assistant").expect("assistant event recorded");
+        assert_eq!(asst.data["stop_reason"], "length");
+        assert_eq!(asst.data["blocks"].as_array().map(Vec::len), Some(0), "truncated blocks must be empty: {}", asst.data);
+        assert!(events.iter().any(|e| e.kind == "model/continuation" && e.data["attempt"] == 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn every_turn_path_emits_exactly_one_turn_ended() {
         let mut cfg = RunConfig::new("mock");
@@ -11334,6 +11483,196 @@ mod tests {
         assert_eq!(ends.len(), 1, "dropped turn must be closed exactly once: {events:#?}");
         assert_eq!(ends[0].data["outcome"], "interrupted");
         assert_eq!(open_turn_count(&events), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inv_r_02_split_usage_events_are_merged_not_zeroed() {
+        let dir = temp_dir("inv_r_02");
+        // Anthropic stream shape: prompt/cache counts arrive in `message_start`,
+        // then `message_delta` reports only `output_tokens`.
+        let first = Usage { input_tokens: 12, output_tokens: 0, cache_read_tokens: 8, cache_creation_tokens: 2 };
+        let second = Usage { input_tokens: 0, output_tokens: 7, cache_read_tokens: 0, cache_creation_tokens: 0 };
+        let provider = Arc::new(InvRecordingProvider::new(vec![vec![
+            Ok(StreamEvent::Usage { usage: first }),
+            Ok(StreamEvent::text("hi")),
+            Ok(StreamEvent::Usage { usage: second }),
+            Ok(StreamEvent::finish(FinishReason::Stop)),
+        ]]));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_02")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("hello", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        let events = log.lock().unwrap().events().to_vec();
+        let reported: Vec<&tea_protocol::Event> = events.iter().filter(|e| e.kind == "usage/reported").collect();
+        assert_eq!(reported.len(), 1, "one merged usage report per step");
+        let u = &reported[0].data;
+        assert_eq!(u["input_tokens"], 12, "input tokens from message_start must survive: {u}");
+        assert_eq!(u["output_tokens"], 7);
+        assert_eq!(u["cache_read_tokens"], 8);
+        assert_eq!(u["cache_creation_tokens"], 2);
+        let ctx_usage = events.iter().find(|e| e.kind == "context/usage").expect("context/usage");
+        assert_eq!(ctx_usage.data["reported_input_tokens"], 22, "12 + 8 + 2");
+        assert_eq!(ctx_usage.data["reported_output_tokens"], 7);
+        let asst = events.iter().find(|e| e.kind == "message/assistant").expect("assistant event");
+        assert_eq!(asst.data["usage"]["input_tokens"], 12);
+        assert_eq!(asst.data["usage"]["cache_read_tokens"], 8);
+        let derived = tea_session::derive_messages(&events);
+        assert_eq!(derived.last().and_then(|m| m.usage.clone()).map(|u| u.input_tokens), Some(12));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifier stub that never resolves; optionally announces entry so the
+    /// cancellation test is deterministic.
+    struct HangingVerifier {
+        entered: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Verifier for HangingVerifier {
+        async fn verify(&self, _task: &str, _final_text: &str, _evidence: &[String]) -> crate::verifier::VerifyVerdict {
+            if let Some(tx) = &self.entered {
+                let _ = tx.send(());
+            }
+            futures_util::future::pending::<crate::verifier::VerifyVerdict>().await
+        }
+    }
+
+    #[tokio::test]
+    async fn inv_r_03_verifier_call_observes_cancellation() {
+        let dir = temp_dir("inv_r_03_cancel");
+        let script = vec![
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "x\n"})),
+            MockProvider::text("done"),
+        ];
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_03_cancel")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let verifier: Arc<dyn Verifier> = Arc::new(HangingVerifier { entered: Some(tx) });
+        let runner = Arc::new(Runner::new(provider, registry, log.clone(), ctx).with_verifier(verifier));
+        let cancel = CancellationToken::new();
+        let r2 = runner.clone();
+        let c2 = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut cfg = RunConfig::new("mock");
+            cfg.verify_gate = false;
+            r2.run_turn("write a.txt", &cfg, c2).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("verifier call started").expect("channel open");
+        cancel.cancel();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("cancellation must abort a pending verifier call promptly")
+            .unwrap();
+        assert!(matches!(out, RunOutcome::Cancelled), "{out:?}");
+        let events = log.lock().unwrap().events().to_vec();
+        let ended = events.iter().rev().find(|e| e.kind == "turn/ended").expect("turn/ended emitted");
+        assert_eq!(ended.data["outcome"], "cancelled");
+        assert!(!events.iter().any(|e| e.kind == "verifier/verdict"), "an aborted verifier call must not record a verdict: {events:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inv_r_03_verifier_call_times_out_fail_closed() {
+        let dir = temp_dir("inv_r_03_timeout");
+        let script = vec![
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "x\n"})),
+            MockProvider::text("done"),
+            MockProvider::text("still done"),
+        ];
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_03_timeout")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let verifier: Arc<dyn Verifier> = Arc::new(HangingVerifier { entered: None });
+        let runner = Runner::new(provider, registry, log.clone(), ctx)
+            .with_verifier(verifier)
+            .with_verifier_timeout(std::time::Duration::from_millis(60));
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let started = std::time::Instant::now();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), runner.run_turn("write a.txt", &cfg, CancellationToken::new()))
+            .await
+            .expect("verifier timeout must bound the turn");
+        assert!(matches!(out, RunOutcome::Error { .. }), "a stalled verifier must fail closed, not finish: {out:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "turn was not bounded: {:?}", started.elapsed());
+        let events = log.lock().unwrap().events().to_vec();
+        let verdicts: Vec<&tea_protocol::Event> = events.iter().filter(|e| e.kind == "verifier/verdict").collect();
+        assert_eq!(verdicts.len(), 2, "both verifier rounds timed out and were recorded: {events:#?}");
+        for v in &verdicts {
+            assert_eq!(v.data["pass"], false);
+            assert!(v.data["failures"][0].as_str().unwrap_or("").contains("timed out"), "{}", v.data);
+        }
+        let ended = events.iter().rev().find(|e| e.kind == "turn/ended").expect("turn/ended");
+        assert_eq!(ended.data["outcome"], "blocked");
+        assert_eq!(ended.data["reason"], "verifier_rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inv_r_06_duplicate_tool_call_ids_fail_closed() {
+        let dir = temp_dir("inv_r_06");
+        let provider = Arc::new(InvRecordingProvider::new(vec![
+            vec![
+                Ok(StreamEvent::tool_call_done("dup", "write", serde_json::json!({"path": "a.txt", "content": "A"}))),
+                Ok(StreamEvent::tool_call_done("dup", "write", serde_json::json!({"path": "b.txt", "content": "B"}))),
+                Ok(StreamEvent::finish(FinishReason::ToolCalls)),
+            ],
+            vec![Ok(StreamEvent::text("done")), Ok(StreamEvent::finish(FinishReason::Stop))],
+        ]));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_06")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("write both", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert!(!dir.join("a.txt").exists() && !dir.join("b.txt").exists(), "calls sharing a tool-call id must not execute");
+        let events = log.lock().unwrap().events().to_vec();
+        let results: Vec<&tea_protocol::Event> = events.iter().filter(|e| e.kind == "tool/result").collect();
+        assert_eq!(results.len(), 2, "one result per requested call: {results:#?}");
+        for res in &results {
+            assert_eq!(res.data["status"], "error", "{}", res.data);
+            assert!(res.data["preview"].as_str().unwrap_or("").contains("duplicate tool call id"), "{}", res.data);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "counterexample INV-R-05: harness gate injections are sent to the model but never logged as message/user events, so derive_messages diverges from the live request"]
+    async fn inv_r_05_derive_messages_matches_live_request_across_citation_gate() {
+        let dir = temp_dir("inv_r_05");
+        let provider = Arc::new(InvRecordingProvider::new(vec![
+            vec![Ok(StreamEvent::text("done, see src/ghost.rs:42")), Ok(StreamEvent::finish(FinishReason::Stop))],
+            vec![Ok(StreamEvent::text("fixed answer")), Ok(StreamEvent::finish(FinishReason::Stop))],
+        ]));
+        let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_05")));
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = Runner::new(provider.clone() as Arc<dyn Provider>, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("q", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "fixed answer"), "{out:?}");
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1].messages.iter().any(|m| m.role == Role::User && m.text().contains("[citation gate]")),
+            "the gate injection was sent to the model: {:?}",
+            reqs[1].messages
+        );
+        let expected: Vec<Message> = reqs[1].messages.iter().filter(|m| m.role != Role::System).cloned().collect();
+        let events = log.lock().unwrap().events().to_vec();
+        let actual = tea_session::derive_messages(&events);
+        let actual_prefix: Vec<Message> = actual.into_iter().take(expected.len()).collect();
+        assert_eq!(actual_prefix, expected, "derive_messages must reproduce the exact conversation the model saw");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11531,6 +11870,132 @@ mod tests {
             times.len()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prop_inv_r_18_compaction_threshold_leaves_room_for_output_and_safety() {
+        // Exhaustive small-domain sweep plus boundary windows: whenever the
+        // proactive threshold is defined, a request at the threshold plus the
+        // reserved output and safety margin fits inside the context window.
+        let ratios = [0.5, 0.8, 0.9, 0.95, 1.0];
+        let headrooms = [0u64, 1024, 8_192, 32_768, 100_000];
+        let mut windows: Vec<u64> = (1..=600).collect();
+        windows.extend([1_000, 4_096, 8_192, 32_000, 32_768, 64_000, 128_000, 128_001, 200_000, 1_000_000]);
+        for &window in &windows {
+            let reserve_max = window / 2; // `output_reserve_tokens` caps at W/2
+            let safety = (window / 10).min(2048);
+            for &requested in &[0u64, 1, 512, 4096, 8192, 16384, 53248, 200_000, u32::MAX as u64] {
+                let reserve = requested.min(reserve_max);
+                for &ratio in &ratios {
+                    for &headroom in &headrooms {
+                        let threshold = compaction_threshold(window, reserve, safety, ratio, headroom);
+                        let total = threshold.saturating_add(reserve).saturating_add(safety);
+                        assert!(
+                            total <= window,
+                            "window={window} reserve={reserve} safety={safety} ratio={ratio} headroom={headroom} threshold={threshold} total={total}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inv_r_28_policy_action_resource_matches_policy_check() {
+        let dir = temp_dir("inv_r_28");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let calls: Vec<ToolCall> = vec![
+            ToolCall { id: "1".into(), name: "memory".into(), arguments: serde_json::json!({"action": "write", "content": "x"}) },
+            ToolCall { id: "2".into(), name: "mcp__demo__search".into(), arguments: serde_json::json!({"q": "x"}) },
+            ToolCall { id: "3".into(), name: "shell".into(), arguments: serde_json::json!({"command": "some_custom_tool --flag"}) },
+            ToolCall { id: "4".into(), name: "shell".into(), arguments: serde_json::json!({"command": "some_custom_tool --flag", "cwd": "sub"}) },
+            ToolCall {
+                id: "5".into(),
+                name: "apply_patch".into(),
+                arguments: serde_json::json!({"patch": "*** Begin Patch\n*** Add File: tests/demo.rs\n+fn t() {}\n*** End Patch"}),
+            },
+        ];
+        for call in &calls {
+            let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
+            let before = evaluate_call_base(&policy, call);
+            assert_eq!(before.effect, Effect::Ask, "call {} must default to Ask in WorkspaceWrite: {before:?}", call.name);
+            let (action, resource) = policy_action_resource(call, &policy);
+            let rule = tea_policy::Rule {
+                action: action.clone(),
+                resource: resource.clone(),
+                effect: Effect::Allow,
+                scope: tea_policy::Scope::User,
+                reason: None,
+                exact: true,
+            };
+            let granted = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![rule]);
+            let after = evaluate_call_base(&granted, call);
+            assert_eq!(after.effect, Effect::Allow, "exact grant ({action}, {resource}) must satisfy the policy check for {call:?}: {after:?}");
+        }
+
+        // Known limitation: a multi-file apply_patch joins all paths into one
+        // resource ("a, b"), while the policy checks each path separately, so
+        // a persisted exact grant for the joined resource never matches.
+        let multi = ToolCall {
+            id: "m".into(),
+            name: "apply_patch".into(),
+            arguments: serde_json::json!({"patch": "*** Begin Patch\n*** Add File: tests/a.rs\n+fn a() {}\n*** Add File: tests/b.rs\n+fn b() {}\n*** End Patch"}),
+        };
+        let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
+        let (action, resource) = policy_action_resource(&multi, &policy);
+        assert!(resource.contains(", "), "joined resource expected: {resource}");
+        let rule =
+            tea_policy::Rule { action, resource, effect: Effect::Allow, scope: tea_policy::Scope::User, reason: None, exact: true };
+        let granted = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![rule]);
+        let after = evaluate_call_base(&granted, &multi);
+        assert_eq!(after.effect, Effect::Ask, "multi-file apply_patch persisted grant does not match per-path checks: {after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Approval stub that never resolves; announces entry so the test is
+    /// deterministic.
+    struct HangingApprover {
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApprovalHandler for HangingApprover {
+        async fn approve(&self, _request: ApprovalRequest) -> ApprovalDecision {
+            let _ = self.entered.send(());
+            futures_util::future::pending::<ApprovalDecision>().await
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "counterexample INV-R-29: Cancel is not observed while a tool call awaits approval; the turn stays active until the approval resolves or times out"]
+    async fn inv_r_29_cancel_during_pending_approval_cancels_promptly() {
+        let dir = temp_dir("inv_r_29");
+        let script = vec![
+            MockProvider::tool_call("m1", "memory", serde_json::json!({"action": "write", "content": "x"})),
+            MockProvider::text("done"),
+        ];
+        let (r, _log) = runner(script, &dir);
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let approver: Arc<dyn ApprovalHandler> = Arc::new(HangingApprover { entered: tx });
+        let r = Arc::new(r.with_policy(policy).with_approver(approver));
+        let cancel = CancellationToken::new();
+        let r2 = r.clone();
+        let c2 = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut cfg = RunConfig::new("mock");
+            cfg.verify_gate = false;
+            r2.run_turn("write memory", &cfg, c2).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("approval requested").expect("channel open");
+        cancel.cancel();
+        // TRUE invariant: cancelling ends the turn promptly.
+        let out = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("cancellation must end a turn blocked on approval")
+            .unwrap();
+        assert!(matches!(out, RunOutcome::Cancelled), "{out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

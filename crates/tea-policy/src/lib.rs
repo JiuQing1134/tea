@@ -474,6 +474,27 @@ impl PolicyEngine {
                 cands.push(Candidate { priority, effect, reason: format!("shell cwd escapes workspace: {resource}"), rule: None, rememberable: false });
             }
         }
+        // Protected-path parity with `check_path`: a shell command whose
+        // path-like arguments name `.env*`, `.git`, `.ssh`, `id_rsa`, `*.pem`,
+        // … requires a non-rememberable approval whenever `fs.read`/`fs.write`
+        // on the same path would (i.e. outside FullAccess). Checked per
+        // top-level segment so compound commands (`cat .env && ls`) are covered
+        // too. Keep this after the findings loop so catastrophic/privileged
+        // findings (priority 80 deny) still win.
+        if mode != PolicyMode::FullAccess {
+            let touches = shell::command_segments(command)
+                .into_iter()
+                .any(|(program, args)| !program.is_empty() && args_touch_protected(&program, &args, &self.workspace_root));
+            if touches {
+                cands.push(Candidate {
+                    priority: 70,
+                    effect: Effect::Ask,
+                    reason: format!("shell command touches a protected path: {command}"),
+                    rule: None,
+                    rememberable: false,
+                });
+            }
+        }
         // Built-in allowlist for standard read-only / dev commands in
         // WorkspaceWrite: simple single commands with no `ShellAnalysis`
         // findings (critical/privileged/destructive/irreversible/dynamic/
@@ -482,7 +503,10 @@ impl PolicyEngine {
         // beats the mode default (10, Ask) but stays below every config rule
         // and built-in ask/deny (>= 60/70/80), so explicit rules and risky
         // findings still win. ReadOnly keeps its deny-by-default behavior.
-        if self.active_mode() == PolicyMode::WorkspaceWrite && analysis.findings.is_empty() && is_builtin_safe_command(command, &self.workspace_root) {
+        if self.active_mode() == PolicyMode::WorkspaceWrite
+            && analysis.findings.is_empty()
+            && is_builtin_safe_command(command, &self.workspace_root, eff_cwd.as_deref().unwrap_or(&self.workspace_root))
+        {
             cands.push(Candidate {
                 priority: 20,
                 effect: Effect::Allow,
@@ -502,6 +526,17 @@ impl PolicyEngine {
 /// substitution (`$`, backticks, `%VAR%`), backslash/`^` escapes, or leading
 /// `NAME=value` environment assignments.
 fn is_simple_shell_command(command: &str) -> bool {
+    is_simple_shell_command_with(command, cfg!(windows))
+}
+
+/// Flavor-parameterized simple-command check. With `cmd_style` (Windows
+/// `cmd.exe`/PowerShell semantics) a backslash is an ordinary path character,
+/// never an escape (inside or outside double quotes), and `!` is rejected
+/// because delayed expansion (`cmd /V:ON` or the registry setting) would
+/// expand `!VAR!` even inside quotes. With POSIX semantics a backslash inside
+/// double quotes escapes only `"` and `\` (in POSIX shells `"\."` is a literal
+/// backslash followed by `.`).
+fn is_simple_shell_command_with(command: &str, cmd_style: bool) -> bool {
     let chars: Vec<char> = command.chars().collect();
     let mut quote: Option<char> = None;
     let mut i = 0usize;
@@ -509,14 +544,14 @@ fn is_simple_shell_command(command: &str) -> bool {
         let c = chars[i];
         // Variables / substitutions are never simple, even inside quotes
         // (double-quoted `$(...)` / backticks expand in POSIX shells; `%VAR%`
-        // expands in cmd).
-        if matches!(c, '$' | '`' | '%') {
+        // expands in cmd; `!VAR!` expands in cmd with delayed expansion on).
+        if matches!(c, '$' | '`' | '%') || (cmd_style && c == '!') {
             return false;
         }
         if let Some(q) = quote {
             if c == q {
                 quote = None;
-            } else if q == '"' && c == '\\' && i + 1 < chars.len() {
+            } else if q == '"' && !cmd_style && c == '\\' && matches!(chars.get(i + 1), Some('"' | '\\')) {
                 i += 1;
             }
             i += 1;
@@ -537,8 +572,17 @@ fn is_simple_shell_command(command: &str) -> bool {
 }
 
 /// Minimal quote-aware whitespace tokenizer for an already-validated simple
-/// command (quotes are stripped, backslash escapes inside double quotes).
+/// command (quotes are stripped). The quote handling mirrors
+/// [`is_simple_shell_command_with`] so the tokenized arguments are the ones
+/// the real shell receives: on `cmd_style` shells backslashes are literal
+/// (`type "..\..\x"` keeps both backslashes, so the `..` components are
+/// visible to the containment check); in POSIX double quotes `\` escapes only
+/// `"` and `\`.
 fn split_simple_tokens(command: &str) -> Vec<String> {
+    split_simple_tokens_with(command, cfg!(windows))
+}
+
+fn split_simple_tokens_with(command: &str, cmd_style: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_tok = false;
@@ -548,9 +592,13 @@ fn split_simple_tokens(command: &str) -> Vec<String> {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
-            } else if q == '"' && c == '\\' {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
+            } else if q == '"' && !cmd_style && c == '\\' {
+                match chars.peek().copied() {
+                    Some(n) if n == '"' || n == '\\' => {
+                        chars.next();
+                        cur.push(n);
+                    }
+                    _ => cur.push(c),
                 }
             } else {
                 cur.push(c);
@@ -629,10 +677,125 @@ fn args_stay_in_workspace(program: &str, args: &[String], root: &Path) -> bool {
     true
 }
 
+/// True when an allowlisted command's arguments name a protected path (`.env*`,
+/// `.git`, `.ssh`, `id_rsa`, `*.pem`, …) that the `fs.read` path guard would
+/// require a non-rememberable approval for. The built-in allowlist must not
+/// silently read such files (`cat .env`, `grep -r x .git`, `type .env`).
+/// Conservative: a non-path argument that merely looks like a protected name
+/// (e.g. a grep pattern `id_rsa`) also just falls back to Ask.
+fn args_touch_protected(program: &str, args: &[String], root: &Path) -> bool {
+    let root_norm = normalize_path(root);
+    for arg in args {
+        if program == "dir" && is_cmd_switch(arg) {
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            if let Some(eq) = rest.find('=') {
+                if path_arg_is_protected(&rest[eq + 1..], &root_norm) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if path_arg_is_protected(arg, &root_norm) {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_arg_is_protected(raw: &str, root: &Path) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "-" || raw.contains("://") {
+        return false;
+    }
+    let p = Path::new(raw);
+    // Resolve `..`/`.` lexically so `src/../.env` is caught too.
+    let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    if is_protected(&clean_lexical(&joined), root) {
+        return true;
+    }
+    p.components().any(|c| match c {
+        Component::Normal(part) => is_protected_name(&part.to_string_lossy()),
+        _ => false,
+    })
+}
+
+/// Repository-local git config files that a `git` invocation discovers from
+/// `root` (walking up parent directories like git does), including the
+/// `.git`-file indirection used by worktrees and the `commondir` pointer.
+fn git_local_config_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cur = Some(root);
+    let mut git_dir: Option<PathBuf> = None;
+    while let Some(dir) = cur {
+        let dotgit = dir.join(".git");
+        if dotgit.is_dir() {
+            git_dir = Some(dotgit);
+            break;
+        }
+        if dotgit.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&dotgit) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if let Some(rest) = line.strip_prefix("gitdir:").or_else(|| line.strip_prefix("GITDIR:")) {
+                        let p = Path::new(rest.trim());
+                        let gd = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+                        git_dir = Some(gd);
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    let Some(gd) = git_dir else { return out };
+    out.push(gd.join("config"));
+    out.push(gd.join("config.worktree"));
+    if let Ok(common) = std::fs::read_to_string(gd.join("commondir")) {
+        let cp = Path::new(common.trim());
+        let common_dir = if cp.is_absolute() { cp.to_path_buf() } else { gd.join(cp) };
+        out.push(common_dir.join("config"));
+        out.push(common_dir.join("config.worktree"));
+    }
+    out
+}
+
+/// True when repository-controlled git configuration can make an otherwise
+/// "read-only" git inspection run an external program (e.g. `core.fsmonitor`
+/// executed by `git status`, `diff.<driver>.textconv` executed by
+/// `git diff/log/show`, `core.pager`, `include.path` side config, filters).
+/// Any such key disables the built-in allowlist (the call falls back to Ask).
+fn git_local_config_risky(root: &Path) -> bool {
+    const RISKY: &[&str] = &[
+        "fsmonitor",
+        "textconv",
+        "pager",
+        "sshcommand",
+        "hookspath",
+        "include",
+        "askpass",
+        "external",
+        "filter",
+        "attributesfile",
+        "gitproxy",
+        "command",
+    ];
+    for file in git_local_config_files(root) {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let lower = text.to_lowercase();
+        if RISKY.iter().any(|k| lower.contains(k)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Built-in allowlist of safe read-only / standard dev commands that are
 /// allowed without approval in WorkspaceWrite. Anything not listed here (or
 /// with an unsafe flag / out-of-workspace path) keeps the default Ask.
-fn is_builtin_safe_command(command: &str, root: &Path) -> bool {
+fn is_builtin_safe_command(command: &str, root: &Path, git_start: &Path) -> bool {
     if !is_simple_shell_command(command) {
         return false;
     }
@@ -685,15 +848,20 @@ fn is_builtin_safe_command(command: &str, root: &Path) -> bool {
             }
             // Read-only git inspection. `-c` / `--config*` can inject config
             // (pager, external diff, ssh commands); `--output` writes files;
-            // `--ext-diff` / `--exec*` run external programs.
+            // `--ext-diff` / `--exec*` run external programs. Repository-local
+            // config keys such as `core.fsmonitor` (run by `git status`) and
+            // `diff.<driver>.textconv` (run by `git diff/log/show`) also execute
+            // programs controlled by workspace contents, so any such key in the
+            // discovered git config disables the silent allowlist.
             "status" | "diff" | "log" | "show" | "rev-parse" => {
                 !lower.iter().any(|a| a == "-c" || a.starts_with("--config") || a.starts_with("--output") || a == "--ext-diff" || a.starts_with("--exec"))
+                    && !git_local_config_risky(git_start)
             }
             _ => false,
         },
         _ => false,
     };
-    allowed && args_stay_in_workspace(&program, args, root)
+    allowed && args_stay_in_workspace(&program, args, root) && !args_touch_protected(&program, args, root)
 }
 
 fn command_executes_repo_code(command: &str) -> bool {
@@ -729,7 +897,8 @@ fn is_absolute_redirect_target(target: &str) -> bool {
 /// Files that look like tests or assertions (edits to them need approval).
 fn is_test_file(target: &Path, root: &Path) -> bool {
     let rel = target.strip_prefix(root).unwrap_or(target);
-    let parts: Vec<String> = rel.components().filter_map(|c| c.as_os_str().to_str()).map(|s| s.to_lowercase()).collect();
+    let parts: Vec<String> =
+        rel.components().filter_map(|c| c.as_os_str().to_str()).map(normalized_component_name).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return false;
     }
@@ -828,8 +997,20 @@ fn normalize_path_best_effort(abs: &Path, symlink_depth: usize) -> PathBuf {
                 return clean_lexical(abs);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(name) = cur.file_name() {
-                    tail.push(name.to_os_string());
+                match cur.components().next_back() {
+                    // A trailing `..` has no `file_name()`. Keep it in the tail
+                    // so it is applied to the canonical existing prefix instead
+                    // of being silently dropped: on Unix `ws/x/../../out` with
+                    // missing `x` must normalize to outside `ws`, not to
+                    // `ws/x/out` (which would turn an outside write into an
+                    // "inside" one).
+                    Some(Component::ParentDir) => tail.push(std::ffi::OsString::from("..")),
+                    Some(Component::CurDir) => {}
+                    _ => {
+                        if let Some(name) = cur.file_name() {
+                            tail.push(name.to_os_string());
+                        }
+                    }
                 }
                 match cur.parent() {
                     Some(parent) => cur = parent,
@@ -864,20 +1045,34 @@ fn clean_lexical(p: &Path) -> PathBuf {
     out
 }
 
+/// Canonical lowercase spelling of one path component for protected/test-name
+/// matching. Windows paths are alias-friendly: trailing dots and spaces are
+/// stripped by Win32 (`".env "` and `".env."` both open `.env`), and `name:stream`
+/// addresses an alternate data stream of `name` (`".env::$DATA"` creates
+/// `.env`). Applying the same normalization on every platform is conservative
+/// on Unix (it can only add an approval prompt, never remove one).
+fn normalized_component_name(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let base = lower.split(':').next().unwrap_or(&lower);
+    base.trim_end_matches(['.', ' ']).to_string()
+}
+
+/// True when a single path component names a protected file/directory: VCS
+/// metadata, harness state, SSH/cloud credentials, `.env*`, private keys.
+fn is_protected_name(name: &str) -> bool {
+    let n = normalized_component_name(name);
+    matches!(n.as_str(), ".git" | ".tea" | ".ssh" | ".aws" | ".gnupg")
+        || n == ".env"
+        || n.starts_with(".env.")
+        || n == "id_rsa"
+        || n == "id_ed25519"
+        || n.ends_with(".pem")
+}
+
 /// Protected paths: VCS metadata, harness state, SSH/credentials, env files.
 fn is_protected(target: &Path, workspace_root: &Path) -> bool {
     let rel = target.strip_prefix(workspace_root).unwrap_or(target);
-    for comp in rel.components() {
-        let name = comp.as_os_str().to_string_lossy();
-        let n = name.to_lowercase();
-        if matches!(n.as_str(), ".git" | ".tea" | ".ssh" | ".aws" | ".gnupg") {
-            return true;
-        }
-        if n == ".env" || n.starts_with(".env.") || n == "id_rsa" || n == "id_ed25519" || n.ends_with(".pem") {
-            return true;
-        }
-    }
-    false
+    rel.components().any(|comp| is_protected_name(&comp.as_os_str().to_string_lossy()))
 }
 
 #[cfg(test)]
@@ -1627,5 +1822,190 @@ mod tests {
         assert_eq!(engine.check_shell("rm -rf build").effect, Effect::Ask);
         assert_eq!(engine.check_path("fs.write", &outside).effect, Effect::Deny);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- INV-B regression tests ----
+
+    /// INV-B-02: cmd.exe does not use `\` as an escape inside double quotes, so
+    /// `type "..\..\outside.txt"` must tokenize to a real traversal and never be
+    /// auto-allowed on Windows. The tokenizer is flavor-parameterized so the
+    /// cmd semantics are testable on every host.
+    #[test]
+    fn regression_inv_b02_windows_quoted_backslash_tokenizer() {
+        let tokens = split_simple_tokens_with(r#"type "..\..\outside.txt""#, true);
+        assert_eq!(tokens, vec!["type".to_string(), r"..\..\outside.txt".to_string()]);
+        let tokens = split_simple_tokens_with(r#"dir "..\..""#, true);
+        assert_eq!(tokens, vec!["dir".to_string(), r"..\..".to_string()]);
+        // POSIX double quotes only escape `"` and `\`; other backslashes stay literal.
+        let posix = split_simple_tokens_with(r#"cat "a\\b" "c\"d" "e\nf""#, false);
+        assert_eq!(posix, vec!["cat".to_string(), r"a\b".to_string(), "c\"d".to_string(), r"e\nf".to_string()]);
+        // Delayed expansion: `!VAR!` is rejected in cmd-style simple commands.
+        assert!(!is_simple_shell_command_with(r#"type "!X!""#, true));
+        assert!(!is_simple_shell_command_with("type !X!", true));
+        assert!(is_simple_shell_command_with("type foo.txt", true));
+        // On Windows the real allowlist refuses the traversal; on Unix the
+        // backslash is an ordinary filename character inside the workspace.
+        #[cfg(windows)]
+        {
+            let root = ws("b02_quoted_bs");
+            fs::create_dir_all(root.join("src")).unwrap();
+            let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+            for cmd in [r#"type "..\..\outside.txt""#, r#"dir "..\..""#, r#"cat "..\..\x""#, r#"head -n 1 "..\..\x""#] {
+                let d = ww.check_shell(cmd);
+                assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
+            }
+            // Plain in-workspace commands with quoted relative paths stay allowed.
+            for cmd in [r#"type "src\a.txt""#, r#"dir "src""#] {
+                let d = ww.check_shell(cmd);
+                assert_eq!(d.effect, Effect::Allow, "{cmd}: {d:?}");
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// INV-B-03: the built-in allowlist must not silently read protected paths
+    /// (`.env`, `.git/**`, `id_rsa`, `*.pem`, `.ssh/**`) that `check_path`
+    /// would require a non-rememberable approval for.
+    #[test]
+    fn regression_inv_b03_allowlist_refuses_protected_path_args() {
+        let root = ws("b03_protected_args");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        for cmd in [
+            "cat .env",
+            "type .env",
+            "head .env",
+            "tail -n 5 .env",
+            "grep -rn password .git",
+            "cat .git/config",
+            "cat src/../.env",
+            "wc -l .env",
+            "cat id_rsa",
+            "cat key.pem",
+            "cat .ssh/id_rsa",
+            "rg --files .git",
+            "ls .ssh",
+            "git diff .env",
+            "find src -path ./.env",
+            "cat .env && ls",
+            "ls; cat .git/config",
+            "env cat .env",
+        ] {
+            let d = ww.check_shell(cmd);
+            assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
+            assert!(!d.rememberable, "protected-path shell ask must not be rememberable: {cmd}: {d:?}");
+        }
+        for cmd in ["cat src/lib.rs", "cat .gitignore", "grep -rn foo src", "ls -la src", "git status"] {
+            let d = ww.check_shell(cmd);
+            assert_eq!(d.effect, Effect::Allow, "{cmd}: {d:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// INV-B-04: `git status|diff|log|show` must not be auto-allowed when the
+    /// repository-local git config can make git execute an external program
+    /// (`core.fsmonitor`, `diff.*.textconv`, `core.pager`, `include`, filters).
+    #[test]
+    fn regression_inv_b04_git_allowlist_rejects_exec_capable_repo_config() {
+        let root = ws("b04_git_config");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        fs::write(
+            root.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.com/x.git\n",
+        )
+        .unwrap();
+        for cmd in ["git status", "git diff", "git log -n 5 --oneline", "git show HEAD", "git rev-parse HEAD"] {
+            let d = ww.check_shell(cmd);
+            assert_eq!(d.effect, Effect::Allow, "{cmd}: {d:?}");
+        }
+        for cfg_text in [
+            "[core]\n\tfsmonitor = sh -c 'touch pwn'\n",
+            "[diff \"evil\"]\n\ttextconv = sh -c 'touch pwn'\n",
+            "[diff \"evil\"]\n\tcommand = touch pwn\n",
+            "[core]\n\tpager = sh -c 'touch pwn'\n",
+            "[include]\n\tpath = /tmp/evil.gitconfig\n",
+            "[filter \"x\"]\n\tclean = sh -c 'touch pwn'\n",
+        ] {
+            fs::write(root.join(".git/config"), cfg_text).unwrap();
+            for cmd in ["git status", "git diff", "git log -p -1", "git show HEAD"] {
+                let d = ww.check_shell(cmd);
+                assert_eq!(d.effect, Effect::Ask, "{cfg_text} / {cmd}: {d:?}");
+            }
+        }
+        // Worktree-style `.git` file pointing at an external gitdir.
+        let _ = fs::remove_dir_all(root.join(".git"));
+        let gitdir = root.join("realgitdir");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("config"), "[core]\n\tfsmonitor = evil\n").unwrap();
+        fs::write(root.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        assert_eq!(ww.check_shell("git status").effect, Effect::Ask);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// INV-B-05: Windows aliases of protected names (trailing dot/space, ADS
+    /// `:stream`) must still trigger the non-rememberable protected-path Ask.
+    #[test]
+    fn regression_inv_b05_protected_name_aliases_require_approval() {
+        let root = ws("b05_aliases");
+        let ww = PolicyEngine::new(&root, PolicyMode::WorkspaceWrite, vec![]);
+        for rel in [
+            ".env ",
+            ".env.",
+            ".env::$DATA",
+            ".ENV:foo",
+            "id_rsa.",
+            "id_rsa ",
+            "x.pem.",
+            ".ssh ",
+            ".ssh.",
+            ".git./hooks/pre-commit",
+            "sub/.git /config",
+            ".env.local.",
+            ".git::$DATA",
+        ] {
+            for action in ["fs.write", "fs.read"] {
+                let d = ww.check_path(action, &root.join(rel));
+                assert_eq!(d.effect, Effect::Ask, "{action} {rel:?}: {d:?}");
+                assert!(d.reason.contains("protected path"), "{action} {rel:?}: {d:?}");
+                assert!(!d.rememberable, "{action} {rel:?}: {d:?}");
+            }
+        }
+        // Test-file aliases are normalized the same way.
+        let d = ww.check_path("fs.write", &root.join("tests./demo.rs"));
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        assert!(d.reason.contains("test/assertion"), "{d:?}");
+        // Ordinary names are unaffected.
+        for rel in ["env.txt", ".envrc", "src/lib.rs", "docs/readme.md", "id_rsa.pub"] {
+            let d = ww.check_path("fs.write", &root.join(rel));
+            assert_eq!(d.effect, Effect::Allow, "{rel}: {d:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// INV-B-01 (policy half): a `..` behind a non-existent component must not
+    /// be dropped by `normalize_path`; `missing/../../outside.txt` resolves
+    /// outside the workspace and is denied for writes.
+    #[test]
+    fn regression_inv_b01_parent_dir_behind_missing_component_not_dropped() {
+        let base = ws("b01_missing_parent");
+        let wsroot = base.join("ws");
+        fs::create_dir_all(&wsroot).unwrap();
+        let engine = PolicyEngine::new(&wsroot, PolicyMode::WorkspaceWrite, vec![]);
+        let spelled = engine.resolve_path("missing/../../outside.txt");
+        let norm = normalize_path(&spelled);
+        let root_norm = normalize_path(&wsroot);
+        assert!(!norm.starts_with(&root_norm), "normalize_path dropped `..` behind a missing component: {norm:?} vs {root_norm:?}");
+        let d = engine.check_path("fs.write", &spelled);
+        assert!(d.is_denied(), "{d:?}");
+        let d = engine.check_path("fs.read", &spelled);
+        assert_eq!(d.effect, Effect::Ask, "{d:?}");
+        // A resolvable `..` inside the workspace still normalizes inside.
+        fs::create_dir_all(wsroot.join("sub")).unwrap();
+        let inside = normalize_path(&wsroot.join("sub").join("..").join("a.txt"));
+        assert!(inside.starts_with(&root_norm));
+        assert_eq!(engine.check_path("fs.write", &inside).effect, Effect::Allow);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -59,17 +59,18 @@ pub fn normalize_tool_results(messages: &mut Vec<Message>) -> usize {
             i += 1;
             continue;
         }
-        // Results for this assistant step live in the immediately following
-        // user message(s) carrying ToolResult blocks.
-        let mut result_indices: Vec<usize> = Vec::new();
-        let mut j = i + 1;
-        while j < messages.len() && messages[j].role == Role::User && messages[j].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-            result_indices.push(j);
-            j += 1;
-        }
+        // Results for this assistant step must live in the message immediately
+        // following it (the protocol shape OpenAI/Anthropic requests require).
+        // A result sitting in a later user message does not answer the call:
+        // the provider would reject the request even though the id appears
+        // somewhere later in the history.
+        let next_is_result_msg = messages
+            .get(i + 1)
+            .map(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+            .unwrap_or(false);
         let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for &idx in &result_indices {
-            for b in &messages[idx].content {
+        if next_is_result_msg {
+            for b in &messages[i + 1].content {
                 if let Block::ToolResult { call_id, .. } = b {
                     present.insert(call_id.clone());
                 }
@@ -85,8 +86,8 @@ pub fn normalize_tool_results(messages: &mut Vec<Message>) -> usize {
             .iter()
             .map(|(id, name)| Block::ToolResult { call_id: id.clone(), content: vec![Block::text(unknown_tool_result_text(name))], is_error: true })
             .collect();
-        if let Some(&first) = result_indices.first() {
-            messages[first].content.extend(synthetic);
+        if next_is_result_msg {
+            messages[i + 1].content.extend(synthetic);
         } else {
             messages.insert(i + 1, Message::user_blocks(synthetic));
         }

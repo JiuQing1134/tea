@@ -46,7 +46,7 @@ use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use tea_protocol::{PreImage, ToolCall, ToolResult, ToolSpec};
 
 const MAX_TOTAL_PREVIEW_CHARS: usize = 6000;
@@ -398,6 +398,22 @@ fn rollback(applied: &[Applied]) {
     }
 }
 
+/// Lexically collapsed key for duplicate-target detection so `a.txt` and
+/// `x/../a.txt` (or `./a.txt`) are recognised as the same file.
+fn patch_path_key(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(String, Vec<String>, Vec<PreImage>), String> {
     let store = ArtifactStore::new(&ctx.artifact_dir);
     let mut actions: Vec<Action> = Vec::new();
@@ -419,16 +435,16 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
             FileOp::Update { path, move_to, .. } => (path, move_to.as_deref()),
         };
         let pb = ctx.resolve(path);
-        if !seen.insert(pb.clone()) {
+        if !seen.insert(patch_path_key(&pb)) {
             return Err(format!("apply_patch: `{path}` is touched more than once in the patch"));
         }
         touched.push(pb.clone());
         if let Some(m) = move_to {
             let dest = ctx.resolve(m);
-            if dest == pb {
+            if patch_path_key(&dest) == patch_path_key(&pb) {
                 return Err(format!("apply_patch: Move to `{m}` is the same as the source path"));
             }
-            if !seen.insert(dest.clone()) {
+            if !seen.insert(patch_path_key(&dest)) {
                 return Err(format!("apply_patch: `{m}` is touched more than once in the patch"));
             }
             touched.push(dest);
@@ -952,5 +968,41 @@ mod tests {
         // LF behavior is unchanged (added lines LF).
         let out = apply_hunks("a\nb\n", &[Hunk { anchor: None, lines: vec![PatchLine::Context("a".into()), PatchLine::Add("a2".into())] }]).unwrap();
         assert_eq!(out, "a\na2\nb\n");
+    }
+
+    /// INV-B-01 (apply_patch alias): `a.txt` and `./a.txt` / `x/../a.txt` are
+    /// the same file; the duplicate-target guard and the traversal guard must
+    /// reject the patch before anything is written.
+    #[tokio::test]
+    async fn regression_inv_b01_patch_alias_duplicates_and_traversal_rejected() {
+        let (ctx, dir) = ws("inv_b01_alias");
+        // Same file via `./`: without lexical dedup both Add actions write the
+        // same path twice and the second silently overwrites the first.
+        let p = "*** Begin Patch\n*** Add File: generated.txt\n+one\n*** Add File: ./generated.txt\n+two\n*** End Patch";
+        let r = ApplyPatchTool.execute(&patch_call("c1", p), &ctx).await;
+        assert!(r.status.is_error(), "duplicate alias target must be rejected: {}", r.preview);
+        assert!(!dir.join("generated.txt").exists(), "nothing may be written for a rejected patch");
+
+        // Existing file + `..` alias of it: must be rejected and left untouched.
+        std::fs::write(dir.join("a.txt"), "original\n").unwrap();
+        let p = "*** Begin Patch\n*** Add File: a.txt\n+one\n*** Add File: x/../a.txt\n+two\n*** End Patch";
+        let r = ApplyPatchTool.execute(&patch_call("c2", p), &ctx).await;
+        assert!(r.status.is_error(), "{}", r.preview);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "original\n");
+        assert!(!dir.join("x").exists(), "no directory may be created for a rejected patch");
+
+        // Traversal behind a missing component: rejected, nothing written outside.
+        // `dir` is `<temp>/tea_patch_test_inv_b01_alias_<pid>`, so
+        // `missing/../../<name>` escapes to `<temp>/<name>` (outside the workspace).
+        let outside = std::env::temp_dir().join(format!("tea_patch_inv_b01_outside_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let p = "*** Begin Patch\n*** Add File: missing/../../tea_patch_inv_b01_outside.txt\n+boom\n*** End Patch";
+        let r = ApplyPatchTool.execute(&patch_call("c3", p), &ctx).await;
+        assert!(r.status.is_error(), "{}", r.preview);
+        assert!(r.preview.contains("traversal") || r.preview.contains("escapes") || r.preview.contains("more than once"), "{}", r.preview);
+        assert!(!outside.exists(), "traversal target outside the workspace was created: {}", outside.display());
+        assert!(!dir.join("missing").exists(), "no intermediate directory may be created for a rejected patch");
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

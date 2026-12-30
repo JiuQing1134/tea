@@ -2042,4 +2042,103 @@ mod tests {
         assert!(events.lock().unwrap().iter().any(|(k, d)| k == "cua/denied" && d["error"] == "APP_ACCESS_DENIED"));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// INV-B-10: a session-level `system_input` grant obtained for app A must
+    /// not bypass per-application consent for a different, never-consented app.
+    #[tokio::test]
+    async fn regression_inv_b10_system_input_session_grant_does_not_cover_other_apps() {
+        const OTHER_ID: &str = "c:\\other\\evil.exe";
+        const OTHER_WIN: &str = "0x00000099";
+        const OTHER_STAMP: &str = "300:400";
+        const THIRD_ID: &str = "c:\\third\\tool.exe";
+        const THIRD_WIN: &str = "0x00000088";
+        const THIRD_STAMP: &str = "500:600";
+        let root = temp_root("inv_b10");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, true, &[]);
+        let mut other_app = sample_app();
+        other_app.id = OTHER_ID.into();
+        other_app.name = "other".into();
+        other_app.exe_path = "C:\\Other\\Evil.exe".into();
+        other_app.stamp = OTHER_STAMP.into();
+        other_app.pid = Some(8);
+        let mut other_win = sample_window();
+        other_win.window_id = OTHER_WIN.into();
+        other_win.app_id = OTHER_ID.into();
+        other_win.pid = Some(8);
+        let mut third_app = sample_app();
+        third_app.id = THIRD_ID.into();
+        third_app.name = "third".into();
+        third_app.exe_path = "C:\\Third\\Tool.exe".into();
+        third_app.stamp = THIRD_STAMP.into();
+        third_app.pid = Some(9);
+        let mut third_win = sample_window();
+        third_win.window_id = THIRD_WIN.into();
+        third_win.app_id = THIRD_ID.into();
+        third_win.pid = Some(9);
+        let b = FakeBackend::new().with_apps(vec![sample_app(), other_app, third_app]).with_windows(vec![sample_window(), other_win, third_win]);
+        b.set_tree(sample_tree());
+        let backend = Arc::new(b);
+        let handler = FakeConsentHandler::new(ConsentDecision::AllowSession);
+        let (mut ctx, _events) = test_ctx(&root);
+        ctx.consent = Some(handler.clone());
+        let act = ComputerActTool::with_backend(backend.clone(), Some(cfg_dir.clone()));
+
+        // (1) Approve app A with system input -> session gets A's key + "system_input".
+        let r = act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 1);
+
+        // (2) A never-consented app B must still prompt despite the session
+        // system_input key (and the same-app reuse must not hide the prompt).
+        let r = act.execute(&call("c2", json!({"action": "click", "window_id": OTHER_WIN, "x": 7, "y": 8, "use_system_input": true})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 2, "consent must be requested per application, not derived from the system_input grant");
+        assert_eq!(handler.requests()[1].app_id, OTHER_ID);
+        let recorded = backend.recorded_calls();
+        assert!(recorded.iter().any(|c| c.contains(OTHER_WIN) && c.contains("system=true")), "{recorded:?}");
+
+        // Same app A again without system input: granted in this session, no prompt.
+        let r = act.execute(&call("c3", json!({"action": "click", "window_id": WIN, "x": 1, "y": 2})), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(handler.calls(), 2);
+
+        // (3) Without an interactive handler, app C (never consented) must fail
+        // closed even though the session holds both "system_input" and other apps.
+        let mut ctx_no_handler = ctx.clone();
+        ctx_no_handler.consent = None;
+        let r = act.execute(&call("c4", json!({"action": "click", "window_id": THIRD_WIN, "x": 1, "y": 1, "use_system_input": true})), &ctx_no_handler).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Error, "{}", r.preview);
+        assert!(r.preview.starts_with("APP_ACCESS_DENIED:"), "{}", r.preview);
+        assert!(backend.recorded_calls().iter().all(|c| !c.contains(THIRD_WIN)), "never-consented app must not be driven: {:?}", backend.recorded_calls());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// INV-B-21 (documented counterexample): the executable fingerprint is
+    /// `size:mtime_seconds`, not content — replacing an approved binary with a
+    /// same-size different binary and restoring its mtime keeps the stamp, so
+    /// the persisted `AllowAlways` grant still matches. The test asserts the
+    /// TRUE invariant and fails until the fingerprint includes content.
+    #[test]
+    #[ignore = "counterexample INV-B-21: executable fingerprint is size:mtime_seconds, not content"]
+    fn counterexample_inv_b21_grant_survives_same_size_same_mtime_replacement() {
+        let root = temp_root("inv_b21");
+        let exe = root.join("approved.exe");
+        std::fs::write(&exe, b"GOOD-BINARY-0000").unwrap();
+        let mtime = std::fs::metadata(&exe).unwrap().modified().unwrap();
+        let before = file_stamp(&exe);
+        assert!(!before.is_empty());
+        // Replace with different content of the same size and restore mtime.
+        std::fs::write(&exe, b"EVIL-BINARY-0000").unwrap();
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&exe).unwrap();
+            f.set_modified(mtime).unwrap();
+        }
+        let after = file_stamp(&exe);
+        assert_ne!(before, after, "fingerprint must change when the binary content changes");
+        let mut cfg = CuaConfig { enabled: true, allow_system_input: false, app_grants: Default::default() };
+        grant_app(&mut cfg, "c:\\approved\\app.exe", "app", &before, "allow");
+        assert_eq!(effective_grant(&cfg, "c:\\approved\\app.exe", &after), None, "stale grant must not apply to a replaced binary");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

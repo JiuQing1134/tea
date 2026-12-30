@@ -14,6 +14,11 @@ use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
 use tea_protocol::{FinishReason, Message, Usage};
 use tokio_util::sync::CancellationToken;
 
+/// Wall-clock bound for one verifier model call (request establishment plus
+/// the full streamed verdict). The kernel also races the call against the
+/// turn's cancellation token; a timeout fails closed as a rejection.
+pub const VERIFIER_TIMEOUT_SECS: u64 = 120;
+
 pub const VERIFIER_SYSTEM_PROMPT: &str = "You are an independent verifier. You did not write the code and you must not trust the author's claims. \
 Given the task, the final answer, and the harness verify evidence, decide whether the task is actually complete. \
 Reject if: the answer claims something the evidence does not prove, verification is missing or failed, required files/behavior are unverified, or the answer is vague. \

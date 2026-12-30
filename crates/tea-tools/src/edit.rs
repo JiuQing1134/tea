@@ -86,15 +86,22 @@ impl Tool for EditTool {
         // numbers are identical to the raw file (CRLF->LF keeps every '\n').
         let positions: Vec<usize> = if replace_all { norm.match_indices(&old_norm).map(|(i, _)| i).collect() } else { vec![norm.find(&old_norm).unwrap_or(0)] };
         // read-before-edit v2: fingerprint + full/partial range + writer claim.
-        let pos = positions[0];
-        let start_line = norm[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
-        let end_line = start_line + old_norm.lines().count().max(1) - 1;
+        // Every occurrence modified by `replace_all` must lie inside a read
+        // range — checking only the first match lets an edit reach unread lines.
+        let span_lines = old_norm.lines().count().max(1);
+        let line_ranges: Vec<(usize, usize)> = positions
+            .iter()
+            .map(|&pos| {
+                let start_line = norm[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+                (start_line, start_line + span_lines - 1)
+            })
+            .collect();
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,
                 Err(_) => return ToolResult::error(&call.id, "internal ledger error"),
             };
-            let decision = ledger.decide_edit(&path, &current_fp, start_line, end_line, &call.id);
+            let decision = ledger.decide_edit_ranges(&path, &current_fp, &line_ranges, &call.id);
             if !decision.is_ok() {
                 return ToolResult::error(&call.id, decision.message(&path_str, "edit"));
             }
@@ -492,6 +499,143 @@ mod tests {
         let r = EditTool.execute(&call, &ctx).await;
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "L1\nL2\nl3\n");
+    }
+
+    /// INV-B-11: with `replace_all`, EVERY modified line range must lie inside
+    /// the recorded partial-read range; matching only the first occurrence let
+    /// an edit rewrite unread lines.
+    #[tokio::test]
+    async fn regression_inv_b11_replace_all_requires_all_matches_to_be_read() {
+        let (ctx, path) = setup("inv_b11", "head\nneedle\nmiddle\nmiddle2\nneedle\ntail\n");
+        let read = ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "file.txt", "offset": 1, "limit": 2}) };
+        crate::read::ReadTool.execute(&read, &ctx).await;
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "edit".into(),
+            arguments: json!({"path": "file.txt", "old_string": "needle", "new_string": "X", "replace_all": true}),
+        };
+        let r = EditTool.execute(&call, &ctx).await;
+        assert!(r.status.is_error(), "second match on line 5 was never read: {}", r.preview);
+        assert!(r.preview.contains("read-before-edit"), "{}", r.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "head\nneedle\nmiddle\nmiddle2\nneedle\ntail\n");
+
+        // Once the unread region is read too, replace_all succeeds.
+        let read2 = ToolCall { id: "r2".into(), name: "read".into(), arguments: json!({"path": "file.txt", "offset": 3, "limit": 4}) };
+        crate::read::ReadTool.execute(&read2, &ctx).await;
+        let r = EditTool.execute(&call, &ctx).await;
+        assert!(!r.status.is_error(), "{}", r.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "head\nX\nmiddle\nmiddle2\nX\ntail\n");
+    }
+
+    /// INV-B-28: `splice_replacements` over the LF-normalized view must
+    /// produce exactly `raw[..start] + apply_eol(new) + raw[end..]` for every
+    /// occurrence, keep all bytes outside matches untouched, and its
+    /// normalized view must equal `norm.replace(old, new)`.
+    mod inv_b28_props {
+        use super::super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        fn chars_strategy() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('\r'), Just('中'), Just('😀'), Just('\t')],
+                0..30,
+            )
+            .prop_map(|v| v.into_iter().collect())
+        }
+
+        fn lf_strategy() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![Just('a'), Just('b'), Just(' '), Just('\n'), Just('中'), Just('😀'), Just('\t')],
+                0..10,
+            )
+            .prop_map(|v| v.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b28_splice_preserves_bytes_and_matches_normalized_replace(
+                raw in chars_strategy(),
+                start_frac in 0usize..100,
+                len_frac in 1usize..30,
+                replacement in lf_strategy(),
+            ) {
+                let (norm, map) = normalize_for_match(&raw);
+                let total_chars = norm.chars().count();
+                prop_assume!(total_chars > 0);
+                let start_char = start_frac % total_chars;
+                let old_chars = (len_frac % (total_chars - start_char).max(1)).max(1).min(total_chars - start_char);
+                let byte_start = norm.char_indices().nth(start_char).map(|(b, _)| b).unwrap_or(norm.len());
+                let byte_end = norm.char_indices().nth(start_char + old_chars).map(|(b, _)| b).unwrap_or(norm.len());
+                prop_assume!(byte_start < byte_end);
+                let old = &norm[byte_start..byte_end];
+                let positions: Vec<usize> = norm.match_indices(old).map(|(i, _)| i).collect();
+                prop_assume!(!positions.is_empty());
+                let file_eol = detect_eol(&raw);
+                let out = splice_replacements(&raw, &map, &positions, old.len(), &replacement, file_eol);
+
+                // 1. Independent byte-exact reconstruction from the match ranges.
+                let mut expected = String::new();
+                let mut cursor = 0usize;
+                for &pos in &positions {
+                    let raw_start = map[pos];
+                    let raw_end = map[pos + old.len()];
+                    prop_assert!(raw_start >= cursor && raw_end >= raw_start && raw_end <= raw.len());
+                    prop_assert!(raw.is_char_boundary(raw_start) && raw.is_char_boundary(raw_end));
+                    expected.push_str(&raw[cursor..raw_start]);
+                    let eol = replacement_eol(&raw[raw_start..raw_end], file_eol);
+                    expected.push_str(&apply_eol(&replacement, eol));
+                    cursor = raw_end;
+                }
+                expected.push_str(&raw[cursor..]);
+                prop_assert_eq!(&out, &expected);
+
+                // 2. On the normalized view the splice is a plain replace_all.
+                //    Exception: a lone `\r` immediately before an inserted `\n`
+                //    forms a new CRLF that normalize_newlines then collapses.
+                let no_lone_cr = raw.char_indices().all(|(i, c)| c != '\r' || raw[i + 1..].starts_with('\n'));
+                if no_lone_cr {
+                    let expected_norm = norm.replace(old, &replacement);
+                    prop_assert_eq!(normalize_newlines(&out), expected_norm);
+                }
+
+                // 3. Prefix before the first match and suffix after the last
+                // match are byte-identical to the original raw bytes.
+                let first = map[positions[0]];
+                let last = map[positions[positions.len() - 1] + old.len()];
+                prop_assert_eq!(&out[..first], &raw[..first]);
+                prop_assert!(out.ends_with(&raw[last..]));
+
+                // 4. `old`→`old` with identical text is the identity on
+                //    uniform-EOL files. (Documented caveat: a match spanning
+                //    mixed EOLs is re-encoded in the EOL of its first newline.)
+                let crlf_count = raw.matches("\r\n").count();
+                let bare_lf = raw.replace("\r\n", "").matches('\n').count();
+                if crlf_count == 0 || bare_lf == 0 {
+                    let ident = splice_replacements(&raw, &map, &positions, old.len(), old, file_eol);
+                    prop_assert_eq!(&ident, &raw);
+                }
+
+            }
+
+            #[test]
+            fn prop_inv_b28_normalize_for_match_map_is_bounded_monotone(raw in chars_strategy()) {
+                let (norm, map) = normalize_for_match(&raw);
+                prop_assert_eq!(map.len(), norm.len() + 1);
+                prop_assert_eq!(*map.last().unwrap(), raw.len());
+                prop_assert!(map.windows(2).all(|w| w[0] <= w[1]));
+                for &m in &map {
+                    prop_assert!(m <= raw.len());
+                    prop_assert!(raw.is_char_boundary(m));
+                }
+                prop_assert_eq!(normalize_newlines(&raw), norm);
+            }
+        }
     }
 }
 

@@ -16,6 +16,9 @@
 //!   `DELETE /mcp` (session teardown). `trigger_list_changed` notifies the GET
 //!   stream; `drop_session` invalidates the session so the next request gets
 //!   HTTP 404 (client re-initializes).
+//! - `--counter-file <path>`: stdio only; additionally exposes `bump_and_sleep`
+//!   which appends one line to `<path>` (an observable side effect) before
+//!   sleeping, used to test at-most-once `tools/call` execution on retry.
 //! - `--oauth` (with `--http`): require `Authorization: Bearer <token>` on
 //!   `/mcp` (401 + `WWW-Authenticate: Bearer resource_metadata="..."`),
 //!   serve `/.well-known/oauth-protected-resource`,
@@ -83,7 +86,7 @@ fn stdio_send(v: &Value) {
     let _ = out.flush();
 }
 
-fn stdio_main(env_tool: bool) {
+fn stdio_main(env_tool: bool, counter_file: Option<std::path::PathBuf>) {
     let stdin = std::io::stdin();
     let mut ping_answered = false;
     let mut sent_ping = false;
@@ -133,6 +136,9 @@ fn stdio_main(env_tool: bool) {
                     if env_tool {
                         tools.extend(env_tools());
                     }
+                    if counter_file.is_some() {
+                        tools.push(json!({"name": "bump_and_sleep", "description": "Appends a line to the counter file, then sleeps", "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer"}}}}));
+                    }
                     stdio_send(&json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools, "nextCursor": "page2"}}));
                 }
             }
@@ -179,6 +185,17 @@ fn stdio_main(env_tool: bool) {
                     "get_cwd" => {
                         let text = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|e| format!("(error: {e})"));
                         stdio_send(&json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}]}}));
+                    }
+                    "bump_and_sleep" => {
+                        if let Some(path) = &counter_file {
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                let _ = writeln!(f, "call");
+                                let _ = f.flush();
+                            }
+                        }
+                        let ms = args.get("ms").and_then(|m| m.as_u64()).unwrap_or(5000);
+                        std::thread::sleep(Duration::from_millis(ms));
+                        stdio_send(&json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "bumped"}]}}));
                     }
                     "die" => {
                         std::process::exit(1);
@@ -795,6 +812,7 @@ fn main() {
         rt.block_on(http_main(addr, oauth, ttl));
     } else {
         let env_tool = args.iter().any(|a| a == "--env-tool");
-        stdio_main(env_tool);
+        let counter_file = args.iter().position(|a| a == "--counter-file").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+        stdio_main(env_tool, counter_file);
     }
 }

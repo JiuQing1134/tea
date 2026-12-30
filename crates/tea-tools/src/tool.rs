@@ -144,7 +144,13 @@ impl ToolCtx {
                             return Err(format!("refusing to write through symlink: {}", cur.display()));
                         }
                         Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        // A missing prefix must NOT stop the scan: a later
+                        // `..` component (e.g. `x/../../outside.txt` with `x`
+                        // absent) would otherwise be skipped and created by
+                        // `create_dir_all`, turning an outside write into an
+                        // "inside" one on Unix. Keep walking lexically so any
+                        // traversal component is still rejected below.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {
                             return Err(format!("cannot verify write path {}: {e}", cur.display()));
                         }
@@ -296,6 +302,13 @@ impl FileLedger {
     }
 
     pub fn decide_edit(&self, path: &PathBuf, current: &FileFingerprint, start_line: usize, end_line: usize, writer: &str) -> LedgerDecision {
+        self.decide_edit_ranges(path, current, &[(start_line, end_line)], writer)
+    }
+
+    /// Like [`decide_edit`](Self::decide_edit) but requires EVERY modified
+    /// line range (e.g. all `replace_all` occurrences) to lie inside a
+    /// recorded read range.
+    pub fn decide_edit_ranges(&self, path: &PathBuf, current: &FileFingerprint, ranges: &[(usize, usize)], writer: &str) -> LedgerDecision {
         if let Some(owner) = self.claims.get(path) {
             if owner != writer {
                 return LedgerDecision::SiblingWrote;
@@ -310,7 +323,7 @@ impl FileLedger {
         if rec.full {
             return LedgerDecision::Ok;
         }
-        if rec.ranges.iter().any(|(a, b)| *a <= start_line && end_line <= *b) {
+        if ranges.iter().all(|(start_line, end_line)| rec.ranges.iter().any(|(a, b)| a <= start_line && end_line <= b)) {
             LedgerDecision::Ok
         } else {
             LedgerDecision::Partial
@@ -454,6 +467,26 @@ mod tests {
         assert!(free.reject_unsafe_write_path(&outside_file).is_ok());
         assert!(free.reject_unsafe_write_path(&traversal).is_ok());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// INV-B-01 (tool half): the traversal scan must not stop at the first
+    /// non-existent component, otherwise `missing/../../outside.txt` slips past
+    /// and `create_dir_all` later materialises the prefix.
+    #[test]
+    fn regression_inv_b01_reject_unsafe_write_path_checks_traversal_after_missing_component() {
+        let base = std::env::temp_dir().join(format!("tea_toolctx_inv_b01_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = ToolCtx::new(&ws, ws.join("artifacts"));
+        let escaping = ws.join("missing").join("..").join("..").join("outside.txt");
+        let err = ctx.reject_unsafe_write_path(&escaping).unwrap_err();
+        assert!(err.contains("traversal"), "{err}");
+        let lexically_inside = ws.join("missing").join("..").join("inside.txt");
+        assert!(ctx.reject_unsafe_write_path(&lexically_inside).is_err(), "any `..` component is refused, even behind a missing directory");
+        // Plain non-existent paths are still allowed (they are created on write).
+        let fresh = ws.join("newdir").join("sub").join("file.txt");
+        assert!(ctx.reject_unsafe_write_path(&fresh).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

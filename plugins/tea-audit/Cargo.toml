@@ -23,3 +23,6 @@ fs2 = "0.4"
 # Standalone crate: compiled & installed on demand when the user installs this
 # plugin (Tea's workspace does not compile it).
 [workspace]
+
+[dev-dependencies]
+proptest = "1.12"

@@ -102,12 +102,21 @@ pub fn walk_files(root: &Path, max_files: usize) -> (Vec<PathBuf>, bool) {
         entries.sort();
         for p in entries {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if p.is_dir() {
+            // Never follow symlinks (or Windows junctions): a workspace can
+            // contain `docs -> /home/user/.ssh` or `loop -> .`, which would
+            // otherwise leak files outside the workspace or loop forever.
+            // `symlink_metadata` does not follow the final component.
+            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 if WALK_SKIP_DIRS.contains(&name) {
                     continue;
                 }
                 stack.push(p);
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 if out.len() >= max_files {
                     truncated = true;
                     break;
@@ -749,6 +758,50 @@ mod tests {
         }
         let elapsed = t.elapsed();
         assert!(elapsed.as_secs_f64() < 5.0, "pathological pattern took {elapsed:?} for 100 calls");
+    }
+
+
+    /// INV-B-06: glob/grep must not follow symlinks out of the workspace (or
+    /// loop on a symlink cycle). Skipped when the host refuses symlink creation
+    /// (e.g. unprivileged Windows).
+    #[tokio::test]
+    async fn regression_inv_b06_walk_and_grep_do_not_follow_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "tea_glob_symlink_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("inside.txt"), "needle-inside\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "needle-outside\n").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outside.as_path(), ws.join("outdir")).is_ok()
+            && std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("link.txt")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(outside.as_path(), ws.join("outdir")).is_ok()
+            && std::os::windows::fs::symlink_file(outside.join("secret.txt"), ws.join("link.txt")).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        // Self-referential loop: must not hang the walk either.
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(ws.as_path(), ws.join("loop"));
+        let ctx = ToolCtx::new(&ws, ws.join("artifacts"));
+        let g = GlobTool.execute(&ToolCall { id: "g".into(), name: "glob".into(), arguments: json!({"pattern": "**/*"}) }, &ctx).await;
+        assert!(!g.status.is_error(), "{}", g.preview);
+        assert!(g.preview.contains("inside.txt"), "{}", g.preview);
+        assert!(!g.preview.contains("secret.txt"), "glob followed a symlink outside the workspace: {}", g.preview);
+        let gr = crate::grep::GrepTool.execute(&ToolCall { id: "r".into(), name: "grep".into(), arguments: json!({"query": "needle"}) }, &ctx).await;
+        assert!(!gr.status.is_error(), "{}", gr.preview);
+        assert!(gr.preview.contains("needle-inside"), "{}", gr.preview);
+        assert!(!gr.preview.contains("needle-outside"), "grep read a file through a symlink outside the workspace: {}", gr.preview);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

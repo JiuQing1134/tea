@@ -370,7 +370,20 @@ fn redact_pem_cow(input: &str) -> Cow<'_, str> {
         let begin = scan + rel;
         let after_begin = &input[begin..];
         let Some(line_end_rel) = after_begin.find('\n') else {
-            // Old pass copies the remainder verbatim and stops.
+            // No newline anywhere after the BEGIN marker. A single-line
+            // `-----BEGIN ... PRIVATE KEY----- <body>` blob still carries a
+            // private key: redact everything after the header instead of
+            // copying it verbatim.
+            if let Some(close_rel) = after_begin[5..].find("-----").map(|i| i + 5) {
+                let header = &after_begin[..close_rel + 5];
+                if header.contains("PRIVATE KEY") {
+                    let mut o = out.unwrap_or_else(|| String::with_capacity(input.len()));
+                    o.push_str(&input[rest_start..begin]);
+                    o.push_str(header);
+                    o.push_str(REDACTED);
+                    return Cow::Owned(o);
+                }
+            }
             break;
         };
         let header = &after_begin[..line_end_rel];
@@ -1284,6 +1297,15 @@ mod reference {
         while let Some(begin) = rest.find("-----BEGIN ") {
             let after_begin = &rest[begin..];
             let Some(line_end_rel) = after_begin.find('\n') else {
+                if let Some(close_rel) = after_begin[5..].find("-----").map(|i| i + 5) {
+                    let header = &after_begin[..close_rel + 5];
+                    if header.contains("PRIVATE KEY") {
+                        out.push_str(&rest[..begin]);
+                        out.push_str(header);
+                        out.push_str(REDACTED);
+                        return out;
+                    }
+                }
                 out.push_str(rest);
                 return out;
             };
@@ -1601,6 +1623,18 @@ mod tests {
         assert!(out.contains("key openai") && out.contains(" end;"), "{out}");
         // Short/non-secret words are untouched.
         assert_eq!(redact_secrets("task-management and disk-usage"), "task-management and disk-usage");
+    }
+
+    #[test]
+    fn redacts_single_line_pem_blob_without_newline() {
+        let blob = "-----BEGIN PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let out = redact_secrets(&format!("leaked: {blob}"));
+        assert!(out.contains("-----BEGIN PRIVATE KEY-----"), "{out}");
+        assert!(out.contains(REDACTED), "{out}");
+        assert!(!out.contains("MIIEvQIBADAN"), "single-line PEM body must not survive redaction: {out}");
+        // A non-private certificate line without a newline is left as-is.
+        let cert = "-----BEGIN CERTIFICATE----- MIIB";
+        assert_eq!(redact_secrets(cert), cert);
     }
 
     #[test]

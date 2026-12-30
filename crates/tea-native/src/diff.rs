@@ -756,6 +756,49 @@ mod tests {
         assert_eq!(side_stats(&[removed(1, "a"), removed(2, "b")]), (0, 2));
         assert_eq!(side_stats(&[changed(1, "a", 1, "b")]), (1, 1));
     }
+
+    /// INV-B-45 (truncation): `truncate_diff_text` never cuts inside a UTF-8
+    /// character, always returns a prefix no longer than `max_bytes`, and when
+    /// a newline exists at/before the char boundary cuts at the last newline.
+    mod inv_b45_truncate_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b45_truncate_diff_text_is_char_and_line_safe(
+                text in prop::collection::vec(
+                    prop_oneof![Just('a'), Just('\n'), Just('中'), Just('😀'), Just(' ')],
+                    0..120,
+                ).prop_map(|v| v.into_iter().collect::<String>()),
+                max in 0usize..200,
+            ) {
+                let orig = text.clone();
+                let mut out = text;
+                let truncated = truncate_diff_text(&mut out, max);
+                prop_assert_eq!(truncated, orig.len() > max);
+                prop_assert!(out.len() <= max, "out.len()={} max={}", out.len(), max);
+                prop_assert!(orig.starts_with(&out), "must be a prefix of the input");
+                prop_assert!(orig.is_char_boundary(out.len()));
+                if truncated {
+                    let mut boundary = max;
+                    while boundary > 0 && !orig.is_char_boundary(boundary) {
+                        boundary -= 1;
+                    }
+                    match orig[..boundary].rfind('\n') {
+                        Some(nl) => prop_assert_eq!(out.len(), nl),
+                        None => prop_assert_eq!(out.len(), boundary),
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -581,12 +581,28 @@ fn cstr_field(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).trim().to_string()
 }
 
+/// Maximum decompressed bytes accepted from a source tarball, and maximum
+/// regular-file entries extracted. Bounds memory/Disk against gzip bombs (the
+/// compressed download itself is capped at 300 MiB in `download_github_tarball`).
+const MAX_TAR_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TAR_FILES: usize = 50_000;
+
 /// Extract a gzip-compressed tar archive into `dest`, stripping the leading
 /// `<repo>-<branch>/` directory. Unsafe paths (`..`, absolute) are skipped.
 fn extract_tar_gz(gz: &[u8], dest: &Path) -> Result<usize, String> {
+    extract_tar_gz_with_limits(gz, dest, MAX_TAR_DECOMPRESSED_BYTES, MAX_TAR_FILES)
+}
+
+fn extract_tar_gz_with_limits(gz: &[u8], dest: &Path, max_bytes: u64, max_files: usize) -> Result<usize, String> {
     use std::io::Read;
+    // Stream the decompressed tar through a hard byte cap: a small compressed
+    // payload can otherwise inflate without bound (gzip bomb).
     let mut data = Vec::new();
-    flate2::read::GzDecoder::new(gz).read_to_end(&mut data).map_err(|e| format!("gzip: {e}"))?;
+    let decoder = flate2::read::GzDecoder::new(gz);
+    decoder.take(max_bytes.saturating_add(1)).read_to_end(&mut data).map_err(|e| format!("gzip: {e}"))?;
+    if data.len() as u64 > max_bytes {
+        return Err(format!("archive expands beyond the {max_bytes}-byte decompression limit"));
+    }
     std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
     let mut off = 0usize;
     let mut files = 0usize;
@@ -619,6 +635,9 @@ fn extract_tar_gz(gz: &[u8], dest: &Path) -> Result<usize, String> {
                 if typeflag == '5' {
                     std::fs::create_dir_all(&target).map_err(|e| format!("mkdir {}: {e}", target.display()))?;
                 } else if typeflag == '0' || typeflag == '\0' {
+                    if files >= max_files {
+                        return Err(format!("archive contains more than {max_files} files"));
+                    }
                     if let Some(parent) = target.parent() {
                         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
                     }
@@ -2153,6 +2172,22 @@ fn download_remote_skill_files(
     .map_err(|_| "remote download thread panicked".to_string())?
 }
 
+/// True when a downloaded repository-relative path is safe to join under a
+/// staging directory on every platform. Git repositories on Linux can contain
+/// file names with backslashes (`a\..\..\evil.txt`) or drive/UNC prefixes
+/// (`D:/evil.txt`); on Windows those are traversal or absolute paths. Reject
+/// anything that is not a plain relative path of `Normal` components.
+fn safe_download_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.contains(':') || rel.starts_with('/') {
+        return false;
+    }
+    if rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return false;
+    }
+    let p = Path::new(rel);
+    !p.is_absolute() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// Download only the selected skill's files and install them into
 /// `<config_dir>/skills/<name>/`.
 fn install_remote_skill_with(config_dir: &Path, skill: &SourceSkill, remote_url: &str, name: &str, endpoints: &GitHubEndpoints) -> Result<PathBuf, String> {
@@ -2163,6 +2198,9 @@ fn install_remote_skill_with(config_dir: &Path, skill: &SourceSkill, remote_url:
     let staging = skills_root.join(tmp_dir_name("tmp-skill"));
     let write_res: Result<(), String> = (|| {
         for f in &files {
+            if !safe_download_rel_path(&f.rel) {
+                return Err(format!("remote skill contains an unsafe path: {}", f.rel));
+            }
             let target = staging.join(&f.rel);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -5429,6 +5467,193 @@ mod tests {
         assert!(list_sources(&cfg2).is_empty());
         assert!(!registry_path(&cfg2).exists(), "corrupt legacy registry is not copied");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// INV-B-09: downloaded repository-relative paths must be plain relative
+    /// paths of `Normal` components on every platform; Windows-meaningful
+    /// separators/prefixes in Linux git filenames (`a\..\..\x`, `D:/x`) are
+    /// rejected before joining under the staging directory.
+    #[test]
+    fn regression_inv_b09_safe_download_rel_path_rejects_cross_platform_escapes() {
+        for good in ["SKILL.md", "scripts/run.py", "references/my notes.md", "a/b/c.txt", ".hidden/ok.md"] {
+            assert!(safe_download_rel_path(good), "{good:?} must be accepted");
+        }
+        for bad in [
+            "",
+            "/abs.txt",
+            "\\abs.txt",
+            "../escape.txt",
+            "a/../../escape.txt",
+            "a/./b.txt",
+            "a\\..\\..\\evil.txt",
+            "..\\..\\evil.txt",
+            "D:/evil.txt",
+            "c:\\evil.txt",
+            "\\\\server\\share\\evil.txt",
+            "a:b.txt",
+        ] {
+            assert!(!safe_download_rel_path(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    /// INV-B-09 end-to-end: a repository whose skill contains a backslash
+    /// traversal or drive-prefixed file name is rejected at install time and
+    /// nothing is written outside the staging directory.
+    #[test]
+    fn regression_inv_b09_remote_skill_install_rejects_unsafe_paths() {
+        let _env_guard = REMOTE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = MockHttp::start();
+        let evil_rel = "a\\..\\..\\payload.txt";
+        let drive_rel = "D:/payload2.txt";
+        let files: Vec<(&'static str, &'static str)> = vec![
+            ("skills/evil/SKILL.md", "---\nname: evil\ndescription: evil\n---\n"),
+            ("skills/evil/a\\..\\..\\payload.txt", "pwn"),
+            ("skills/evil/D:/payload2.txt", "pwn"),
+        ];
+        mock_setup_repo(&mock, "acme", "evil", &files);
+        // Register the percent-encoded raw routes for the two evil file names.
+        for rel in [evil_rel, drive_rel] {
+            let route = format!("/acme/evil/main/skills/evil/{}", percent_encode_path(rel));
+            mock.route(&route, "pwn");
+        }
+        let _env = EnvGuard::set(&[("TEA_GITHUB_API_BASE", mock.base.as_str()), ("TEA_GITHUB_RAW_BASE", mock.base.as_str())]);
+        let base = tmp("remote_skill_evil_path");
+        let cfg = base.join("cfg");
+        add_source_scoped(&cfg, "https://github.com/acme/evil", None, "skills").unwrap();
+        let cat = catalog_skills(&cfg);
+        assert!(cat.skills.iter().any(|s| s.name == "evil"), "{cat:?}");
+        let err = install_source_skill(&cfg, "evil").unwrap_err();
+        assert!(err.contains("unsafe path"), "{err}");
+        // Nothing escaped into the skills root or the config dir.
+        let skills_root = cfg.join("skills");
+        assert!(!skills_root.join("payload.txt").exists(), "backslash traversal escaped staging");
+        assert!(!skills_root.join("evil").exists(), "no skill may be installed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// INV-B-15: tar extraction is bounded in decompressed bytes and file
+    /// count (gzip bomb / archive with too many entries is rejected).
+    #[test]
+    fn regression_inv_b15_tar_extraction_is_bounded_in_bytes_and_files() {
+        use std::io::Write;
+        let mut tar = Vec::new();
+        tar.extend(tar_entry("repo-main/big.bin", b'0', &[b'A'; 4096]));
+        tar.extend(vec![0u8; 1024]);
+        let mut gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(gz.len() < 1024, "highly compressible payload stays small: {} bytes", gz.len());
+        let base = tmp("tarball_bound");
+        let err = extract_tar_gz_with_limits(&gz, &base.join("too_big"), 1024, 100).unwrap_err();
+        assert!(err.contains("decompression limit"), "{err}");
+        assert!(!base.join("too_big").join("big.bin").exists(), "no file may be written when the byte cap is hit");
+
+        let mut tar = Vec::new();
+        tar.extend(tar_entry("repo-main/a.txt", b'0', b"a"));
+        tar.extend(tar_entry("repo-main/b.txt", b'0', b"b"));
+        tar.extend(vec![0u8; 1024]);
+        let mut gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap();
+        }
+        let err = extract_tar_gz_with_limits(&gz, &base.join("too_many"), 1_000_000, 1).unwrap_err();
+        assert!(err.contains("more than 1 files"), "{err}");
+        // The production limits accept the small archive.
+        let dest = base.join("ok");
+        assert_eq!(extract_tar_gz(&gz, &dest).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "a");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// INV-B-40: tar extraction never writes outside `dest`: traversal,
+    /// absolute, drive-prefixed entries are skipped and symlink/hardlink/special
+    /// typeflags are never materialised, for arbitrary entry names.
+    mod inv_b40_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prop_cfg() -> ProptestConfig {
+            ProptestConfig { cases: 24, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_files(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(prop_cfg())]
+
+            #[test]
+            fn prop_inv_b40_tar_entries_never_escape_dest(
+                comps in prop::collection::vec(
+                    prop_oneof![Just("a"), Just("b"), Just("sub"), Just(".."), Just("."), Just(""), Just("C:"), Just("/etc")],
+                    1..5,
+                ),
+                typeflag in prop_oneof![Just(b'0'), Just(b'5'), Just(b'2'), Just(b'1')],
+                data in prop::collection::vec(any::<u8>(), 0..16),
+            ) {
+                use std::io::Write;
+                let rel = comps.join("/");
+                let name = format!("repo-main/{rel}");
+                let mut tar = Vec::new();
+                tar.extend(tar_entry(&name, typeflag, &data));
+                tar.extend(vec![0u8; 1024]);
+                let mut gz = Vec::new();
+                {
+                    let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+                    enc.write_all(&tar).unwrap();
+                    enc.finish().unwrap();
+                }
+                let base = tmp("tar_prop_dest");
+                let dest = base.join("dest");
+                let res = extract_tar_gz(&gz, &dest);
+                // Nothing outside `dest` was created inside `base` — on success
+                // and also when extraction fails (e.g. Windows-invalid names
+                // like a mid-path `C:` or reserved device names, which fail
+                // cleanly with an OS error and abort the whole download).
+                let mut base_entries: Vec<String> = std::fs::read_dir(&base).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+                base_entries.sort();
+                prop_assert_eq!(base_entries, vec!["dest".to_string()], "extraction escaped dest");
+                if let Ok(n) = res {
+                    // Expected safe target: strip top component, trim ./ and trailing /,
+                    // keep only Normal-component paths of regular files.
+                    let mut expected: Vec<PathBuf> = Vec::new();
+                    if let Some((_, r)) = name.split_once('/') {
+                        let clean = r.trim_start_matches("./").trim_end_matches('/');
+                        let p = Path::new(clean);
+                        let safe = !clean.is_empty() && !p.is_absolute() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                        if safe && typeflag == b'0' {
+                            expected.push(dest.join(p));
+                        }
+                    }
+                    let mut found = Vec::new();
+                    walk_files(&dest, &mut found);
+                    found.sort();
+                    expected.sort();
+                    prop_assert_eq!(&found, &expected);
+                    prop_assert_eq!(n, expected.len());
+                    // Every extracted file has only Normal components relative to dest.
+                    for f in &found {
+                        let r = f.strip_prefix(&dest).unwrap();
+                        prop_assert!(r.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        }
     }
 }
 

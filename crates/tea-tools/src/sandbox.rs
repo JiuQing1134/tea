@@ -104,26 +104,77 @@ pub fn sandbox_mode_from_env() -> SandboxMode {
     }
 }
 
-/// Sandbox backend compiled into this build.
-pub fn backend() -> SandboxBackend {
+/// Sandbox backend compiled into this build and selected by `mode`. Pure with
+/// respect to `mode` (it only probes host availability), so `TEA_SANDBOX=none`
+/// is reported as `None` instead of claiming bwrap would wrap commands.
+pub fn backend_for_mode(mode: SandboxMode) -> SandboxBackend {
     if cfg!(windows) {
-        if sandbox_mode_from_env() == SandboxMode::Lowbox {
+        if mode == SandboxMode::Lowbox {
             SandboxBackend::WindowsLowbox
         } else {
             SandboxBackend::WindowsJobObject
         }
     } else if cfg!(target_os = "linux") {
-        if find_bwrap().is_some() {
-            SandboxBackend::LinuxBwrap
-        } else if landlock_supported() {
-            SandboxBackend::LinuxLandlock
-        } else {
-            SandboxBackend::None
+        match mode {
+            SandboxMode::None => SandboxBackend::None,
+            SandboxMode::Bwrap => {
+                if find_bwrap().is_some() {
+                    SandboxBackend::LinuxBwrap
+                } else {
+                    SandboxBackend::None
+                }
+            }
+            SandboxMode::Landlock => {
+                if landlock_supported() {
+                    SandboxBackend::LinuxLandlock
+                } else {
+                    SandboxBackend::None
+                }
+            }
+            SandboxMode::Seatbelt | SandboxMode::Lowbox => SandboxBackend::None,
+            SandboxMode::Auto => {
+                if find_bwrap().is_some() {
+                    SandboxBackend::LinuxBwrap
+                } else if landlock_supported() {
+                    SandboxBackend::LinuxLandlock
+                } else {
+                    SandboxBackend::None
+                }
+            }
         }
-    } else if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
-        SandboxBackend::MacOsSeatbelt
+    } else if cfg!(target_os = "macos") {
+        match mode {
+            SandboxMode::None | SandboxMode::Bwrap | SandboxMode::Landlock | SandboxMode::Lowbox => SandboxBackend::None,
+            SandboxMode::Auto | SandboxMode::Seatbelt => {
+                if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+                    SandboxBackend::MacOsSeatbelt
+                } else {
+                    SandboxBackend::None
+                }
+            }
+        }
     } else {
+        let _ = mode;
         SandboxBackend::None
+    }
+}
+
+/// Sandbox backend compiled into this build for the current `TEA_SANDBOX`.
+pub fn backend() -> SandboxBackend {
+    backend_for_mode(sandbox_mode_from_env())
+}
+
+/// Whether an explicitly requested [`SandboxMode`] can actually be enforced on
+/// this host. `Auto` and `None` are always honoured (best-effort/direct).
+/// Shell execution fails closed when an explicit mode is unavailable rather
+/// than degrading silently to "no sandbox".
+pub fn mode_supported(mode: SandboxMode) -> bool {
+    match mode {
+        SandboxMode::Auto | SandboxMode::None => true,
+        SandboxMode::Lowbox => cfg!(windows),
+        SandboxMode::Bwrap => cfg!(target_os = "linux") && find_bwrap().is_some(),
+        SandboxMode::Landlock => cfg!(target_os = "linux") && landlock_supported(),
+        SandboxMode::Seatbelt => cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").exists(),
     }
 }
 
@@ -858,5 +909,38 @@ mod lowbox_tests {
         assert_eq!(SandboxBackend::WindowsLowbox.as_str(), "windows-lowbox");
         assert!(SandboxBackend::WindowsLowbox.note().contains("low-integrity"));
         assert_eq!(SandboxBackend::WindowsJobObject.as_str(), "windows-job-object");
+    }
+
+    /// INV-B-19: an explicitly requested sandbox mode must be reported
+    /// honestly and must be known to be supported or unavailable.
+    #[test]
+    fn regression_inv_b19_backend_for_mode_and_mode_supported() {
+        // Auto and None are always honoured (best-effort / direct execution).
+        assert!(mode_supported(SandboxMode::Auto));
+        assert!(mode_supported(SandboxMode::None));
+        if cfg!(windows) {
+            assert_eq!(backend_for_mode(SandboxMode::None), SandboxBackend::WindowsJobObject);
+            assert_eq!(backend_for_mode(SandboxMode::Lowbox), SandboxBackend::WindowsLowbox);
+            assert!(mode_supported(SandboxMode::Lowbox));
+            // POSIX-only backends are explicitly unsupported on Windows
+            // (shell execution fails closed instead of silently ignoring them).
+            assert!(!mode_supported(SandboxMode::Bwrap));
+            assert!(!mode_supported(SandboxMode::Landlock));
+            assert!(!mode_supported(SandboxMode::Seatbelt));
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(backend_for_mode(SandboxMode::None), SandboxBackend::None);
+            assert!(!mode_supported(SandboxMode::Seatbelt));
+            assert!(!mode_supported(SandboxMode::Lowbox));
+            assert_eq!(mode_supported(SandboxMode::Bwrap), find_bwrap().is_some());
+            assert_eq!(mode_supported(SandboxMode::Landlock), landlock_supported());
+            assert_eq!(backend_for_mode(SandboxMode::Bwrap) == SandboxBackend::LinuxBwrap, find_bwrap().is_some());
+            assert_eq!(backend_for_mode(SandboxMode::Landlock) == SandboxBackend::LinuxLandlock, landlock_supported());
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(backend_for_mode(SandboxMode::None), SandboxBackend::None);
+            assert!(!mode_supported(SandboxMode::Bwrap));
+            assert!(!mode_supported(SandboxMode::Lowbox));
+        }
     }
 }
