@@ -2730,3 +2730,238 @@ async fn rpc_side_question_reset_cancels_the_in_flight_question() {
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------- change review / artifacts
+
+/// Like `start_in`, but with the verify gate disabled so scripted turns end
+/// right after their text reply.
+async fn start_workspace_server(
+    dir: PathBuf,
+    script: Vec<Vec<StreamEvent>>,
+    policy_mode: PolicyMode,
+) -> (tokio::io::WriteHalf<tokio::io::DuplexStream>, Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>, tokio::task::JoinHandle<()>) {
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_change")));
+    let mut run_cfg = RunConfig::new("mock");
+    run_cfg.verify_gate = false;
+    let cfg = RpcConfig {
+        config_dir: dir.join("config"),
+        workspace: dir,
+        provider_name: "mock".into(),
+        policy_mode,
+        run_cfg,
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 3,
+    };
+    let server = RpcServer::new(cfg, provider, registry, log);
+    let (client, server_io) = tokio::io::duplex(1024 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move {
+        server.run(sr, sw).await.unwrap();
+    });
+    let (cr, cw) = tokio::io::split(client);
+    (cw, BufReader::new(cr).lines(), handle)
+}
+
+async fn read_until_event(lines: &mut Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>, kind: &str) -> Value {
+    loop {
+        let v = read_json(lines).await;
+        if v["type"] == "event" && v["event"]["type"] == kind {
+            return v["event"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn rpc_change_accept_and_revert_restores_pre_image_and_snapshots_redo() {
+    let dir = temp_ws("change_revert");
+    std::fs::write(dir.join("note.txt"), "old line\n").unwrap();
+    let script = vec![
+        MockProvider::tool_call("r1", "read", serde_json::json!({"path": "note.txt"})),
+        MockProvider::tool_call("e1", "edit", serde_json::json!({"path": "note.txt", "old_string": "old line", "new_string": "new line"})),
+        MockProvider::text("edited"),
+    ];
+    let (mut cw, mut lines, handle) = start_workspace_server(dir.clone(), script, PolicyMode::FullAccess).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"edit note"}"#).await;
+    let events = wait_turn_end(&mut lines).await;
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "new line\n");
+    let fc = events.iter().find(|e| e["type"] == "file/changed").expect("file/changed event");
+    assert_eq!(fc["data"]["path"], "note.txt", "{fc}");
+    assert_eq!(fc["data"]["tool"], "edit", "{fc}");
+    assert_eq!(fc["data"]["existed"], true, "{fc}");
+    let pre_handle = fc["data"]["handle"].as_str().expect("pre-image handle on file/changed").to_string();
+    assert_eq!(fc["data"]["artifact"], pre_handle.as_str(), "{fc}");
+    let store = tea_tools::artifact::ArtifactStore::new(dir.join(".tea/artifacts"));
+    assert_eq!(store.load(&pre_handle).unwrap(), "old line\n", "pre-image artifact holds the content before the edit");
+
+    // change_accept appends change/accepted and streams it to the client.
+    send(&mut cw, r#"{"id":"ca1","type":"change_accept","path":"note.txt"}"#).await;
+    let resp = read_response_for(&mut lines, "ca1").await;
+    assert_eq!(resp["command"], "change_accept", "{resp}");
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(resp["data"], serde_json::json!({"path": "note.txt", "accepted": true}), "{resp}");
+    let accepted = read_until_event(&mut lines, "change/accepted").await;
+    assert_eq!(accepted["data"], serde_json::json!({"path": "note.txt"}), "{accepted}");
+
+    // change_revert restores the pre-image, snapshots the replaced content for
+    // redo and emits change/reverted.
+    send(&mut cw, r#"{"id":"cr1","type":"change_revert","path":"note.txt"}"#).await;
+    let resp = read_response_for(&mut lines, "cr1").await;
+    assert_eq!(resp["command"], "change_revert", "{resp}");
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(resp["data"]["path"], "note.txt", "{resp}");
+    assert_eq!(resp["data"]["reverted"], true, "{resp}");
+    assert_eq!(resp["data"]["existed"], true, "{resp}");
+    let new_artifact = resp["data"]["new_artifact"].as_str().expect("new_artifact handle for redo").to_string();
+    assert_ne!(new_artifact, pre_handle);
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "old line\n");
+    assert_eq!(store.load(&new_artifact).unwrap(), "new line\n", "new artifact holds the content before the revert");
+    let reverted = read_until_event(&mut lines, "change/reverted").await;
+    assert_eq!(reverted["data"]["path"], "note.txt", "{reverted}");
+    assert_eq!(reverted["data"]["existed"], true, "{reverted}");
+    assert_eq!(reverted["data"]["artifact"], pre_handle.as_str(), "{reverted}");
+    assert_eq!(reverted["data"]["new_artifact"], new_artifact.as_str(), "{reverted}");
+
+    // artifact_read returns the pre-image content for the side-by-side diff UI.
+    send(&mut cw, &format!(r#"{{"id":"ar1","type":"artifact_read","handle":"{pre_handle}"}}"#)).await;
+    let resp = read_response_for(&mut lines, "ar1").await;
+    assert_eq!(resp["command"], "artifact_read", "{resp}");
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(resp["data"]["handle"], pre_handle.as_str(), "{resp}");
+    assert_eq!(resp["data"]["content"], "old line\n", "{resp}");
+    assert_eq!(resp["data"]["bytes"], 9, "{resp}");
+    assert_eq!(resp["data"]["truncated"], false, "{resp}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_change_revert_deletes_newly_created_file_and_rejects_unknown_or_escaping_paths() {
+    let dir = temp_ws("change_revert_new");
+    let script = vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "created.txt", "content": "fresh\n"})), MockProvider::text("created")];
+    let (mut cw, mut lines, handle) = start_workspace_server(dir.clone(), script, PolicyMode::FullAccess).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"create a file"}"#).await;
+    let events = wait_turn_end(&mut lines).await;
+    assert_eq!(std::fs::read_to_string(dir.join("created.txt")).unwrap(), "fresh\n");
+    let fc = events.iter().find(|e| e["type"] == "file/changed").expect("file/changed event");
+    assert_eq!(fc["data"]["path"], "created.txt", "{fc}");
+    assert_eq!(fc["data"]["existed"], false, "{fc}");
+    assert!(fc["data"]["handle"].is_null(), "new file has no pre-image handle: {fc}");
+
+    // `./` prefix is normalized when matching the recorded change.
+    send(&mut cw, r#"{"id":"cr1","type":"change_revert","path":"./created.txt"}"#).await;
+    let resp = read_response_for(&mut lines, "cr1").await;
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(resp["data"]["path"], "./created.txt", "{resp}");
+    assert_eq!(resp["data"]["reverted"], true, "{resp}");
+    assert_eq!(resp["data"]["existed"], false, "{resp}");
+    assert!(resp["data"].get("new_artifact").is_none(), "no redo artifact for a deleted new file: {resp}");
+    assert!(!dir.join("created.txt").exists(), "revert of a newly created file must delete it");
+    let reverted = read_until_event(&mut lines, "change/reverted").await;
+    assert_eq!(reverted["data"], serde_json::json!({"path": "./created.txt", "existed": false}), "{reverted}");
+
+    // No recorded change for this path → error response.
+    send(&mut cw, r#"{"id":"cr2","type":"change_revert","path":"missing.txt"}"#).await;
+    let resp = read_response_for(&mut lines, "cr2").await;
+    assert_eq!(resp["command"], "change_revert", "{resp}");
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(resp["error"].as_str().unwrap_or("").contains("no AI file change"), "{resp}");
+
+    // Absolute / escaping paths are rejected.
+    send(&mut cw, r#"{"id":"cr3","type":"change_revert","path":"../outside.txt"}"#).await;
+    let resp = read_response_for(&mut lines, "cr3").await;
+    assert_eq!(resp["success"], false, "{resp}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_artifact_read_truncates_large_content_on_char_boundary() {
+    let dir = temp_ws("artifact_read");
+    let store = tea_tools::artifact::ArtifactStore::new(dir.join(".tea/artifacts"));
+    let small = store.save("hello artifact\n").unwrap();
+    let big = store.save(&"汉".repeat(200_000)).unwrap(); // 600_000 bytes
+    let (mut cw, mut lines, handle) = start_workspace_server(dir.clone(), vec![], PolicyMode::FullAccess).await;
+
+    send(&mut cw, &format!(r#"{{"id":"a1","type":"artifact_read","handle":"{small}"}}"#)).await;
+    let r1 = read_response_for(&mut lines, "a1").await;
+    assert_eq!(r1["command"], "artifact_read", "{r1}");
+    assert_eq!(r1["success"], true, "{r1}");
+    assert_eq!(r1["data"]["handle"], small.as_str(), "{r1}");
+    assert_eq!(r1["data"]["content"], "hello artifact\n", "{r1}");
+    assert_eq!(r1["data"]["bytes"], 15, "{r1}");
+    assert_eq!(r1["data"]["truncated"], false, "{r1}");
+
+    send(&mut cw, &format!(r#"{{"id":"a2","type":"artifact_read","handle":"{big}"}}"#)).await;
+    let r2 = read_response_for(&mut lines, "a2").await;
+    assert_eq!(r2["success"], true, "{r2}");
+    assert_eq!(r2["data"]["handle"], big.as_str(), "{r2}");
+    assert_eq!(r2["data"]["bytes"], 600_000, "bytes reports the original size: {r2}");
+    assert_eq!(r2["data"]["truncated"], true, "{r2}");
+    let content = r2["data"]["content"].as_str().unwrap();
+    assert_eq!(content.len(), 524_286, "512 KiB cap rounded down to a UTF-8 char boundary");
+    assert!(content.chars().all(|c| c == '汉'), "no multibyte character may be split");
+
+    send(&mut cw, r#"{"id":"a3","type":"artifact_read","handle":"../escape"}"#).await;
+    let r3 = read_response_for(&mut lines, "a3").await;
+    assert_eq!(r3["command"], "artifact_read", "{r3}");
+    assert_eq!(r3["success"], false, "{r3}");
+    assert!(r3["error"].as_str().unwrap_or("").contains("invalid handle"), "{r3}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_approval_request_includes_risk_and_diff_preview() {
+    let dir = temp_ws("approval_risk_diff");
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("tests/demo.rs"), "old line\n").unwrap();
+    let script = vec![
+        MockProvider::tool_call("r1", "read", serde_json::json!({"path": "tests/demo.rs"})),
+        MockProvider::tool_call("e1", "edit", serde_json::json!({"path": "tests/demo.rs", "old_string": "old line", "new_string": "new line"})),
+        MockProvider::text("done"),
+    ];
+    let (mut cw, mut lines, handle) = start_workspace_server(dir.clone(), script, PolicyMode::WorkspaceWrite).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"update the test"}"#).await;
+    let approval_id = loop {
+        let v = read_json(&mut lines).await;
+        if v["type"] == "approval_request" {
+            assert_eq!(v["tool"], "edit", "{v}");
+            assert_eq!(v["action"], "fs.write", "{v}");
+            assert_eq!(v["risk"], "medium", "test file edit is medium risk: {v}");
+            let diff = v["diff"].as_str().expect("approval_request must carry a diff preview");
+            assert!(diff.contains("-    1| old line"), "{diff}");
+            assert!(diff.contains("+    1| new line"), "{diff}");
+            break v["id"].as_str().unwrap().to_string();
+        }
+    };
+    send(&mut cw, &format!(r#"{{"id":"a1","type":"approval_response","request_id":"{approval_id}","decision":"allow_once"}}"#)).await;
+    let events = wait_turn_end(&mut lines).await;
+    let requested = events.iter().find(|e| e["type"] == "approval/requested").expect("approval/requested event");
+    assert_eq!(requested["data"]["risk"], "medium", "{requested}");
+    let diff = requested["data"]["diff"].as_str().expect("approval/requested must carry diff");
+    assert!(diff.contains("-    1| old line"), "{diff}");
+    assert!(diff.contains("+    1| new line"), "{diff}");
+    assert_eq!(std::fs::read_to_string(dir.join("tests/demo.rs")).unwrap(), "new line\n");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

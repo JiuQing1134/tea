@@ -1,6 +1,7 @@
 pub mod artifact;
 pub mod ask_user;
 pub mod audit_llm;
+pub mod bus_tools;
 pub mod computer;
 pub mod consent;
 pub mod context;
@@ -97,6 +98,7 @@ pub fn default_registry(artifact_dir: impl Into<std::path::PathBuf>) -> ToolRegi
     for tool in team_tools::team_tools() {
         reg.register_shared(tool);
     }
+    bus_tools::register(&mut reg);
     reg.register(Arc::new(PluginMarketTool));
     reg.register(Arc::new(WorkspaceDependenciesTool));
     reg

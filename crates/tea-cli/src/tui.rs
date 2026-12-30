@@ -1053,6 +1053,8 @@ mod tests {
             reason: "unrecognized command".into(),
             preview: "cargo test --all".into(),
             rememberable,
+            risk: None,
+            diff: None,
         }
     }
 

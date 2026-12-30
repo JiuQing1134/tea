@@ -143,6 +143,20 @@ pub enum RpcCommand {
         #[serde(default)]
         index: Option<usize>,
     },
+    /// Accept an AI file change (records a `change/accepted` event in the log).
+    ChangeAccept {
+        path: String,
+    },
+    /// Revert an AI file change to the pre-image snapshot recorded by the
+    /// latest `file/changed` event for `path` (records `change/reverted`).
+    ChangeRevert {
+        path: String,
+    },
+    /// Read an artifact (pre-image snapshot / spilled output) by handle;
+    /// content is capped at 512 KiB.
+    ArtifactRead {
+        handle: String,
+    },
     /// Orchestrator: list items (durable work themes).
     ItemList,
     ItemCreate {
@@ -327,6 +341,12 @@ pub enum RpcOut {
         /// grants are downgraded to a one-time allow by the kernel.
         #[serde(default = "default_true")]
         rememberable: bool,
+        /// Coarse risk level (`low` | `medium` | `high` | `critical`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk: Option<String>,
+        /// Unified-diff preview for file-mutating tool calls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
         /// Present when the request comes from an orchestrated task (as
         /// opposed to the main chat session).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -517,6 +537,69 @@ mod tests {
         assert_eq!(f.command, RpcCommand::SetStepTimeout { secs: 0 });
         let s = serde_json::to_string(&RpcCommand::SetStepTimeout { secs: 300 }).unwrap();
         assert_eq!(s, r#"{"type":"set_step_timeout","secs":300}"#);
+    }
+
+    #[test]
+    fn parses_change_review_and_artifact_commands() {
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"c1","type":"change_accept","path":"src/a.rs"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("c1"));
+        assert_eq!(f.command, RpcCommand::ChangeAccept { path: "src/a.rs".into() });
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"c2","type":"change_revert","path":"src\\a.rs"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("c2"));
+        assert_eq!(f.command, RpcCommand::ChangeRevert { path: "src\\a.rs".into() });
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"c3","type":"artifact_read","handle":"art_0123"}"#).unwrap();
+        assert_eq!(f.id.as_deref(), Some("c3"));
+        assert_eq!(f.command, RpcCommand::ArtifactRead { handle: "art_0123".into() });
+
+        assert_eq!(serde_json::to_string(&RpcCommand::ChangeAccept { path: "a.txt".into() }).unwrap(), r#"{"type":"change_accept","path":"a.txt"}"#);
+        assert_eq!(serde_json::to_string(&RpcCommand::ChangeRevert { path: "a.txt".into() }).unwrap(), r#"{"type":"change_revert","path":"a.txt"}"#);
+        assert_eq!(serde_json::to_string(&RpcCommand::ArtifactRead { handle: "art_x".into() }).unwrap(), r#"{"type":"artifact_read","handle":"art_x"}"#);
+        // Missing required fields are rejected.
+        assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"change_accept"}"#).is_err());
+        assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"change_revert"}"#).is_err());
+        assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"artifact_read"}"#).is_err());
+    }
+
+    #[test]
+    fn approval_request_out_serializes_optional_risk_and_diff() {
+        let out = RpcOut::ApprovalRequest {
+            id: "apr-1".into(),
+            call_id: "c1".into(),
+            tool: "edit".into(),
+            action: "fs.write".into(),
+            resource: "/ws/a.rs".into(),
+            reason: "ask".into(),
+            preview: "edit(...)".into(),
+            rememberable: true,
+            risk: Some("low".into()),
+            diff: Some("@@ -1,1 +1,1 @@\n-    1| old\n+    1| new".into()),
+            task_id: None,
+        };
+        let v = serde_json::to_value(&out).unwrap();
+        assert_eq!(v["type"], "approval_request");
+        assert_eq!(v["risk"], "low");
+        assert!(v["diff"].as_str().unwrap().contains("-    1| old"));
+        assert!(v.get("task_id").is_none());
+        // Optional risk/diff are omitted when absent (back-compat with old hosts).
+        let legacy = RpcOut::ApprovalRequest {
+            id: "apr-2".into(),
+            call_id: "c2".into(),
+            tool: "shell".into(),
+            action: "shell.exec".into(),
+            resource: "echo hi".into(),
+            reason: "ask".into(),
+            preview: "shell(...)".into(),
+            rememberable: false,
+            risk: None,
+            diff: None,
+            task_id: None,
+        };
+        let v = serde_json::to_value(&legacy).unwrap();
+        assert!(v.get("risk").is_none());
+        assert!(v.get("diff").is_none());
+        assert_eq!(v["rememberable"], false);
     }
 
     #[test]

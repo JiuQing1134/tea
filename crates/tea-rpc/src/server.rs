@@ -79,6 +79,130 @@ fn drain_events(log: &Arc<Mutex<EventLog>>, sent_seq: &mut u64, out_tx: &mpsc::U
     }
 }
 
+/// Maximum artifact content returned by `artifact_read` (bytes).
+const MAX_ARTIFACT_READ_BYTES: usize = 512 * 1024;
+
+/// Normalize a path for change-event matching: forward slashes and no leading `./`.
+fn normalize_change_path(path: &str) -> String {
+    let slashed = path.replace('\\', "/");
+    let mut s = slashed.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// Resolve a client-supplied path relative to the workspace. Rejects absolute
+/// paths, drive/UNC prefixes, any `..` component and symlink escapes.
+fn resolve_workspace_relative(workspace: &Path, path: &str) -> Result<PathBuf, String> {
+    if path.trim().is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    let normalized = path.replace('\\', "/");
+    let rel = Path::new(&normalized);
+    if rel.is_absolute() {
+        return Err(format!("path must be relative to the workspace: {path}"));
+    }
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            _ => return Err(format!("path escapes the workspace: {path}")),
+        }
+    }
+    let root = tea_policy::normalize_path(workspace);
+    let target = tea_policy::normalize_path(&workspace.join(rel));
+    if target == root || !target.starts_with(&root) {
+        return Err(format!("path escapes the workspace: {path}"));
+    }
+    Ok(target)
+}
+
+struct ChangePreImage {
+    handle: Option<String>,
+    existed: bool,
+}
+
+/// Latest `file/changed` pre-image recorded for `path` (comparison normalizes
+/// slashes and leading `./`).
+fn latest_change_pre_image(log: &EventLog, path: &str) -> Option<ChangePreImage> {
+    let target = normalize_change_path(path);
+    log.events().iter().rev().find_map(|event| {
+        if event.kind != "file/changed" {
+            return None;
+        }
+        let event_path = event.data.get("path").and_then(|v| v.as_str())?;
+        if normalize_change_path(event_path) != target {
+            return None;
+        }
+        let handle = event
+            .data
+            .get("handle")
+            .and_then(|v| v.as_str())
+            .filter(|h| !h.is_empty())
+            .or_else(|| event.data.get("artifact").and_then(|v| v.as_str()).filter(|h| !h.is_empty()))
+            .map(str::to_string);
+        let existed = event.data.get("existed").and_then(|v| v.as_bool()).unwrap_or(true);
+        Some(ChangePreImage { handle, existed })
+    })
+}
+
+struct ChangeRevertOutcome {
+    existed: bool,
+    new_artifact: Option<String>,
+    event_write_error: Option<String>,
+}
+
+/// Revert the latest AI change to `path` using its recorded pre-image. A file
+/// that did not exist before the change is deleted; otherwise the pre-image is
+/// restored and the content being replaced is snapshotted for redo.
+fn revert_change(workspace: &Path, log: &Arc<Mutex<EventLog>>, path: &str) -> Result<ChangeRevertOutcome, String> {
+    let pre = {
+        let log = log.lock().map_err(|_| "event log lock poisoned".to_string())?;
+        latest_change_pre_image(&log, path).ok_or_else(|| format!("no AI file change recorded for `{path}`"))?
+    };
+    let target = resolve_workspace_relative(workspace, path)?;
+    let store = tea_tools::artifact::ArtifactStore::new(workspace.join(".tea/artifacts"));
+    let (existed, new_artifact, event_data) = if !pre.existed && pre.handle.is_none() {
+        match std::fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to remove {path}: {e}")),
+        }
+        (false, None, serde_json::json!({"path": path, "existed": false}))
+    } else {
+        let handle = pre.handle.ok_or_else(|| format!("no pre-image snapshot is available for `{path}`"))?;
+        let snapshot = store.load(&handle)?;
+        let owner = format!("{}:change_revert:{}", std::process::id(), path);
+        let _lock = tea_tools::lock::acquire_workspace_lock(workspace, &target, &owner, "change_revert", tea_tools::lock::default_lock_timeout())?;
+        // Snapshot the content being replaced so this revert can be redone.
+        let current = std::fs::read_to_string(&target).ok();
+        let new_artifact = current.and_then(|content| store.save(&content).ok());
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create directory for {path}: {e}"))?;
+        }
+        std::fs::write(&target, snapshot.as_bytes()).map_err(|e| format!("failed to restore {path}: {e}"))?;
+        (true, new_artifact.clone(), serde_json::json!({"path": path, "existed": true, "artifact": handle, "new_artifact": new_artifact}))
+    };
+    let event_write_error = {
+        let mut log = log.lock().map_err(|_| "event log lock poisoned".to_string())?;
+        log.emit("change/reverted", event_data);
+        log.write_error().map(str::to_string)
+    };
+    Ok(ChangeRevertOutcome { existed, new_artifact, event_write_error })
+}
+
+/// Truncate artifact content to `max_bytes` on a UTF-8 char boundary.
+fn truncate_artifact_content(content: String, max_bytes: usize) -> (String, bool) {
+    if content.len() <= max_bytes {
+        return (content, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !content.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (content[..cut].to_string(), true)
+}
+
 /// Bridges core policy `Ask` decisions to RPC `approval_request` records and
 /// waits for the matching `approval_response` command (fail-closed on timeout
 /// or client disconnect).
@@ -104,6 +228,8 @@ impl ApprovalHandler for RpcApprovalHandler {
             reason: req.reason,
             preview: req.preview,
             rememberable: req.rememberable,
+            risk: req.risk,
+            diff: req.diff,
             task_id: None,
         };
         if self.out_tx.send(out).is_err() {
@@ -327,6 +453,8 @@ impl TaskApprovalHandler for RpcTaskApprovalHandler {
             reason: req.reason,
             preview: req.preview,
             rememberable: req.rememberable,
+            risk: req.risk,
+            diff: req.diff,
             task_id: Some(task_id.to_string()),
         };
         if self.out_tx.send(out).is_err() {
@@ -1500,6 +1628,67 @@ impl RpcServer {
                                     ));
                                 }
                             }
+                        }
+                        RpcCommand::ChangeAccept { path } => {
+                            let write_error = {
+                                let mut log = self.log.lock().unwrap();
+                                log.emit("change/accepted", serde_json::json!({"path": path}));
+                                log.write_error().map(str::to_string)
+                            };
+                            let out = match write_error {
+                                Some(error) => RpcOut::err(
+                                    id,
+                                    "change_accept",
+                                    format!("change was not accepted because the event log could not be written: {error}"),
+                                ),
+                                None => RpcOut::ok(id, "change_accept", Some(serde_json::json!({"path": path, "accepted": true}))),
+                            };
+                            let _ = out_tx.send(out);
+                            drain_events(&self.log, &mut sent_seq, &out_tx);
+                        }
+                        RpcCommand::ChangeRevert { path } => {
+                            let out = match revert_change(&self.config.workspace, &self.log, &path) {
+                                Ok(outcome) => {
+                                    let mut data = serde_json::json!({
+                                        "path": path,
+                                        "reverted": true,
+                                        "existed": outcome.existed,
+                                    });
+                                    if outcome.existed {
+                                        data["new_artifact"] = serde_json::json!(outcome.new_artifact);
+                                    }
+                                    if let Some(error) = outcome.event_write_error {
+                                        data["warning"] = serde_json::json!(format!(
+                                            "change was reverted, but the change/reverted event could not be written: {error}"
+                                        ));
+                                    }
+                                    RpcOut::ok(id, "change_revert", Some(data))
+                                }
+                                Err(error) => RpcOut::err(id, "change_revert", error),
+                            };
+                            let _ = out_tx.send(out);
+                            drain_events(&self.log, &mut sent_seq, &out_tx);
+                        }
+                        RpcCommand::ArtifactRead { handle } => {
+                            let store = tea_tools::artifact::ArtifactStore::new(self.config.workspace.join(".tea/artifacts"));
+                            let out = match store.load(&handle) {
+                                Ok(content) => {
+                                    let bytes = content.len();
+                                    let (text, truncated) = truncate_artifact_content(content, MAX_ARTIFACT_READ_BYTES);
+                                    RpcOut::ok(
+                                        id,
+                                        "artifact_read",
+                                        Some(serde_json::json!({
+                                            "handle": handle,
+                                            "content": text,
+                                            "bytes": bytes,
+                                            "truncated": truncated,
+                                        })),
+                                    )
+                                }
+                                Err(error) => RpcOut::err(id, "artifact_read", error),
+                            };
+                            let _ = out_tx.send(out);
                         }
                         RpcCommand::ItemList => match self.orchestrator.list_items() {
                             Ok(items) => {

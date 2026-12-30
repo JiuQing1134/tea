@@ -53,6 +53,7 @@
 mod bus;
 mod events;
 mod project;
+pub mod tools;
 mod types;
 mod validate;
 

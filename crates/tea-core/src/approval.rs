@@ -25,6 +25,14 @@ pub struct ApprovalRequest {
     /// degrade to a one-time allow and no grant is remembered.
     #[serde(default = "default_true")]
     pub rememberable: bool,
+    /// Coarse risk level for the request (`low` | `medium` | `high` |
+    /// `critical`), derived from the tool call and the policy engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    /// Optional unified-diff preview of the change a mutating file tool would
+    /// apply (write / edit / apply_patch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

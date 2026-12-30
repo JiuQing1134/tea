@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 
 pub const TURN_DONE_MARKER: &str = "[TEA_DONE]";
 const MAX_TIMELINE_EVENTS: usize = 400;
+/// Maximum new timeline entries appended to the interop bus per refresh.
+const MAX_BUS_TRANSCRIPT_PER_REFRESH: usize = 200;
+/// Maximum characters of one timeline entry text published on the bus.
+const MAX_BUS_TRANSCRIPT_CHARS: usize = 2000;
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const CLAUDE_RETRY_INTERVAL: Duration = Duration::from_secs(8);
 const CODEX_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,6 +120,9 @@ pub struct Hub {
     /// Last Team board fingerprint published per member id (`<provider>:<id>`),
     /// so unchanged agents do not append duplicate `member/updated` events.
     team_seen: HashMap<String, String>,
+    /// Number of normalized timeline entries already published to the interop
+    /// bus per agent key, so each refresh only appends the delta.
+    bus_transcript_seen: HashMap<String, usize>,
     timeline_cache: HashMap<String, (u64, i64, AgentTimeline)>,
     events: Vec<HubEvent>,
     last_full_scan: Option<Instant>,
@@ -168,6 +175,7 @@ impl Hub {
             conflict_policy: ConflictPolicy::from_env(),
             tea_sessions: Vec::new(),
             team_seen: HashMap::new(),
+            bus_transcript_seen: HashMap::new(),
             timeline_cache: HashMap::new(),
             events: Vec::new(),
             last_full_scan: None,
@@ -633,6 +641,7 @@ impl Hub {
         // only on the next refresh so a just-sent turn is not interrupted immediately).
         self.build_agents(now_secs());
         self.sync_team_board();
+        self.sync_bus();
         self.auto_nudge_team_inbox();
         self.snapshot.clone()
     }
@@ -691,6 +700,76 @@ impl Hub {
             }
             let patch = tea_team::MemberPatch { status, context_summary, note, ..Default::default() };
             let _ = board.update_member(&member_id, &patch);
+        }
+    }
+
+    /// Publish every discovered agent (Tea, Claude Code, Codex, ACP) to its
+    /// workspace's interop bus and append the new normalized timeline entries
+    /// of external agents (Claude / Codex / ACP) as transcript deltas (best
+    /// effort; every error is ignored so refresh never fails on it).
+    ///
+    /// Tea peers discovered from disk publish state only — the Tea kernel
+    /// publishes their transcripts itself. `bus_transcript_seen` remembers how
+    /// many timeline entries were already appended per agent so each refresh
+    /// only appends the delta (at most the last
+    /// [`MAX_BUS_TRANSCRIPT_PER_REFRESH`] entries per refresh).
+    fn sync_bus(&mut self) {
+        let agents = self.agents.clone();
+        let tea_home = self.paths.tea_home.clone();
+        for agent in &agents {
+            let Some(ws) = agent.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from) else {
+                continue;
+            };
+            let peer = agent.key.clone();
+            let provider = peer
+                .split_once(':')
+                .map(|(prefix, _)| prefix.trim().to_string())
+                .filter(|prefix| !prefix.is_empty())
+                .unwrap_or_else(|| agent.provider.as_str().to_string());
+            let status = bus_status_for(agent.status);
+            let current_task = bus_current_task(agent);
+            let mut entries: Vec<tea_bus::TranscriptEntry> = Vec::new();
+            let mut operation: Option<tea_bus::Operation> = None;
+            let mut new_seen: Option<usize> = None;
+            // Non-Tea agents need their timeline for transcript deltas; Tea
+            // agents only need it when working (to derive the current operation).
+            if agent.provider != Provider::Tea || agent.status == AgentStatus::Working {
+                let timeline = self.timeline_for(agent, MAX_TIMELINE_EVENTS);
+                if agent.status == AgentStatus::Working {
+                    operation = bus_operation_from_timeline(&timeline);
+                }
+                if agent.provider != Provider::Tea {
+                    let seen = self.bus_transcript_seen.get(&peer).copied().unwrap_or(0);
+                    // If the timeline shrank (session reset / rewritten file)
+                    // start over from the current window.
+                    let start = seen.min(timeline.events.len());
+                    let mut mapped: Vec<tea_bus::TranscriptEntry> = timeline.events[start..].iter().map(bus_transcript_entry).collect();
+                    if mapped.len() > MAX_BUS_TRANSCRIPT_PER_REFRESH {
+                        let drop_n = mapped.len() - MAX_BUS_TRANSCRIPT_PER_REFRESH;
+                        mapped.drain(..drop_n);
+                    }
+                    entries = mapped;
+                    new_seen = Some(timeline.events.len());
+                }
+            }
+            let state = tea_bus::PeerState {
+                peer: peer.clone(),
+                provider,
+                name: agent.display_title(),
+                status,
+                current_task,
+                operation,
+                updated_ms: crate::util::now_ms() as u64,
+                ..Default::default()
+            };
+            let bus = tea_bus::Bus::discover(&ws, &tea_home);
+            if !entries.is_empty() {
+                let _ = bus.append_transcript(&peer, &entries);
+            }
+            let _ = bus.publish_state(&state);
+            if let Some(seen) = new_seen {
+                self.bus_transcript_seen.insert(peer, seen);
+            }
         }
     }
 
@@ -2609,6 +2688,65 @@ fn codex_steer_miss(err: &str) -> bool {
         || e.contains("unknown turn")
 }
 
+/// Map a hub agent status to a bus peer status (`Unknown` -> `Idle`; agents
+/// without a live control plane map to `Offline`).
+fn bus_status_for(status: AgentStatus) -> tea_bus::PeerStatus {
+    match status {
+        AgentStatus::Working => tea_bus::PeerStatus::Working,
+        AgentStatus::Idle => tea_bus::PeerStatus::Idle,
+        AgentStatus::WaitingApproval => tea_bus::PeerStatus::WaitingApproval,
+        AgentStatus::WaitingInput => tea_bus::PeerStatus::WaitingInput,
+        AgentStatus::Stopped | AgentStatus::Failed | AgentStatus::Offline => tea_bus::PeerStatus::Offline,
+        AgentStatus::Unknown => tea_bus::PeerStatus::Idle,
+    }
+}
+
+/// Current task label for a bus peer derived from the agent summary (title,
+/// falling back to the first line of the prompt preview).
+fn bus_current_task(agent: &AgentSummary) -> Option<String> {
+    let title = agent.title.trim();
+    if !title.is_empty() {
+        return Some(truncate_chars(title, 200));
+    }
+    let first = agent.preview.trim().lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&collapse_ws(first), 200))
+    }
+}
+
+/// Convert one normalized timeline event into a bus transcript entry: text is
+/// capped at [`MAX_BUS_TRANSCRIPT_CHARS`]; tool_call / tool_result carry the
+/// event title as the tool name; timestamps convert Unix seconds to
+/// milliseconds (`0` when unknown, filled by the bus clock on append).
+fn bus_transcript_entry(event: &AgentEvent) -> tea_bus::TranscriptEntry {
+    let role = match event.kind {
+        AgentEventKind::User => tea_bus::TranscriptRole::User,
+        AgentEventKind::Assistant => tea_bus::TranscriptRole::Assistant,
+        AgentEventKind::Reasoning => tea_bus::TranscriptRole::Reasoning,
+        AgentEventKind::ToolCall => tea_bus::TranscriptRole::ToolCall,
+        AgentEventKind::ToolResult => tea_bus::TranscriptRole::ToolResult,
+        AgentEventKind::Approval | AgentEventKind::Notice | AgentEventKind::Error => tea_bus::TranscriptRole::Notice,
+    };
+    let tool = match event.kind {
+        AgentEventKind::ToolCall | AgentEventKind::ToolResult => event.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).map(str::to_string),
+        _ => None,
+    };
+    let ts_ms = event.timestamp.filter(|ts| *ts > 0).map(|ts| (ts as u64).saturating_mul(1000)).unwrap_or(0);
+    tea_bus::TranscriptEntry { role, tool, text: truncate_chars(&event.text, MAX_BUS_TRANSCRIPT_CHARS), ts_ms, ..Default::default() }
+}
+
+/// Operation for a working agent from the latest tool call in its normalized
+/// timeline (`None` when there is no tool call).
+fn bus_operation_from_timeline(timeline: &AgentTimeline) -> Option<tea_bus::Operation> {
+    let event = timeline.events.iter().rev().find(|event| event.kind == AgentEventKind::ToolCall)?;
+    let tool = event.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).unwrap_or("tool").to_string();
+    let summary = truncate_chars(&collapse_ws(&event.text), 200);
+    let since_ms = event.timestamp.filter(|ts| *ts > 0).map(|ts| (ts as u64).saturating_mul(1000)).unwrap_or(0);
+    Some(tea_bus::Operation { tool, summary, resource: None, since_ms })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2728,6 +2866,229 @@ mod tests {
         assert_eq!(member3.status, tea_team::MemberStatus::Idle);
         assert_eq!(member3.context_summary.as_deref(), Some("Editing the parser"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bus_status_and_event_mapping() {
+        assert_eq!(bus_status_for(AgentStatus::Working), tea_bus::PeerStatus::Working);
+        assert_eq!(bus_status_for(AgentStatus::Idle), tea_bus::PeerStatus::Idle);
+        assert_eq!(bus_status_for(AgentStatus::WaitingApproval), tea_bus::PeerStatus::WaitingApproval);
+        assert_eq!(bus_status_for(AgentStatus::WaitingInput), tea_bus::PeerStatus::WaitingInput);
+        assert_eq!(bus_status_for(AgentStatus::Stopped), tea_bus::PeerStatus::Offline);
+        assert_eq!(bus_status_for(AgentStatus::Failed), tea_bus::PeerStatus::Offline);
+        assert_eq!(bus_status_for(AgentStatus::Offline), tea_bus::PeerStatus::Offline);
+        assert_eq!(bus_status_for(AgentStatus::Unknown), tea_bus::PeerStatus::Idle);
+
+        let user = AgentEvent::new("u", AgentEventKind::User, "hello").with_ts(Some(1_700_000_000));
+        let e = bus_transcript_entry(&user);
+        assert_eq!(e.role, tea_bus::TranscriptRole::User);
+        assert_eq!(e.text, "hello");
+        assert_eq!(e.tool, None);
+        assert_eq!(e.ts_ms, 1_700_000_000_000);
+        assert_eq!(e.peer, "");
+
+        let call = AgentEvent::new("c", AgentEventKind::ToolCall, "cargo test").with_title("Bash").with_ts(Some(1_700_000_001));
+        let e = bus_transcript_entry(&call);
+        assert_eq!(e.role, tea_bus::TranscriptRole::ToolCall);
+        assert_eq!(e.tool.as_deref(), Some("Bash"));
+        assert_eq!(e.text, "cargo test");
+
+        let result = AgentEvent::new("r", AgentEventKind::ToolResult, "ok").with_title("Bash");
+        let e = bus_transcript_entry(&result);
+        assert_eq!(e.role, tea_bus::TranscriptRole::ToolResult);
+        assert_eq!(e.tool.as_deref(), Some("Bash"));
+        assert_eq!(e.ts_ms, 0, "unknown timestamps let the bus fill the clock");
+
+        for (kind, role) in [
+            (AgentEventKind::Assistant, tea_bus::TranscriptRole::Assistant),
+            (AgentEventKind::Reasoning, tea_bus::TranscriptRole::Reasoning),
+            (AgentEventKind::Approval, tea_bus::TranscriptRole::Notice),
+            (AgentEventKind::Notice, tea_bus::TranscriptRole::Notice),
+            (AgentEventKind::Error, tea_bus::TranscriptRole::Notice),
+        ] {
+            let e = bus_transcript_entry(&AgentEvent::new("x", kind, "text"));
+            assert_eq!(e.role, role, "{kind:?}");
+            assert_eq!(e.tool, None, "{kind:?}");
+        }
+
+        // Text is capped at 2000 chars.
+        let long = AgentEvent::new("l", AgentEventKind::Assistant, "x".repeat(2500));
+        let e = bus_transcript_entry(&long);
+        assert_eq!(e.text.chars().count(), MAX_BUS_TRANSCRIPT_CHARS);
+        assert!(e.text.ends_with('…'));
+
+        // Latest tool call becomes the operation for a working agent.
+        let timeline = AgentTimeline {
+            key: "claude:abc".into(),
+            events: vec![
+                AgentEvent::new("u", AgentEventKind::User, "do it"),
+                AgentEvent::new("c1", AgentEventKind::ToolCall, "cargo build").with_title("Bash").with_ts(Some(1_700_000_010)),
+                AgentEvent::new("c2", AgentEventKind::ToolCall, "cargo   test\n--all").with_title("Bash").with_ts(Some(1_700_000_020)),
+                AgentEvent::new("r2", AgentEventKind::ToolResult, "ok"),
+            ],
+            ..Default::default()
+        };
+        let op = bus_operation_from_timeline(&timeline).expect("operation from latest tool call");
+        assert_eq!(op.tool, "Bash");
+        assert_eq!(op.summary, "cargo test --all");
+        assert_eq!(op.since_ms, 1_700_000_020_000);
+        assert!(bus_operation_from_timeline(&AgentTimeline::default()).is_none());
+    }
+
+    fn claude_record(ty: &str, uuid: &str, ts: &str, message: Value) -> Value {
+        serde_json::json!({"type": ty, "uuid": uuid, "timestamp": ts, "message": message})
+    }
+
+    fn write_claude_transcript(path: &Path, records: &[Value]) {
+        let mut out = String::new();
+        for record in records {
+            out.push_str(&serde_json::to_string(record).unwrap());
+            out.push('\n');
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn sync_bus_publishes_agents_and_appends_transcript_deltas() {
+        let root = tmp("bus-sync");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let paths = AgentPaths::for_root(&root);
+        let mut hub = Hub::new(paths.clone());
+        let transcript_path = root.join("claude-abc.jsonl");
+        let mut lines = vec![
+            claude_record("user", "u1", "2026-12-29T03:00:00.000Z", serde_json::json!({"role":"user","content":"Fix the bug"})),
+            claude_record(
+                "assistant",
+                "a1",
+                "2026-12-29T03:00:01.000Z",
+                serde_json::json!({"role":"assistant","content":[{"type":"text","text":"I will read the file."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/lib.rs"}}]}),
+            ),
+            claude_record(
+                "user",
+                "u2",
+                "2026-12-29T03:00:02.000Z",
+                serde_json::json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main() {}","is_error":false}]}),
+            ),
+        ];
+        write_claude_transcript(&transcript_path, &lines);
+
+        hub.agents = vec![
+            AgentSummary {
+                key: "claude:abc".into(),
+                provider: Provider::Claude,
+                native_id: "abc".into(),
+                title: "Fix the parser".into(),
+                workspace: Some(ws.display().to_string()),
+                status: AgentStatus::Working,
+                transcript_path: Some(transcript_path.clone()),
+                ..Default::default()
+            },
+            AgentSummary {
+                key: "tea:ses_1".into(),
+                provider: Provider::Tea,
+                native_id: "ses_1".into(),
+                title: "Tea task".into(),
+                workspace: Some(ws.display().to_string()),
+                status: AgentStatus::Idle,
+                ..Default::default()
+            },
+            AgentSummary {
+                key: "claude:noworkspace".into(),
+                provider: Provider::Claude,
+                native_id: "noworkspace".into(),
+                status: AgentStatus::Working,
+                workspace: None,
+                ..Default::default()
+            },
+        ];
+
+        hub.sync_bus();
+        let bus = tea_bus::Bus::discover(&ws, &paths.tea_home);
+        let state = bus.snapshot().unwrap();
+        let claude = state.peers.get("claude:abc").expect("claude peer published");
+        assert_eq!(claude.provider, "claude");
+        assert_eq!(claude.name, "Fix the parser");
+        assert_eq!(claude.status, tea_bus::PeerStatus::Working);
+        assert_eq!(claude.current_task.as_deref(), Some("Fix the parser"));
+        assert!(claude.online);
+        assert!(claude.updated_ms > 0);
+        let op = claude.operation.as_ref().expect("operation from latest tool call");
+        assert_eq!(op.tool, "Read");
+        assert!(op.summary.contains("src/lib.rs"), "{}", op.summary);
+        assert!(op.since_ms > 0);
+
+        let tea_peer = state.peers.get("tea:ses_1").expect("tea peer published");
+        assert_eq!(tea_peer.provider, "tea");
+        assert_eq!(tea_peer.name, "Tea task");
+        assert_eq!(tea_peer.status, tea_bus::PeerStatus::Idle);
+        assert!(tea_peer.operation.is_none());
+        assert!(!state.peers.contains_key("claude:noworkspace"), "agents without a workspace are skipped");
+
+        // External transcript entries are appended once; Tea transcripts stay kernel-owned.
+        let entries = bus.transcript("claude:abc", 0, 100);
+        let roles: Vec<tea_bus::TranscriptRole> = entries.iter().map(|e| e.role).collect();
+        assert!(roles.contains(&tea_bus::TranscriptRole::User), "{roles:?}");
+        assert!(roles.contains(&tea_bus::TranscriptRole::Assistant), "{roles:?}");
+        assert!(roles.contains(&tea_bus::TranscriptRole::ToolCall), "{roles:?}");
+        assert!(roles.contains(&tea_bus::TranscriptRole::ToolResult), "{roles:?}");
+        let call = entries.iter().find(|e| e.role == tea_bus::TranscriptRole::ToolCall).unwrap();
+        assert_eq!(call.tool.as_deref(), Some("Read"));
+        assert_eq!(entries.iter().find(|e| e.role == tea_bus::TranscriptRole::User).unwrap().text, "Fix the bug");
+        assert!(bus.transcript("tea:ses_1", 0, 100).is_empty(), "Tea transcripts are owned by the kernel");
+        let first_len = entries.len();
+
+        // A refresh with no new timeline events appends nothing.
+        hub.sync_bus();
+        assert_eq!(bus.transcript("claude:abc", 0, 100).len(), first_len);
+
+        // Appending a new timeline record publishes only the delta.
+        lines.push(claude_record(
+            "assistant",
+            "a2",
+            "2026-12-29T03:00:05.000Z",
+            serde_json::json!({"role":"assistant","content":[{"type":"text","text":"Done."}]}),
+        ));
+        write_claude_transcript(&transcript_path, &lines);
+        hub.sync_bus();
+        let entries = bus.transcript("claude:abc", 0, 100);
+        assert_eq!(entries.len(), first_len + 1, "only the new entry is appended");
+        assert_eq!(entries.last().unwrap().role, tea_bus::TranscriptRole::Assistant);
+        assert_eq!(entries.last().unwrap().text, "Done.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_bus_caps_transcript_delta_per_refresh() {
+        let root = tmp("bus-cap");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let paths = AgentPaths::for_root(&root);
+        let mut hub = Hub::new(paths.clone());
+        let transcript_path = root.join("claude-many.jsonl");
+        let lines: Vec<Value> = (0..210)
+            .map(|i| claude_record("user", &format!("u{i}"), "2026-12-29T03:00:00.000Z", serde_json::json!({"role":"user","content":format!("msg {i}")})))
+            .collect();
+        write_claude_transcript(&transcript_path, &lines);
+        hub.agents = vec![AgentSummary {
+            key: "claude:many".into(),
+            provider: Provider::Claude,
+            native_id: "many".into(),
+            workspace: Some(ws.display().to_string()),
+            status: AgentStatus::Idle,
+            transcript_path: Some(transcript_path),
+            ..Default::default()
+        }];
+        hub.sync_bus();
+        let bus = tea_bus::Bus::discover(&ws, &paths.tea_home);
+        let entries = bus.transcript("claude:many", 0, 500);
+        assert_eq!(entries.len(), MAX_BUS_TRANSCRIPT_PER_REFRESH);
+        assert_eq!(entries.first().unwrap().text, "msg 10", "oldest 10 entries dropped by the per-refresh cap");
+        assert_eq!(entries.last().unwrap().text, "msg 209");
+        // A later refresh resumes from the full timeline count (no duplicates).
+        hub.sync_bus();
+        assert_eq!(bus.transcript("claude:many", 0, 500).len(), MAX_BUS_TRANSCRIPT_PER_REFRESH);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

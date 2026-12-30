@@ -2355,6 +2355,8 @@ mod tests {
             reason: reason.into(),
             preview: String::new(),
             rememberable: false,
+            risk: None,
+            diff: None,
         };
         let norm = |rel: &str| tea_policy::normalize_path(&ws.join(rel)).to_string_lossy().replace('\\', "/");
         let taint = "[taint] untrusted external content is in context; side-effect tool `write` needs explicit confirmation";

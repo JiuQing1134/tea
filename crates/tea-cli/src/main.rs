@@ -2,6 +2,7 @@ mod ab;
 mod agents_cli;
 mod audit_cli;
 mod audit_gate;
+mod bus_cli;
 mod config;
 mod cua_cli;
 mod debug_cli;
@@ -71,6 +72,8 @@ enum Cmd {
     Agents(agents_cli::AgentsCli),
     /// Shared Agent Team board (tasks, members, messages) for Tea + external agents.
     Team(team_cli::TeamCli),
+    /// Shared interop bus for Tea / Claude Code / Codex / ACP agents (peers, transcripts, tasks, messages, handoffs).
+    Bus(bus_cli::BusCli),
     /// Audit third-party skills/plugins/MCP servers (ledger status, list, trust, revoke, rescan, deterministic scan).
     Audit(audit_cli::AuditCli),
     /// Direct desktop control via the Computer Use backend (windows, screenshots, keyboard/mouse) for UI testing and automation.
@@ -954,6 +957,7 @@ async fn main() {
         Cmd::Debug(a) => debug_cli::run(a).await,
         Cmd::Agents(a) => agents_cli::run(a),
         Cmd::Team(a) => team_cli::run(a),
+        Cmd::Bus(a) => bus_cli::run(a),
         Cmd::Cua(a) => cua_cli::run(a),
         Cmd::Audit(a) => audit_cli::run(a),
         Cmd::Doctor => run::doctor(),

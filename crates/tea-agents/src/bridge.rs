@@ -29,7 +29,7 @@ pub const BRIDGE_SERVER_NAME: &str = "tea_harness";
 /// Default vendor label for team-mode members that do not declare one.
 pub const DEFAULT_TEAM_VENDOR: &str = "ext";
 /// Sentence appended to the MCP `initialize` instructions in team mode.
-pub const TEAM_INSTRUCTIONS: &str = "This bridge is in team mode: team coordination tools (team_status, team_inbox, team_task_list/create/update/comment, team_message_send, team_member_read) connect the agent to the shared workspace Team board; start with team_status and check team_inbox before acting.";
+pub const TEAM_INSTRUCTIONS: &str = "This bridge is in team mode: team coordination tools (team_status, team_inbox, team_task_list/create/update/comment, team_message_send, team_member_read) connect the agent to the shared workspace Team board; interop bus tools (agent_list, agent_status, agent_transcript, agent_tasks, agent_send, agent_inbox, agent_handoff) let every agent read other agents' status, tasks, progress and chat transcripts and hand off work. Start with team_status and agent_list, check team_inbox and agent_inbox for messages, and use agent_transcript to read another agent's conversation before acting.";
 /// Binary name installed next to `te` / `tea-native`.
 pub const BRIDGE_BIN_NAME: &str = "tea-mcp-bridge";
 /// MCP protocol revision advertised when the client does not send one.
@@ -839,6 +839,7 @@ pub fn list_tools(cfg: &BridgeConfig) -> Value {
     let mut tools = tools;
     if cfg.team {
         tools.extend(tea_team::tools::tool_defs());
+        tools.extend(tea_bus::tools::tool_defs());
     }
     json!({ "tools": tools })
 }
@@ -905,11 +906,26 @@ fn call_team_tool(cfg: &BridgeConfig, name: &str, args: &Value) -> ToolOutcome {
     }
 }
 
+fn call_bus_tool(cfg: &BridgeConfig, name: &str, args: &Value) -> ToolOutcome {
+    let bus = tea_bus::Bus::discover(&cfg.cwd, &cfg.config_dir);
+    let (member, _) = resolve_team_member(cfg);
+    match tea_bus::tools::call_tool(&bus, &member, name, args) {
+        Ok(value) => {
+            let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            ToolOutcome::ok(text, Some(value))
+        }
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
 fn call_tool(cfg: &BridgeConfig, name: &str, args: &Value) -> Result<ToolOutcome, CallError> {
     let empty = Value::Null;
     let args = if args.is_null() { &empty } else { args };
     if cfg.team && tea_team::tools::is_tool(name) {
         return Ok(call_team_tool(cfg, name, args));
+    }
+    if cfg.team && tea_bus::tools::is_tool(name) {
+        return Ok(call_bus_tool(cfg, name, args));
     }
     match name {
         "tea_harness_info" => {
@@ -1464,6 +1480,8 @@ mod tests {
 
     #[test]
     fn unknown_flags_and_args_parse_with_defaults() {
+        let _guard = TEAM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&[("TEA_TEAM_MODE", ""), ("TEA_TEAM_MEMBER", ""), ("TEA_TEAM_VENDOR", ""), ("TEA_TEAM_NAME", "")]);
         let cfg = BridgeConfig::parse_args(vec![
             "--cwd=/tmp/ws".into(),
             "--config-dir".into(),
@@ -1625,6 +1643,10 @@ mod tests {
         assert!(names.contains(&"team_status"), "{names:?}");
         assert!(names.contains(&"team_task_create"), "{names:?}");
         assert!(names.contains(&"team_member_read"), "{names:?}");
+        for agent_tool in tea_bus::tools::TOOL_NAMES {
+            assert!(names.contains(&agent_tool), "team mode must list {agent_tool}: {names:?}");
+        }
+        assert!(instructions.contains("agent_transcript") && instructions.contains("agent_list"), "{instructions}");
 
         // tools/call creates a task on the workspace board as ext:test:1.
         let created = call(&cfg, "team_task_create", json!({"title": "Wire search", "description": "x"}));
@@ -1665,15 +1687,74 @@ mod tests {
         let inbox = call(&cfg, "team_inbox", json!({}));
         assert_eq!(inbox["result"]["isError"], false, "{inbox}");
 
+        // Interop bus tools route through the shared tea_bus::tools implementation
+        // with the bridge's team member id as the actor.
+        let listed = call(&cfg, "agent_list", json!({}));
+        assert_eq!(listed["result"]["isError"], false, "{listed}");
+        assert!(listed["result"]["structuredContent"].is_array(), "{listed}");
+        let sent = call(&cfg, "agent_send", json!({"to": "tea:other", "text": "ping from bridge", "kind": "question"}));
+        assert_eq!(sent["result"]["isError"], false, "{sent}");
+        assert_eq!(sent["result"]["structuredContent"]["from"], "ext:test:1");
+        assert_eq!(sent["result"]["structuredContent"]["to"], "tea:other");
+        let bus_inbox = call(&cfg, "agent_inbox", json!({"peer": "tea:other"}));
+        assert_eq!(bus_inbox["result"]["isError"], false, "{bus_inbox}");
+        let msgs = bus_inbox["result"]["structuredContent"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["text"], "ping from bridge");
+        // Bus errors surface as tool errors, not JSON-RPC errors.
+        let missing = call(&cfg, "agent_status", json!({"peer": "ghost:none"}));
+        assert_eq!(missing["result"]["isError"], true, "{missing}");
+        assert!(result_text(&missing).contains("ghost:none"), "{}", result_text(&missing));
+
         // Non-team config exposes no team tools and cannot call them.
         let plain = BridgeConfig { cwd: ws.clone(), config_dir: home.clone(), session: Some("claude:plain".into()), ..BridgeConfig::default() };
         let plain_init = handle_request(&plain, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
         assert!(!plain_init["result"]["instructions"].as_str().unwrap().contains("team_status"));
         let plain_list = list_tools(&plain);
-        assert!(plain_list["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap_or("").starts_with("team_")));
+        assert!(plain_list["tools"].as_array().unwrap().iter().all(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            !name.starts_with("team_") && !name.starts_with("agent_")
+        }));
         let plain_call = call(&plain, "team_status", json!({}));
         assert_eq!(plain_call["error"]["code"], -32602, "{plain_call}");
+        let plain_agent = call(&plain, "agent_list", json!({}));
+        assert_eq!(plain_agent["error"]["code"], -32602, "{plain_agent}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_bus_tools_are_listed_in_team_mode_only() {
+        let root = tmp("agent-tools-mode");
+        let ws = root.join("ws");
+        let home = root.join(".tea");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let team = BridgeConfig { cwd: ws.clone(), config_dir: home.clone(), team: true, team_member: Some("claude:test".into()), ..BridgeConfig::default() };
+        let plain = BridgeConfig { cwd: ws, config_dir: home, ..BridgeConfig::default() };
+
+        let names_of = |cfg: &BridgeConfig| -> Vec<String> {
+            list_tools(cfg)["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect()
+        };
+        let team_names = names_of(&team);
+        for expected in tea_bus::tools::TOOL_NAMES {
+            assert!(team_names.contains(&expected.to_string()), "{expected} missing from team mode: {team_names:?}");
+        }
+        let plain_names = names_of(&plain);
+        assert!(plain_names.iter().all(|name| !name.starts_with("agent_")), "plain mode must not list agent tools: {plain_names:?}");
+        // The harness tools themselves remain in both modes.
+        assert!(team_names.contains(&"tea_harness_info".to_string()));
+        assert!(plain_names.contains(&"tea_harness_info".to_string()));
+
+        // Team mode initialize instructions mention the interop bus tools.
+        let init = handle_request(&team, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        for needle in ["agent_list", "agent_status", "agent_transcript", "agent_tasks", "agent_send", "agent_inbox", "agent_handoff"] {
+            assert!(instructions.contains(needle), "instructions missing {needle}: {instructions}");
+        }
+        let plain_init = handle_request(&plain, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
+        // Plain mode still completes initialize; its instructions never mention bus tools.
+        assert!(!plain_init["result"]["instructions"].as_str().unwrap().contains("agent_transcript"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

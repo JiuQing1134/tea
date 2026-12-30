@@ -17,7 +17,8 @@ use tea_context::{
 use tea_llm::provider::{LlmError, ModelRequest, Provider, StreamEvent};
 use tea_policy::{Decision, Effect, PolicyEngine, PolicyMode};
 use tea_protocol::{
-    count_diagnostics, Block, DiagnosticsProvider, DiagnosticsReport, EventLog, FinishReason, ImageRef, Message, Role, ToolCall, ToolResult, ToolStatus, Usage,
+    count_diagnostics, Block, DiagnosticsProvider, DiagnosticsReport, EventLog, FinishReason, ImageRef, Message, PreImage, Role, ToolCall, ToolResult,
+    ToolStatus, Usage,
 };
 use tea_tools::context::{validate_context_edit, ContextOp, ContextView};
 use tea_tools::tool::{ToolCtx, ToolRegistry};
@@ -796,6 +797,203 @@ fn policy_action_resource(call: &ToolCall, policy: &PolicyEngine) -> (String, St
     }
 }
 
+/// Maximum characters of a unified-diff preview carried by an approval request.
+const MAX_APPROVAL_DIFF_CHARS: usize = 40_000;
+
+/// Highest of two risk labels (`low` < `medium` < `high` < `critical`).
+fn max_risk<'a>(a: &'a str, b: &'a str) -> &'a str {
+    fn rank(risk: &str) -> u8 {
+        match risk {
+            "low" => 0,
+            "medium" => 1,
+            "high" => 2,
+            "critical" => 3,
+            _ => 0,
+        }
+    }
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Path that is absolute on any platform (POSIX root, Windows drive/UNC).
+fn is_absolute_like_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || Path::new(path).is_absolute()
+        || (path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && path.as_bytes().get(1) == Some(&b':'))
+}
+
+/// Risk of a file-mutating call targeting `path`: `high` outside the workspace
+/// or for protected/credential files, `medium` for tests and manifests, else
+/// `low`.
+fn path_risk(path: &str, policy: &PolicyEngine) -> &'static str {
+    if !policy.is_inside_workspace(path) {
+        return "high";
+    }
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_lowercase();
+    let components: Vec<&str> = lower.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let base = components.last().copied().unwrap_or("");
+    // VCS / harness metadata and credential stores.
+    if components.iter().any(|c| matches!(*c, ".git" | ".tea" | ".ssh" | ".aws" | ".gnupg")) {
+        return "high";
+    }
+    // Env files, keys, credential files and app/approval settings.
+    if base == ".env"
+        || base.starts_with(".env.")
+        || base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.starts_with("id_rsa")
+        || base == "id_ed25519"
+        || base.contains("credentials")
+        || components.contains(&"credentials")
+        || base == "auth.json"
+        || base.starts_with("settings.")
+        || base.contains(".settings.")
+        || base.contains("approvals")
+    {
+        return "high";
+    }
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    let test_or_manifest = matches!(base, "cargo.toml" | "package.json" | "pyproject.toml" | "package-lock.json")
+        || base.ends_with(".lock")
+        || components.iter().any(|c| matches!(*c, "tests" | "test" | "__tests__"))
+        || base.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_spec")
+        || base.contains(".test.")
+        || base.contains(".spec.");
+    if test_or_manifest {
+        return "medium";
+    }
+    "low"
+}
+
+/// Risk of an `apply_patch` call: every parsed target path is classified; a
+/// patch that touches `..` or absolute paths is always `high`. When the patch
+/// cannot be parsed, only the raw text is inspected.
+fn apply_patch_risk(patch: &str, policy: &PolicyEngine) -> &'static str {
+    match tea_tools::patch::patch_paths(patch) {
+        Ok(paths) if !paths.is_empty() => {
+            let mut worst = "low";
+            for path in &paths {
+                let risk = if is_absolute_like_path(path) || path.replace('\\', "/").split('/').any(|c| c == "..") { "high" } else { path_risk(path, policy) };
+                worst = max_risk(worst, risk);
+            }
+            worst
+        }
+        _ => {
+            let touches_unsafe = patch.split_whitespace().any(|token| {
+                let t = token.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+                t == ".."
+                    || t.starts_with("../")
+                    || t.starts_with("..\\")
+                    || t.contains("/../")
+                    || t.contains("\\..\\")
+                    || t.ends_with("/..")
+                    || is_absolute_like_path(t)
+            });
+            if touches_unsafe {
+                "high"
+            } else {
+                "low"
+            }
+        }
+    }
+}
+
+/// Coarse risk level for an approval request: `low`, `medium`, `high` or
+/// `critical`. Derived purely from the tool call and the policy engine.
+fn approval_risk(call: &ToolCall, policy: &PolicyEngine) -> Option<String> {
+    use tea_policy::shell::FindingKind;
+    let risk = match call.name.as_str() {
+        "shell" => {
+            let command = call.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let analysis = tea_policy::shell::ShellAnalysis::analyze(command, policy.workspace_root());
+            if analysis.has(FindingKind::Critical) {
+                "critical"
+            } else if analysis.has(FindingKind::Privileged) || analysis.has(FindingKind::Destructive) || analysis.has(FindingKind::Irreversible) {
+                "high"
+            } else if analysis.has(FindingKind::Dynamic) || analysis.has(FindingKind::RedirectEscape) || analysis.has(FindingKind::Unparseable) {
+                "medium"
+            } else {
+                "low"
+            }
+        }
+        "write" | "edit" | "office_create" | "office_edit" => match call.arguments.get("path").and_then(|v| v.as_str()) {
+            Some(path) => path_risk(path, policy),
+            None => "low",
+        },
+        "apply_patch" => {
+            let patch = call.arguments.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+            apply_patch_risk(patch, policy)
+        }
+        "debug" => "high",
+        _ => "low",
+    };
+    Some(risk.to_string())
+}
+
+fn truncate_diff_preview(diff: String) -> String {
+    if diff.chars().count() <= MAX_APPROVAL_DIFF_CHARS {
+        return diff;
+    }
+    let cut: String = diff.chars().take(MAX_APPROVAL_DIFF_CHARS).collect();
+    format!("{cut}\n…[diff truncated]")
+}
+
+/// Unified-diff preview for a mutating file tool call, capped at
+/// [`MAX_APPROVAL_DIFF_CHARS`] characters. `None` for other tools (or when the
+/// arguments cannot produce a preview).
+fn approval_diff(call: &ToolCall, policy: &PolicyEngine) -> Option<String> {
+    let root = policy.workspace_root();
+    match call.name.as_str() {
+        "write" => {
+            let path = call.arguments.get("path")?.as_str()?;
+            let after = call.arguments.get("content")?.as_str()?;
+            let before = std::fs::read_to_string(root.join(path)).unwrap_or_default();
+            Some(truncate_diff_preview(tea_tools::edit::make_diff(&before, after)))
+        }
+        "edit" => {
+            let path = call.arguments.get("path")?.as_str()?;
+            let old = call.arguments.get("old_string")?.as_str()?;
+            let new = call.arguments.get("new_string")?.as_str()?;
+            if old.is_empty() {
+                return None;
+            }
+            let before = std::fs::read_to_string(root.join(path)).ok()?;
+            let replace_all = call.arguments.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let after = before.replacen(old, new, if replace_all { usize::MAX } else { 1 });
+            Some(truncate_diff_preview(tea_tools::edit::make_diff(&before, &after)))
+        }
+        "apply_patch" => {
+            let patch = call.arguments.get("patch")?.as_str()?;
+            Some(truncate_diff_preview(patch.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Normalize a path string for event/pre-image matching: forward slashes and
+/// no leading `./`.
+fn normalize_change_path(path: &str) -> String {
+    let slashed = path.replace('\\', "/");
+    let mut s = slashed.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// Find the pre-image snapshot a tool result reported for `path`.
+fn pre_image_for_path<'a>(pre_images: &'a [PreImage], path: &str) -> Option<&'a PreImage> {
+    let target = normalize_change_path(path);
+    pre_images.iter().find(|pre| normalize_change_path(&pre.path) == target)
+}
+
 fn approval_request_for(call: &ToolCall, policy: &PolicyEngine) -> ApprovalRequest {
     let (action, resource) = policy_action_resource(call, policy);
     let args_preview: String = call.arguments.to_string().chars().take(300).collect();
@@ -807,6 +1005,8 @@ fn approval_request_for(call: &ToolCall, policy: &PolicyEngine) -> ApprovalReque
         reason: String::new(),
         preview: format!("{}({})", call.name, args_preview),
         rememberable: true,
+        risk: approval_risk(call, policy),
+        diff: approval_diff(call, policy),
     }
 }
 
@@ -1042,6 +1242,253 @@ pub type DeltaHook = Arc<dyn Fn(u32, &str, &str) + Send + Sync>;
 /// Used to forward child (subagent) events to the parent session log in real time.
 pub type EventHook = Arc<dyn Fn(u64, &str, &serde_json::Value) + Send + Sync>;
 
+/// Maximum characters of the user input kept in `PeerState::current_task`.
+const BUS_TASK_CHARS: usize = 120;
+/// Maximum characters of a peer display name derived from the user input.
+const BUS_NAME_CHARS: usize = 80;
+/// Maximum characters of a tool-call argument preview in the transcript.
+const BUS_TOOL_ARGS_CHARS: usize = 500;
+/// Maximum characters of a tool-call argument preview in `operation.summary`.
+const BUS_OPERATION_SUMMARY_CHARS: usize = 120;
+/// Maximum characters of `operation.resource`.
+const BUS_RESOURCE_CHARS: usize = 80;
+/// Maximum characters of a tool-result preview in the transcript.
+const BUS_TOOL_RESULT_CHARS: usize = 500;
+/// Maximum size of the per-turn `call_id -> tool name` map.
+const BUS_CALL_MAP_MAX: usize = 256;
+
+/// Interop-bus session state for the active turn. Local state is updated from
+/// observed kernel events and published best-effort; every bus error is
+/// ignored so the bus can never fail or alter a turn.
+struct BusSession {
+    bus: tea_bus::Bus,
+    peer: String,
+    state: tea_bus::PeerState,
+    usage: tea_bus::UsageSummary,
+    /// Recent tool names keyed by tool call id so `tool/result` entries can
+    /// carry the matching tool name.
+    call_tools: HashMap<String, String>,
+}
+
+fn bus_preview(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn bus_now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Display name derived from the user input: first 80 chars, fallback
+/// "Tea session" for blank input.
+fn bus_peer_name(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        "Tea session".to_string()
+    } else {
+        bus_preview(trimmed, BUS_NAME_CHARS)
+    }
+}
+
+/// Bus task list + progress derived from the session todo list (`None`
+/// progress when the list is empty). Tasks are capped at
+/// [`tea_bus::MAX_TASKS_PER_STATE`].
+fn bus_tasks_and_progress(todos: &[tea_tools::tool::TodoItem], owner: &str) -> (Vec<tea_bus::BusTask>, Option<tea_bus::Progress>) {
+    if todos.is_empty() {
+        return (Vec::new(), None);
+    }
+    let tasks: Vec<tea_bus::BusTask> = todos
+        .iter()
+        .take(tea_bus::MAX_TASKS_PER_STATE)
+        .enumerate()
+        .map(|(i, item)| tea_bus::BusTask {
+            id: format!("todo-{}", i + 1),
+            title: item.content.clone(),
+            status: item.status.clone(),
+            owner: Some(owner.to_string()),
+            updated_ms: 0,
+        })
+        .collect();
+    let done = todos.iter().filter(|item| item.status == "completed").count() as u32;
+    let step = todos.iter().find(|item| item.status == "in_progress").map(|item| item.content.clone());
+    (tasks, Some(tea_bus::Progress { done, total: todos.len() as u32, step }))
+}
+
+fn sync_bus_todos(session: &mut BusSession, todos: &[tea_tools::tool::TodoItem]) {
+    let (tasks, progress) = bus_tasks_and_progress(todos, &session.peer);
+    session.state.tasks = tasks;
+    session.state.progress = progress;
+}
+
+fn bus_args_text(args: &serde_json::Value) -> String {
+    serde_json::to_string(args).unwrap_or_default()
+}
+
+/// Primary resource touched by a tool call: a path-like or command-like
+/// argument (first 80 chars), when present.
+fn bus_args_resource(args: &serde_json::Value) -> Option<String> {
+    let obj = args.as_object()?;
+    for key in ["path", "file", "file_path", "filename", "target", "dir", "directory", "url", "command", "cmd"] {
+        if let Some(serde_json::Value::String(value)) = obj.get(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(bus_preview(trimmed, BUS_RESOURCE_CHARS));
+            }
+        }
+    }
+    None
+}
+
+/// Final assistant text from a `message/assistant` event payload.
+fn assistant_blocks_text(blocks: Option<&serde_json::Value>) -> String {
+    let Some(items) = blocks.and_then(|b| b.as_array()) else {
+        return String::new();
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for block in items {
+        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// Observe one kernel event and update/publish the interop-bus peer state for
+/// the active turn. Best-effort: ignores all bus errors and returns quietly
+/// when no bus session is active. The session lock is released before any bus
+/// call (no locks held across bus I/O).
+fn bus_observe(slot: &Mutex<Option<BusSession>>, todos: &Mutex<Vec<tea_tools::tool::TodoItem>>, kind: &str, data: &serde_json::Value) {
+    let (bus, peer, entries, state) = {
+        let Ok(mut guard) = slot.lock() else {
+            return;
+        };
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        let mut entries: Vec<tea_bus::TranscriptEntry> = Vec::new();
+        let mut publish = false;
+        let mut sync_todos = false;
+        match kind {
+            "tool/call" => {
+                let name = data.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("tool").to_string();
+                let args = data.get("args").cloned().unwrap_or(serde_json::Value::Null);
+                let args_text = bus_args_text(&args);
+                if let Some(call_id) = data.get("call_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    if session.call_tools.len() >= BUS_CALL_MAP_MAX {
+                        session.call_tools.clear();
+                    }
+                    session.call_tools.insert(call_id.to_string(), name.clone());
+                }
+                session.state.status = tea_bus::PeerStatus::Working;
+                session.state.operation = Some(tea_bus::Operation {
+                    tool: name.clone(),
+                    summary: bus_preview(&args_text, BUS_OPERATION_SUMMARY_CHARS),
+                    resource: bus_args_resource(&args),
+                    since_ms: bus_now_ms(),
+                });
+                entries.push(tea_bus::TranscriptEntry {
+                    role: tea_bus::TranscriptRole::ToolCall,
+                    tool: Some(name),
+                    text: bus_preview(&args_text, BUS_TOOL_ARGS_CHARS),
+                    ..Default::default()
+                });
+                publish = true;
+            }
+            "tool/result" => {
+                let preview = data.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+                let call_id = data.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                let tool = session.call_tools.remove(call_id);
+                session.state.operation = None;
+                entries.push(tea_bus::TranscriptEntry {
+                    role: tea_bus::TranscriptRole::ToolResult,
+                    tool,
+                    text: bus_preview(preview, BUS_TOOL_RESULT_CHARS),
+                    ..Default::default()
+                });
+                sync_todos = true;
+                publish = true;
+            }
+            "message/assistant" => {
+                let text = assistant_blocks_text(data.get("blocks"));
+                if !text.is_empty() {
+                    entries.push(tea_bus::TranscriptEntry { role: tea_bus::TranscriptRole::Assistant, text, ..Default::default() });
+                }
+            }
+            "todo/updated" => {
+                if let Some(items) = data.get("todos").and_then(|v| v.as_array()) {
+                    let parsed: Vec<tea_tools::tool::TodoItem> = items
+                        .iter()
+                        .filter_map(|item| {
+                            let content = item.get("content").or_else(|| item.get("title")).and_then(|v| v.as_str())?.trim();
+                            if content.is_empty() {
+                                return None;
+                            }
+                            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("pending").trim().to_string();
+                            Some(tea_tools::tool::TodoItem { content: content.to_string(), status })
+                        })
+                        .collect();
+                    let (tasks, progress) = bus_tasks_and_progress(&parsed, &session.peer);
+                    session.state.tasks = tasks;
+                    session.state.progress = progress;
+                } else {
+                    sync_todos = true;
+                }
+                publish = true;
+            }
+            "approval/requested" => {
+                session.state.status = tea_bus::PeerStatus::WaitingApproval;
+                publish = true;
+            }
+            "approval/decided" => {
+                session.state.status = tea_bus::PeerStatus::Working;
+                publish = true;
+            }
+            "user_question/asked" | "user_question/requested" => {
+                session.state.status = tea_bus::PeerStatus::WaitingInput;
+                publish = true;
+            }
+            "user_question/answered" | "user_question/pending" | "user_question/cancelled" => {
+                session.state.status = tea_bus::PeerStatus::Working;
+                publish = true;
+            }
+            "usage/reported" => {
+                let input = data.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                    + data.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                    + data.get("cache_creation_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let output = data.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                session.usage.tokens_in = session.usage.tokens_in.saturating_add(input);
+                session.usage.tokens_out = session.usage.tokens_out.saturating_add(output);
+                session.usage.cost_cny = None;
+                session.state.usage = Some(session.usage.clone());
+                publish = true;
+            }
+            _ => {}
+        }
+        if sync_todos {
+            let snapshot = todos.lock().map(|t| t.clone()).unwrap_or_default();
+            sync_bus_todos(session, &snapshot);
+        }
+        if !publish && entries.is_empty() {
+            return;
+        }
+        let state = if publish { Some(session.state.clone()) } else { None };
+        (session.bus.clone(), session.peer.clone(), entries, state)
+    };
+    if !entries.is_empty() {
+        let _ = bus.append_transcript(&peer, &entries);
+    }
+    if let Some(state) = state {
+        let _ = bus.publish_state(&state);
+    }
+}
+
 pub struct Runner {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
@@ -1076,6 +1523,11 @@ pub struct Runner {
     /// optional LLM summary call) is in flight. A second concurrent
     /// compaction attempt returns `None` instead of racing the history.
     compacting: AtomicBool,
+    /// Interop-bus publishing state for the active turn (`None` outside a
+    /// team-enabled turn or when no bus could be resolved). Shared with the
+    /// per-step tool event sink so tool-emitted events (`user_question/*`) are
+    /// observed too.
+    bus_session: Arc<Mutex<Option<BusSession>>>,
 }
 
 /// Effective context window for a turn. An explicit `RunConfig::context_window`
@@ -1203,6 +1655,7 @@ impl Runner {
             session_grants: Mutex::new(HashSet::new()),
             token_meter: Mutex::new(TokenMeter::new()),
             compacting: AtomicBool::new(false),
+            bus_session: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1380,6 +1833,9 @@ impl Runner {
         if let Some(hook) = &self.event_hook {
             hook(seq, kind, &data);
         }
+        // Best-effort interop-bus state/transcript publishing (no-op unless a
+        // team-enabled turn installed a bus session).
+        bus_observe(&self.bus_session, &self.ctx.todos, kind, &data);
     }
 
     /// Crash recovery for compaction brackets. Inspects the tail of the event
@@ -1549,6 +2005,65 @@ impl Runner {
             ..Default::default()
         };
         let _ = board.update_member(member, &patch);
+    }
+
+    // --- interop bus publishing (tea-bus) ----------------------------------
+
+    /// Begin-of-turn interop-bus publish (best-effort; never affects the
+    /// turn): announce this session as working on `input`, append the user
+    /// input to its transcript and reset the per-turn usage accumulator.
+    fn bus_publish_start(&self, cfg: &RunConfig, member: &str, input: &str) {
+        if !cfg.team_enabled {
+            return;
+        }
+        let Some(bus) = tea_tools::bus_tools::bus_at(cfg.team_home.as_deref(), self.ctx.cwd.as_path()) else {
+            return;
+        };
+        let todos = self.ctx.todos.lock().map(|t| t.clone()).unwrap_or_default();
+        let (tasks, progress) = bus_tasks_and_progress(&todos, member);
+        let task = bus_preview(input.trim(), BUS_TASK_CHARS);
+        let state = tea_bus::PeerState {
+            peer: member.to_string(),
+            provider: "tea".to_string(),
+            name: bus_peer_name(input),
+            status: tea_bus::PeerStatus::Working,
+            current_task: if task.is_empty() { None } else { Some(task) },
+            progress,
+            tasks,
+            ..Default::default()
+        };
+        let session = BusSession {
+            bus: bus.clone(),
+            peer: member.to_string(),
+            state: state.clone(),
+            usage: tea_bus::UsageSummary::default(),
+            call_tools: HashMap::new(),
+        };
+        match self.bus_session.lock() {
+            Ok(mut guard) => *guard = Some(session),
+            Err(_) => return,
+        }
+        // Best-effort: failures are ignored and never alter the turn.
+        let user_entry = tea_bus::TranscriptEntry { role: tea_bus::TranscriptRole::User, text: input.to_string(), ..Default::default() };
+        let _ = bus.append_transcript(member, &[user_entry]);
+        let _ = bus.publish_state(&state);
+    }
+
+    /// End-of-turn interop-bus publish (best-effort): mark this session idle,
+    /// clear the current operation and publish the final state (the task label
+    /// is kept). Clears the per-turn session state.
+    fn bus_publish_end(&self) {
+        let taken = match self.bus_session.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        let Some(session) = taken else {
+            return;
+        };
+        let mut state = session.state;
+        state.status = tea_bus::PeerStatus::Idle;
+        state.operation = None;
+        let _ = session.bus.publish_state(&state);
     }
 
     /// Render unread team inbox messages as the volatile system-prompt section
@@ -1832,6 +2347,7 @@ impl Runner {
         let taint_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(taint.clone()));
         let untrusted = Arc::new(AtomicBool::new(false));
         let changed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pre_images: Arc<Mutex<Vec<PreImage>>> = Arc::new(Mutex::new(Vec::new()));
         let rw = Arc::new(tokio::sync::RwLock::new(()));
         let sem = Arc::new(tokio::sync::Semaphore::new(limits.max_parallel));
         let mut inflight = FuturesUnordered::new();
@@ -1877,6 +2393,7 @@ impl Runner {
                                     rw.clone(),
                                     sem.clone(),
                                     changed.clone(),
+                                    pre_images.clone(),
                                 ));
                             }
                             None => recv_open = false,
@@ -1932,6 +2449,9 @@ impl Runner {
             v.retain(|p| seen.insert(p.clone()));
             v
         };
+        // Pre-image snapshots reported by the sub-calls, in execution order, so
+        // the outer `run_code` `file/changed` events carry each path's handle.
+        let sub_pre_images: Vec<PreImage> = pre_images.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let untrusted_seen = untrusted.load(Ordering::SeqCst);
 
         let mut preview = out.output.clone();
@@ -1964,6 +2484,7 @@ impl Runner {
             r
         };
         result.changed_paths = changed_paths;
+        result.pre_images = sub_pre_images;
         result.duration_ms = started.elapsed().as_millis() as u64;
         if untrusted_seen && !result.preview.is_empty() {
             // The program may have surfaced untrusted content (external tool
@@ -2005,6 +2526,7 @@ impl Runner {
         rw: Arc<tokio::sync::RwLock<()>>,
         sem: Arc<tokio::sync::Semaphore>,
         changed: Arc<Mutex<Vec<String>>>,
+        pre_images: Arc<Mutex<Vec<PreImage>>>,
     ) -> PtcSubcallOutcome {
         let call_id = format!("{}:ptc:{}", parent.id, req.seq);
         let reply_tx = Some(req.reply);
@@ -2130,6 +2652,11 @@ impl Runner {
                 if let Ok(mut c) = changed.lock() {
                     c.push(p.replace('\\', "/"));
                 }
+            }
+        }
+        if !result.pre_images.is_empty() {
+            if let Ok(mut p) = pre_images.lock() {
+                p.extend(result.pre_images.iter().cloned());
             }
         }
         let settle = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({}));
@@ -2594,11 +3121,13 @@ impl Runner {
         let team_member = if cfg.team_enabled { self.team_member_id() } else { None };
         if let Some(member) = &team_member {
             self.team_publish_start(cfg, member, input);
+            self.bus_publish_start(cfg, member, input);
         }
         let outcome = self.run_loop_inner(messages, input, images, cfg, cancel).await;
         if let Some(member) = &team_member {
             self.team_publish_end(cfg, member, &outcome);
         }
+        self.bus_publish_end();
         if self.event_storage_error().is_some() {
             return RunOutcome::Error { message: "refusing to run turn-end hooks because the event log is not durable".to_string() };
         }
@@ -3509,10 +4038,13 @@ impl Runner {
                 cancel: cancel.clone(),
                 events: Some({
                     let log = self.events.clone();
+                    let bus = self.bus_session.clone();
+                    let todos = self.ctx.todos.clone();
                     Arc::new(move |kind: &str, data: serde_json::Value| {
                         if let Ok(mut l) = log.lock() {
-                            l.emit(kind, data);
+                            l.emit(kind, data.clone());
                         }
+                        bus_observe(&bus, &todos, kind, &data);
                     })
                 }),
                 context_state: Some(Arc::new(Mutex::new(context_view_for(&messages, context_window)))),
@@ -3867,6 +4399,13 @@ impl Runner {
                                 mutated_paths_this_step.push(path.clone());
                             }
                         }
+                        // Pre-image snapshot for this path (revert/accept UI):
+                        // prefer the pinned PreImage report, fall back to the
+                        // legacy single `artifact` handle.
+                        let (handle, existed) = match pre_image_for_path(&r.pre_images, path) {
+                            Some(pre) => (pre.handle.clone(), pre.existed),
+                            None => (r.artifact.clone(), true),
+                        };
                         self.emit(
                             "file/changed",
                             serde_json::json!({
@@ -3874,6 +4413,8 @@ impl Runner {
                                 "tool": tool_name,
                                 "path": path.as_str(),
                                 "artifact": r.artifact,
+                                "handle": handle,
+                                "existed": existed,
                                 "scope_violation": violated,
                             }),
                         );
@@ -4127,6 +4668,156 @@ mod tests {
         assert_eq!(state.read_cursors.get(&me).copied(), Some(sent.seq));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bus_peer_state_and_transcript_published_for_team_turn() {
+        let root = temp_dir("bus_turn");
+        let ws = root.join("ws");
+        let home = root.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(ws.join("hello.txt"), "hello bus\n").unwrap();
+
+        let session_id = "ses_bus_turn";
+        let me = format!("tea:{session_id}");
+        let script = vec![
+            MockProvider::tool_call("t1", "todo", serde_json::json!({"todos": [{"content": "read hello.txt", "status": "in_progress"}]})),
+            MockProvider::tool_call("r1", "read", serde_json::json!({"path": "hello.txt"})),
+            MockProvider::tool_call("t2", "todo", serde_json::json!({"todos": [{"content": "read hello.txt", "status": "completed"}]})),
+            MockProvider::text("read hello.txt and it says hello bus"),
+        ];
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+        let registry = Arc::new(tea_tools::default_registry(ws.join("artifacts")));
+        let log = Arc::new(Mutex::new(EventLog::new(session_id)));
+        let ctx = ToolCtx::new(&ws, ws.join("artifacts"));
+        let runner = Runner::new(provider, registry, log.clone(), ctx);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        cfg.team_enabled = true;
+        cfg.team_home = Some(home.clone());
+        let input = "inspect hello.txt";
+        let out = runner.run_turn(input, &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "read hello.txt and it says hello bus"), "{out:?}");
+
+        let bus = tea_tools::bus_tools::bus_at(Some(&home), &ws).expect("bus under test home");
+        let state = bus.snapshot().unwrap();
+        let peer = state.peers.get(&me).unwrap_or_else(|| panic!("peer {me} published on bus"));
+        assert_eq!(peer.provider, "tea");
+        assert_eq!(peer.status, tea_bus::PeerStatus::Idle);
+        assert!(peer.online);
+        assert_eq!(peer.name, input);
+        assert_eq!(peer.current_task.as_deref(), Some(input), "current_task is kept after the turn");
+        assert!(peer.operation.is_none(), "operation cleared after the turn");
+        // Todos published as bus tasks with progress.
+        assert_eq!(peer.tasks.len(), 1);
+        assert_eq!(peer.tasks[0].title, "read hello.txt");
+        assert_eq!(peer.tasks[0].status, "completed");
+        assert_eq!(peer.tasks[0].owner.as_deref(), Some(me.as_str()));
+        let progress = peer.progress.as_ref().expect("progress from todos");
+        assert_eq!(progress.done, 1);
+        assert_eq!(progress.total, 1);
+        assert_eq!(progress.step, None);
+
+        let transcript = bus.transcript(&me, 0, 100);
+        let roles: Vec<tea_bus::TranscriptRole> = transcript.iter().map(|e| e.role).collect();
+        assert!(roles.contains(&tea_bus::TranscriptRole::User), "{roles:?}");
+        assert!(roles.contains(&tea_bus::TranscriptRole::Assistant), "{roles:?}");
+        assert!(roles.contains(&tea_bus::TranscriptRole::ToolCall), "{roles:?}");
+        assert!(roles.contains(&tea_bus::TranscriptRole::ToolResult), "{roles:?}");
+        let user = transcript.iter().find(|e| e.role == tea_bus::TranscriptRole::User).unwrap();
+        assert_eq!(user.text, input);
+        let assistant = transcript.iter().find(|e| e.role == tea_bus::TranscriptRole::Assistant).unwrap();
+        assert_eq!(assistant.text, "read hello.txt and it says hello bus");
+        let calls: Vec<&tea_bus::TranscriptEntry> = transcript.iter().filter(|e| e.role == tea_bus::TranscriptRole::ToolCall).collect();
+        assert!(calls.iter().any(|e| e.tool.as_deref() == Some("read")), "expected a tool_call entry for read: {calls:?}");
+        assert!(calls.iter().any(|e| e.tool.as_deref() == Some("todo")), "expected a tool_call entry for todo: {calls:?}");
+        let call_text = calls.iter().find(|e| e.tool.as_deref() == Some("read")).unwrap();
+        assert!(call_text.text.contains("hello.txt"), "{}", call_text.text);
+        let result = transcript
+            .iter()
+            .find(|e| e.role == tea_bus::TranscriptRole::ToolResult && e.tool.as_deref() == Some("read"))
+            .expect("tool_result carries the tool name");
+        assert!(result.text.contains("hello bus"), "{}", result.text);
+
+        // The shared bus tools read the same published state.
+        let listed = tea_bus::tools::call_tool(&bus, &me, "agent_list", &serde_json::json!({})).unwrap();
+        assert!(listed.as_array().unwrap().iter().any(|p| p["peer"] == me && p["status"] == "idle"));
+        let tasks = tea_bus::tools::call_tool(&bus, "claude:other", "agent_tasks", &serde_json::json!({})).unwrap();
+        assert_eq!(tasks[0]["peer"], me);
+        assert_eq!(tasks[0]["tasks"][0]["title"], "read hello.txt");
+        let status = tea_bus::tools::call_tool(&bus, "claude:other", "agent_status", &serde_json::json!({"peer": me})).unwrap();
+        assert_eq!(status["status"], "idle");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bus_observe_maps_usage_approval_question_and_assistant_events() {
+        let dir = temp_dir("bus_observe");
+        let bus = tea_bus::Bus::open(dir.join("bus")).unwrap();
+        let peer = "tea:ses_observe";
+        let mut state = tea_bus::PeerState {
+            peer: peer.into(),
+            provider: "tea".into(),
+            name: "Observe".into(),
+            status: tea_bus::PeerStatus::Working,
+            current_task: Some("task".into()),
+            ..Default::default()
+        };
+        state.tasks = Vec::new();
+        let slot =
+            Mutex::new(Some(BusSession { bus: bus.clone(), peer: peer.into(), state, usage: tea_bus::UsageSummary::default(), call_tools: HashMap::new() }));
+        let todos: Mutex<Vec<tea_tools::tool::TodoItem>> = Mutex::new(Vec::new());
+
+        bus_observe(
+            &slot,
+            &todos,
+            "usage/reported",
+            &serde_json::json!({"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 30, "cache_creation_tokens": 5}),
+        );
+        let p = bus.peer(peer).expect("peer published after usage");
+        assert_eq!(p.usage.as_ref().unwrap().tokens_in, 135);
+        assert_eq!(p.usage.as_ref().unwrap().tokens_out, 20);
+        assert!(p.usage.as_ref().unwrap().cost_cny.is_none());
+
+        bus_observe(&slot, &todos, "approval/requested", &serde_json::json!({"call_id": "c1"}));
+        assert_eq!(bus.peer(peer).unwrap().status, tea_bus::PeerStatus::WaitingApproval);
+        bus_observe(&slot, &todos, "approval/decided", &serde_json::json!({"call_id": "c1", "decision": "allow_once"}));
+        assert_eq!(bus.peer(peer).unwrap().status, tea_bus::PeerStatus::Working);
+
+        bus_observe(&slot, &todos, "user_question/asked", &serde_json::json!({"id": "q1", "question": "Proceed?"}));
+        assert_eq!(bus.peer(peer).unwrap().status, tea_bus::PeerStatus::WaitingInput);
+        bus_observe(&slot, &todos, "user_question/answered", &serde_json::json!({"id": "q1", "answer": {"selected": ["yes"]}}));
+        assert_eq!(bus.peer(peer).unwrap().status, tea_bus::PeerStatus::Working);
+
+        bus_observe(
+            &slot,
+            &todos,
+            "message/assistant",
+            &serde_json::json!({"blocks": [{"type": "reasoning", "text": "hmm"}, {"type": "text", "text": "final answer"}, {"type": "tool_call", "id": "x", "name": "read", "arguments": {}}]}),
+        );
+        let transcript = bus.transcript(peer, 0, 10);
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(transcript[0].role, tea_bus::TranscriptRole::Assistant);
+        assert_eq!(transcript[0].text, "final answer");
+
+        // Todo updates passed in the event payload are mapped without ctx todos.
+        bus_observe(
+            &slot,
+            &todos,
+            "todo/updated",
+            &serde_json::json!({"todos": [{"content": "step one", "status": "completed"}, {"content": "step two", "status": "in_progress"}]}),
+        );
+        let p = bus.peer(peer).unwrap();
+        assert_eq!(p.tasks.len(), 2);
+        assert_eq!(p.tasks[1].title, "step two");
+        assert_eq!(p.tasks[1].owner.as_deref(), Some(peer));
+        let progress = p.progress.unwrap();
+        assert_eq!((progress.done, progress.total), (1, 2));
+        assert_eq!(progress.step.as_deref(), Some("step two"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Wraps MockProvider and appends a provider-reported `Usage` event
@@ -8377,6 +9068,147 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn approval_risk_classifies_shell_paths_and_debug() {
+        let dir = temp_dir("approval_risk");
+        let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
+        let call = |name: &str, args: serde_json::Value| ToolCall { id: "c1".into(), name: name.into(), arguments: args };
+        let risk = |name: &str, args: serde_json::Value| approval_risk(&call(name, args), &policy).unwrap();
+
+        // Shell: catastrophic → critical, destructive/irreversible → high,
+        // dynamic/redirection escape → medium, ordinary → low.
+        assert_eq!(risk("shell", serde_json::json!({"command": "rm -rf /"})), "critical");
+        assert_eq!(risk("shell", serde_json::json!({"command": "rm -rf build"})), "high");
+        assert_eq!(risk("shell", serde_json::json!({"command": "git push --force origin main"})), "high");
+        assert_eq!(risk("shell", serde_json::json!({"command": "echo $(whoami)"})), "medium");
+        assert_eq!(risk("shell", serde_json::json!({"command": "echo hi > ../outside.txt"})), "medium");
+        assert_eq!(risk("shell", serde_json::json!({"command": "echo ok"})), "low");
+
+        // File tools: outside workspace / sensitive paths → high; tests and
+        // manifests → medium; ordinary source edits → low.
+        assert_eq!(risk("write", serde_json::json!({"path": "../outside.txt", "content": "x"})), "high");
+        assert_eq!(risk("write", serde_json::json!({"path": ".env", "content": "A=1"})), "high");
+        assert_eq!(risk("write", serde_json::json!({"path": ".git/config", "content": "x"})), "high");
+        assert_eq!(risk("write", serde_json::json!({"path": ".tea/approvals.toml", "content": "x"})), "high");
+        assert_eq!(risk("write", serde_json::json!({"path": "certs/server.key", "content": "x"})), "high");
+        assert_eq!(risk("write", serde_json::json!({"path": "settings.json", "content": "{}"})), "high");
+        assert_eq!(risk("write", serde_json::json!({"path": "credentials.json", "content": "{}"})), "high");
+        assert_eq!(risk("write", serde_json::json!({"path": "Cargo.toml", "content": "x"})), "medium");
+        assert_eq!(risk("write", serde_json::json!({"path": "tests/demo.rs", "content": "x"})), "medium");
+        assert_eq!(risk("edit", serde_json::json!({"path": "src/main.rs", "old_string": "a", "new_string": "b"})), "low");
+        assert_eq!(risk("office_edit", serde_json::json!({"path": "docs/report.docx"})), "low");
+        assert_eq!(risk("debug", serde_json::json!({"action": "launch", "program": "python"})), "high");
+        assert_eq!(risk("read", serde_json::json!({"path": "src/main.rs"})), "low");
+
+        // apply_patch: `..` / absolute targets → high; plain patches stay low.
+        let plain = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n*** End Patch";
+        assert_eq!(risk("apply_patch", serde_json::json!({"patch": plain})), "low");
+        let escape = "*** Begin Patch\n*** Update File: ../escape.rs\n@@\n-a\n+b\n*** End Patch";
+        assert_eq!(risk("apply_patch", serde_json::json!({"patch": escape})), "high");
+        let absolute = "*** Begin Patch\n*** Add File: /etc/evil\n+x\n*** End Patch";
+        assert_eq!(risk("apply_patch", serde_json::json!({"patch": absolute})), "high");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_diff_previews_write_edit_apply_patch_and_truncates() {
+        let dir = temp_dir("approval_diff");
+        std::fs::write(dir.join("note.txt"), "old line\n").unwrap();
+        let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
+        let call = |name: &str, args: serde_json::Value| ToolCall { id: "c1".into(), name: name.into(), arguments: args };
+
+        // write: before = current file, after = content.
+        let d = approval_diff(&call("write", serde_json::json!({"path": "note.txt", "content": "new line\n"})), &policy).unwrap();
+        assert!(d.contains("-    1| old line"), "{d}");
+        assert!(d.contains("+    1| new line"), "{d}");
+        // write to a brand-new file diffs against empty content.
+        let d = approval_diff(&call("write", serde_json::json!({"path": "fresh.txt", "content": "hello\n"})), &policy).unwrap();
+        assert!(d.contains("+    1| hello"), "{d}");
+        assert!(!d.contains("-    1|"), "{d}");
+        // edit: old_string → new_string (replace_all toggles all occurrences).
+        let d = approval_diff(&call("edit", serde_json::json!({"path": "note.txt", "old_string": "old", "new_string": "new"})), &policy).unwrap();
+        assert!(d.contains("-    1| old line"), "{d}");
+        assert!(d.contains("+    1| new line"), "{d}");
+        // apply_patch: the patch text itself is the preview.
+        let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n-old line\n+new line\n*** End Patch";
+        let d = approval_diff(&call("apply_patch", serde_json::json!({"patch": patch})), &policy).unwrap();
+        assert!(d.contains("-old line") && d.contains("+new line"), "{d}");
+
+        // Long diffs are truncated at 40_000 chars with a marker.
+        let huge: String = (0..5000).map(|i| format!("line {i:04}\n")).collect();
+        let d = approval_diff(&call("write", serde_json::json!({"path": "fresh.txt", "content": huge})), &policy).unwrap();
+        assert!(d.ends_with("\n…[diff truncated]"), "tail: {:?}", d.chars().rev().take(40).collect::<String>());
+        assert_eq!(d.chars().count(), MAX_APPROVAL_DIFF_CHARS + "\n…[diff truncated]".chars().count());
+
+        // Non-file tools (and malformed arguments) have no diff.
+        assert!(approval_diff(&call("shell", serde_json::json!({"command": "rm -rf build"})), &policy).is_none());
+        assert!(approval_diff(&call("write", serde_json::json!({"path": "note.txt"})), &policy).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approval_request_event_carries_risk_and_diff_preview() {
+        let dir = temp_dir("approval_risk_diff");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/demo.rs"), "old line\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("r1", "read", serde_json::json!({"path": "tests/demo.rs"})),
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "tests/demo.rs", "content": "new line\n"})),
+            MockProvider::text("done"),
+        ];
+        let (r, log) = runner(script, &dir);
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]));
+        let stub = Arc::new(RecordingApprover { decision: ApprovalDecision::AllowOnce, calls: std::sync::atomic::AtomicUsize::new(0) });
+        let approver: Arc<dyn ApprovalHandler> = stub.clone();
+        let r = r.with_policy(policy).with_approver(approver);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("update the test", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
+        assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "test file write must ask for approval");
+        {
+            let log = log.lock().unwrap();
+            let requested = log.events().iter().find(|e| e.kind == "approval/requested").expect("approval/requested event");
+            assert_eq!(requested.data["tool"], "write");
+            assert_eq!(requested.data["risk"], "medium", "test file write is medium risk: {:?}", requested.data);
+            let diff = requested.data["diff"].as_str().expect("approval/requested must carry a diff preview");
+            assert!(diff.contains("-    1| old line"), "{diff}");
+            assert!(diff.contains("+    1| new line"), "{diff}");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("tests/demo.rs")).unwrap(), "new line\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_changed_events_carry_pre_image_handle_and_existed() {
+        let dir = temp_dir("file_changed_preimage");
+        std::fs::write(dir.join("existing.txt"), "before\n").unwrap();
+        let script = vec![
+            MockProvider::tool_call("r1", "read", serde_json::json!({"path": "existing.txt"})),
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "existing.txt", "content": "after\n"})),
+            MockProvider::tool_call("w2", "write", serde_json::json!({"path": "created.txt", "content": "fresh\n"})),
+            MockProvider::text("done"),
+        ];
+        let (r, log) = runner(script, &dir);
+        let mut cfg = RunConfig::new("mock");
+        cfg.verify_gate = false;
+        let out = r.run_turn("write files", &cfg, CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        let log = log.lock().unwrap();
+        let changed: Vec<_> = log.events().iter().filter(|e| e.kind == "file/changed").collect();
+        assert_eq!(changed.len(), 2, "{:?}", changed.iter().map(|e| &e.data).collect::<Vec<_>>());
+        let existing = changed.iter().find(|e| e.data["path"] == "existing.txt").expect("existing.txt change");
+        assert_eq!(existing.data["existed"], true);
+        let handle = existing.data["handle"].as_str().expect("pre-image handle on file/changed");
+        assert_eq!(existing.data["artifact"], existing.data["handle"]);
+        let saved = tea_tools::artifact::ArtifactStore::new(dir.join("artifacts")).load(handle).unwrap();
+        assert_eq!(saved, "before\n");
+        let created = changed.iter().find(|e| e.data["path"] == "created.txt").expect("created.txt change");
+        assert_eq!(created.data["existed"], false);
+        assert!(created.data["handle"].is_null(), "new file has no pre-image handle: {:?}", created.data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn always_allow_for_memory_verify_debug_persists_and_matches_later_calls() {
         use tea_policy::{Rule, Scope};
@@ -9018,8 +9850,31 @@ mod tests {
             "run_code must surface sub-call mutations to the kernel's file/changed pass: {:?}",
             evs.iter().filter(|e| e.kind == "file/changed").map(|e| &e.data).collect::<Vec<_>>()
         );
+        let fc = evs.iter().find(|e| e.kind == "file/changed" && e.data["path"] == "out.txt").unwrap();
+        assert_eq!(fc.data["existed"], false, "sub-call pre-image for a new file must surface as existed=false: {:?}", fc.data);
+        assert!(fc.data["handle"].is_null(), "new file has no pre-image handle: {:?}", fc.data);
         let result = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "c1").unwrap();
         assert_eq!(result.data["changed_paths"], serde_json::json!(["out.txt"]), "{:?}", result.data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ptc_subcall_pre_images_feed_file_changed_handle() {
+        let dir = temp_dir("ptc_changed_handle");
+        std::fs::write(dir.join("note.txt"), "old\n").unwrap();
+        let code = "await tools.read({ path: 'note.txt' });\nconst r = await tools.edit({ path: 'note.txt', old_string: 'old', new_string: 'new' });\ninspect('edited', r.length > 0);";
+        let (r, _mock, log) = ptc_runner(&dir, vec![run_code_call("c1", "edit a file", code), MockProvider::text("done")]);
+        let policy = Arc::new(PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]));
+        let r = r.with_policy(policy);
+        let out = r.run_turn("edit note.txt", &ptc_cfg(), CancellationToken::new()).await;
+        assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "new\n");
+        let evs = log.lock().unwrap().events().to_vec();
+        let fc = evs.iter().find(|e| e.kind == "file/changed" && e.data["path"] == "note.txt").expect("file/changed for note.txt");
+        assert_eq!(fc.data["existed"], true, "{:?}", fc.data);
+        let handle = fc.data["handle"].as_str().expect("pre-image handle");
+        let saved = tea_tools::artifact::ArtifactStore::new(dir.join("artifacts")).load(handle).unwrap();
+        assert_eq!(saved, "old\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

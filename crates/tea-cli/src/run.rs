@@ -2748,6 +2748,8 @@ mod tests {
             reason: String::new(),
             preview: String::new(),
             rememberable: true,
+            risk: None,
+            diff: None,
         });
         assert!(cfg.join("approvals_config.toml").is_file());
         let saved = tea_config::grants_for_workspace(&cfg, &ws);
