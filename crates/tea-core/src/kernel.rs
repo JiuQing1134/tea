@@ -2236,6 +2236,15 @@ impl Runner {
         );
     }
 
+    /// Push a harness-synthesized user message (gate/citation/verifier feedback)
+    /// and durably record it as a `message/injected` event so `derive_messages`
+    /// reproduces exactly what the model saw (INV-R-05).
+    fn inject_user_message(&self, messages: &mut Vec<Message>, text: impl Into<String>) {
+        let text = text.into();
+        self.emit("message/injected", serde_json::json!({ "content": text.clone() }));
+        messages.push(Message::user(text));
+    }
+
     pub fn emit(&self, kind: &str, data: serde_json::Value) {
         let mut seq = 0u64;
         if let Ok(mut log) = self.events.lock() {
@@ -3750,7 +3759,7 @@ impl Runner {
             match planner.plan_with_timeout(input, cancel.clone(), timeout).await {
                 Ok(plan) => {
                     self.emit("plan/updated", serde_json::to_value(&plan).unwrap_or_else(|_| serde_json::json!({})));
-                    messages.push(Message::user(crate::planner::render_plan_message(&plan)));
+                    self.inject_user_message(messages, crate::planner::render_plan_message(&plan));
                 }
                 Err(e) => {
                     if cancel.is_cancelled() {
@@ -3867,11 +3876,14 @@ impl Runner {
                 *lsp_errors = counts.errors;
                 if counts.errors > 0 {
                     let lines = report.format_lines(8);
-                    messages.push(Message::user(format!(
-                        "[diagnostics] The language server reported {} error(s) in changed files:\n{}\nFix these errors before finishing, then run verify.",
-                        counts.errors,
-                        lines.join("\n")
-                    )));
+                    self.inject_user_message(
+                        messages,
+                        format!(
+                            "[diagnostics] The language server reported {} error(s) in changed files:\n{}\nFix these errors before finishing, then run verify.",
+                            counts.errors,
+                            lines.join("\n")
+                        ),
+                    );
                 }
             } else {
                 *lsp_errors = 0;
@@ -3970,6 +3982,13 @@ impl Runner {
         if !images.is_empty() {
             started["images"] = serde_json::json!(images);
             user_evt["images"] = serde_json::json!(images);
+            // Snapshot the live user blocks (including uploaded image base64) so
+            // replay/derive does not depend on mutable files on disk (INV-R-05b).
+            if let Some(msg) = messages.iter().rev().find(|m| m.role == Role::User) {
+                if let Ok(blocks) = serde_json::to_value(&msg.content) {
+                    user_evt["blocks"] = blocks;
+                }
+            }
         }
         let mut turn = TurnGuard::start(self, started);
         self.emit("message/user", user_evt);
@@ -4086,7 +4105,7 @@ impl Runner {
             if let Some(q) = &self.questioner {
                 for (id, ans) in q.take_late_answers() {
                     self.emit("user_question/answered", serde_json::json!({"id": id, "answer": &ans, "late": true}));
-                    messages.push(Message::user(format!("[late answer to question {id}] {}", tea_tools::question::format_answer(&ans))));
+                    self.inject_user_message(&mut messages, format!("[late answer to question {id}] {}", tea_tools::question::format_answer(&ans)));
                 }
             }
             self.emit("step/started", serde_json::json!({"step": budget.steps, "model": cfg.model}));
@@ -4460,9 +4479,10 @@ impl Runner {
                                 "reason": "finish_reason_length",
                             }),
                         );
-                        messages.push(Message::user(
+                        self.inject_user_message(
+                            &mut messages,
                             "[harness continuation] Your previous response hit the output-token limit and any partial tool call was discarded. Continue from the last complete point. Do not repeat completed work; if the task is finished, provide the final answer without another truncated tool call.",
-                        ));
+                        );
                         continue;
                     }
                     let msg = "model response exceeded the output limit three times; refusing to accept a truncated result".to_string();
@@ -4512,9 +4532,12 @@ impl Runner {
                             if citation_intercepts == 0 {
                                 citation_intercepts += 1;
                                 let list = invalid.iter().map(|(r, reason)| format!("{r} ({reason})")).collect::<Vec<_>>().join(", ");
-                                messages.push(Message::user(format!(
-                                    "[citation gate] The final answer cites files/lines that do not exist: {list}. Correct or remove those references; only cite files and lines you actually verified."
-                                )));
+                                self.inject_user_message(
+                                    &mut messages,
+                                    format!(
+                                        "[citation gate] The final answer cites files/lines that do not exist: {list}. Correct or remove those references; only cite files and lines you actually verified."
+                                    ),
+                                );
                                 continue;
                             }
                         }
@@ -4551,9 +4574,12 @@ impl Runner {
                     self.emit("guard/incomplete", serde_json::json!({"kind": "todos", "items": pending_todos, "tier": risk_tier}));
                     if risk_tier >= 2 {
                         let list: String = pending_todos.iter().take(20).cloned().collect::<Vec<_>>().join("\n");
-                        messages.push(Message::user(format!(
-                            "[completion gate] Your todo list still has unfinished items:\n{list}\nFinish them and verify, or update the todo list to reflect reality (mark completed items); if something genuinely cannot be done, say so explicitly in your final answer."
-                        )));
+                        self.inject_user_message(
+                            &mut messages,
+                            format!(
+                                "[completion gate] Your todo list still has unfinished items:\n{list}\nFinish them and verify, or update the todo list to reflect reality (mark completed items); if something genuinely cannot be done, say so explicitly in your final answer."
+                            ),
+                        );
                         continue;
                     }
                 }
@@ -4567,9 +4593,12 @@ impl Runner {
                             .map(|h| format!("{}:{} — {}", h["path"].as_str().unwrap_or(""), h["line"], h["pattern"].as_str().unwrap_or("")))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        messages.push(Message::user(format!(
-                            "[anti-cheat guard] These changed files weaken or disable tests/checks:\n{list}\nIf you did not intend to weaken verification, revert those edits (restore the assertions/skips) and verify again. If the change is genuinely justified (e.g. the test itself was wrong), explain why with evidence in your final answer."
-                        )));
+                        self.inject_user_message(
+                            &mut messages,
+                            format!(
+                                "[anti-cheat guard] These changed files weaken or disable tests/checks:\n{list}\nIf you did not intend to weaken verification, revert those edits (restore the assertions/skips) and verify again. If the change is genuinely justified (e.g. the test itself was wrong), explain why with evidence in your final answer."
+                            ),
+                        );
                         continue;
                     }
                 }
@@ -4722,20 +4751,21 @@ impl Runner {
                                 }),
                             );
                             let detail: String = r.preview.chars().take(2000).collect();
-                            if gate_blocked {
+                            let note = if gate_blocked {
                                 // The verify call was denied by policy/approval
                                 // or blocked by a pre_tool hook, so it never
                                 // ran: tell the model why instead of reporting a
                                 // fabricated exit code.
-                                messages.push(Message::user(format!(
+                                format!(
                                     "[auto-verify] The harness tried to run `verify` after your changes but the call was blocked before execution:\n{detail}\nVerification did not run; do not claim the changes are verified. Explain what was blocked and what the user needs to approve or unblock, then finish."
-                                )));
+                                )
                             } else {
-                                messages.push(Message::user(format!(
+                                format!(
                                     "[auto-verify] The harness ran `verify` after your changes and it FAILED (exit code {:?}):\n{detail}\nFix the failure(s), then finish again.",
                                     r.exit_code
-                                )));
-                            }
+                                )
+                            };
+                            self.inject_user_message(&mut messages, note);
                             continue;
                         }
                     }
@@ -4756,9 +4786,10 @@ impl Runner {
                             "hint": "run the verify tool (build/tests) before claiming completion",
                         }),
                     );
-                    messages.push(Message::user(
+                    self.inject_user_message(
+                        &mut messages,
                         "[verify gate] You changed files in this turn but have not verified them. Run the `verify` tool (build/tests/lint) now and fix any failures before finishing. If verification is genuinely impossible, state why explicitly.",
-                    ));
+                    );
                     continue;
                 }
                 // Diagnostics gate: if the latest language-server pass reported
@@ -4783,11 +4814,14 @@ impl Runner {
                                     "hint": "fix language server errors in changed files before finishing",
                                 }),
                             );
-                            messages.push(Message::user(format!(
-                                "[diagnostics gate] The language server still reports {} error(s) in your changed files:\n{}\nFix them, then verify and finish. If an error is genuinely irrelevant (e.g. a stale index), state why explicitly.",
-                                counts.errors,
-                                lines.join("\n")
-                            )));
+                            self.inject_user_message(
+                                &mut messages,
+                                format!(
+                                    "[diagnostics gate] The language server still reports {} error(s) in your changed files:\n{}\nFix them, then verify and finish. If an error is genuinely irrelevant (e.g. a stale index), state why explicitly.",
+                                    counts.errors,
+                                    lines.join("\n")
+                                ),
+                            );
                             continue;
                         }
                     }
@@ -4839,9 +4873,12 @@ impl Runner {
                                 return RunOutcome::Error { message: msg };
                             }
                             let failures = if verdict.failures.is_empty() { "no specific failures provided".to_string() } else { verdict.failures.join("; ") };
-                            messages.push(Message::user(format!(
-                                "[verifier] Independent verification rejected the result: {failures}. Fix the failure, rerun verify if you edit files, and provide evidence before finishing."
-                            )));
+                            self.inject_user_message(
+                                &mut messages,
+                                format!(
+                                    "[verifier] Independent verification rejected the result: {failures}. Fix the failure, rerun verify if you edit files, and provide evidence before finishing."
+                                ),
+                            );
                             continue;
                         }
                     }
@@ -10430,13 +10467,20 @@ mod tests {
         let user_ev = events.iter().find(|e| e.kind == "message/user").unwrap();
         assert_eq!(user_ev.data["content"], "describe this");
         assert_eq!(user_ev.data["images"][0]["path"], img.to_string_lossy().as_ref());
+        assert!(
+            user_ev.data["blocks"].as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "image" && b["data"] == data.as_str())),
+            "message/user event snapshots the uploaded image blocks: {:?}",
+            user_ev.data
+        );
         // No images → events stay byte-compatible (no `images` key).
         let (r2, log2) = runner(vec![MockProvider::text("ok")], &dir);
         let _ = r2.run_turn("plain", &cfg, CancellationToken::new()).await;
         let events2 = log2.lock().unwrap().events().to_vec();
         let started2 = events2.iter().find(|e| e.kind == "turn/started").unwrap();
         assert!(started2.data.get("images").is_none(), "plain prompts keep the old event payload");
-        // derive_messages reconstructs the multimodal user message for resumed sessions.
+        // derive_messages reconstructs the multimodal user message for resumed sessions
+        // from the event snapshot, even after the source image is deleted.
+        std::fs::remove_file(&img).unwrap();
         let projected = tea_session::derive_messages(&events);
         let user_msg = projected.iter().find(|m| m.role == Role::User).expect("projected user message");
         assert_eq!(user_msg.text(), "describe this");
@@ -11661,7 +11705,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "counterexample INV-R-05: harness gate injections are sent to the model but never logged as message/user events, so derive_messages diverges from the live request"]
     async fn inv_r_05_derive_messages_matches_live_request_across_citation_gate() {
         let dir = temp_dir("inv_r_05");
         let provider = Arc::new(InvRecordingProvider::new(vec![

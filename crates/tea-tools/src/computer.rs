@@ -1036,6 +1036,7 @@ impl Tool for ComputerTool {
                                     json!({
                                         "call_id": call.id,
                                         "path": saved.to_string_lossy(),
+                                        "data": tea_protocol::base64_encode(&shot.png),
                                         "width": shot.width,
                                         "height": shot.height,
                                         "window_id": window_id.as_str(),

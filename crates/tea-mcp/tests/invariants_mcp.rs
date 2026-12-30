@@ -2,8 +2,8 @@
 //! helpers. No proptest-regressions files persisted.
 
 use proptest::prelude::*;
-use tea_mcp::full_tool_name;
 use tea_mcp::oauth::{base64url, pkce_challenge};
+use tea_mcp::{full_tool_name, unique_tool_name_with};
 
 fn prop_cfg() -> ProptestConfig {
     ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
@@ -54,14 +54,17 @@ fn inv_r_34_sanitization_collides_for_dotted_vs_underscored_names() {
     assert_eq!(full_tool_name("my server", "x"), full_tool_name("my/server", "x"));
 }
 
-/// TRUE invariant asserted by the counterexample: distinct (server, tool)
-/// pairs should map to distinct model-facing tool names. Fails today.
+/// INV-R-34: the registry-aware naming used by `sync_tools` gives colliding
+/// (server, tool) pairs distinct model-facing names instead of dropping one.
 #[test]
-#[ignore = "counterexample INV-R-34: MCP name sanitisation maps distinct (server, tool) pairs to the same name (a.b/a_b)"]
-fn inv_r_34_full_tool_name_is_injective() {
-    assert_ne!(full_tool_name("a.b", "search"), full_tool_name("a_b", "search"));
-    assert_ne!(full_tool_name("github", "issues.list"), full_tool_name("github", "issues_list"));
-    assert_ne!(full_tool_name("my server", "x"), full_tool_name("my/server", "x"));
+fn inv_r_34_unique_tool_name_is_injective_with_taken() {
+    let mut taken = std::collections::HashSet::new();
+    for &(server, tool) in &[("a.b", "search"), ("a_b", "search"), ("a.b", "issues.list"), ("a.b", "issues_list"), ("a__b", "c"), ("a", "b__c")] {
+        let name = unique_tool_name_with(server, tool, |candidate| taken.contains(candidate));
+        assert!(taken.insert(name.clone()), "distinct pairs must get distinct names: {server}/{tool} -> {name}");
+        assert!(name.starts_with("mcp__") && name.chars().all(is_tool_name_char), "{name}");
+    }
+    assert!(taken.iter().any(|n| n.starts_with("mcp__a_b__search-")), "suffix-based disambiguation: {taken:?}");
 }
 
 #[test]

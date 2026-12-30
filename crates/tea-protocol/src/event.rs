@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -42,6 +44,72 @@ struct WriterLock {
 impl Drop for WriterLock {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// Serializes file-backed `emit` within this process (keyed by log path), so
+/// concurrent `EventLog` handles on one file never race on seq allocation.
+static APPEND_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn append_lock_for(path: &Path) -> Arc<Mutex<()>> {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let mut map = APPEND_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
+fn trim_line_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Highest `seq` among the last complete parseable event lines of `file`.
+/// Reads backwards in chunks so the common path scans only the tail.
+fn last_persisted_seq(file: &mut File) -> Option<u64> {
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut start = len;
+    loop {
+        let chunk = start.min(64 * 1024);
+        start -= chunk;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut part = vec![0u8; chunk as usize];
+        file.read_exact(&mut part).ok()?;
+        part.extend_from_slice(&buf);
+        buf = part;
+        for line in buf.rsplit(|&b| b == b'\n') {
+            let line = trim_line_bytes(line);
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_slice::<Event>(line) {
+                return Some(ev.seq);
+            }
+        }
+        if start == 0 {
+            return None;
+        }
     }
 }
 
@@ -176,7 +244,7 @@ impl EventLog {
         // Secret redaction (Phase 5): events are persistent and may be read by
         // the UI/model/CLI, so credential-looking strings never land verbatim.
         crate::redact::redact_json(&mut data);
-        let ev = Event {
+        let mut ev = Event {
             v: 1,
             id: format!("evt_{}", uuid::Uuid::new_v4().simple()),
             seq: self.next_seq,
@@ -186,15 +254,25 @@ impl EventLog {
             kind: kind.into(),
             data,
         };
-        self.next_seq += 1;
         if self.write_error.is_none() {
-            if let Some(path) = &self.file {
+            if let Some(path) = self.file.clone() {
+                // INV-R-08: allocate the seq and append under an exclusive lock
+                // on the log file (plus the in-process per-path mutex), reading
+                // the last persisted seq while holding it. Concurrent EventLogs
+                // (even across processes) therefore never write duplicate seqs.
+                let path_lock = append_lock_for(&path);
+                let _in_process = path_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let write_result = (|| -> std::io::Result<()> {
+                    let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+                    fs2::FileExt::lock_exclusive(&file)?;
+                    let next_persisted = last_persisted_seq(&mut file).map(|last| last.saturating_add(1)).unwrap_or(1);
+                    ev.seq = ev.seq.max(next_persisted);
                     let mut line = serde_json::to_string(&ev).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                     line.push('\n');
-                    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+                    file.seek(SeekFrom::End(0))?;
                     file.write_all(line.as_bytes())?;
                     file.sync_data()?;
+                    let _ = fs2::FileExt::unlock(&file);
                     Ok(())
                 })();
                 if let Err(error) = write_result {
@@ -202,6 +280,7 @@ impl EventLog {
                 }
             }
         }
+        self.next_seq = ev.seq.saturating_add(1);
         self.events.push(ev);
         self.events.last().expect("just pushed")
     }

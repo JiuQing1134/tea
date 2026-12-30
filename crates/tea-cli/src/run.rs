@@ -1855,7 +1855,7 @@ fn mcp_tool_rows(session: &tea_mcp::McpSession) -> Vec<serde_json::Value> {
         .map(|t| {
             serde_json::json!({
                 "name": t.name,
-                "full_name": tea_mcp::full_tool_name(&session.name, &t.name),
+                "full_name": session.tool_name(&t.name),
                 "exposed": session.tool_allowed(&t.name),
                 "description": t.description,
             })

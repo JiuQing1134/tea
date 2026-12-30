@@ -102,18 +102,32 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
     let mut call_names: HashMap<String, String> = HashMap::new();
     // `cua/screenshot` side-channel events recorded before their `tool/result`
     // (call_id -> absolute PNG paths); consumed when the result is projected.
-    let mut screenshot_paths: HashMap<String, Vec<String>> = HashMap::new();
+    // `cua/screenshot` side-channel: (path, optional inline base64 snapshot).
+    let mut screenshot_paths: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
 
     for e in events {
         match e.kind.as_str() {
             "message/user" => {
                 flush_pending(&mut messages, &mut pending);
                 if let Some(content) = e.data.get("content").and_then(|v| v.as_str()) {
-                    let images: Vec<tea_protocol::ImageRef> = e.data.get("images").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-                    // Reconstruct the multimodal user message through the shared protocol
-                    // helper so count/total-byte caps and omission notes stay in lockstep
-                    // with the live request.
-                    messages.push(tea_protocol::user_message_with_images(content, &images));
+                    // New logs carry a self-contained snapshot of the live user blocks
+                    // (INV-R-05b); legacy logs fall back to rebuilding from image paths.
+                    if let Some(blocks) = e.data.get("blocks").cloned().and_then(|v| serde_json::from_value::<Vec<Block>>(v).ok()).filter(|b| !b.is_empty()) {
+                        messages.push(Message::user_blocks(blocks));
+                    } else {
+                        let images: Vec<tea_protocol::ImageRef> =
+                            e.data.get("images").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                        // Reconstruct the multimodal user message through the shared protocol
+                        // helper so count/total-byte caps and omission notes stay in lockstep
+                        // with the live request.
+                        messages.push(tea_protocol::user_message_with_images(content, &images));
+                    }
+                }
+            }
+            "message/injected" => {
+                flush_pending(&mut messages, &mut pending);
+                if let Some(content) = e.data.get("content").and_then(|v| v.as_str()) {
+                    messages.push(Message::user(content));
                 }
             }
             "message/assistant" => {
@@ -121,6 +135,13 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                 let blocks: Vec<Block> = e.data.get("blocks").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
                 if blocks.is_empty() {
                     continue;
+                }
+                // Calls in the assistant blocks identify tool results even when
+                // the per-call `tool/call` event was never emitted (INV-R-05c).
+                for block in &blocks {
+                    if let Block::ToolCall { id, name, .. } = block {
+                        call_names.insert(id.clone(), name.clone());
+                    }
                 }
                 let usage: Option<Usage> = e.data.get("usage").cloned().and_then(|v| serde_json::from_value(v).ok());
                 messages.push(Message { role: Role::Assistant, content: blocks, usage });
@@ -134,7 +155,8 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                 // Computer Use screenshot side-channel: remember the PNG path
                 // for the matching call so its ToolResult carries image content.
                 if let (Some(id), Some(path)) = (e.data.get("call_id").and_then(|v| v.as_str()), e.data.get("path").and_then(|v| v.as_str())) {
-                    screenshot_paths.entry(id.to_string()).or_default().push(path.to_string());
+                    let data = e.data.get("data").and_then(|v| v.as_str()).map(str::to_string);
+                    screenshot_paths.entry(id.to_string()).or_default().push((path.to_string(), data));
                 }
             }
             "tool/result" => {
@@ -146,8 +168,10 @@ pub fn derive_messages(events: &[Event]) -> Vec<Message> {
                 let mut content = vec![Block::text(text)];
                 // Attach screenshots taken during this call (missing/unreadable
                 // files are skipped so resumed history stays valid).
-                for path in screenshot_paths.remove(&tr.call_id).unwrap_or_default() {
-                    if let Ok(image) = Block::image_from_file(std::path::Path::new(&path)) {
+                for (path, data) in screenshot_paths.remove(&tr.call_id).unwrap_or_default() {
+                    if let Some(data) = data.filter(|d| !d.is_empty()) {
+                        content.push(Block::Image { media_type: "image/png".into(), data });
+                    } else if let Ok(image) = Block::image_from_file(std::path::Path::new(&path)) {
                         content.push(image);
                     }
                 }
@@ -323,9 +347,9 @@ mod tests {
             Block::ToolResult { call_id, content, is_error } => {
                 assert_eq!(call_id, "c1");
                 assert!(*is_error);
-                // The cut excluded `tool/call`, so derive_messages falls back to
-                // the `tool` placeholder name (same as mark_orphans_unknown).
-                assert_eq!(content[0].as_text().unwrap(), unknown_tool_result_text("tool"));
+                // The cut excluded `tool/call`, but derive_messages recovers the
+                // tool name from the assistant tool_call block.
+                assert_eq!(content[0].as_text().unwrap(), unknown_tool_result_text("shell"));
             }
             other => panic!("unexpected block {other:?}"),
         }

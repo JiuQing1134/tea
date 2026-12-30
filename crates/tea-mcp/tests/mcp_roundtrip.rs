@@ -157,19 +157,32 @@ async fn timeouts_exit_errors_allow_filter_and_no_overwrite() {
         full_name: "mcp__filt__echo".into(),
     }));
     let registered = session.register_tools(&mut reg);
-    assert!(registered.is_empty(), "existing tool must not be overwritten");
+    assert_eq!(registered.len(), 1, "colliding tool is registered under a disambiguated name: {registered:?}");
+    assert_ne!(registered[0], "mcp__filt__echo");
+    assert_eq!(session.exposed_names(), registered);
+    assert!(reg.get("mcp__filt__echo").is_some(), "existing tool stays registered");
+    assert!(reg.get(&registered[0]).is_some(), "disambiguated tool is registered too");
     session.shutdown().await;
 
-    // Two servers that sanitize to the same name: the first one wins.
+    // Two servers that sanitize to the same name: both keep their tools via disambiguation.
     let s1 = McpSession::connect(&fake_cfg("dup sow", 5000)).await.expect("connect");
     let mut cfg2 = fake_cfg("dup_sow", 5000);
     cfg2.allow_tools = Some(vec!["echo".into()]);
     let s2 = McpSession::connect(&cfg2).await.expect("connect");
     let reg2_dir = temp_dir("reg2");
     let mut reg2 = tea_tools::default_registry(reg2_dir.join("artifacts"));
-    assert_eq!(s1.register_tools(&mut reg2).len(), 8);
-    assert!(s2.register_tools(&mut reg2).is_empty(), "sanitized name collision: first server wins");
+    let names1 = s1.register_tools(&mut reg2);
+    assert_eq!(names1.len(), 8);
+    let names2 = s2.register_tools(&mut reg2);
+    assert_eq!(names2.len(), 1, "sanitized collision must not drop the second server's allowed tool");
+    let mut all = names1.clone();
+    all.extend(names2.iter().cloned());
+    let unique: std::collections::HashSet<&String> = all.iter().collect();
+    assert_eq!(unique.len(), 9, "both colliding servers keep distinct model-facing names: {all:?}");
     assert_eq!(full_tool_name("dup sow", "echo"), "mcp__dup_sow__echo");
+    assert!(names2.iter().any(|n| n.starts_with("mcp__dup_sow__echo-")), "second echo gets a deterministic suffix: {names2:?}");
+    assert!(reg2.get("mcp__dup_sow__echo").is_some());
+    assert!(reg2.get(names2.iter().find(|n| n.starts_with("mcp__dup_sow__echo-")).unwrap()).is_some());
     s1.shutdown().await;
     s2.shutdown().await;
     let _ = std::fs::remove_dir_all(&reg_dir);

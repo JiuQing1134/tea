@@ -234,6 +234,16 @@ proptest! {
                                 model.open[idx] = false;
                             }
                             ModelIntent::App => {
+                                // Window Save & Close saves every currently dirty
+                                // buffer, including ones edited after the close
+                                // confirmation was raised.
+                                for idx in 0..model.names.len() {
+                                    if model.open[idx] {
+                                        model.disk[idx] = model.buf[idx].clone();
+                                        model.original[idx] = model.buf[idx].clone();
+                                        model.dirty[idx] = false;
+                                    }
+                                }
                                 assert!(has_close(&cmds), "{ctxs}: save-and-close emits ViewportCommand::Close");
                             }
                         }

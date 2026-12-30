@@ -1194,8 +1194,9 @@ async fn reader_loop(name: String, stdout: tokio::process::ChildStdout, proc: Ar
 struct SessionInner {
     tools: RwLock<Vec<McpToolInfo>>,
     allow_tools: Option<Vec<String>>,
-    /// Full `mcp__server__tool` names currently registered by this session.
-    registered: StdMutex<HashSet<String>>,
+    /// Raw tool name -> model-facing name currently registered by this session.
+    /// Colliding names get a deterministic hash suffix (INV-R-34).
+    registered: StdMutex<HashMap<String, String>>,
 }
 
 /// A connected MCP server: client + discovered tools.
@@ -1330,7 +1331,7 @@ impl McpSession {
             name,
             client,
             server_info,
-            inner: Arc::new(SessionInner { tools: RwLock::new(tools), allow_tools: cfg.allow_tools.clone(), registered: StdMutex::new(HashSet::new()) }),
+            inner: Arc::new(SessionInner { tools: RwLock::new(tools), allow_tools: cfg.allow_tools.clone(), registered: StdMutex::new(HashMap::new()) }),
         })
     }
 
@@ -1338,9 +1339,21 @@ impl McpSession {
         tool_allowed(&self.inner.allow_tools, tool)
     }
 
-    /// Full `mcp__server__tool` names that will be registered (after filtering).
+    /// Full `mcp__server__tool` names that will be registered (after filtering,
+    /// including any collision-disambiguation suffix assigned by `sync_tools`).
     pub fn exposed_names(&self) -> Vec<String> {
-        self.tools().iter().filter(|t| self.tool_allowed(&t.name)).map(|t| full_tool_name(&self.name, &t.name)).collect()
+        let resolved = self.inner.registered.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.tools()
+            .iter()
+            .filter(|t| self.tool_allowed(&t.name))
+            .map(|t| resolved.get(&t.name).cloned().unwrap_or_else(|| full_tool_name(&self.name, &t.name)))
+            .collect()
+    }
+
+    /// Model-facing name of a raw tool after collision resolution (falls back
+    /// to the canonical sanitized name before registration).
+    pub fn tool_name(&self, raw_tool_name: &str) -> String {
+        self.inner.registered.lock().unwrap_or_else(|e| e.into_inner()).get(raw_tool_name).cloned().unwrap_or_else(|| full_tool_name(&self.name, raw_tool_name))
     }
 
     /// Register this server's current tools into `registry`. Existing tools
@@ -1352,32 +1365,36 @@ impl McpSession {
     }
 
     /// Reconcile `registry` with this session's current tool list: unregister
-    /// previously owned tools that disappeared, register new allowed tools
-    /// (skipping names owned by others), refresh owned tools' specs.
+    /// previously owned tools that disappeared, register new allowed tools,
+    /// refresh owned tools' specs. Colliding model-facing names get a
+    /// deterministic hash suffix instead of being silently dropped (INV-R-34).
     pub fn sync_tools(&self, registry: &ToolRegistry) -> (Vec<String>, Vec<String>) {
         let tools = self.tools();
         let wanted: Vec<McpToolInfo> = tools.into_iter().filter(|t| self.tool_allowed(&t.name)).collect();
-        let wanted_full: HashSet<String> = wanted.iter().map(|t| full_tool_name(&self.name, &t.name)).collect();
+        let wanted_raw: HashSet<String> = wanted.iter().map(|t| t.name.clone()).collect();
         let mut reg = self.inner.registered.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = Vec::new();
-        let old: Vec<String> = reg.iter().cloned().collect();
-        for full in old {
-            if !wanted_full.contains(&full) {
+        let old: Vec<(String, String)> = reg.iter().map(|(raw, full)| (raw.clone(), full.clone())).collect();
+        for (raw, full) in old {
+            if !wanted_raw.contains(&raw) {
                 registry.unregister(&full);
-                reg.remove(&full);
+                reg.remove(&raw);
                 removed.push(full);
             }
         }
         let mut added = Vec::new();
         for t in wanted {
-            let full = full_tool_name(&self.name, &t.name);
-            let owned = reg.contains(&full);
-            if !owned && registry.get(&full).is_some() {
-                continue; // never overwrite built-ins / another server's tool
-            }
+            let raw_name = t.name.clone();
+            let owned = reg.contains_key(&raw_name);
+            let full = if let Some(existing) = reg.get(&raw_name).cloned() {
+                existing
+            } else {
+                let own_names: HashSet<String> = reg.values().cloned().collect();
+                unique_tool_name_with(&self.name, &raw_name, |candidate| registry.get(candidate).is_some() || own_names.contains(candidate))
+            };
             registry.register_shared(Arc::new(McpTool { client: self.client.clone(), server: self.name.clone(), tool: t, full_name: full.clone() }));
             if !owned {
-                reg.insert(full.clone());
+                reg.insert(raw_name, full.clone());
                 added.push(full);
             }
         }
@@ -1504,6 +1521,40 @@ pub fn full_tool_name(server: &str, tool: &str) -> String {
     format!("mcp__{}__{}", sanitize(server), sanitize(tool))
 }
 
+/// Deterministic suffix for a colliding `(server, tool)` pair (attempt lets
+/// the caller resolve an astronomically unlikely suffix collision too).
+fn collision_suffix(server: &str, tool: &str, attempt: u32) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in server.bytes().chain([0u8]).chain(tool.bytes()).chain(attempt.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", hash as u32)
+}
+
+/// Pick a unique model-facing name: the canonical sanitized name when free,
+/// otherwise `<canonical>-<8 hex>` derived from the raw `(server, tool)` pair
+/// so distinct colliding tools remain reachable (INV-R-34).
+pub fn unique_tool_name_with(server: &str, tool: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    let base = full_tool_name(server, tool);
+    if !is_taken(&base) {
+        return base;
+    }
+    for attempt in 0u32..1000 {
+        let candidate = format!("{base}-{}", collision_suffix(server, tool, attempt));
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    let mut fallback = base.clone();
+    let mut n = 1u32;
+    while is_taken(&fallback) {
+        fallback = format!("{base}-{n}");
+        n += 1;
+    }
+    fallback
+}
+
 /// Adapter exposing one MCP tool through the Tea `Tool` trait.
 pub struct McpTool {
     pub client: Arc<McpClient>,
@@ -1561,6 +1612,25 @@ impl Tool for McpTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_tool_name_disambiguates_colliding_pairs() {
+        let a = unique_tool_name_with("a.b", "search", |_| false);
+        let b = unique_tool_name_with("a_b", "search", |name| name == a);
+        assert_eq!(a, full_tool_name("a.b", "search"));
+        assert_ne!(a, b);
+        assert!(b.starts_with(&a) && b.len() > a.len(), "{a} vs {b}");
+        assert!(b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{b}");
+        // Deterministic for the same pair and occupied set.
+        assert_eq!(unique_tool_name_with("a_b", "search", |name| name == a), b);
+        // Separator ambiguity (`__`) is also resolved.
+        let c = unique_tool_name_with("a__b", "c", |_| false);
+        let d = unique_tool_name_with("a", "b__c", |name| name == c);
+        assert_ne!(c, d);
+        // Three-way collision keeps allocating distinct names.
+        let e = unique_tool_name_with("a_b", "search", |name| name == a || name == b);
+        assert!(e != a && e != b);
+    }
 
     #[test]
     fn sse_parser_handles_multiline_data_comments_ids_and_chunk_boundaries() {

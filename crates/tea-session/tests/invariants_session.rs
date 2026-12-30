@@ -285,7 +285,7 @@ fn build_events(ops: &[EvOp]) -> Vec<Event> {
 }
 
 // ---------------------------------------------------------------------------
-// INV-R-05 (b, c): deterministic documentation of derive_messages limits.
+// INV-R-05 (b, c): image snapshots and tool-name fallback.
 // ---------------------------------------------------------------------------
 
 /// Minimal valid 1x1 RGBA PNG.
@@ -296,23 +296,63 @@ const TINY_PNG: &[u8] = &[
 ];
 
 #[test]
-fn inv_r_05b_derive_messages_rereads_image_files_from_disk() {
+fn inv_r_05b_derive_messages_uses_embedded_image_snapshot_not_disk() {
     let dir = TempDir::new("image_reload");
     let png = dir.path().join("shot.png");
     std::fs::write(&png, TINY_PNG).unwrap();
-    let events = vec![ev(1, "message/user", serde_json::json!({"content": "look", "images": [{"path": png.to_string_lossy(), "media_type": "image/png"}]}))];
+    let data = tea_protocol::base64_encode(TINY_PNG);
+    let blocks = serde_json::to_value(vec![Block::text("look"), Block::Image { media_type: "image/png".into(), data: data.clone() }]).unwrap();
+    let events = vec![ev(
+        1,
+        "message/user",
+        serde_json::json!({
+            "content": "look",
+            "images": [{"path": png.to_string_lossy(), "media_type": "image/png"}],
+            "blocks": blocks,
+        }),
+    )];
     let with_file = derive_messages(&events);
     assert!(
-        with_file[0].content.iter().any(|b| matches!(b, Block::Image { media_type, .. } if media_type == "image/png")),
-        "image is loaded from disk when present: {:?}",
+        with_file[0].content.iter().any(|b| matches!(b, Block::Image { media_type, data: d } if media_type == "image/png" && d == &data)),
+        "snapshot image is projected: {:?}",
         with_file[0]
     );
-    // Deleting the file changes the projected history for the SAME log.
+    // Deleting or changing the original file no longer changes the projection:
+    // the event's snapshot blocks are the source of truth.
     std::fs::remove_file(&png).unwrap();
     let without_file = derive_messages(&events);
-    let note = without_file[0].content.iter().filter_map(|b| b.as_text()).collect::<Vec<_>>().join(" ");
-    assert!(note.contains("[image unavailable:"), "missing image becomes a text note: {note}");
-    assert!(!with_file[0].content.iter().any(|b| b.as_text().map(|t| t.contains("[image unavailable:")).unwrap_or(false)));
+    assert_eq!(without_file, with_file, "replay is independent of files on disk");
+    // Legacy path-only events still fall back to reading the file path.
+    let legacy = vec![ev(2, "message/user", serde_json::json!({"content": "legacy", "images": [{"path": png.to_string_lossy(), "media_type": "image/png"}]}))];
+    let legacy_projected = derive_messages(&legacy);
+    let note = legacy_projected[0].content.iter().filter_map(|b| b.as_text()).collect::<Vec<_>>().join(" ");
+    assert!(note.contains("[image unavailable:"), "missing legacy file becomes a text note: {note}");
+}
+
+#[test]
+fn inv_r_05b_cua_screenshot_snapshot_survives_file_deletion() {
+    let data = tea_protocol::base64_encode(TINY_PNG);
+    let tr = ToolResult::ok("c1", "screenshot saved");
+    let events = vec![
+        ev(1, "message/user", serde_json::json!({"content": "look"})),
+        ev(2, "message/assistant", serde_json::json!({"blocks": [{"type": "tool_call", "id": "c1", "name": "computer", "arguments": {}}]})),
+        ev(
+            3,
+            "cua/screenshot",
+            serde_json::json!({"call_id": "c1", "path": "/nonexistent/deleted.png", "data": data, "width": 1, "height": 1, "window_id": "w1"}),
+        ),
+        ev(4, "tool/result", serde_json::to_value(tr).unwrap()),
+    ];
+    let msgs = derive_messages(&events);
+    let has_image = msgs.iter().any(|m| {
+        m.content.iter().any(|b| match b {
+            Block::ToolResult { content, .. } => {
+                content.iter().any(|inner| matches!(inner, Block::Image { media_type, data: d } if media_type == "image/png" && d == &data))
+            }
+            _ => false,
+        })
+    });
+    assert!(has_image, "embedded screenshot snapshot must be projected without the file: {msgs:?}");
 }
 
 #[test]
@@ -331,8 +371,8 @@ fn inv_r_05c_derive_messages_uses_placeholder_name_without_tool_call_event() {
         Block::ToolResult { content, .. } => content[0].as_text().unwrap().to_string(),
         other => panic!("unexpected {other:?}"),
     };
-    assert_eq!(text, "[tool: Error]\nnot executed: budget", "placeholder name is used (documented limitation INV-R-05c)");
-    // With the tool/call event present the real tool name is used.
+    assert_eq!(text, "[shell: Error]\nnot executed: budget", "tool name is recovered from the assistant tool_call block");
+    // With the tool/call event present the real tool name is used too.
     let mut with_call = events.clone();
     with_call.insert(2, ev(3, "tool/call", serde_json::json!({"call_id": "c1", "name": "shell", "args": {}})));
     with_call[3].seq = 4;
