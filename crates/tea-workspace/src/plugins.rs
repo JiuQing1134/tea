@@ -905,8 +905,8 @@ pub fn audit_plugin_active(config_dir: &Path) -> bool {
 /// stdin) and parse its single-JSON-object reply (stdout). See
 /// `plugins/tea-audit/src/protocol.rs`.
 pub fn call_audit_plugin(config_dir: &Path, request: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let bin = audit_plugin_bin(config_dir)
-        .ok_or_else(|| "tea-audit plugin engine is not installed (install the audit plugin in Settings → Plugins)".to_string())?;
+    let bin =
+        audit_plugin_bin(config_dir).ok_or_else(|| "tea-audit plugin engine is not installed (install the audit plugin in Settings → Plugins)".to_string())?;
     let mut cmd = if cfg!(windows) && matches!(bin.extension().and_then(|e| e.to_str()), Some("cmd") | Some("bat")) {
         let mut c = quiet_command(std::ffi::OsStr::new("cmd"));
         c.arg("/C").arg(&bin);
@@ -1005,11 +1005,8 @@ fn rustup_toolchains(cargo: &Path) -> Vec<String> {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
     };
-    let mut names: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
-        .filter(|n| !n.is_empty())
-        .collect();
+    let mut names: Vec<String> =
+        String::from_utf8_lossy(&output.stdout).lines().filter_map(|l| l.split_whitespace().next().map(str::to_string)).filter(|n| !n.is_empty()).collect();
     names.sort_by_key(|n| (!n.contains("windows-gnu"), n.contains("nightly"), n.clone()));
     names
 }
@@ -1100,6 +1097,7 @@ pub fn build_audit_plugin_binary(config_dir: &Path) -> Result<PathBuf, String> {
 /// 2. compiles its standalone Rust crate into `<plugin>/bin/tea-audit-plugin[.exe]`
 ///    (Tea's own binaries contain no audit engine);
 /// 3. leaves enabling to a separate explicit user step.
+///
 /// `TEA_AUDIT_PLUGIN_PATH` overrides the source with a local plugin directory
 /// (development / offline / tests).
 pub fn install_audit_plugin(config_dir: &Path) -> Result<PluginInfo, String> {
@@ -1617,11 +1615,7 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         let stub = r#"{"blocked":false,"from_cache":false,"verdict":"safe","summary":"ok","model":"stub","kind":"skill","id":"demo"}"#;
         #[cfg(windows)]
-        std::fs::write(
-            bin_dir.join("tea-audit-plugin.cmd"),
-            format!("@echo off\r\nmore >nul\r\necho {}\r\n", stub),
-        )
-        .unwrap();
+        std::fs::write(bin_dir.join("tea-audit-plugin.cmd"), format!("@echo off\r\nmore >nul\r\necho {}\r\n", stub)).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
