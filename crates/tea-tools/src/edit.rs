@@ -494,3 +494,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "L1\nL2\nl3\n");
     }
 }
+
+#[cfg(test)]
+#[path = "edit_props.rs"]
+mod props;

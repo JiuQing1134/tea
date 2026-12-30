@@ -544,3 +544,7 @@ mod tests {
         assert!(r.preview.contains("cancelled"), "{}", r.preview);
     }
 }
+
+#[cfg(test)]
+#[path = "verify_props.rs"]
+mod props;

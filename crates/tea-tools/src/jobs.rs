@@ -977,3 +977,7 @@ mod tests {
         assert!(!truncated);
     }
 }
+
+#[cfg(test)]
+#[path = "jobs_props.rs"]
+mod props;
