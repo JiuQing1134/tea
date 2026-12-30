@@ -158,7 +158,7 @@ TEA_BIN=E:/tea-build/target/release/te.exe E:/tea-build/target/release/tea-nativ
 
 ```bash
 cargo build --release -p tea-cli
-cargo test --workspace          # 566 个用例（含 tea-host 12、tea-native 38、tea-xtask 8）
+cargo test --workspace          # 1481 个用例（含 tea-native 205、tea-xtask 8）
 cargo run -p tea-eval       # 22 个 mock 场景
 ```
 
@@ -168,7 +168,7 @@ cargo run -p tea-eval       # 22 个 mock 场景
 
 ```bash
 cargo build --release -p tea-native      # 优化 + strip，产物约 25 MB；build.rs 用 windres 嵌入 exe 图标
-cargo test -p tea-native                 # 38 个用例：主题 / 状态机 / i18n / diff / pricing / 语法高亮 / DAP 调试引擎（tea-fake-dap 端到端）/ 统一搜索排序 / Markdown / 安全区 / 无头 UI 流程
+cargo test -p tea-native                 # 205 个用例：主题 / 状态机 / i18n / diff（含双边对齐）/ pricing / 语法高亮 / DAP 调试引擎（tea-fake-dap 端到端）/ 统一搜索排序 / Markdown / 安全区 / Agent 互通 / 改动审阅 / 停靠聊天 / 命令面板 / 无头 UI 流程
 cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```
 
@@ -210,6 +210,7 @@ RELEASE.md              发布说明、配置速查、验证清单、已知限�
 
 ## 验证与实测
 
+- **第五十轮（2026-12-30：改动双边对比 / Agent 互通总线 / CLI 订阅 / 停靠聊天 / Kettu 借鉴）**：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **1481** / eval **22/22** / CLI smoke ok / native **205**）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；安装包 `release/Tea_0.1.0_x64-setup.exe`（32,047,082 B，sha256 `cdbfb365…9f13`）静默覆盖安装 `D:\Applications\Tea`；截图核对（`D:/tea-scratch/shots-r50/`：主界面含欢迎页本地时间 / 命令面板 / 聊天停靠侧边栏 / 聊天浮动窗口 / AI 改动作用域）。注意：本机 `icacls` 被端点策略拦截（exit -1 无输出），`tea-tools/tests/lowbox.rs` 自跳过并打印原因；`tea-bus` 文档示例标 `ignore`（工作区 doctest 链接对本机非 ASCII 路径环境敏感）。
 - **dsh parity（第四十六~四十七轮，2026-12-29）**：吸收 DeepSeek Harness 0.4.0-rc.1 能力——取消步数限制（每步默认 300 s、无总时限）、压缩阈值对齐、纯 Rust `tea-search` 全文搜索、会话删除 registry/tombstone/gc、格式代际模块、`present`/`ask_user_question`、`tea-team` 跨厂商 Team 板（工具/CLI/RPC/桌面视图/bridge `team` 模式/Hub 同步+auto_nudge）、`tea-cua` Windows Computer Use（按 exe 授权、RPC consent、桌面设置与授权卡、截图进模型）、`tea-audit` 审计门禁（安装/首次使用/内容变化 + 提示词与 skill）、`tea-market`（`plugin_market` / `workspace_dependencies`）与自适应模型缺陷对冲（L0 静态规则 + 风险分层 + `guard/*` 事件 + `turn/ended` 真相字段）。最终验证：`cargo test --workspace --offline` **1281 passed / 0 failed**（85 个测试目标）、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过、`cargo fmt --all -- --check` 通过。
 - 多 Agent 控制面（第四十二轮，2026-12-29）：`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **824** / eval **22/22** / CLI smoke ok / native **140**）；`cargo fmt --all -- --check` 与 `cargo clippy -p tea-agents -p tea-cli -p tea-native --all-targets -- -D warnings` 通过；`tea-agents` 另含 47 单元 + 14 ACP + 4 假 CLI 端到端（Claude 接管/排队/自动指导、Codex fork/steer/审批、ACP 权限与多轮）；真实本机验证 Claude 后台 spawn→时间线→同会话续聊→stop、Codex spawn（隔离 home）→跨进程 resume 续聊。详见 `TEA-PLAN.md` §30 与 [crates/tea-agents/README.md](crates/tea-agents/README.md)。
 - 第三十二轮桌面端 bug 修复验证（2026-12-28，历史记录）：Rust workspace **578** 用例（tea-native 39、tea-xtask 8、tea-host 14）全部通过，`tea-eval` **22/22**；`cargo fmt --all -- --check`、`cargo clippy --offline -p tea-native -p tea-host -p tea-llm -p tea-rpc -p tea-core -p tea-cli --all-targets -- -D warnings`、`cargo test --offline --workspace` 与 `cargo xtask release-check` 均通过；RPC 冒烟 12/12。第 32 轮修复见 [RELEASE.md](RELEASE.md) §18；第 31 轮界面改动见 §17；R1–R12 的修复范围、验收项与记录见 [docs/AUDIT-REMEDIATION-PLAN.md](docs/AUDIT-REMEDIATION-PLAN.md)。
