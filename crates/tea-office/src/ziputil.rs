@@ -103,6 +103,14 @@ pub fn validate_xml(xml: &str) -> Result<()> {
     Ok(())
 }
 
+/// True for characters allowed in XML 1.0 documents (including in character
+/// references): `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+/// Other C0 controls (e.g. `\u{1}`, `\u{8}`, `\u{1F}`) cannot be represented
+/// even as numeric entities and make Word/Excel reject the package.
+fn is_xml_1_0_char(c: char) -> bool {
+    matches!(c, '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -112,6 +120,9 @@ pub fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // Drop characters that XML 1.0 cannot carry at all so generated
+            // OOXML stays well-formed for strict consumers.
+            c if !is_xml_1_0_char(c) => {}
             _ => out.push(ch),
         }
     }
