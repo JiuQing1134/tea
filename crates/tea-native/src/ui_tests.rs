@@ -2834,14 +2834,34 @@ fn mcp_services_page_manual_crud_plugin_rows_market_and_install() {
     h.app.open_mcp_page(&h.ctx);
     h.step(vec![]);
     h.step(vec![]);
+    let menu_rect = |h: &Headless, key: &str| -> Rect {
+        h.app
+            .catalog_action_rects
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("missing menu rect {key}: {:?}", h.app.catalog_action_rects))
+    };
+    let menu_has = |h: &Headless, key: &str| h.app.catalog_action_rects.iter().any(|(k, _)| k == key);
     assert_eq!(h.app.settings_page, SettingsPage::Mcp);
     assert!(h.app.settings_nav_rects.iter().any(|(p, _)| *p == SettingsPage::Mcp), "Tools nav includes MCP services");
     assert!(h.app.mcp.installed.iter().any(|r| r.name() == "plug-mcp" && matches!(r.source, crate::app::McpSource::Plugin(_))));
     assert!(h.app.mcp.action_rects.contains_key("mcp_add"));
     assert!(h.app.mcp.action_rects.contains_key("mcp_row:plug-mcp"));
-    assert!(!h.app.mcp.action_rects.contains_key("mcp_edit:plug-mcp"), "plugin MCP rows are read-only");
-    assert!(!h.app.mcp.action_rects.contains_key("mcp_delete:plug-mcp"));
-    assert!(h.app.mcp.action_rects.contains_key("mcp_test:plug-mcp"), "plugin MCP rows can be tested");
+    assert!(h.app.mcp.action_rects.contains_key("mcp_menu:plug-mcp"), "installed rows show a small gear menu button");
+    assert!(!menu_has(&h, "mcp_edit:plug-mcp"), "plugin MCP rows are read-only");
+    assert!(!menu_has(&h, "mcp_delete:plug-mcp"));
+    assert!(!menu_has(&h, "mcp_test:plug-mcp"), "test lives in the gear menu");
+    h.app.state.toasts.clear();
+    let gear = *h.app.mcp.action_rects.get("mcp_menu:plug-mcp").expect("plugin gear rect");
+    h.click(gear.center().x, gear.center().y);
+    h.step(vec![]);
+    assert!(h.app.catalog_menu.is_some(), "gear opens the row action menu");
+    assert!(menu_has(&h, "mcp_test:plug-mcp"), "plugin MCP gear menu offers Test connection");
+    assert!(!menu_has(&h, "mcp_edit:plug-mcp"), "plugin rows stay read-only in the menu");
+    assert!(!menu_has(&h, "mcp_delete:plug-mcp"), "plugin-managed servers cannot be uninstalled here");
+    h.app.catalog_menu = None;
+    h.step(vec![]);
 
     // Manual add through the form state + save path (writes mcp_config.toml).
     h.app.start_add_mcp();
@@ -2861,20 +2881,36 @@ fn mcp_services_page_manual_crud_plugin_rows_market_and_install() {
     h.step(vec![]);
     let added = h.app.mcp.installed.iter().find(|r| r.name() == "demo").expect("demo row listed").clone();
     assert!(added.entry.enabled && added.entry.args == vec!["--stdio", "--flag value"]);
-    assert!(h.app.mcp.action_rects.contains_key("mcp_toggle:demo"));
-    assert!(h.app.mcp.action_rects.contains_key("mcp_edit:demo"));
-    assert!(h.app.mcp.action_rects.contains_key("mcp_delete:demo"));
+    assert!(h.app.mcp.action_rects.contains_key("mcp_row:demo"));
+    assert!(h.app.mcp.action_rects.contains_key("mcp_menu:demo"));
+    assert!(!menu_has(&h, "mcp_toggle:demo"), "list keeps only name + gear");
+    assert!(!menu_has(&h, "mcp_edit:demo"));
+    assert!(!menu_has(&h, "mcp_delete:demo"));
 
-    // Toggle disabled through the row switch.
-    let toggle = *h.app.mcp.action_rects.get("mcp_toggle:demo").expect("toggle rect");
+    // Toggle disabled through the gear menu.
+    h.app.state.toasts.clear();
+    let gear = *h.app.mcp.action_rects.get("mcp_menu:demo").expect("demo gear rect");
+    h.click(gear.center().x, gear.center().y);
+    h.step(vec![]);
+    assert!(menu_has(&h, "mcp_toggle:demo"));
+    assert!(menu_has(&h, "mcp_edit:demo"));
+    assert!(menu_has(&h, "mcp_test:demo"));
+    assert!(menu_has(&h, "mcp_delete:demo"));
+    let toggle = menu_rect(&h, "mcp_toggle:demo");
     h.click(toggle.center().x, toggle.center().y);
     h.step(vec![]);
     assert!(!h.app.mcp.installed.iter().find(|r| r.name() == "demo").unwrap().entry.enabled);
     let stored = tea_config::mcp_config::load_user_mcp_config(&cfg).unwrap();
     assert!(!stored.servers.iter().find(|s| s.name == "demo").unwrap().enabled);
 
-    // Edit: change command/args and save.
-    h.app.start_edit_mcp("demo");
+    // Edit via the gear menu: change command/args and save.
+    h.app.state.toasts.clear();
+    let gear = *h.app.mcp.action_rects.get("mcp_menu:demo").expect("demo gear rect");
+    h.click(gear.center().x, gear.center().y);
+    h.step(vec![]);
+    let edit = menu_rect(&h, "mcp_edit:demo");
+    h.click(edit.center().x, edit.center().y);
+    h.step(vec![]);
     {
         let d = h.app.mcp.form.as_mut().expect("edit form");
         d.command = "demo-mcp-v2".into();
@@ -2887,21 +2923,20 @@ fn mcp_services_page_manual_crud_plugin_rows_market_and_install() {
     assert_eq!(edited.timeout_ms, Some(45000));
     assert_eq!(edited.env.get("API_KEY").map(String::as_str), Some("secret-value"), "edit preserves existing secrets");
 
-    // Delete requires the inline confirm click (no accidental deletion).
+    // Uninstall via the gear menu removes the user server immediately.
     h.step(vec![]);
-    let del = *h.app.mcp.action_rects.get("mcp_delete:demo").expect("delete rect");
+    h.app.state.toasts.clear();
+    let gear = *h.app.mcp.action_rects.get("mcp_menu:demo").expect("demo gear rect");
+    h.click(gear.center().x, gear.center().y);
+    h.step(vec![]);
+    let del = menu_rect(&h, "mcp_delete:demo");
     h.click(del.center().x, del.center().y);
-    h.step(vec![]);
-    assert_eq!(h.app.mcp.confirm_delete.as_deref(), Some("demo"));
-    assert!(h.app.mcp.installed.iter().any(|r| r.name() == "demo"), "not deleted before confirmation");
-    let confirm = *h.app.mcp.action_rects.get("mcp_confirm_delete:demo").expect("confirm delete rect");
-    h.click(confirm.center().x, confirm.center().y);
     h.step(vec![]);
     assert!(!h.app.mcp.installed.iter().any(|r| r.name() == "demo"));
     assert!(!tea_config::mcp_config::load_user_mcp_config(&cfg).unwrap().servers.iter().any(|s| s.name == "demo"));
 
-    // Test button on a row launches the background connection test and stores a failure for an
-    // unknown binary (no server process needs to exist).
+    // Test connection via the gear menu launches the background test and stores a failure
+    // for an unknown binary (no server process needs to exist).
     h.app.start_add_mcp();
     {
         let d = h.app.mcp.form.as_mut().unwrap();
@@ -2910,7 +2945,12 @@ fn mcp_services_page_manual_crud_plugin_rows_market_and_install() {
     }
     assert!(h.app.save_mcp_draft());
     h.step(vec![]);
-    let test_rect = *h.app.mcp.action_rects.get("mcp_test:bad").expect("test rect");
+    h.app.state.toasts.clear();
+    let gear = *h.app.mcp.action_rects.get("mcp_menu:bad").expect("bad gear rect");
+    h.app.state.toasts.clear();
+    h.click(gear.center().x, gear.center().y);
+    h.step(vec![]);
+    let test_rect = menu_rect(&h, "mcp_test:bad");
     h.click(test_rect.center().x, test_rect.center().y);
     assert!(matches!(h.app.mcp.test_results.get("bad"), Some(crate::app::McpTestResult::Running)));
     assert!(
@@ -5884,4 +5924,98 @@ fn agent_trace_window_native_viewport_close_and_reopen() {
     let _ = std::fs::remove_dir_all(&cfg);
     let _ = std::fs::remove_dir_all(&claude_home);
     let _ = std::fs::remove_dir_all(&codex_home);
+}
+
+#[test]
+fn compact_catalog_rows_open_detail_tabs_and_gear_menu() {
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.left_view = LeftView::Skills;
+    h.app.skills.loading = false;
+    h.app.skills.error = None;
+    h.app.skills.results = vec![
+        serde_json::json!({
+            "name": "alpha",
+            "description": "Alpha repository introduction",
+            "installed": false,
+            "removable": true,
+            "managed": true,
+            "source": "repo",
+            "content": "# Alpha\nRepository introduction body"
+        }),
+        serde_json::json!({
+            "name": "beta",
+            "description": "Beta repository introduction",
+            "installed": true,
+            "removable": true,
+            "managed": true,
+            "source": "installed",
+            "content": "# Beta\nInstalled skill body"
+        }),
+    ];
+    h.app.plugins.loading = false;
+    h.app.plugins.error = None;
+    h.app.plugins.results = vec![serde_json::json!({
+        "name": "plug",
+        "description": "Plugin repository introduction",
+        "installed": true,
+        "enabled": true,
+        "removable": true,
+        "source": "repo",
+        "content": "# plug\nPlugin body"
+    })];
+    h.step(vec![]);
+    h.step(vec![]);
+
+    let row = |h: &Headless, key: &str| -> Rect {
+        h.app.catalog_row_rects.iter().find(|(k, _)| k == key).map(|(_, r)| *r).unwrap_or_else(|| panic!("missing {key}: {:?}", h.app.catalog_row_rects))
+    };
+    let alpha = row(&h, "skill:alpha");
+    let beta = row(&h, "skill:beta");
+    assert!(alpha.height() <= 36.0 && beta.height() <= 36.0, "compact rows: {alpha:?} {beta:?}");
+    assert!(find_text_rect(&h.shapes, "Alpha repository introduction").is_none(), "list rows keep only the name; description lives in the detail tab");
+    assert!(find_text_rect(&h.shapes, "beta").is_some());
+
+    // Clicking a row opens a VS Code-style detail tab in the main column.
+    h.click(alpha.center().x, alpha.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.active_tab, "catalog:skill:alpha");
+    assert!(h.app.tabs.iter().any(|t| t.id == "catalog:skill:alpha" && t.kind == crate::app::TabKind::Catalog));
+    assert!(h.app.catalog_details.contains_key("catalog:skill:alpha"));
+    h.step(vec![]);
+    assert!(find_text_rect(&h.shapes, "Repository introduction body").is_some(), "detail tab renders the repository introduction");
+    assert!(find_text_rect(&h.shapes, "Alpha repository introduction").is_some(), "detail tab shows the description/intro");
+
+    // Clicking another row opens/updates its own detail tab; closing removes its cache.
+    h.click(beta.center().x, beta.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.active_tab, "catalog:skill:beta");
+    assert!(h.app.tabs.iter().any(|t| t.id == "catalog:skill:alpha"), "prior detail tab stays available");
+    h.app.close_tab("catalog:skill:alpha");
+    assert!(!h.app.catalog_details.contains_key("catalog:skill:alpha"));
+
+    // Installed rows show a small gear; its menu contains real actions and closes on blank click.
+    h.app.state.toasts.clear();
+    let gear = pos2(beta.right() - 18.0, beta.center().y);
+    h.click(gear.x, gear.y);
+    h.step(vec![]);
+    assert!(h.app.catalog_menu.is_some(), "gear opens the action menu");
+    assert!(h.app.catalog_action_rects.iter().any(|(k, _)| k == "skill_remove:beta"), "skill gear menu offers Uninstall: {:?}", h.app.catalog_action_rects);
+    h.click(640.0, 10.0);
+    h.step(vec![]);
+    assert!(h.app.catalog_menu.is_none(), "clicking blank closes the gear menu");
+
+    // Plugins use the same compact row/gear pattern with Enable/Disable + Uninstall.
+    h.app.left_view = LeftView::Plugins;
+    h.step(vec![]);
+    h.step(vec![]);
+    let prow = row(&h, "plugin:plug");
+    assert!(prow.height() <= 36.0, "compact plugin row: {prow:?}");
+    assert!(find_text_rect(&h.shapes, "Plugin repository introduction").is_none(), "plugin description lives in details");
+    h.app.state.toasts.clear();
+    h.click(prow.right() - 18.0, prow.center().y);
+    h.step(vec![]);
+    assert!(h.app.catalog_menu.is_some());
+    assert!(h.app.catalog_action_rects.iter().any(|(k, _)| k == "plugin_disable:plug"), "enabled plugin menu offers Disable: {:?}", h.app.catalog_action_rects);
+    assert!(h.app.catalog_action_rects.iter().any(|(k, _)| k == "plugin_remove:plug"), "gear menu owns Uninstall");
+    h.app.catalog_menu = None;
 }

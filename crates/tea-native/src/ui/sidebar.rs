@@ -11,11 +11,11 @@
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{ActivityTab, Dialog, ItemDraft, LeftView, NativeApp, RailMenu, SessionMenu, SettingsPage};
+use crate::app::{ActivityTab, CatalogKind, CatalogMenu, Dialog, ItemDraft, LeftView, NativeApp, RailMenu, SessionMenu, SettingsPage};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
-use crate::ui::{deepen, hand_cursor, row_fill, Btn as BtnStyle};
+use crate::ui::{deepen, hand_cursor, row_fill, Btn as BtnStyle, CatalogRowAction};
 
 /// Width of the always-visible activity rail at the far left of the body.
 pub const RAIL_W: f32 = 46.0;
@@ -951,63 +951,60 @@ fn skills_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, show_re
     ui.add_space(4.0);
 }
 
-/// Skills results body: error line, result cards and the empty-state label.
+/// Skills results body: compact rows (name + small Install button, or a small gear menu
+/// once installed). Clicking the name opens the detail tab in the main column.
 fn skills_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     if let Some(e) = &app.skills.error {
         ui.label(RichText::new(e).size(11.5).color(pal.danger));
     }
     let results = app.skills.results.clone();
+    let loading = app.skills.loading;
     let results_empty = results.is_empty();
+    let mut open: Option<Value> = None;
+    let mut pending: Option<(String, bool)> = None; // (name, remove)
+    let mut menu: Option<CatalogMenu> = None;
     for r in results {
         let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
-        let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let managed = r.get("managed").and_then(|v| v.as_bool()).unwrap_or(true);
-        let removable = r.get("removable").and_then(|v| v.as_bool()).unwrap_or(installed && managed);
-        let ecosystem = r.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let origin = r.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        egui::Frame::new()
-            .fill(pal.surface_2)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(crate::ui::R_MD))
-            .inner_margin(egui::Margin::same(9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // Name + description on top, action buttons in their own wrapping row: long
-                // skill names and long translations can never overlap the buttons.
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
-                    if source == "external" || source == "repo" {
-                        let label = crate::ui::sources::eco_label(&ecosystem).unwrap_or(if source == "repo" { "Repository" } else { "External" });
-                        crate::ui::pill(ui, pal, label, pal.violet, pal.violet_soft, crate::ui::alpha(pal.violet, 70)).on_hover_text(origin.clone());
-                        ui.add_space(2.0);
-                    }
-                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if removable {
-                            let remove = crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.skills.loading);
-                            // External skills/plugins (Claude Code / Codex / repos) are only
-                            // hidden in Tea; their source files are never deleted.
-                            let remove = if !managed { remove.on_hover_text(t("Remove from Tea (keeps Claude/Codex source files)")) } else { remove };
-                            if remove.clicked() {
-                                app.skill_action(Some(&name), None, None, true, ctx);
-                            }
-                        }
-                        if !installed && crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.skills.loading).clicked() {
-                            app.skill_action(Some(&name), None, None, false, ctx);
-                        }
-                        if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
-                            app.open_catalog_detail(ctx, r.clone(), false);
-                        }
-                    });
-                });
-            });
+        let removable = r.get("removable").and_then(|v| v.as_bool()).unwrap_or(installed);
+        let install_label = t("Install");
+        let gear_tip = t("Settings");
+        let action = if installed {
+            if removable {
+                CatalogRowAction::Gear { enabled: !loading, tip: &gear_tip }
+            } else {
+                CatalogRowAction::None
+            }
+        } else {
+            CatalogRowAction::Button { label: &install_label, kind: BtnStyle::Soft, enabled: !loading, tip: "" }
+        };
+        let row = crate::ui::catalog_row(ui, pal, &name, action);
+        app.catalog_row_rects.push((format!("skill:{name}"), row.row_rect));
+        if row.opened {
+            open = Some(r.clone());
+        }
+        if row.button_clicked && !loading {
+            if installed {
+                if let Some(anchor) = row.button_rect {
+                    menu = Some(CatalogMenu { kind: CatalogKind::Skill, item: r.clone(), anchor });
+                }
+            } else {
+                pending = Some((name.clone(), false));
+            }
+        }
         ui.add_space(3.0);
     }
+    if let Some(item) = open {
+        app.open_catalog_tab(CatalogKind::Skill, item);
+    }
+    if let Some((name, remove)) = pending {
+        app.skill_action(Some(&name), None, None, remove, ctx);
+    }
+    if let Some(m) = menu {
+        app.catalog_menu = Some(m);
+    }
+    crate::ui::overlays::draw_catalog_menu(app, ctx);
     if results_empty && !app.skills.loading && app.skills.error.is_none() {
         ui.label(RichText::new(t("No skills found")).size(11.5).color(pal.muted));
     }
@@ -1059,74 +1056,60 @@ fn plugins_toolbar(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, show_r
     ui.add_space(4.0);
 }
 
-/// Plugins results body: error line, result cards and the empty-state label.
+/// Plugins results body: compact rows (name + small Install button, or a small gear menu
+/// once installed). Clicking the name opens the detail tab in the main column.
 fn plugins_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
     let pal = app.theme.palette();
     if let Some(e) = &app.plugins.error {
         ui.label(RichText::new(e).size(11.5).color(pal.danger));
     }
     let results = app.plugins.results.clone();
+    let loading = app.plugins.loading;
     let results_empty = results.is_empty();
+    let mut open: Option<Value> = None;
+    let mut install: Option<String> = None;
+    let mut menu: Option<CatalogMenu> = None;
     for r in results {
         let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let desc = r.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let installed = r.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
-        let enabled = r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         let removable = r.get("removable").and_then(|v| v.as_bool()).unwrap_or(installed);
-        let ecosystem = r.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let origin = r.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let source = r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        egui::Frame::new()
-            .fill(pal.surface_2)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(crate::ui::R_MD))
-            .inner_margin(egui::Margin::same(9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // Name + description on top, action buttons in their own wrapping row: three
-                // buttons (Remove / Disable / View) fit under the text instead of over it.
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    let name_show = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(12.0), ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(name_show).size(12.0).color(pal.text).strong()).selectable(false)).on_hover_text(&name);
-                    if !ecosystem.is_empty() && source != "installed" {
-                        let label = crate::ui::sources::eco_label(&ecosystem).unwrap_or("External");
-                        crate::ui::pill(ui, pal, label, pal.violet, pal.violet_soft, crate::ui::alpha(pal.violet, 70)).on_hover_text(origin.clone());
-                        ui.add_space(2.0);
-                    }
-                    ui.add(egui::Label::new(RichText::new(crate::ui::truncate(&desc, 110)).size(11.0).color(pal.muted)).wrap());
-                    if installed && !enabled {
-                        ui.add_space(3.0);
-                        crate::ui::pill(ui, pal, &t("Installed · disabled"), pal.warning, pal.warning_soft, pal.border)
-                            .on_hover_text(t("Review before enabling: disabled plugins cannot run hooks, MCP servers, or tools."));
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if removable {
-                            let remove = crate::ui::text_button(ui, pal, &t("Remove"), BtnStyle::DangerGhost, !app.plugins.loading);
-                            // External (Claude Code / Codex) and repository entries are hidden
-                            // in Tea without touching their source directories.
-                            let remove = if !installed { remove.on_hover_text(t("Remove from Tea (keeps Claude/Codex source files)")) } else { remove };
-                            if remove.clicked() {
-                                app.plugin_action("remove", &name, ctx);
-                            }
-                        }
-                        if installed {
-                            let verb = if enabled { "disable" } else { "enable" };
-                            if crate::ui::text_button(ui, pal, &t(if enabled { "Disable" } else { "Enable" }), BtnStyle::Ghost, !app.plugins.loading).clicked()
-                            {
-                                app.plugin_action(verb, &name, ctx);
-                            }
-                        } else if crate::ui::text_button(ui, pal, &t("Install"), BtnStyle::Soft, !app.plugins.loading).clicked() {
-                            app.plugin_action("install", &name, ctx);
-                        }
-                        if crate::ui::text_button(ui, pal, &t("View"), BtnStyle::Ghost, true).clicked() {
-                            app.open_catalog_detail(ctx, r.clone(), true);
-                        }
-                    });
-                });
-            });
+        let install_label = t("Install");
+        let gear_tip = t("Settings");
+        let action = if installed {
+            if removable {
+                CatalogRowAction::Gear { enabled: !loading, tip: &gear_tip }
+            } else {
+                CatalogRowAction::None
+            }
+        } else {
+            CatalogRowAction::Button { label: &install_label, kind: BtnStyle::Soft, enabled: !loading, tip: "" }
+        };
+        let row = crate::ui::catalog_row(ui, pal, &name, action);
+        app.catalog_row_rects.push((format!("plugin:{name}"), row.row_rect));
+        if row.opened {
+            open = Some(r.clone());
+        }
+        if row.button_clicked && !loading {
+            if installed {
+                if let Some(anchor) = row.button_rect {
+                    menu = Some(CatalogMenu { kind: CatalogKind::Plugin, item: r.clone(), anchor });
+                }
+            } else {
+                install = Some(name.clone());
+            }
+        }
         ui.add_space(3.0);
     }
+    if let Some(item) = open {
+        app.open_catalog_tab(CatalogKind::Plugin, item);
+    }
+    if let Some(name) = install {
+        app.plugin_action("install", &name, ctx);
+    }
+    if let Some(m) = menu {
+        app.catalog_menu = Some(m);
+    }
+    crate::ui::overlays::draw_catalog_menu(app, ctx);
     if results_empty && !app.plugins.loading && app.plugins.error.is_none() {
         ui.label(RichText::new(t("No plugins found")).size(11.5).color(pal.muted));
     }

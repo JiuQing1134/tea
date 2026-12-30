@@ -287,6 +287,9 @@ pub enum TabKind {
     /// Side-by-side review of one AI file change (`diff:<path>`): before/after columns
     /// with Confirm / Revert actions. Drawn full width even while split mode is on.
     Diff,
+    /// Built-in catalog detail page (skill / plugin / MCP server market or installed row),
+    /// opened from the compact Skills / Plugins / MCP lists like a VS Code extension tab.
+    Catalog,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +313,8 @@ pub enum MainSurface {
     File { path: String },
     /// Side-by-side AI change review (`diff:<path>` tab).
     Diff { path: String },
+    /// Catalog detail tab (key into `NativeApp::catalog_details`).
+    Catalog { key: String },
     /// Selected agent detail in the Agents view.
     AgentDetail { key: String },
     /// New-agent form in the Agents view.
@@ -554,6 +559,36 @@ pub struct CatalogState {
     pub results: Vec<Value>,
     pub installed: Vec<Value>,
     pub detail: Option<Value>,
+}
+
+/// Kind of a compact catalog row / detail tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CatalogKind {
+    Skill,
+    Plugin,
+    McpInstalled,
+    McpMarket,
+}
+
+impl CatalogKind {
+    pub fn key_prefix(self) -> &'static str {
+        match self {
+            CatalogKind::Skill => "skill",
+            CatalogKind::Plugin => "plugin",
+            CatalogKind::McpInstalled => "mcp-installed",
+            CatalogKind::McpMarket => "mcp-market",
+        }
+    }
+}
+
+/// Open gear menu anchored to a compact list row.
+#[derive(Clone)]
+pub struct CatalogMenu {
+    pub kind: CatalogKind,
+    /// Row item payload (current state at click time).
+    pub item: Value,
+    /// Anchor position of the gear button; used for outside-click detection.
+    pub anchor: egui::Rect,
 }
 
 /// A prompt queued client-side (sent while a turn is running / connecting, or
@@ -1722,6 +1757,14 @@ pub struct NativeApp {
     // catalogs
     pub skills: CatalogState,
     pub plugins: CatalogState,
+    /// Catalog detail tab payloads keyed by tab id (`catalog:<kind>:<name>`).
+    pub catalog_details: HashMap<String, Value>,
+    /// Open gear menu on a Skills / Plugins / MCP row.
+    pub catalog_menu: Option<CatalogMenu>,
+    /// Per-frame row hit rects for headless UI tests: `(row key, rect)`.
+    pub catalog_row_rects: Vec<(String, egui::Rect)>,
+    /// Per-frame gear menu item rects: `(action key, rect)`.
+    pub catalog_action_rects: Vec<(String, egui::Rect)>,
     // MCP services (Settings → MCP services)
     pub mcp: McpUiState,
     // items & tasks (left sidebar Items view)
@@ -2047,6 +2090,10 @@ impl NativeApp {
             symbol_index: None,
             skills: CatalogState::default(),
             plugins: CatalogState::default(),
+            catalog_details: HashMap::new(),
+            catalog_menu: None,
+            catalog_row_rects: Vec::new(),
+            catalog_action_rects: Vec::new(),
             mcp: McpUiState::default(),
             item_search: String::new(),
             item_modal: None,
@@ -2659,9 +2706,32 @@ impl NativeApp {
         crate::ui::overlays::raise_window(ctx, "task-steer");
     }
 
+    /// Open (or focus) a catalog detail tab in the main column (VS Code-style extension
+    /// detail editor). `item` must carry at least `name` (and `description`/`content`).
+    pub fn open_catalog_tab(&mut self, kind: CatalogKind, item: Value) {
+        let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let raw_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let suffix = if kind == CatalogKind::McpMarket && !raw_id.is_empty() { raw_id } else { raw_name.clone() };
+        let id = format!("catalog:{}:{}", kind.key_prefix(), suffix);
+        let title = if raw_name.is_empty() { suffix.clone() } else { raw_name };
+        self.catalog_details.insert(id.clone(), item);
+        self.agents.selected = None;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.title = title;
+        } else {
+            self.tabs.push(Tab { id: id.clone(), kind: TabKind::Catalog, title, path: None });
+        }
+        self.active_tab = id;
+        self.catalog_menu = None;
+        // Settings is a separate OS window on desktop; surface the detail tab in the main
+        // window instead of opening it behind the settings sheet.
+        self.settings_open = false;
+    }
+
     /// Open the single shared skill/plugin detail window and raise it. Skills and plugins
     /// share the window, so opening one kind clears the other kind's stale detail (otherwise
     /// the skill would keep winning in `draw_catalog_detail` and hide the clicked plugin).
+    #[allow(dead_code)]
     pub fn open_catalog_detail(&mut self, ctx: &egui::Context, item: Value, is_plugin: bool) {
         if is_plugin {
             self.skills.detail = None;
@@ -2746,6 +2816,8 @@ impl NativeApp {
         crate::ui::markdown::invalidate_link_cache(ctx);
         self.load_persisted_approvals_local();
         self.tabs.retain(|t| t.kind == TabKind::Agent);
+        self.catalog_details.clear();
+        self.catalog_menu = None;
         self.active_tab = "agent".into();
         self.split_file = None;
         self.link_rects.clear();
@@ -2867,6 +2939,9 @@ impl NativeApp {
             if let Some(key) = self.agents.selected.as_deref() {
                 return if key == crate::agents::NEW_AGENT_KEY { MainSurface::NewAgentForm } else { MainSurface::AgentDetail { key: key.to_string() } };
             }
+        }
+        if let Some(key) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::Catalog).map(|t| t.id.clone()) {
+            return MainSurface::Catalog { key };
         }
         if let Some(path) = self.tabs.iter().find(|t| t.id == self.active_tab && t.kind == TabKind::Diff).and_then(|t| t.path.clone()) {
             return MainSurface::Diff { path };
@@ -3290,6 +3365,9 @@ impl NativeApp {
     fn force_close_tab(&mut self, id: &str) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
         let gone = self.tabs.remove(idx);
+        if gone.kind == TabKind::Catalog {
+            self.catalog_details.remove(&gone.id);
+        }
         let mut closed_split = false;
         if gone.kind == TabKind::File {
             if let Some(p) = &gone.path {

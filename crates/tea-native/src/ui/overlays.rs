@@ -28,7 +28,7 @@
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, UiBuilder};
 use serde_json::Value;
 
-use crate::app::{ActivityTab, BranchDraft, Dialog, NativeApp, PromptDraft, RailMenuAction};
+use crate::app::{ActivityTab, BranchDraft, CatalogKind, Dialog, NativeApp, PromptDraft, RailMenuAction};
 use crate::i18n::{t, tv};
 use crate::icons::{self, Icon};
 use crate::theme::Palette;
@@ -1262,6 +1262,133 @@ fn draw_item_modal(app: &mut NativeApp, ctx: &egui::Context) {
         app.save_item_draft(d);
     } else {
         app.item_modal = Some(draft);
+    }
+}
+
+#[derive(Clone)]
+enum CatalogMenuAct {
+    SkillRemove(String),
+    PluginVerb(&'static str, String),
+    McpToggle(String, bool),
+    McpEdit(String),
+    McpTest(String),
+    McpDelete(String),
+}
+
+pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
+    let Some(menu) = app.catalog_menu.clone() else { return };
+    let pal = app.theme.palette();
+    let screen = ctx.content_rect();
+    let name = menu.item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut entries: Vec<(String, String, CatalogMenuAct)> = Vec::new();
+    match menu.kind {
+        CatalogKind::Skill => {
+            let removable = menu.item.get("removable").and_then(|v| v.as_bool()).unwrap_or(false);
+            if removable && !name.is_empty() {
+                entries.push((format!("skill_remove:{name}"), t("Uninstall"), CatalogMenuAct::SkillRemove(name.clone())));
+            }
+        }
+        CatalogKind::Plugin => {
+            let live = app.plugins.results.iter().find(|r| r.get("name").and_then(|v| v.as_str()) == Some(name.as_str())).cloned().unwrap_or(menu.item.clone());
+            let installed = live.get("installed").and_then(|v| v.as_bool()).unwrap_or(true);
+            let enabled = live.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let removable = live.get("removable").and_then(|v| v.as_bool()).unwrap_or(true);
+            if installed {
+                entries.push((
+                    format!("plugin_{}:{name}", if enabled { "disable" } else { "enable" }),
+                    t(if enabled { "Disable" } else { "Enable" }),
+                    CatalogMenuAct::PluginVerb(if enabled { "disable" } else { "enable" }, name.clone()),
+                ));
+            }
+            if removable {
+                entries.push((format!("plugin_remove:{name}"), t("Uninstall"), CatalogMenuAct::PluginVerb("remove", name.clone())));
+            }
+        }
+        CatalogKind::McpInstalled => {
+            if let Some(row) = app.mcp.installed.iter().find(|r| r.name() == name).cloned() {
+                if row.is_user() {
+                    entries.push((
+                        format!("mcp_toggle:{name}"),
+                        t(if row.entry.enabled { "Disable" } else { "Enable" }),
+                        CatalogMenuAct::McpToggle(name.clone(), !row.entry.enabled),
+                    ));
+                    entries.push((format!("mcp_edit:{name}"), t("Edit"), CatalogMenuAct::McpEdit(name.clone())));
+                }
+                entries.push((format!("mcp_test:{name}"), t("Test connection"), CatalogMenuAct::McpTest(name.clone())));
+                if row.is_user() {
+                    entries.push((format!("mcp_delete:{name}"), t("Uninstall"), CatalogMenuAct::McpDelete(name.clone())));
+                }
+            }
+        }
+        CatalogKind::McpMarket => {
+            let entry_name = menu.item.get("mcp_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if let Some(row) = app.mcp.installed.iter().find(|r| r.is_user() && r.name() == entry_name).cloned() {
+                entries.push((
+                    format!("mcp_toggle:{entry_name}"),
+                    t(if row.entry.enabled { "Disable" } else { "Enable" }),
+                    CatalogMenuAct::McpToggle(entry_name.clone(), !row.entry.enabled),
+                ));
+                entries.push((format!("mcp_delete:{entry_name}"), t("Uninstall"), CatalogMenuAct::McpDelete(entry_name.clone())));
+            }
+        }
+    }
+    if entries.is_empty() {
+        app.catalog_menu = None;
+        return;
+    }
+    let menu_w = 184.0f32;
+    let row_h = 24.0f32;
+    let menu_h = 8.0 + entries.len() as f32 * row_h + 4.0;
+    let mut pos = pos2(menu.anchor.left(), menu.anchor.bottom() + 2.0);
+    pos.x = pos.x.min(screen.right() - menu_w - 8.0).max(screen.left() + 8.0);
+    if pos.y + menu_h > screen.bottom() - 8.0 {
+        pos.y = (menu.anchor.top() - menu_h - 2.0).max(screen.top() + 8.0);
+    }
+    let mut chosen: Option<usize> = None;
+    let mut rects: Vec<(String, Rect)> = Vec::new();
+    let area = egui::Area::new(egui::Id::new("catalog-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        overlay_frame(pal).show(ui, |ui| {
+            ui.set_width(menu_w - 8.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            for (i, (key, label, _)) in entries.iter().enumerate() {
+                let states = crate::ui::row_button_states(pal, pal.text);
+                let resp = crate::ui::state_button(ui, true, pal.muted, states, |ui| {
+                    ui.add(
+                        egui::Button::new(RichText::new(label).size(11.5))
+                            .corner_radius(egui::CornerRadius::same(crate::ui::R_XS))
+                            .min_size(vec2(menu_w - 8.0, row_h))
+                            .frame(false),
+                    )
+                });
+                crate::ui::accessible_button(&resp, label);
+                rects.push((key.clone(), resp.rect));
+                if resp.clicked() {
+                    chosen = Some(i);
+                }
+            }
+        });
+    });
+    app.catalog_action_rects.extend(rects.iter().cloned());
+    for (key, rect) in &rects {
+        if key.starts_with("mcp_") {
+            app.mcp.action_rects.insert(key.clone(), *rect);
+        }
+    }
+    let clicked_outside =
+        ctx.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !menu.anchor.contains(p)));
+    if let Some(i) = chosen {
+        let (_, _, act) = entries.remove(i);
+        match act {
+            CatalogMenuAct::SkillRemove(name) => app.skill_action(Some(&name), None, None, true, ctx),
+            CatalogMenuAct::PluginVerb(verb, name) => app.plugin_action(verb, &name, ctx),
+            CatalogMenuAct::McpToggle(name, enabled) => app.toggle_mcp_server(&name, enabled),
+            CatalogMenuAct::McpEdit(name) => app.start_edit_mcp(&name),
+            CatalogMenuAct::McpTest(name) => app.test_mcp_server(&name, ctx),
+            CatalogMenuAct::McpDelete(name) => app.delete_mcp_server(&name),
+        }
+        app.catalog_menu = None;
+    } else if clicked_outside {
+        app.catalog_menu = None;
     }
 }
 

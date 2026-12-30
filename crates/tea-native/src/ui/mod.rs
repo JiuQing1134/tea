@@ -8,6 +8,7 @@
 
 pub mod agents;
 pub mod catalog;
+pub mod catalog_detail;
 pub mod changes;
 pub mod chat;
 pub mod computer_use;
@@ -493,6 +494,90 @@ pub fn state_button(
     resp
 }
 
+/// Extra-small button used by compact catalog rows (install / gear controls):
+/// 11px label, 20px min height, 6px corner radius.
+pub fn compact_button(ui: &mut Ui, pal: &Palette, label: &str, kind: Btn, enabled: bool) -> Response {
+    let states = btn_state_colors(pal, kind);
+    let text = RichText::new(label).size(11.0);
+    state_button(ui, enabled, pal.muted, states, |ui| {
+        let old_padding = ui.spacing().button_padding;
+        ui.spacing_mut().button_padding = vec2(6.0, 1.0);
+        let resp = ui.add_enabled(enabled, egui::Button::new(text).corner_radius(CornerRadius::same(R_XS)).min_size(vec2(0.0, 20.0)));
+        ui.spacing_mut().button_padding = old_padding;
+        resp
+    })
+}
+
+/// Visual result of one compact catalog row.
+pub struct CatalogRowHit {
+    /// The item body (name label) was clicked -> open its detail tab.
+    pub opened: bool,
+    /// The trailing action button (Install or gear) was clicked.
+    pub button_clicked: bool,
+    pub row_rect: Rect,
+    pub name_rect: Rect,
+    pub button_rect: Option<Rect>,
+}
+
+/// One compact catalog list row: a clickable name on the left and either a small Install
+/// button (`label`, `kind`, `enabled`, `tip`) or a small gear icon on the right.
+pub fn catalog_row(ui: &mut Ui, pal: &Palette, name: &str, action: CatalogRowAction<'_>) -> CatalogRowHit {
+    let mut opened = false;
+    let mut button_clicked = false;
+    let mut button_rect = None;
+    let frame = egui::Frame::new()
+        .fill(pal.surface_2)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(R_MD))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.set_min_height(20.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &action {
+                        CatalogRowAction::Button { label, kind, enabled, tip } => {
+                            let resp = compact_button(ui, pal, label, *kind, *enabled);
+                            let resp = if tip.is_empty() { resp } else { resp.on_hover_text(*tip) };
+                            button_rect = Some(resp.rect);
+                            if resp.clicked() {
+                                button_clicked = true;
+                            }
+                        }
+                        CatalogRowAction::Gear { enabled, tip } => {
+                            let resp = icon_button(ui, pal, Icon::Settings, 20.0, false, tip);
+                            button_rect = Some(resp.rect);
+                            if resp.clicked() && *enabled {
+                                button_clicked = true;
+                            }
+                        }
+                        CatalogRowAction::None => {}
+                    }
+                    let max_w = ui.available_width().max(24.0);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(max_w, 20.0), Sense::click());
+                    let shown = truncate_width(ui.painter(), name, FontId::proportional(12.5), (rect.width() - 2.0).max(8.0));
+                    let col = if resp.hovered() || resp.is_pointer_button_down_on() { pal.primary_ink } else { pal.text };
+                    ui.painter().text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, &shown, FontId::proportional(12.5), col);
+                    accessible_button(&resp, name);
+                    let resp = if shown != name { resp.on_hover_text(name) } else { resp };
+                    hand_cursor(ui, &resp);
+                    if resp.clicked() {
+                        opened = true;
+                    }
+                });
+            });
+        });
+    CatalogRowHit { opened, button_clicked, row_rect: frame.response.rect, name_rect: frame.response.rect, button_rect }
+}
+
+/// Trailing control of a compact catalog row.
+pub enum CatalogRowAction<'a> {
+    Button { label: &'a str, kind: Btn, enabled: bool, tip: &'a str },
+    Gear { enabled: bool, tip: &'a str },
+    None,
+}
+
 /// A compact styled text button (12.5px, 8px corner radius, 28px min height) with visible
 /// hover / pressed colour states (see [`btn_colors_for`]) and a pointing-hand cursor.
 pub fn text_button(ui: &mut Ui, pal: &Palette, label: &str, kind: Btn, enabled: bool) -> Response {
@@ -895,6 +980,8 @@ pub(crate) fn with_viewport_label_selection<R>(ctx: &egui::Context, viewport: eg
 
 pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
     // Per-frame hit-test rects: cleared before anything is drawn this frame.
+    app.catalog_row_rects.clear();
+    app.catalog_action_rects.clear();
     app.ai_change_rects.clear();
     app.diff_button_rects.clear();
     app.diff_view_rect = None;
@@ -2336,7 +2423,7 @@ fn draw_main(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) 
                 crate::ui::agents::draw_detail(app, ui, body, ctx);
             });
         }
-        MainSurface::Chat | MainSurface::File { .. } | MainSurface::Diff { .. } => {
+        MainSurface::Chat | MainSurface::File { .. } | MainSurface::Diff { .. } | MainSurface::Catalog { .. } => {
             draw_chat_column(app, ui, body, ctx, &surface);
         }
     }
@@ -2368,6 +2455,13 @@ fn draw_chat_column(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
     if let MainSurface::Diff { path } = surface {
         ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
             changes::draw_diff_view(app, ui, content, ctx, path);
+        });
+        return;
+    }
+    // Catalog detail tab (Skills / Plugins / MCP): full-width repository introduction.
+    if let MainSurface::Catalog { key } = surface {
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            catalog_detail::draw(app, ui, content, ctx, key);
         });
         return;
     }

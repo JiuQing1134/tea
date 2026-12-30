@@ -324,7 +324,8 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     // agent tab is the only tab). Split mode: the chat lives in the left pane, so only the
     // open file tabs are listed and clicking one swaps the right-hand file pane.
     let tabs = app.tabs.clone();
-    let show_tabs = if split_mode { tabs.iter().any(|t| t.kind == TabKind::File || t.kind == TabKind::Diff) } else { tabs.len() > 1 };
+    let show_tabs =
+        if split_mode { tabs.iter().any(|t| t.kind == TabKind::File || t.kind == TabKind::Diff || t.kind == TabKind::Catalog) } else { tabs.len() > 1 };
     let mut switch_to: Option<String> = None;
     let mut close_id: Option<String> = None;
     let mut chat_menu_at: Option<Pos2> = None;
@@ -336,8 +337,7 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         let label = if tab.kind == TabKind::Agent { t("Chat") } else { tab.title.clone() };
         let marker_w = match tab.kind {
             TabKind::Agent => 8.0,
-            TabKind::File => 24.0,
-            TabKind::Diff => 24.0,
+            TabKind::File | TabKind::Diff | TabKind::Catalog => 24.0,
         };
         let has_close = tab.kind != TabKind::Agent;
         let dirty = tab.path.as_ref().map(|p| app.files.get(p).map(|b| b.dirty).unwrap_or(false)).unwrap_or(false);
@@ -405,6 +405,11 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
                 let chip = Rect::from_center_size(mc, vec2(24.0, 15.0));
                 ui.painter().rect_filled(chip, CornerRadius::same(5), pal.primary_soft);
                 ui.painter().text(chip.center(), Align2::CENTER_CENTER, "DIFF", FontId::proportional(7.5), pal.primary_ink);
+            }
+            TabKind::Catalog => {
+                let chip = Rect::from_center_size(mc, vec2(24.0, 15.0));
+                ui.painter().rect_filled(chip, CornerRadius::same(5), pal.primary_soft);
+                ui.painter().text(chip.center(), Align2::CENTER_CENTER, "EXT", FontId::proportional(7.5), pal.primary_ink);
             }
         }
         let tcol = if active || hovered || pressed { pal.text } else { pal.text_2 };
