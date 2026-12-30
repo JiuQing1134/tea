@@ -4814,6 +4814,7 @@ dependencies = [
  "serde_json",
  "tea-bus",
  "tea-context",
+ "tea-layout",
  "tea-llm",
  "tea-policy",
  "tea-protocol",
