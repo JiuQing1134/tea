@@ -551,10 +551,8 @@ fn is_simple_shell_command_with(command: &str, cmd_style: bool) -> bool {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
-            } else if q == '"' && !cmd_style && c == '\\' {
-                if matches!(chars.get(i + 1), Some('"' | '\\')) {
-                    i += 1;
-                }
+            } else if q == '"' && !cmd_style && c == '\\' && matches!(chars.get(i + 1), Some('"' | '\\')) {
+                i += 1;
             }
             i += 1;
             continue;
@@ -900,7 +898,7 @@ fn is_absolute_redirect_target(target: &str) -> bool {
 fn is_test_file(target: &Path, root: &Path) -> bool {
     let rel = target.strip_prefix(root).unwrap_or(target);
     let parts: Vec<String> =
-        rel.components().filter_map(|c| c.as_os_str().to_str()).map(|s| normalized_component_name(s)).filter(|s| !s.is_empty()).collect();
+        rel.components().filter_map(|c| c.as_os_str().to_str()).map(normalized_component_name).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return false;
     }

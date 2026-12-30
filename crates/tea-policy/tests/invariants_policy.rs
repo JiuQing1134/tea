@@ -95,13 +95,13 @@ fn inv_b25_trailing_separator_and_dot_segments_are_inside() {
     for rel in ["a.txt", "./a.txt", "sub/../a.txt", "sub/./b.txt", "sub/../sub/../a.txt"] {
         let target = ws.join(rel);
         assert_eq!(engine.check_path("fs.write", &target).effect, Effect::Allow, "{rel}");
-        assert!(normalize_path(&target).starts_with(&normalize_path(&ws)), "{rel}");
+        assert!(normalize_path(&target).starts_with(normalize_path(&ws)), "{rel}");
     }
     // Climbing above the root is outside.
     for rel in ["../a.txt", "sub/../../a.txt", "missing/../../a.txt"] {
         let target = ws.join(rel);
         assert!(engine.check_path("fs.write", &target).is_denied(), "{rel}");
-        assert!(!normalize_path(&target).starts_with(&normalize_path(&ws)), "{rel}");
+        assert!(!normalize_path(&target).starts_with(normalize_path(&ws)), "{rel}");
     }
 }
 
@@ -150,10 +150,10 @@ fn action_matches(pattern: &str, action: &str) -> bool {
 }
 
 /// Reference implementation of `PolicyEngine::check` (non-path generic check)
-/// written directly from the documented precedence table:
-///   managed deny 100 > managed ask 90 > any deny 80 > any ask 70
-///   > exact allow 72 > allow 60 > mode default 10.
-/// Ties keep the earliest rule (stable sort in `best`); no rule -> default.
+/// written directly from the documented precedence table (highest priority wins):
+/// managed deny 100, managed ask 90, any deny 80, exact allow 72, any ask 70,
+/// allow 60, mode default 10. Ties keep the earliest rule (stable sort in
+/// `best`); with no matching rule the mode default applies.
 fn reference_check(engine: &PolicyEngine, action: &str, resource: &str) -> (Effect, Option<usize>) {
     let mut best: Option<(u8, Effect, Option<usize>)> = None;
     for (i, r) in engine.rules().iter().enumerate() {
@@ -314,7 +314,7 @@ proptest! {
         action in prop_oneof![Just("fs.read"), Just("fs.write")],
     ) {
         let engine = PolicyEngine::new("/w/ws", PolicyMode::WorkspaceWrite, vec![]);
-        let d = engine.check_path(&action, &Path::new("/w/ws").join(&name));
+        let d = engine.check_path(action, &Path::new("/w/ws").join(name));
         prop_assert_eq!(d.effect, Effect::Ask, "protected {} {}", action, name);
         prop_assert!(!d.rememberable, "protected ask must not be rememberable ({action} {name})");
         let ro = PolicyEngine::new("/w/ws", PolicyMode::ReadOnly, vec![]);

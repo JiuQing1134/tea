@@ -5472,34 +5472,36 @@ mod tests {
                 let base = tmp("tar_prop_dest");
                 let dest = base.join("dest");
                 let res = extract_tar_gz(&gz, &dest);
-                prop_assert!(res.is_ok(), "extraction must not fail: {:?}", res);
-                let n = res.unwrap();
-                // Nothing outside `dest` was created inside `base`.
+                // Nothing outside `dest` was created inside `base` — on success
+                // and also when extraction fails (e.g. Windows-invalid names
+                // like a mid-path `C:` or reserved device names, which fail
+                // cleanly with an OS error and abort the whole download).
                 let mut base_entries: Vec<String> = std::fs::read_dir(&base).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
                 base_entries.sort();
                 prop_assert_eq!(base_entries, vec!["dest".to_string()], "extraction escaped dest");
-
-                // Expected safe target: strip top component, trim ./ and trailing /,
-                // keep only Normal-component paths of regular files.
-                let mut expected: Vec<PathBuf> = Vec::new();
-                if let Some((_, r)) = name.split_once('/') {
-                    let clean = r.trim_start_matches("./").trim_end_matches('/');
-                    let p = Path::new(clean);
-                    let safe = !clean.is_empty() && !p.is_absolute() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
-                    if safe && typeflag == b'0' {
-                        expected.push(dest.join(p));
+                if let Ok(n) = res {
+                    // Expected safe target: strip top component, trim ./ and trailing /,
+                    // keep only Normal-component paths of regular files.
+                    let mut expected: Vec<PathBuf> = Vec::new();
+                    if let Some((_, r)) = name.split_once('/') {
+                        let clean = r.trim_start_matches("./").trim_end_matches('/');
+                        let p = Path::new(clean);
+                        let safe = !clean.is_empty() && !p.is_absolute() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                        if safe && typeflag == b'0' {
+                            expected.push(dest.join(p));
+                        }
                     }
-                }
-                let mut found = Vec::new();
-                walk_files(&dest, &mut found);
-                found.sort();
-                expected.sort();
-                prop_assert_eq!(&found, &expected);
-                prop_assert_eq!(n, expected.len());
-                // Every extracted file has only Normal components relative to dest.
-                for f in &found {
-                    let r = f.strip_prefix(&dest).unwrap();
-                    prop_assert!(r.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+                    let mut found = Vec::new();
+                    walk_files(&dest, &mut found);
+                    found.sort();
+                    expected.sort();
+                    prop_assert_eq!(&found, &expected);
+                    prop_assert_eq!(n, expected.len());
+                    // Every extracted file has only Normal components relative to dest.
+                    for f in &found {
+                        let r = f.strip_prefix(&dest).unwrap();
+                        prop_assert!(r.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+                    }
                 }
                 let _ = std::fs::remove_dir_all(&base);
             }

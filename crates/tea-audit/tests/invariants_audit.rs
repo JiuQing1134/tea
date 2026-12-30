@@ -89,7 +89,7 @@ fn inv_b44_roundtrip_lookup_keys_and_prompt_version() {
     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(json["schema"], 1);
     assert_eq!(json["prompt_version"], PROMPT_VERSION);
-    assert!(json["records"].get(&record_key(AuditKind::Skill, "skill-a", "hash-1")).is_some());
+    assert!(json["records"].get(record_key(AuditKind::Skill, "skill-a", "hash-1")).is_some());
     assert!(!raw.contains("hash-1\"}}") || raw.contains("hash-1"), "store is JSON keyed by kind:id:hash");
 
     // Reload and check content-hash cache semantics.

@@ -1001,7 +1001,7 @@ mod tests {
                     idx.sync(std::slice::from_ref(&src)).unwrap();
                 }
                 // Fresh index from the same final log must agree.
-                let fresh = SessionSearch::open(&root.join("index_fresh")).unwrap();
+                let fresh = SessionSearch::open(root.join("index_fresh")).unwrap();
                 let fresh_stats = fresh.sync(std::slice::from_ref(&src)).unwrap();
                 let m_inc = load_manifest(&index_dir);
                 let inc_entry = m_inc.sessions.get("ses_p").unwrap();

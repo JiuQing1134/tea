@@ -47,7 +47,7 @@ proptest! {
         let text = lines.join("\n");
         let pal = ThemeId::Light.palette();
         let font = FontId::monospace(12.5);
-        let job = highlight(&path, &text, &font, &pal);
+        let job = highlight(path, &text, &font, pal);
         let mut cursor = 0usize;
         for s in &job.sections {
             prop_assert_eq!(s.byte_range.start, cursor, "sections must be contiguous; path={} text={:?}", path, text);

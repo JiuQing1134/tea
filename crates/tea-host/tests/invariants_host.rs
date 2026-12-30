@@ -69,7 +69,8 @@ fn inv_b42_resolve_under_rejects_escapes_and_accepts_nested_relative_paths() {
         assert!(resolve_under(&root, bad).is_err(), "{bad:?} must be rejected");
     }
     let ok = resolve_under(&root, "src/lib.rs").unwrap();
-    assert!(ok.starts_with(root.canonicalize().unwrap()));
+    let root_canon = root.canonicalize().unwrap();
+    assert!(ok.starts_with(&root_canon));
     // normalize_rel converts backslashes and drops `.`/empty segments.
     assert_eq!(normalize_rel(Some(".\\src\\lib.rs")), "src/lib.rs");
     assert_eq!(normalize_rel(Some("a//./b/")), "a/b");

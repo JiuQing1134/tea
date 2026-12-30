@@ -141,14 +141,15 @@ mod tests {
         let r = ReadTool.execute(&read_call(json!({"path": "file.txt"})), &ctx).await;
         assert!(r.preview.contains("[line truncated]"), "{}", r.preview);
         assert!(r.truncated, "display-truncated line must set truncated: {}", r.preview);
-        let ledger = ctx.ledger.lock().unwrap();
-        let fp = FileFingerprint::read(&path);
-        assert!(!ledger.is_full_read_unchanged(&path, &fp), "display-truncated content must not be recorded as a full read");
-        // The recorded range covers the shown line so partial-read edits of
-        // line 1 remain possible.
-        assert_eq!(ledger.decide_edit(&path, &fp, 2, 2, "w"), LedgerDecision::Partial);
-        assert_eq!(ledger.decide_edit(&path, &fp, 1, 1, "w"), LedgerDecision::Ok);
-        drop(ledger);
+        {
+            let ledger = ctx.ledger.lock().unwrap();
+            let fp = FileFingerprint::read(&path);
+            assert!(!ledger.is_full_read_unchanged(&path, &fp), "display-truncated content must not be recorded as a full read");
+            // The recorded range covers the shown line so partial-read edits of
+            // line 1 remain possible.
+            assert_eq!(ledger.decide_edit(&path, &fp, 2, 2, "w"), LedgerDecision::Partial);
+            assert_eq!(ledger.decide_edit(&path, &fp, 1, 1, "w"), LedgerDecision::Ok);
+        }
         // A second read does not answer with the "[unchanged]" shortcut.
         let r2 = ReadTool.execute(&read_call(json!({"path": "file.txt"})), &ctx).await;
         assert!(!r2.preview.starts_with("[unchanged]"), "{}", r2.preview);
