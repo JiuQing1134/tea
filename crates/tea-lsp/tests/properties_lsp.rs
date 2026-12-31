@@ -638,7 +638,7 @@ proptest! {
         let spec = LspSpec { language: "python".into(), command: shim.to_string_lossy().into_owned(), args: args.clone(), available: true };
         let mut cmd = server_command(&spec);
         let rt = runtime();
-        let out = rt.block_on(cmd.output()).expect("run .cmd shim through cmd /C");
+        let out = rt.block_on(async { cmd.output().await }).expect("run .cmd shim through cmd /C");
         prop_assert!(out.status.success(), "shim failed: {:?} stderr={}", out.status, String::from_utf8_lossy(&out.stderr));
         let stdout = String::from_utf8_lossy(&out.stdout);
         let got: Vec<String> = stdout.lines().map(str::trim_end).map(str::to_string).collect();
@@ -663,7 +663,7 @@ proptest! {
         let spec = LspSpec { language: "python".into(), command: shim.to_string_lossy().into_owned(), args: args.clone(), available: true };
         let mut cmd = server_command(&spec);
         let rt = runtime();
-        let out = rt.block_on(cmd.output()).expect("run shim");
+        let out = rt.block_on(async { cmd.output().await }).expect("run shim");
         prop_assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
         let got: Vec<String> = stdout.lines().map(str::to_string).collect();

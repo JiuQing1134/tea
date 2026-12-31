@@ -80,7 +80,9 @@ proptest! {
             Ok(p) => {
                 prop_assert!(p.starts_with(&canon_root), "resolved path escapes root: rel={:?} p={:?}", rel, p);
                 prop_assert!(!is_abs_any_platform(&rel), "absolute-on-any-platform path accepted: {:?}", rel);
-                let comps: Vec<Component> = Path::new(&rel).components().collect();
+                // resolve_under treats both separators as separators on every host.
+                let normalized = rel.replace('\\', "/");
+                let comps: Vec<Component> = Path::new(&normalized).components().collect();
                 prop_assert!(
                     comps.iter().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
                     "path with traversal/root/prefix component accepted: rel={:?} comps={:?}",

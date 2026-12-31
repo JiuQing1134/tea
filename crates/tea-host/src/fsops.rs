@@ -69,8 +69,15 @@ fn is_abs_path_any_platform(rel: &str) -> bool {
 /// Resolve `rel` inside `root`. Rejects absolute paths, `..`, and symlink escapes.
 pub fn resolve_under(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let root_canon = root.canonicalize().map_err(|e| format!("workspace root {}: {e}", root.display()))?;
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() || is_abs_path_any_platform(rel) {
+    if is_abs_path_any_platform(rel) {
+        return Err("absolute paths are not allowed".into());
+    }
+    // Treat both separators as path separators on every host so a Windows-style
+    // traversal (`..\outside`) is rejected on Linux/macOS too and `src\main.rs`
+    // resolves like `src/main.rs`.
+    let normalized = rel.replace('\\', "/");
+    let rel_path = Path::new(&normalized);
+    if rel_path.is_absolute() {
         return Err("absolute paths are not allowed".into());
     }
     let mut joined = root_canon.clone();
@@ -200,6 +207,9 @@ mod tests {
         assert!(resolve_under(&root, "C:\\Windows\\win.ini").is_err());
         assert!(resolve_under(&root, "\\\\server\\share\\secret.txt").is_err());
         assert!(resolve_under(&root, "src/main.rs").is_ok());
+        assert!(resolve_under(&root, "src\\main.rs").is_ok());
+        assert!(resolve_under(&root, "..\\outside.txt").is_err());
+        assert!(resolve_under(&root, "a\\..\\..\\b").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
