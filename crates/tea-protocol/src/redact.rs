@@ -422,13 +422,16 @@ fn redact_pem_cow(input: &str) -> Cow<'_, str> {
 
 // ------------------------------------------------------------------ passes 2-4: token / bearer / key=value
 
-/// Word-character byte-set tables (`[A-Za-z0-9_]`) for boundary masks.
+/// Word-character byte-set tables (`[A-Za-z0-9_]`) for boundary masks (SSSE3 scanner only).
+#[cfg(target_arch = "x86_64")]
 const WORD_TRIGGER: [u8; 256] = build_word_table();
 
+#[cfg(target_arch = "x86_64")]
 const fn is_word_byte(b: u8) -> bool {
     (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
 }
 
+#[cfg(target_arch = "x86_64")]
 const fn build_word_table() -> [u8; 256] {
     let mut t = [0u8; 256];
     let mut b = 0usize;
@@ -443,12 +446,14 @@ const fn build_word_table() -> [u8; 256] {
 
 /// Nibble lookup tables for a `pshufb` byte-set classifier: a byte `b` is in
 /// the set iff `lo[b & 0xF] & hi[b >> 4] != 0`.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct ByteSet {
     lo: [u8; 16],
     hi: [u8; 16],
 }
 
+#[cfg(target_arch = "x86_64")]
 const fn make_byte_set(table: &[u8; 256]) -> ByteSet {
     let mut lo = [0u8; 16];
     let mut hi = [0u8; 16];
@@ -475,6 +480,7 @@ const fn make_byte_set(table: &[u8; 256]) -> ByteSet {
     ByteSet { lo, hi }
 }
 
+#[cfg(target_arch = "x86_64")]
 static SET_WORD: ByteSet = make_byte_set(&WORD_TRIGGER);
 
 /// Three-byte prefix prefilter for one pass. Each match pattern has a

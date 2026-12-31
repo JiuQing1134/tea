@@ -176,6 +176,7 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
 }
 
 /// Decode a PNG into raw RGBA pixels.
+#[cfg(any(windows, test))]
 pub fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("decode image: {e}"))?;
     let rgba = img.to_rgba8();
@@ -184,6 +185,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 }
 
 /// Extract the channel selected by `mask` from a 32-bit pixel and scale it to 0..=255.
+#[cfg(any(windows, test))]
 fn masked_channel(pixel: u32, mask: u32) -> u8 {
     let shift = mask.trailing_zeros();
     let bits = mask.count_ones();
@@ -204,6 +206,7 @@ fn masked_channel(pixel: u32, mask: u32) -> u8 {
 /// Supported: 24 bpp BI_RGB and 32 bpp BI_RGB / BI_BITFIELDS. A negative `biHeight` is a
 /// top-down bitmap, positive is bottom-up. Unsupported, oversized or truncated input is an
 /// error.
+#[cfg(any(windows, test))]
 pub fn decode_dib_to_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     const BI_RGB: u32 = 0;
     const BI_BITFIELDS: u32 = 3;

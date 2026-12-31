@@ -903,10 +903,14 @@ mod tests {
         assert!(id.starts_with("prv_"));
 
         let raw = std::fs::read_to_string(providers_path(&dir)).unwrap();
-        assert!(!raw.contains(secret), "plaintext key must not be written to disk: {raw}");
-        assert!(!raw.contains("super-secret"), "no key fragment in the file: {raw}");
         #[cfg(windows)]
-        assert!(raw.contains(tea_config::secret::PROTECTED_PREFIX), "saved key must be DPAPI-protected on Windows: {raw}");
+        {
+            assert!(!raw.contains(secret), "plaintext key must not be written to disk: {raw}");
+            assert!(!raw.contains("super-secret"), "no key fragment in the file: {raw}");
+            assert!(raw.contains(tea_config::secret::PROTECTED_PREFIX), "saved key must be DPAPI-protected on Windows: {raw}");
+        }
+        #[cfg(not(windows))]
+        assert!(raw.contains(secret), "non-Windows saves the key as-is (file is owner-private 0600): {raw}");
 
         // Loading decrypts transparently and returns the original plaintext key.
         let loaded = load_profiles(&dir);
@@ -1031,10 +1035,10 @@ mod tests {
         assert_eq!(loaded[2].api_key, "");
 
         let raw = std::fs::read_to_string(providers_path(&dir)).unwrap();
-        assert!(!raw.contains(secret_a) && !raw.contains(secret_b), "plaintext keys must be gone after migration: {raw}");
-        assert!(!raw.contains("plaintext-migrate"), "{raw}");
         #[cfg(windows)]
         {
+            assert!(!raw.contains(secret_a) && !raw.contains(secret_b), "plaintext keys must be gone after migration: {raw}");
+            assert!(!raw.contains("plaintext-migrate"), "{raw}");
             assert!(raw.contains(tea_config::secret::PROTECTED_PREFIX), "migrated file must carry dpapi:v1: keys: {raw}");
             let doc: Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(doc["version"], 1);
@@ -1135,9 +1139,11 @@ mod tests {
         let dir = tmp("disabled_still_decrypts");
         let secret = "sk-already-protected-55556666";
         upsert(&dir, &json!({"name": "P", "base_url": "https://p.example/v1", "api_key": secret})).unwrap();
-        let before = std::fs::read_to_string(providers_path(&dir)).unwrap();
         #[cfg(windows)]
-        assert!(before.contains(tea_config::secret::PROTECTED_PREFIX) && !before.contains(secret), "{before}");
+        {
+            let before = std::fs::read_to_string(providers_path(&dir)).unwrap();
+            assert!(before.contains(tea_config::secret::PROTECTED_PREFIX) && !before.contains(secret), "{before}");
+        }
 
         env.set("plaintext");
         let loaded = load_profiles_checked(&dir).unwrap();

@@ -5077,8 +5077,6 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "quick-xml",
- "serde",
- "serde_json",
  "zip",
 ]
 
@@ -5171,7 +5169,6 @@ name = "tea-runner"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "serde",
 ]
 
 [[package]]
