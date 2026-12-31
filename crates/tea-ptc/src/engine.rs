@@ -461,6 +461,31 @@ fn tool_call_error_value(ctx: &RefCell<&mut Context>, tool: &str, message: &str)
     obj.into()
 }
 
+/// JavaScript has only IEEE-754 doubles, so a numeric value computed at runtime (or stored
+/// in an array) reaches the host as a JSON float (`20.0`) even when it is mathematically an
+/// integer. Tool argument schemas use integer types (`usize`/`u64`/`i64`, e.g.
+/// `plugin_market.limit`, `read.limit`); serde_json rejects `20.0` for those. Convert
+/// integral floats within the JS safe-integer range back to JSON integers recursively,
+/// leaving fractional numbers and huge magnitudes as floats.
+fn normalize_js_numbers(value: JsonValue) -> JsonValue {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    match value {
+        JsonValue::Number(n) => {
+            if n.is_f64() {
+                if let Some(f) = n.as_f64() {
+                    if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INTEGER {
+                        return if f >= 0.0 { JsonValue::from(f as u64) } else { JsonValue::from(f as i64) };
+                    }
+                }
+            }
+            JsonValue::Number(n)
+        }
+        JsonValue::Array(items) => JsonValue::Array(items.into_iter().map(normalize_js_numbers).collect()),
+        JsonValue::Object(map) => JsonValue::Object(map.into_iter().map(|(k, v)| (k, normalize_js_numbers(v))).collect()),
+        other => other,
+    }
+}
+
 fn tool_binding(_this: &JsValue, args: &[JsValue], idx: &usize, context: &mut Context) -> JsResult<JsValue> {
     let Some(bridge) = context.get_data::<HostBridge>().cloned() else {
         return Err(JsNativeError::error().with_message("PTC host bridge is not installed").into());
@@ -474,7 +499,7 @@ fn tool_binding(_this: &JsValue, args: &[JsValue], idx: &usize, context: &mut Co
         serde_json::json!({})
     } else if arg.is_object() {
         match arg.to_json(context) {
-            Ok(Some(v)) => v,
+            Ok(Some(v)) => normalize_js_numbers(v),
             Ok(None) => serde_json::json!({}),
             Err(e) => {
                 return Err(JsNativeError::typ().with_message(format!("tools.{tool_name}: arguments must be JSON-serializable ({e})")).into());

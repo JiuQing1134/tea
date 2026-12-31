@@ -56,7 +56,15 @@ fn rust_rules_fixture(tag: &str) -> (TempDir, LayoutRules) {
 /// A generated file stem that is always a valid lower-case document name:
 /// starts with an alphabetic word and joins `[a-z][a-z0-9]{1,9}` words with `-`.
 fn doc_stem() -> impl Strategy<Value = String> {
-    prop::collection::vec("[a-z][a-z0-9]{1,9}", 1..=3).prop_map(|words| format!("report-{}", words.join("-")))
+    prop::collection::vec("[a-z][a-z0-9]{1,9}", 1..=3)
+        .prop_map(|words| format!("report-{}", words.join("-")))
+        // The convention deliberately rejects sloppy suffixes (`-final`, `-old`, `-new`,
+        // `-v2`, `-v3`, `-copy`), so keep generated "valid document names" out of that set;
+        // otherwise a random word such as "v2" makes this property flaky.
+        .prop_filter("avoid sloppy/junk suffixes", |s| {
+            let lower = s.to_ascii_lowercase();
+            !["_copy", "-copy", "_final", "-final", "_old", "-old", "_new", "-new", "_v2", "-v2", "_v3", "-v3"].iter().any(|suf| lower.ends_with(suf))
+        })
 }
 
 proptest! {

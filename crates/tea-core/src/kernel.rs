@@ -1287,8 +1287,9 @@ pub struct RunConfig {
     /// Verify-on-stop gate: after successful file mutations the model must run
     /// `verify` (or be intercepted once and explicitly marked unverified).
     pub verify_gate: bool,
-    /// Stop the turn after this many consecutive steps without a successful
-    /// file mutation (0 disables).
+    /// Optional anti-loop guard: stop the turn after this many consecutive steps
+    /// without a successful file mutation. 0 (the default) disables the guard —
+    /// Tea has no step limit; investigation/planning turns may read indefinitely.
     pub no_progress_limit: u32,
     /// Ask the planner role for a goal + Done checklist before the first step.
     pub plan_first: bool,
@@ -1364,7 +1365,7 @@ impl RunConfig {
             budget: Budget::default(),
             context_window: None,
             verify_gate: true,
-            no_progress_limit: 40,
+            no_progress_limit: 0,
             plan_first: false,
             scope_allow: None,
             role_models: RoleModels::default(),

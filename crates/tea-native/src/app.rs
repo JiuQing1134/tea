@@ -1430,6 +1430,17 @@ pub struct ChatMenu {
     pub opened_at: f64,
 }
 
+/// Right-click context menu opened on the current global text selection. The selected
+/// text is captured at open time so the menu actions survive even if the selection is
+/// cleared by the click itself.
+#[derive(Clone)]
+pub struct SelectionContextMenu {
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+    pub opened_at: f64,
+}
+
 pub struct NativeApp {
     pub settings: UiSettings,
     pub cfg_dir: PathBuf,
@@ -1751,6 +1762,12 @@ pub struct NativeApp {
     pub selection_pill_rect: Option<egui::Rect>,
     pub selection_pill_quote: Option<egui::Rect>,
     pub selection_pill_side: Option<egui::Rect>,
+    /// Right-click menu opened on a text selection (Add to conversation / Copy / Side question).
+    pub selection_menu: Option<SelectionContextMenu>,
+    pub selection_menu_rect: Option<egui::Rect>,
+    /// Per-frame menu item hit rects: `(action key, rect)` where key is one of
+    /// `selection_menu_add`, `selection_menu_copy`, `selection_menu_side`.
+    pub selection_menu_hits: Vec<(String, egui::Rect)>,
     pub composer_quote_rect: Option<egui::Rect>,
     pub composer_quote_remove_rect: Option<egui::Rect>,
     /// Screen rects recorded by the side-question panel: the panel itself, its header
@@ -2109,6 +2126,9 @@ impl NativeApp {
             selection_pill_rect: None,
             selection_pill_quote: None,
             selection_pill_side: None,
+            selection_menu: None,
+            selection_menu_rect: None,
+            selection_menu_hits: Vec::new(),
             composer_quote_rect: None,
             composer_quote_remove_rect: None,
             side_chat_rect: None,

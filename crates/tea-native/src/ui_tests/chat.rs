@@ -953,3 +953,77 @@ fn start_failures_clear_armed_prompts_and_approval_latch() {
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn right_click_on_selected_text_opens_menu_with_add_copy_and_side_question() {
+    use crate::state::Item;
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.set_active_tab("agent");
+    h.app.state.items.clear();
+    h.app.state.items.push(Item::Assistant {
+        seq: 1,
+        text: "zebra phrase for right click menu".into(),
+        reasoning: String::new(),
+        usage: None,
+        stop_reason: None,
+        elapsed_ms: 0,
+    });
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // ---- Select text, right-click inside the highlight: the selection menu opens. ----
+    let (pill, quote_btn, side_btn) = select_chat_text(&mut h, "zebra phrase");
+    let _ = (pill, quote_btn, side_btn);
+    let text_rect = find_text_rect(&h.shapes, "zebra phrase").expect("selected chat text is painted");
+    // The floating pill is in the same area; right-click on the left part of the selected
+    // text (away from the pill) hits the selection bounds.
+    let hit = pos2(text_rect.left() + 12.0, text_rect.center().y);
+    h.right_click(hit.x, hit.y);
+    h.step(vec![]);
+    assert!(h.app.selection_menu_rect.is_some(), "right-click on selected text opens the context menu");
+    let keys: Vec<&str> = h.app.selection_menu_hits.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(keys.contains(&"selection_menu_add"), "menu offers Add to conversation: {keys:?}");
+    assert!(keys.contains(&"selection_menu_copy"), "menu offers Copy: {keys:?}");
+    assert!(keys.contains(&"selection_menu_side"), "menu offers Side question: {keys:?}");
+    assert!(find_text_rect(&h.shapes, &crate::i18n::t("Add to conversation")).is_some(), "Add to conversation label is painted");
+    // Right-click far outside the selection does not open a second menu.
+    h.click(900.0, 500.0); // dismiss
+    h.step(vec![]);
+    assert!(h.app.selection_menu.is_none(), "click outside closes the menu");
+
+    // ---- "Add to conversation" quotes the selection into the composer. ----
+    let _ = select_chat_text(&mut h, "zebra phrase");
+    let text_rect = find_text_rect(&h.shapes, "zebra phrase").expect("selected chat text is painted");
+    h.right_click(text_rect.left() + 12.0, text_rect.center().y);
+    h.step(vec![]);
+    let add_rect = h.app.selection_menu_hits.iter().find(|(k, _)| k == "selection_menu_add").map(|(_, r)| *r).expect("add item rect");
+    h.click(add_rect.center().x, add_rect.center().y);
+    h.step(vec![]);
+    let quoted = h.app.state.composer_quote.clone().expect("Add to conversation fills the composer quote");
+    assert!(quoted.contains("zebra phrase"), "quote holds the selected text: {quoted:?}");
+    assert!(h.app.selection_menu.is_none(), "menu closes after Add to conversation");
+    assert!(crate::selection::selection_info(&h.ctx).is_none(), "selection clears after Add to conversation");
+
+    // ---- "Side question" opens the side panel pre-quoted. ----
+    h.app.state.composer_quote = None;
+    let _ = select_chat_text(&mut h, "zebra phrase");
+    let text_rect = find_text_rect(&h.shapes, "zebra phrase").expect("selected chat text is painted");
+    h.right_click(text_rect.left() + 12.0, text_rect.center().y);
+    h.step(vec![]);
+    let side_rect = h.app.selection_menu_hits.iter().find(|(k, _)| k == "selection_menu_side").map(|(_, r)| *r).expect("side item rect");
+    h.click(side_rect.center().x, side_rect.center().y);
+    h.step(vec![]);
+    assert!(h.app.side_chat.open, "Side question opens the side panel");
+    assert!(h.app.side_chat.draft.contains("zebra phrase"), "side question input is pre-quoted: {:?}", h.app.side_chat.draft);
+    assert!(h.app.selection_menu.is_none(), "menu closes after Side question");
+    h.app.close_side_question();
+
+    // ---- "Copy" writes the selected text to the clipboard and closes the menu. ----
+    let _ = select_chat_text(&mut h, "zebra phrase");
+    let text_rect = find_text_rect(&h.shapes, "zebra phrase").expect("selected chat text is painted");
+    h.right_click(text_rect.left() + 12.0, text_rect.center().y);
+    h.step(vec![]);
+    let copy_rect = h.app.selection_menu_hits.iter().find(|(k, _)| k == "selection_menu_copy").map(|(_, r)| *r).expect("copy item rect");
+    h.click(copy_rect.center().x, copy_rect.center().y);
+    assert!(h.app.selection_menu.is_none(), "Copy closes the menu");
+}

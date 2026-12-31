@@ -724,7 +724,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         budget: Budget { max_steps, max_tool_calls },
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
-        no_progress_limit: 40,
+        no_progress_limit: 0,
         plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(true),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
@@ -1647,7 +1647,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         budget: Budget { max_steps: 0, max_tool_calls: 0 },
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
-        no_progress_limit: 40,
+        no_progress_limit: 0,
         plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(true),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
@@ -1699,6 +1699,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
                     println!("  /help              show this help");
                     println!("  /status            session id, model, policy mode, event count, events path");
                     println!("  /mode <m>          show policy mode (mode is fixed at startup: use --policy-mode)");
+                    println!("  /plugin ... (alias /plugins)  Claude /plugin & Codex plugin marketplaces (/plugin marketplace add <source>, /plugin help)");
                     println!("  /quit              exit");
                     println!("anything else is sent to the agent as a task. Approvals: o=once s=session a=always d [feedback]=deny");
                 }
@@ -1715,6 +1716,10 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
                 "mode" => {
                     let _ = rest;
                     println!("policy mode is fixed for this session ({policy_mode:?}); restart with --policy-mode to change it");
+                }
+                "plugin" | "plugins" => {
+                    let out = crate::plugin_cli::run_plugin_command(&cwd, &tea_workspace::config_dir(), tea_workspace::home_dir().as_deref(), rest);
+                    println!("{out}");
                 }
                 other => println!("unknown command `/{other}` — /help lists commands"),
             }

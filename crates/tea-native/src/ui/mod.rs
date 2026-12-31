@@ -1241,6 +1241,9 @@ fn draw_inner(app: &mut NativeApp, ctx: &egui::Context) {
     // Global drag text selection: runs after every widget painted its text so it can span
     // whatever is visible in the active layer.
     crate::selection::finish_frame(ctx);
+    // Right-click context menu for the current text selection (Add to conversation, Copy,
+    // Side question). Drawn after the selection pass so it sees this frame's bounds.
+    draw_selection_menu(app, ctx);
 }
 
 /// Floating action pill shown next to the current drag text selection: "Quote" puts the
@@ -1345,6 +1348,95 @@ fn draw_selection_pill(app: &mut NativeApp, ctx: &egui::Context) {
             crate::selection::clear_selection_public(ctx);
         }
         _ => {}
+    }
+}
+
+/// Right-click context menu for the current text selection: "Add to conversation" puts
+/// the selected text into the main composer as a quote, "Copy" writes it to the system
+/// clipboard, "Side question" opens the side panel pre-quoted. Opens only when the
+/// right-click lands on the highlighted selection.
+fn draw_selection_menu(app: &mut NativeApp, ctx: &egui::Context) {
+    app.selection_menu_rect = None;
+    app.selection_menu_hits.clear();
+    let screen = ctx.content_rect();
+    let right = ctx.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos().or(i.pointer.latest_pos()) } else { None });
+    if let Some(pos) = right {
+        if !app.blocking_modal_active() {
+            if let Some(info) = crate::selection::selection_info(ctx).filter(|i| !i.dragging) {
+                if info.bounds.expand(6.0).contains(pos) {
+                    app.selection_menu = Some(crate::app::SelectionContextMenu { x: pos.x, y: pos.y, text: info.text, opened_at: ctx.input(|i| i.time) });
+                    app.chat_menu = None;
+                    app.session_menu = None;
+                    app.rail_menu = None;
+                }
+            }
+        }
+    }
+    let Some(menu) = app.selection_menu.clone() else { return };
+    let pal = app.theme.palette();
+    let entries = [
+        ("selection_menu_add", "selection:add", "Add to conversation"),
+        ("selection_menu_copy", "selection:copy", "Copy"),
+        ("selection_menu_side", "selection:side", "Side question"),
+    ];
+    let menu_w = 196.0f32;
+    let row_h = 26.0f32;
+    let menu_h = 10.0 + entries.len() as f32 * row_h;
+    let pos = pos2(menu.x.clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0)), menu.y.clamp(8.0, (screen.bottom() - menu_h - 8.0).max(8.0)));
+    let mut action: Option<&'static str> = None;
+    let area = egui::Area::new(egui::Id::new("selection-context-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_LG))
+            .inner_margin(Margin::same(5))
+            .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow_color() })
+            .show(ui, |ui| {
+                ui.set_width(menu_w - 10.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    for (hit_key, action_key, label_key) in entries {
+                        let states = row_button_states(pal, pal.text);
+                        let row_w = ui.available_width();
+                        let label = t(label_key);
+                        let resp = state_button(ui, true, pal.muted, states, |ui| {
+                            let b = egui::Button::new(RichText::new(&label).size(12.0)).corner_radius(CornerRadius::same(6)).min_size(vec2(row_w, row_h));
+                            ui.add(b)
+                        });
+                        accessible_button(&resp, &label);
+                        app.selection_menu_hits.push((hit_key.to_string(), resp.rect));
+                        if resp.clicked() {
+                            action = Some(action_key);
+                        }
+                    }
+                });
+            });
+    });
+    app.selection_menu_rect = Some(area.response.rect);
+    let click = ctx.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
+    let inside = area.response.rect.contains(click.unwrap_or(pos2(-1.0, -1.0)));
+    let opened_now = (ctx.input(|i| i.time) - menu.opened_at).abs() < 1e-6;
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    match action {
+        Some("selection:add") => {
+            app.quote_to_composer(&menu.text, ctx);
+            crate::selection::clear_selection_public(ctx);
+            app.selection_menu = None;
+        }
+        Some("selection:copy") => {
+            ctx.copy_text(menu.text.clone());
+            app.selection_menu = None;
+        }
+        Some("selection:side") => {
+            app.open_side_question(Some(&menu.text), ctx);
+            crate::selection::clear_selection_public(ctx);
+            app.selection_menu = None;
+        }
+        _ => {
+            if escape || (click.is_some() && !inside && !opened_now) {
+                app.selection_menu = None;
+            }
+        }
     }
 }
 

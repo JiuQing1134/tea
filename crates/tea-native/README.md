@@ -201,3 +201,11 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 - `src/app.rs` 新增 `PluginsTab::{Agent, Ide}` 与 `ide_ext: CatalogState`、`ide_ext_runtime`，`load_ide_extensions` 同步读取 `tea_ext::ExtensionsStore`（`<config_dir>/extensions` 已安装 + 本机 VS Code 系候选），`ide_ext_install` / `ide_ext_action` 负责导入与启用/停用/卸载（均保持与 `<config_dir>/plugins` 的 Agent 插件隔离）。
 - `src/ui/sidebar.rs`：`draw_plugins_tabs`（`Agent plugins` / `IDE extensions` 分段标签）、IDE 扩展工具栏（搜索 + 运行时状态 + 默认停用提示）与列表（紧凑行 + `VS Code`/`Disabled` 徽标 + 小「安装」按钮或齿轮菜单）；`src/ui/settings.rs` 的 Plugins 页同样切换两个标签；`src/ui/catalog_detail.rs` / `src/ui/overlays.rs` / `src/ui/mod.rs` 增加 `CatalogKind::IdeExtension` 详情元数据（contributes、引擎、运行时、兼容性、官网/仓库）与齿轮动作（启用/停用、卸载）。
 - 测试：`ui_tests/settings.rs` 新增 `plugins_tabs_separate_agent_plugins_and_ide_extensions`（标签隔离、紧凑行徽标、详情标签、齿轮启用/卸载、候选导入默认停用、搜索过滤、设置页同标签）。
+
+## 第五十六轮补充（2026-12-31）：文本选区右键菜单 + PTC 失败详情 + macOS 测试稳定化
+
+- `src/selection.rs`：选区状态记录屏幕坐标包围盒（`SelectionInfo.bounds`），供右键命中高亮文本判断。
+- `src/ui/mod.rs`：`draw_selection_menu` 在 `finish_frame` 后绘制；右键高亮文本弹出菜单：「加入对话」（`quote_to_composer`）、「复制」（`ctx.copy_text`）、「旁问」（`open_side_question`）；空白点击/Esc 关闭；`app.selection_menu{,_rect,_hits}` 记录供无头测试使用。
+- `src/state.rs`：`ptc/dispatch` 失败通知追加 `result.preview` 首行（最多 200 字符），显示具体工具错误原因。
+- `src/ui/overlays.rs`：审批弹窗为页脚预留高度由 160 增到 188，macOS 字体度量下也能装入 640px 最小高度。
+- `src/ui_tests/chat.rs`：新增 `right_click_on_selected_text_opens_menu_with_add_copy_and_side_question`；`src/ui_tests/misc.rs`：`+ New prompt` 点击实际绘制文本矩形、macOS 跳过手绘边缘缩放断言；`src/ui_tests/settings.rs`：IDE 扩展 UI 测试（原 `ui_tests.rs` 追加测试迁移至拆分后的模块）。

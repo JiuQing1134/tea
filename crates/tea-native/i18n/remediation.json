@@ -574,7 +574,8 @@
     "Snippets": "代码片段",
     "Themes": "主题",
     "Views": "视图",
-    "Categories": "分类"
+    "Categories": "分类",
+    "Add to conversation": "加入对话"
   },
   "ja": {
     "Uninstall": "アンインストール",
@@ -1151,7 +1152,8 @@
     "Snippets": "スニペット",
     "Themes": "テーマ",
     "Views": "ビュー",
-    "Categories": "カテゴリ"
+    "Categories": "カテゴリ",
+    "Add to conversation": "会話に追加"
   },
   "ko": {
     "Uninstall": "제거",
@@ -1728,7 +1730,8 @@
     "Snippets": "코드 조각",
     "Themes": "테마",
     "Views": "뷰",
-    "Categories": "카테고리"
+    "Categories": "카테고리",
+    "Add to conversation": "대화에 추가"
   },
   "ru": {
     "Uninstall": "Удалить",
@@ -2305,7 +2308,8 @@
     "Snippets": "Фрагменты кода",
     "Themes": "Темы",
     "Views": "Представления",
-    "Categories": "Категории"
+    "Categories": "Категории",
+    "Add to conversation": "Добавить в диалог"
   },
   "fr": {
     "Uninstall": "Désinstaller",
@@ -2882,7 +2886,8 @@
     "Snippets": "Extraits de code",
     "Themes": "Thèmes",
     "Views": "Vues",
-    "Categories": "Catégories"
+    "Categories": "Catégories",
+    "Add to conversation": "Ajouter à la conversation"
   },
   "de": {
     "Uninstall": "Deinstallieren",
@@ -3459,6 +3464,7 @@
     "Snippets": "Snippets",
     "Themes": "Designs",
     "Views": "Ansichten",
-    "Categories": "Kategorien"
+    "Categories": "Kategorien",
+    "Add to conversation": "Zum Gespräch hinzufügen"
   }
 }

@@ -1656,6 +1656,13 @@ async fn diagnostics_skip_files_the_provider_does_not_handle() {
     assert_eq!(ended.data["verified"], "passed");
 }
 
+#[test]
+fn default_run_config_has_no_no_progress_step_limit() {
+    // Tea has no step limit: the anti-loop guard is opt-in only (0 disables it), so long
+    // investigation/planning turns that only read files are never cut off.
+    assert_eq!(RunConfig::new("mock").no_progress_limit, 0);
+}
+
 #[tokio::test]
 async fn no_progress_guard_stops_loop() {
     let dir = temp_dir("noprogress");

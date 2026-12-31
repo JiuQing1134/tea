@@ -235,7 +235,7 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         budget: Budget { max_steps: opts.max_steps.unwrap_or(0), max_tool_calls: 0 },
         context_window: eff.config.context_window,
         verify_gate: !(opts.no_verify || eff.config.no_verify.unwrap_or(false)),
-        no_progress_limit: 40,
+        no_progress_limit: 0,
         plan_first: !opts.no_plan && eff.config.plan_first.unwrap_or(true),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),

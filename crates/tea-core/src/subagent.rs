@@ -330,7 +330,7 @@ impl Tool for SubagentTool {
             budget: Budget { max_steps, max_tool_calls },
             context_window: self.config.context_window,
             verify_gate: false,
-            no_progress_limit: 20,
+            no_progress_limit: 0,
             plan_first: false,
             scope_allow: None,
             role_models: Default::default(),

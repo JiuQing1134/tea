@@ -194,6 +194,15 @@ impl Headless {
         self.step(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
         self.step(vec![]);
     }
+    fn right_click(&mut self, x: f32, y: f32) {
+        let p = pos2(x, y);
+        self.step(vec![Event::PointerMoved(p)]);
+        self.step(vec![]);
+        self.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+        self.step(vec![]);
+        self.step(vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        self.step(vec![]);
+    }
     fn key(&mut self, key: Key, modifiers: Modifiers) {
         self.step(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
         self.step(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);

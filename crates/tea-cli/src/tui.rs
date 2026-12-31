@@ -245,6 +245,7 @@ impl TuiState {
         self.draft.clear();
         if let Some(cmd) = text.strip_prefix('/') {
             let name = cmd.split_whitespace().next().unwrap_or("");
+            let rest = cmd[name.len()..].trim();
             match name {
                 "quit" | "exit" | "q" => {
                     if self.busy {
@@ -257,7 +258,7 @@ impl TuiState {
                 }
                 "help" | "h" | "?" => {
                     self.push_system(
-                        "commands:\n  /help      show this help\n  /status    session id, model, policy, usage, events path\n  /mode <m>  show policy mode (fixed at startup; use --policy-mode)\n  /clear     clear the transcript\n  /quit      exit\nkeys: Enter submit · Up/Down history · PgUp/PgDn scroll · End follow · Esc cancel turn · Ctrl+C quit\napproval: o=once · s=session · a=always · d=deny · i=type deny feedback · ←/→ select · Enter confirm",
+                        "commands:\n  /help      show this help\n  /status    session id, model, policy, usage, events path\n  /mode <m>  show policy mode (fixed at startup; use --policy-mode)\n  /clear     clear the transcript\n  /plugin    Claude /plugin & Codex /plugins marketplaces (/plugin marketplace add <source>, /plugin help; /plugins alias)\n  /quit      exit\nkeys: Enter submit · Up/Down history · PgUp/PgDn scroll · End follow · Esc cancel turn · Ctrl+C quit\napproval: o=once · s=session · a=always · d=deny · i=type deny feedback · ←/→ select · Enter confirm",
                     );
                     TuiAction::None
                 }
@@ -292,6 +293,16 @@ impl TuiState {
                         self.stream.clear();
                         self.scroll_back = 0;
                     }
+                    TuiAction::None
+                }
+                "plugin" | "plugins" => {
+                    let out = crate::plugin_cli::run_plugin_command(
+                        std::path::Path::new(&self.cwd),
+                        &tea_workspace::config_dir(),
+                        tea_workspace::home_dir().as_deref(),
+                        rest,
+                    );
+                    self.push_system(out);
                     TuiAction::None
                 }
                 other => {
@@ -956,7 +967,7 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         budget: Budget { max_steps: 0, max_tool_calls: 0 },
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
-        no_progress_limit: 40,
+        no_progress_limit: 0,
         plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(true),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
@@ -1213,6 +1224,17 @@ mod tests {
         let text = render_text(&st, 130, 40);
         assert!(text.contains("/status"), "{text}");
         assert!(text.contains("/clear"), "{text}");
+        assert!(text.contains("/plugin"), "{text}");
+
+        // `/plugin help` is a local slash command (never sent to the model).
+        st.entries.clear();
+        for c in "/plugin help".chars() {
+            st.on_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(st.on_key(key(KeyCode::Enter)), TuiAction::None);
+        let text = render_text(&st, 160, 50);
+        assert!(text.contains("/plugin marketplace add"), "{text}");
+        assert!(!st.busy, "/plugin must not start a model turn");
 
         for c in "/status".chars() {
             st.on_key(key(KeyCode::Char(c)));

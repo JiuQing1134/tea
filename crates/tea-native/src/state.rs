@@ -1404,7 +1404,13 @@ impl ChatState {
                 if status != "ok" {
                     let tool = get("tool");
                     let call_id = get("call_id");
-                    let detail = format!("tools.{tool} · {call_id} · {status}");
+                    let preview = d.get("result").and_then(|r| r.get("preview")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let reason = preview.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().chars().take(200).collect::<String>()).unwrap_or_default();
+                    let detail = if reason.is_empty() {
+                        format!("tools.{tool} · {call_id} · {status}")
+                    } else {
+                        format!("tools.{tool} · {call_id} · {status} — {reason}")
+                    };
                     self.push_notice(seq, if status == "denied" { NoticeLevel::Warn } else { NoticeLevel::Error }, "PTC sub-call failed", detail);
                 }
             }

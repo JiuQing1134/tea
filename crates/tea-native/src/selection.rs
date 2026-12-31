@@ -38,6 +38,8 @@ struct SelectionState {
     layer: Option<LayerId>,
     /// Text of the current selection, kept for Ctrl+C.
     text: String,
+    /// Screen-space bounding box of the selected text rows (for the right-click menu).
+    bounds: Option<Rect>,
 }
 
 impl SelectionState {
@@ -47,6 +49,7 @@ impl SelectionState {
         self.focus = None;
         self.layer = None;
         self.text.clear();
+        self.bounds = None;
     }
 }
 
@@ -76,6 +79,9 @@ pub struct SelectionInfo {
     /// True while the pointer button is still held and dragging the selection out; the
     /// pill stays hidden until the drag finishes.
     pub dragging: bool,
+    /// Screen-space bounding box of the selected rows (used to decide whether a
+    /// right-click lands on the highlighted text).
+    pub bounds: Rect,
 }
 
 /// Current selection, or `None` when nothing (non-whitespace) is selected.
@@ -88,7 +94,8 @@ pub fn selection_info(ctx: &Context) -> Option<SelectionInfo> {
     }
     let anchor = state.focus.or(state.anchor)?;
     let start = state.anchor.unwrap_or(anchor);
-    Some(SelectionInfo { text: text.to_string(), anchor, start, dragging: state.dragging })
+    let bounds = state.bounds.unwrap_or_else(|| Rect::from_two_pos(start, anchor));
+    Some(SelectionInfo { text: text.to_string(), anchor, start, dragging: state.dragging, bounds })
 }
 
 fn pill_rect_key(ctx: &Context) -> Id {
@@ -151,6 +158,8 @@ struct BuiltSelection {
     text: String,
     /// `(shape_idx, start_char, end_char)` per selected text shape.
     ranges: Vec<(usize, usize, usize)>,
+    /// Bounding box of the selected rows, in the layer's coordinates.
+    bounds: Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -320,6 +329,7 @@ fn build_selection(rows: &[RowRef], anchor: Pos2, focus: Pos2) -> BuiltSelection
     let mut text = String::new();
     let mut prev_rect: Option<Rect> = None;
     let mut ranges = Vec::with_capacity(groups.len());
+    let mut bounds: Option<Rect> = None;
     for g in &groups {
         let piece = slice_by_chars(g.galley.text(), g.char_start, g.char_end);
         if piece.is_empty() {
@@ -339,9 +349,14 @@ fn build_selection(rows: &[RowRef], anchor: Pos2, focus: Pos2) -> BuiltSelection
         }
         text.push_str(piece);
         prev_rect = Some(g.last_rect);
+        let gb = g.first_rect.union(g.last_rect);
+        bounds = Some(match bounds {
+            Some(b) => b.union(gb),
+            None => gb,
+        });
         ranges.push((g.shape_idx, g.char_start, g.char_end));
     }
-    BuiltSelection { text, ranges }
+    BuiltSelection { text, ranges, bounds }
 }
 
 /// Paint the selection highlight by mutating each selected text shape's galley (the
@@ -451,11 +466,16 @@ pub fn finish_frame(ctx: &Context) {
             paint_ranges(ctx, layer, &built.ranges, &visuals);
         }
         state.text = built.text;
+        // Convert the layer-space row bounds back to screen coordinates for hit-testing
+        // the right-click selection menu.
+        let inv = from_global.inverse();
+        state.bounds = built.bounds.map(|b| Rect::from_two_pos(inv * b.min, inv * b.max));
         if released_drag && !state.text.is_empty() {
             ctx.copy_text(state.text.clone());
         }
     } else {
         state.text.clear();
+        state.bounds = None;
     }
     if state.text.trim().is_empty() {
         // Nothing selected: a pill rect recorded earlier this frame is stale.

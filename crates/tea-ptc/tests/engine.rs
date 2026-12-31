@@ -288,3 +288,29 @@ async fn program_without_output_or_return_succeeds_with_empty_output() {
     assert_eq!(out.output, "");
     assert!(!out.output_truncated);
 }
+
+#[tokio::test]
+async fn integral_js_numbers_reach_tools_as_json_integers() {
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let seen_in = seen.clone();
+    let out = run_program(
+        r#"
+const r = await tools.demo({ limit: 20, ratio: 1.5, neg: -3, nested: { n: 7 }, arr: [1, 2.5] });
+return r;
+"#,
+        &["demo"],
+        PtcLimits::default(),
+        move |req| {
+            *seen_in.lock().unwrap() = Some(req.args.clone());
+            let _ = req.reply.send(SubcallReply::ok("ok"));
+        },
+    )
+    .await;
+    assert!(out.ok, "{out:?}");
+    let args = seen.lock().unwrap().clone().expect("tool called");
+    assert_eq!(args, serde_json::json!({"limit": 20, "ratio": 1.5, "neg": -3, "nested": {"n": 7}, "arr": [1, 2.5]}), "args: {args:?}");
+    assert!(args["limit"].is_u64() || args["limit"].is_i64(), "integral number must not be a float: {args:?}");
+    assert!(args["nested"]["n"].is_u64() || args["nested"]["n"].is_i64(), "nested integral number must not be a float: {args:?}");
+    assert!(args["ratio"].is_f64(), "non-integral numbers stay floats: {args:?}");
+}

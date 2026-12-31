@@ -11,6 +11,7 @@ mod ext_cli;
 mod ide;
 mod layout_cli;
 mod orchestrate;
+mod plugin_cli;
 mod provider_cli;
 mod run;
 mod team_cli;
@@ -70,6 +71,8 @@ enum Cmd {
     Skills(ide::SkillsCli),
     /// Search/install/enable/remove plugins (bundled catalog, local path, or git URL).
     Plugins(ide::PluginsCli),
+    /// Codex-compatible plugin CLI (`add/list/remove`, `marketplace add/list/upgrade/remove`); same engine as `/plugin`.
+    Plugin(plugin_cli::PluginCommand),
     /// Connect Claude Code / Codex / DeepSeek skill & plugin repositories
     /// (list, add, remove, refresh, catalog; `--scope skills|plugins` selects the
     /// scope; remote repositories are stored by URL only and browsed lazily).
@@ -985,6 +988,7 @@ async fn main() {
         Cmd::Search(a) => ide::search(a),
         Cmd::Skills(a) => ide::skills_cmd(a),
         Cmd::Plugins(a) => ide::plugins_cmd(a),
+        Cmd::Plugin(a) => plugin_cli::run_cli(a),
         Cmd::Ext(a) => ext_cli::run(a),
         Cmd::Sources(a) => ide::sources_cmd(a),
         Cmd::Debug(a) => debug_cli::run(a).await,
