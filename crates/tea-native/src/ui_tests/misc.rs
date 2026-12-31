@@ -406,7 +406,14 @@ fn headless_ui_flow() {
     h.step(vec![]);
     h.step(vec![]);
     h.app.prompt_draft = None;
-    h.click(430.0, 150.0); // "+ New prompt" button in Settings → Prompts
+    // Click the actual painted "+ New prompt" label instead of a hard-coded point: the
+    // settings layout shifts slightly between platform fonts.
+    let click_new_prompt = |h: &mut Headless| {
+        let label = format!("+ {}", crate::i18n::t("New prompt"));
+        let rect = find_text_rect(&h.shapes, &label).unwrap_or_else(|| panic!("+ New prompt button not found ({label})"));
+        h.click(rect.center().x, rect.center().y);
+    };
+    click_new_prompt(&mut h);
     assert!(h.app.prompt_draft.is_some(), "clicking + New prompt opens the prompt editor");
     for _ in 0..3 {
         h.step(vec![]);
@@ -424,7 +431,7 @@ fn headless_ui_flow() {
     h.step(vec![]);
     h.step(vec![]);
     assert_eq!(h.ctx.layer_id_at(srect.center()), Some(settings_layer), "gear brings settings back in front");
-    h.click(430.0, 150.0);
+    click_new_prompt(&mut h);
     for _ in 0..3 {
         h.step(vec![]);
     }
@@ -1311,27 +1318,31 @@ fn main_window_top_edge_drag_emits_start_drag_and_not_north_resize() {
     assert!(saw_start, "dragging the very top of the title bar must emit ViewportCommand::StartDrag");
     assert!(!saw_north, "the top band must never emit a north resize command");
 
-    // Side edges still resize: pressing within 5px of the left edge emits BeginResize(West).
-    let edge = pos2(2.0, 420.0);
-    h.step(vec![Event::PointerMoved(edge)]);
-    h.step(vec![]);
-    h.step(vec![Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
-    let resized_west = has(&h, &|c| matches!(c, C::BeginResize(D::West)));
-    h.step(vec![Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-    h.step(vec![]);
-    assert!(resized_west, "the left edge resize band still emits BeginResize(West)");
+    // Hand-drawn edge resize bands are the Windows/Linux path; macOS keeps native traffic
+    // lights and window-manager resizing, so only assert the bands where they are enabled.
+    if !cfg!(target_os = "macos") {
+        // Side edges still resize: pressing within 5px of the left edge emits BeginResize(West).
+        let edge = pos2(2.0, 420.0);
+        h.step(vec![Event::PointerMoved(edge)]);
+        h.step(vec![]);
+        h.step(vec![Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let resized_west = has(&h, &|c| matches!(c, C::BeginResize(D::West)));
+        h.step(vec![Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.step(vec![]);
+        assert!(resized_west, "the left edge resize band still emits BeginResize(West)");
 
-    // Top-left corner is a west resize, not a north-west resize.
-    let corner = pos2(2.0, 2.0);
-    h.step(vec![Event::PointerMoved(corner)]);
-    h.step(vec![]);
-    h.step(vec![Event::PointerButton { pos: corner, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
-    let corner_west = has(&h, &|c| matches!(c, C::BeginResize(D::West)));
-    let corner_north = has(&h, &north_resize);
-    h.step(vec![Event::PointerButton { pos: corner, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-    h.step(vec![]);
-    assert!(corner_west, "top-left corner resizes from the west edge");
-    assert!(!corner_north, "top-left corner must not emit a north resize");
+        // Top-left corner is a west resize, not a north-west resize.
+        let corner = pos2(2.0, 2.0);
+        h.step(vec![Event::PointerMoved(corner)]);
+        h.step(vec![]);
+        h.step(vec![Event::PointerButton { pos: corner, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let corner_west = has(&h, &|c| matches!(c, C::BeginResize(D::West)));
+        let corner_north = has(&h, &north_resize);
+        h.step(vec![Event::PointerButton { pos: corner, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        h.step(vec![]);
+        assert!(corner_west, "top-left corner resizes from the west edge");
+        assert!(!corner_north, "top-left corner must not emit a north resize");
+    }
 }
 
 /// Round 54 (T9e): the independent Agent Trace window lists a Tea session from a temp

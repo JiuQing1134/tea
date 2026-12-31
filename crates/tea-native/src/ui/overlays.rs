@@ -610,7 +610,9 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                 // Keep the whole card inside the viewport (even at the 1000×640 minimum):
                 // the middle of the card scrolls when a diff preview makes it tall, while
                 // the header and the action buttons stay put.
-                let body_max_h = (screen.bottom() - pos.y - 160.0).max(140.0);
+                // Reserve enough room for the footer (buttons + notice) across platform font
+                // metrics; any excess body content scrolls in the middle pane.
+                let body_max_h = (screen.bottom() - pos.y - 188.0).max(120.0);
                 let diff_text: Option<String> = req.diff.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
                 let preview_max_h = if diff_text.is_some() { 84.0 } else { 140.0 };
                 crate::ui::solid_scroll_style(ui);
