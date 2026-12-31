@@ -321,6 +321,10 @@ proptest! {
                 }
                 Op::Plan(on, salt) => {
                     let old_sig = plan_signature(plan.as_ref());
+                    // Include the operation index so two plan ops that happen to draw the
+                    // same random salt still produce genuinely different plans (otherwise
+                    // "replacing the plan changes its signature" is false by construction).
+                    let salt = format!("{salt}-{n}");
                     plan = if on {
                         Some(Plan {
                             goal: format!("goal {salt}"),

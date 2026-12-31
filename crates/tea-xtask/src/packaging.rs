@@ -407,29 +407,53 @@ pub(crate) fn release_upload(tag: &str) -> Result<(), String> {
             return Err(format!("gh release create {tag} failed: {}", tail(&String::from_utf8_lossy(&created.stderr), 1200).trim()));
         }
     }
-    let mut cmd = Command::new(&gh);
-    cmd.arg("release").arg("upload").arg(tag);
-    for f in &files {
-        cmd.arg(f);
-    }
-    cmd.arg("--clobber");
-    cmd.current_dir(repo_root());
-    let out = cmd.output().map_err(|e| format!("failed to run {gh}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
+    // `gh release upload --clobber` can still race a previous run's asset (HTTP 422
+    // "ReleaseAsset.name already exists"), so delete each name explicitly first and retry
+    // the upload once or twice if GitHub still reports a conflict.
+    let delete_existing = |files: &[PathBuf]| {
+        for f in files {
+            if let Some(name) = f.file_name().and_then(|n| n.to_str()) {
+                let _ = Command::new(&gh)
+                    .args(["release", "delete-asset", tag, name, "--yes"])
+                    .current_dir(repo_root())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    };
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        delete_existing(&files);
+        let mut cmd = Command::new(&gh);
+        cmd.arg("release").arg("upload").arg(tag);
+        for f in &files {
+            cmd.arg(f);
+        }
+        cmd.arg("--clobber");
+        cmd.current_dir(repo_root());
+        let out = cmd.output().map_err(|e| format!("failed to run {gh}: {e}"))?;
+        if out.status.success() {
+            println!("release-upload: attached {} asset(s) to release {tag}", files.len());
+            for f in &files {
+                if let Some(name) = f.file_name().and_then(|n| n.to_str()) {
+                    println!("  {name}");
+                }
+            }
+            return Ok(());
+        }
+        last_err = format!(
             "gh release upload failed ({}): {}{}",
             out.status,
             tail(&String::from_utf8_lossy(&out.stderr), 2000).trim(),
             tail(&String::from_utf8_lossy(&out.stdout), 800).trim()
-        ));
-    }
-    println!("release-upload: attached {} asset(s) to release {tag}", files.len());
-    for f in &files {
-        if let Some(name) = f.file_name().and_then(|n| n.to_str()) {
-            println!("  {name}");
+        );
+        if attempt < 3 {
+            eprintln!("release-upload attempt {attempt}/3 failed: {last_err}; retrying in 3s");
+            std::thread::sleep(std::time::Duration::from_secs(3));
         }
     }
-    Ok(())
+    Err(last_err)
 }
 
 /// `cargo metadata`-free smoke helper kept testable: package asset stem for a target.
