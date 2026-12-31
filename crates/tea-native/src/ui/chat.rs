@@ -3978,7 +3978,7 @@ fn usage_total(u: &crate::state::Usage) -> u64 {
 /// was no prompt-side input at all.
 fn cache_hit_pct(u: &crate::state::Usage) -> Option<f32> {
     let denom = u.input.saturating_add(u.cache_read);
-    (denom > 0).then(|| u.cache_read as f32 / denom as f32 * 100.0)
+    (denom > 0).then_some(u.cache_read as f32 / denom as f32 * 100.0)
 }
 
 /// Donut ring for session usage: a `pal.surface_3` track with four clockwise segments

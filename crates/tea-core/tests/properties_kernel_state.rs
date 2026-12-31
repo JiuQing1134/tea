@@ -323,7 +323,11 @@ async fn prop_bug_034_hook_subprocess_env_is_restricted() {
         c.args(["/C", "set"]);
         c
     } else {
-        tokio::process::Command::new("env")
+        // Hooks run through `sh -c`; use the same shell for the baseline so variables the
+        // shell itself exports (e.g. `PWD` on Linux) are not mistaken for leaks.
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", "env"]);
+        c
     };
     tea_tools::shell::apply_restricted_env(&mut base_cmd);
     let baseline = dump_env_keys(&mut base_cmd).await;

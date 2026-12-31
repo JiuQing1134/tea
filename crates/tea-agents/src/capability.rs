@@ -569,8 +569,17 @@ fn process_is_alive(pid: u32) -> bool {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        // No std-only liveness probe: assume alive and let the age limit expire it.
-        true
+        // POSIX probe: signal 0 checks existence without delivering a signal. EPERM means
+        // the process exists but belongs to another user. Out-of-range pids cannot be alive.
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        #[link(name = "c")]
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
     #[cfg(not(any(unix, windows)))]
     {
