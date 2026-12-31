@@ -54,6 +54,7 @@ fn render_nsis(version: &str, stage: &str, out_file: &str) -> String {
         .replace("{ICON}", &format!("{stage}\\tea.ico"))
         .replace("{HEADER_BMP}", &format!("{stage}\\installer-header.bmp"))
         .replace("{WELCOME_BMP}", &format!("{stage}\\installer-welcome.bmp"))
+        .replace("{LICENSE_PAGE}", &format!("{stage}\\installer-license.txt"))
         .replace("{OUTFILE}", out_file)
 }
 
@@ -73,9 +74,22 @@ proptest! {
     ) {
         let out_file = format!("{stage}/{out_name}.exe");
         let script = render_nsis(&version, &stage, &out_file);
-        for placeholder in ["{VERSION}", "{SRCDIR}", "{ICON}", "{HEADER_BMP}", "{WELCOME_BMP}", "{OUTFILE}"] {
+        for placeholder in ["{VERSION}", "{SRCDIR}", "{ICON}", "{HEADER_BMP}", "{WELCOME_BMP}", "{LICENSE_PAGE}", "{OUTFILE}"] {
             prop_assert!(!script.contains(placeholder), "placeholder {placeholder} left unreplaced");
         }
+        // License page: shown right after Welcome and before Directory; the mandatory
+        // "I agree" checkbox (MUI_LICENSEPAGE_CHECKBOX → LicenseForceSelection checkbox)
+        // keeps Next disabled until the user accepts, so installing requires agreement.
+        let welcome_at = script.find("!insertmacro MUI_PAGE_WELCOME").expect("welcome page");
+        let license_at = script.find("!insertmacro MUI_PAGE_LICENSE").expect("license page");
+        let directory_at = script.find("!insertmacro MUI_PAGE_DIRECTORY").expect("directory page");
+        prop_assert!(welcome_at < license_at && license_at < directory_at, "license page must sit between Welcome and Directory");
+        prop_assert!(script.contains(&format!("!insertmacro MUI_PAGE_LICENSE \"{stage}\\installer-license.txt\"")), "license page uses the staged agreement text");
+        let checkbox_at = script.find("!define MUI_LICENSEPAGE_CHECKBOX").expect("license checkbox force-selection");
+        prop_assert!(checkbox_at < license_at, "MUI_LICENSEPAGE_CHECKBOX must be defined before the license page macro consumes it");
+        prop_assert!(script.contains("!define MUI_LICENSEPAGE_CHECKBOX_TEXT \"$(TeaLicenseCheckbox)\""));
+        prop_assert!(script.contains("LangString TeaLicenseCheckbox 2052"));
+        prop_assert!(script.contains("LangString TeaLicenseCheckbox 1033"));
         prop_assert!(script.contains(&format!("VIProductVersion \"{version}.0\"")), "version is substituted");
         prop_assert!(script.contains(&format!("OutFile \"{out_file}\"")), "output file is substituted");
         prop_assert!(script.contains(&format!("File \"{stage}\\tea-native.exe\"")), "stages the native binary");

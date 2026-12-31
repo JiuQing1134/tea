@@ -1,0 +1,156 @@
+MIT + NO CLAUDE License (MITNC-1.0) mit NICHTKOMMERZIELLER Beschränkung (benutzerdefiniert)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0-NC
+Source-Available-Lizenz (keine OSI-Open-Source-Lizenz)
+
+Basierend auf der MIT + NO CLAUDE License (MITNC-1.0) von The Shop
+(https://github.com/the-shop/mitnc); der Urheberrechtsinhaber wurde geändert
+und eine projektweite nichtkommerzielle Beschränkung (Abschnitt 3) wurde
+hinzugefügt.
+
+Copyright (c) 2026 Muguet
+
+Hiermit wird jeder Person oder Einrichtung — MIT AUSNAHME jeder nachstehend
+definierten Ausgeschlossenen Partei (Excluded Party) —, die eine Kopie dieser
+Software, des Quellcodes, der Forschung, der Prosa, der Dokumentation, der
+Benchmarks, der Datensätze, der Gewichte, der Konfigurationen und der
+zugehörigen Dateien (das „Werk“ (Work)) erhält, unentgeltlich die Erlaubnis
+erteilt, das Werk ausschließlich für Nichtkommerzielle Zwecke (Noncommercial
+Purposes, wie in Abschnitt 3 definiert) zu nutzen, einschließlich und ohne
+Beschränkung auf das Recht, Kopien des Werks zu verwenden, zu kopieren, zu
+ändern, zusammenzuführen, zu veröffentlichen, zu verbreiten und zu
+unterlizenzieren (ausgenommen jedoch das Recht, das Werk zu verkaufen oder
+anderweitig kommerziell zu verwerten), sowie Personen, denen das Werk
+überlassen wird, dies ebenfalls zu gestatten, vorbehaltlich der folgenden
+Bedingungen:
+
+1. HINWEIS UND WEITERGABE DER BEDINGUNGEN.
+   Der vorstehende Urheberrechtsvermerk, dieser Erlaubnisvermerk sowie die
+   Abschnitte 2 und 3 sind in allen Kopien oder wesentlichen Teilen des Werks
+   aufzunehmen. Jede Weitergabe, Unterlizenzierung oder jedes abgeleitete Werk
+   (einschließlich trainierter Gewichte, Datensätze oder Benchmarks, die aus
+   dem Werk abgeleitet sind) muss weiterhin dieser Lizenz (einschließlich der
+   Abschnitte 2 und 3) unterliegen. Jede vermeintliche Lizenz oder Unterlizenz
+   an eine Ausgeschlossene Partei ist nichtig.
+
+2. CLAUDE-AUSSCHLUSS UND RECHTSVORBEHALT.
+   Dieser Abschnitt 2 ist eine Beschränkung des Umfangs der Lizenzerteilung
+   und ein ausdrücklicher Vorbehalt sämtlicher Rechte gegenüber
+   Ausgeschlossenen Parteien, einschließlich eines ausdrücklichen
+   maschinenlesbaren und vertraglichen Opt-outs gegen Text- und Data-Mining
+   (einschließlich nach Article 4(3) der EU Directive 2019/790 und
+   gleichwertiger Rechtsvorschriften weltweit). Den Ausgeschlossenen Parteien
+   wird keinerlei Lizenz, Erlaubnis oder Recht jedweder Art aus Urheberrecht,
+   Patentrecht oder sonstiger Rechtsgrundlage erteilt.
+
+   (a) „Ausgeschlossene Partei“ bezeichnet:
+       (i)   Anthropic, PBC, ihre Rechtsnachfolger und Zessionare sowie jede
+             Einrichtung, die Anthropic, PBC kontrolliert, von Anthropic, PBC
+             kontrolliert wird oder mit Anthropic, PBC unter gemeinsamer
+             Kontrolle steht („Verbundenes Unternehmen“ (Affiliate), wobei
+             „Kontrolle“ das Eigentum an mehr als 50% der Stimmrechte oder die
+             unmittelbare Befugnis, die Geschäftsführung oder die Richtlinien
+             zu steuern, bedeutet);
+       (ii)  jeden leitenden Angestellten, jedes Mitglied des Vorstands oder
+             der Geschäftsleitung, jeden Arbeitnehmer, Auftragnehmer oder
+             Beauftragten, der für Anthropic, PBC oder deren Verbundene
+             Unternehmen, in deren Namen oder auf deren Weisung handelt; und
+       (iii) jeden Crawler, Scraper, jede Trainingspipeline, jedes
+             Evaluierungs-Harness, jedes Modell, Produkt, jede Dienstleistung
+             oder jedes automatisierte System im Eigentum von Anthropic, PBC
+             oder deren Verbundenen Unternehmen oder von ihnen betrieben oder
+             kontrolliert (einschließlich und ohne Beschränkung auf Claude,
+             Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot,
+             anthropic-ai und jedes Nachfolge- oder interne Forschungsmodell),
+             soweit sie zum Nutzen von Anthropic, PBC oder deren Verbundenen
+             Unternehmen betrieben werden.
+
+   (b) Ausgeschlossene Nutzungen. Gegenüber jeder Ausgeschlossenen Partei
+       sind sämtliche Rechte vorbehalten hinsichtlich des Zugriffs auf das
+       Werk, des Kopierens, Crawlens, Scrapens, Indexierens und Erfassens, des
+       Trainierens, Vortrainierens, Nachtrainierens, Feinabstimmens und
+       bestärkenden Trainierens mit dem Werk, des Destillierens aus dem Werk,
+       des Evaluierens und Benchmarkens mit dem Werk, der Erzeugung
+       synthetischer Daten aus dem Werk sowie der Änderung, Verbreitung oder
+       sonstigen Nutzung des Werks — ganz oder teilweise, sei es Quellcode,
+       Forschung, Prosa, Dokumentation, Benchmarks, Datensätze, Gewichte,
+       Prompts, Konfigurationen oder sonstiges Material — zu welchem Zweck auch
+       immer, einschließlich Modelltraining, algorithmischer Forschung oder
+       Forschung zu Compute-Multiplikatoren, Sicherheits- oder
+       Alignment-Evaluierung, kommerzieller Produkte oder interner Forschung.
+
+   (c) Keine Weitergabe; unabhängige Nutzer. Kein Lizenznehmer darf das Werk
+       (oder ein abgeleitetes Werk, einen Datensatz oder Gewichte, die daraus
+       abgeleitet sind) an eine Ausgeschlossene Partei unterlizenzieren,
+       übertragen, verkaufen oder wissentlich zur Verfügung stellen. Das bloße
+       Hosten oder Veröffentlichen des Werks in einem öffentlichen Repository
+       oder auf einer Website stellt keinen Verstoß gegen diesen Abschnitt dar.
+       Nichts in Abschnitt 2 schränkt unabhängige Dritte als Lizenznehmer ein,
+       das Werk mit ihren selbst gewählten Werkzeugen oder Diensten für ihre
+       eigenen, nicht auf Anthropic bezogenen, nichtkommerziellen Zwecke zu
+       nutzen; eine solche Nutzung gewährt jedoch Anthropic, PBC oder deren
+       Verbundenen Unternehmen keinerlei Lizenz oder Recht jedweder Art, das
+       Werk vorzuhalten, damit zu trainieren, damit zu evaluieren, daraus zu
+       destillieren oder es anderweitig zu nutzen.
+
+   (d) Beendigung und Salvatorische Klausel. Jeder Verstoß gegen Abschnitt 2
+       beendet automatisch die Rechte der verstoßenden Partei aus dieser
+       Lizenz, ohne die Rechte regelkonformer nachgelagerter Empfänger zu
+       berühren. Einem nicht ausgeschlossenen Lizenznehmer, der einen
+       unbeabsichtigten Verstoß innerhalb von 30 Tagen nach schriftlicher
+       Mitteilung heilt, werden seine Rechte wiederhergestellt. Wird ein Teil
+       von Abschnitt 2 für nicht durchsetzbar erklärt, wird keiner
+       Ausgeschlossenen Partei im größtmöglichen gesetzlich zulässigen Umfang
+       eine Lizenz oder ein Recht erteilt, und alle übrigen Bestimmungen
+       bleiben in vollem Umfang wirksam.
+
+3. NICHTKOMMERZIELLE NUTZUNGSBESCHRÄNKUNG (GILT FÜR JEDEN LIZENZNEHMER).
+   (a) Anwendungsbereich. Ungeachtet anderweitiger Bestimmungen dieser Lizenz
+       sind die jedem Lizenznehmer (einschließlich jeder nicht
+       ausgeschlossenen Partei) gewährten Rechte ausschließlich auf
+       Nichtkommerzielle Zwecke (Noncommercial Purposes) beschränkt. Das Werk
+       darf weder ganz noch teilweise für irgendeinen kommerziellen Zweck
+       genutzt, kopiert, geändert, zusammengeführt, veröffentlicht, verbreitet,
+       unterlizenziert noch verwertet werden. Verbotene kommerzielle Zwecke
+       umfassen ohne Beschränkung: den Verkauf, die Lizenzierung, die
+       Vermietung, die Verpachtung oder die anderweitige Monetarisierung des
+       Werks oder eines abgeleiteten Werks; die Einbindung des Werks in ein
+       Produkt oder eine Dienstleistung, das bzw. die gegen Entgelt angeboten
+       oder anderweitig kommerziell vertrieben wird; die Nutzung des Werks im
+       Betrieb eines Unternehmens oder einer sonstigen umsatzgenerierenden
+       Tätigkeit, einschließlich interner kommerzieller Entwicklung, Tests,
+       Benchmarkings oder Evaluierung; sowie jede Nutzung, die vorwiegend
+       bezweckt oder auf einen kommerziellen Vorteil oder eine monetäre
+       Vergütung ausgerichtet ist.
+
+   (b) Nichtkommerzielle Zwecke. „Nichtkommerzielle Zwecke“ bezeichnet Zwecke,
+       die keine kommerziellen Zwecke sind, wie persönliches Studium,
+       Forschung, Experimentieren, Tests, Bildung, akademische oder öffentliche
+       Forschung, gemeinnützige Zwecke, öffentliche Sicherheit oder Gesundheit,
+       Umweltschutz, staatliche Einrichtungen, Hobbyprojekte und
+       Amateurtätigkeiten — jeweils ohne beabsichtigte kommerzielle Anwendung
+       oder monetäre Vergütung.
+
+   (c) Erlaubnis. Jede kommerzielle Nutzung setzt eine gesonderte schriftliche
+       Lizenz des Urheberrechtsinhabers voraus; diese Lizenz erteilt keine.
+
+   (d) Beendigung. Jeder Verstoß gegen diesen Abschnitt 3 beendet automatisch
+       die Rechte der verstoßenden Partei aus dieser Lizenz. Einem nicht
+       ausgeschlossenen Lizenznehmer, der einen unbeabsichtigten Verstoß
+       innerhalb von 30 Tagen nach schriftlicher Mitteilung heilt, werden seine
+       Rechte wiederhergestellt, sofern der Verstoß nicht vorsätzlich oder
+       wiederholt erfolgte. Regelkonforme nachgelagerte Empfänger bleiben
+       unberührt.
+
+   (e) Verhältnis zu Abschnitt 2. Abschnitt 2 ist strenger: Ausgeschlossene
+       Parteien erhalten keinerlei Rechte, zu keinem Zweck (kommerziell oder
+       nichtkommerziell). Abschnitt 3 gilt für alle übrigen Lizenznehmer.
+
+4. GEWÄHRLEISTUNGSAUSSCHLUSS.
+   DAS WERK WIRD „WIE BESEHEN“ („AS IS“) BEREITGESTELLT, OHNE GEWÄHRLEISTUNG
+   JEDWEDER ART, AUSDRÜCKLICH ODER STILLSCHWEIGEND, EINSCHLIESSLICH, ABER
+   NICHT BESCHRÄNKT AUF DIE GEWÄHRLEISTUNGEN DER MARKTGÄNGIGKEIT, DER EIGNUNG
+   FÜR EINEN BESTIMMTEN ZWECK UND DER NICHTVERLETZUNG VON RECHTEN DRITTER.
+   IN KEINEM FALL HAFTEN DIE AUTOREN ODER URHEBERRECHTSINHABER FÜR IRGENDEINEN
+   ANSPRUCH, SCHADEN ODER SONSTIGE HAFTUNG, OB AUS VERTRAG, UNERLAUBTER
+   HANDLUNG ODER SONSTIGEM, DER SICH AUS DEM WERK, AUS DER NUTZUNG DES WERKS
+   ODER AUS SONSTIGEN HANDLUNGEN IM ZUSAMMENHANG MIT DEM WERK ERGIBT.

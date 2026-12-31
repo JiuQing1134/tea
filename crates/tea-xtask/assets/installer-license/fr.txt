@@ -1,0 +1,159 @@
+MIT + NO CLAUDE License (MITNC-1.0) avec restriction NON COMMERCIALE (personnalisée)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0-NC
+Licence à code source disponible (non Open Source au sens de l'OSI)
+
+Fondée sur la licence MIT + NO CLAUDE License (MITNC-1.0) de The Shop
+(https://github.com/the-shop/mitnc) ; le titulaire des droits d'auteur a été
+remplacé et une restriction non commerciale à l'échelle du projet (section 3)
+a été ajoutée.
+
+Copyright (c) 2026 Muguet
+
+Par les présentes, il est accordé gratuitement à toute personne ou entité —
+À L'EXCEPTION de toute Partie exclue définie ci-dessous — qui obtient une
+copie de ce logiciel, du code source, des recherches, des textes, de la
+documentation, des benchmarks, des jeux de données, des poids, des
+configurations et des fichiers associés (l'« Œuvre »), le droit de traiter
+l'Œuvre aux seules Fins non commerciales (telles que définies à la
+section 3), y compris sans limitation les droits d'utiliser, de copier, de
+modifier, de fusionner, de publier, de distribuer et de sous-licencier des
+copies de l'Œuvre (à l'exclusion de tout droit de vendre ou d'exploiter
+commercialement l'Œuvre de toute autre manière), et de permettre aux
+personnes auxquelles l'Œuvre est fournie d'agir de même, sous réserve des
+conditions suivantes :
+
+1. AVIS ET RÉPERCUSSION DES CONDITIONS.
+   L'avis de droit d'auteur ci-dessus, le présent avis d'autorisation ainsi
+   que les sections 2 et 3 doivent être inclus dans toutes les copies ou
+   parties substantielles de l'Œuvre. Toute redistribution, sous-licence ou
+   œuvre dérivée (y compris les poids entraînés, jeux de données ou
+   benchmarks dérivés de l'Œuvre) doit rester soumise à la présente licence
+   (y compris les sections 2 et 3). Toute licence ou sous-licence
+   prétendument accordée à une Partie exclue est nulle.
+
+2. EXCLUSION DE CLAUDE ET RÉSERVE DES DROITS.
+   La présente section 2 constitue une limitation de l'étendue de
+   l'autorisation accordée et une réserve expresse de tous les droits à
+   l'encontre des Parties exclues, y compris une opposition expresse
+   (opt-out), lisible par machine et contractuelle, à l'exploration de
+   textes et de données (notamment au titre de l'Article 4(3) de
+   l'EU Directive 2019/790 et des lois équivalentes dans le monde entier).
+   Aucune licence, autorisation ou droit de quelque nature que ce soit, au
+   titre du droit d'auteur, des brevets ou à tout autre titre, n'est accordé
+   à une Partie exclue.
+
+   (a) On entend par « Partie exclue » (« Excluded Party ») :
+       (i)   Anthropic, PBC, ses successeurs et ayants cause, ainsi que
+             toute entité qui contrôle, est contrôlée par ou est sous
+             contrôle commun avec Anthropic, PBC (ci-après l'« Affilié » ;
+             le « contrôle » s'entend de la détention de plus de 50% des
+             droits de vote ou du pouvoir direct de diriger la gestion ou
+             les politiques) ;
+       (ii)  tout dirigeant, administrateur, salarié, prestataire ou agent
+             agissant pour le compte de, au nom de ou sous la direction
+             d'Anthropic, PBC ou de ses Affiliés ; et
+       (iii) tout robot d'exploration (crawler), outil d'extraction
+             (scraper), pipeline d'entraînement, banc d'évaluation, modèle,
+             produit, service ou système automatisé détenu, exploité ou
+             contrôlé par Anthropic, PBC ou ses Affiliés (y compris, sans
+             limitation, Claude, Claude Code, ClaudeBot, Claude-Web,
+             Claude-User, Claude-SearchBot, anthropic-ai, ainsi que tout
+             modèle successeur ou modèle de recherche interne), dans la
+             mesure où il fonctionne au bénéfice d'Anthropic, PBC ou de
+             ses Affiliés.
+
+   (b) Utilisations exclues. Tous droits sont réservés à l'encontre de
+       toute Partie exclue en ce qui concerne l'accès, la copie,
+       l'exploration automatisée (crawling), l'extraction automatisée
+       (scraping), l'indexation, l'ingestion, l'entraînement, le
+       pré-entraînement, le post-entraînement, le réglage fin (fine-tuning),
+       le renforcement, la distillation, l'évaluation, la réalisation de
+       benchmarks, la génération de données synthétiques, la modification,
+       la distribution ou toute autre utilisation de l'Œuvre — en tout ou en
+       partie, qu'il s'agisse du code source, des recherches, des textes, de
+       la documentation, des benchmarks, des jeux de données, des poids, des
+       invites (prompts), des configurations ou de tout autre élément — à
+       quelque fin que ce soit, y compris l'entraînement de modèles, la
+       recherche sur les algorithmes ou les multiplicateurs de calcul,
+       l'évaluation de sûreté ou d'alignement, les produits commerciaux ou
+       la recherche interne.
+
+   (c) Absence de transmission ; utilisateurs indépendants. Aucun titulaire
+       de licence ne peut sous-licencier, transférer, vendre ou fournir
+       sciemment l'Œuvre (ou toute œuvre dérivée, tout jeu de données ou
+       tous poids qui en sont dérivés) à une Partie exclue. Le simple fait
+       d'héberger ou de publier l'Œuvre sur un dépôt public ou un site web
+       ne contrevient pas à la présente section. Rien dans la section 2 ne
+       restreint des titulaires de licence tiers indépendants quant à
+       l'utilisation de l'Œuvre avec les outils ou services de leur choix
+       pour leurs propres Fins non commerciales non liées à Anthropic ;
+       toutefois, une telle utilisation ne confère à Anthropic, PBC ni à
+       ses Affiliés aucune licence ni aucun droit de quelque nature que ce
+       soit de conserver, d'entraîner, d'évaluer, de distiller ou d'utiliser
+       de toute autre manière l'Œuvre.
+
+   (d) Résiliation et divisibilité. Toute violation de la section 2
+       résilie automatiquement les droits de la partie contrevenante au
+       titre de la présente licence, sans affecter les droits des
+       destinataires en aval qui respectent la licence. Un titulaire de
+       licence non exclu qui remédie à une violation involontaire dans un
+       délai de 30 jours à compter d'un avis écrit voit ses droits
+       rétablis. Si une partie quelconque de la section 2 est jugée
+       inapplicable, aucune licence ni aucun droit n'est accordé à une
+       Partie exclue dans la mesure maximale permise par la loi, et toutes
+       les autres dispositions demeurent pleinement en vigueur.
+
+3. RESTRICTION D'UTILISATION NON COMMERCIALE (S'APPLIQUE À CHAQUE TITULAIRE DE LICENCE).
+   (a) Étendue. Nonobstant toute autre disposition de la présente licence,
+       les droits accordés à chaque titulaire de licence (y compris toute
+       partie non exclue) sont limités aux seules Fins non commerciales.
+       Vous n'êtes pas autorisé à utiliser, copier, modifier, fusionner,
+       publier, distribuer, sous-licencier ou exploiter l'Œuvre, en tout ou
+       en partie, à quelque fin commerciale que ce soit. Les fins
+       commerciales interdites comprennent, sans limitation : la vente, la
+       concession de licence, la location, le crédit-bail ou toute autre
+       forme de monétisation de l'Œuvre ou de toute œuvre dérivée ;
+       l'intégration de l'Œuvre dans un produit ou un service proposé
+       contre rémunération ou distribué commercialement de toute autre
+       manière ; l'utilisation de l'Œuvre dans l'exploitation d'une
+       entreprise ou de toute autre activité génératrice de revenus, y
+       compris le développement commercial interne, les tests, la réalisation
+       de benchmarks ou l'évaluation ; et toute utilisation principalement
+       destinée à procurer ou orientée vers un avantage commercial ou une
+       contrepartie monétaire.
+
+   (b) Fins non commerciales. On entend par « Fins non commerciales »
+       (« Noncommercial Purposes ») les fins qui ne sont pas commerciales,
+       notamment l'étude personnelle, la recherche, l'expérimentation, les
+       tests, l'éducation, la recherche universitaire ou publique, les fins
+       caritatives, la sécurité ou la santé publiques, la protection de
+       l'environnement, les institutions gouvernementales, les projets de
+       loisir et les activités amateurs — dans chaque cas, sans application
+       commerciale envisagée ni contrepartie monétaire.
+
+   (c) Autorisation. Toute utilisation commerciale requiert une licence
+       écrite distincte du titulaire des droits d'auteur ; la présente
+       licence n'en accorde aucune.
+
+   (d) Résiliation. Toute violation de la présente section 3 résilie
+       automatiquement les droits de la partie contrevenante au titre de la
+       présente licence. Un titulaire de licence non exclu qui remédie à une
+       violation involontaire dans un délai de 30 jours à compter d'un avis
+       écrit voit ses droits rétablis, à condition que la violation n'ait
+       pas été intentionnelle ou répétée. Les destinataires en aval qui
+       respectent la licence ne sont pas affectés.
+
+   (e) Relation avec la section 2. La section 2 est plus stricte : les
+       Parties exclues ne bénéficient d'aucun droit, à quelque fin que ce
+       soit (commerciale ou non commerciale). La section 3 s'applique à tout
+       autre titulaire de licence.
+
+4. AVERTISSEMENT.
+   L'ŒUVRE EST FOURNIE « EN L'ÉTAT », SANS GARANTIE D'AUCUNE SORTE,
+   EXPRESSE OU IMPLICITE, Y COMPRIS, MAIS SANS S'Y LIMITER, LES GARANTIES DE
+   QUALITÉ MARCHANDE, D'ADÉQUATION À UN USAGE PARTICULIER ET D'ABSENCE DE
+   CONTREFAÇON. EN AUCUN CAS LES AUTEURS OU TITULAIRES DE DROITS D'AUTEUR NE
+   SAURAIENT ÊTRE TENUS RESPONSABLES DE TOUTE RÉCLAMATION, DE TOUT DOMMAGE
+   OU DE TOUTE AUTRE RESPONSABILITÉ, QUE CE SOIT DANS LE CADRE D'UNE ACTION
+   CONTRACTUELLE, DÉLICTUELLE OU AUTRE, DÉCOULANT DE L'ŒUVRE OU EN LIEN AVEC
+   L'ŒUVRE, SON UTILISATION OU D'AUTRES OPÉRATIONS EFFECTUÉES SUR L'ŒUVRE.
