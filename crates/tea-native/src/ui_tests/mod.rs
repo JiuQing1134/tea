@@ -332,14 +332,11 @@ fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option
 }
 
 /// Drag-select the painted assistant text containing `needle` in the chat timeline and
-/// return the selection pill's two action rects.
-fn select_chat_text(h: &mut Headless, needle: &str) -> (Rect, Rect, Rect) {
+/// return the painted text's screen rect (used to right-click inside the selection).
+fn select_chat_text(h: &mut Headless, needle: &str) -> Rect {
     let rect = find_text_rect(&h.shapes, needle).unwrap_or_else(|| panic!("painted chat text {needle:?} not found"));
     h.drag_steps(pos2(rect.left() + 1.0, rect.center().y), pos2(rect.right() - 1.0, rect.center().y), 5);
-    let pill = h.app.selection_pill_rect.expect("selection pill is shown after selecting text");
-    let quote = h.app.selection_pill_quote.expect("quote button rect");
-    let side = h.app.selection_pill_side.expect("side question button rect");
-    (pill, quote, side)
+    rect
 }
 
 mod agents;

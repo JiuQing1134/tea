@@ -75,10 +75,11 @@ impl VscodeManifest {
     }
 
     pub fn display(&self) -> String {
-        if self.display_name.trim().is_empty() {
+        let d = self.display_name.trim();
+        if d.is_empty() || is_placeholder(d) {
             self.name.clone()
         } else {
-            self.display_name.clone()
+            d.to_string()
         }
     }
 
@@ -162,14 +163,114 @@ pub fn read_manifest(dir: &Path) -> Result<VscodeManifest, String> {
         return Err(format!("{}: package.json too large", path.display()));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let m = parse_manifest_text(&text)?;
+    let mut m = parse_manifest_text(&text)?;
     if !m.is_vscode_extension() {
         return Err(format!("{}: not a VS Code extension package.json", path.display()));
     }
     if m.id().is_empty() {
         return Err(format!("{}: extension has no publisher/name", path.display()));
     }
+    resolve_nls(dir, &mut m, preferred_locale().as_deref());
     Ok(m)
+}
+
+/// Whole-string VS Code NLS placeholder such as `%displayName%`.
+fn is_placeholder(value: &str) -> bool {
+    let v = value.trim();
+    v.len() > 2 && v.starts_with('%') && v.ends_with('%') && !v[1..v.len() - 1].contains('%')
+}
+
+/// Replace `displayName` / `description` placeholders with strings from `package.nls.json`
+/// overlaid by `package.nls.<locale>.json` (VS Code resolves `%key%` this way). Anything
+/// that stays unresolved becomes empty so a raw `%key%` is never shown.
+fn resolve_nls(dir: &Path, m: &mut VscodeManifest, locale: Option<&str>) {
+    let mut nls = read_nls_file(&dir.join("package.nls.json"));
+    if let Some(loc) = locale.filter(|l| !l.is_empty() && !l.contains(['/', '\\', '.'])) {
+        nls.extend(read_nls_file(&dir.join(format!("package.nls.{loc}.json"))));
+    }
+    for field in [&mut m.display_name, &mut m.description] {
+        if is_placeholder(field) {
+            let key = field.trim().trim_matches('%').to_string();
+            match nls.get(&key) {
+                Some(v) => *field = v.clone(),
+                None => field.clear(),
+            }
+        }
+    }
+}
+
+/// Read a `package.nls*.json` dictionary (string values, or `{ "message": "..." }`).
+fn read_nls_file(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(meta) = std::fs::metadata(path) else { return out };
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return out;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return out };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else { return out };
+    for (k, v) in map {
+        let s = match v {
+            Value::String(s) => Some(s),
+            Value::Object(o) => o.get("message").and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        };
+        if let Some(s) = s {
+            out.insert(k, s);
+        }
+    }
+    out
+}
+
+/// Locale code for VS Code `package.nls.<locale>.json` files: `TEA_LANG` / `LANG`-style
+/// environment variables first, then the Windows UI language.
+fn preferred_locale() -> Option<String> {
+    for var in ["TEA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        let Ok(raw) = std::env::var(var) else { continue };
+        let v = raw.trim().to_ascii_lowercase();
+        if v.is_empty() {
+            continue;
+        }
+        let lang = v.split(['.', '_', '-', '@', ':']).next().unwrap_or("");
+        let code = match lang {
+            "zh" => {
+                if v.contains("tw") || v.contains("hk") || v.contains("mo") || v.contains("hant") {
+                    "zh-tw"
+                } else {
+                    "zh-cn"
+                }
+            }
+            "ja" | "ko" | "ru" | "fr" | "de" => lang,
+            _ => continue,
+        };
+        return Some(code.to_string());
+    }
+    system_locale()
+}
+
+#[cfg(windows)]
+fn system_locale() -> Option<String> {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // SAFETY: no preconditions; returns a LANGID.
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    let prim = langid & 0x03ff;
+    let sub = langid >> 10;
+    match prim {
+        0x04 => Some(if sub == 0x01 || sub == 0x03 { "zh-tw" } else { "zh-cn" }.to_string()),
+        0x11 => Some("ja".to_string()),
+        0x12 => Some("ko".to_string()),
+        0x19 => Some("ru".to_string()),
+        0x0c => Some("fr".to_string()),
+        0x07 => Some("de".to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn system_locale() -> Option<String> {
+    None
 }
 
 /// Auto-detect whether a directory is a VS Code extension (vs a Tea Agent plugin with
@@ -231,5 +332,54 @@ mod tests {
     fn rejects_non_vscode_package_json() {
         let m = parse_manifest_text(r#"{"name":"tea-thing","version":"0.1.0"}"#).unwrap();
         assert!(!m.is_vscode_extension());
+    }
+
+    #[test]
+    fn resolves_vscode_nls_placeholders() {
+        let dir = std::env::temp_dir().join(format!(
+            "tea_ext_nls_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = r#"{
+            "publisher": "ms-vscode-remote", "name": "remote-wsl", "version": "1.0.0",
+            "displayName": "%displayName%", "description": "%description%",
+            "main": "./out/extension.js", "engines": {"vscode": "^1.90.0"}
+        }"#;
+        std::fs::write(dir.join("package.json"), raw).unwrap();
+        std::fs::write(dir.join("package.nls.json"), r#"{"displayName":"WSL","description":"Open any folder in WSL."}"#).unwrap();
+        std::fs::write(dir.join("package.nls.zh-cn.json"), r#"{"displayName":"WSL 中文","description":{"message":"在 WSL 中打开文件夹。"}}"#).unwrap();
+
+        // The default bundle resolves when the locale has no override.
+        let mut m = parse_manifest_text(raw).unwrap();
+        resolve_nls(&dir, &mut m, None);
+        assert_eq!(m.display(), "WSL");
+        assert_eq!(m.description, "Open any folder in WSL.");
+
+        // The locale-specific bundle (including `{ "message": ... }` entries) wins.
+        let mut m = parse_manifest_text(raw).unwrap();
+        resolve_nls(&dir, &mut m, Some("zh-cn"));
+        assert_eq!(m.display(), "WSL 中文");
+        assert_eq!(m.description, "在 WSL 中打开文件夹。");
+
+        // read_manifest never leaks a raw placeholder regardless of the machine locale.
+        let read = read_manifest(&dir).unwrap();
+        assert!(!read.display().contains('%'), "display: {}", read.display());
+        assert!(!read.description.contains('%'), "description: {}", read.description);
+
+        // Unresolved placeholders fall back to the extension name / empty description.
+        let missing = dir.join("missing-nls");
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::write(
+            missing.join("package.json"),
+            r#"{"publisher":"acme","name":"bare-ext","version":"1.0.0","displayName":"%displayName%","description":"%description%","main":"x.js"}"#,
+        )
+        .unwrap();
+        let m = read_manifest(&missing).unwrap();
+        assert_eq!(m.display(), "bare-ext");
+        assert_eq!(m.description, "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -558,7 +558,7 @@
     "When enabled, Tea sends the contents of third-party skills, plugins and MCP configs to your configured model for review, and may block installs or first uses until you trust that version.": "启用后，Tea 会把第三方技能、插件与 MCP 配置的内容发送给你配置的模型进行审查，并可能在安装或首次使用前阻止，直到你信任该版本。",
     "Build audit plugin": "编译审计插件",
     "Installing downloads the source and compiles its engine locally with cargo (a Rust toolchain is required).": "安装会下载源码并用本机 cargo 编译插件引擎（需要 Rust 工具链）。",
-    "Agent plugins": "代理插件",
+    "Agent plugins": "Agent 插件",
     "IDE extensions": "IDE 扩展",
     "IDE extension": "IDE 扩展",
     "Search IDE extensions…": "搜索 IDE 扩展…",

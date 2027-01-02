@@ -1150,9 +1150,14 @@ fn plugins_tabs_separate_agent_plugins_and_ide_extensions() {
     assert!(tab_rect(&h, "plugins_tab_agent").is_positive());
     assert!(tab_rect(&h, "plugins_tab_ide").is_positive());
 
-    // Switch to the IDE extensions tab: installed IDE extension appears with a gear + Disabled badge.
+    // Switch to the IDE extensions tab: the list loads on a background worker (the window
+    // never blocks on the local VS Code scan / runtime probe), then the installed IDE
+    // extension appears with a gear + Disabled badge.
     let ide_tab = tab_rect(&h, "plugins_tab_ide");
     h.click(ide_tab.center().x, ide_tab.center().y);
+    h.step(vec![]);
+    assert_eq!(h.app.plugins_tab, crate::app::PluginsTab::Ide);
+    assert!(h.wait_for(300, |a| a.ide_ext.loaded && !a.ide_ext.loading), "IDE extensions finish loading off the UI thread");
     h.step(vec![]);
     h.step(vec![]);
     assert_eq!(h.app.plugins_tab, crate::app::PluginsTab::Ide);
@@ -1192,7 +1197,7 @@ fn plugins_tabs_separate_agent_plugins_and_ide_extensions() {
     h.step(vec![]);
     assert!(h.app.catalog_menu.is_none());
     assert!(store.get("test.ide-ext").unwrap().enabled, "gear Enable persisted to the extensions store");
-    assert!(h.app.ide_ext.results.iter().any(|r| r["id"] == "test.ide-ext" && r["enabled"] == true));
+    assert!(h.wait_for(300, |a| a.ide_ext.results.iter().any(|r| r["id"] == "test.ide-ext" && r["enabled"] == true && !a.ide_ext.loading)));
 
     // Gear menu now offers Disable + Uninstall; Uninstall removes it and closes its detail tab.
     h.step(vec![]);
@@ -1207,6 +1212,7 @@ fn plugins_tabs_separate_agent_plugins_and_ide_extensions() {
     assert!(store.get("test.ide-ext").is_none(), "Uninstall deleted the installed extension");
     assert!(!h.app.tabs.iter().any(|t| t.id == "catalog:ide-ext:test.ide-ext"), "detail tab closed on uninstall");
     assert!(cfg.join("plugins/agent-only/plugin.json").is_file(), "Agent plugin store untouched");
+    assert!(h.wait_for(300, |a| !a.ide_ext.loading), "reload after uninstall settles before the test edits the list");
 
     // Candidate row from a local VS Code directory: small Install button imports it (disabled).
     let cand = temp_dir("plugins-tabs-cand");
@@ -1238,13 +1244,13 @@ fn plugins_tabs_separate_agent_plugins_and_ide_extensions() {
         .find(|(k, _)| k == "ide-ext:test.cand-ext")
         .map(|(_, r)| *r)
         .unwrap_or_else(|| panic!("candidate row missing: {:?}", row_keys(&h)));
-    assert!(find_text_rect(&h.shapes, "VS Code").is_some(), "candidate carries a VS Code badge");
+    assert!(find_text_rect(&h.shapes, "VS Code").is_none(), "candidate rows carry no redundant VS Code badge");
     h.click(crow.right() - 22.0, crow.center().y);
     h.step(vec![]);
     h.step(vec![]);
     assert!(store.get("test.cand-ext").is_some(), "Install button imported the candidate into the extensions store");
     assert!(!store.get("test.cand-ext").unwrap().enabled, "imported extensions stay disabled until enabled");
-    assert!(h.app.ide_ext.results.iter().any(|r| r["id"] == "test.cand-ext" && r["installed"] == true && r["enabled"] == false));
+    assert!(h.wait_for(300, |a| a.ide_ext.results.iter().any(|r| r["id"] == "test.cand-ext" && r["installed"] == true && r["enabled"] == false)));
 
     // Search filters client-side on the IDE tab only.
     h.app.ide_ext.query = "zzz-no-match".into();
@@ -1314,4 +1320,88 @@ fn a_search_still_applies_after_installing_what_it_found() {
 
     std::env::remove_var("TEA_CONFIG_DIR");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// B150–B152: the detail page keeps metadata in a vertical side card (never cut off or
+/// squeezed into one row), renders `content` as Markdown with `SKILL.md` frontmatter
+/// stripped, and reflects live install / enable state instead of the snapshot from when
+/// the tab was opened.
+#[test]
+fn catalog_detail_renders_markdown_live_status_and_vertical_metadata() {
+    use crate::i18n::t;
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.left_view = LeftView::Skills;
+    h.app.skills.loading = false;
+    h.app.skills.loaded = true;
+    h.app.skills.error = None;
+    let skill_content = "---\nname: alpha\ndescription: hidden frontmatter\n---\n# Alpha Heading\n\nBody paragraph text.\n\n- first item\n- second item\n\n```rust\nlet x = 1;\n```\n";
+    h.app.skills.results = vec![serde_json::json!({
+        "name": "alpha",
+        "description": "Alpha intro",
+        "source": "builtin",
+        "installed": false,
+        "managed": true,
+        "removable": false,
+        "content": skill_content
+    })];
+    h.app.plugins.loading = false;
+    h.app.plugins.loaded = true;
+    h.app.plugins.error = None;
+    h.app.plugins.results = vec![serde_json::json!({
+        "name": "uninstalled-plug",
+        "description": "Bundled plugin intro",
+        "source": "builtin",
+        "installed": false,
+        "enabled": false,
+        "removable": false,
+        "skills": 1,
+        "hooks": 0,
+        "mcp": 0,
+        "content": "# uninstalled-plug\n\nPlugin body."
+    })];
+    h.step(vec![]);
+    h.step(vec![]);
+
+    // ---- Skill detail: Markdown body + stripped frontmatter. ----
+    let row = h.app.catalog_row_rects.iter().find(|(k, _)| k == "skill:alpha").map(|(_, r)| *r).expect("skill row");
+    h.click(row.center().x, row.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.active_tab, "catalog:skill:alpha");
+    assert!(find_text_rect(&h.shapes, "Alpha Heading").is_some(), "heading rendered as Markdown");
+    assert!(find_text_rect(&h.shapes, "Body paragraph text.").is_some(), "paragraph rendered");
+    assert!(find_text_rect(&h.shapes, "first item").is_some(), "list item rendered");
+    assert!(find_text_rect(&h.shapes, "let x = 1;").is_some(), "code block text rendered");
+    assert!(find_text_rect(&h.shapes, "hidden frontmatter").is_none(), "YAML frontmatter is stripped");
+    assert!(find_text_rect(&h.shapes, "```").is_none(), "raw code fences are not shown");
+    assert!(find_text_rect(&h.shapes, "# Alpha Heading").is_none(), "raw Markdown heading marker is not shown");
+
+    // Metadata rows are stacked vertically in the side card: value below its label, not
+    // beside it on the same row (the old horizontal-layout bug squeezed them together).
+    let status_label = find_text_rect(&h.shapes, &t("Status")).expect("status label painted");
+    let status_value = find_text_rect(&h.shapes, &t("Not installed")).expect("status value painted");
+    assert!(status_value.top() >= status_label.bottom() - 0.5, "status value sits below its label: {status_label:?} {status_value:?}");
+    assert!(status_value.left() >= status_label.left() - 0.5, "value stays inside the card: {status_label:?} {status_value:?}");
+
+    // ---- Plugin detail: uninstalled entry never claims to be Enabled. ----
+    h.app.left_view = LeftView::Plugins;
+    h.step(vec![]);
+    h.step(vec![]);
+    let prow = h.app.catalog_row_rects.iter().find(|(k, _)| k == "plugin:uninstalled-plug").map(|(_, r)| *r).expect("plugin row");
+    h.click(prow.center().x, prow.center().y);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.active_tab, "catalog:plugin:uninstalled-plug");
+    assert!(find_text_rect(&h.shapes, &t("Not installed")).is_some(), "uninstalled plugin shows Not installed");
+    assert!(find_text_rect(&h.shapes, &t("Enabled")).is_none(), "uninstalled plugin has no Enabled row: {:?}", t("Enabled"));
+
+    // ---- Live status: the detail tab follows the list state without being reopened. ----
+    h.app.plugins.results[0]["installed"] = serde_json::json!(true);
+    h.app.plugins.results[0]["enabled"] = serde_json::json!(false);
+    h.step(vec![]);
+    assert!(find_text_rect(&h.shapes, &t("Installed")).is_some(), "installed state updates live");
+    assert!(find_text_rect(&h.shapes, &t("Disabled")).is_some(), "disabled state updates live");
+    h.app.plugins.results[0]["enabled"] = serde_json::json!(true);
+    h.step(vec![]);
+    assert!(find_text_rect(&h.shapes, &t("Enabled")).is_some(), "enabled state updates live");
 }

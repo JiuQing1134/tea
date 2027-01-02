@@ -70,6 +70,8 @@ pub enum CliResult {
         result: Result<Value, String>,
     },
     PluginsChanged(Result<Value, String>),
+    /// IDE extensions list loaded off the UI thread: `{"rows": [...], "runtime": ...}`.
+    IdeExtList(Result<Value, String>),
     SourcesList(Result<Value, String>),
     SourcesChanged {
         verb: String,

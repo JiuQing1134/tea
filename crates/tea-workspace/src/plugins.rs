@@ -419,7 +419,7 @@ pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Pat
                 author: manifest.author.clone(),
                 source: "builtin".into(),
                 installed: false,
-                enabled: true,
+                enabled: false,
                 skills: summaries.len(),
                 hooks: manifest.hooks.len(),
                 mcp: manifest.mcp.len(),
@@ -466,7 +466,7 @@ pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Pat
                 author: sp.author,
                 source: "repo".into(),
                 installed: sp.installed,
-                enabled: if sp.installed { enabled } else { true },
+                enabled: sp.installed && enabled,
                 skills: sp.skills,
                 hooks: sp.hooks,
                 mcp: sp.mcp,
@@ -503,7 +503,7 @@ pub fn search_all(_cwd: &Path, config_dir: &Path, query: &str, home: Option<&Pat
                     author: ext.author,
                     source: ext.ecosystem.clone(),
                     installed: false,
-                    enabled: true,
+                    enabled: false,
                     skills: ext.skills,
                     hooks: ext.hooks,
                     mcp: ext.mcp,
@@ -1390,7 +1390,7 @@ mod tests {
         let all = search(&cwd, &cfg, "");
         let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["debug-kit", "office-kit", "review-kit"], "{all:?}");
-        assert!(all.iter().all(|p| !p.installed && p.source == "builtin" && p.enabled));
+        assert!(all.iter().all(|p| !p.installed && p.source == "builtin" && !p.enabled));
         let review = all.iter().find(|p| p.name == "review-kit").unwrap();
         assert_eq!(review.skills, 2);
         assert!(review.content.as_deref().unwrap().contains("\"name\": \"review-kit\""));

@@ -666,6 +666,34 @@ fn ide_ext_item(info: &tea_ext::ExtInfo, installed: bool, runtime: Option<&str>)
     item
 }
 
+/// Build the IDE extensions list payload on a background worker: installed extensions
+/// from Tea's store plus importable candidates from local VS Code-family directories,
+/// sorted installed-first, and the detected JavaScript runtime. Runs off the UI thread so
+/// the first switch to the IDE extensions tab never freezes the window.
+fn ide_extensions_snapshot(cfg_dir: std::path::PathBuf) -> Value {
+    let store = tea_ext::ExtensionsStore::new(cfg_dir);
+    let runtime = tea_ext::runtime_info();
+    let mut rows: Vec<Value> = Vec::new();
+    for e in store.list() {
+        rows.push(ide_ext_item(&e, true, runtime.as_deref()));
+    }
+    // Never scan the developer's real VS Code installs in unit tests.
+    let home = if cfg!(test) { None } else { tea_workspace::home_dir() };
+    for c in store.scan_vscode_installed(home.as_deref()) {
+        if c.installed {
+            continue;
+        }
+        let info = tea_ext::ExtInfo::from_manifest(&c.manifest, &c.dir, false, "vscode");
+        rows.push(ide_ext_item(&info, false, runtime.as_deref()));
+    }
+    rows.sort_by(|a, b| {
+        let ka = (!a["installed"].as_bool().unwrap_or(false), a["name"].as_str().unwrap_or("").to_ascii_lowercase());
+        let kb = (!b["installed"].as_bool().unwrap_or(false), b["name"].as_str().unwrap_or("").to_ascii_lowercase());
+        ka.cmp(&kb)
+    });
+    json!({"rows": rows, "runtime": runtime})
+}
+
 /// A prompt queued client-side (sent while a turn is running / connecting, or
 /// kept for retry when the sidecar rejected it). Images travel with the prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1800,18 +1828,13 @@ pub struct NativeApp {
     pub image_texture_failed: HashSet<String>,
     /// Right-hand side-question panel state (see `ui/sidechat.rs`).
     pub side_chat: SideChatState,
-    /// Screen rects recorded for the headless tests: the floating selection action pill
-    /// and its two buttons (`Quote` / `Side question`), plus the composer quote card and
-    /// its remove × button.
-    pub selection_pill_rect: Option<egui::Rect>,
-    pub selection_pill_quote: Option<egui::Rect>,
-    pub selection_pill_side: Option<egui::Rect>,
     /// Right-click menu opened on a text selection (Add to conversation / Copy / Side question).
     pub selection_menu: Option<SelectionContextMenu>,
     pub selection_menu_rect: Option<egui::Rect>,
     /// Per-frame menu item hit rects: `(action key, rect)` where key is one of
     /// `selection_menu_add`, `selection_menu_copy`, `selection_menu_side`.
     pub selection_menu_hits: Vec<(String, egui::Rect)>,
+    /// Composer quote card and its remove × button (headless test rects).
     pub composer_quote_rect: Option<egui::Rect>,
     pub composer_quote_remove_rect: Option<egui::Rect>,
     /// Screen rects recorded by the side-question panel: the panel itself, its header
@@ -2173,9 +2196,6 @@ impl NativeApp {
             image_textures: HashMap::new(),
             image_texture_failed: HashSet::new(),
             side_chat: SideChatState::default(),
-            selection_pill_rect: None,
-            selection_pill_quote: None,
-            selection_pill_side: None,
             selection_menu: None,
             selection_menu_rect: None,
             selection_menu_hits: Vec::new(),
@@ -2863,6 +2883,62 @@ impl NativeApp {
             self.task_steer = Some((task_id, String::new()));
         }
         crate::ui::overlays::raise_window(ctx, "task-steer");
+    }
+
+    /// Current catalog row for a detail-tab key, so the detail page reflects the live
+    /// install / enable state instead of the snapshot taken when the tab opened. Missing
+    /// detail-only fields (notably `content`) are filled from the stored snapshot.
+    pub fn catalog_item_live(&self, key: &str) -> Option<Value> {
+        let merge_snapshot = |mut item: Value| -> Value {
+            if let Some(stored) = self.catalog_details.get(key) {
+                fn empty_or_missing(item: &Value, k: &str) -> bool {
+                    item.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+                }
+                if empty_or_missing(&item, "content") {
+                    if let Some(c) = stored.get("content").cloned() {
+                        item["content"] = c;
+                    }
+                }
+                for k in ["description", "homepage", "source_url", "origin", "ecosystem", "author", "version", "managed", "removable", "skills", "hooks", "mcp"]
+                {
+                    if empty_or_missing(&item, k) {
+                        if let Some(v) = stored.get(k).filter(|v| !v.is_null()) {
+                            item[k] = v.clone();
+                        }
+                    }
+                }
+            }
+            item
+        };
+        if let Some(name) = key.strip_prefix("catalog:plugin:") {
+            let row = self
+                .plugins
+                .results
+                .iter()
+                .find(|r| r.get("name").and_then(Value::as_str) == Some(name))
+                .or_else(|| self.plugins.installed.iter().find(|r| r.get("name").and_then(Value::as_str) == Some(name)));
+            if let Some(row) = row {
+                let mut item = merge_snapshot(row.clone());
+                if item.get("installed").is_none() {
+                    item["installed"] = json!(true);
+                }
+                return Some(item);
+            }
+        } else if let Some(name) = key.strip_prefix("catalog:skill:") {
+            if let Some(row) = self.skills.results.iter().find(|r| r.get("name").and_then(Value::as_str) == Some(name)) {
+                return Some(merge_snapshot(row.clone()));
+            }
+            if let Some(row) = self.skills.installed.iter().find(|r| r.get("name").and_then(Value::as_str) == Some(name)) {
+                let mut item = merge_snapshot(row.clone());
+                item["installed"] = json!(true);
+                return Some(item);
+            }
+        } else if let Some(id) = key.strip_prefix("catalog:ide-ext:") {
+            if let Some(row) = self.ide_ext.results.iter().find(|r| r.get("id").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(id))) {
+                return Some(merge_snapshot(row.clone()));
+            }
+        }
+        None
     }
 
     /// Open (or focus) a catalog detail tab in the main column (VS Code-style extension
@@ -6312,6 +6388,21 @@ impl NativeApp {
                     Err(e) => self.state.toast("error", e),
                 }
             }
+            CliResult::IdeExtList(res) => {
+                self.ide_ext.loading = false;
+                match res {
+                    Ok(v) => {
+                        self.ide_ext.results = v.get("rows").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        self.ide_ext_runtime = v.get("runtime").and_then(|x| x.as_str()).map(str::to_string);
+                        self.ide_ext.error = None;
+                        self.ide_ext.loaded = true;
+                    }
+                    Err(e) => {
+                        self.ide_ext.error = Some(e);
+                        self.ide_ext.loaded = true;
+                    }
+                }
+            }
             CliResult::McpMarket { seq, ecosystem, refresh, result } => {
                 // Stale response for an ecosystem the user already switched away from.
                 if seq != self.mcp.market_seq {
@@ -6892,39 +6983,21 @@ impl NativeApp {
     // ------------------------------------------------------------------ IDE extensions (VS Code-compatible)
 
     /// Load installed IDE extensions plus importable ones found in local VS Code-family
-    /// extension directories. Runs synchronously (manifest reads are small) and stays
-    /// completely separate from the Agent plugin catalog (`self.plugins`).
-    pub fn load_ide_extensions(&mut self) {
-        let store = tea_ext::ExtensionsStore::new(self.cfg_dir.clone());
-        let runtime = tea_ext::runtime_info();
-        self.ide_ext_runtime = runtime.clone();
-        let mut rows: Vec<Value> = Vec::new();
-        for e in store.list() {
-            rows.push(ide_ext_item(&e, true, runtime.as_deref()));
-        }
-        // Never scan the developer's real VS Code installs in unit tests.
-        let home = if cfg!(test) { None } else { tea_workspace::home_dir() };
-        for c in store.scan_vscode_installed(home.as_deref()) {
-            if c.installed {
-                continue;
-            }
-            let info = tea_ext::ExtInfo::from_manifest(&c.manifest, &c.dir, false, "vscode");
-            rows.push(ide_ext_item(&info, false, runtime.as_deref()));
-        }
-        rows.sort_by(|a, b| {
-            let ka = (!a["installed"].as_bool().unwrap_or(false), a["name"].as_str().unwrap_or("").to_ascii_lowercase());
-            let kb = (!b["installed"].as_bool().unwrap_or(false), b["name"].as_str().unwrap_or("").to_ascii_lowercase());
-            ka.cmp(&kb)
-        });
-        self.ide_ext.results = rows;
+    /// extension directories. Runs on a background worker: scanning every local VS Code
+    /// extension directory and probing the JavaScript runtime (`bun` / `node --version`)
+    /// is too slow to do on the UI thread when the IDE extensions tab is first opened.
+    pub fn load_ide_extensions(&mut self, ctx: &egui::Context) {
+        self.ide_ext.loading = true;
         self.ide_ext.error = None;
-        self.ide_ext.loaded = true;
-        self.ide_ext.loading = false;
+        let cfg_dir = self.cfg_dir.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rpc::spawn_work(&ctx, tx, move || CliResult::IdeExtList(Ok(ide_extensions_snapshot(cfg_dir))));
     }
 
     /// Install a candidate IDE extension found in a local VS Code-family directory. New
     /// extensions stay disabled (and never execute) until explicitly enabled via the gear menu.
-    pub fn ide_ext_install(&mut self, id: &str, _ctx: &egui::Context) {
+    pub fn ide_ext_install(&mut self, id: &str, ctx: &egui::Context) {
         let store = tea_ext::ExtensionsStore::new(self.cfg_dir.clone());
         let dir = self
             .ide_ext
@@ -6940,14 +7013,14 @@ impl NativeApp {
         match res {
             Ok(installed_id) => {
                 self.state.toast("success", format!("{} {installed_id}", t("Installed")));
-                self.load_ide_extensions();
+                self.load_ide_extensions(ctx);
             }
             Err(e) => self.state.toast("error", e),
         }
     }
 
     /// Enable / disable / uninstall an installed IDE extension from its gear menu.
-    pub fn ide_ext_action(&mut self, verb: &str, id: &str, _ctx: &egui::Context) {
+    pub fn ide_ext_action(&mut self, verb: &str, id: &str, ctx: &egui::Context) {
         let store = tea_ext::ExtensionsStore::new(self.cfg_dir.clone());
         let res = match verb {
             "enable" => store.set_enabled(id, true).map(|_| ()),
@@ -6964,7 +7037,7 @@ impl NativeApp {
                     }
                 }
                 self.state.toast("success", t("Done"));
-                self.load_ide_extensions();
+                self.load_ide_extensions(ctx);
             }
             Err(e) => self.state.toast("error", e),
         }

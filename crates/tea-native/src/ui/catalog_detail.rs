@@ -1,12 +1,15 @@
 //! Catalog detail tab: the VS Code-style detail page opened by clicking a Skill / Plugin /
-//! MCP row. It shows the repository / SKILL.md / manifest introduction, metadata and links
-//! in the main editor column while the list stays visible in the sidebar.
+//! IDE extension / MCP row. It shows the repository / SKILL.md / manifest introduction
+//! rendered as Markdown, the description and metadata links in the main editor column while
+//! the list stays visible in the sidebar.
 
-use eframe::egui::{self, vec2, Align, CornerRadius, Layout, Margin, Rect, RichText, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, vec2, Align, CornerRadius, Label, Layout, Margin, Rect, RichText, Stroke, Ui, UiBuilder};
 use serde_json::Value;
 
 use crate::app::{CatalogKind, NativeApp};
 use crate::i18n::t;
+use crate::theme::Palette;
+use crate::ui::markdown;
 
 fn kind_from_key(key: &str) -> CatalogKind {
     if key.starts_with("catalog:plugin:") {
@@ -47,19 +50,26 @@ fn meta_rows(kind: CatalogKind, item: &Value) -> Vec<(String, String)> {
         if let Some(v) = b("installed") {
             rows.push((t("Status"), if v { t("Installed") } else { t("Not installed") }));
         }
-        if kind == CatalogKind::Plugin {
-            if let Some(v) = b("enabled") {
-                rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
-            }
-        }
-        if kind == CatalogKind::McpInstalled {
-            if let Some(v) = b("mcp_enabled") {
-                rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
-            }
-        }
-        if kind == CatalogKind::IdeExtension && b("installed") == Some(true) {
-            if let Some(v) = b("enabled") {
-                rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
+        // An "Enabled" state only exists for an installed item; an uninstalled catalog
+        // entry cannot be enabled.
+        if b("installed") == Some(true) {
+            match kind {
+                CatalogKind::Plugin => {
+                    if let Some(v) = b("enabled") {
+                        rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
+                    }
+                }
+                CatalogKind::McpInstalled => {
+                    if let Some(v) = b("mcp_enabled") {
+                        rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
+                    }
+                }
+                CatalogKind::IdeExtension => {
+                    if let Some(v) = b("enabled") {
+                        rows.push((t("Enabled"), if v { t("Enabled") } else { t("Disabled") }));
+                    }
+                }
+                CatalogKind::Skill | CatalogKind::McpMarket => {}
             }
         }
         if let Some(v) = b("managed") {
@@ -135,9 +145,35 @@ fn meta_rows(kind: CatalogKind, item: &Value) -> Vec<(String, String)> {
     rows
 }
 
+/// Strip a leading YAML frontmatter block (`---` … `---`) from `SKILL.md` text so the
+/// metadata does not leak into the rendered Markdown.
+fn strip_front_matter(text: &str) -> &str {
+    let t = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = t.split_inclusive('\n');
+    let Some(first) = lines.next() else { return t };
+    if first.trim() != "---" {
+        return t;
+    }
+    let mut offset = first.len();
+    for line in lines {
+        offset += line.len();
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            return t[offset..].trim_start_matches(['\r', '\n']);
+        }
+    }
+    t
+}
+
+fn is_link_row(label: &str, value: &str) -> bool {
+    (label == t("Homepage") || label == t("Repository")) && (value.starts_with("http://") || value.starts_with("https://"))
+}
+
 pub(crate) fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, _ctx: &egui::Context, key: &str) {
     let pal = app.theme.palette();
-    let item = app.catalog_details.get(key).cloned().unwrap_or(Value::Null);
+    // Live listing state wins over the snapshot taken when the tab opened, so install /
+    // enable / disable / uninstall is reflected immediately.
+    let item = app.catalog_item_live(key).or_else(|| app.catalog_details.get(key).cloned()).unwrap_or(Value::Null);
     let kind = kind_from_key(key);
     let name = item
         .get("name")
@@ -167,80 +203,118 @@ pub(crate) fn draw(app: &mut NativeApp, ui: &mut Ui, rect: Rect, _ctx: &egui::Co
     ui.painter().rect_filled(rect, 0.0, pal.canvas);
     let pad = 18.0;
     let body = rect.shrink2(vec2(pad, 14.0));
-    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+    ui.scope_builder(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)), |ui| {
+        ui.set_width(body.width());
+        ui.set_height(body.height());
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        // Header
+        // Header: kind badge + name, then the one-line description.
         ui.horizontal(|ui| {
             let badge = kind_label(kind);
             crate::ui::pill(ui, pal, &badge, pal.primary_ink, pal.primary_soft, pal.primary_soft_2);
-            ui.add(egui::Label::new(RichText::new(&name).size(19.0).color(pal.text).strong()).selectable(false));
+            ui.add(Label::new(RichText::new(&name).size(19.0).color(pal.text).strong()).wrap().selectable(false));
         });
         if !desc.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&desc).size(12.5).color(pal.text_2)).wrap());
-        }
-        if kind != CatalogKind::McpMarket {
-            ui.horizontal_wrapped(|ui| {
-                let rows = meta_rows(kind, &item);
-                for (label, value) in &rows {
-                    if (label == &t("Homepage") || label == &t("Repository")) && (value.starts_with("http://") || value.starts_with("https://")) {
-                        let resp = crate::ui::compact_button(ui, pal, value, crate::ui::Btn::Subtle, true);
-                        if resp.clicked() {
-                            open_url = Some(value.clone());
-                        }
-                    } else {
-                        ui.add(egui::Label::new(RichText::new(format!("{label}: {value}")).size(11.5).color(pal.muted)).selectable(false));
-                    }
-                }
-            });
+            ui.add(Label::new(RichText::new(&desc).size(12.5).color(pal.text_2)).wrap());
         }
         ui.add_space(2.0);
         ui.separator();
-        // Body: repository introduction / SKILL.md / manifest on the left, official summary
-        // links on the right when the column is wide enough.
+
+        let rows = meta_rows(kind, &item);
         let avail = ui.available_size();
-        let side_w = if avail.x > 620.0 { 190.0 } else { 0.0 };
+        let wide = avail.x > 640.0 && !rows.is_empty();
+        let side_w = 230.0_f32;
         ui.horizontal_top(|ui| {
-            let main_w = if side_w > 0.0 { avail.x - side_w - 12.0 } else { avail.x };
-            ui.allocate_ui_with_layout(vec2(main_w, avail.y), Layout::top_down(Align::Min), |ui| {
+            // Main column: Markdown body (and, when the column is too narrow for the side
+            // card, the metadata list stacked above it so nothing is cut off).
+            let main_w = if wide { (avail.x - side_w - 12.0).max(160.0) } else { avail.x.max(160.0) };
+            ui.allocate_ui_with_layout(vec2(main_w, avail.y.max(1.0)), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(main_w);
+                ui.set_max_height(avail.y.max(1.0));
                 crate::ui::solid_scroll_style(ui);
                 egui::ScrollArea::vertical().id_salt(("catalog-tab-body", key)).auto_shrink([false, false]).show(ui, |ui| {
+                    if !wide && !rows.is_empty() {
+                        meta_list(ui, pal, &rows, false, &mut open_url);
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
                     let text = if content.trim().is_empty() {
                         if desc.is_empty() {
-                            t("No details available.").to_string()
+                            t("No details available.")
                         } else {
                             desc.clone()
                         }
                     } else {
-                        content.clone()
+                        strip_front_matter(&content).to_string()
                     };
-                    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(pal.text_2)).wrap().selectable(true));
+                    if text.trim().is_empty() {
+                        ui.add(Label::new(RichText::new(t("No details available.")).size(12.5).color(pal.text_2)).wrap());
+                    } else {
+                        markdown::draw_sized(ui, pal, &text, 13.0);
+                    }
                 });
             });
-            if side_w > 0.0 {
-                egui::Frame::new()
-                    .fill(pal.surface_2)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(crate::ui::R_MD))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(side_w);
-                        ui.add(egui::Label::new(RichText::new(t("Details")).size(12.0).color(pal.text).strong()).selectable(false));
-                        ui.add_space(3.0);
-                        let rows = meta_rows(kind, &item);
-                        if rows.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(t("Source repository introduction")).size(11.0).color(pal.muted)).wrap());
-                        }
-                        for (label, value) in rows {
-                            ui.add(egui::Label::new(RichText::new(label).size(10.5).color(pal.muted)).selectable(false));
-                            ui.add(egui::Label::new(RichText::new(value).size(11.5).color(pal.text_2)).wrap());
-                            ui.add_space(2.0);
-                        }
-                    });
+            // Side "Details" card: one vertical list of label/value rows (its own scroll
+            // area so long activation-event / command lists stay reachable).
+            if wide {
+                ui.allocate_ui_with_layout(vec2(side_w, avail.y.max(1.0)), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(side_w);
+                    ui.set_max_height(avail.y.max(1.0));
+                    egui::Frame::new()
+                        .fill(pal.surface_2)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(crate::ui::R_MD))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width((side_w - 22.0).max(60.0));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                ui.add(Label::new(RichText::new(t("Details")).size(12.0).color(pal.text).strong()).selectable(false));
+                                crate::ui::solid_scroll_style(ui);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("catalog-tab-meta", key))
+                                    .max_height((avail.y - 44.0).max(40.0))
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        meta_list(ui, pal, &rows, true, &mut open_url);
+                                    });
+                            });
+                        });
+                });
             }
         });
     });
     if let Some(url) = open_url {
         app.open_mcp_url(&url);
+    }
+}
+
+/// Draw metadata rows as label-over-value pairs (`side_card == true`) or compact
+/// `label: value` lines. Link-valued rows (homepage / repository) stay clickable buttons.
+fn meta_list(ui: &mut Ui, pal: &Palette, rows: &[(String, String)], side_card: bool, open_url: &mut Option<String>) {
+    if side_card {
+        for (label, value) in rows {
+            ui.add(Label::new(RichText::new(label).size(10.5).color(pal.muted)).selectable(false));
+            if is_link_row(label, value) {
+                let resp = crate::ui::compact_button(ui, pal, value, crate::ui::Btn::Subtle, true);
+                if resp.clicked() {
+                    *open_url = Some(value.clone());
+                }
+            } else {
+                ui.add(Label::new(RichText::new(value).size(11.5).color(pal.text_2)).wrap());
+            }
+            ui.add_space(3.0);
+        }
+    } else {
+        for (label, value) in rows {
+            if is_link_row(label, value) {
+                let resp = crate::ui::compact_button(ui, pal, &format!("{label}: {value}"), crate::ui::Btn::Subtle, true);
+                if resp.clicked() {
+                    *open_url = Some(value.clone());
+                }
+            } else {
+                ui.add(Label::new(RichText::new(format!("{label}: {value}")).size(11.5).color(pal.muted)).wrap().selectable(false));
+            }
+        }
     }
 }

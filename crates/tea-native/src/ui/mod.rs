@@ -1236,120 +1236,12 @@ fn draw_inner(app: &mut NativeApp, ctx: &egui::Context) {
     // Click feedback is painted last so it floats above the main window, floating sheets,
     // dialogs, popups and menus (see `paint_click_feedback`).
     paint_click_feedback(ctx, pal);
-    // Floating "Quote / Side question" action pill for the current text selection (hidden
-    // while nothing is selected or a drag is still in progress).
-    draw_selection_pill(app, ctx);
     // Global drag text selection: runs after every widget painted its text so it can span
     // whatever is visible in the active layer.
     crate::selection::finish_frame(ctx);
     // Right-click context menu for the current text selection (Add to conversation, Copy,
     // Side question). Drawn after the selection pass so it sees this frame's bounds.
     draw_selection_menu(app, ctx);
-}
-
-/// Floating action pill shown next to the current drag text selection: "Quote" puts the
-/// selected text into the main composer as a quote block; "Side question" opens the side
-/// panel with the text pre-quoted in its input. Records its rects on the app (for the
-/// headless tests) and hands the pill rect to `selection` so a press on a pill button does
-/// not clear the selection before the click is delivered on release.
-fn draw_selection_pill(app: &mut NativeApp, ctx: &egui::Context) {
-    app.selection_pill_rect = None;
-    app.selection_pill_quote = None;
-    app.selection_pill_side = None;
-    let Some(info) = crate::selection::selection_info(ctx).filter(|i| !i.dragging) else {
-        crate::selection::set_pill_rect(ctx, None);
-        return;
-    };
-    let pal: &'static Palette = app.theme.palette();
-    let screen = ctx.content_rect();
-    let quote_label = t("Quote");
-    let side_label = t("Side question");
-    let font = FontId::proportional(11.5);
-    let (qw, sw) = ctx.fonts_mut(|f| {
-        (
-            f.layout_no_wrap(quote_label.clone(), font.clone(), Color32::WHITE).size().x,
-            f.layout_no_wrap(side_label.clone(), font.clone(), Color32::WHITE).size().x,
-        )
-    });
-    let btn_pad_x = 10.0;
-    let btn_h = 24.0;
-    let pad = 4.0;
-    let gap = 4.0;
-    let pill_w = pad * 2.0 + (qw + 2.0 * btn_pad_x) + gap + (sw + 2.0 * btn_pad_x);
-    let pill_h = pad * 2.0 + btn_h;
-    // Anchor beside the drag end on the side away from the selected text (a drag that ends
-    // to the right of where it began puts the pill to the right, and vice versa), so the
-    // pill never covers the selection. Fall back to centred below the end when that side
-    // has no room, flip above when the bottom would clip, and clamp into the window.
-    let mut x = if info.anchor.x >= info.start.x { info.anchor.x + 8.0 } else { info.anchor.x - pill_w - 8.0 };
-    if x + pill_w > screen.right() - 6.0 || x < screen.left() + 6.0 {
-        x = info.anchor.x - pill_w * 0.5;
-    }
-    let mut y = info.anchor.y + 10.0;
-    if y + pill_h > screen.bottom() - 6.0 {
-        y = info.anchor.y - pill_h - 10.0;
-    }
-    x = x.clamp(screen.left() + 6.0, (screen.right() - pill_w - 6.0).max(screen.left() + 6.0));
-    y = y.clamp(screen.top() + 6.0, (screen.bottom() - pill_h - 6.0).max(screen.top() + 6.0));
-    let mut action: Option<&'static str> = None;
-    let card = egui::Area::new(egui::Id::new("selection-action-pill"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos2(x, y))
-        .movable(false)
-        .constrain(false)
-        .show(ctx, |ui| {
-            let (card, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(card, CornerRadius::same(10), pal.surface);
-            painter.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Inside);
-            let q_rect = Rect::from_min_size(pos2(card.left() + pad, card.top() + pad), vec2(qw + 2.0 * btn_pad_x, btn_h));
-            let s_rect = Rect::from_min_size(pos2(q_rect.right() + gap, card.top() + pad), vec2(sw + 2.0 * btn_pad_x, btn_h));
-            let q_resp = ui.interact(q_rect, ui.id().with("pill-quote"), Sense::click());
-            let s_resp = ui.interact(s_rect, ui.id().with("pill-side"), Sense::click());
-            for (rect, label, resp, kind) in [(q_rect, &quote_label, &q_resp, Btn::Soft), (s_rect, &side_label, &s_resp, Btn::Ghost)] {
-                let state = if resp.is_pointer_button_down_on() {
-                    BtnState::Pressed
-                } else if resp.hovered() {
-                    BtnState::Hover
-                } else {
-                    BtnState::Idle
-                };
-                let (fill, fg, border) = btn_colors_for(pal, kind, state);
-                painter.rect_filled(rect, CornerRadius::same(7), fill);
-                if border.a() > 0 {
-                    painter.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-                }
-                painter.text(rect.center(), Align2::CENTER_CENTER, label, font.clone(), fg);
-                if resp.hovered() || resp.is_pointer_button_down_on() {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-            }
-            accessible_button(&q_resp, quote_label.clone());
-            accessible_button(&s_resp, side_label.clone());
-            app.selection_pill_rect = Some(card);
-            app.selection_pill_quote = Some(q_rect);
-            app.selection_pill_side = Some(s_rect);
-            if q_resp.clicked() {
-                action = Some("quote");
-            }
-            if s_resp.clicked() {
-                action = Some("side");
-            }
-            card
-        })
-        .inner;
-    crate::selection::set_pill_rect(ctx, Some(card.expand(2.0)));
-    match action {
-        Some("quote") => {
-            app.quote_to_composer(&info.text, ctx);
-            crate::selection::clear_selection_public(ctx);
-        }
-        Some("side") => {
-            app.open_side_question(Some(&info.text), ctx);
-            crate::selection::clear_selection_public(ctx);
-        }
-        _ => {}
-    }
 }
 
 /// Right-click context menu for the current text selection: "Add to conversation" puts

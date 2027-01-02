@@ -498,8 +498,7 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                         SettingsPage::Skills => app.load_skills(ctx),
                         SettingsPage::Plugins => {
                             if app.plugins_tab == crate::app::PluginsTab::Ide {
-                                app.ide_ext.loaded = false;
-                                app.load_ide_extensions();
+                                app.load_ide_extensions(ctx);
                             } else {
                                 app.load_plugins(ctx);
                             }
@@ -554,8 +553,8 @@ fn draw_sheet(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, page: Setti
                             crate::ui::sidebar::draw_plugins_embedded(app, ui, ctx);
                         }
                         crate::app::PluginsTab::Ide => {
-                            if !app.ide_ext.loaded {
-                                app.load_ide_extensions();
+                            if !app.ide_ext.loaded && !app.ide_ext.loading {
+                                app.load_ide_extensions(ctx);
                             }
                             crate::ui::sidebar::draw_ide_extensions_embedded(app, ui, ctx);
                         }

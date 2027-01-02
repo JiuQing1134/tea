@@ -1191,10 +1191,9 @@ pub(crate) fn draw_plugins_tabs(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Co
     if let Some(tab) = switch {
         app.plugins_tab = tab;
         app.catalog_menu = None;
-        if tab == PluginsTab::Ide && !app.ide_ext.loaded {
-            app.load_ide_extensions();
+        if tab == PluginsTab::Ide && !app.ide_ext.loaded && !app.ide_ext.loading {
+            app.load_ide_extensions(ctx);
         }
-        let _ = ctx;
     }
     ui.add_space(4.0);
 }
@@ -1204,12 +1203,15 @@ fn ide_ext_toolbar(app: &mut NativeApp, ui: &mut Ui) {
     let pal = app.theme.palette();
     let (_, _rect) = search_input(ui, pal, &mut app.ide_ext.query, &t("Search IDE extensions…"));
     ui.add_space(2.0);
-    match app.ide_ext_runtime.clone() {
-        Some(rt) => {
-            ui.add(egui::Label::new(RichText::new(format!("{}: {rt}", t("JavaScript runtime"))).size(11.0).color(pal.muted)).selectable(false));
-        }
-        None => {
-            ui.add(egui::Label::new(RichText::new(t("No JavaScript runtime found (install Node.js or Bun)")).size(11.0).color(pal.warning)).wrap());
+    // Until the background load reports the detected runtime, do not claim none exists.
+    if app.ide_ext.loaded || !app.ide_ext.loading {
+        match app.ide_ext_runtime.clone() {
+            Some(rt) => {
+                ui.add(egui::Label::new(RichText::new(format!("{}: {rt}", t("JavaScript runtime"))).size(11.0).color(pal.muted)).selectable(false));
+            }
+            None => {
+                ui.add(egui::Label::new(RichText::new(t("No JavaScript runtime found (install Node.js or Bun)")).size(11.0).color(pal.warning)).wrap());
+            }
         }
     }
     ui.add(egui::Label::new(RichText::new(t("Extensions stay disabled until enabled from the gear menu")).size(10.5).color(pal.muted)).wrap());
@@ -1225,7 +1227,11 @@ fn ide_ext_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.label(RichText::new(e).size(11.5).color(pal.danger));
     }
     if !app.ide_ext.loaded {
-        app.load_ide_extensions();
+        if !app.ide_ext.loading {
+            app.load_ide_extensions(ctx);
+        }
+        ui.label(RichText::new(t("Loading")).size(11.5).color(pal.muted));
+        return;
     }
     let query = app.ide_ext.query.trim().to_ascii_lowercase();
     let rows: Vec<Value> = app
@@ -1258,13 +1264,9 @@ fn ide_ext_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         let enabled = r.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         let install_label = t("Install");
         let gear_tip = t("Settings");
-        let badge: Option<String> = if !installed {
-            Some(t("VS Code"))
-        } else if !enabled {
-            Some(t("Disabled"))
-        } else {
-            None
-        };
+        // Candidates need no ecosystem badge (every row here is a VS Code extension);
+        // only an installed-but-disabled extension carries the muted "Disabled" tag.
+        let badge: Option<String> = if installed && !enabled { Some(t("Disabled")) } else { None };
         let action = if installed {
             CatalogRowAction::Gear { enabled: true, tip: &gear_tip }
         } else {
@@ -1303,8 +1305,8 @@ fn ide_ext_results(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
 
 /// IDE extensions tab rendered inline for the Settings sheet (page body scrolls).
 pub(crate) fn draw_ide_extensions_embedded(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
-    if !app.ide_ext.loaded {
-        app.load_ide_extensions();
+    if !app.ide_ext.loaded && !app.ide_ext.loading {
+        app.load_ide_extensions(ctx);
     }
     ide_ext_toolbar(app, ui);
     ide_ext_results(app, ui, ctx);

@@ -596,7 +596,7 @@ fn working_indicator_paints_in_agents_timeline_and_chat_busy_row() {
 }
 
 #[test]
-fn selection_pill_quotes_text_and_opens_side_question() {
+fn selected_text_actions_live_in_the_right_click_menu() {
     use crate::state::{Connection, Item};
     let mut h = Headless::new(1280.0, 800.0);
     h.app.set_active_tab("agent");
@@ -611,18 +611,20 @@ fn selection_pill_quotes_text_and_opens_side_question() {
     });
     h.step(vec![]);
     h.step(vec![]);
-    assert!(h.app.selection_pill_rect.is_none(), "no pill without a text selection");
+    assert!(h.app.selection_menu.is_none(), "no menu without a text selection");
 
-    // ---- "引用": the pill appears after the drag release and the click must not be
-    // swallowed by the selection module's press-clears-selection rule. ----
-    let (pill, quote_btn, side_btn) = select_chat_text(&mut h, "zebra phrase");
-    assert!(pill.width() > 40.0 && pill.height() >= 24.0, "pill laid out: {pill:?}");
-    assert!(pill.contains_rect(quote_btn) && pill.contains_rect(side_btn), "both actions sit inside the pill: {pill:?}");
-    assert!(!quote_btn.intersects(side_btn), "the two actions do not overlap");
+    // ---- "引用": selecting no longer pops a floating Quote / Side question pill over the
+    // selected text; the actions live in the right-click menu instead. ----
+    let text_rect = select_chat_text(&mut h, "zebra phrase");
+    assert!(h.app.selection_menu.is_none(), "dragging alone opens no menu and shows no floating button");
+    assert!(find_text_rect(&h.shapes, &crate::i18n::t("Quote")).is_none(), "no floating Quote button covers the selected text");
+    h.right_click(text_rect.left() + 12.0, text_rect.center().y);
+    h.step(vec![]);
+    let quote_btn = h.app.selection_menu_hits.iter().find(|(k, _)| k == "selection_menu_add").map(|(_, r)| *r).expect("Add to conversation item rect");
     h.click(quote_btn.center().x, quote_btn.center().y);
-    let quoted = h.app.state.composer_quote.clone().expect("Quote puts the selection into the composer quote");
+    let quoted = h.app.state.composer_quote.clone().expect("Add to conversation puts the selection into the composer quote");
     assert!(quoted.contains("zebra phrase"), "quote holds the selected text: {quoted:?}");
-    assert!(h.app.selection_pill_rect.is_none(), "pill disappears after the action");
+    assert!(h.app.selection_menu.is_none(), "menu closes after the action");
     assert!(crate::selection::selection_info(&h.ctx).is_none(), "the selection is cleared after the action");
 
     // The composer quote card renders above the input and can be removed with its ×
@@ -666,12 +668,15 @@ fn selection_pill_quotes_text_and_opens_side_question() {
     assert!(h.app.composer_quote_rect.is_none(), "no quote card after the quote was sent/cleared");
 
     // ---- "旁问": opens the side panel with the selected text pre-quoted in its input. ----
-    let (_, _, side_btn) = select_chat_text(&mut h, "zebra phrase");
+    let text_rect = select_chat_text(&mut h, "zebra phrase");
+    h.right_click(text_rect.left() + 12.0, text_rect.center().y);
+    h.step(vec![]);
+    let side_btn = h.app.selection_menu_hits.iter().find(|(k, _)| k == "selection_menu_side").map(|(_, r)| *r).expect("Side question item rect");
     h.click(side_btn.center().x, side_btn.center().y);
     assert!(h.app.side_chat.open, "Side question opens the side panel");
     assert!(h.app.side_chat.draft.starts_with("> "), "selected text is pre-quoted in the side input: {:?}", h.app.side_chat.draft);
     assert!(h.app.side_chat.draft.contains("zebra phrase"), "the selection text is preserved: {:?}", h.app.side_chat.draft);
-    assert!(h.app.selection_pill_rect.is_none(), "pill disappears after opening the side panel");
+    assert!(h.app.selection_menu.is_none(), "menu closes after opening the side panel");
     h.step(vec![]);
     h.step(vec![]);
     let side_rect = h.app.side_chat_rect.expect("side panel laid out after opening");
@@ -996,11 +1001,7 @@ fn right_click_on_selected_text_opens_menu_with_add_copy_and_side_question() {
     h.step(vec![]);
 
     // ---- Select text, right-click inside the highlight: the selection menu opens. ----
-    let (pill, quote_btn, side_btn) = select_chat_text(&mut h, "zebra phrase");
-    let _ = (pill, quote_btn, side_btn);
-    let text_rect = find_text_rect(&h.shapes, "zebra phrase").expect("selected chat text is painted");
-    // The floating pill is in the same area; right-click on the left part of the selected
-    // text (away from the pill) hits the selection bounds.
+    let text_rect = select_chat_text(&mut h, "zebra phrase");
     let hit = pos2(text_rect.left() + 12.0, text_rect.center().y);
     h.right_click(hit.x, hit.y);
     h.step(vec![]);

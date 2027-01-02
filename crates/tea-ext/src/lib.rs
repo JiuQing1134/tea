@@ -21,17 +21,23 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Human-readable runtime description such as `node v24.15.0`, if any runtime is installed.
+/// Detected once per process: probing probes the `TEA_EXT_RUNTIME` / `bun` / `node` programs
+/// by spawning them, which is too slow to repeat on the UI thread.
 pub fn runtime_info() -> Option<String> {
-    detect_runtime().map(|r| {
-        format!(
-            "{} {}",
-            match r.kind {
-                RuntimeKind::Bun => "bun",
-                RuntimeKind::Node => "node",
-            },
-            r.version
-        )
+    static INFO: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        detect_runtime().map(|r| {
+            format!(
+                "{} {}",
+                match r.kind {
+                    RuntimeKind::Bun => "bun",
+                    RuntimeKind::Node => "node",
+                },
+                r.version
+            )
+        })
     })
+    .clone()
 }
 
 /// Execute a contributed command in an enabled IDE extension using a fresh host process.

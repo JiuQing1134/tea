@@ -64,20 +64,14 @@ pub(crate) fn selected_text(ctx: &Context) -> String {
     ctx.data_mut(|d| d.get_temp::<SelectionState>(key).map(|s| s.text).unwrap_or_default())
 }
 
-/// The text currently selected by the global drag selection, as exposed to the UI so it
-/// can float the "Quote" / "Side question" action pill next to the selection.
+/// The text currently selected by the global drag selection, as exposed to the UI so the
+/// right-click context menu can act on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectionInfo {
     /// Selected text, trimmed (never empty).
     pub text: String,
-    /// Focus (drag end) position of the selection in screen/global coordinates; the pill
-    /// is anchored next to it.
-    pub anchor: Pos2,
-    /// Press (drag start) position in screen/global coordinates, so the UI can tell which
-    /// side of the end the selected text lies on and place the pill on the other side.
-    pub start: Pos2,
     /// True while the pointer button is still held and dragging the selection out; the
-    /// pill stays hidden until the drag finishes.
+    /// context menu stays closed until the drag finishes.
     pub dragging: bool,
     /// Screen-space bounding box of the selected rows (used to decide whether a
     /// right-click lands on the highlighted text).
@@ -95,31 +89,10 @@ pub fn selection_info(ctx: &Context) -> Option<SelectionInfo> {
     let anchor = state.focus.or(state.anchor)?;
     let start = state.anchor.unwrap_or(anchor);
     let bounds = state.bounds.unwrap_or_else(|| Rect::from_two_pos(start, anchor));
-    Some(SelectionInfo { text: text.to_string(), anchor, start, dragging: state.dragging, bounds })
+    Some(SelectionInfo { text: text.to_string(), dragging: state.dragging, bounds })
 }
 
-fn pill_rect_key(ctx: &Context) -> Id {
-    Id::new(("tea-selection-pill-rect", ctx.viewport_id()))
-}
-
-/// Record the floating selection pill's screen rect for this frame. A press that starts
-/// inside it belongs to a pill button, so `finish_frame` must not treat it as "press
-/// elsewhere" and clear the selection (which would unmount the pill before its click is
-/// delivered). `None` clears it (pill not shown this frame).
-pub fn set_pill_rect(ctx: &Context, rect: Option<Rect>) {
-    let key = pill_rect_key(ctx);
-    ctx.data_mut(|d| match rect {
-        Some(r) => d.insert_temp(key, r),
-        None => d.remove::<Rect>(key),
-    });
-}
-
-fn pill_rect(ctx: &Context) -> Option<Rect> {
-    let key = pill_rect_key(ctx);
-    ctx.data(|d| d.get_temp::<Rect>(key))
-}
-
-/// Drop the current selection (used after a pill action so the highlight and pill vanish).
+/// Drop the current selection (used after a context-menu action so the highlight vanishes).
 pub fn clear_selection_public(ctx: &Context) {
     let key = state_key(ctx);
     ctx.data_mut(|d| {
@@ -396,20 +369,15 @@ pub fn finish_frame(ctx: &Context) {
     }
 
     if input.primary_pressed {
-        // A press on the floating selection action pill belongs to its buttons: keep the
-        // selection alive (the pill must stay mounted until the click is delivered on
-        // release) and do not start a new drag. Any other press ends the previous selection.
-        let on_pill = input.pointer.is_some_and(|p| pill_rect(ctx).is_some_and(|r| r.contains(p)));
-        if !on_pill {
-            state.clear_selection();
-            state.pending = None;
-            state.pending_layer = None;
-            if let Some(pos) = input.pointer {
-                if !press_inside_focused_widget(ctx, pos) && !near_resize_edge(pos, ctx.content_rect()) {
-                    if let Some(layer) = ctx.layer_id_at(pos) {
-                        state.pending = Some(pos);
-                        state.pending_layer = Some(layer);
-                    }
+        // Any press ends the previous selection and may start a new drag.
+        state.clear_selection();
+        state.pending = None;
+        state.pending_layer = None;
+        if let Some(pos) = input.pointer {
+            if !press_inside_focused_widget(ctx, pos) && !near_resize_edge(pos, ctx.content_rect()) {
+                if let Some(layer) = ctx.layer_id_at(pos) {
+                    state.pending = Some(pos);
+                    state.pending_layer = Some(layer);
                 }
             }
         }
@@ -476,11 +444,6 @@ pub fn finish_frame(ctx: &Context) {
     } else {
         state.text.clear();
         state.bounds = None;
-    }
-    if state.text.trim().is_empty() {
-        // Nothing selected: a pill rect recorded earlier this frame is stale.
-        let pill_key = pill_rect_key(ctx);
-        ctx.data_mut(|d| d.remove::<Rect>(pill_key));
     }
 
     if input.copy && !state.text.is_empty() && !ctx.wants_keyboard_input() {
